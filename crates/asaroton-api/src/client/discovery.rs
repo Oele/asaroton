@@ -21,8 +21,17 @@ pub async fn versions(
         SUPPORTED_VERSIONS.iter().map(|v| (*v).to_owned()).collect(),
     );
     resp.unstable_features = BTreeMap::from([
-        // Simplified Sliding Sync (MSC4186).
+        // Simplified Sliding Sync (MSC4186): the unstable endpoint, and `/v4/sync` as the
+        // accepted MSC has it, with its extensions served as their accepted MSCs say (typing
+        // and the common extension rules MSC4508, to-device MSC4538, e2ee MSC4543, account
+        // data MSC4548, receipts MSC4551).
         ("org.matrix.simplified_msc3575".to_owned(), true),
+        ("org.matrix.simplified_msc3575.stable".to_owned(), true),
+        ("org.matrix.msc4508.stable".to_owned(), true),
+        ("org.matrix.msc4538.stable".to_owned(), true),
+        ("org.matrix.msc4543.stable".to_owned(), true),
+        ("org.matrix.msc4548.stable".to_owned(), true),
+        ("org.matrix.msc4551.stable".to_owned(), true),
         // Account data deletion.
         ("org.matrix.msc3391".to_owned(), true),
         // Relation-type filtering of /messages.
