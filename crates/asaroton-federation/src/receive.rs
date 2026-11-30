@@ -32,7 +32,7 @@ use ruma::{
 };
 use serde_json::Value;
 
-use crate::{Error, Federation, Result};
+use crate::{Error, Federation, Result, failed_txns};
 
 /// How deep we chase missing prev events through `get_missing_events` before falling back
 /// to fetching the state at the gap.
@@ -104,6 +104,29 @@ impl LeftOut {
     }
 }
 
+/// What became of each PDU of a transaction, as the answer to it reports it.
+type PduResults = BTreeMap<OwnedEventId, std::result::Result<(), String>>;
+
+/// A local error that met a transaction: where (an event ID, an EDU type) and what.
+#[derive(Debug)]
+struct LocalFailure {
+    what: String,
+    error: String,
+}
+
+/// The type of an EDU, for the log.
+fn edu_type(edu: &Edu) -> &'static str {
+    match edu {
+        Edu::Presence(_) => "m.presence",
+        Edu::Receipt(_) => "m.receipt",
+        Edu::Typing(_) => "m.typing",
+        Edu::DeviceListUpdate(_) => "m.device_list_update",
+        Edu::DirectToDevice(_) => "m.direct_to_device",
+        Edu::SigningKeyUpdate(_) => "m.signing_key_update",
+        _ => "another EDU",
+    }
+}
+
 /// At most this many of our sticky events are pushed to a server that joins a room.
 const STICKY_PUSH_MAX: usize = 500;
 
@@ -111,6 +134,11 @@ impl Federation {
     // ------------------------------------------------------------------ transactions
 
     /// `PUT /send/{txnId}`.
+    ///
+    /// What is wrong with an event or EDU is reported per event, or the EDU is dropped, and
+    /// the transaction is answered with 200 all the same. A local error is no such thing: it
+    /// fails the whole transaction (500, nothing noted as received), and the sender sends it
+    /// again. Within bounds: see `failed_txns`.
     pub async fn handle_transaction(
         &self,
         origin: &ServerName,
@@ -136,7 +164,77 @@ impl Federation {
             return Ok(send_transaction_message::v1::Response::new(pdus));
         }
 
-        let mut results: BTreeMap<OwnedEventId, std::result::Result<(), String>> = BTreeMap::new();
+        let window = match self.config.local_failure_retry_secs {
+            0 => failed_txns::WINDOW,
+            secs => std::time::Duration::from_secs(u64::from(secs)),
+        };
+        let strict =
+            self.failed_transactions
+                .may_fail(origin, &txn_id, window, std::time::Instant::now());
+        let mut swallowed = None;
+        let results = match self
+            .take_in_transaction(origin, &req, strict, &mut swallowed)
+            .await
+        {
+            Ok(results) => results,
+            Err(failure) => {
+                let (attempts, since) =
+                    self.failed_transactions
+                        .failed(origin, &txn_id, std::time::Instant::now());
+                tracing::warn!(
+                    %origin, txn_id, attempts, since_secs = since.as_secs(), at = failure.what, error = failure.error,
+                    "an incoming transaction failed on a local error and is answered with an error, so that it is sent again"
+                );
+                return Err(Error::Service(asaroton_service::Error::matrix(
+                    ruma::api::error::ErrorKind::Unknown,
+                    http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "This server could not take the transaction in. Please send it again.",
+                )));
+            }
+        };
+        let earlier = self
+            .failed_transactions
+            .forget(origin, &txn_id, std::time::Instant::now());
+        match (swallowed, earlier) {
+            (Some(failure), Some((attempts, since))) => tracing::warn!(
+                %origin, txn_id, attempts, since_secs = since.as_secs(), at = failure.what, error = failure.error,
+                "an incoming transaction keeps failing on a local error; it is taken in without what fails, so that it holds up its sender no longer"
+            ),
+            (Some(failure), None) => tracing::warn!(
+                %origin, txn_id, at = failure.what, error = failure.error,
+                "an incoming transaction met a local error and is taken in without what failed: too many transactions are failing to count this one"
+            ),
+            (None, Some((attempts, since))) => tracing::info!(
+                %origin, txn_id, attempts, since_secs = since.as_secs(),
+                "an incoming transaction that failed on a local error was taken in when it came again"
+            ),
+            (None, None) => {}
+        }
+
+        let resp = send_transaction_message::v1::Response::new(results);
+        let _ = self
+            .services
+            .store
+            .store_received_transaction(
+                origin,
+                &txn_id,
+                &serde_json::to_value(&resp.pdus).unwrap_or(Value::Null),
+            )
+            .await;
+        Ok(resp)
+    }
+
+    /// Process the PDUs and EDUs of a transaction. `strict`: the first local error ends it
+    /// (and fails the transaction). Otherwise a local error is treated like any other, and
+    /// the first is kept in `swallowed`.
+    async fn take_in_transaction(
+        &self,
+        origin: &ServerName,
+        req: &send_transaction_message::v1::Request,
+        strict: bool,
+        swallowed: &mut Option<LocalFailure>,
+    ) -> std::result::Result<PduResults, LocalFailure> {
+        let mut results = PduResults::new();
         // Group PDUs by room, keeping order, so each room is processed under its lock.
         let mut by_room: BTreeMap<OwnedRoomId, Vec<CanonicalJsonObject>> = BTreeMap::new();
         let mut unparseable = 0usize;
@@ -192,6 +290,19 @@ impl Federation {
                         results.insert(event_id, Ok(()));
                     }
                     Err(e) => {
+                        if e.is_local() {
+                            let failure = LocalFailure {
+                                what: event_id_hint.as_ref().map_or_else(
+                                    || format!("a PDU in {room_id}"),
+                                    ToString::to_string,
+                                ),
+                                error: e.to_string(),
+                            };
+                            if strict {
+                                return Err(failure);
+                            }
+                            swallowed.get_or_insert(failure);
+                        }
                         if matches!(&e, Error::Rejected(why) if why == UNKNOWN_ROOM || why == NOT_IN_ROOM)
                         {
                             // Counted, and reported once an hour: a server that still has
@@ -211,33 +322,37 @@ impl Federation {
         }
 
         for edu in &req.edus {
+            let json = edu.json().get();
             // A NUL character cannot be stored in the JSON columns EDUs end up in; such an
             // EDU is dropped here rather than failing in the database (tracker issue 67).
-            if edu.json().get().contains("\\u0000") {
+            if json.contains("\\u0000") {
                 tracing::debug!(%origin, "ignoring an EDU with a NUL character");
                 continue;
             }
-            match edu.deserialize() {
-                Ok(edu) => {
-                    if let Err(e) = self.handle_edu(origin, edu).await {
-                        tracing::warn!(%origin, error = %e, "failed to process EDU");
-                    }
+            let edu = match edu.deserialize() {
+                Ok(edu) => edu,
+                Err(e) => {
+                    tracing::debug!(%origin, error = %e, "ignoring unknown EDU");
+                    continue;
                 }
-                Err(e) => tracing::debug!(%origin, error = %e, "ignoring unknown EDU"),
+            };
+            let kind = edu_type(&edu);
+            let done = self.handle_edu(origin, edu).await;
+            if let Err(e) = done {
+                if e.is_local() {
+                    let failure = LocalFailure {
+                        what: kind.to_owned(),
+                        error: e.to_string(),
+                    };
+                    if strict {
+                        return Err(failure);
+                    }
+                    swallowed.get_or_insert(failure);
+                }
+                tracing::warn!(%origin, edu_type = kind, error = %e, "failed to process EDU");
             }
         }
-
-        let resp = send_transaction_message::v1::Response::new(results);
-        let _ = self
-            .services
-            .store
-            .store_received_transaction(
-                origin,
-                &txn_id,
-                &serde_json::to_value(&resp.pdus).unwrap_or(Value::Null),
-            )
-            .await;
-        Ok(resp)
+        Ok(results)
     }
 
     fn note_event_for_foreign_room(&self, origin: &ServerName, room_id: &RoomId) {
@@ -459,13 +574,19 @@ impl Federation {
                     .collect(),
                 None => Vec::new(),
             };
+            // A key that could not be looked up here (the database did not answer) says
+            // nothing about the event: that error is passed on as it is.
             let set = self
                 .public_keys_for(&server, &key_ids, min_valid)
                 .await
                 .map_err(|e| {
-                    Error::Rejected(format!(
-                        "no keys to verify signature of {server} (via {origin}): {e}"
-                    ))
+                    if e.is_local() {
+                        e
+                    } else {
+                        Error::Rejected(format!(
+                            "no keys to verify signature of {server} (via {origin}): {e}"
+                        ))
+                    }
                 })?;
             keys.insert(server.to_string(), set);
         }
@@ -605,8 +726,12 @@ impl Federation {
                 .into_iter()
                 .collect();
             for prev in pdu.prev_events().iter().filter(|p| !have.contains(*p)) {
-                if let Err(e) = self.fetch_state_at(origin, &room_id, prev, rules).await {
-                    tracing::warn!(%prev, error = %e, "could not fetch state at missing prev event");
+                match self.fetch_state_at(origin, &room_id, prev, rules).await {
+                    Ok(_) => {}
+                    Err(e) if e.is_local() => return Err(e),
+                    Err(e) => {
+                        tracing::warn!(%prev, error = %e, "could not fetch state at missing prev event");
+                    }
                 }
             }
         }
@@ -1129,6 +1254,8 @@ impl Federation {
                         "{origin} gave an event of another room for {id}"
                     )));
                 }
+                // Not the origin's fault: it is not passed over next time.
+                Err(e) if e.is_local() => return Err(e),
                 Err(e) => {
                     self.auth_misses.insert(miss, std::time::Instant::now());
                     return Err(Error::Rejected(format!(
@@ -1147,7 +1274,9 @@ impl Federation {
             ))
             .await
             {
-                self.auth_misses.insert(miss, std::time::Instant::now());
+                if !e.is_local() {
+                    self.auth_misses.insert(miss, std::time::Instant::now());
+                }
                 return Err(e);
             }
             self.auth_misses.remove(&miss);
@@ -1314,6 +1443,11 @@ impl Federation {
     /// Fetch and process the prev events we lack. `get_missing_events` is asked repeatedly
     /// (each round walks back from what is still missing) up to a bound, then everything is
     /// processed oldest first without further prev-chasing, so deep gaps never recurse.
+    ///
+    /// A fetched event that cannot be had or is refused is left out; the pushed event is then
+    /// refused for want of its prev events. A local error (the database did not answer) is
+    /// passed on instead: it says nothing about either event, and the pushed one is to be
+    /// tried again rather than refused.
     async fn fetch_missing_prev_events(
         &self,
         origin: &ServerName,
@@ -1369,6 +1503,7 @@ impl Federation {
                         fetched.insert(p.event_id().to_owned(), p);
                     }
                     Ok(_) => {}
+                    Err(e) if e.is_local() => return Err(e),
                     Err(e) => left_out.note(&e),
                 }
             }
@@ -1403,10 +1538,17 @@ impl Federation {
             {
                 continue;
             }
-            if let Err(e) =
-                Box::pin(self.process_pdu_inner(origin, p.clone(), rules, false, false, None)).await
+            match Box::pin(self.process_pdu_inner(origin, p.clone(), rules, false, false, None))
+                .await
             {
-                tracing::warn!(event_id = %p.event_id(), error = %e, "processing fetched event failed");
+                Ok(_) => {}
+                Err(e) if e.is_local() => {
+                    tracing::debug!(event_id = %p.event_id(), error = %e, "processing a fetched event failed on a local error");
+                    return Err(e);
+                }
+                Err(e) => {
+                    tracing::warn!(event_id = %p.event_id(), error = %e, "processing fetched event failed");
+                }
             }
         }
         Ok(())
@@ -1523,6 +1665,8 @@ impl Federation {
         for id in all.iter().filter(|i| !have.contains(*i)) {
             match self.fetch_event(origin, id, rules).await {
                 Ok(p) => fetched.push(p),
+                // Without it the state would be wrong, and kept so in `state_at_cache`.
+                Err(e) if e.is_local() => return Err(e),
                 Err(e) => tracing::warn!(%id, error = %e, "could not fetch state event"),
             }
         }
@@ -1838,7 +1982,7 @@ impl Federation {
                         }
                         for event_id in data.event_ids {
                             let ts = data.data.ts.map_or(0, |t| u64::from(t.0));
-                            let stored = services
+                            let at = services
                                 .store
                                 .set_receipt(asaroton_store::Receipt {
                                     room_id: room_id.clone(),
@@ -1858,10 +2002,8 @@ impl Federation {
                                     data: serde_json::json!({ "ts": ts }),
                                     stream_id: 0,
                                 })
-                                .await;
-                            if let Ok(at) = stored {
-                                newest = newest.max(at);
-                            }
+                                .await?;
+                            newest = newest.max(at);
                         }
                     }
                     services.wake_when_reportable(

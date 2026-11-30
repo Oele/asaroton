@@ -33,6 +33,10 @@ bind = "0.0.0.0:8448"
 # An event that cannot be checked because an event it depends on cannot be obtained is set
 # aside and tried again: first after this many seconds, then after ever longer waits.
 # unchecked_event_retry_secs = 120
+# A transaction from another server that fails on a fault of this server (the database did not
+# answer in time) is answered with an error, so that it is sent again. Once it has failed three
+# times, the first time at least this many seconds ago, it is taken in without what fails.
+# local_failure_retry_secs = 600
 
 [registration]
 enabled = false

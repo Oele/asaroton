@@ -36,6 +36,31 @@ pub enum Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+impl Error {
+    /// Whether this is a failure of this server rather than anything about what another
+    /// server sent or did: the database (a pool that timed out, a write that did not finish,
+    /// data it could not read back) or an internal error. Trying again later may well
+    /// succeed, so an incoming transaction that meets one is answered with an error and sent
+    /// again (tracker issue 114).
+    ///
+    /// Not local: an event that is refused (`Rejected`, failed signatures, a malformed
+    /// event), a request that is not allowed, and whatever another server answered or failed
+    /// to answer. Nor the store's two definite answers, "not found" and "already exists".
+    pub fn is_local(&self) -> bool {
+        fn store(e: &asaroton_store::Error) -> bool {
+            !matches!(
+                e,
+                asaroton_store::Error::NotFound(_) | asaroton_store::Error::AlreadyExists(_)
+            )
+        }
+        match self {
+            Error::Store(e) | Error::Service(asaroton_service::Error::Store(e)) => store(e),
+            Error::Service(asaroton_service::Error::Internal(_)) => true,
+            _ => false,
+        }
+    }
+}
+
 /// An errcode outside the `M_` namespace in a remote error body, kept verbatim for the client.
 fn custom_errcode(body: &str) -> Option<String> {
     let code = serde_json::from_str::<serde_json::Value>(body)
@@ -132,6 +157,50 @@ impl From<Error> for asaroton_service::Error {
                 http::StatusCode::BAD_GATEWAY,
                 m,
             ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ruma::server_name;
+
+    use super::Error;
+
+    #[test]
+    fn local_errors_are_this_servers_failures() {
+        use asaroton_store::Error as Store;
+        // What the pool says when no connection became free in time.
+        let pool_timeout = || Store::Database(sqlx::Error::PoolTimedOut);
+        let local = [
+            Error::Store(pool_timeout()),
+            Error::Store(Store::Interrupted("cancelled".into())),
+            Error::Store(Store::Corrupt("bad row".into())),
+            Error::Service(asaroton_service::Error::Store(pool_timeout())),
+            Error::Service(asaroton_service::Error::internal("oops")),
+        ];
+        for e in &local {
+            assert!(e.is_local(), "{e}");
+        }
+        let refused = [
+            Error::Rejected("event failed authorization: no".into()),
+            Error::Rejected("Your server isn't divulging details about prev_events".into()),
+            Error::Unauthorized("bad signature".into()),
+            Error::Protocol("wrong event".into()),
+            Error::NoKeys(server_name!("remote.example").to_owned()),
+            Error::Transport(server_name!("remote.example").to_owned(), "down".into()),
+            Error::RemoteError {
+                server: server_name!("remote.example").to_owned(),
+                status: http::StatusCode::INTERNAL_SERVER_ERROR,
+                body: String::new(),
+            },
+            Error::Store(Store::NotFound("device")),
+            Error::Store(Store::AlreadyExists("alias")),
+            Error::Service(asaroton_service::Error::forbidden("no")),
+            Error::Json(serde_json::from_str::<u8>("x").unwrap_err()),
+        ];
+        for e in &refused {
+            assert!(!e.is_local(), "{e}");
         }
     }
 }

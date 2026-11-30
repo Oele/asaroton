@@ -15,6 +15,7 @@ pub mod backfill;
 pub mod client;
 pub mod discovery;
 mod error;
+mod failed_txns;
 pub mod hooks;
 mod housekeeping;
 pub mod inbound;
@@ -52,6 +53,10 @@ pub struct FederationConfig {
     /// Seconds before an event that could not be checked for want of its auth events is tried
     /// again for the first time (the waits double from there). Zero selects the default.
     pub unchecked_event_retry_secs: u32,
+    /// Seconds for which an incoming transaction that fails on a local error is answered with
+    /// an error at least (with three failed attempts at least), so that its sender sends it
+    /// again; after that it is taken in without what fails. Zero selects the default.
+    pub local_failure_retry_secs: u32,
 }
 
 /// Say so when an auth chain we are about to hand to another server is not complete: events
@@ -104,6 +109,9 @@ pub struct Federation {
     key_misses: dashmap::DashMap<(ruma::OwnedServerName, String), std::time::Instant>,
     /// Policy servers that could not be reached, and when (see `policy`).
     policy_down: dashmap::DashMap<ruma::OwnedServerName, std::time::Instant>,
+    /// Incoming transactions answered with an error because of a local error (see
+    /// `failed_txns`).
+    failed_transactions: failed_txns::FailedTransactions,
     /// Rooms of version 1 whose state was resolved by approximation since the start: each
     /// is reported once (see `resolve_states`).
     approximated_rooms: dashmap::DashSet<ruma::OwnedRoomId>,
@@ -160,6 +168,7 @@ impl Federation {
             key_misses: dashmap::DashMap::new(),
             policy_down: dashmap::DashMap::new(),
             approximated_rooms: dashmap::DashSet::new(),
+            failed_transactions: failed_txns::FailedTransactions::default(),
             weak_self: std::sync::OnceLock::new(),
         });
         let _ = fed.weak_self.set(Arc::downgrade(&fed));
@@ -187,6 +196,9 @@ impl Federation {
                 cache_owner
                     .policy_down
                     .retain(|_, at| at.elapsed() < std::time::Duration::from_mins(5));
+                cache_owner
+                    .failed_transactions
+                    .prune(std::time::Instant::now());
             }
         });
         Ok(fed)

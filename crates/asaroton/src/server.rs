@@ -328,6 +328,10 @@ fn federation_config(config: &Config) -> FederationConfig {
             .federation
             .unchecked_event_retry_secs
             .unwrap_or_default(),
+        local_failure_retry_secs: config
+            .federation
+            .local_failure_retry_secs
+            .unwrap_or_default(),
     }
 }
 
