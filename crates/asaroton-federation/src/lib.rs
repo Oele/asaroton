@@ -16,6 +16,7 @@ pub mod client;
 pub mod discovery;
 mod error;
 mod failed_txns;
+mod faults;
 pub mod hooks;
 mod housekeeping;
 pub mod inbound;
@@ -172,6 +173,7 @@ impl Federation {
             weak_self: std::sync::OnceLock::new(),
         });
         let _ = fed.weak_self.set(Arc::downgrade(&fed));
+        faults::announce();
         sender::start(Arc::clone(&fed));
         housekeeping::start(Arc::clone(&fed.services));
         recheck::start(&fed);

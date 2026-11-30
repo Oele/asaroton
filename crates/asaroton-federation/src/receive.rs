@@ -337,7 +337,10 @@ impl Federation {
                 }
             };
             let kind = edu_type(&edu);
-            let done = self.handle_edu(origin, edu).await;
+            let done = match crate::faults::injected(json, json) {
+                Some(e) => Err(e),
+                None => self.handle_edu(origin, edu).await,
+            };
             if let Err(e) = done {
                 if e.is_local() {
                     let failure = LocalFailure {
@@ -676,6 +679,9 @@ impl Federation {
     ) -> Result<Outcome> {
         let services = &self.services;
         let room_id = pdu.room_id().to_owned();
+        if let Some(e) = crate::faults::injected(pdu.event_id().as_str(), pdu.content().get()) {
+            return Err(e);
+        }
 
         // Oversized fields: rejected outright, before anything is fetched on its behalf.
         if let Err(e) = auth::check_size_limits(&pdu) {
