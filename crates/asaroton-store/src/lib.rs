@@ -913,6 +913,22 @@ pub trait E2eeStore: Send + Sync {
         event_type: &str,
         content: &serde_json::Value,
     ) -> Result<i64>;
+    /// Takes in the messages of an `m.direct_to_device` EDU that `origin` sent, each as
+    /// `(recipient, device, content)`: all of them or, on an error, none. A `message_id` that
+    /// `origin` used before (and that is not pruned yet) is not taken in again: then nothing
+    /// is written and the answer is `None`. Otherwise it is the position of the newest
+    /// message written.
+    async fn add_remote_to_device_messages(
+        &self,
+        origin: &ServerName,
+        message_id: &str,
+        sender: &UserId,
+        event_type: &str,
+        messages: Vec<(OwnedUserId, OwnedDeviceId, serde_json::Value)>,
+    ) -> Result<Option<i64>>;
+    /// Forget the message IDs of to-device messages from other servers that were taken in
+    /// before `before`. Returns the number of rows deleted.
+    async fn prune_received_to_device(&self, before: Ts) -> Result<u64>;
     async fn to_device_messages(
         &self,
         user_id: &UserId,

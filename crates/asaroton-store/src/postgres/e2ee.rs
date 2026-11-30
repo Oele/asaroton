@@ -1,10 +1,12 @@
 use async_trait::async_trait;
-use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
+use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, ServerName, UserId};
 use sqlx::Row;
 
 use super::PostgresStore;
 use crate::SyncStream as Stream;
-use crate::{E2eeStore, Error, OneTimeKeyRow, Pusher, Result, ToDeviceMessage, now_ts, parse_ids};
+use crate::{
+    E2eeStore, Error, OneTimeKeyRow, Pusher, Result, ToDeviceMessage, Ts, now_ts, parse_ids,
+};
 
 #[async_trait]
 impl E2eeStore for PostgresStore {
@@ -419,6 +421,81 @@ impl E2eeStore for PostgresStore {
             })
             .await?;
         Ok(position.unwrap_or_default())
+    }
+
+    async fn add_remote_to_device_messages(
+        &self,
+        origin: &ServerName,
+        message_id: &str,
+        sender: &UserId,
+        event_type: &str,
+        messages: Vec<(OwnedUserId, OwnedDeviceId, serde_json::Value)>,
+    ) -> Result<Option<i64>> {
+        let (origin, message_id, sender, event_type) = (
+            origin.to_string(),
+            message_id.to_owned(),
+            sender.to_string(),
+            event_type.to_owned(),
+        );
+        let mut users = Vec::with_capacity(messages.len());
+        let mut devices = Vec::with_capacity(messages.len());
+        let mut contents = Vec::with_capacity(messages.len());
+        for (user, device, content) in messages {
+            users.push(user.to_string());
+            devices.push(device.to_string());
+            contents.push(content);
+        }
+        self.write_to_stream(Stream::ToDevice, move |conn| {
+            Box::pin(async move {
+                // The note of the message ID and the messages in one transaction: a message
+                // that is noted as taken in is there, and one that is not noted is not.
+                let mut tx = sqlx::Connection::begin(conn).await?;
+                let now = now_ts();
+                let fresh = sqlx::query(
+                    "INSERT INTO federation_received_to_device (origin, message_id, received_ts)
+                     VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                )
+                .bind(origin)
+                .bind(message_id)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+                    == 1;
+                if !fresh {
+                    tx.rollback().await?;
+                    return Ok(None);
+                }
+                let newest: Option<i64> = sqlx::query_scalar(
+                    "WITH written AS (
+                         INSERT INTO to_device_messages (stream_id, user_id, device_id, sender, event_type, content, created_ts)
+                         SELECT nextval('to_device_seq'), u, d, $3, $4, c, $5
+                         FROM UNNEST($1::text[], $2::text[], $6::jsonb[]) AS m(u, d, c)
+                         RETURNING stream_id)
+                     SELECT MAX(stream_id) FROM written",
+                )
+                .bind(users)
+                .bind(devices)
+                .bind(sender)
+                .bind(event_type)
+                .bind(now)
+                .bind(contents)
+                .fetch_one(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                // A message without recipients here is noted all the same, at position 0.
+                Ok(Some(newest.unwrap_or_default()))
+            })
+        })
+        .await
+    }
+
+    async fn prune_received_to_device(&self, before: Ts) -> Result<u64> {
+        let done = sqlx::query("DELETE FROM federation_received_to_device WHERE received_ts < $1")
+            .bind(before)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected())
     }
 
     async fn to_device_messages(

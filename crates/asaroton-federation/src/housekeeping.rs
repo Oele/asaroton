@@ -6,7 +6,9 @@ use asaroton_service::Services;
 use asaroton_store::now_ts;
 
 /// How long the stored answer to an inbound transaction is kept. It only serves to answer a
-/// retransmission, and those come within minutes.
+/// retransmission, and those come within minutes. The message IDs of to-device messages from
+/// other servers are kept as long: they serve to recognise a message in a transaction that is
+/// sent again after an attempt that failed here (tracker issue 114).
 const RECEIVED_TRANSACTION_AGE: Duration = Duration::from_hours(24);
 /// A destination failing for this long has its queue thinned out.
 const DEAD_AFTER: Duration = Duration::from_hours(7 * 24);
@@ -34,6 +36,15 @@ async fn run(services: &Services) {
         Ok(0) => {}
         Ok(rows) => tracing::info!(rows, "forgot old inbound transactions"),
         Err(e) => tracing::error!(error = %e, "pruning inbound transactions failed"),
+    }
+    match services
+        .store
+        .prune_received_to_device(now - millis(RECEIVED_TRANSACTION_AGE))
+        .await
+    {
+        Ok(0) => {}
+        Ok(rows) => tracing::debug!(rows, "forgot the IDs of old inbound to-device messages"),
+        Err(e) => tracing::error!(error = %e, "pruning inbound to-device message IDs failed"),
     }
     match services
         .store

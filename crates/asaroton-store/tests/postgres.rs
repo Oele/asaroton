@@ -954,6 +954,112 @@ async fn queued_presence_and_typing_edus_are_replaced(pool: PgPool) {
     );
 }
 
+/// A to-device message from another server is taken in once per message ID (a transaction that
+/// failed comes again, tracker issue 114), and all of it or none of it.
+#[sqlx::test(migrations = "./migrations")]
+async fn remote_to_device_messages_are_taken_in_once(pool: PgPool) {
+    use asaroton_store::E2eeStore;
+
+    let store = PostgresStore::from_pool(pool.clone());
+    let origin = server_name!("remote.example");
+    let sender = user_id!("@bob:remote.example");
+    let alice = user_id!("@alice:local.test").to_owned();
+    let (a, b) = (device_id!("A").to_owned(), device_id!("B").to_owned());
+    let message = |n: u32| {
+        vec![
+            (alice.clone(), a.clone(), json!({"n": n})),
+            (alice.clone(), b.clone(), json!({"n": n})),
+        ]
+    };
+    let ns = |device| {
+        let store = store.clone();
+        let alice = alice.clone();
+        async move {
+            store
+                .to_device_messages(&alice, device, 0, i64::MAX, 100)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|m| m.content["n"].as_u64().unwrap())
+                .collect::<Vec<_>>()
+        }
+    };
+
+    let at = store
+        .add_remote_to_device_messages(origin, "m1", sender, "m.test", message(1))
+        .await
+        .unwrap();
+    assert!(at.is_some_and(|at| at > 0));
+    assert_eq!(
+        store
+            .add_remote_to_device_messages(origin, "m1", sender, "m.test", message(1))
+            .await
+            .unwrap(),
+        None,
+        "the same message ID again is not taken in"
+    );
+    // Another server's IDs are its own.
+    let later = store
+        .add_remote_to_device_messages(
+            server_name!("other.example"),
+            "m1",
+            sender,
+            "m.test",
+            message(2),
+        )
+        .await
+        .unwrap();
+    assert!(later > at);
+    assert_eq!(ns(&a).await, [1, 2]);
+    assert_eq!(ns(&b).await, [1, 2]);
+
+    // A message that cannot be stored in part is not stored at all, and its ID stays free:
+    // PostgreSQL takes no NUL character in JSON.
+    let mut broken = message(3);
+    broken[1].2 = json!({"n": 3, "bad": "\u{0}"});
+    assert!(
+        store
+            .add_remote_to_device_messages(origin, "m3", sender, "m.test", broken)
+            .await
+            .is_err()
+    );
+    assert_eq!(ns(&a).await, [1, 2], "nothing of it is there");
+    assert!(
+        store
+            .add_remote_to_device_messages(origin, "m3", sender, "m.test", message(3))
+            .await
+            .unwrap()
+            .is_some(),
+        "taken in when it comes again"
+    );
+    assert_eq!(ns(&b).await, [1, 2, 3]);
+
+    // Housekeeping forgets the IDs after a while.
+    let now = now_ts();
+    sqlx::query(
+        "UPDATE federation_received_to_device SET received_ts = $1 WHERE message_id = 'm1'",
+    )
+    .bind(now - 2 * 24 * 3600 * 1000)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        store
+            .prune_received_to_device(now - 24 * 3600 * 1000)
+            .await
+            .unwrap(),
+        2
+    );
+    assert!(
+        store
+            .add_remote_to_device_messages(origin, "m3", sender, "m.test", message(3))
+            .await
+            .unwrap()
+            .is_none(),
+        "a newer one is still known"
+    );
+}
+
 /// Housekeeping: old inbound transactions go, and a destination that has been failing for a
 /// long time keeps only the newest event per room.
 #[sqlx::test(migrations = "./migrations")]

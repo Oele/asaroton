@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use asaroton_store::OneTimeKeyRow;
-use ruma::{DeviceId, OwnedDeviceId, OwnedServerName, OwnedUserId, UserId};
+use ruma::{DeviceId, OwnedDeviceId, OwnedServerName, OwnedUserId, ServerName, UserId};
 use serde_json::{Value, json};
 
 use crate::{Error, Notification, Result, Services};
@@ -522,6 +522,67 @@ impl Services {
             );
         }
         Ok(())
+    }
+
+    /// Takes in a to-device message that another server sent (`m.direct_to_device`) for
+    /// users of this server: `messages` by recipient, then by device ID or `*` for all of
+    /// the recipient's devices. A message ID that `origin` used before is not taken in again
+    /// (the server-server API has it "used for idempotence"): a server sends a transaction
+    /// again until it is answered with 200, also when the first attempt took the message in
+    /// (tracker issue 114). Returns whether the message was new.
+    pub async fn receive_remote_to_device(
+        &self,
+        origin: &ServerName,
+        message_id: &str,
+        sender: &UserId,
+        event_type: &str,
+        messages: &BTreeMap<OwnedUserId, BTreeMap<String, Value>>,
+    ) -> Result<bool> {
+        let mut rows = Vec::new();
+        let mut recipients = Vec::new();
+        for (user, per_device) in messages {
+            if !self.is_local(user) {
+                continue;
+            }
+            for (device, content) in per_device {
+                let targets: Vec<OwnedDeviceId> = if device == "*" {
+                    self.store
+                        .list_devices(user)
+                        .await?
+                        .into_iter()
+                        .map(|d| d.device_id)
+                        .collect()
+                } else {
+                    vec![OwnedDeviceId::from(device.as_str())]
+                };
+                for d in targets {
+                    rows.push((user.clone(), d, content.clone()));
+                }
+            }
+            recipients.push(user.clone());
+        }
+        if rows.is_empty() {
+            // Nothing to take in, and so nothing to take in twice.
+            return Ok(true);
+        }
+        let Some(newest) = self
+            .store
+            .add_remote_to_device_messages(origin, message_id, sender, event_type, rows)
+            .await?
+        else {
+            return Ok(false);
+        };
+        if !recipients.is_empty() {
+            self.wake_when_reportable(
+                asaroton_store::SyncStream::ToDevice,
+                newest,
+                recipients
+                    .into_iter()
+                    .map(|user_id| Notification::User { user_id })
+                    .collect(),
+            );
+        }
+        Ok(true)
     }
 }
 

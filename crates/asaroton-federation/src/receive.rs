@@ -1964,9 +1964,20 @@ impl Federation {
                     }
                     messages.insert(user, m);
                 }
-                services
-                    .send_to_device(&d.sender, &d.ev_type.to_string(), &messages)
+                // Once per message ID: a transaction that failed on a local error comes
+                // again, also when its to-device messages were taken in the first time.
+                let new = services
+                    .receive_remote_to_device(
+                        origin,
+                        d.message_id.as_str(),
+                        &d.sender,
+                        &d.ev_type.to_string(),
+                        &messages,
+                    )
                     .await?;
+                if !new {
+                    tracing::debug!(%origin, message_id = %d.message_id, "a to-device message that was taken in before is not taken in again");
+                }
             }
             _ => {}
         }
