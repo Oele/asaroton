@@ -448,6 +448,19 @@ impl Services {
                 http::StatusCode::BAD_REQUEST,
                 "You must leave the room before forgetting it.",
             )),
+            // A pending invite or knock is not a room left (the spec's 400: "The user has not
+            // left the room"); forgetting it would hide it from every client while it stays
+            // open for the other side (tracker #116).
+            Some(m) if m.membership == MembershipState::Invite => Err(Error::matrix(
+                ruma::api::error::ErrorKind::Unknown,
+                http::StatusCode::BAD_REQUEST,
+                "Reject the invite before forgetting the room.",
+            )),
+            Some(m) if m.membership == MembershipState::Knock => Err(Error::matrix(
+                ruma::api::error::ErrorKind::Unknown,
+                http::StatusCode::BAD_REQUEST,
+                "Withdraw the knock before forgetting the room.",
+            )),
             Some(_) => {
                 self.store.set_forgotten(room_id, user, true).await?;
                 Ok(())
