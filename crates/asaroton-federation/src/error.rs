@@ -37,25 +37,21 @@ pub enum Error {
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 impl Error {
-    /// Whether this is a failure of this server rather than anything about what another
-    /// server sent or did: the database (a pool that timed out, a write that did not finish,
-    /// data it could not read back) or an internal error. Trying again later may well
-    /// succeed, so an incoming transaction that meets one is answered with an error and sent
-    /// again (tracker issue 114).
+    /// Whether this is a passing failure of this server, which trying again later may well
+    /// get past: the database pool timed out or closed, the connection or the disk failed, a
+    /// write did not finish, or Postgres answered with a transient condition (connection
+    /// lost, serialization failure or deadlock, out of resources, shutting down, a lock not
+    /// available, a system error). An incoming transaction that meets one is answered with an
+    /// error and sent again (tracker issue 114).
     ///
     /// Not local: an event that is refused (`Rejected`, failed signatures, a malformed
-    /// event), a request that is not allowed, and whatever another server answered or failed
-    /// to answer. Nor the store's two definite answers, "not found" and "already exists".
+    /// event), a request that is not allowed, whatever another server answered or failed to
+    /// answer, and this server's *permanent* faults (a data or constraint error, a corrupt
+    /// row, an internal error): those would fail again on every retry and hold up the sender
+    /// for nothing, so the event fails as before.
     pub fn is_local(&self) -> bool {
-        fn store(e: &asaroton_store::Error) -> bool {
-            !matches!(
-                e,
-                asaroton_store::Error::NotFound(_) | asaroton_store::Error::AlreadyExists(_)
-            )
-        }
         match self {
-            Error::Store(e) | Error::Service(asaroton_service::Error::Store(e)) => store(e),
-            Error::Service(asaroton_service::Error::Internal(_)) => true,
+            Error::Store(e) | Error::Service(asaroton_service::Error::Store(e)) => e.is_transient(),
             _ => false,
         }
     }
@@ -174,10 +170,9 @@ mod tests {
         let pool_timeout = || Store::Database(sqlx::Error::PoolTimedOut);
         let local = [
             Error::Store(pool_timeout()),
+            Error::Store(Store::Database(sqlx::Error::PoolClosed)),
             Error::Store(Store::Interrupted("cancelled".into())),
-            Error::Store(Store::Corrupt("bad row".into())),
             Error::Service(asaroton_service::Error::Store(pool_timeout())),
-            Error::Service(asaroton_service::Error::internal("oops")),
         ];
         for e in &local {
             assert!(e.is_local(), "{e}");
@@ -198,6 +193,10 @@ mod tests {
             Error::Store(Store::AlreadyExists("alias")),
             Error::Service(asaroton_service::Error::forbidden("no")),
             Error::Json(serde_json::from_str::<u8>("x").unwrap_err()),
+            // Permanent faults of this server: they would fail on every retry.
+            Error::Store(Store::Corrupt("bad row".into())),
+            Error::Store(Store::Database(sqlx::Error::RowNotFound)),
+            Error::Service(asaroton_service::Error::internal("oops")),
         ];
         for e in &refused {
             assert!(!e.is_local(), "{e}");

@@ -36,6 +36,61 @@ pub enum Error {
     AlreadyExists(&'static str),
 }
 
+impl Error {
+    /// Whether this is a passing failure that trying again later may well get past: the pool
+    /// timed out or closed, the connection or the disk failed, a write did not finish, or
+    /// Postgres answered with a transient condition. Data and constraint errors, corrupt rows
+    /// and "not found" are not: they would fail the same way every time.
+    #[must_use]
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Error::Database(db) => match db {
+                sqlx::Error::PoolTimedOut
+                | sqlx::Error::PoolClosed
+                | sqlx::Error::Io(_)
+                | sqlx::Error::Tls(_)
+                | sqlx::Error::WorkerCrashed => true,
+                sqlx::Error::Database(d) => d.code().is_some_and(|c| transient_sqlstate(&c)),
+                _ => false,
+            },
+            Error::Interrupted(_) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Whether a Postgres SQLSTATE is a passing condition worth a retry: class 08 connection
+/// exception, 53 insufficient resources, 58 system error; 40001 serialization failure, 40P01
+/// deadlock, 55P03 lock not available, 57P01-57P05 shutdown, cannot connect now, idle timeout.
+fn transient_sqlstate(code: &str) -> bool {
+    code.starts_with("08")
+        || code.starts_with("53")
+        || code.starts_with("58")
+        || matches!(code, "40001" | "40P01" | "55P03")
+        || code.starts_with("57P")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, transient_sqlstate};
+
+    #[test]
+    fn transient_postgres_conditions_and_pool_failures_are_transient() {
+        for code in [
+            "08006", "40001", "40P01", "53300", "55P03", "57P01", "58030",
+        ] {
+            assert!(transient_sqlstate(code), "{code}");
+        }
+        for code in ["22P05", "23505", "42P01", "XX000"] {
+            assert!(!transient_sqlstate(code), "{code}");
+        }
+        assert!(Error::Database(sqlx::Error::PoolTimedOut).is_transient());
+        assert!(Error::Interrupted("cancelled".into()).is_transient());
+        assert!(!Error::Corrupt("bad row".into()).is_transient());
+        assert!(!Error::Database(sqlx::Error::RowNotFound).is_transient());
+    }
+}
+
 /// Result alias for the storage layer.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
