@@ -39,7 +39,9 @@ proxy; asaroton answers them with an error when delegation is on. Clients discov
 - `rate_limiting`: token buckets per client address (logins, registration) and per access
   token (sends, joins, invites), returning `M_LIMIT_EXCEEDED` with `retry_after_ms`.
 - `retention`: a periodic job purges non-state events older than a room's
-  `m.room.retention` `max_lifetime` (or the configured default).
+  `m.room.retention` `max_lifetime` (or the configured default). A room's own lifetime is
+  clamped into `allowed_lifetime_min_ms` (default one day; `0` turns it off) and
+  `allowed_lifetime_max_ms` (none by default), as MSC1763 describes.
 - Logs go to standard output; `RUST_LOG` selects the level (`info` by default,
   `asaroton_federation=debug` is useful when debugging federation).
 - Outbound federation: events and to-device messages are sent as soon as they are queued.

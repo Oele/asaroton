@@ -86,10 +86,8 @@ impl Services {
 
     /// One pass of message retention: rooms with an `m.room.retention` policy lose events
     /// older than its `max_lifetime`.
-    pub async fn apply_retention_policies(
-        &self,
-        default_max_lifetime_ms: Option<i64>,
-    ) -> Result<u64> {
+    pub async fn apply_retention_policies(&self, policy: &RetentionPolicy) -> Result<u64> {
+        let default_max_lifetime_ms = policy.default_max_lifetime_ms;
         let mut total = 0;
         let mut rooms: Vec<OwnedRoomId> =
             self.store.rooms_with_state_type("m.room.retention").await?;
@@ -104,13 +102,19 @@ impl Services {
         }
         let now = asaroton_store::now_ts();
         for room_id in rooms {
-            let policy = self
+            let room_policy = self
                 .state_content(&room_id, &StateEventType::from("m.room.retention"), "")
                 .await?;
-            let max_lifetime = policy
+            // A room's own lifetime is clamped into the server's allowed range (MSC1763):
+            // anyone who may set `m.room.retention` on any server in the room would otherwise
+            // purge our copy of its history at will (tracker #117). The server's own default is
+            // the operator's choice and used as it is.
+            let max_lifetime = room_policy
                 .as_ref()
                 .and_then(|p| p.get("max_lifetime"))
                 .and_then(Value::as_i64)
+                .filter(|l| *l > 0)
+                .map(|l| policy.clamp_room_lifetime(l))
                 .or(default_max_lifetime_ms);
             let Some(max_lifetime) = max_lifetime.filter(|l| *l > 0) else {
                 continue;
@@ -127,23 +131,68 @@ impl Services {
     }
 }
 
+/// What the retention job applies: the server's default lifetime for rooms without a policy,
+/// and the range a room's own `max_lifetime` is clamped into (MSC1763's
+/// `allowed_lifetime_min`/`max`).
+#[derive(Clone, Debug, Default)]
+pub struct RetentionPolicy {
+    pub default_max_lifetime_ms: Option<i64>,
+    pub allowed_lifetime_min_ms: Option<i64>,
+    pub allowed_lifetime_max_ms: Option<i64>,
+}
+
+impl RetentionPolicy {
+    /// A room policy's `max_lifetime` within the allowed range.
+    #[must_use]
+    pub fn clamp_room_lifetime(&self, lifetime_ms: i64) -> i64 {
+        let mut l = lifetime_ms;
+        if let Some(min) = self.allowed_lifetime_min_ms {
+            l = l.max(min);
+        }
+        if let Some(max) = self.allowed_lifetime_max_ms {
+            l = l.min(max);
+        }
+        l
+    }
+}
+
 /// Run retention periodically.
 pub fn start_retention(
     services: std::sync::Arc<Services>,
     interval: Duration,
-    default_max_lifetime_ms: Option<i64>,
+    policy: RetentionPolicy,
 ) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(interval).await;
-            match services
-                .apply_retention_policies(default_max_lifetime_ms)
-                .await
-            {
+            match services.apply_retention_policies(&policy).await {
                 Ok(0) => {}
                 Ok(n) => tracing::info!(events = n, "retention purged old events"),
                 Err(e) => tracing::warn!(error = %e, "retention pass failed"),
             }
         }
     });
+}
+
+#[cfg(test)]
+mod retention_tests {
+    use super::RetentionPolicy;
+
+    #[test]
+    fn a_rooms_lifetime_is_clamped_into_the_allowed_range() {
+        const DAY: i64 = 86_400_000;
+        let p = RetentionPolicy {
+            default_max_lifetime_ms: None,
+            allowed_lifetime_min_ms: Some(DAY),
+            allowed_lifetime_max_ms: Some(30 * DAY),
+        };
+        assert_eq!(p.clamp_room_lifetime(1), DAY, "1 ms becomes a day");
+        assert_eq!(p.clamp_room_lifetime(7 * DAY), 7 * DAY);
+        assert_eq!(p.clamp_room_lifetime(365 * DAY), 30 * DAY);
+        assert_eq!(
+            RetentionPolicy::default().clamp_room_lifetime(5),
+            5,
+            "no bounds, as set"
+        );
+    }
 }

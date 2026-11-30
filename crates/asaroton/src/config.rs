@@ -700,10 +700,22 @@ pub struct RetentionConfig {
     pub interval_secs: u64,
     /// Lifetime applied to rooms without a policy, in milliseconds.
     pub default_max_lifetime_ms: Option<i64>,
+    /// The shortest `max_lifetime` a room's own `m.room.retention` may set, in milliseconds
+    /// (MSC1763 `allowed_lifetime_min`). Default one day: a room setting 1 ms would otherwise
+    /// purge our copy of its history on the next pass. `0` turns the bound off.
+    #[serde(default = "default_allowed_lifetime_min_ms")]
+    pub allowed_lifetime_min_ms: i64,
+    /// The longest `max_lifetime` a room may set (MSC1763 `allowed_lifetime_max`); none by
+    /// default.
+    pub allowed_lifetime_max_ms: Option<i64>,
 }
 
 fn default_retention_interval_secs() -> u64 {
     3600
+}
+
+fn default_allowed_lifetime_min_ms() -> i64 {
+    86_400_000
 }
 
 /// How `/search` matches text. `word` is PostgreSQL full-text search on English lexemes;

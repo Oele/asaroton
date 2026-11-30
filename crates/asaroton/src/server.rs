@@ -396,7 +396,12 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         asaroton_service::admin::start_retention(
             Arc::clone(&services),
             std::time::Duration::from_secs(config.retention.interval_secs.max(60)),
-            config.retention.default_max_lifetime_ms,
+            asaroton_service::admin::RetentionPolicy {
+                default_max_lifetime_ms: config.retention.default_max_lifetime_ms,
+                allowed_lifetime_min_ms: Some(config.retention.allowed_lifetime_min_ms)
+                    .filter(|m| *m > 0),
+                allowed_lifetime_max_ms: config.retention.allowed_lifetime_max_ms,
+            },
         );
     }
     // Configured admins get the flag (they must have registered already).
