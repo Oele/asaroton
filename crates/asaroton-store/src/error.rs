@@ -70,7 +70,6 @@ fn transient_sqlstate(code: &str) -> bool {
         || code.starts_with("57P")
 }
 
-
 /// Result alias for the storage layer.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
