@@ -70,6 +70,20 @@ fn transient_sqlstate(code: &str) -> bool {
         || code.starts_with("57P")
 }
 
+
+/// Result alias for the storage layer.
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+impl Error {
+    /// Whether the underlying error is a unique-constraint violation.
+    pub fn is_unique_violation(&self) -> bool {
+        match self {
+            Self::Database(sqlx::Error::Database(db)) => db.is_unique_violation(),
+            _ => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Error, transient_sqlstate};
@@ -88,18 +102,5 @@ mod tests {
         assert!(Error::Interrupted("cancelled".into()).is_transient());
         assert!(!Error::Corrupt("bad row".into()).is_transient());
         assert!(!Error::Database(sqlx::Error::RowNotFound).is_transient());
-    }
-}
-
-/// Result alias for the storage layer.
-pub type Result<T, E = Error> = std::result::Result<T, E>;
-
-impl Error {
-    /// Whether the underlying error is a unique-constraint violation.
-    pub fn is_unique_violation(&self) -> bool {
-        match self {
-            Self::Database(sqlx::Error::Database(db)) => db.is_unique_violation(),
-            _ => false,
-        }
     }
 }
