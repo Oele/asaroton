@@ -29,7 +29,6 @@ serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
 toml.workspace = true
-chrono.workspace = true
 clap.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true

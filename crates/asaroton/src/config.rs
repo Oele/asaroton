@@ -322,24 +322,66 @@ fn datetime_ms(dt: &toml::value::Datetime) -> Option<i64> {
     let (Some(date), Some(time), Some(offset)) = (dt.date, dt.time, dt.offset) else {
         return None;
     };
-    let utc = chrono::NaiveDate::from_ymd_opt(
-        i32::from(date.year),
-        u32::from(date.month),
-        u32::from(date.day),
-    )?
-    .and_hms_nano_opt(
-        u32::from(time.hour),
-        u32::from(time.minute),
-        u32::from(time.second.unwrap_or(0)),
-        time.nanosecond.unwrap_or(0),
-    )?
-    .and_utc()
-    .timestamp_millis();
+    let (h, m, sec) = (
+        i64::from(time.hour),
+        i64::from(time.minute),
+        i64::from(time.second.unwrap_or(0)),
+    );
+    if date.month == 0
+        || date.month > 12
+        || date.day == 0
+        || date.day > 31
+        || h > 23
+        || m > 59
+        || sec > 60
+    {
+        return None;
+    }
+    let days = days_from_civil(
+        i64::from(date.year),
+        i64::from(date.month),
+        i64::from(date.day),
+    );
+    let utc = (days * 86_400 + h * 3_600 + m * 60 + sec) * 1_000
+        + i64::from(time.nanosecond.unwrap_or(0) / 1_000_000);
     let offset_minutes = match offset {
         toml::value::Offset::Z => 0,
         toml::value::Offset::Custom { minutes } => i64::from(minutes),
     };
     Some(utc - offset_minutes * 60_000)
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date (the well-known civil-calendar
+/// arithmetic; asaroton needs no date library for this, see tracker #122).
+pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Milliseconds since the epoch as `YYYY-MM-DDTHH:MM:SSZ`, for log lines.
+pub fn utc_text(ms: i64) -> String {
+    let secs = ms.div_euclid(1_000);
+    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3_600,
+        rest % 3_600 / 60,
+        rest % 60
+    )
 }
 
 fn yes() -> bool {
@@ -847,6 +889,20 @@ pub struct AppservicesConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn civil_dates_without_a_date_library() {
+        use super::{days_from_civil, utc_text};
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(2000, 3, 1), 11_017);
+        assert_eq!(days_from_civil(2024, 2, 29), 19_782);
+        assert_eq!(days_from_civil(1969, 12, 31), -1);
+        assert_eq!(utc_text(0), "1970-01-01T00:00:00Z");
+        assert_eq!(utc_text(1_709_164_800_000), "2024-02-29T00:00:00Z");
+        assert_eq!(utc_text(1_796_083_552_123), "2026-12-01T00:05:52Z");
+        let ms = (days_from_civil(2026, 12, 1) * 86_400 + 3 * 3_600 + 4 * 60 + 5) * 1_000;
+        assert_eq!(utc_text(ms), "2026-12-01T03:04:05Z");
+    }
+
     use super::{LegacyUnauthenticated, MediaConfig};
 
     #[test]

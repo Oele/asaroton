@@ -173,8 +173,7 @@ async fn legacy_media(config: &Config, store: &PostgresStore) -> anyhow::Result<
         tracing::info!("unauthenticated media endpoints off");
         return Ok(LegacyMedia::Off);
     }
-    let since_text = chrono::DateTime::from_timestamp_millis(since)
-        .map_or_else(|| since.to_string(), |t| t.to_rfc3339());
+    let since_text = crate::config::utc_text(since);
     tracing::info!(
         since = %since_text,
         "unauthenticated media endpoints frozen: they serve only media stored here before this"
