@@ -75,6 +75,7 @@ They need `cargo build`, the development database role from `.env.example`, and 
 | `scripts/outboundtest.py` | Requests to addresses somebody else chose (previews, pushers, media) reach public addresses only |
 | `scripts/remoteleavetest.py` | Leaving and being removed from rooms on other servers |
 | `scripts/remotemediatest.py` | Media fetched from other servers |
+| `scripts/legacymediatest.py` | The deprecated unauthenticated media endpoints, frozen (#119, `[media] legacy_unauthenticated`): the freeze recorded once at the first frozen start and kept; uploads and cached remote media from before it served over v3, r0, with a file name and as thumbnails (made from the file here); newer uploads, an ID reserved before and uploaded after, unknown IDs and remote media fetched after it get 404 `M_NOT_FOUND`, with or without a token, while the authenticated endpoints serve them; no request reaches the remote server and nothing is logged; `legacy_frozen_since` overrides the recorded time; `off` refuses everything, `open` fetches for anyone as before |
 | `scripts/inviteblocktest.py URL` | Invite filtering (MSC4155) |
 | `scripts/delayedeventstest.py URL` | Delayed events (MSC4140) |
 | `scripts/delayedstabletest.py` | Delayed events through the stable API (#87): schedule, GET with `finalised`, send/cancel/restart with the 200 and 409 cases, a failed send left scheduled, the worker sending and cancelling with the error, `unsigned.delay_id` for the sender only (`/messages`, `/sync`, sliding sync); the unstable API unchanged |

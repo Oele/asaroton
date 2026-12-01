@@ -170,6 +170,37 @@ class Peer:
         with self.lock:
             return len(self.received)
 
+    # -- serving media
+
+    def serve_media(self, files):
+        """Serve `files` (media ID -> (content type, bytes)) as this server's media over
+        federation: `GET /_matrix/federation/v1/media/download/{mediaId}` (Matrix v1.11), the
+        file in a multipart body. The dictionary may grow later. Every request for media is
+        recorded in `media_requests` as (path, time), also one for an unknown ID (404
+        M_NOT_FOUND) and one over the old `/_matrix/media/{r0,v3}/download` or `/thumbnail`
+        paths (404 always, as from a server that froze them)."""
+        self.media_requests = []
+        boundary = "fedlab-media"
+
+        def serve(handler, m):
+            with self.lock:
+                self.media_requests.append((handler.path, time.time()))
+            media_id = urllib.parse.unquote(m.group(2))
+            if m.group(1) == "federation/v1/media/download" and media_id in files:
+                content_type, data = files[media_id]
+                head = f"--{boundary}\r\nContent-Type: application/json\r\n\r\n{{}}\r\n--{boundary}\r\nContent-Type: {content_type}\r\n\r\n"
+                body = head.encode() + data + f"\r\n--{boundary}--\r\n".encode()
+                return handler.answer(200, body, None, f"multipart/mixed; boundary={boundary}")
+            handler.answer(404, {"errcode": "M_NOT_FOUND", "error": "mock: no such media"})
+
+        self.routes.append((re.compile(r"/_matrix/(federation/v1/media/(?:download|thumbnail))/([^/?]+)"), serve))
+        self.routes.append((re.compile(r"/_matrix/(media/(?:r0|v3)/(?:download|thumbnail))/[^/]+/([^/?]+)"), serve))
+
+    def media_asked(self, since=0):
+        """The paths of the media requests that reached this server."""
+        with self.lock:
+            return [path for path, _ in self.media_requests[since:]]
+
     # -- acting as a policy server
 
     def policy_public_key(self):
