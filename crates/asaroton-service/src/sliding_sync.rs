@@ -505,12 +505,16 @@ impl StateGiven {
     }
 }
 
-/// An order-independent fingerprint of an invite's stripped state.
-fn invite_fingerprint(stripped: &[Value]) -> u64 {
+/// An order-independent fingerprint of an invite's stripped state, and of the membership event
+/// that is the invite (or knock): a new invite to the same room has the same stripped state
+/// but is a new event, and must be sent again even when the connection never heard of the
+/// leave in between (declined and forgotten at once, as matrix-sdk does: tracker #124).
+fn invite_fingerprint(stripped: &[Value], membership_event: &ruma::EventId) -> u64 {
     let mut events: Vec<String> = stripped.iter().map(Value::to_string).collect();
     events.sort_unstable();
     let mut hasher = DefaultHasher::new();
     events.hash(&mut hasher);
+    membership_event.as_str().hash(&mut hasher);
     hasher.finish()
 }
 
@@ -1320,7 +1324,10 @@ impl Services {
                         .unwrap_or(&no_one),
                 )
                 .await?;
-            let invite = r.invite_state.as_deref().map(invite_fingerprint);
+            let invite = r
+                .invite_state
+                .as_deref()
+                .map(|stripped| invite_fingerprint(stripped, &sel.membership.event_id));
             let unchanged = track.is_some_and(|t| {
                 !r.initial
                     && r.timeline.is_empty()
@@ -3356,13 +3363,20 @@ mod tests {
         let name = json!({ "type": "m.room.name", "state_key": "", "content": { "name": "a" } });
         let create = json!({ "type": "m.room.create", "state_key": "", "content": {} });
         let renamed = json!({ "type": "m.room.name", "state_key": "", "content": { "name": "b" } });
+        let first = ruma::event_id!("$first-invite");
+        let second = ruma::event_id!("$second-invite");
         assert_eq!(
-            invite_fingerprint(&[name.clone(), create.clone()]),
-            invite_fingerprint(&[create.clone(), name])
+            invite_fingerprint(&[name.clone(), create.clone()], first),
+            invite_fingerprint(&[create.clone(), name.clone()], first)
         );
         assert_ne!(
-            invite_fingerprint(&[create.clone(), renamed]),
-            invite_fingerprint(&[create])
+            invite_fingerprint(&[create.clone(), renamed], first),
+            invite_fingerprint(&[create.clone()], first)
+        );
+        // The same stripped state of a new invite event is a new invite (#124).
+        assert_ne!(
+            invite_fingerprint(&[create.clone(), name.clone()], first),
+            invite_fingerprint(&[create, name], second)
         );
     }
 }
