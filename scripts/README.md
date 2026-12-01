@@ -93,6 +93,7 @@ They need `cargo build`, the development database role from `.env.example`, and 
 | `scripts/compare-synapse.py SYNAPSE_DSN ASAROTON_DSN` | After `asaroton import-synapse`: runs the same counts on both databases and prints the differences |
 | `scripts/leave-unrecorded.py LIST` | After a migration that left rooms out: makes this server's accounts leave rooms that other servers still count them in |
 | `scripts/emulab/` | Element X in an Android emulator and a headless Element Web against a test server; see its README |
+- `forgetleavetest.py`: a room left and forgotten on one device is shown as left, once, to another device's sliding sync connection; invite and joined, both dialects (#125).
 - `reinvitetest.py`: a new invite after one declined and forgotten at once reaches sliding sync, unstable and v4 (#124).
 - `quarantinetest.py`: quarantined media is served nowhere, cached thumbnails included (#123).
 - `forgettest.py`: `/forget` is refused while an invite or knock is pending and works once rejected or withdrawn (#116).

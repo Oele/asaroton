@@ -207,6 +207,10 @@ pub struct RoomResult {
     /// state_key)`, sent by `/v4/sync` as a `StateStub` in `required_state`.
     pub stubs: Vec<(String, String)>,
     pub invite_state: Option<Vec<Value>>,
+    /// The invite or knock this answer began with is no longer the user's membership: they
+    /// declined (or withdrew) while the answer was being made. The room is left out of this
+    /// answer and the connection keeps what it had (tracker #125).
+    pub stale: bool,
     pub required_state: Vec<StoredEvent>,
     pub timeline: Vec<StoredEvent>,
     pub prev_batch: Option<String>,
@@ -247,6 +251,7 @@ impl RoomResult {
             is_dm_changed: false,
             stubs: Vec::new(),
             invite_state: None,
+            stale: false,
             required_state: Vec::new(),
             timeline: Vec::new(),
             prev_batch: None,
@@ -1126,7 +1131,16 @@ impl Services {
             .memberships_for_user(user)
             .await?
             .into_iter()
-            .filter(|m| !m.forgotten)
+            // A forgotten room is not shown, except once to a connection that showed it before
+            // the membership that ended it: that connection is told of the leave, or a room
+            // declined or left and forgotten on another device (or while an answer was being
+            // made) stays on it for good (tracker #125). The next answer leaves it out.
+            .filter(|m| {
+                !m.forgotten
+                    || base
+                        .and_then(|b| b.rooms.get(&m.room_id))
+                        .is_some_and(|t| t.membership_at < m.stream_ordering)
+            })
             .filter(|m| !(invites_blocked && m.membership == MembershipState::Invite))
             .collect();
         // A room that `createRoom` is still writing is not shown yet: asked after the
@@ -1324,6 +1338,9 @@ impl Services {
                         .unwrap_or(&no_one),
                 )
                 .await?;
+            if r.stale {
+                continue;
+            }
             let invite = r
                 .invite_state
                 .as_deref()
@@ -2148,6 +2165,16 @@ impl Services {
             m.membership,
             MembershipState::Invite | MembershipState::Knock
         ) {
+            // `m` was read when this answer began; the user may have declined since (leave,
+            // then forget, as matrix-sdk does) while it was being made. The stripped state below
+            // is read now and would then hold that leave, served as an invite, which nothing
+            // corrects once the room is forgotten (tracker #125). Only an invite or a knock that
+            // still is the user's membership is served.
+            let still = self.store.get_membership(room_id, user).await?;
+            if still.as_ref().map(|now| &now.event_id) != Some(&m.event_id) {
+                out.stale = true;
+                return Ok(out);
+            }
             let stripped = self.stripped_state(room_id, Some(user)).await?;
             // The room's name and avatar from what the user may see of it (clients name an
             // invited or knocked room from these, as from a joined room's).
