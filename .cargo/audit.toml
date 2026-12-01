@@ -5,4 +5,8 @@ ignore = [
     # driver, which asaroton never enables (sqlx is built with `postgres` only), so it is
     # not compiled; 0.39 is outside that driver's version range. Drop this when sqlx moves.
     "RUSTSEC-2026-0459",
+    # chrono unmaintained (a warning, not a vulnerability): asaroton no longer uses it (tracker
+    # #122); it comes in only through pbjson-types, which musivum's LiveKit protocol crates use.
+    # Drop this when musivum moves off pbjson.
+    "RUSTSEC-2026-0543",
 ]
