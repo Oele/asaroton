@@ -54,6 +54,10 @@ pub async fn versions(
         ("net.oele.search_without_words".to_owned(), true),
         // MatrixRTC transports, when a LiveKit SFU is configured.
         ("org.matrix.msc4143".to_owned(), services.has_rtc()),
+        // MSC4143 was accepted (2026-10-21; spec PR in review): clients that see this use the
+        // stable `GET /_matrix/client/v1/rtc/transports` (matrix-js-sdk's getRTCTransports),
+        // which answers with `transports` (and `rtc_transports`, as on the unstable path).
+        ("org.matrix.msc4143.stable".to_owned(), services.has_rtc()),
         // The stable MSC4195 endpoints (`/v1/rtc/livekit/get_token` and
         // `delegate_delayed_leave`) and the `m.livekit` transport are served.
         ("org.matrix.msc4195.stable".to_owned(), services.has_rtc()),
