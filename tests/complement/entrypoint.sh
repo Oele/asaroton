@@ -60,6 +60,15 @@ user_localpart = "_server"
 
 [appservices]
 registration_dir = "/complement/appservice"
+
+[media]
+# Complement downloads media it has just uploaded over the deprecated unauthenticated
+# endpoints (TestContent, TestMediaFilenames, TestMediaWithoutFileName, the v3 subtests of
+# TestLocalPngThumbnail and TestRemotePngThumbnail, TestAsyncUpload/Not_yet_uploaded). The
+# default freeze answers those with 404, as Synapse's does (Complement skips them for
+# Synapse); open, they keep testing what the endpoints still do for media from before a
+# freeze. The freeze itself is tested by scripts/legacymediatest.py.
+legacy_unauthenticated = "open"
 CFG
 
 export RUST_LOG="${RUST_LOG:-info,asaroton_federation=debug}"
