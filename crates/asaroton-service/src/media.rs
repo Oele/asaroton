@@ -379,6 +379,19 @@ impl Services {
     ) -> Result<MediaFile> {
         // Snap to the spec's suggested sizes so the cache stays small.
         let (width, height, method) = snap_thumbnail_size(width, height, method);
+        // A quarantined original has no thumbnails either, cached or not (tracker #123): a
+        // thumbnail made before the quarantine must not keep showing it.
+        let quarantined = match &original {
+            Some(info) => info.quarantined,
+            None => self
+                .store
+                .get_media(server_name, media_id)
+                .await?
+                .is_some_and(|info| info.quarantined),
+        };
+        if quarantined {
+            return Err(Error::not_found("Media not found."));
+        }
         let existing = self.store.thumbnails(server_name, media_id).await?;
         if let Some(t) = existing
             .iter()
