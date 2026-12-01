@@ -58,6 +58,15 @@ mode = "word"
 [media]
 # url_previews = false   # no link previews: /media/preview_url answers 403, and the
 #                        # m.preview_url capability tells clients so
+# What the deprecated unauthenticated /_matrix/media/{r0,v3}/download and /thumbnail endpoints
+# serve (Matrix v1.11 replaced them with /_matrix/client/v1/media/*, which are not affected):
+# "frozen" (the default): only media stored here before the freeze, local uploads and other
+#   servers' media cached by then; 404 for anything newer, and nothing is fetched for them.
+#   The freeze is recorded in the database at the first start that is not "open", and kept.
+# "open": everything, other servers' media fetched for anyone, as before v1.11.
+# "off": nothing, 404 for every request.
+# legacy_unauthenticated = "frozen"
+# legacy_frozen_since = 2026-12-01T00:00:00Z   # the freeze at this time instead
 
 # Voice and video calls: the LiveKit SFU this server offers (MSC4195). asaroton signs the SFU
 # tokens itself, relays the SFU's signalling and writes its livekit.yaml with

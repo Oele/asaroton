@@ -194,6 +194,10 @@ pub async fn thumbnail_v1(
 }
 
 // --- legacy unauthenticated ---------------------------------------------------------------
+//
+// Deprecated in Matrix v1.11 and frozen by default (`[media] legacy_unauthenticated`): they
+// serve what the service's `*_unauthenticated` methods allow, which never fetches media from
+// other servers unless the operator opened them. A token, when sent, changes nothing.
 
 #[allow(deprecated)]
 pub async fn download_legacy(
@@ -201,7 +205,7 @@ pub async fn download_legacy(
     req: Ruma<media::get_content::v3::Request>,
 ) -> Result<media::get_content::v3::Response> {
     let file = app
-        .get_media(&req.body.server_name, &req.body.media_id)
+        .get_media_unauthenticated(&req.body.server_name, &req.body.media_id)
         .await?;
     let mut resp = media::get_content::v3::Response::new(
         file.bytes.clone(),
@@ -218,7 +222,7 @@ pub async fn download_legacy_named(
     req: Ruma<media::get_content_as_filename::v3::Request>,
 ) -> Result<media::get_content_as_filename::v3::Response> {
     let mut file = app
-        .get_media(&req.body.server_name, &req.body.media_id)
+        .get_media_unauthenticated(&req.body.server_name, &req.body.media_id)
         .await?;
     file.filename = Some(req.body.filename.clone());
     let mut resp = media::get_content_as_filename::v3::Response::new(
@@ -247,7 +251,7 @@ pub async fn thumbnail_legacy(
         return Err(Error::invalid_param("Width and height must be positive."));
     }
     let file = app
-        .get_thumbnail(
+        .get_thumbnail_unauthenticated(
             &req.body.server_name,
             &req.body.media_id,
             width,

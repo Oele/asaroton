@@ -88,6 +88,20 @@ proxy; asaroton answers them with an error when delegation is on. Clients discov
 - URL previews can be switched off with `[media] url_previews = false`: `/media/preview_url`
   then answers 403 `M_FORBIDDEN`, and the `m.preview_url` capability tells clients (Matrix
   v1.20) so that they stop asking.
+- The deprecated unauthenticated media endpoints, `/_matrix/media/v3/download` (with and
+  without a file name), `/_matrix/media/v3/thumbnail` and their `r0` forms, are frozen, as
+  Matrix v1.11 asks: they serve only media stored here before the freeze, which is local
+  uploads completed by then and other servers' media cached by then, thumbnails of it
+  included. Anything newer gets 404 `M_NOT_FOUND`, also when it exists, and nothing is
+  fetched from other servers for them, so that nobody without an account can make the
+  server fetch, keep and serve other servers' files. Clients that support v1.11 use
+  `/_matrix/client/v1/media/*`, which needs an access token and is not affected. The
+  freeze time is recorded in the database (`server_settings`) at the first start that does
+  not leave the endpoints open, and kept: links to media from before that start keep
+  working. `[media] legacy_frozen_since = 2026-12-01T00:00:00Z` puts it elsewhere (it wins
+  over the recorded time, which stays). `[media] legacy_unauthenticated` is `"frozen"` by
+  default; `"open"` serves everything and fetches for anyone, as before; `"off"` answers
+  404 to everything. The start logs one line saying which. Refusals are not logged.
 - URLs that somebody else chose only lead to the public internet: URL previews (the page,
   its redirects and its image), the gateways of users' pushers, and media that another
   homeserver redirects to. Loopback, private, link-local and similar addresses are refused,

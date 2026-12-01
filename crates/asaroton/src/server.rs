@@ -5,8 +5,8 @@ use std::sync::Arc;
 use anyhow::Context;
 use asaroton_api::App;
 use asaroton_federation::{Federation, FederationConfig, hooks::Hooks};
-use asaroton_service::Services;
-use asaroton_store::{EventStore, PostgresStore, Store};
+use asaroton_service::{Services, config::LegacyMedia};
+use asaroton_store::{EventStore, MediaStore, PostgresStore, Store};
 use tracing_subscriber::{EnvFilter, Layer as _, layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::config::Config;
@@ -147,7 +147,45 @@ pub async fn search_backfill(config: Config) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn service_config(config: &Config) -> anyhow::Result<asaroton_service::Config> {
+/// What the deprecated unauthenticated media endpoints serve (`[media]
+/// legacy_unauthenticated`). Frozen or off without `legacy_frozen_since`, the freeze time is
+/// the one recorded in the database, or else now, which is recorded and kept: the freeze
+/// begins at the first start that does not leave the endpoints open, and every link to media
+/// stored before it keeps working. Says once, at the start, what the endpoints serve.
+async fn legacy_media(config: &Config, store: &PostgresStore) -> anyhow::Result<LegacyMedia> {
+    use crate::config::LegacyUnauthenticated as Mode;
+    let configured = config.media.legacy_frozen_since_ms()?;
+    let mode = config.media.legacy_unauthenticated;
+    if mode == Mode::Open {
+        tracing::info!(
+            "unauthenticated media endpoints open: they fetch and serve any media, for anyone"
+        );
+        return Ok(LegacyMedia::Open);
+    }
+    let since = match configured {
+        Some(ms) => ms,
+        None => store
+            .legacy_media_frozen_since(asaroton_store::now_ts())
+            .await
+            .context("recording when unauthenticated media was frozen")?,
+    };
+    if mode == Mode::Off {
+        tracing::info!("unauthenticated media endpoints off");
+        return Ok(LegacyMedia::Off);
+    }
+    let since_text = chrono::DateTime::from_timestamp_millis(since)
+        .map_or_else(|| since.to_string(), |t| t.to_rfc3339());
+    tracing::info!(
+        since = %since_text,
+        "unauthenticated media endpoints frozen: they serve only media stored here before this"
+    );
+    Ok(LegacyMedia::FrozenSince(since))
+}
+
+fn service_config(
+    config: &Config,
+    legacy_media: LegacyMedia,
+) -> anyhow::Result<asaroton_service::Config> {
     let public_base_url = config.public_base_url();
     let mut trusted = config.federation.trusted_key_servers.clone();
     if trusted.is_empty()
@@ -216,6 +254,7 @@ fn service_config(config: &Config) -> anyhow::Result<asaroton_service::Config> {
         software_version: env!("CARGO_PKG_VERSION").to_owned(),
         media_dir: config.data_dir.join("media"),
         url_previews: config.media.url_previews,
+        legacy_media,
         appservices: load_appservices(config)?,
         server_notices: config.server_notices.enabled.then(|| {
             asaroton_service::config::ServerNotices {
@@ -343,7 +382,8 @@ pub async fn migrate_only(config: Config) -> anyhow::Result<()> {
 
 pub async fn show_key(config: Config) -> anyhow::Result<()> {
     let store = connect_store(&config).await?;
-    let services = Services::new(service_config(&config)?, store).await?;
+    // Serves nothing, so the media endpoints' freeze is not recorded here.
+    let services = Services::new(service_config(&config, LegacyMedia::Off)?, store).await?;
     println!(
         "{} {}",
         services.signing_key.key_id(),
@@ -358,7 +398,8 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     std::fs::create_dir_all(&config.data_dir)
         .with_context(|| format!("creating data dir {}", config.data_dir.display()))?;
     let store = connect_store(&config).await?;
-    let services = Services::new(service_config(&config)?, store).await?;
+    let legacy_media = legacy_media(&config, &store).await?;
+    let services = Services::new(service_config(&config, legacy_media)?, store).await?;
     tracing::info!(server_name = %config.server_name, key = %services.signing_key.key_id(), "asaroton starting");
 
     // The SFU in the process, when `[rtc.livekit] in_process` asks for it: it takes the room

@@ -26,6 +26,8 @@ pub struct Config {
     pub media_dir: std::path::PathBuf,
     /// Whether link previews are offered (MSC4452).
     pub url_previews: bool,
+    /// What the deprecated unauthenticated download and thumbnail endpoints serve.
+    pub legacy_media: LegacyMedia,
     /// Server notices, when enabled.
     pub server_notices: Option<ServerNotices>,
     /// Application service registrations.
@@ -38,6 +40,22 @@ pub struct Config {
     pub rtc: Option<LivekitSettings>,
     /// Mail for email addresses on accounts, when configured.
     pub email: Option<EmailSettings>,
+}
+
+/// What the deprecated unauthenticated media endpoints serve: `/_matrix/media/{r0,v3}/download`
+/// (with and without a file name) and `/thumbnail`. Matrix v1.11 replaced them with
+/// authenticated ones (MSC3916) and asks servers to "freeze" them: whatever was stored before
+/// the freeze stays reachable there, nothing newer is, so that nobody without an account can
+/// have the server fetch and serve other servers' media.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LegacyMedia {
+    /// Everything, other servers' media fetched when it is not here yet: as before v1.11.
+    Open,
+    /// Only media stored here before this time (ms since the epoch): local uploads completed
+    /// before it, and other servers' media cached before it. Nothing is fetched.
+    FrozenSince(i64),
+    /// Nothing.
+    Off,
 }
 
 /// How this server sends mail (the verification of email addresses on accounts).

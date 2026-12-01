@@ -7,7 +7,7 @@ use asaroton_store::{MediaInfo, ThumbnailInfo, now_ts};
 use ruma::{OwnedMxcUri, OwnedServerName, ServerName, UserId};
 use sha2::{Digest, Sha256};
 
-use crate::{Error, Result, Services};
+use crate::{Error, Result, Services, config::LegacyMedia};
 
 /// Maximum upload size in bytes.
 pub const MAX_UPLOAD_BYTES: u64 = 100 * 1024 * 1024;
@@ -211,14 +211,53 @@ impl Services {
         Ok(OwnedMxcUri::from(format!("mxc://{server}/{media_id}")))
     }
 
-    /// Fetch media bytes. Remote media is fetched over federation and cached (later phase).
+    /// Media bytes. Another server's media that is not here yet is fetched over federation and
+    /// cached.
     pub async fn get_media(&self, server_name: &ServerName, media_id: &str) -> Result<MediaFile> {
-        let Some(info) = self.store.get_media(server_name, media_id).await? else {
-            if server_name != self.config.server_name {
-                return self.fetch_remote_media(server_name, media_id).await;
+        match self.store.get_media(server_name, media_id).await? {
+            Some(info) => self.read_media(info).await,
+            None if server_name != self.config.server_name => {
+                self.fetch_remote_media(server_name, media_id).await
             }
-            return Err(Error::not_found("Media not found."));
-        };
+            None => Err(Error::not_found("Media not found.")),
+        }
+    }
+
+    /// Media bytes for the deprecated unauthenticated endpoints, as far as
+    /// [`LegacyMedia`] allows. Frozen, nothing is fetched.
+    pub async fn get_media_unauthenticated(
+        &self,
+        server_name: &ServerName,
+        media_id: &str,
+    ) -> Result<MediaFile> {
+        match self.config.legacy_media {
+            LegacyMedia::Open => self.get_media(server_name, media_id).await,
+            LegacyMedia::FrozenSince(since) => {
+                let info = self
+                    .media_stored_before(server_name, media_id, since)
+                    .await?;
+                self.read_media(info).await
+            }
+            LegacyMedia::Off => Err(legacy_media_off()),
+        }
+    }
+
+    /// The record of media the frozen unauthenticated endpoints may serve (see
+    /// [`stored_before_freeze`]). Anything else is not found, whether it exists or not.
+    async fn media_stored_before(
+        &self,
+        server_name: &ServerName,
+        media_id: &str,
+        since: i64,
+    ) -> Result<MediaInfo> {
+        match self.store.get_media(server_name, media_id).await? {
+            Some(info) if stored_before_freeze(&info, since) => Ok(info),
+            _ => Err(legacy_media_frozen()),
+        }
+    }
+
+    /// The bytes of media that has a record here.
+    async fn read_media(&self, info: MediaInfo) -> Result<MediaFile> {
         if info.uploaded_ts.is_none() {
             return Err(Error::matrix(
                 ruma::api::error::ErrorKind::NotYetUploaded,
@@ -229,7 +268,7 @@ impl Services {
         if info.quarantined {
             return Err(Error::not_found("Media not found."));
         }
-        let bytes = tokio::fs::read(self.media_path(server_name, media_id))
+        let bytes = tokio::fs::read(self.media_path(&info.server_name, &info.media_id))
             .await
             .map_err(|_| Error::not_found("Media not found."))?;
         Ok(MediaFile {
@@ -296,6 +335,48 @@ impl Services {
         height: u32,
         method: &str,
     ) -> Result<MediaFile> {
+        self.thumbnail(server_name, media_id, width, height, method, None)
+            .await
+    }
+
+    /// A thumbnail for the deprecated unauthenticated endpoint, as far as [`LegacyMedia`]
+    /// allows: frozen, only of media stored here before the freeze. One that was not made yet
+    /// is made from the file here; nothing is fetched.
+    pub async fn get_thumbnail_unauthenticated(
+        &self,
+        server_name: &ServerName,
+        media_id: &str,
+        width: u32,
+        height: u32,
+        method: &str,
+    ) -> Result<MediaFile> {
+        match self.config.legacy_media {
+            LegacyMedia::Open => {
+                self.get_thumbnail(server_name, media_id, width, height, method)
+                    .await
+            }
+            LegacyMedia::FrozenSince(since) => {
+                let info = self
+                    .media_stored_before(server_name, media_id, since)
+                    .await?;
+                self.thumbnail(server_name, media_id, width, height, method, Some(info))
+                    .await
+            }
+            LegacyMedia::Off => Err(legacy_media_off()),
+        }
+    }
+
+    /// A thumbnail, generated on first request and cached on disk. With `original`, the record
+    /// of the original the caller looked up, the original is read from here and never fetched.
+    async fn thumbnail(
+        &self,
+        server_name: &ServerName,
+        media_id: &str,
+        width: u32,
+        height: u32,
+        method: &str,
+        original: Option<MediaInfo>,
+    ) -> Result<MediaFile> {
         // Snap to the spec's suggested sizes so the cache stays small.
         let (width, height, method) = snap_thumbnail_size(width, height, method);
         let existing = self.store.thumbnails(server_name, media_id).await?;
@@ -310,7 +391,10 @@ impl Services {
                 filename: None,
             });
         }
-        let original = self.get_media(server_name, media_id).await?;
+        let original = match original {
+            Some(info) => self.read_media(info).await?,
+            None => self.get_media(server_name, media_id).await?,
+        };
         if !original.content_type.starts_with("image/") {
             return Err(Error::matrix(
                 ruma::api::error::ErrorKind::Unknown,
@@ -351,6 +435,30 @@ impl Services {
             filename: None,
         })
     }
+}
+
+/// Whether the frozen unauthenticated endpoints may serve media with this record: it was
+/// stored here before the freeze at `since`, as an upload completed then or as another
+/// server's media cached then ("for remote media, 'newly-uploaded' is determined by the date
+/// the cache was populated"), and it is not quarantined.
+fn stored_before_freeze(info: &MediaInfo, since: i64) -> bool {
+    !info.quarantined && info.uploaded_ts.is_some_and(|stored| stored < since)
+}
+
+/// The answer of the frozen unauthenticated endpoints for media they do not serve. The spec
+/// allows 404 `M_NOT_FOUND` for media that exists, and it is the same answer for media that
+/// does not, so that it tells nobody what is here.
+fn legacy_media_frozen() -> Error {
+    Error::not_found(
+        "Media not found: unauthenticated media access is frozen here; use /_matrix/client/v1/media.",
+    )
+}
+
+/// The answer of the unauthenticated endpoints when they are switched off.
+fn legacy_media_off() -> Error {
+    Error::not_found(
+        "Media not found: this server serves media only with authentication; use /_matrix/client/v1/media.",
+    )
 }
 
 /// Spec-recommended thumbnail sizes; pick the smallest that covers the request.
@@ -488,6 +596,54 @@ mod tests {
         img.write_to(&mut out, image::ImageFormat::Png)
             .unwrap_or_else(|e| panic!("encoding: {e}"));
         out.into_inner()
+    }
+
+    fn media(uploaded_ts: Option<i64>, quarantined: bool) -> MediaInfo {
+        MediaInfo {
+            server_name: OwnedServerName::try_from("example.org")
+                .unwrap_or_else(|e| panic!("server name: {e}")),
+            media_id: "abc".to_owned(),
+            user_id: None,
+            content_type: Some("image/png".to_owned()),
+            size: Some(1),
+            upload_name: None,
+            sha256: None,
+            created_ts: 100,
+            uploaded_ts,
+            quarantined,
+        }
+    }
+
+    #[test]
+    fn the_freeze_lets_out_only_what_was_stored_before_it() {
+        let since = 1_000;
+        assert!(stored_before_freeze(&media(Some(999), false), since));
+        assert!(stored_before_freeze(&media(Some(0), false), since));
+        // "Uploaded after (or during) the freeze".
+        assert!(!stored_before_freeze(&media(Some(1_000), false), since));
+        assert!(!stored_before_freeze(&media(Some(1_001), false), since));
+        // Reserved (`/create`) and not uploaded yet.
+        assert!(!stored_before_freeze(&media(None, false), since));
+        // Quarantined.
+        assert!(!stored_before_freeze(&media(Some(999), true), since));
+    }
+
+    #[test]
+    fn what_the_unauthenticated_endpoints_do_not_serve_is_not_found() {
+        for err in [legacy_media_frozen(), legacy_media_off()] {
+            assert!(matches!(
+                &err,
+                Error::Matrix {
+                    kind: ruma::api::error::ErrorKind::NotFound,
+                    status,
+                    ..
+                } if *status == http::StatusCode::NOT_FOUND
+            ));
+            assert!(
+                err.to_string().contains("/_matrix/client/v1/media"),
+                "{err}"
+            );
+        }
     }
 
     #[test]

@@ -266,12 +266,80 @@ pub struct MediaConfig {
     /// answers 403 and the `m.preview_url` capability says so (Matrix v1.20, MSC4452).
     #[serde(default = "yes")]
     pub url_previews: bool,
+    /// What the deprecated unauthenticated download and thumbnail endpoints
+    /// (`/_matrix/media/{r0,v3}/download` and `/thumbnail`) serve.
+    #[serde(default)]
+    pub legacy_unauthenticated: LegacyUnauthenticated,
+    /// When they were frozen: media stored before it is still served there. Unset, the first
+    /// start that does not leave them `open` records its own time in the database, and later
+    /// starts keep that. A TOML date-time with an offset (`2026-12-01T00:00:00Z`).
+    #[serde(default)]
+    pub legacy_frozen_since: Option<toml::value::Datetime>,
 }
 
 impl Default for MediaConfig {
     fn default() -> Self {
-        Self { url_previews: true }
+        Self {
+            url_previews: true,
+            legacy_unauthenticated: LegacyUnauthenticated::default(),
+            legacy_frozen_since: None,
+        }
     }
+}
+
+impl MediaConfig {
+    /// `legacy_frozen_since` in milliseconds since the epoch, when it is set.
+    pub fn legacy_frozen_since_ms(&self) -> anyhow::Result<Option<i64>> {
+        self.legacy_frozen_since
+            .as_ref()
+            .map(|dt| {
+                datetime_ms(dt).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "media.legacy_frozen_since must be a date and time with an offset, such as 2026-12-01T00:00:00Z, not {dt}"
+                    )
+                })
+            })
+            .transpose()
+    }
+}
+
+/// `[media] legacy_unauthenticated`: see `asaroton_service::config::LegacyMedia`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LegacyUnauthenticated {
+    /// Only media stored before the freeze; nothing is fetched from other servers.
+    #[default]
+    Frozen,
+    /// Everything, fetched from other servers as needed, for anyone (as before Matrix v1.11).
+    Open,
+    /// Nothing: 404 `M_NOT_FOUND`.
+    Off,
+}
+
+/// A TOML offset date-time in milliseconds since the epoch; `None` for a local date, time or
+/// date-time, which says no moment.
+fn datetime_ms(dt: &toml::value::Datetime) -> Option<i64> {
+    let (Some(date), Some(time), Some(offset)) = (dt.date, dt.time, dt.offset) else {
+        return None;
+    };
+    let utc = chrono::NaiveDate::from_ymd_opt(
+        i32::from(date.year),
+        u32::from(date.month),
+        u32::from(date.day),
+    )?
+    .and_hms_nano_opt(
+        u32::from(time.hour),
+        u32::from(time.minute),
+        u32::from(time.second.unwrap_or(0)),
+        time.nanosecond.unwrap_or(0),
+    )?
+    .and_utc()
+    .timestamp_millis();
+    let offset_minutes = match offset {
+        toml::value::Offset::Z => 0,
+        toml::value::Offset::Custom { minutes } => i64::from(minutes),
+    };
+    Some(utc - offset_minutes * 60_000)
 }
 
 fn yes() -> bool {
@@ -779,11 +847,59 @@ pub struct AppservicesConfig {
 
 #[cfg(test)]
 mod tests {
+    use super::{LegacyUnauthenticated, MediaConfig};
+
     #[test]
     fn example_config_loads() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../deploy/asaroton.example.toml");
         let cfg = super::Config::load(&path).expect("deploy/asaroton.example.toml loads");
         assert!(!cfg.email.enabled);
+        assert_eq!(
+            cfg.media.legacy_unauthenticated,
+            LegacyUnauthenticated::Frozen
+        );
+    }
+
+    fn media(toml: &str) -> MediaConfig {
+        toml::from_str(toml).expect("a [media] section")
+    }
+
+    #[test]
+    fn the_legacy_media_endpoints_are_frozen_unless_configured() {
+        let default = media("");
+        assert_eq!(
+            default.legacy_unauthenticated,
+            LegacyUnauthenticated::Frozen
+        );
+        assert_eq!(default.legacy_frozen_since_ms().unwrap(), None);
+        for (text, mode) in [
+            ("frozen", LegacyUnauthenticated::Frozen),
+            ("open", LegacyUnauthenticated::Open),
+            ("off", LegacyUnauthenticated::Off),
+        ] {
+            let cfg = media(&format!("legacy_unauthenticated = \"{text}\""));
+            assert_eq!(cfg.legacy_unauthenticated, mode);
+        }
+        assert!(toml::from_str::<MediaConfig>("legacy_unauthenticated = \"closed\"").is_err());
+    }
+
+    #[test]
+    fn the_freeze_time_is_a_moment() {
+        let ms =
+            |text: &str| media(&format!("legacy_frozen_since = {text}")).legacy_frozen_since_ms();
+        assert_eq!(ms("1970-01-01T00:00:00Z").unwrap(), Some(0));
+        assert_eq!(ms("2024-09-01T00:00:00Z").unwrap(), Some(1_725_148_800_000));
+        assert_eq!(
+            ms("2024-09-01T02:00:00.250+02:00").unwrap(),
+            Some(1_725_148_800_250)
+        );
+        assert_eq!(
+            ms("2024-08-31T19:30:00-04:30").unwrap(),
+            Some(1_725_148_800_000)
+        );
+        // A local date or date-time names no moment.
+        assert!(ms("2024-09-01").is_err());
+        assert!(ms("2024-09-01T00:00:00").is_err());
     }
 }
