@@ -1064,6 +1064,9 @@ pub trait MediaStore: Send + Sync {
         server_name: &ServerName,
         media_id: &str,
     ) -> Result<Vec<ThumbnailInfo>>;
+    /// When the deprecated unauthenticated download and thumbnail endpoints were frozen (ms
+    /// since the epoch): the time recorded before, or else `now`, which is recorded and kept.
+    async fn legacy_media_frozen_since(&self, now: Ts) -> Result<Ts>;
 }
 
 /// Sign-in through OAuth 2.0: which client a device's tokens were granted to, and the

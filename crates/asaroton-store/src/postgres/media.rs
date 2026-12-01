@@ -3,7 +3,7 @@ use ruma::{OwnedServerName, OwnedUserId, ServerName};
 use sqlx::Row;
 
 use super::PostgresStore;
-use crate::{Error, MediaInfo, MediaStore, Result, ThumbnailInfo};
+use crate::{Error, MediaInfo, MediaStore, Result, ThumbnailInfo, Ts};
 
 fn media_from_row(r: &sqlx::postgres::PgRow) -> Result<MediaInfo> {
     let corrupt = |e: ruma::IdParseError| Error::Corrupt(e.to_string());
@@ -25,6 +25,9 @@ fn media_from_row(r: &sqlx::postgres::PgRow) -> Result<MediaInfo> {
         quarantined: r.get("quarantined"),
     })
 }
+
+/// The name in `server_settings` of [`MediaStore::legacy_media_frozen_since`].
+const LEGACY_FROZEN_SINCE: &str = "media_legacy_frozen_since";
 
 const COLS: &str = "server_name, media_id, user_id, content_type, size, upload_name, sha256, created_ts, uploaded_ts, quarantined";
 
@@ -137,5 +140,22 @@ impl MediaStore for PostgresStore {
                 size: r.get("size"),
             })
             .collect())
+    }
+
+    async fn legacy_media_frozen_since(&self, now: Ts) -> Result<Ts> {
+        sqlx::query(
+            "INSERT INTO server_settings (name, value) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING",
+        )
+        .bind(LEGACY_FROZEN_SINCE)
+        .bind(now.to_string())
+        .execute(&self.pool)
+        .await?;
+        let value: String = sqlx::query_scalar("SELECT value FROM server_settings WHERE name = $1")
+            .bind(LEGACY_FROZEN_SINCE)
+            .fetch_one(&self.pool)
+            .await?;
+        value
+            .parse()
+            .map_err(|e| Error::Corrupt(format!("server setting {LEGACY_FROZEN_SINCE}: {e}")))
     }
 }

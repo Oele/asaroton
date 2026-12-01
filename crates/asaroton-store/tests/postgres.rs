@@ -18,8 +18,8 @@ use asaroton_core::{
 };
 use asaroton_store::{
     AccessToken, AccountDataStore, CurrentStateDelta, Direction, EventState, EventStore, KeyStore,
-    LocalSigningKey, NewUser, PersistEvent, PostgresStore, RemoteVerifyKey, RoomAlias, RoomInfo,
-    RoomStore, StateStore, Store, UserStore, now_ts,
+    LocalSigningKey, MediaStore, NewUser, PersistEvent, PostgresStore, RemoteVerifyKey, RoomAlias,
+    RoomInfo, RoomStore, StateStore, Store, UserStore, now_ts,
 };
 use serde_json::json;
 use sqlx::PgPool;
@@ -887,6 +887,16 @@ async fn signing_keys(pool: PgPool) {
             .unwrap()
             .is_empty()
     );
+}
+
+/// The freeze of the unauthenticated media endpoints is recorded once: later starts get the
+/// first time back, not their own.
+#[sqlx::test(migrations = "./migrations")]
+async fn the_legacy_media_freeze_is_recorded_once(pool: PgPool) {
+    let store = PostgresStore::from_pool(pool);
+    assert_eq!(store.legacy_media_frozen_since(1_000).await.unwrap(), 1_000);
+    assert_eq!(store.legacy_media_frozen_since(2_000).await.unwrap(), 1_000);
+    assert_eq!(store.legacy_media_frozen_since(500).await.unwrap(), 1_000);
 }
 
 #[sqlx::test]
