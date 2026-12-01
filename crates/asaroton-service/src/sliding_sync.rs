@@ -3371,7 +3371,7 @@ mod tests {
         );
         assert_ne!(
             invite_fingerprint(&[create.clone(), renamed], first),
-            invite_fingerprint(&[create.clone()], first)
+            invite_fingerprint(std::slice::from_ref(&create), first)
         );
         // The same stripped state of a new invite event is a new invite (#124).
         assert_ne!(
