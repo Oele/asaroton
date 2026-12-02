@@ -6,7 +6,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 REPO=$PWD
 COMPLEMENT_DIR=${COMPLEMENT_DIR:-$HOME/src/complement}
-IMAGE=${IMAGE:-complement-asaroton:latest}
+# One image tag per checkout (the directory's name), so that runs from two worktrees, or the
+# nightly run beside a daytime one, never test each other's build under a shared tag.
+CHECKOUT_TAG=$(printf %s "${REPO##*/}" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9_.-' '-' | cut -c1-100)
+IMAGE=${IMAGE:-complement-asaroton:${CHECKOUT_TAG:-latest}}
 # Docker and Complement's Docker client find a rootless daemon through DOCKER_HOST, which a
 # login shell sets but cron does not: without it both go to /var/run/docker.sock and are
 # refused, and every test fails at setup. Use this user's rootless socket when there is one.
