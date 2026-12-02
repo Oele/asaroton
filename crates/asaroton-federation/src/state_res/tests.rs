@@ -1049,3 +1049,364 @@ async fn persist_outlier(store: &PostgresStore, pdu: Pdu) {
     .await
     .unwrap();
 }
+
+// ---------------------------------------------------------------- measuring a large room
+
+/// A large room: `members` members joining over time, many of them with a membership history
+/// (leaving and coming back, new display names, kicks, bans), power level and join rule
+/// changes along the way, and messages. Then two branches that each change a little state;
+/// the newest event of the first is the one being processed (not stored).
+fn big_room(members: usize, messages_per_join: usize, seed: u64) -> (History, Vec<Branch>, Pdu) {
+    let (mut h, mut b) = History::new(seed, RoomVersionId::V10, members + 10);
+    let mut rng = StdRng::seed_from_u64(seed);
+    let admin = h.admin.clone();
+    let users = h.users.clone();
+    let member = TimelineEventType::RoomMember;
+    let set = |h: &mut History, b: &mut Branch, by: &UserId, who: &UserId, content: Value| {
+        h.send(
+            b,
+            by,
+            TimelineEventType::RoomMember,
+            Some(who.as_str()),
+            content,
+        )
+    };
+    let power = |h: &mut History, b: &mut Branch, who: &UserId, level: i64| {
+        let mut pl = b.state.get(&pl_key()).map(content_of).unwrap();
+        pl["users"][who.as_str()] = json!(level);
+        let admin = h.admin.clone();
+        h.send(b, &admin, TimelineEventType::RoomPowerLevels, Some(""), pl)
+            .expect("power levels");
+    };
+    let rule = |h: &mut History, b: &mut Branch, rule: &str| {
+        let admin = h.admin.clone();
+        h.send(
+            b,
+            &admin,
+            TimelineEventType::RoomJoinRules,
+            Some(""),
+            json!({ "join_rule": rule }),
+        )
+        .expect("join rules");
+    };
+    let mut joined: Vec<OwnedUserId> = vec![admin.clone()];
+    let say = |h: &mut History, b: &mut Branch, rng: &mut StdRng, joined: &[OwnedUserId]| {
+        let sender = joined.choose(rng).unwrap().clone();
+        h.send(
+            b,
+            &sender,
+            TimelineEventType::RoomMessage,
+            None,
+            json!({ "msgtype": "m.text", "body": "hello" }),
+        );
+    };
+    for u in &users[..5] {
+        set(&mut h, &mut b, u, u, json!({ "membership": "join" })).unwrap();
+        power(&mut h, &mut b, u, 50);
+        joined.push(u.clone());
+    }
+    let mods: Vec<OwnedUserId> = users[..5].to_vec();
+    let mut invite_only = false;
+    for (i, u) in users.iter().enumerate().take(members).skip(5) {
+        if i % 700 == 0 {
+            let who = users[rng.random_range(5..30.min(i))].clone();
+            power(&mut h, &mut b, &who, *[0, 25, 50].choose(&mut rng).unwrap());
+        }
+        if i == 1500 || i == 3500 {
+            rule(&mut h, &mut b, "invite");
+            invite_only = true;
+        }
+        if i == 1800 || i == 3700 {
+            rule(&mut h, &mut b, "public");
+            invite_only = false;
+        }
+        if invite_only {
+            let m = mods.choose(&mut rng).unwrap().clone();
+            set(&mut h, &mut b, &m, u, json!({ "membership": "invite" })).expect("invite");
+        }
+        set(
+            &mut h,
+            &mut b,
+            u,
+            u,
+            json!({ "membership": "join", "displayname": format!("user {i}") }),
+        )
+        .expect("join");
+        joined.push(u.clone());
+        for _ in 0..messages_per_join {
+            say(&mut h, &mut b, &mut rng, &joined);
+        }
+    }
+    // Histories.
+    for _ in 0..members * 2 / 5 {
+        let u = users[rng.random_range(5..members)].clone();
+        let m = mods.choose(&mut rng).unwrap().clone();
+        let leave = json!({ "membership": "leave" });
+        let join = json!({ "membership": "join", "displayname": format!("{u} again {}", h.ts) });
+        match rng.random_range(0..4) {
+            0 => {
+                set(&mut h, &mut b, &u, &u, leave);
+                set(&mut h, &mut b, &u, &u, join);
+            }
+            1 => {
+                for n in 0..rng.random_range(1..4) {
+                    let name =
+                        json!({ "membership": "join", "displayname": format!("{u} {n} {}", h.ts) });
+                    set(&mut h, &mut b, &u, &u, name);
+                }
+            }
+            2 => {
+                set(&mut h, &mut b, &m, &u, leave);
+                set(&mut h, &mut b, &u, &u, join);
+            }
+            _ => {
+                set(&mut h, &mut b, &m, &u, json!({ "membership": "ban" }));
+                set(&mut h, &mut b, &m, &u, leave);
+                set(&mut h, &mut b, &u, &u, join);
+            }
+        }
+        for _ in 0..messages_per_join {
+            say(&mut h, &mut b, &mut rng, &joined);
+        }
+    }
+    // The fork.
+    let pick = |rng: &mut StdRng| users[rng.random_range(5..members)].clone();
+    let mut first = b.clone();
+    let mut second = b;
+    for _ in 0..2 {
+        let u = pick(&mut rng);
+        set(
+            &mut h,
+            &mut first,
+            &u,
+            &u,
+            json!({ "membership": "join", "displayname": "renamed" }),
+        );
+    }
+    let u = pick(&mut rng);
+    set(&mut h, &mut first, &u, &u, json!({ "membership": "leave" }));
+    let (m, u) = (mods[1].clone(), pick(&mut rng));
+    set(
+        &mut h,
+        &mut first,
+        &m,
+        &u,
+        json!({ "membership": "leave", "reason": "kick" }),
+    );
+    let promoted = pick(&mut rng);
+    power(&mut h, &mut second, &promoted, 50);
+    for u in &users[members..members + 2] {
+        set(&mut h, &mut second, u, u, json!({ "membership": "join" })).expect("join");
+    }
+    let (m, u) = (mods[2].clone(), pick(&mut rng));
+    set(&mut h, &mut second, &m, &u, json!({ "membership": "ban" }));
+    let u = pick(&mut rng);
+    let processed = h
+        .send(
+            &mut first,
+            &u,
+            member,
+            Some(u.as_str()),
+            json!({ "membership": "join", "displayname": "being processed" }),
+        )
+        .expect("the processed event");
+    (h, vec![first, second], processed)
+}
+
+/// `resolve_states` as it was (with the fix for the unstored event's chain): the full chain
+/// of every map, every event in them loaded.
+async fn full_chain_resolve(
+    store: &PostgresStore,
+    cache: &DashMap<OwnedEventId, Pdu>,
+    room_id: &ruma::RoomId,
+    rules: &RoomVersionRules,
+    maps: &[StateMap<OwnedEventId>],
+) -> (StateMap<OwnedEventId>, usize, std::time::Duration) {
+    let started = std::time::Instant::now();
+    let mut chains: Vec<EventIdSet<OwnedEventId>> = Vec::new();
+    let mut all_ids: HashSet<OwnedEventId> = HashSet::new();
+    for m in maps {
+        let ids: Vec<OwnedEventId> = m.values().cloned().collect();
+        let cited: HashSet<OwnedEventId> = ids
+            .iter()
+            .filter_map(|id| cache.get(id).map(|p| p.auth_events().to_vec()))
+            .flatten()
+            .collect();
+        let mut start = ids.clone();
+        start.extend(cited.iter().cloned());
+        let chain = asaroton_store::EventStore::auth_chain(store, &start)
+            .await
+            .unwrap();
+        let mut set = EventIdSet::new();
+        for id in chain.into_iter().chain(cited) {
+            all_ids.insert(id.clone());
+            set.insert(id);
+        }
+        all_ids.extend(ids);
+        chains.push(set);
+    }
+    if let Ok(create_id) = asaroton_core::pdu::create_event_id_for_room(room_id) {
+        all_ids.insert(create_id);
+    }
+    let missing: Vec<OwnedEventId> = all_ids
+        .into_iter()
+        .filter(|id| !cache.contains_key(id))
+        .collect();
+    let loaded = asaroton_store::EventStore::get_events(store, &missing)
+        .await
+        .unwrap();
+    let count = loaded.len();
+    for e in loaded {
+        cache.insert(e.pdu.event_id().to_owned(), e.pdu);
+    }
+    let chains_and_loading = started.elapsed();
+    let fetch = |id: &ruma::EventId| cache.get(id).map(|p| p.clone());
+    let resolved = state::resolve(rules, maps, chains, fetch, |c| {
+        Some(conflicted_state_subgraph(&fetch, c))
+    })
+    .unwrap();
+    (resolved, count, chains_and_loading)
+}
+
+fn median(mut v: Vec<std::time::Duration>) -> std::time::Duration {
+    v.sort();
+    v[v.len() / 2]
+}
+
+/// Old and new side by side on a large room (run on purpose: `--run-ignored only`; the
+/// numbers mean most in a release build).
+#[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+#[ignore = "a measurement, not a check: builds a room of some 38,000 events"]
+async fn measure_a_large_room(pool: sqlx::PgPool) {
+    let store = PostgresStore::from_pool(pool);
+    let members: usize = std::env::var("BIG_ROOM_MEMBERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5000);
+    let built = std::time::Instant::now();
+    let (h, branches, processed) = big_room(members, 4, 1);
+    let room_id = h.room_id.clone().unwrap();
+    eprintln!(
+        "built {} events ({members} members) in {:?}",
+        h.order.len(),
+        built.elapsed()
+    );
+    store
+        .create_room(RoomInfo {
+            room_id: room_id.clone(),
+            room_version: h.version.clone(),
+            creator: None,
+            is_public: false,
+            created_ts: 0,
+        })
+        .await
+        .unwrap();
+    let stored: Vec<Pdu> = h
+        .order
+        .iter()
+        .filter(|p| p.event_id() != processed.event_id())
+        .cloned()
+        .collect();
+    for chunk in stored.chunks(1000) {
+        asaroton_store::EventStore::persist_events(
+            &store,
+            chunk
+                .iter()
+                .map(|p| PersistEvent {
+                    pdu: p.clone(),
+                    state: EventState::Outlier,
+                    soft_failed: false,
+                    backfilled: false,
+                    stream_ordering: None,
+                    current_state_delta: None,
+                    forward_extremities: None,
+                })
+                .collect(),
+        )
+        .await
+        .unwrap();
+    }
+    sqlx::query("ANALYZE").execute(store.pool()).await.unwrap();
+    eprintln!("stored in {:?}", built.elapsed());
+
+    let maps: Vec<StateMap<OwnedEventId>> = branches.iter().map(|b| b.ids.clone()).collect();
+    let unconflicted = maps[0]
+        .iter()
+        .filter(|(k, v)| maps[1].get(*k) == Some(*v))
+        .count();
+    eprintln!(
+        "state maps of {} and {} events, {unconflicted} the same",
+        maps[0].len(),
+        maps[1].len()
+    );
+    // Cold: only the event being processed is cached. Warm: the current state is cached too,
+    // as it is for a room that is in use.
+    for warm in [false, true] {
+        let fill = || {
+            let cache: DashMap<OwnedEventId, Pdu> = DashMap::new();
+            cache.insert(processed.event_id().to_owned(), processed.clone());
+            if warm {
+                for b in &branches {
+                    for p in b.state.values() {
+                        cache.insert(p.event_id().to_owned(), p.clone());
+                    }
+                }
+            }
+            cache
+        };
+        let (mut old_total, mut old_part, mut new_total, mut new_part) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut old_loaded, mut new_stats) = (0, None);
+        let rounds: usize = std::env::var("BIG_ROOM_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(7);
+        for _ in 0..rounds {
+            let cache = fill();
+            let started = std::time::Instant::now();
+            let (old_state, loaded, part) =
+                full_chain_resolve(&store, &cache, &room_id, &h.rules, &maps).await;
+            old_total.push(started.elapsed());
+            old_part.push(part);
+            old_loaded = loaded;
+
+            let cache = fill();
+            let started = std::time::Instant::now();
+            let chains = auth_chains(&store, &maps, &cache, WalkLimits::default())
+                .await
+                .unwrap();
+            new_part.push(started.elapsed());
+            let cache = fill();
+            let started = std::time::Instant::now();
+            let (new_state, stats) = resolve(
+                &store,
+                &room_id,
+                &h.rules,
+                &maps,
+                &cache,
+                WalkLimits::default(),
+            )
+            .await
+            .unwrap();
+            new_total.push(started.elapsed());
+            new_stats = Some((stats, chains.auth_difference.len()));
+            assert_eq!(old_state, new_state);
+        }
+        let (stats, difference) = new_stats.unwrap();
+        eprintln!(
+            "{}: full chains: {:?} for resolve_states, {:?} of it chains and loading, {old_loaded} events loaded",
+            if warm { "warm cache" } else { "cold cache" },
+            median(old_total),
+            median(old_part),
+        );
+        eprintln!(
+            "{}: new: {:?} for resolve_states, {:?} for the chains alone, {} events loaded, {} reruns; auth difference {difference}; {:?}",
+            if warm { "warm cache" } else { "cold cache" },
+            median(new_total),
+            median(new_part),
+            stats.loaded,
+            stats.reruns,
+            stats.chains,
+        );
+    }
+}

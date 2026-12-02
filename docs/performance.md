@@ -55,6 +55,36 @@ What changed:
   incrementally per room and user; idle rooms are skipped in incremental syncs through two set
   queries.
 
+## State resolution in large rooms (2026-12-02)
+
+Incoming federation events that build on several branches are resolved under the room lock,
+and resolution used to read the full auth chain of every state map and load every event in
+it: in a room with thousands of members, most of the room. It now reads only the chains of
+the conflicted events and settles the rest by a short walk upwards from the few events whose
+place in the unconflicted state's chain matters (`crates/asaroton-federation/src/state_res.rs`
+explains why that gives the same auth difference). `measure_a_large_room` in its tests
+(`cargo test --release -p asaroton-federation --lib measure_a_large_room -- --ignored
+--nocapture`) builds a room of 5,000 members with membership histories, power level and join
+rule changes and 20,000 messages (38,049 events), and resolves a fork where both branches
+changed a little state (two state maps of 5,004 and 5,006 events, 4,997 the same). Medians of
+7 to 11 rounds, release build, a shared and busy machine:
+
+| | Before | After |
+|---|---|---|
+| Events loaded, empty cache | 10,068 | 33 |
+| Events loaded, current state cached | 5,056 | 13 |
+| `resolve_states`, empty cache | 266-613 ms | 56-61 ms |
+| `resolve_states`, current state cached | 197-380 ms | 14-18 ms |
+
+Most of the 56-61 ms with an empty cache is one 40 ms wait: sqlx 0.9 does not set
+`TCP_NODELAY` on its connections, and a query whose parameters come to more than some 25 KB
+(here an array of 900 event IDs) then waits for a delayed acknowledgement. Measured with an
+array of text IDs and `SELECT 'x' FROM unnest($1) LIMIT 1`: 500 IDs take 41 ms, 100 take
+0.1 ms; with `TCP_NODELAY` set (a patched sqlx-core, not committed) 500 IDs take 0.2 ms and
+5,000 take 1 ms. With it the same room resolves in 16-18 ms with an empty cache (before:
+483-495 ms) and 12-17 ms with the state cached (before: 121-126 ms). Any query with large
+parameters pays this wait over TCP, not only this one.
+
 ## Next steps
 
 1. The incremental sync with new events still spends most of its statements per room (timeline,
@@ -63,3 +93,5 @@ What changed:
 2. The federation receive path reloads room state per incoming event; the hot-room cache could
    serve it as well once it is also updated by federation writes.
 3. Profile federation fan-out separately; the sender batches per destination already.
+4. Connections to PostgreSQL over TCP without `TCP_NODELAY` (see above): a unix socket, or a
+   sqlx that sets it.
