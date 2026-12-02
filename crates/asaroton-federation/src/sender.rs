@@ -17,7 +17,10 @@
 //! source from flooding the federation, which has happened.
 
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -40,6 +43,9 @@ const MAX_EDUS: usize = 100;
 const MAX_ITEMS: usize = MAX_PDUS + MAX_EDUS;
 const MIN_RETRY: Duration = Duration::from_secs(2);
 const MAX_RETRY: Duration = Duration::from_hours(1);
+/// Contact from a destination ends its backoff at most once in this time, so a server that
+/// can reach us while we cannot reach it is not tried much more often than the backoff says.
+const CONTACT_RESET_SPACING: Duration = Duration::from_mins(10);
 /// A batch that could not be delivered is retried unchanged for this long. After that the
 /// destination can no longer be busy with it, and the queue may hold fresher state.
 const PENDING_MAX_AGE: Duration = Duration::from_hours(1);
@@ -62,12 +68,16 @@ struct Wake {
     any: Notify,
     /// Something that must not wait was queued: a PDU or a to-device message.
     urgent: Notify,
+    /// The worker waits out a backoff that contact from the destination may end.
+    backing_off: AtomicBool,
 }
 
 /// The sender's shared state: the workers and the limits that span destinations.
 #[derive(Debug)]
 pub struct SenderHandle {
     workers: DashMap<OwnedServerName, Arc<Wake>>,
+    /// When each server last made an authenticated request to us.
+    contacts: DashMap<OwnedServerName, Ts>,
     /// Budget for EDU-only transactions over all destinations.
     budget: Mutex<Rate>,
     /// Transactions of any kind in the current minute, for the alarm.
@@ -87,6 +97,7 @@ impl SenderHandle {
         let now = Instant::now();
         Self {
             workers: DashMap::new(),
+            contacts: DashMap::new(),
             budget: Mutex::new(Rate::new(
                 (per_minute / 2).max(1),
                 Duration::from_mins(1) / per_minute,
@@ -115,6 +126,28 @@ impl SenderHandle {
         if urgent {
             wake.urgent.notify_one();
         }
+    }
+
+    /// Note an authenticated request from `origin`. The server is evidently up again, so a
+    /// worker waiting out a backoff for it may try at once instead of after the backoff.
+    pub fn heard_from(&self, origin: &ServerName) {
+        let now = now_ts();
+        if let Some(mut last) = self.contacts.get_mut(origin) {
+            *last = now;
+        } else {
+            self.contacts.insert(origin.to_owned(), now);
+        }
+        // The worker raises its flag before it reads the contact time; this writes the
+        // contact time before it reads the flag. One of the two sees the other.
+        if let Some(wake) = self.workers.get(origin)
+            && wake.backing_off.load(Ordering::SeqCst)
+        {
+            wake.any.notify_one();
+        }
+    }
+
+    fn last_contact(&self, server: &ServerName) -> Option<Ts> {
+        self.contacts.get(server).map(|t| *t)
     }
 
     /// Take one EDU-only transaction from the shared budget, or learn how long to wait.
@@ -459,6 +492,30 @@ fn next_retry(previous_ms: i64, requested: Option<Duration>) -> Duration {
     doubled.max(requested.unwrap_or_default()).min(MAX_RETRY)
 }
 
+/// How long before contact from the destination may end a backoff: not while a delay the
+/// destination asked for still runs, and not within [`CONTACT_RESET_SPACING`] of the last time
+/// contact ended one.
+fn contact_opens_in(
+    asked_until: Option<Ts>,
+    last_reset: Option<Instant>,
+    now: Ts,
+    now_instant: Instant,
+) -> Duration {
+    let asked = asked_until
+        .and_then(|until| u64::try_from(until - now).ok())
+        .map(Duration::from_millis)
+        .unwrap_or_default();
+    let spacing = last_reset
+        .map(|at| CONTACT_RESET_SPACING.saturating_sub(now_instant.saturating_duration_since(at)))
+        .unwrap_or_default();
+    asked.max(spacing)
+}
+
+/// Whether the destination contacted us after the attempt that failed last.
+fn contacted_since_failure(contact: Option<Ts>, state: &DestinationState) -> bool {
+    matches!((contact, state.retry_last_ts), (Some(contact), Some(failed)) if contact > failed)
+}
+
 /// The time left before a failing destination may be tried again.
 fn backoff_left(state: &DestinationState, now: Ts) -> Option<Duration> {
     let last = state.retry_last_ts?;
@@ -520,17 +577,42 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
     // Items per transaction; smaller after the destination called one too large.
     let mut cap = MAX_ITEMS;
     let mut pace = Pace::new(Instant::now());
+    // Until when the destination asked us to stay away, and when its contact last ended a
+    // backoff.
+    let mut asked_until: Option<Ts> = None;
+    let mut contact_reset: Option<Instant> = None;
     loop {
-        let state = store
+        let mut state = store
             .destination_state(&destination)
             .await
             .unwrap_or_default();
-        if let Some(wait) = backoff_left(&state, now_ts()) {
-            tokio::select! {
-                () = tokio::time::sleep(wait) => {}
-                () = wake.any.notified() => {}
+        let now = now_ts();
+        if let Some(wait) = backoff_left(&state, now) {
+            let opens_in = contact_opens_in(asked_until, contact_reset, now, Instant::now());
+            let ended = opens_in.is_zero() && {
+                wake.backing_off.store(true, Ordering::SeqCst);
+                contacted_since_failure(fed.sender.last_contact(&destination), &state)
+            };
+            if ended {
+                wake.backing_off.store(false, Ordering::SeqCst);
+                tracing::info!(%destination, backoff_left = ?wait, "the destination contacted us; trying it now instead of after the backoff");
+                contact_reset = Some(Instant::now());
+                state.retry_last_ts = None;
+                state.retry_interval_ms = 0;
+                let _ = store.set_destination_state(&destination, &state).await;
+            } else {
+                let wait = if opens_in.is_zero() {
+                    wait
+                } else {
+                    wait.min(opens_in)
+                };
+                tokio::select! {
+                    () = tokio::time::sleep(wait) => {}
+                    () = wake.any.notified() => {}
+                }
+                wake.backing_off.store(false, Ordering::SeqCst);
+                continue;
             }
-            continue;
         }
 
         let batch = match pending
@@ -613,6 +695,7 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                 }
                 tracing::debug!(%destination, pdu_count, edu_count, edu_types = %batch.edu_types.join(","), %txn_id, "transaction sent");
                 let _ = store.delete_outbox_items(&batch.ids).await;
+                asked_until = None;
                 let _ = store
                     .set_destination_state(
                         &destination,
@@ -642,6 +725,8 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                     pending = Some(batch);
                 }
                 let now = now_ts();
+                asked_until = requested
+                    .map(|d| now.saturating_add(i64::try_from(d.as_millis()).unwrap_or(i64::MAX)));
                 let _ = store
                     .set_destination_state(
                         &destination,
@@ -745,6 +830,60 @@ mod tests {
         assert_eq!(backoff_left(&failing, 14_000), None);
         assert_eq!(backoff_left(&failing, 99_000), None);
         assert_eq!(backoff_left(&DestinationState::default(), 11_000), None);
+    }
+
+    #[test]
+    fn only_contact_after_the_last_failure_counts() {
+        let failing = DestinationState {
+            failure_ts: Some(1_000),
+            retry_last_ts: Some(10_000),
+            retry_interval_ms: 3_600_000,
+            last_successful_ts: None,
+        };
+        assert!(!contacted_since_failure(None, &failing));
+        assert!(!contacted_since_failure(Some(9_999), &failing));
+        assert!(!contacted_since_failure(Some(10_000), &failing));
+        assert!(contacted_since_failure(Some(10_001), &failing));
+        assert!(!contacted_since_failure(
+            Some(10_001),
+            &DestinationState::default()
+        ));
+    }
+
+    #[test]
+    fn contact_waits_for_a_requested_delay_and_the_spacing() {
+        let start = Instant::now();
+        let later = |d: Duration| start.checked_add(d).unwrap();
+        // Nothing holds it back.
+        assert_eq!(contact_opens_in(None, None, 50_000, start), Duration::ZERO);
+        // The destination asked for 20 s at 40 s: 10 s are left at 50 s, none at 60 s.
+        assert_eq!(
+            contact_opens_in(Some(60_000), None, 50_000, start),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            contact_opens_in(Some(60_000), None, 61_000, start),
+            Duration::ZERO
+        );
+        // Contact ended a backoff a minute ago: nine minutes to go.
+        assert_eq!(
+            contact_opens_in(None, Some(start), 50_000, later(Duration::from_mins(1))),
+            Duration::from_mins(9)
+        );
+        assert_eq!(
+            contact_opens_in(None, Some(start), 50_000, later(CONTACT_RESET_SPACING)),
+            Duration::ZERO
+        );
+        // Both: the longer one counts.
+        assert_eq!(
+            contact_opens_in(
+                Some(60_000),
+                Some(start),
+                50_000,
+                later(Duration::from_mins(9))
+            ),
+            Duration::from_mins(1)
+        );
     }
 
     #[test]

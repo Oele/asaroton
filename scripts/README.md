@@ -71,6 +71,7 @@ They need `cargo build`, the development database role from `.env.example`, and 
 | `scripts/idlewaketest.py` | A waiting `/sync` or sliding sync is not woken by the device lists of people it shares no room with, and is woken at once by those of a room mate (#133) |
 | `scripts/ssaccountdatatest.py [ROUNDS]` | A change to global account data reaches the user's sliding sync, also when the connection is being answered for another reason at that moment |
 | `scripts/fedsendertest.py` | The federation sender: order, retries, what a failing destination costs the others |
+| `scripts/fedcontacttest.py` | Contact from a destination ends the backoff towards it, except a delay it asked for |
 | `scripts/fedrechecktest.py` | Events that could not be checked when they came are checked again later |
 | `scripts/fedrelaytest.py` | Events that arrive through a third server |
 | `scripts/keyrotationtest.py` | A server that changes its signing key |
