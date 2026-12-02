@@ -1579,14 +1579,24 @@ impl EventStore for PostgresStore {
     }
 
     async fn auth_chain(&self, event_ids: &[OwnedEventId]) -> Result<Vec<OwnedEventId>> {
+        // Each step looked up by index from the events found in the one before: as a plain
+        // recursive join the planner at times hashes all of event_auth on every step, which made
+        // this take seconds in large rooms (tracker #128). `OFFSET 0` keeps the lookup per row;
+        // the start set (a room's state, thousands for /state) is planned for the array it is
+        // given rather than by a generic prepared plan.
         let rows = sqlx::query(
-            "WITH RECURSIVE chain AS (
+            "WITH RECURSIVE chain(auth_event_id) AS (
                 SELECT auth_event_id FROM event_auth WHERE event_id = ANY($1)
                 UNION
-                SELECT ea.auth_event_id FROM event_auth ea JOIN chain c ON ea.event_id = c.auth_event_id
+                SELECT ea.auth_event_id
+                FROM chain c CROSS JOIN LATERAL (
+                    SELECT auth_event_id FROM event_auth
+                    WHERE event_id = c.auth_event_id OFFSET 0
+                ) ea
              ) SELECT auth_event_id FROM chain",
         )
         .bind(strings(event_ids))
+        .persistent(false)
         .fetch_all(&self.pool)
         .await?;
         Ok(ids_from_rows(rows))
