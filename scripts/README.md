@@ -67,6 +67,7 @@ They need `cargo build`, the development database role from `.env.example`, and 
 | `scripts/searchfiltertest.py` | `/search` filters in the query (#81): senders, types, `contains_url` and ignored users with the right count, full pages and `next_batch`; the `net.oele.search_filters` extension (#82): period, message kind (an edit by its new content), links (true and false; `www.` addresses, #84), refused bad values; context only when asked; `keys`; search without words (#83: `net.oele.search_without_words`, newest first, a 400 without a filter) |
 | `scripts/ignoretest.py` | Events of an ignored user stay out of /messages, /context, /event, /relations, /threads, /search and pushes; state events stay |
 | `scripts/ssreceiptstest.py` | Sliding sync hands out read receipts for the rooms of a list, whichever of `lists` and `rooms` the extension names, and again after a lost answer |
+| `scripts/ssprevbatchtest.py` | Sliding sync gives a `prev_batch` with every timeline that has events, also in an answer that is not limited, and paging back from it gives what came before |
 | `scripts/ssaccountdatatest.py [ROUNDS]` | A change to global account data reaches the user's sliding sync, also when the connection is being answered for another reason at that moment |
 | `scripts/fedsendertest.py` | The federation sender: order, retries, what a failing destination costs the others |
 | `scripts/fedrechecktest.py` | Events that could not be checked when they came are checked again later |

@@ -2276,9 +2276,11 @@ impl Services {
         }
         out.limited = more;
         out.expanded_timeline = widened && !events.is_empty();
-        if (initial || more || widened)
-            && let Some(first) = events.first()
-        {
+        // Every timeline with events carries the token to page back from, as Synapse and the
+        // classic sync give it: a client that emptied its cache of the room (the Rust SDK does
+        // so for every room when the ignore list changes) otherwise takes the next message for
+        // the start of the room and never loads what came before (tracker #131).
+        if let Some(first) = events.first() {
             out.prev_batch = Some(StreamToken(first.stream_ordering - 1).to_string());
         }
         // Events newer than the client's position are live, also in a room that is sent in
