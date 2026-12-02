@@ -51,6 +51,15 @@ State resolution for room version 1 is approximated: where the room's history ha
 newest state is taken instead of running the version 1 algorithm, which the state resolution
 library does not implement. Only rooms created with version 1 and never upgraded are affected;
 the server logs a warning when it comes to be in such a room and when the approximation is used.
+State resolution v2 gives the event being processed (not stored yet) an auth chain of its auth
+events only, without their chains, and the conflicted state subgraph of room version 12 holds
+the conflicted events that reach each other through conflicted events (over auth and prev
+events), not every event on an auth path between two of them as the spec defines it. Each on
+its own changes results: with full chains for that event, Complement's
+TestMSC4297StateResolutionV2_1_includes_conflicted_subgraph resolves to the wrong power levels,
+because the power levels event between the two conflicted ones then falls out of the auth
+difference and the subgraph does not bring it back. Both stay as they are until they can be
+corrected together.
 Experimental Complement packages
 still not targeted: faster joins (MSC3902), owned state (MSC3757, needs the `org.matrix.msc3757.10`
 room version), MSC2836, MSC3389, MSC4242.
