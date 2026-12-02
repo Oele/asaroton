@@ -953,29 +953,427 @@ async fn chains_give_the_full_chains_auth_difference_and_resolution() {
     assert!(cov.states_differing_from_a_map > 50, "{cov:?}");
 }
 
-/// The cached auth events of an unconflicted event that is not stored are in every chain,
-/// but nothing below them is on their account: they are not stored links. Built by hand,
-/// as no server has such an event; the walk must not take its cached link for a stored one.
-#[tokio::test]
-async fn a_cached_link_of_an_unstored_unconflicted_event_reaches_no_further() {
-    let rules = room_version::rules(&RoomVersionId::V10).unwrap();
-    let key = SigningKey::generate("k1").unwrap();
-    let room_id = OwnedRoomId::try_from("!handmade:example.org").unwrap();
-    let make = |state_key: &str, auth: Vec<OwnedEventId>| {
+/// Events made by hand, with whatever auth events a case needs (no server would accept
+/// most of them; state resolution's graph reads do not care).
+struct Handmade {
+    rules: RoomVersionRules,
+    key: SigningKey,
+    room_id: OwnedRoomId,
+}
+
+impl Handmade {
+    fn new() -> Self {
+        Self {
+            rules: room_version::rules(&RoomVersionId::V10).unwrap(),
+            key: SigningKey::generate("k1").unwrap(),
+            room_id: OwnedRoomId::try_from("!handmade:example.org").unwrap(),
+        }
+    }
+
+    fn make(&self, state_key: &str, auth: Vec<OwnedEventId>) -> Pdu {
+        self.make_after(state_key, auth, Vec::new())
+    }
+
+    fn make_after(&self, state_key: &str, auth: Vec<OwnedEventId>, prev: Vec<OwnedEventId>) -> Pdu {
         PduBuilder::new(
             OwnedUserId::try_from("@admin:example.org").unwrap(),
             TimelineEventType::from("org.example.test"),
         )
         .state_key(state_key)
-        .room_id(room_id.clone())
+        .room_id(self.room_id.clone())
         .content(&json!({ "name": state_key }))
         .unwrap()
-        .prev_events(Vec::<OwnedEventId>::new())
+        .prev_events(prev)
         .auth_events(auth)
         .depth(UInt::from(1u32))
-        .build(&rules, &key, server_name!("example.org"))
+        .build(&self.rules, &self.key, server_name!("example.org"))
         .unwrap()
+    }
+}
+
+// ---------------------------------------------------------------- the conflicted state subgraph
+
+/// The conflicted state subgraph of hand-built graphs: `edges` are (event, its auth events)
+/// from later to earlier, `conflicted` the conflicted state set.
+fn subgraph_of(edges: &[(&str, &[&str])], conflicted: &[&str], expected: &[&str]) {
+    let hand = Handmade::new();
+    let mut made: HashMap<String, Pdu> = HashMap::new();
+    // Earliest first, so that every auth event is made before the events citing it.
+    for (name, auth) in edges.iter().rev() {
+        let auth = auth
+            .iter()
+            .map(|a| made[*a].event_id().to_owned())
+            .collect();
+        made.insert((*name).to_owned(), hand.make(name, auth));
+    }
+    let names: HashMap<OwnedEventId, String> = made
+        .iter()
+        .map(|(n, p)| (p.event_id().to_owned(), n.clone()))
+        .collect();
+    let by_id: HashMap<OwnedEventId, Pdu> = made
+        .values()
+        .map(|p| (p.event_id().to_owned(), p.clone()))
+        .collect();
+    let fetch = |id: &ruma::EventId| by_id.get(id).cloned();
+    let set: StateMap<Vec<OwnedEventId>> = conflicted
+        .iter()
+        .map(|c| {
+            (
+                (StateEventType::from("org.example.test"), (*c).to_owned()),
+                vec![made[*c].event_id().to_owned()],
+            )
+        })
+        .collect();
+    let got: BTreeSet<String> = conflicted_state_subgraph(&fetch, &set)
+        .iter()
+        .map(|id| names[id].clone())
+        .collect();
+    let expected: BTreeSet<String> = expected.iter().map(|s| (*s).to_owned()).collect();
+    assert_eq!(got, expected, "edges {edges:?}, conflicted {conflicted:?}");
+}
+
+#[test]
+fn the_subgraph_holds_the_events_on_auth_paths_between_conflicted_events() {
+    // A path through events that are not conflicted; what lies below the last conflicted
+    // event, and a branch that reaches no conflicted event, are not on it.
+    subgraph_of(
+        &[
+            ("c1", &["x", "w"]),
+            ("x", &["y"]),
+            ("w", &["base"]),
+            ("y", &["c2"]),
+            ("c2", &["below"]),
+            ("below", &["base"]),
+            ("base", &[]),
+        ],
+        &["c1", "c2"],
+        &["c1", "x", "y", "c2"],
+    );
+    // A diamond: both ways down from one conflicted event to the other.
+    subgraph_of(
+        &[
+            ("c1", &["a", "b"]),
+            ("a", &["c2"]),
+            ("b", &["c2"]),
+            ("c2", &["base"]),
+            ("base", &[]),
+        ],
+        &["c1", "c2"],
+        &["c1", "a", "b", "c2"],
+    );
+    // No path: both reach the same event, but neither reaches the other.
+    subgraph_of(
+        &[
+            ("c1", &["a"]),
+            ("c2", &["b"]),
+            ("a", &["base"]),
+            ("b", &["base"]),
+            ("base", &[]),
+        ],
+        &["c1", "c2"],
+        &[],
+    );
+    // Paths through a conflicted event, and one conflicted event on no path.
+    subgraph_of(
+        &[
+            ("c1", &["c2"]),
+            ("lone", &["base"]),
+            ("c2", &["x"]),
+            ("x", &["c3", "base"]),
+            ("c3", &["base"]),
+            ("base", &[]),
+        ],
+        &["c1", "c2", "c3", "lone"],
+        &["c1", "c2", "x", "c3"],
+    );
+
+    // Only auth links make a path, not prev events (which the old subgraph also followed):
+    // c1 comes after y, which cites c2.
+    let hand = Handmade::new();
+    let c2 = hand.make("c2", vec![]);
+    let y = hand.make("y", vec![c2.event_id().to_owned()]);
+    let c1 = hand.make_after("c1", vec![], vec![y.event_id().to_owned()]);
+    let by_id: HashMap<OwnedEventId, Pdu> = [&c1, &c2, &y]
+        .into_iter()
+        .map(|p| (p.event_id().to_owned(), p.clone()))
+        .collect();
+    let set: StateMap<Vec<OwnedEventId>> = [&c1, &c2]
+        .into_iter()
+        .map(|p| {
+            (
+                (
+                    StateEventType::from("org.example.test"),
+                    p.state_key().unwrap().to_owned(),
+                ),
+                vec![p.event_id().to_owned()],
+            )
+        })
+        .collect();
+    let fetch = |id: &ruma::EventId| by_id.get(id).cloned();
+    assert!(conflicted_state_subgraph(&fetch, &set).is_empty());
+}
+
+/// The events on auth paths between `ends`, by the definition: every path from an end
+/// (enumerated one by one) that comes to another end, with every event on it.
+fn paths_between_by_definition(
+    links: &HashMap<OwnedEventId, Vec<OwnedEventId>>,
+    ends: &HashSet<OwnedEventId>,
+) -> HashSet<OwnedEventId> {
+    fn walk(
+        path: &mut Vec<OwnedEventId>,
+        links: &HashMap<OwnedEventId, Vec<OwnedEventId>>,
+        ends: &HashSet<OwnedEventId>,
+        out: &mut HashSet<OwnedEventId>,
+    ) {
+        let last = path.last().unwrap().clone();
+        if path.len() > 1 && ends.contains(&last) {
+            out.extend(path.iter().cloned());
+        }
+        for next in links.get(&last).into_iter().flatten() {
+            path.push(next.clone());
+            walk(path, links, ends, out);
+            path.pop();
+        }
+    }
+    let mut out = HashSet::new();
+    for e in ends {
+        walk(&mut vec![e.clone()], links, ends, &mut out);
+    }
+    out
+}
+
+/// The subgraph worked out against the definition, on many random auth graphs: events citing
+/// earlier ones, some of them unknown (no links to follow), and a few conflicted events.
+#[test]
+fn the_subgraph_matches_its_definition_on_random_graphs() {
+    let mut rng = StdRng::seed_from_u64(4297);
+    let (mut cases, mut with_paths, mut through_others, mut with_unknown) = (0, 0, 0, 0);
+    for _ in 0..5000 {
+        let n = rng.random_range(2..18);
+        let ids: Vec<OwnedEventId> = (0..n)
+            .map(|i| OwnedEventId::try_from(format!("$e{i}")).unwrap())
+            .collect();
+        let density = rng.random_range(1..4);
+        let unknown: HashSet<usize> = (0..n).filter(|_| rng.random_bool(0.08)).collect();
+        let mut links: HashMap<OwnedEventId, Vec<OwnedEventId>> = HashMap::new();
+        for i in 1..n {
+            if unknown.contains(&i) {
+                continue;
+            }
+            let mut auth: Vec<OwnedEventId> = Vec::new();
+            for _ in 0..rng.random_range(0..=density) {
+                let j = rng.random_range(0..i);
+                if !auth.contains(&ids[j]) {
+                    auth.push(ids[j].clone());
+                }
+            }
+            links.insert(ids[i].clone(), auth);
+        }
+        let ends: HashSet<OwnedEventId> = (0..rng.random_range(1..6))
+            .map(|_| ids[rng.random_range(0..n)].clone())
+            .collect();
+        let expected = paths_between_by_definition(&links, &ends);
+        let got = super::on_auth_paths(&ends, |id| links.get(id).cloned());
+        assert_eq!(got, expected, "links {links:?}, ends {ends:?}");
+        cases += 1;
+        with_paths += usize::from(!expected.is_empty());
+        through_others += usize::from(expected.iter().any(|e| !ends.contains(e)));
+        with_unknown += usize::from(
+            links
+                .values()
+                .flatten()
+                .any(|a| unknown.iter().any(|u| ids[*u] == *a)),
+        );
+    }
+    eprintln!(
+        "{cases} graphs, {with_paths} with paths, {through_others} through events not conflicted, {with_unknown} citing unknown events"
+    );
+    assert!(with_paths > 1500 && through_others > 600 && with_unknown > 1000);
+}
+
+/// MSC4297's "Problem B", which Complement's
+/// `TestMSC4297StateResolutionV2_1_includes_conflicted_subgraph` plays: power levels PL1, PL2
+/// (by Alice, giving Bob 50) and PL3 (by Bob, giving Charlie 50) in a row; Zara and Eve join
+/// after PL3 on two branches, and a server that missed PL2 and PL3 claims for Eve's later
+/// events the state with PL1. PL2 is in every auth chain, so not in the auth difference; it
+/// lies on the auth path from PL3 to PL1, both conflicted, so it is in the conflicted state
+/// subgraph, and with it PL3 passes the iterative auth checks: the state keeps PL3. Without
+/// PL2, PL3 fails against PL1 (Bob has no power there) and the room would go back to PL1.
+#[tokio::test]
+async fn problem_b_of_msc4297_keeps_the_newest_power_levels() {
+    let (mut h, mut b) = History::new(4297, RoomVersionId::V12, 6);
+    let admin = h.admin.clone();
+    let [alice, bob, charlie, zara, eve] = [0, 1, 2, 3, 4].map(|i| h.users[i].clone());
+    let member = TimelineEventType::RoomMember;
+    let pl = |users: Value| {
+        json!({ "users_default": 0, "state_default": 50, "events_default": 0,
+            "invite": 0, "kick": 50, "ban": 50, "redact": 50, "users": users })
     };
+    let pl1 = h
+        .send(
+            &mut b,
+            &admin,
+            TimelineEventType::RoomPowerLevels,
+            Some(""),
+            pl(json!({ alice.as_str(): 100 })),
+        )
+        .unwrap();
+    for u in [&alice, &bob, &charlie] {
+        h.send(
+            &mut b,
+            u,
+            member.clone(),
+            Some(u.as_str()),
+            json!({ "membership": "join" }),
+        )
+        .unwrap();
+    }
+    let at_charlie = b.clone();
+    let pl2 = h
+        .send(
+            &mut b,
+            &alice,
+            TimelineEventType::RoomPowerLevels,
+            Some(""),
+            pl(json!({ alice.as_str(): 100, bob.as_str(): 50 })),
+        )
+        .unwrap();
+    let pl3 = h
+        .send(
+            &mut b,
+            &bob,
+            TimelineEventType::RoomPowerLevels,
+            Some(""),
+            pl(json!({ alice.as_str(): 100, bob.as_str(): 50, charlie.as_str(): 50 })),
+        )
+        .unwrap();
+    let mut zara_branch = b.clone();
+    h.send(
+        &mut zara_branch,
+        &zara,
+        member.clone(),
+        Some(zara.as_str()),
+        json!({ "membership": "join" }),
+    )
+    .unwrap();
+    let mut eve_branch = b.clone();
+    h.send(
+        &mut eve_branch,
+        &eve,
+        member.clone(),
+        Some(eve.as_str()),
+        json!({ "membership": "join" }),
+    )
+    .unwrap();
+    let at_eve_join = eve_branch.clone();
+    let mut last = None;
+    for i in 0..5 {
+        last = h.send(
+            &mut eve_branch,
+            &eve,
+            member.clone(),
+            Some(eve.as_str()),
+            json!({ "membership": "join", "displayname": format!("Eve {i}") }),
+        );
+    }
+    // The event being processed: Eve's last change, not stored yet.
+    let x = last.unwrap();
+    let before_x = h.order.iter().rev().nth(1).unwrap().event_id().to_owned();
+    // The state the other server claims before x: PL1 and the members before PL2, without
+    // the creator, with Eve's membership before x; then the state after x.
+    let mut claimed = at_charlie.ids.clone();
+    claimed.retain(|(ty, key), _| !(ty == &StateEventType::RoomMember && key == admin.as_str()));
+    claimed.insert(member_key(&eve), before_x);
+    claimed.insert(pl_key(), pl1.event_id().to_owned());
+    let mut after = claimed;
+    after.insert(member_key(&eve), x.event_id().to_owned());
+    let maps = vec![after, zara_branch.ids.clone(), at_eve_join.ids.clone()];
+
+    let known: HashMap<OwnedEventId, Pdu> = h
+        .order
+        .iter()
+        .map(|p| (p.event_id().to_owned(), p.clone()))
+        .collect();
+    let fetch = |id: &ruma::EventId| known.get(id).cloned();
+    let power_levels = |state: &StateMap<OwnedEventId>| {
+        let id = state.get(&pl_key()).unwrap();
+        [&pl1, &pl2, &pl3]
+            .iter()
+            .position(|p| p.event_id() == id)
+            .map(|i| format!("PL{}", i + 1))
+    };
+
+    // The spec's auth chains: everything reached over auth events, x's too.
+    let chains: Vec<HashSet<OwnedEventId>> = maps
+        .iter()
+        .map(|m| {
+            let mut seen = HashSet::new();
+            let mut stack: Vec<OwnedEventId> = m.values().cloned().collect();
+            while let Some(id) = stack.pop() {
+                for a in known.get(&id).map(Pdu::auth_events).into_iter().flatten() {
+                    if seen.insert(a.clone()) {
+                        stack.push(a.clone());
+                    }
+                }
+            }
+            seen
+        })
+        .collect();
+    assert!(chains.iter().all(|c| c.contains(pl2.event_id())));
+    assert!(!auth_difference(&chains).contains(pl2.event_id()));
+    let set: StateMap<Vec<OwnedEventId>> = [(
+        pl_key(),
+        vec![pl1.event_id().to_owned(), pl3.event_id().to_owned()],
+    )]
+    .into();
+    assert!(conflicted_state_subgraph(&fetch, &set).contains(pl2.event_id()));
+    let by_spec = state::resolve(&h.rules, &maps, to_id_sets(&chains), fetch, |c| {
+        Some(conflicted_state_subgraph(&fetch, c))
+    })
+    .unwrap();
+    assert_eq!(power_levels(&by_spec).as_deref(), Some("PL3"));
+    // Without the subgraph's events between the conflicted ones (as the old subgraph had
+    // it), the room goes back to PL1: what Complement saw.
+    let without = state::resolve(&h.rules, &maps, to_id_sets(&chains), fetch, |c| {
+        Some(c.values().flatten().cloned().collect())
+    })
+    .unwrap();
+    assert_eq!(power_levels(&without).as_deref(), Some("PL1"));
+
+    // And so does resolve, with x not stored and only x cached, or everything cached.
+    let mut graph = MemGraph::default();
+    for p in h.order.iter().filter(|p| p.event_id() != x.event_id()) {
+        graph.store(p.clone());
+    }
+    for warm in [false, true] {
+        let cache: DashMap<OwnedEventId, Pdu> = DashMap::new();
+        cache.insert(x.event_id().to_owned(), x.clone());
+        if warm {
+            for (id, p) in &known {
+                cache.insert(id.clone(), p.clone());
+            }
+        }
+        let (resolved, _) = resolve(
+            &graph,
+            h.room_id.as_deref().unwrap(),
+            &h.rules,
+            &maps,
+            &cache,
+            WalkLimits::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved, by_spec, "warm {warm}");
+    }
+}
+
+/// The cached auth events of an unconflicted event that is not stored are in every chain,
+/// but nothing below them is on their account: they are not stored links. Built by hand,
+/// as no server has such an event; the walk must not take its cached link for a stored one.
+#[tokio::test]
+async fn a_cached_link_of_an_unstored_unconflicted_event_reaches_no_further() {
+    let hand = Handmade::new();
+    let make = |state_key: &str, auth: Vec<OwnedEventId>| hand.make(state_key, auth);
     let id = |p: &Pdu| p.event_id().to_owned();
     // a <- y <- w <- unconflicted (not stored); w <- d1 (first map); a <- d2 (second map)
     let a = make("a", vec![]);

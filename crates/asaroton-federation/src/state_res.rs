@@ -800,28 +800,60 @@ async fn load<G: AuthGraph + ?Sized>(
     Ok(n)
 }
 
-/// Room v12: events reachable from the conflicted state set via `auth_events` /
-/// `prev_events` that are themselves part of the conflicted set, plus the set itself.
-fn conflicted_state_subgraph(
+/// The *conflicted state subgraph* of state resolution v2.1 (room version 12), as the spec
+/// defines it: "Starting from an event in the conflicted state set and following
+/// `auth_events` edges may lead to another event in the conflicted state set. The union of
+/// all such paths between any pair of events in the conflicted state set (including
+/// endpoints) forms a subgraph of the original `auth_event` graph". Auth links only, of the
+/// events `fetch` finds (one it does not find has no links that can be followed).
+pub(crate) fn conflicted_state_subgraph(
     fetch: &impl Fn(&EventId) -> Option<Pdu>,
     conflicted: &StateMap<Vec<OwnedEventId>>,
 ) -> EventIdSet<OwnedEventId> {
-    let mut set: EventIdSet<OwnedEventId> = EventIdSet::new();
-    let members: HashSet<OwnedEventId> = conflicted.values().flatten().cloned().collect();
-    let mut stack: Vec<OwnedEventId> = members.iter().cloned().collect();
+    let ends: HashSet<OwnedEventId> = conflicted.values().flatten().cloned().collect();
+    let mut set = EventIdSet::new();
+    for id in on_auth_paths(&ends, |id| fetch(id).map(|p| p.auth_events().to_vec())) {
+        set.insert(id);
+    }
+    set
+}
+
+/// The events on a path of one auth link or more from one of `ends` to another, the two
+/// included. Such a path starts at an end, so it lies in what is reached from the ends: one
+/// walk down from the ends notes the links met, reversed, and one walk up those from the ends
+/// finds the events that reach an end. On a path are the events that reach an end over one
+/// link or more (each is reached from an end, or is one), and the ends reached from another
+/// end. Each event below the ends is looked at once and each of its links once, both ways.
+pub(crate) fn on_auth_paths(
+    ends: &HashSet<OwnedEventId>,
+    auth_events: impl Fn(&EventId) -> Option<Vec<OwnedEventId>>,
+) -> HashSet<OwnedEventId> {
+    let mut citers: HashMap<OwnedEventId, Vec<OwnedEventId>> = HashMap::new();
+    let mut seen: HashSet<OwnedEventId> = ends.clone();
+    let mut stack: Vec<OwnedEventId> = ends.iter().cloned().collect();
     while let Some(id) = stack.pop() {
-        if !set.insert(id.clone()) {
-            continue;
-        }
-        if let Some(p) = fetch(&id) {
-            for next in p.auth_events().iter().chain(p.prev_events()) {
-                if members.contains(next) && !set.contains(next) {
-                    stack.push(next.clone());
-                }
+        for a in auth_events(&id).into_iter().flatten() {
+            let cited_by = citers.entry(a.clone()).or_default();
+            if !cited_by.contains(&id) {
+                cited_by.push(id.clone());
+            }
+            if seen.insert(a.clone()) {
+                stack.push(a);
             }
         }
     }
-    set
+    let mut on_path: HashSet<OwnedEventId> = HashSet::new();
+    let mut stack: Vec<&OwnedEventId> = ends.iter().collect();
+    while let Some(id) = stack.pop() {
+        for c in citers.get(id).into_iter().flatten() {
+            if on_path.insert(c.clone()) {
+                stack.push(c);
+            }
+        }
+    }
+    // An end some end reaches: the cited ends (`citers` holds an event only when cited).
+    on_path.extend(ends.iter().filter(|e| citers.contains_key(*e)).cloned());
+    on_path
 }
 
 #[cfg(test)]
