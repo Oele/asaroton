@@ -318,22 +318,27 @@ impl Services {
                 .map(|m| m.room_id)
                 .collect();
             let deadline = tokio::time::Instant::now() + req.timeout;
-            // A sync is woken by more than concerns it: anybody's presence or device list,
-            // and the membership event of a room that `createRoom` is still writing, which
-            // wakes the creator's sync before there is anything to show. When there turns out
-            // to be nothing to tell, it goes back to waiting; an empty answer long before the
-            // timeout only makes the client ask again.
+            // A sync can still be woken by more than concerns it, such as the membership event
+            // of a room that `createRoom` is still writing, which wakes the creator's sync
+            // before there is anything to show. When there turns out to be nothing to tell, it
+            // goes back to waiting; an empty answer long before the timeout only makes the
+            // client ask again.
             for _ in 0..20 {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
                     break;
                 }
+                // Presence and device lists are reported only of the user and of those
+                // sharing a joined room; anybody else's woke every waiting sync on a busy
+                // server, up to the 20 wake-ups and an early empty answer (tracker #133).
+                // Asked again after each wake-up, as a join may have added someone.
+                let of_interest = self.users_of_interest(&user_id).await?;
                 let news = notifier::wait_for(&mut rx, remaining, |n| match n {
                     Notification::RoomEvent { room_id, .. }
                     | Notification::RoomEphemeral { room_id } => rooms.contains(room_id),
                     Notification::User { user_id: u } => *u == user_id,
-                    // Cheap to re-check; the sync itself filters to relevant users.
-                    Notification::DeviceLists { .. } | Notification::Presence { .. } => true,
+                    Notification::DeviceLists { user_id: u }
+                    | Notification::Presence { user_id: u } => of_interest.contains(u),
                     Notification::Profile { .. } => !req.filter.profile_fields.is_empty(),
                 });
                 // A server that stops answers with what it has: nothing.
@@ -351,6 +356,19 @@ impl Services {
             }
         }
         Ok(result)
+    }
+
+    /// The users whose presence or device-list changes a sync can report to `user`: the user
+    /// and everyone sharing a joined room with them (tracker #133).
+    pub(crate) async fn users_of_interest(&self, user: &UserId) -> Result<HashSet<OwnedUserId>> {
+        let mut users: HashSet<OwnedUserId> = self
+            .store
+            .users_sharing_rooms_with(user)
+            .await?
+            .into_iter()
+            .collect();
+        users.insert(user.to_owned());
+        Ok(users)
     }
 
     /// The token a client should continue from: ours parsed, or Synapse's mapped (see

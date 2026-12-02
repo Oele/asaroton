@@ -1051,11 +1051,24 @@ impl Services {
                 if remaining.is_zero() {
                     break;
                 }
+                // Device-list changes show only through the e2ee extension, and only those of
+                // the user and of people sharing a joined room; presence is never part of a
+                // sliding sync answer. Anybody's woke every waiting connection on a busy server,
+                // up to the 20 wake-ups and an early empty answer (tracker #133). Asked again
+                // after each wake-up, as a join may have added someone.
+                let of_interest = if req.extensions.e2ee {
+                    Some(self.users_of_interest(&user_id).await?)
+                } else {
+                    None
+                };
                 let news = notifier::wait_for(&mut rx, remaining, |n| match n {
                     Notification::RoomEvent { room_id, .. }
                     | Notification::RoomEphemeral { room_id } => rooms.contains(room_id),
                     Notification::User { user_id: u } => *u == user_id,
-                    Notification::DeviceLists { .. } | Notification::Presence { .. } => true,
+                    Notification::DeviceLists { user_id: u } => {
+                        of_interest.as_ref().is_some_and(|users| users.contains(u))
+                    }
+                    Notification::Presence { .. } => false,
                     // A profile change matters to a connection that hands out that user's
                     // profile (MSC4262).
                     Notification::Profile { user_id: u } => base
