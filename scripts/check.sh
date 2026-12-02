@@ -2,6 +2,14 @@
 # Pre-commit / CI check: format, lint, test.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# One run at a time on this machine: sqlx names its test databases after the tests, so two
+# runs at once (from two worktrees, or deploy.sh beside a branch's check) collide on them
+# ("database ... is being accessed by other users") and fail for nothing.
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/asaroton-check.lock"
+if ! flock -n 9; then
+    echo "check.sh: another check.sh runs; waiting for it" >&2
+    flock 9
+fi
 # Store tests need a database; #[sqlx::test] creates throwaway databases from this URL.
 export DATABASE_URL="${DATABASE_URL:-postgres://asaroton:asaroton@localhost/asaroton}"
 # Patched crates must stay patched: a `cargo update` can silently drop a [patch] entry.
