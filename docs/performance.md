@@ -85,6 +85,13 @@ array of text IDs and `SELECT 'x' FROM unnest($1) LIMIT 1`: 500 IDs take 41 ms, 
 483-495 ms) and 12-17 ms with the state cached (before: 121-126 ms). Any query with large
 parameters pays this wait over TCP, not only this one.
 
+Since tracker #129 the chains are the spec's (the event being processed, not stored yet, has
+its auth events' chains in its own) and room version 12 adds the conflicted state subgraph,
+worked out in memory from the events loaded for resolution. The same measurement afterwards,
+on a machine with a load of 20-30: still 33 events loaded with an empty cache and 13 with the
+state cached, 59 ms and 16 ms (full chains: 612 ms and 227 ms). The same room as version 12
+(`BIG_ROOM_VERSION=12`): the same counts, 73 ms and 14 ms.
+
 ## Next steps
 
 1. The incremental sync with new events still spends most of its statements per room (timeline,
