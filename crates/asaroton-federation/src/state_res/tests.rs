@@ -1,0 +1,1051 @@
+//! Differential tests: the chains [`auth_chains`] works out give the same auth difference, and
+//! state resolution the same state, as the full auth chains, over many generated rooms with
+//! forks. The full chains are computed here directly from the spec's definition, over every
+//! event whose auth events are known (stored, or cached because not stored yet).
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use asaroton_core::{Pdu, SigningKey, auth, builder::PduBuilder, room_version, state};
+use asaroton_store::{AuthCiter, EventState, PersistEvent, PostgresStore, RoomInfo, RoomStore};
+use async_trait::async_trait;
+use dashmap::DashMap;
+use rand::{Rng, SeedableRng, rngs::StdRng, seq::IndexedRandom};
+use ruma::{
+    MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedUserId, RoomVersionId, UInt,
+    UserId,
+    events::{StateEventType, TimelineEventType},
+    room_version_rules::RoomVersionRules,
+    server_name,
+    state_res::{StateMap, utils::event_id_set::EventIdSet},
+};
+use serde_json::{Value, json};
+
+use super::{AuthGraph, Link, WalkLimits, auth_chains, conflicted_state_subgraph, resolve};
+
+// ---------------------------------------------------------------- an auth graph in memory
+
+/// The auth graph as the store holds it: links only for stored events.
+#[derive(Debug, Default)]
+struct MemGraph {
+    links: HashMap<OwnedEventId, Vec<OwnedEventId>>,
+    citers: HashMap<OwnedEventId, Vec<OwnedEventId>>,
+    events: HashMap<OwnedEventId, Pdu>,
+}
+
+impl MemGraph {
+    fn store(&mut self, pdu: Pdu) {
+        let id = pdu.event_id().to_owned();
+        for a in pdu.auth_events() {
+            self.links.entry(id.clone()).or_default().push(a.clone());
+            self.citers.entry(a.clone()).or_default().push(id.clone());
+        }
+        self.events.insert(id, pdu);
+    }
+
+    fn reach(&self, starts: &[OwnedEventId]) -> HashSet<OwnedEventId> {
+        let mut seen = HashSet::new();
+        let mut stack: Vec<&OwnedEventId> = starts.iter().collect();
+        while let Some(id) = stack.pop() {
+            for a in self.links.get(id).into_iter().flatten() {
+                if seen.insert(a.clone()) {
+                    stack.push(a);
+                }
+            }
+        }
+        seen
+    }
+}
+
+#[async_trait]
+impl AuthGraph for MemGraph {
+    async fn subgraph(&self, ids: &[OwnedEventId]) -> asaroton_store::Result<Vec<Link>> {
+        let mut nodes = self.reach(ids);
+        nodes.extend(ids.iter().cloned());
+        Ok(nodes
+            .iter()
+            .flat_map(|n| {
+                self.links
+                    .get(n)
+                    .into_iter()
+                    .flatten()
+                    .map(move |a| (n.clone(), a.clone()))
+            })
+            .collect())
+    }
+    async fn cited_by(&self, ids: &[OwnedEventId]) -> asaroton_store::Result<Vec<OwnedEventId>> {
+        Ok(ids
+            .iter()
+            .flat_map(|id| self.links.get(id).into_iter().flatten().cloned())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect())
+    }
+    async fn citers(
+        &self,
+        ids: &[OwnedEventId],
+        scan_limit: usize,
+    ) -> asaroton_store::Result<Vec<AuthCiter>> {
+        let ids: HashSet<&OwnedEventId> = ids.iter().collect();
+        Ok(ids
+            .into_iter()
+            .flat_map(|id| {
+                self.citers
+                    .get(id)
+                    .into_iter()
+                    .flatten()
+                    .map(|citer| AuthCiter {
+                        citer: citer.clone(),
+                        cited: id.clone(),
+                        citer_is_cited: self.citers.contains_key(citer),
+                    })
+            })
+            .take(scan_limit)
+            .collect())
+    }
+    async fn chain(&self, ids: &[OwnedEventId]) -> asaroton_store::Result<Vec<OwnedEventId>> {
+        Ok(self.reach(ids).into_iter().collect())
+    }
+    async fn events(&self, ids: &[OwnedEventId]) -> asaroton_store::Result<Vec<Pdu>> {
+        Ok(ids
+            .iter()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .filter_map(|id| self.events.get(id).cloned())
+            .collect())
+    }
+}
+
+// ---------------------------------------------------------------- generated rooms
+
+/// One line of a room's history: its state, and the event to continue from.
+#[derive(Clone, Debug)]
+struct Branch {
+    state: HashMap<(StateEventType, String), Pdu>,
+    ids: StateMap<OwnedEventId>,
+    tip: Vec<OwnedEventId>,
+    depth: u32,
+}
+
+/// A room built event by event, with every event checked against the state of its own
+/// branch (an event that fails is left out, as a server would reject it).
+struct History {
+    rules: RoomVersionRules,
+    version: RoomVersionId,
+    key: SigningKey,
+    room_id: Option<OwnedRoomId>,
+    admin: OwnedUserId,
+    users: Vec<OwnedUserId>,
+    /// Every event, in the order made.
+    order: Vec<Pdu>,
+    ts: u64,
+    rng: StdRng,
+}
+
+fn content_of(p: &Pdu) -> Value {
+    serde_json::from_str(p.content().get()).unwrap_or(Value::Null)
+}
+
+fn member_key(u: &UserId) -> (StateEventType, String) {
+    (StateEventType::RoomMember, u.to_string())
+}
+
+fn pl_key() -> (StateEventType, String) {
+    (StateEventType::RoomPowerLevels, String::new())
+}
+
+impl History {
+    fn new(seed: u64, version: RoomVersionId, users: usize) -> (History, Branch) {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let rules = room_version::rules(&version).unwrap();
+        let room_id = (rules.room_id_format == ruma::room_version_rules::RoomIdFormatVersion::V1)
+            .then(|| {
+                OwnedRoomId::try_from(format!("!r{}:example.org", rng.random::<u64>())).unwrap()
+            });
+        let admin: OwnedUserId = "@admin:example.org".try_into().unwrap();
+        let users = (0..users)
+            .map(|i| OwnedUserId::try_from(format!("@u{i}:example.org")).unwrap())
+            .collect();
+        let mut room = History {
+            rules,
+            version,
+            key: SigningKey::generate("k1").unwrap(),
+            room_id,
+            admin,
+            users,
+            order: Vec::new(),
+            ts: 1_700_000_000_000 + seed * 1000,
+            rng,
+        };
+        let mut b = Branch {
+            state: HashMap::new(),
+            ids: StateMap::new(),
+            tip: Vec::new(),
+            depth: 0,
+        };
+        let admin = room.admin.clone();
+        let mut create = json!({ "room_version": room.version.as_str() });
+        if !room.rules.authorization.use_room_create_sender {
+            create["creator"] = json!(admin);
+        }
+        let c = room
+            .send(
+                &mut b,
+                &admin,
+                TimelineEventType::RoomCreate,
+                Some(""),
+                create,
+            )
+            .unwrap();
+        room.room_id = Some(c.room_id().to_owned());
+        room.send(
+            &mut b,
+            &admin,
+            TimelineEventType::RoomMember,
+            Some(admin.as_str()),
+            json!({ "membership": "join" }),
+        )
+        .unwrap();
+        let mut pl = json!({
+            "users_default": 0, "state_default": 50, "events_default": 0,
+            "invite": 0, "kick": 50, "ban": 50, "redact": 50, "users": {}
+        });
+        if !room.rules.authorization.explicitly_privilege_room_creators {
+            pl["users"][admin.as_str()] = json!(100);
+        }
+        room.send(
+            &mut b,
+            &admin,
+            TimelineEventType::RoomPowerLevels,
+            Some(""),
+            pl,
+        )
+        .unwrap();
+        room.send(
+            &mut b,
+            &admin,
+            TimelineEventType::RoomJoinRules,
+            Some(""),
+            json!({ "join_rule": "public" }),
+        )
+        .unwrap();
+        (room, b)
+    }
+
+    /// Build an event on `b`; `None` when the auth rules refuse it there.
+    fn send(
+        &mut self,
+        b: &mut Branch,
+        sender: &UserId,
+        ty: TimelineEventType,
+        state_key: Option<&str>,
+        content: Value,
+    ) -> Option<Pdu> {
+        let obj = asaroton_core::canonical::from_json_value(content).ok()?;
+        let raw =
+            serde_json::value::RawValue::from_string(asaroton_core::canonical::to_string(&obj))
+                .ok()?;
+        let auth_ids =
+            auth::select_auth_events(&ty, sender, state_key, &raw, &b.ids, &self.rules).ok()?;
+        // Sometimes the same millisecond, so that ties are broken by event ID.
+        self.ts += self.rng.random_range(0..1500);
+        let mut builder = PduBuilder::new(sender.to_owned(), ty)
+            .content_object(obj)
+            .depth(UInt::from(b.depth + 1))
+            .prev_events(b.tip.clone())
+            .auth_events(auth_ids)
+            .origin_server_ts(MilliSecondsSinceUnixEpoch(UInt::new(self.ts)?));
+        if let Some(k) = state_key {
+            builder = builder.state_key(k);
+        }
+        let is_create = b.tip.is_empty();
+        if let Some(room_id) = &self.room_id
+            && !(is_create && self.room_id_is_create_hash())
+        {
+            builder = builder.room_id(room_id.clone());
+        }
+        let pdu = builder
+            .build(&self.rules, &self.key, server_name!("example.org"))
+            .ok()?;
+        auth::check_against_state(&pdu, &self.rules, &b.state).ok()?;
+        if let Some((ty, key)) = pdu.state_tuple() {
+            b.state.insert((ty.clone(), key.to_owned()), pdu.clone());
+            b.ids
+                .insert((ty, key.to_owned()), pdu.event_id().to_owned());
+        }
+        b.tip = vec![pdu.event_id().to_owned()];
+        b.depth += 1;
+        self.order.push(pdu.clone());
+        Some(pdu)
+    }
+
+    fn room_id_is_create_hash(&self) -> bool {
+        self.rules.room_id_format == ruma::room_version_rules::RoomIdFormatVersion::V2
+    }
+
+    fn membership(b: &Branch, u: &UserId) -> Option<String> {
+        b.state
+            .get(&member_key(u))
+            .and_then(|p| content_of(p)["membership"].as_str().map(str::to_owned))
+    }
+
+    fn level(&self, b: &Branch, u: &UserId) -> i64 {
+        if self.rules.authorization.explicitly_privilege_room_creators && *u == self.admin {
+            return i64::MAX;
+        }
+        let pl = b.state.get(&pl_key()).map(content_of).unwrap_or_default();
+        pl["users"][u.as_str()]
+            .as_i64()
+            .unwrap_or_else(|| pl["users_default"].as_i64().unwrap_or(0))
+    }
+
+    fn joined(b: &Branch, among: &[OwnedUserId]) -> Vec<OwnedUserId> {
+        among
+            .iter()
+            .filter(|u| Self::membership(b, u).as_deref() == Some("join"))
+            .cloned()
+            .collect()
+    }
+
+    fn everyone(&self) -> Vec<OwnedUserId> {
+        let mut all = self.users.clone();
+        all.push(self.admin.clone());
+        all
+    }
+
+    /// A moderator or the admin, joined on `b`.
+    fn moderator(&mut self, b: &Branch) -> Option<OwnedUserId> {
+        let mods: Vec<OwnedUserId> = Self::joined(b, &self.everyone())
+            .into_iter()
+            .filter(|u| self.level(b, u) >= 50)
+            .collect();
+        mods.choose(&mut self.rng).cloned()
+    }
+
+    /// One random thing happening on `b`; whether an event came of it.
+    fn act(&mut self, b: &mut Branch) -> Option<Pdu> {
+        let users = self.users.clone();
+        let roll = self.rng.random_range(0..100);
+        let user = users.choose(&mut self.rng)?.clone();
+        let membership = Self::membership(b, &user);
+        let member = TimelineEventType::RoomMember;
+        match roll {
+            0..28 => {
+                // Join, through an invitation when the room is invite-only.
+                let invite_only = b
+                    .state
+                    .get(&(StateEventType::RoomJoinRules, String::new()))
+                    .is_some_and(|p| content_of(p)["join_rule"] == "invite");
+                if membership.as_deref() == Some("join") || membership.as_deref() == Some("ban") {
+                    return None;
+                }
+                if invite_only && membership.as_deref() != Some("invite") {
+                    let inviter = Self::joined(b, &self.everyone())
+                        .choose(&mut self.rng)?
+                        .clone();
+                    self.send(
+                        b,
+                        &inviter,
+                        member.clone(),
+                        Some(user.as_str()),
+                        json!({ "membership": "invite" }),
+                    )?;
+                }
+                self.send(
+                    b,
+                    &user,
+                    member,
+                    Some(user.as_str()),
+                    json!({ "membership": "join", "displayname": format!("{user} {}", self.ts) }),
+                )
+            }
+            28..38 => self.send(
+                b,
+                &user,
+                member,
+                Some(user.as_str()),
+                json!({ "membership": "leave" }),
+            ),
+            38..46 => {
+                let m = self.moderator(b)?;
+                self.send(
+                    b,
+                    &m,
+                    member,
+                    Some(user.as_str()),
+                    json!({ "membership": "leave", "reason": "kick" }),
+                )
+            }
+            46..51 => {
+                let m = self.moderator(b)?;
+                self.send(
+                    b,
+                    &m,
+                    member,
+                    Some(user.as_str()),
+                    json!({ "membership": "ban" }),
+                )
+            }
+            51..55 => {
+                if membership.as_deref() != Some("ban") {
+                    return None;
+                }
+                let m = self.moderator(b)?;
+                self.send(
+                    b,
+                    &m,
+                    member,
+                    Some(user.as_str()),
+                    json!({ "membership": "leave" }),
+                )
+            }
+            55..65 => {
+                // Power levels: by the admin mostly, sometimes by a moderator (who may only
+                // change what is below them, so is refused at times).
+                let sender = if self.rng.random_bool(0.7) {
+                    self.admin.clone()
+                } else {
+                    self.moderator(b)?
+                };
+                let mut pl = b.state.get(&pl_key()).map(content_of).unwrap_or_default();
+                if self.rng.random_bool(0.8) {
+                    let level = *[0, 0, 25, 50, 50, 75, 100].choose(&mut self.rng)?;
+                    if level == 0 && self.rng.random_bool(0.5) {
+                        if let Some(users) = pl["users"].as_object_mut() {
+                            users.remove(user.as_str());
+                        }
+                    } else {
+                        pl["users"][user.as_str()] = json!(level);
+                    }
+                } else {
+                    let field = *["kick", "ban", "invite", "state_default", "events_default"]
+                        .choose(&mut self.rng)?;
+                    pl[field] = json!(*[0, 25, 50, 75].choose(&mut self.rng)?);
+                }
+                self.send(b, &sender, TimelineEventType::RoomPowerLevels, Some(""), pl)
+            }
+            65..69 => {
+                let rule = if self.rng.random_bool(0.5) {
+                    "public"
+                } else {
+                    "invite"
+                };
+                let sender = self.moderator(b)?;
+                self.send(
+                    b,
+                    &sender,
+                    TimelineEventType::RoomJoinRules,
+                    Some(""),
+                    json!({ "join_rule": rule }),
+                )
+            }
+            69..77 => self.send(
+                b,
+                &user,
+                member,
+                Some(user.as_str()),
+                json!({ "membership": "join", "displayname": format!("{user} at {}", self.ts) }),
+            ),
+            77..83 => {
+                let sender = Self::joined(b, &self.everyone())
+                    .choose(&mut self.rng)?
+                    .clone();
+                let ts = self.ts;
+                self.send(
+                    b,
+                    &sender,
+                    TimelineEventType::RoomTopic,
+                    Some(""),
+                    json!({ "topic": format!("topic {ts}") }),
+                )
+            }
+            83..89 => {
+                let inviter = Self::joined(b, &self.everyone())
+                    .choose(&mut self.rng)?
+                    .clone();
+                self.send(
+                    b,
+                    &inviter,
+                    member,
+                    Some(user.as_str()),
+                    json!({ "membership": "invite" }),
+                )
+            }
+            _ => {
+                let sender = Self::joined(b, &self.everyone())
+                    .choose(&mut self.rng)?
+                    .clone();
+                self.send(
+                    b,
+                    &sender,
+                    TimelineEventType::RoomMessage,
+                    None,
+                    json!({ "msgtype": "m.text", "body": "hi" }),
+                )
+            }
+        }
+    }
+}
+
+/// A generated fork, as resolution meets it.
+struct Case {
+    rules: RoomVersionRules,
+    room_id: OwnedRoomId,
+    version: RoomVersionId,
+    maps: Vec<StateMap<OwnedEventId>>,
+    /// Stored events, in order, with the rejection some of them were stored with.
+    stored: Vec<Pdu>,
+    /// Events of the maps that are cached and not stored: the event being processed (in the
+    /// first map), and at times other events of the maps, which no server has but which test
+    /// the cached links in every position (cited by stored events, or in every map).
+    unstored: Vec<Pdu>,
+    /// What can be fetched at all: stored and unstored. Missing events are neither.
+    known: HashMap<OwnedEventId, Pdu>,
+    missing: usize,
+}
+
+fn generate(seed: u64) -> Case {
+    let mut rng = StdRng::seed_from_u64(seed ^ 0x5eed);
+    let version = [
+        RoomVersionId::V6,
+        RoomVersionId::V10,
+        RoomVersionId::V11,
+        RoomVersionId::V12,
+    ]
+    .choose(&mut rng)
+    .unwrap()
+    .clone();
+    let users = rng.random_range(4..24);
+    let (mut room, mut base) = History::new(seed, version.clone(), users);
+
+    // A shared history, with points to fork from.
+    let mut points = vec![base.clone()];
+    for _ in 0..rng.random_range(3..70) {
+        room.act(&mut base);
+        if rng.random_bool(0.25) {
+            points.push(base.clone());
+        }
+    }
+    // Changes just before the newest point, which the events of the branches do not see
+    // and the iterative auth checks of older events do.
+    if rng.random_bool(0.3) {
+        let admin = room.admin.clone();
+        room.send(
+            &mut base,
+            &admin,
+            TimelineEventType::RoomJoinRules,
+            Some(""),
+            json!({ "join_rule": "invite" }),
+        );
+    }
+    if rng.random_bool(0.3) {
+        for _ in 0..30 {
+            let made = room.act(&mut base);
+            if made.is_some_and(|p| *p.event_type() == TimelineEventType::RoomPowerLevels) {
+                break;
+            }
+        }
+    }
+    points.push(base.clone());
+
+    // Branches, from those points or from each other (forks of forks), each going its own way.
+    let mut branches: Vec<Branch> = Vec::new();
+    let count = *[2, 2, 2, 3, 3, 4].choose(&mut rng).unwrap();
+    while branches.len() < count {
+        let from = if !branches.is_empty() && rng.random_bool(0.3) {
+            branches.choose(&mut rng).unwrap().clone()
+        } else {
+            points.choose(&mut rng).unwrap().clone()
+        };
+        let mut b = from;
+        for _ in 0..rng.random_range(0..14) {
+            room.act(&mut b);
+        }
+        branches.push(b);
+    }
+
+    // The event being processed, at the head of the first branch, is not stored yet.
+    let mut unstored: Vec<Pdu> = Vec::new();
+    if rng.random_bool(0.35) {
+        unstored.extend((0..40).find_map(|_| room.act(&mut branches[0]).filter(Pdu::is_state)));
+    }
+    let maps: Vec<StateMap<OwnedEventId>> = branches.iter().map(|b| b.ids.clone()).collect();
+    if rng.random_bool(0.15) {
+        let in_some: Vec<&OwnedEventId> = maps
+            .iter()
+            .flat_map(|m| m.values())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for _ in 0..rng.random_range(1..3) {
+            let id = *in_some.choose(&mut rng).unwrap();
+            let p = room.order.iter().find(|p| p.event_id() == id).unwrap();
+            if !p.is_create() && !unstored.iter().any(|u| u.event_id() == id) {
+                unstored.push(p.clone());
+            }
+        }
+    }
+
+    // Some events are missing (an auth event never obtained), some stored as rejected.
+    let in_maps: HashSet<&OwnedEventId> = maps.iter().flat_map(|m| m.values()).collect();
+    let mut missing_ids: HashSet<OwnedEventId> = HashSet::new();
+    let mut rejected_ids: HashSet<OwnedEventId> = HashSet::new();
+    let others: Vec<&Pdu> = room
+        .order
+        .iter()
+        .filter(|p| !p.is_create() && !in_maps.contains(&p.event_id().to_owned()))
+        .collect();
+    if rng.random_bool(0.2) {
+        for _ in 0..rng.random_range(1..4) {
+            if let Some(p) = others.choose(&mut rng) {
+                missing_ids.insert(p.event_id().to_owned());
+            }
+        }
+    }
+    if rng.random_bool(0.2) {
+        for _ in 0..rng.random_range(1..3) {
+            if let Some(p) = others.choose(&mut rng) {
+                rejected_ids.insert(p.event_id().to_owned());
+            }
+        }
+    }
+    let unstored_ids: HashSet<OwnedEventId> =
+        unstored.iter().map(|p| p.event_id().to_owned()).collect();
+    let mut stored = Vec::new();
+    let mut known = HashMap::new();
+    for p in &room.order {
+        let id = p.event_id().to_owned();
+        if missing_ids.contains(&id) {
+            continue;
+        }
+        let p = p.with_rejected(rejected_ids.contains(&id));
+        known.insert(id.clone(), p.clone());
+        if !unstored_ids.contains(&id) {
+            stored.push(p);
+        }
+    }
+    Case {
+        rules: room.rules.clone(),
+        room_id: room.room_id.clone().unwrap(),
+        version,
+        maps,
+        stored,
+        unstored,
+        known,
+        missing: missing_ids.len(),
+    }
+}
+
+impl Case {
+    /// The full auth chain of each map, by the spec's definition: everything reached over
+    /// the auth events of the events whose auth events are known.
+    fn full_chains(&self) -> Vec<HashSet<OwnedEventId>> {
+        self.maps
+            .iter()
+            .map(|m| {
+                let mut seen = HashSet::new();
+                let mut stack: Vec<&OwnedEventId> = m.values().collect();
+                while let Some(id) = stack.pop() {
+                    for a in self
+                        .known
+                        .get(id)
+                        .map(Pdu::auth_events)
+                        .into_iter()
+                        .flatten()
+                    {
+                        if seen.insert(a.clone()) {
+                            stack.push(a);
+                        }
+                    }
+                }
+                seen
+            })
+            .collect()
+    }
+
+    fn graph(&self) -> MemGraph {
+        let mut g = MemGraph::default();
+        for p in &self.stored {
+            g.store(p.clone());
+        }
+        g
+    }
+
+    /// A cache holding only the events not stored.
+    fn cold_cache(&self) -> DashMap<OwnedEventId, Pdu> {
+        let cache = DashMap::new();
+        for p in &self.unstored {
+            cache.insert(p.event_id().to_owned(), p.clone());
+        }
+        cache
+    }
+
+    /// State resolution with the given chains, every known event fetchable.
+    fn resolve_with(
+        &self,
+        chains: Vec<EventIdSet<OwnedEventId>>,
+    ) -> Result<StateMap<OwnedEventId>, String> {
+        let fetch = |id: &ruma::EventId| self.known.get(id).cloned();
+        state::resolve(&self.rules, &self.maps, chains, fetch, |c| {
+            Some(conflicted_state_subgraph(&fetch, c))
+        })
+        .map_err(|e| e.to_string())
+    }
+}
+
+fn auth_difference<'a>(
+    chains: impl IntoIterator<Item = &'a HashSet<OwnedEventId>>,
+) -> BTreeSet<OwnedEventId> {
+    let chains: Vec<&HashSet<OwnedEventId>> = chains.into_iter().collect();
+    let all: HashSet<&OwnedEventId> = chains.iter().flat_map(|c| c.iter()).collect();
+    all.into_iter()
+        .filter(|id| !chains.iter().all(|c| c.contains(*id)))
+        .cloned()
+        .collect()
+}
+
+fn to_set(chain: &EventIdSet<OwnedEventId>) -> HashSet<OwnedEventId> {
+    chain.iter().cloned().collect()
+}
+
+fn to_id_sets(chains: &[HashSet<OwnedEventId>]) -> Vec<EventIdSet<OwnedEventId>> {
+    chains
+        .iter()
+        .map(|c| {
+            let mut s = EventIdSet::new();
+            for id in c {
+                s.insert(id.clone());
+            }
+            s
+        })
+        .collect()
+}
+
+/// What the cases covered, so that a run that tests nothing shows.
+#[derive(Debug, Default)]
+struct Coverage {
+    cases: usize,
+    with_difference: usize,
+    difference_events: usize,
+    walked: usize,
+    full_chain: usize,
+    /// Runs with walk limits too small to finish, where the full chain was read instead.
+    cut_short: usize,
+    /// Runs with small limits that read `A_U`, and of those the ones that then finished.
+    read_unconflicted_links: usize,
+    small_limit_finished: usize,
+    unstored: usize,
+    unstored_in_every_map: usize,
+    missing: usize,
+    resolution_errors: usize,
+    reruns: usize,
+    /// Events loaded by `resolve`, and stored in the rooms, over all runs.
+    loaded: usize,
+    stored: usize,
+    states_differing_from_a_map: usize,
+}
+
+/// Check one case against `graph` (the in-memory one, or the store holding the same events).
+async fn check_case<G: AuthGraph + ?Sized>(seed: u64, case: &Case, graph: &G, cov: &mut Coverage) {
+    let full = case.full_chains();
+    let expected = auth_difference(&full);
+    let expected_state = case.resolve_with(to_id_sets(&full));
+
+    let small = WalkLimits {
+        scanned: 6,
+        visited: 100,
+        steps: 64,
+    };
+    for (limits, warm) in [
+        (WalkLimits::default(), false),
+        // The cache holding every event, as for a room in use.
+        (WalkLimits::default(), true),
+        // A walk that may look at nothing: the full chain of the unconflicted state instead.
+        (
+            WalkLimits {
+                scanned: 0,
+                visited: 0,
+                steps: 0,
+            },
+            false,
+        ),
+        // A walk cut short somewhere on the way.
+        (
+            WalkLimits {
+                scanned: 3,
+                visited: 4,
+                steps: 64,
+            },
+            false,
+        ),
+        // A walk allowed one step only.
+        (
+            WalkLimits {
+                steps: 1,
+                ..WalkLimits::default()
+            },
+            false,
+        ),
+        // A walk that meets more citers than it may read, and reads A_U instead.
+        (small, false),
+        (small, true),
+    ] {
+        let fill = || {
+            let cache = case.cold_cache();
+            if warm {
+                for (id, p) in &case.known {
+                    cache.insert(id.clone(), p.clone());
+                }
+            }
+            cache
+        };
+        let cache = fill();
+        let chains = auth_chains(graph, &case.maps, &cache, limits)
+            .await
+            .unwrap();
+        let per_map: Vec<HashSet<OwnedEventId>> = chains.per_map.iter().map(to_set).collect();
+        assert_eq!(
+            auth_difference(&per_map),
+            expected,
+            "seed {seed} ({}), limits {limits:?}, warm {warm}: auth difference",
+            case.version
+        );
+        assert_eq!(
+            chains
+                .auth_difference
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>(),
+            expected,
+            "seed {seed}: the auth difference reported"
+        );
+        // The new chains are parts of the full ones.
+        for (new, old) in per_map.iter().zip(&full) {
+            assert!(
+                new.is_subset(old),
+                "seed {seed}: a chain beyond the full one"
+            );
+        }
+        assert_eq!(
+            case.resolve_with(chains.per_map.clone()),
+            expected_state,
+            "seed {seed} ({}), limits {limits:?}: resolved state",
+            case.version
+        );
+        if limits.scanned == WalkLimits::default().scanned
+            && limits.steps == WalkLimits::default().steps
+        {
+            cov.walked += usize::from(chains.stats.walked_for > 0);
+            cov.full_chain += usize::from(chains.stats.full_chain);
+        } else {
+            cov.cut_short += usize::from(chains.stats.full_chain);
+        }
+        if limits.scanned == small.scanned && !warm {
+            cov.read_unconflicted_links += usize::from(chains.stats.read_unconflicted_links);
+            cov.small_limit_finished +=
+                usize::from(chains.stats.read_unconflicted_links && !chains.stats.full_chain);
+        }
+
+        // The whole of it: loading only what it needs.
+        let cache = fill();
+        let (resolved, stats) = match resolve(
+            graph,
+            &case.room_id,
+            &case.rules,
+            &case.maps,
+            &cache,
+            limits,
+        )
+        .await
+        {
+            Ok((resolved, stats)) => (Ok(resolved), Some(stats)),
+            Err(e) => (Err(e.to_string()), None),
+        };
+        match (&resolved, &expected_state) {
+            (Ok(a), Ok(b)) => assert_eq!(a, b, "seed {seed} ({}): resolve", case.version),
+            (Err(_), Err(_)) => {}
+            _ => panic!("seed {seed}: resolve gave {resolved:?}, expected {expected_state:?}"),
+        }
+        if let Some(stats) = &stats {
+            cov.reruns += stats.reruns;
+            cov.loaded += stats.loaded;
+            cov.stored += case.stored.len();
+        }
+        // The run that gave the answer found every event it asked for that is stored: it
+        // missed exactly those a run with every event at hand misses.
+        if let Some(stats) = stats {
+            let asked = parking_lot::Mutex::new(HashSet::new());
+            let fetch = |id: &ruma::EventId| {
+                asked.lock().insert(id.to_owned());
+                case.known.get(id).cloned()
+            };
+            let _ = state::resolve(&case.rules, &case.maps, to_id_sets(&full), fetch, |c| {
+                Some(conflicted_state_subgraph(&fetch, c))
+            });
+            let unknown = asked
+                .into_inner()
+                .into_iter()
+                .filter(|id| !case.known.contains_key(id))
+                .count();
+            assert_eq!(stats.unavailable, unknown, "seed {seed}: events not loaded");
+        }
+    }
+
+    cov.cases += 1;
+    cov.with_difference += usize::from(!expected.is_empty());
+    cov.difference_events += expected.len();
+    cov.unstored += usize::from(!case.unstored.is_empty());
+    cov.unstored_in_every_map += usize::from(case.unstored.iter().any(|p| {
+        case.maps
+            .iter()
+            .all(|m| m.values().any(|v| v == p.event_id()))
+    }));
+    cov.missing += usize::from(case.missing > 0);
+    match &expected_state {
+        Ok(s) => cov.states_differing_from_a_map += usize::from(case.maps.iter().all(|m| m != s)),
+        Err(_) => cov.resolution_errors += 1,
+    }
+}
+
+#[tokio::test]
+async fn chains_give_the_full_chains_auth_difference_and_resolution() {
+    let mut cov = Coverage::default();
+    for seed in 0..600 {
+        let case = generate(seed);
+        let graph = case.graph();
+        check_case(seed, &case, &graph, &mut cov).await;
+    }
+    eprintln!("{cov:#?}");
+    assert_eq!(cov.cases, 600);
+    // The cases must exercise what they are for.
+    assert!(cov.with_difference > 200, "{cov:?}");
+    assert!(cov.walked > 50, "{cov:?}");
+    assert!(cov.unstored > 100, "{cov:?}");
+    assert!(cov.unstored_in_every_map > 10, "{cov:?}");
+    assert!(cov.cut_short > 300, "{cov:?}");
+    assert!(cov.small_limit_finished > 20, "{cov:?}");
+    assert!(cov.missing > 50, "{cov:?}");
+    assert!(cov.states_differing_from_a_map > 50, "{cov:?}");
+}
+
+/// The store's answers to the reads the chains make are those of the in-memory graph over
+/// the same events, and the chains and resolution worked out over the store are right.
+#[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+async fn the_store_answers_like_the_graph_and_resolves_alike(pool: sqlx::PgPool) {
+    let store = PostgresStore::from_pool(pool);
+    let mut cov = Coverage::default();
+    let mut rng = StdRng::seed_from_u64(7);
+    for seed in 10_000..10_080 {
+        let case = generate(seed);
+        store
+            .create_room(RoomInfo {
+                room_id: case.room_id.clone(),
+                room_version: case.version.clone(),
+                creator: None,
+                is_public: false,
+                created_ts: 0,
+            })
+            .await
+            .unwrap();
+        for p in &case.stored {
+            persist_outlier(&store, p.clone()).await;
+        }
+        let mem = case.graph();
+
+        // Each read, on random sets of events (some unknown).
+        let mut ids: Vec<OwnedEventId> = case.known.keys().cloned().collect();
+        ids.sort();
+        for _ in 0..5 {
+            let amount = rng.random_range(1..8);
+            let pick: Vec<OwnedEventId> = ids
+                .choose_multiple(&mut rng, amount)
+                .cloned()
+                .chain(std::iter::once(OwnedEventId::try_from("$unknown").unwrap()))
+                .collect();
+            assert_eq!(
+                sorted(store.subgraph(&pick).await.unwrap()),
+                sorted(mem.subgraph(&pick).await.unwrap()),
+                "seed {seed}: subgraph"
+            );
+            assert_eq!(
+                sorted(store.cited_by(&pick).await.unwrap()),
+                sorted(mem.cited_by(&pick).await.unwrap()),
+                "seed {seed}: cited_by"
+            );
+            assert_eq!(
+                sorted(AuthGraph::chain(&store, &pick).await.unwrap()),
+                sorted(mem.chain(&pick).await.unwrap()),
+                "seed {seed}: chain"
+            );
+            let (s, m) = (
+                store.citers(&pick, 100_000).await.unwrap(),
+                mem.citers(&pick, 100_000).await.unwrap(),
+            );
+            assert_eq!(sorted(s), sorted(m.clone()), "seed {seed}: citers");
+            // A limit below what there is: no more than the limit is read.
+            if m.len() > 1 {
+                let s = store.citers(&pick, m.len() - 1).await.unwrap();
+                assert_eq!(s.len(), m.len() - 1, "seed {seed}: citers limit");
+            }
+        }
+
+        // The full chains as the store has always computed them for resolution: the stored
+        // chain, with the cached auth events of the maps' unstored events and their chains.
+        // That reads no cached links further down, so it agrees only while no stored event
+        // cites an unstored one (as in a server, where the unstored one is the newest).
+        let cache = case.cold_cache();
+        let cited_unstored = case.stored.iter().any(|p| {
+            p.auth_events()
+                .iter()
+                .any(|a| case.unstored.iter().any(|u| u.event_id() == a))
+        });
+        for (m, full) in case
+            .maps
+            .iter()
+            .zip(case.full_chains())
+            .filter(|_| !cited_unstored)
+        {
+            let ids: Vec<OwnedEventId> = m.values().cloned().collect();
+            let cited: Vec<OwnedEventId> = ids
+                .iter()
+                .filter_map(|id| cache.get(id).map(|p| p.auth_events().to_vec()))
+                .flatten()
+                .collect();
+            let mut start = ids.clone();
+            start.extend(cited.iter().cloned());
+            let mut chain: HashSet<OwnedEventId> =
+                asaroton_store::EventStore::auth_chain(&store, &start)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .collect();
+            chain.extend(cited);
+            assert_eq!(chain, full, "seed {seed}: the store's full chain");
+        }
+
+        check_case(seed, &case, &store, &mut cov).await;
+    }
+    eprintln!("{cov:#?}");
+    assert!(cov.with_difference > 20, "{cov:?}");
+}
+
+fn sorted<T: Ord>(mut v: Vec<T>) -> Vec<T> {
+    v.sort();
+    v
+}
+
+async fn persist_outlier(store: &PostgresStore, pdu: Pdu) {
+    asaroton_store::EventStore::persist_event(
+        store,
+        PersistEvent {
+            pdu,
+            state: EventState::Outlier,
+            soft_failed: false,
+            backfilled: false,
+            stream_ordering: None,
+            current_state_delta: None,
+            forward_extremities: None,
+        },
+    )
+    .await
+    .unwrap();
+}

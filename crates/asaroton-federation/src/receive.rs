@@ -28,7 +28,7 @@ use ruma::{
     events::room::member::MembershipState,
     room_version_rules::RoomVersionRules,
     signatures::Verified,
-    state_res::{StateMap, utils::event_id_set::EventIdSet},
+    state_res::StateMap,
 };
 use serde_json::Value;
 
@@ -1745,72 +1745,39 @@ impl Federation {
             }
             return Ok(maps.last().cloned().unwrap_or_default());
         }
-        let mut chains: Vec<EventIdSet<OwnedEventId>> = Vec::new();
-        let mut all_ids: HashSet<OwnedEventId> = HashSet::new();
-        for m in maps {
-            let ids: Vec<OwnedEventId> = m.values().cloned().collect();
-            // An event not yet persisted (the one being processed) has no stored auth edges;
-            // its auth events are known from the cache, and their own chains are stored. They
-            // are part of its auth chain, and so are their chains.
-            let cited: HashSet<OwnedEventId> = ids
-                .iter()
-                .filter_map(|id| self.cached_event(id))
-                .flat_map(|p| p.auth_events().to_vec())
-                .collect();
-            let mut start = ids.clone();
-            start.extend(cited.iter().cloned());
-            let chain = self.services.store.auth_chain(&start).await?;
-            let mut set = EventIdSet::new();
-            for id in chain.into_iter().chain(cited) {
-                all_ids.insert(id.clone());
-                set.insert(id);
-            }
-            for id in &ids {
-                all_ids.insert(id.clone());
-            }
-            chains.push(set);
-        }
-        // Room versions whose create event is not in auth chains still need it: it names the
-        // creators, who outrank everyone when events are ordered.
-        if let Ok(create_id) = asaroton_core::pdu::create_event_id_for_room(room_id) {
-            all_ids.insert(create_id);
-        }
-        let all: Vec<OwnedEventId> = all_ids.into_iter().collect();
-        self.warm_cache(&all).await?;
-        let room_id = room_id.to_owned();
-        let resolved = state::resolve(
+        // The auth chains are worked out only as far as the result depends on them, and only
+        // the events the resolution reads are loaded (see `state_res`).
+        let started = std::time::Instant::now();
+        let (resolved, stats) = crate::state_res::resolve(
+            &*self.services.store,
+            room_id,
             rules,
             maps,
-            chains,
-            |id| self.cached_event(id),
-            |conflicted| Some(self.conflicted_state_subgraph(&room_id, conflicted)),
-        )?;
-        Ok(resolved)
-    }
-
-    /// Room v12: events reachable from the conflicted state set via `auth_events` /
-    /// `prev_events` that are themselves part of the conflicted set, plus the set itself.
-    fn conflicted_state_subgraph(
-        &self,
-        _room_id: &RoomId,
-        conflicted: &StateMap<Vec<OwnedEventId>>,
-    ) -> EventIdSet<OwnedEventId> {
-        let mut set: EventIdSet<OwnedEventId> = EventIdSet::new();
-        let members: HashSet<OwnedEventId> = conflicted.values().flatten().cloned().collect();
-        let mut stack: Vec<OwnedEventId> = members.iter().cloned().collect();
-        while let Some(id) = stack.pop() {
-            if !set.insert(id.clone()) {
-                continue;
-            }
-            if let Some(p) = self.cached_event(&id) {
-                for next in p.auth_events().iter().chain(p.prev_events()) {
-                    if members.contains(next) && !set.contains(next) {
-                        stack.push(next.clone());
-                    }
-                }
-            }
+            &self.event_cache,
+            crate::state_res::WalkLimits::default(),
+        )
+        .await?;
+        let elapsed_ms = started.elapsed().as_millis();
+        let c = &stats.chains;
+        if c.full_chain {
+            // Meant to be rare (a fork far back in the room's history): worth seeing.
+            tracing::info!(
+                %room_id, states = maps.len(), unconflicted = c.unconflicted,
+                conflicted = c.conflicted, open = c.open, walk_visited = c.walk_visited,
+                walk_scanned = c.walk_scanned, loaded = stats.loaded, elapsed_ms,
+                "state resolution read the full auth chain of the unconflicted state: the walk went past its limits"
+            );
+        } else {
+            tracing::debug!(
+                %room_id, states = maps.len(), unconflicted = c.unconflicted,
+                conflicted = c.conflicted, below_conflicted = c.below_conflicted, open = c.open,
+                walked_for = c.walked_for, walk_visited = c.walk_visited,
+                walk_scanned = c.walk_scanned, read_unconflicted_links = c.read_unconflicted_links,
+                loaded = stats.loaded, reruns = stats.reruns, elapsed_ms,
+                "state resolved"
+            );
         }
-        set
+        Ok(resolved)
     }
 
     async fn current_state_pdus(
