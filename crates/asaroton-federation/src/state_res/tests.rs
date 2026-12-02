@@ -1,8 +1,9 @@
 //! Differential tests: the chains [`auth_chains`] works out give the same auth difference, and
-//! state resolution the same state, as the full auth chains resolution has always used, over
-//! many generated rooms with forks. Those are computed here directly: for each map, everything
-//! reached over the auth events of stored events, and the auth events of the map's events that
-//! are not stored, which the cache knows (but not what lies below them).
+//! state resolution the same state, as the full auth chains the spec defines, over many
+//! generated rooms with forks. Those are computed here directly: for each map, everything
+//! reached from its events over auth events, of stored events and of the map events not stored
+//! (which the cache knows) alike. And tests of the conflicted state subgraph against its
+//! definition.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -112,15 +113,6 @@ impl AuthGraph for MemGraph {
             .collect::<HashSet<_>>()
             .into_iter()
             .filter_map(|id| self.events.get(id).cloned())
-            .collect())
-    }
-    async fn stored(&self, ids: &[OwnedEventId]) -> asaroton_store::Result<Vec<OwnedEventId>> {
-        Ok(ids
-            .iter()
-            .filter(|id| self.events.contains_key(*id))
-            .cloned()
-            .collect::<HashSet<_>>()
-            .into_iter()
             .collect())
     }
 }
@@ -646,11 +638,36 @@ fn generate(seed: u64) -> Case {
 }
 
 impl Case {
-    /// The auth chain of each map the way resolution has always computed it: everything
-    /// reached from the map's events over the auth events of stored events, and the auth
-    /// events of the map's events that are not stored (from the cache), but not what lies
-    /// below those.
+    /// The auth chain of each map as the spec defines it: everything reached from the map's
+    /// events over auth events, of every event known (stored, or not stored and cached).
     fn full_chains(&self) -> Vec<HashSet<OwnedEventId>> {
+        self.maps
+            .iter()
+            .map(|m| {
+                let mut seen = HashSet::new();
+                let mut stack: Vec<&OwnedEventId> = m.values().collect();
+                while let Some(id) = stack.pop() {
+                    for a in self
+                        .known
+                        .get(id)
+                        .map(Pdu::auth_events)
+                        .into_iter()
+                        .flatten()
+                    {
+                        if seen.insert(a.clone()) {
+                            stack.push(a);
+                        }
+                    }
+                }
+                seen
+            })
+            .collect()
+    }
+
+    /// The auth chain of each map the way resolution computed it before tracker #129:
+    /// everything reached over the auth events of stored events, and the auth events of the
+    /// map's events not stored, but not what lies below those.
+    fn old_chains(&self) -> Vec<HashSet<OwnedEventId>> {
         let stored: HashMap<OwnedEventId, &Pdu> = self
             .stored
             .iter()
@@ -681,6 +698,20 @@ impl Case {
                 seen
             })
             .collect()
+    }
+
+    /// State resolution as it was before tracker #129: the old chains, and a conflicted state
+    /// subgraph that held no more than the conflicted events.
+    fn resolve_as_before(&self) -> Result<StateMap<OwnedEventId>, String> {
+        let fetch = |id: &ruma::EventId| self.known.get(id).cloned();
+        state::resolve(
+            &self.rules,
+            &self.maps,
+            to_id_sets(&self.old_chains()),
+            fetch,
+            |c| Some(c.values().flatten().cloned().collect()),
+        )
+        .map_err(|e| e.to_string())
     }
 
     fn graph(&self) -> MemGraph {
@@ -756,9 +787,14 @@ struct Coverage {
     small_limit_finished: usize,
     unstored: usize,
     unstored_in_every_map: usize,
-    /// Runs in which a decision rested on cached auth events of an unconflicted event that
-    /// is not stored, and the walk ran again.
-    unstored_witnesses: usize,
+    /// Runs in which the links below the conflicted events took more than one read (cached
+    /// links led to events whose stored links the first did not hold).
+    several_below_reads: usize,
+    /// Cases whose auth difference, or resolved state, differs from what resolution gave
+    /// before tracker #129 (seeds of the latter, and how many of those are room version 12).
+    difference_unlike_before: usize,
+    state_unlike_before: Vec<u64>,
+    state_unlike_before_v12: usize,
     missing: usize,
     resolution_errors: usize,
     reruns: usize,
@@ -773,6 +809,13 @@ async fn check_case<G: AuthGraph + ?Sized>(seed: u64, case: &Case, graph: &G, co
     let full = case.full_chains();
     let expected = auth_difference(&full);
     let expected_state = case.resolve_with(to_id_sets(&full));
+    if auth_difference(&case.old_chains()) != expected {
+        cov.difference_unlike_before += 1;
+    }
+    if case.resolve_as_before() != expected_state {
+        cov.state_unlike_before.push(seed);
+        cov.state_unlike_before_v12 += usize::from(case.version == RoomVersionId::V12);
+    }
 
     let small = WalkLimits {
         scanned: 6,
@@ -863,7 +906,7 @@ async fn check_case<G: AuthGraph + ?Sized>(seed: u64, case: &Case, graph: &G, co
         } else {
             cov.cut_short += usize::from(chains.stats.full_chain);
         }
-        cov.unstored_witnesses += usize::from(chains.stats.unstored_witnesses > 0);
+        cov.several_below_reads += usize::from(chains.stats.below_reads > 1);
         if limits.scanned == small.scanned && !warm {
             cov.read_unconflicted_links += usize::from(chains.stats.read_unconflicted_links);
             cov.small_limit_finished +=
@@ -946,7 +989,8 @@ async fn chains_give_the_full_chains_auth_difference_and_resolution() {
     assert!(cov.walked > 50, "{cov:?}");
     assert!(cov.unstored > 100, "{cov:?}");
     assert!(cov.unstored_in_every_map > 10, "{cov:?}");
-    assert!(cov.unstored_witnesses > 0, "{cov:?}");
+    assert!(cov.several_below_reads > 0, "{cov:?}");
+    assert!(cov.difference_unlike_before > 20, "{cov:?}");
     assert!(cov.cut_short > 300, "{cov:?}");
     assert!(cov.small_limit_finished > 20, "{cov:?}");
     assert!(cov.missing > 50, "{cov:?}");
@@ -1353,6 +1397,15 @@ async fn problem_b_of_msc4297_keeps_the_newest_power_levels() {
                 cache.insert(id.clone(), p.clone());
             }
         }
+        let reduced = auth_chains(&graph, &maps, &cache, WalkLimits::default())
+            .await
+            .unwrap();
+        let per_map: Vec<HashSet<OwnedEventId>> = reduced.per_map.iter().map(to_set).collect();
+        assert_eq!(
+            auth_difference(&per_map),
+            auth_difference(&chains),
+            "warm {warm}"
+        );
         let (resolved, _) = resolve(
             &graph,
             h.room_id.as_deref().unwrap(),
@@ -1367,43 +1420,129 @@ async fn problem_b_of_msc4297_keeps_the_newest_power_levels() {
     }
 }
 
-/// The cached auth events of an unconflicted event that is not stored are in every chain,
-/// but nothing below them is on their account: they are not stored links. Built by hand,
-/// as no server has such an event; the walk must not take its cached link for a stored one.
+/// The chains of a hand-built case, with the events of `unstored` cached and not stored,
+/// against the spec's chains over all of them: the auth difference must be `expected`, with
+/// the cache holding only those events or every event, and with the walk or the full chain
+/// of the unconflicted events.
+async fn hand_case(
+    stored: &[&Pdu],
+    unstored: &[&Pdu],
+    maps: &[StateMap<OwnedEventId>],
+    expected: &[&Pdu],
+) {
+    let mut graph = MemGraph::default();
+    for p in stored {
+        graph.store((*p).clone());
+    }
+    let known: HashMap<OwnedEventId, Pdu> = stored
+        .iter()
+        .chain(unstored)
+        .map(|p| (p.event_id().to_owned(), (*p).clone()))
+        .collect();
+    let reference: Vec<HashSet<OwnedEventId>> = maps
+        .iter()
+        .map(|m| {
+            let mut seen = HashSet::new();
+            let mut stack: Vec<&OwnedEventId> = m.values().collect();
+            while let Some(id) = stack.pop() {
+                for a in known.get(id).map(Pdu::auth_events).into_iter().flatten() {
+                    if seen.insert(a.clone()) {
+                        stack.push(a);
+                    }
+                }
+            }
+            seen
+        })
+        .collect();
+    let expected: BTreeSet<OwnedEventId> =
+        expected.iter().map(|p| p.event_id().to_owned()).collect();
+    assert_eq!(auth_difference(&reference), expected, "the reference");
+    let nothing = WalkLimits {
+        scanned: 0,
+        visited: 0,
+        steps: 0,
+    };
+    for warm in [false, true] {
+        for limits in [WalkLimits::default(), nothing] {
+            let cache: DashMap<OwnedEventId, Pdu> = DashMap::new();
+            for p in if warm { stored } else { &[] }.iter().chain(unstored) {
+                cache.insert(p.event_id().to_owned(), (*p).clone());
+            }
+            let chains = auth_chains(&graph, maps, &cache, limits).await.unwrap();
+            let per_map: Vec<HashSet<OwnedEventId>> = chains.per_map.iter().map(to_set).collect();
+            assert_eq!(
+                auth_difference(&per_map),
+                expected,
+                "warm {warm}, {limits:?}: {:?}",
+                chains.stats
+            );
+            assert_eq!(
+                chains
+                    .auth_difference
+                    .iter()
+                    .cloned()
+                    .collect::<BTreeSet<_>>(),
+                expected
+            );
+        }
+    }
+}
+
+/// Cached links count like stored ones, also where the walk must follow them: built by hand,
+/// as no server has most of these events (an unconflicted event not stored, or a map's event
+/// not stored that a stored event cites), but the walk must not depend on that.
 #[tokio::test]
-async fn a_cached_link_of_an_unstored_unconflicted_event_reaches_no_further() {
+async fn cached_links_reach_as_far_as_stored_ones() {
     let hand = Handmade::new();
     let make = |state_key: &str, auth: Vec<OwnedEventId>| hand.make(state_key, auth);
     let id = |p: &Pdu| p.event_id().to_owned();
-    // a <- y <- w <- unconflicted (not stored); w <- d1 (first map); a <- d2 (second map)
-    let a = make("a", vec![]);
-    let y = make("y", vec![id(&a)]);
-    let w = make("w", vec![id(&y)]);
-    let unstored = make("u", vec![id(&w)]);
-    let d1 = make("d1", vec![id(&w)]);
-    let d2 = make("d2", vec![id(&a)]);
-    let mut graph = MemGraph::default();
-    for p in [&a, &y, &w, &d1, &d2] {
-        graph.store(p.clone());
-    }
-    let cache: DashMap<OwnedEventId, Pdu> = DashMap::new();
-    cache.insert(id(&unstored), unstored.clone());
     let key_of = |k: &str| (StateEventType::from("org.example.test"), k.to_owned());
-    let maps: Vec<StateMap<OwnedEventId>> = [&d1, &d2]
-        .into_iter()
-        .map(|d| [(key_of("u"), id(&unstored)), (key_of("k"), id(d))].into())
-        .collect();
-    // The chains as resolution has always had them: {w, y, a} and {w, a}.
-    let chains = auth_chains(&graph, &maps, &cache, WalkLimits::default())
-        .await
-        .unwrap();
-    assert_eq!(
-        chains.auth_difference,
-        HashSet::from([id(&y)]),
-        "{:?}",
-        chains.stats
-    );
-    assert_eq!(chains.stats.unstored_witnesses, 1, "{:?}", chains.stats);
+    let map = |pairs: &[(&str, &Pdu)]| -> StateMap<OwnedEventId> {
+        pairs.iter().map(|(k, p)| (key_of(k), id(p))).collect()
+    };
+
+    // a <- y <- w <- u, which is in both maps and not stored; w <- d1 in the first map,
+    // a <- d2 in the second. Both chains hold w, y and a: through u's cached link w is in
+    // the second chain, and so is what lies below w.
+    let ev_a = make("a", vec![]);
+    let ev_y = make("y", vec![id(&ev_a)]);
+    let ev_w = make("w", vec![id(&ev_y)]);
+    let ev_u = make("u", vec![id(&ev_w)]);
+    let d1 = make("d1", vec![id(&ev_w)]);
+    let d2 = make("d2", vec![id(&ev_a)]);
+    let maps = [
+        map(&[("u", &ev_u), ("k", &d1)]),
+        map(&[("u", &ev_u), ("k", &d2)]),
+    ];
+    hand_case(&[&ev_a, &ev_y, &ev_w, &d1, &d2], &[&ev_u], &maps, &[]).await;
+
+    // The same with d1 citing y: the walk up from y meets w, which no stored event cites, but
+    // u's cached link does.
+    let d1 = make("d1", vec![id(&ev_y)]);
+    let maps = [
+        map(&[("u", &ev_u), ("k", &d1)]),
+        map(&[("u", &ev_u), ("k", &d2)]),
+    ];
+    hand_case(&[&ev_a, &ev_y, &ev_w, &d1, &d2], &[&ev_u], &maps, &[]).await;
+    // Without u, y is in the first chain only.
+    let maps = [map(&[("k", &d1)]), map(&[("k", &d2)])];
+    hand_case(&[&ev_a, &ev_y, &ev_w, &d1, &d2], &[], &maps, &[&ev_y]).await;
+
+    // a <- o <- d, in the second map and not stored, which the stored unconflicted event v
+    // cites; a <- e in the first map. Only d's cached link puts o below v: the walk up from
+    // o goes through d.
+    let ev_o = make("o", vec![id(&ev_a)]);
+    let ev_d = make("d", vec![id(&ev_o)]);
+    let ev_v = make("v", vec![id(&ev_d)]);
+    let ev_e = make("e", vec![id(&ev_a)]);
+    let maps = [
+        map(&[("v", &ev_v), ("k", &ev_e)]),
+        map(&[("v", &ev_v), ("k", &ev_d)]),
+    ];
+    hand_case(&[&ev_a, &ev_o, &ev_v, &ev_e], &[&ev_d], &maps, &[]).await;
+    // Without v, o is in the second chain only.
+    let maps = [map(&[("k", &ev_e)]), map(&[("k", &ev_d)])];
+    hand_case(&[&ev_a, &ev_o, &ev_e], &[&ev_d], &maps, &[&ev_o]).await;
 }
 
 /// The store's answers to the reads the chains make are those of the in-memory graph over
@@ -1467,22 +1606,19 @@ async fn the_store_answers_like_the_graph_and_resolves_alike(pool: sqlx::PgPool)
             }
         }
 
-        // The reference is what the store's chain query gave resolution before: the stored
-        // chain of each map, and the cached auth events of its events.
+        // The reference, the spec's chain of each map, is what the store's chain query gives
+        // with the cached links of the maps' events (as the full chain of the unconflicted
+        // events is read when the walk gives up).
         let cache = case.cold_cache();
+        let cached: HashMap<&OwnedEventId, Pdu> = case
+            .maps
+            .iter()
+            .flat_map(|m| m.values())
+            .filter_map(|id| cache.get(id).map(|p| (id, p.clone())))
+            .collect();
         for (m, full) in case.maps.iter().zip(case.full_chains()) {
-            let ids: Vec<OwnedEventId> = m.values().cloned().collect();
-            let mut chain: HashSet<OwnedEventId> =
-                asaroton_store::EventStore::auth_chain(&store, &ids)
-                    .await
-                    .unwrap()
-                    .into_iter()
-                    .collect();
-            for id in &ids {
-                if let Some(p) = cache.get(id) {
-                    chain.extend(p.auth_events().iter().cloned());
-                }
-            }
+            let ids: HashSet<&OwnedEventId> = m.values().collect();
+            let chain = super::chain_of(&store, &ids, &cached).await.unwrap();
             assert_eq!(chain, full, "seed {seed}: the store's chain");
         }
 
@@ -1520,8 +1656,13 @@ async fn persist_outlier(store: &PostgresStore, pdu: Pdu) {
 /// (leaving and coming back, new display names, kicks, bans), power level and join rule
 /// changes along the way, and messages. Then two branches that each change a little state;
 /// the newest event of the first is the one being processed (not stored).
-fn big_room(members: usize, messages_per_join: usize, seed: u64) -> (History, Vec<Branch>, Pdu) {
-    let (mut h, mut b) = History::new(seed, RoomVersionId::V10, members + 10);
+fn big_room(
+    version: RoomVersionId,
+    members: usize,
+    messages_per_join: usize,
+    seed: u64,
+) -> (History, Vec<Branch>, Pdu) {
+    let (mut h, mut b) = History::new(seed, version, members + 10);
     let mut rng = StdRng::seed_from_u64(seed);
     let admin = h.admin.clone();
     let users = h.users.clone();
@@ -1677,8 +1818,10 @@ fn big_room(members: usize, messages_per_join: usize, seed: u64) -> (History, Ve
     (h, vec![first, second], processed)
 }
 
-/// `resolve_states` as it was: the full stored chain of every map with the cached auth events
-/// of its events, every event in them loaded.
+/// `resolve_states` with full chains, as it was before they were reduced: the stored chain of
+/// every map's events and of the auth events the cache knows for them, with those, every event
+/// in them loaded. (The cached auth events are those of the event being processed, which is
+/// not stored; nothing below them is cached and not stored, so these are the spec's chains.)
 async fn full_chain_resolve(
     store: &PostgresStore,
     cache: &DashMap<OwnedEventId, Pdu>,
@@ -1696,7 +1839,8 @@ async fn full_chain_resolve(
             .filter_map(|id| cache.get(id).map(|p| p.auth_events().to_vec()))
             .flatten()
             .collect();
-        let chain = asaroton_store::EventStore::auth_chain(store, &ids)
+        let start: Vec<OwnedEventId> = ids.iter().chain(&cited).cloned().collect();
+        let chain = asaroton_store::EventStore::auth_chain(store, &start)
             .await
             .unwrap();
         let mut set = EventIdSet::new();
@@ -1746,11 +1890,17 @@ async fn measure_a_large_room(pool: sqlx::PgPool) {
         .and_then(|v| v.parse().ok())
         .unwrap_or(5000);
     let built = std::time::Instant::now();
-    let (h, branches, processed) = big_room(members, 4, 1);
+    // Room version 10 by default; 12 (BIG_ROOM_VERSION=12) adds the conflicted state subgraph.
+    let version = match std::env::var("BIG_ROOM_VERSION").as_deref() {
+        Ok("12") => RoomVersionId::V12,
+        _ => RoomVersionId::V10,
+    };
+    let (h, branches, processed) = big_room(version, members, 4, 1);
     let room_id = h.room_id.clone().unwrap();
     eprintln!(
-        "built {} events ({members} members) in {:?}",
+        "built {} events ({members} members, room version {}) in {:?}",
         h.order.len(),
+        h.version,
         built.elapsed()
     );
     store

@@ -5,49 +5,52 @@
 //! full chain of a state map is most of a large room (every member's membership history),
 //! while the difference lies in a small part of it.
 //!
-//! The chain of a map is what this server has always given resolution, and must keep giving
-//! it, since other servers' resolutions agree with it (Complement's MSC4297 test): the events
-//! reached from the map's events over stored auth links (`event_auth`), and the auth events
-//! the cache knows for the map's events, but not what lies below those. For a stored event
-//! these are among its stored links anyway; for the event being processed, which is not
-//! stored yet, they are its only ones. (The spec's auth chain of such an event would also
-//! hold the chains of its auth events; see `docs/spec-coverage.md`.) With
+//! The auth chain of an event is what the spec says it is: "all of E's auth events, all of
+//! their auth events, and so on recursively". The auth links are the stored ones
+//! (`event_auth`), and for the events of the maps that the cache holds, the auth events it
+//! knows: the same ones for a stored event, and the only ones of the event being processed,
+//! which is not stored yet. (An event that is neither stored nor in a map has no links here;
+//! resolution meets none, as the auth events of an event are stored before it is processed.)
+//! With
 //!
 //! * `U` the events in every map (the values of the unconflicted state map),
 //! * `D_i` the other events of map `i`,
-//! * `S(X)` the events reached from `X` over one stored link or more, and `A(X)` the auth
-//!   events the cache knows for the events of `X`,
+//! * `L(X)` the events reached from the events of `X` over one link or more,
 //!
-//! the chain of map `i` is `K ∪ V_i`, with `K = S(U) ∪ A(U)` and `V_i = S(D_i) ∪ A(D_i)`.
-//! Let `C = ∪ V_i` and `R = C ∩ K`. Outside `C` an event is in a chain only through `K`, so
-//! in all of them or in none: never in the difference. Inside `C` an event is in chain `i`
-//! exactly when it is in `V_i` or in `R`. So the chains `V_i ∪ R` put every event of `C` in
-//! the same chains as the full ones do, and no other event in any: the difference is the
-//! same set, and state resolution, which uses the chains for nothing else, gives the same
-//! state.
+//! the chain of map `i` is `K ∪ V_i`, with `K = L(U)` and `V_i = L(D_i)`. Let `C = ∪ V_i` and
+//! `R = C ∩ K`. Outside `C` an event is in a chain only through `K`, so in all of them or in
+//! none: never in the difference. Inside `C` an event is in chain `i` exactly when it is in
+//! `V_i` or in `R`. So the chains `V_i ∪ R` put every event of `C` in the same chains as the
+//! full ones do, and no other event in any: the difference is the same set, and state
+//! resolution, which uses the chains for nothing else, gives the same state.
 //!
-//! An event in every `V_i` is in every chain whether in `R` or not, so `R` is worked out only
-//! for the rest of `C` (called *open* below), which in a fork is a handful of events: the
-//! ones replaced on one branch, and what is new on one. An open event is in `A(U)` when the
-//! cache says so. It is in `S(U)` exactly when some event that an event of `U` cites over a
-//! stored link (`A_U`) is it or reaches it over stored links. A walk goes upwards from the
-//! open events, to the events citing them over stored links: an event cited by an event of
-//! `U` is in `A_U`, and puts the events it lies above in `S(U)`; those the walk runs out
+//! `C` is read as the stored links below the conflicted events, with the cached links of the
+//! maps' events met there and the stored links below those in turn. An event in every `V_i`
+//! is in every chain whether in `R` or not, so `R` is worked out only for the rest of `C`
+//! (called *open* below), which in a fork is a handful of events: the ones replaced on one
+//! branch, and what is new on one. An open event is in `K` exactly when some event that an
+//! event of `U` cites (`A_U`) is it or reaches it. A walk goes upwards from the open events,
+//! to the events citing them: over stored links, and over the cached links of the maps' other
+//! events. An event in `A_U` puts the events it lies above in `K`; those the walk runs out
 //! without reaching from there are not. Only an event cited itself can lie between `A_U` and
 //! the open event on a path, so the walk does not go on from the many events that cite but
 //! are never cited (messages). The cache knows `A_U` for the unconflicted events it holds,
-//! which saves steps; an event of `U` whose cached auth events a decision rests on is
-//! checked to be stored (else they are no stored links), and the walk done again without it
-//! if not. An event with more citers than the walk may read (one that every message cites)
-//! is looked up in `A_U` read in full instead. Should the walk still grow too large (a fork
-//! resolved deep in the past, where everything since cites the events in question), `K` is
-//! read in full, as before. The answer is exact either way.
+//! which saves steps. An event with more citers than the walk may read (one that every
+//! message cites) is looked up in `A_U` read in full instead. Should the walk still grow too
+//! large (a fork resolved deep in the past, where everything since cites the events in
+//! question), `K` is read in full. The answer is exact either way.
 //!
-//! Then only the events the resolution reads are loaded: the conflicted events, everything
-//! below them (which holds the auth difference and every auth event and power level event
-//! the resolution walks from there), and the unconflicted events their auth checks look up.
-//! Should the resolution still ask for an event that is not loaded, that is loaded and the
-//! resolution run again, so its answer never depends on what happened to be in the cache.
+//! Room version 12 adds the *conflicted state subgraph* to the events resolved: the events on
+//! a path of auth links from one conflicted event to another. Those lie in the conflicted
+//! events and `C`, so it is worked out in memory, from the events loaded for resolution (see
+//! [`conflicted_state_subgraph`]).
+//!
+//! Then only the events the resolution reads are loaded: the conflicted events and everything
+//! below them (which holds the auth difference, the conflicted state subgraph, and every auth
+//! event and power level event the resolution walks from there), and the unconflicted events
+//! their auth checks look up. Should the resolution still ask for an event that is not
+//! loaded, that is loaded and the resolution run again, so its answer never depends on what
+//! happened to be in the cache.
 
 use std::collections::{HashMap, HashSet};
 
@@ -82,8 +85,6 @@ pub(crate) trait AuthGraph: Send + Sync {
     async fn chain(&self, ids: &[OwnedEventId]) -> asaroton_store::Result<Vec<OwnedEventId>>;
     /// The stored events among `ids`.
     async fn events(&self, ids: &[OwnedEventId]) -> asaroton_store::Result<Vec<Pdu>>;
-    /// [`EventStore::have_events`]: which of `ids` are stored.
-    async fn stored(&self, ids: &[OwnedEventId]) -> asaroton_store::Result<Vec<OwnedEventId>>;
 }
 
 #[async_trait]
@@ -111,9 +112,6 @@ impl<S: EventStore + ?Sized> AuthGraph for S {
             .into_iter()
             .map(|e| e.pdu)
             .collect())
-    }
-    async fn stored(&self, ids: &[OwnedEventId]) -> asaroton_store::Result<Vec<OwnedEventId>> {
-        self.have_events(ids).await
     }
 }
 
@@ -171,6 +169,9 @@ pub(crate) struct ChainStats {
     /// Of those, the ones the walk had to go up from: neither cited by an unconflicted event
     /// the cache holds nor below such an event in `C`.
     pub(crate) walked_for: usize,
+    /// Store reads of the links below the conflicted events (more than one when cached links
+    /// lead to events whose stored links were not read with the others).
+    pub(crate) below_reads: usize,
     /// Events the walk visited, and auth links it looked at.
     pub(crate) walk_visited: usize,
     pub(crate) walk_scanned: usize,
@@ -179,9 +180,6 @@ pub(crate) struct ChainStats {
     pub(crate) read_unconflicted_links: bool,
     /// Whether the walk gave up and the unconflicted state's full chain was read.
     pub(crate) full_chain: bool,
-    /// Unconflicted events whose cached auth events a decision rested on and which turned
-    /// out not to be stored (each makes the walk run again without them).
-    pub(crate) unstored_witnesses: usize,
 }
 
 /// The auth chains to give state resolution, and what they were made from.
@@ -207,7 +205,10 @@ struct Links {
 
 impl Links {
     fn add(&mut self, from: OwnedEventId, to: OwnedEventId) {
-        self.out.entry(from).or_default().push(to);
+        let out = self.out.entry(from).or_default();
+        if !out.contains(&to) {
+            out.push(to);
+        }
     }
 
     /// The events reached from `starts` over one link or more; with `reflexive`, the starts
@@ -286,32 +287,18 @@ pub(crate) async fn auth_chains<G: AuthGraph + ?Sized>(
         });
     }
 
-    // The auth events the cache knows for events of the maps. Only directly: they are part
-    // of a map's chain, but the chain does not go on from them (for a stored event they are
-    // its stored links anyway; for the event being processed they are all there is).
+    // The auth events the cache knows for events of the maps: their links, like the stored
+    // ones (the same ones, for a stored event; for the event being processed, its only ones).
     let cached: HashMap<&OwnedEventId, Pdu> = maps
         .iter()
         .flat_map(|m| m.values())
         .filter_map(|id| cache.cached(id).map(|p| (id, p)))
         .collect();
-    let cached_links = |id: &OwnedEventId| cached.get(id).map(Pdu::auth_events);
 
-    // V_i: the stored chain of D_i, and the cached auth events of its events.
-    let mut links = Links::default();
-    let start: Vec<OwnedEventId> = conflicted.iter().cloned().collect();
-    for (from, to) in graph.subgraph(&start).await? {
-        links.add(from, to);
-    }
-    let below: Vec<HashSet<OwnedEventId>> = differing
-        .iter()
-        .map(|d| {
-            let mut v = links.reach(d, false);
-            for id in d {
-                v.extend(cached_links(id).into_iter().flatten().cloned());
-            }
-            v
-        })
-        .collect();
+    // C, and each V_i in it.
+    let links = links_below(graph, &conflicted, &cached, &mut stats).await?;
+    let below: Vec<HashSet<OwnedEventId>> =
+        differing.iter().map(|d| links.reach(d, false)).collect();
     let below_conflicted: HashSet<OwnedEventId> = below.iter().flatten().cloned().collect();
     let open: HashSet<OwnedEventId> = below_conflicted
         .iter()
@@ -328,55 +315,37 @@ pub(crate) async fn auth_chains<G: AuthGraph + ?Sized>(
         let mut uncached: Vec<OwnedEventId> = Vec::new();
         let mut direct: HashSet<&OwnedEventId> = HashSet::new();
         for id in &unconflicted {
-            match cached_links(id) {
-                Some(auth) => direct.extend(auth),
+            match cached.get(*id) {
+                Some(p) => direct.extend(p.auth_events()),
                 None => uncached.push((*id).clone()),
             }
         }
-        // Cached auth events stand for stored links only when the event citing them is
-        // stored, which is checked for the ones a decision rests on; one that is not is left
-        // out and the walk done again.
-        let mut not_stored: HashSet<OwnedEventId> = HashSet::new();
-        loop {
-            let mut evidence: HashMap<&OwnedEventId, &OwnedEventId> = HashMap::new();
-            for id in &unconflicted {
-                if not_stored.contains(*id) {
-                    continue;
-                }
-                for a in cached_links(id).into_iter().flatten() {
-                    evidence.entry(a).or_insert(*id);
+        // The cached links of the maps' other events, reversed: a path from A_U down to an
+        // open event can go through one (one not stored, that a stored event cites).
+        let mut cached_citers: HashMap<&OwnedEventId, Vec<&OwnedEventId>> = HashMap::new();
+        for (id, p) in &cached {
+            if !unconflicted.contains(id) {
+                for a in p.auth_events() {
+                    cached_citers.entry(a).or_default().push(*id);
                 }
             }
-            let walk = Walk {
-                undecided: &open,
-                unconflicted: &unconflicted,
-                uncached: &uncached,
-                direct: &direct,
-                evidence: &evidence,
-                links: &links,
-                limits,
-            };
-            let Some((found, witnesses)) = walk.run(graph, &mut stats).await? else {
-                stats.full_chain = true;
-                let full = full_chain(graph, &unconflicted, &cached).await?;
-                in_unconflicted_chain = open.into_iter().filter(|id| full.contains(id)).collect();
-                break;
-            };
-            if witnesses.is_empty() {
-                in_unconflicted_chain = found;
-                break;
-            }
-            let asked: Vec<OwnedEventId> = witnesses.into_iter().collect();
-            let stored: HashSet<OwnedEventId> = graph.stored(&asked).await?.into_iter().collect();
-            let missing: Vec<OwnedEventId> =
-                asked.into_iter().filter(|w| !stored.contains(w)).collect();
-            if missing.is_empty() {
-                in_unconflicted_chain = found;
-                break;
-            }
-            stats.unstored_witnesses += missing.len();
-            not_stored.extend(missing);
         }
+        let walk = Walk {
+            undecided: &open,
+            unconflicted: &unconflicted,
+            uncached: &uncached,
+            direct: &direct,
+            cached_citers: &cached_citers,
+            links: &links,
+            limits,
+        };
+        in_unconflicted_chain = if let Some(found) = walk.run(graph, &mut stats).await? {
+            found
+        } else {
+            stats.full_chain = true;
+            let full = chain_of(graph, &unconflicted, &cached).await?;
+            open.into_iter().filter(|id| full.contains(id)).collect()
+        };
     }
 
     let per_map = below
@@ -402,6 +371,52 @@ pub(crate) async fn auth_chains<G: AuthGraph + ?Sized>(
     })
 }
 
+/// The links below the conflicted events: the stored ones, read from the store, and the
+/// cached ones of the maps' events among them, with the stored links below those read in turn
+/// (the event being processed is not stored: its auth events and their chains are found only
+/// so). One read, unless cached links lead to events whose stored links it did not hold.
+async fn links_below<G: AuthGraph + ?Sized>(
+    graph: &G,
+    conflicted: &HashSet<OwnedEventId>,
+    cached: &HashMap<&OwnedEventId, Pdu>,
+    stats: &mut ChainStats,
+) -> Result<Links> {
+    let mut links = Links::default();
+    let mut seen: HashSet<OwnedEventId> = HashSet::new();
+    // Events whose stored links are in `links`: those a read started from, and everything it
+    // reached, whose links it read too.
+    let mut read: HashSet<OwnedEventId> = HashSet::new();
+    let mut queue: Vec<OwnedEventId> = conflicted.iter().cloned().collect();
+    loop {
+        let mut unread: Vec<OwnedEventId> = Vec::new();
+        while let Some(id) = queue.pop() {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            if let Some(p) = cached.get(&id) {
+                for a in p.auth_events() {
+                    links.add(id.clone(), a.clone());
+                    queue.push(a.clone());
+                }
+            }
+            if !read.contains(&id) {
+                unread.push(id);
+            }
+        }
+        if unread.is_empty() {
+            return Ok(links);
+        }
+        stats.below_reads += 1;
+        for (from, to) in graph.subgraph(&unread).await? {
+            read.insert(from.clone());
+            read.insert(to.clone());
+            links.add(from, to.clone());
+            queue.push(to);
+        }
+        read.extend(unread);
+    }
+}
+
 /// The walk up from the open events, which decides which of them are in `K`.
 struct Walk<'a> {
     undecided: &'a [OwnedEventId],
@@ -410,29 +425,27 @@ struct Walk<'a> {
     /// The events of `U` the cache does not hold, whose stored links are read only when
     /// needed.
     uncached: &'a [OwnedEventId],
-    /// The cached auth events of the events of `U` the cache holds: in `K` themselves.
+    /// The cached auth events of the events of `U` the cache holds: part of `A_U`.
     direct: &'a HashSet<&'a OwnedEventId>,
-    /// The same, each with an event of `U` citing it, standing for a stored link of that
-    /// event (so also putting what lies below in `K`) once it is known to be stored.
-    evidence: &'a HashMap<&'a OwnedEventId, &'a OwnedEventId>,
-    /// The stored links below the conflicted events.
+    /// The cached links of the maps' events not in `U`, reversed: for each event, those of
+    /// them citing it.
+    cached_citers: &'a HashMap<&'a OwnedEventId, Vec<&'a OwnedEventId>>,
+    /// The links below the conflicted events.
     links: &'a Links,
     limits: WalkLimits,
 }
 
 impl Walk<'_> {
-    /// The undecided events in `K`, with the events of `U` that decision takes to be stored
-    /// (their cached auth events stood for stored links); `None` when finding out would go
-    /// past the limits.
+    /// The undecided events in `K`; `None` when finding out would go past the limits.
     ///
-    /// An undecided event is in `K` when an unconflicted event the cache holds cites it, or
-    /// when it lies below, over stored links, an event that an unconflicted event cites
-    /// over a stored link (`A_U`). Every visited event carries the set of undecided events it
-    /// lies above (it reaches them over stored links, or is one). The walk goes from events
-    /// to the events citing them over stored links, one step for all at a time. An event in
-    /// `A_U` (known from the cache, or an event of `U` turns up among its citers) puts every
-    /// undecided event it lies above in `K`, and so is everything below those in `C`. When
-    /// no event is left to walk from, the undecided events not found are not in `K`.
+    /// An undecided event is in `K` when it is in `A_U` (an unconflicted event cites it) or
+    /// lies below an event in `A_U`. Every visited event carries the set of undecided events
+    /// it lies above (it reaches them, or is one). The walk goes from events to the events
+    /// citing them, one step for all at a time: over stored links, and over the cached links
+    /// of the maps' other events. An event in `A_U` (known from the cache, or an event of `U`
+    /// turns up among its citers) puts every undecided event it lies above in `K`, and so is
+    /// everything below those in `C`. When no event is left to walk from, the undecided
+    /// events not found are not in `K`.
     ///
     /// The citers of an event are all read before it is judged by them. When there are more
     /// than the limit allows (an event every message cites), the stored links of the
@@ -442,7 +455,7 @@ impl Walk<'_> {
         &self,
         graph: &G,
         stats: &mut ChainStats,
-    ) -> Result<Option<(HashSet<OwnedEventId>, HashSet<OwnedEventId>)>> {
+    ) -> Result<Option<HashSet<OwnedEventId>>> {
         let k = self.undecided.len();
         let index: HashMap<&OwnedEventId, usize> = self
             .undecided
@@ -451,7 +464,6 @@ impl Walk<'_> {
             .map(|(i, id)| (id, i))
             .collect();
         let mut found = Bits::new(k);
-        let mut witnesses: HashSet<OwnedEventId> = HashSet::new();
         let mut above: HashMap<OwnedEventId, Bits> = HashMap::new();
         for (i, id) in self.undecided.iter().enumerate() {
             let mut b = Bits::new(k);
@@ -469,14 +481,7 @@ impl Walk<'_> {
         let mut steps = 0usize;
         loop {
             for id in &frontier {
-                self.settle_if_cited(
-                    id,
-                    &above,
-                    &stored_cited,
-                    &index,
-                    &mut found,
-                    &mut witnesses,
-                );
+                self.settle_if_cited(id, &above, &stored_cited, &index, &mut found);
             }
             frontier.retain(|id| above.get(id).is_some_and(|b| !b.minus(&found).is_empty()));
             if steps == 0 {
@@ -505,7 +510,8 @@ impl Walk<'_> {
                 continue;
             }
             scanned += answer.len();
-            // Only an event cited itself (over a stored link) can lie inside a path.
+            // Only an event cited itself (over a stored link or a cached one) can lie inside
+            // a path.
             let mut up: Vec<Link> = Vec::new();
             for c in answer {
                 if self.unconflicted.contains(&&c.citer) {
@@ -513,8 +519,16 @@ impl Walk<'_> {
                     if let Some(bits) = above.get(&c.cited) {
                         self.settle(bits, &index, &mut found);
                     }
-                } else if c.citer_is_cited {
+                } else if c.citer_is_cited
+                    || self.direct.contains(&c.citer)
+                    || self.cached_citers.contains_key(&c.citer)
+                {
                     up.push((c.citer, c.cited));
+                }
+            }
+            for id in &frontier {
+                for citer in self.cached_citers.get(id).into_iter().flatten() {
+                    up.push(((*citer).clone(), id.clone()));
                 }
             }
             let mut next: Vec<OwnedEventId> = Vec::new();
@@ -533,14 +547,7 @@ impl Walk<'_> {
             }
             // Settled on arrival when known to be in A_U, so not walked from.
             for id in &next {
-                self.settle_if_cited(
-                    id,
-                    &above,
-                    &stored_cited,
-                    &index,
-                    &mut found,
-                    &mut witnesses,
-                );
+                self.settle_if_cited(id, &above, &stored_cited, &index, &mut found);
             }
             frontier = next;
         }
@@ -553,11 +560,11 @@ impl Walk<'_> {
             .filter(|(i, _)| found.get(*i))
             .map(|(_, id)| id.clone())
             .collect();
-        Ok(Some((found, witnesses)))
+        Ok(Some(found))
     }
 
     /// Settle what `id` lies above if it is known to be in `A_U`: read from the store, or
-    /// from the cache (then the citing event is noted, to be checked for being stored).
+    /// from the cache.
     fn settle_if_cited(
         &self,
         id: &OwnedEventId,
@@ -565,57 +572,48 @@ impl Walk<'_> {
         stored_cited: &HashSet<OwnedEventId>,
         index: &HashMap<&OwnedEventId, usize>,
         found: &mut Bits,
-        witnesses: &mut HashSet<OwnedEventId>,
     ) {
-        let witness = if stored_cited.contains(id) {
-            None
-        } else if let Some(w) = self.evidence.get(id) {
-            Some(*w)
-        } else {
-            return;
-        };
-        let Some(bits) = above.get(id) else { return };
-        if self.settle(bits, index, found)
-            && let Some(w) = witness
+        if (stored_cited.contains(id) || self.direct.contains(id))
+            && let Some(bits) = above.get(id)
         {
-            witnesses.insert(w.clone());
+            self.settle(bits, index, found);
         }
     }
 
     /// Mark the undecided events `lying_below` an event in `A_U` as in `K`, with the
-    /// undecided events below them; whether any was not marked before.
-    fn settle(
-        &self,
-        lying_below: &Bits,
-        index: &HashMap<&OwnedEventId, usize>,
-        found: &mut Bits,
-    ) -> bool {
+    /// undecided events below them.
+    fn settle(&self, lying_below: &Bits, index: &HashMap<&OwnedEventId, usize>, found: &mut Bits) {
         let starts: Vec<&OwnedEventId> = lying_below.ones().map(|i| &self.undecided[i]).collect();
-        let mut marked = false;
         for id in self.links.reach(starts, true) {
-            if let Some(&i) = index.get(&id)
-                && !found.get(i)
-            {
+            if let Some(&i) = index.get(&id) {
                 found.set(i);
-                marked = true;
             }
         }
-        marked
     }
 }
 
-/// `K` in full, the way it was always computed: the stored chain of the unconflicted
-/// events, and the auth events the cache knows for them.
-async fn full_chain<G: AuthGraph + ?Sized>(
+/// The auth chain of `events` in full (`K`, for the unconflicted events): their stored
+/// chain, and the cached links of the maps' events in it or among them, with the stored
+/// chains below those in turn.
+pub(crate) async fn chain_of<G: AuthGraph + ?Sized>(
     graph: &G,
-    unconflicted: &HashSet<&OwnedEventId>,
+    events: &HashSet<&OwnedEventId>,
     cached: &HashMap<&OwnedEventId, Pdu>,
 ) -> Result<HashSet<OwnedEventId>> {
-    let ids: Vec<OwnedEventId> = unconflicted.iter().map(|id| (*id).clone()).collect();
-    let mut reached: HashSet<OwnedEventId> = graph.chain(&ids).await?.into_iter().collect();
-    for id in unconflicted {
-        if let Some(p) = cached.get(*id) {
-            reached.extend(p.auth_events().iter().cloned());
+    let mut reached: HashSet<OwnedEventId> = HashSet::new();
+    let mut expanded: HashSet<&OwnedEventId> = HashSet::new();
+    let mut from: Vec<OwnedEventId> = events.iter().map(|id| (*id).clone()).collect();
+    while !from.is_empty() {
+        reached.extend(graph.chain(&from).await?);
+        from.clear();
+        for (id, p) in cached {
+            if (events.contains(id) || reached.contains(*id)) && expanded.insert(id) {
+                for a in p.auth_events() {
+                    if reached.insert(a.clone()) {
+                        from.push(a.clone());
+                    }
+                }
+            }
         }
     }
     Ok(reached)
@@ -688,9 +686,10 @@ pub(crate) async fn resolve<G: AuthGraph + ?Sized>(
         ..ResolveStats::default()
     };
 
-    // The full conflicted set lies in the conflicted events and the chains below them, and so
-    // do (but for the case below) the auth events of its events and the power levels events
-    // the ordering walks back through from those. Room versions whose create event is not in
+    // The full conflicted set lies in the conflicted events and the chains below them (the
+    // auth difference in the chains, the conflicted state subgraph in both), and so do the
+    // auth events of its events and the power levels events the ordering walks back through
+    // from those. Room versions whose create event is not in
     // auth chains still need it: it names the creators, who outrank everyone when events are
     // ordered.
     let mut wanted: Vec<OwnedEventId> = chains
@@ -703,17 +702,6 @@ pub(crate) async fn resolve<G: AuthGraph + ?Sized>(
         wanted.push(create_id);
     }
     stats.loaded += load(graph, cache, wanted).await?;
-    // The auth events of the full conflicted set's events, which its sorting and auth checks
-    // read: mostly in the chains already, but not those of the cached auth events of an event
-    // not stored yet.
-    let cited: Vec<OwnedEventId> = chains
-        .conflicted
-        .iter()
-        .chain(&chains.auth_difference)
-        .filter_map(|id| cache.cached(id))
-        .flat_map(|p| p.auth_events().to_vec())
-        .collect();
-    stats.loaded += load(graph, cache, cited).await?;
 
     // The iterative auth checks look up the state events each event of the full conflicted
     // set needs in the state built so far, which before room version 12 starts out as the
