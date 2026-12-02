@@ -6,9 +6,9 @@ use sqlx::{FromRow, PgConnection, Row};
 use super::{EVENT_COLUMNS, EventRow, PostgresStore, strings};
 use crate::SyncStream as Stream;
 use crate::{
-    AwaitingAuth, Direction, Error, EventState, EventStore, PersistEvent, PersistedEvent,
-    RelationRow, Result, SearchHit, SearchMode, SearchQuery, StoredEvent, StreamOrdering,
-    ThreadSummary, now_ts, parse_ids, uint_to_i64,
+    AuthCiter, AwaitingAuth, Direction, Error, EventState, EventStore, PersistEvent,
+    PersistedEvent, RelationRow, Result, SearchHit, SearchMode, SearchQuery, StoredEvent,
+    StreamOrdering, ThreadSummary, now_ts, parse_ids, uint_to_i64,
 };
 
 /// Whether writing this event puts something at the next live position that a sync goes by:
@@ -518,6 +518,23 @@ async fn set_forward_extremities(
 
 fn ids_from_rows(rows: Vec<sqlx::postgres::PgRow>) -> Vec<OwnedEventId> {
     parse_ids(rows.into_iter().map(|r| r.get::<String, _>(0)).collect())
+}
+
+/// Rows of two event IDs (an auth link); a corrupt one is left out, as `parse_ids` does.
+fn links_from_rows(rows: Vec<sqlx::postgres::PgRow>) -> Vec<(OwnedEventId, OwnedEventId)> {
+    rows.into_iter()
+        .filter_map(|r| {
+            let from = OwnedEventId::try_from(r.get::<String, _>(0));
+            let to = OwnedEventId::try_from(r.get::<String, _>(1));
+            match (from, to) {
+                (Ok(from), Ok(to)) => Some((from, to)),
+                (Err(e), _) | (_, Err(e)) => {
+                    tracing::warn!(error = %e, "skipping corrupt auth link in database");
+                    None
+                }
+            }
+        })
+        .collect()
 }
 
 #[async_trait]
@@ -1573,6 +1590,75 @@ impl EventStore for PostgresStore {
         .fetch_all(&self.pool)
         .await?;
         Ok(ids_from_rows(rows))
+    }
+
+    async fn auth_subgraph(
+        &self,
+        event_ids: &[OwnedEventId],
+    ) -> Result<Vec<(OwnedEventId, OwnedEventId)>> {
+        // The links are what the recursion collects, each step looked up by index from the
+        // links found in the one before (`OFFSET 0` keeps the planner from turning that into
+        // a hash join over the whole table, which it otherwise does at times: the size of
+        // a recursion is a guess to it).
+        let rows = sqlx::query(
+            "WITH RECURSIVE below(event_id, auth_event_id) AS (
+                SELECT event_id, auth_event_id FROM event_auth WHERE event_id = ANY($1)
+                UNION
+                SELECT ea.event_id, ea.auth_event_id
+                FROM below b CROSS JOIN LATERAL (
+                    SELECT event_id, auth_event_id FROM event_auth
+                    WHERE event_id = b.auth_event_id OFFSET 0
+                ) ea
+             ) SELECT event_id, auth_event_id FROM below",
+        )
+        .bind(strings(event_ids))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(links_from_rows(rows))
+    }
+
+    async fn auth_events_of(&self, event_ids: &[OwnedEventId]) -> Result<Vec<OwnedEventId>> {
+        // Given the events of a room's state, thousands, so it is planned for the array it
+        // is given (`persistent(false)`): a generic plan, which a prepared statement switches
+        // to after a few runs, can neither hash a long array nor tell its length.
+        let rows =
+            sqlx::query("SELECT DISTINCT auth_event_id FROM event_auth WHERE event_id = ANY($1)")
+                .bind(strings(event_ids))
+                .persistent(false)
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(ids_from_rows(rows))
+    }
+
+    async fn auth_citers(
+        &self,
+        event_ids: &[OwnedEventId],
+        scan_limit: usize,
+    ) -> Result<Vec<AuthCiter>> {
+        // The links are read up to the limit first, and only those citers looked up: a much
+        // cited event (one every message cites) costs no more than the limit.
+        let rows = sqlx::query(
+            "SELECT s.event_id, s.auth_event_id,
+                    EXISTS (SELECT 1 FROM event_auth c WHERE c.auth_event_id = s.event_id)
+             FROM (SELECT event_id, auth_event_id FROM event_auth
+                   WHERE auth_event_id = ANY($1) LIMIT $2) s",
+        )
+        .bind(strings(event_ids))
+        .bind(i64::try_from(scan_limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let citer = OwnedEventId::try_from(row.get::<String, _>(0)).ok()?;
+                let cited = OwnedEventId::try_from(row.get::<String, _>(1)).ok()?;
+                Some(AuthCiter {
+                    citer,
+                    cited,
+                    citer_is_cited: row.get(2),
+                })
+            })
+            .collect())
     }
 
     async fn backfill_from(

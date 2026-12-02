@@ -150,6 +150,17 @@ pub struct RoomAlias {
 
 // ------------------------------------------------------------------ events
 
+/// An auth link into an event, as [`crate::EventStore::auth_citers`] finds it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AuthCiter {
+    /// The event citing.
+    pub citer: OwnedEventId,
+    /// The event it cites as an auth event.
+    pub cited: OwnedEventId,
+    /// Whether a stored event cites `citer` as an auth event in turn.
+    pub citer_is_cited: bool,
+}
+
 /// An event as stored, with its position and persistence flags.
 #[derive(Clone, Debug)]
 pub struct StoredEvent {

@@ -267,6 +267,91 @@ async fn state_with_a_nul_character_is_stored_and_the_room_goes_on(pool: PgPool)
     assert_eq!(current.0.as_deref(), Some("join"));
 }
 
+/// The reads of the auth graph that state resolution makes, against what the events say.
+#[sqlx::test(migrations = "./migrations")]
+async fn auth_graph_reads(pool: PgPool) {
+    fn sorted<T: Ord>(mut v: Vec<T>) -> Vec<T> {
+        v.sort();
+        v.dedup();
+        v
+    }
+    let store = PostgresStore::from_pool(pool);
+    for version in [RoomVersionId::V10, RoomVersionId::V12] {
+        let d = build_room(&store, &version).await;
+        let links: HashMap<OwnedEventId, Vec<OwnedEventId>> = d
+            .events
+            .iter()
+            .map(|p| (p.event_id().to_owned(), p.auth_events().to_vec()))
+            .collect();
+        let cited_at_all: Vec<&OwnedEventId> = links.values().flatten().collect();
+        let unknown = OwnedEventId::try_from("$unknown").unwrap();
+        let last = d.events.last().unwrap().event_id().to_owned();
+
+        // The links out of the last event and out of everything below it.
+        let mut expected = Vec::new();
+        let mut stack = vec![last.clone()];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(id) = stack.pop() {
+            for a in &links[&id] {
+                expected.push((id.clone(), a.clone()));
+                if seen.insert(a.clone()) {
+                    stack.push(a.clone());
+                }
+            }
+        }
+        assert_eq!(
+            sorted(
+                store
+                    .auth_subgraph(&[last.clone(), unknown.clone()])
+                    .await
+                    .unwrap()
+            ),
+            sorted(expected),
+            "{version}"
+        );
+        assert_eq!(
+            sorted(
+                store
+                    .auth_events_of(std::slice::from_ref(&last))
+                    .await
+                    .unwrap()
+            ),
+            sorted(links[&last].clone()),
+            "{version}"
+        );
+
+        // Who cites the creator's membership, and whether each is cited in turn; then no
+        // more than the limit.
+        let alice = d.events[1].event_id().to_owned();
+        let expected: Vec<asaroton_store::AuthCiter> = links
+            .iter()
+            .filter(|(_, auth)| auth.contains(&alice))
+            .map(|(id, _)| asaroton_store::AuthCiter {
+                citer: id.clone(),
+                cited: alice.clone(),
+                citer_is_cited: cited_at_all.contains(&id),
+            })
+            .collect();
+        assert!(expected.iter().any(|c| c.citer_is_cited), "{version}");
+        assert!(expected.iter().any(|c| !c.citer_is_cited), "{version}");
+        let answer = store
+            .auth_citers(&[alice.clone(), unknown.clone()], 1000)
+            .await
+            .unwrap();
+        assert_eq!(sorted(answer), sorted(expected), "{version}");
+        let answer = store
+            .auth_citers(std::slice::from_ref(&alice), 2)
+            .await
+            .unwrap();
+        assert_eq!(answer.len(), 2, "{version}");
+        let answer = store
+            .auth_citers(std::slice::from_ref(&unknown), 5)
+            .await
+            .unwrap();
+        assert!(answer.is_empty(), "{version}");
+    }
+}
+
 #[sqlx::test(migrations = "./migrations")]
 async fn users_devices_tokens(pool: PgPool) {
     let store = PostgresStore::from_pool(pool);

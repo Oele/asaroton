@@ -410,6 +410,23 @@ pub trait EventStore: Send + Sync {
 
     /// The full auth chain (transitive `auth_events`) of the given events, excluding them.
     async fn auth_chain(&self, event_ids: &[OwnedEventId]) -> Result<Vec<OwnedEventId>>;
+    /// The auth graph below the given events: every stored auth link `(event, auth event)`
+    /// out of them and out of every event their auth links reach.
+    async fn auth_subgraph(
+        &self,
+        event_ids: &[OwnedEventId],
+    ) -> Result<Vec<(OwnedEventId, OwnedEventId)>>;
+    /// The events the given events cite as auth events (one step), each once.
+    async fn auth_events_of(&self, event_ids: &[OwnedEventId]) -> Result<Vec<OwnedEventId>>;
+    /// The auth links into the given events, each with whether its citer is cited as an
+    /// auth event itself by some stored event (only then can it lie inside a path of auth
+    /// links). At most `scan_limit` of them are read: when that many come back, there may be
+    /// more.
+    async fn auth_citers(
+        &self,
+        event_ids: &[OwnedEventId],
+        scan_limit: usize,
+    ) -> Result<Vec<AuthCiter>>;
     /// Walk back from `latest` over `prev_events` for up to `limit` events, newest first.
     async fn backfill_from(
         &self,
