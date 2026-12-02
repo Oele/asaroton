@@ -1749,22 +1749,21 @@ impl Federation {
         let mut all_ids: HashSet<OwnedEventId> = HashSet::new();
         for m in maps {
             let ids: Vec<OwnedEventId> = m.values().cloned().collect();
-            let mut chain = self.services.store.auth_chain(&ids).await?;
             // An event not yet persisted (the one being processed) has no stored auth edges;
-            // its auth events are known from the cache, and their own chains are stored.
-            for id in &ids {
-                if let Some(p) = self.cached_event(id) {
-                    for a in p.auth_events() {
-                        if !chain.contains(a) {
-                            chain.push(a.clone());
-                        }
-                    }
-                }
-            }
+            // its auth events are known from the cache, and their own chains are stored. They
+            // are part of its auth chain, and so are their chains.
+            let cited: HashSet<OwnedEventId> = ids
+                .iter()
+                .filter_map(|id| self.cached_event(id))
+                .flat_map(|p| p.auth_events().to_vec())
+                .collect();
+            let mut start = ids.clone();
+            start.extend(cited.iter().cloned());
+            let chain = self.services.store.auth_chain(&start).await?;
             let mut set = EventIdSet::new();
-            for id in &chain {
-                set.insert(id.clone());
+            for id in chain.into_iter().chain(cited) {
                 all_ids.insert(id.clone());
+                set.insert(id);
             }
             for id in &ids {
                 all_ids.insert(id.clone());
