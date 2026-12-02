@@ -22,7 +22,7 @@ use ruma::{
 };
 use serde_json::{Value, json};
 
-use super::{AuthGraph, Link, WalkLimits, auth_chains, conflicted_state_subgraph, resolve};
+use super::{AuthGraph, Link, Pinned, WalkLimits, auth_chains, conflicted_state_subgraph, resolve};
 
 // ---------------------------------------------------------------- an auth graph in memory
 
@@ -995,6 +995,76 @@ async fn chains_give_the_full_chains_auth_difference_and_resolution() {
     assert!(cov.small_limit_finished > 20, "{cov:?}");
     assert!(cov.missing > 50, "{cov:?}");
     assert!(cov.states_differing_from_a_map > 50, "{cov:?}");
+}
+
+/// Tracker #127: the event being processed is found through `Pinned` even when the event cache
+/// no longer holds it (the cache is emptied wholesale now and then). Pinned with an empty cache
+/// resolves as with the unstored events cached; with neither, the unstored events are missing.
+#[tokio::test]
+async fn pinned_events_resolve_as_if_cached() {
+    let (mut same, mut with_unstored, mut differ_without) = (0usize, 0usize, 0usize);
+    for seed in 0..300 {
+        let case = generate(seed);
+        let graph = case.graph();
+        let limits = WalkLimits::default();
+        let cached = case.cold_cache();
+        let with_cache = resolve(
+            &graph,
+            &case.room_id,
+            &case.rules,
+            &case.maps,
+            &cached,
+            limits,
+        )
+        .await
+        .map(|(r, _)| r)
+        .map_err(|e| e.to_string());
+        let empty: DashMap<OwnedEventId, Pdu> = DashMap::new();
+        let pinned = Pinned {
+            pinned: &case.unstored,
+            cache: &empty,
+        };
+        let with_pins = resolve(
+            &graph,
+            &case.room_id,
+            &case.rules,
+            &case.maps,
+            &pinned,
+            limits,
+        )
+        .await
+        .map(|(r, _)| r)
+        .map_err(|e| e.to_string());
+        assert_eq!(
+            with_pins, with_cache,
+            "seed {seed}: pinned must resolve as cached"
+        );
+        same += 1;
+        if !case.unstored.is_empty() {
+            with_unstored += 1;
+            let bare: DashMap<OwnedEventId, Pdu> = DashMap::new();
+            let without = resolve(
+                &graph,
+                &case.room_id,
+                &case.rules,
+                &case.maps,
+                &bare,
+                limits,
+            )
+            .await
+            .map(|(r, _)| r)
+            .map_err(|e| e.to_string());
+            differ_without += usize::from(without != with_cache);
+        }
+    }
+    eprintln!(
+        "same {same}, with unstored events {with_unstored}, different without pins {differ_without}"
+    );
+    assert!(with_unstored > 50, "the cases must have unstored events");
+    assert!(
+        differ_without > 0,
+        "losing the unstored events must matter in some case"
+    );
 }
 
 /// Events made by hand, with whatever auth events a case needs (no server would accept

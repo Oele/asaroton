@@ -122,6 +122,30 @@ pub(crate) trait EventCache: Sync {
     fn keep(&self, pdu: Pdu);
 }
 
+/// Events that must be found whatever the cache holds (the event being processed, which is not
+/// stored yet), in front of the cache: the cache is emptied wholesale now and then, and a clear
+/// during a resolution would otherwise drop such an event from it (tracker #127).
+pub(crate) struct Pinned<'a> {
+    pub pinned: &'a [Pdu],
+    pub cache: &'a dyn EventCache,
+}
+
+impl EventCache for Pinned<'_> {
+    fn cached(&self, id: &EventId) -> Option<Pdu> {
+        self.pinned
+            .iter()
+            .find(|p| p.event_id() == id)
+            .cloned()
+            .or_else(|| self.cache.cached(id))
+    }
+    fn holds(&self, id: &EventId) -> bool {
+        self.pinned.iter().any(|p| p.event_id() == id) || self.cache.holds(id)
+    }
+    fn keep(&self, pdu: Pdu) {
+        self.cache.keep(pdu);
+    }
+}
+
 impl EventCache for dashmap::DashMap<OwnedEventId, Pdu> {
     fn cached(&self, id: &EventId) -> Option<Pdu> {
         self.get(id).map(|p| p.clone())

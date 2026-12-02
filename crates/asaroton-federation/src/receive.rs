@@ -1630,7 +1630,8 @@ impl Federation {
         let resolved: StateMap<OwnedEventId> = if state_maps.len() == 1 {
             state_maps.remove(0)
         } else {
-            self.resolve_states(room_id, rules, &state_maps).await?
+            self.resolve_states(room_id, rules, &state_maps, &[])
+                .await?
         };
         let group = if groups.len() == 1 { groups[0] } else { None };
         let ids: Vec<OwnedEventId> = resolved.values().cloned().collect();
@@ -1724,11 +1725,14 @@ impl Federation {
     }
 
     /// State resolution over several state maps of one room.
+    /// `pinned`: events of the maps that are not stored yet (the event being processed); they
+    /// are found whatever the event cache holds by then (tracker #127).
     pub async fn resolve_states(
         &self,
         room_id: &RoomId,
         rules: &RoomVersionRules,
         maps: &[StateMap<OwnedEventId>],
+        pinned: &[Pdu],
     ) -> Result<StateMap<OwnedEventId>> {
         if state::needs_state_res_v1(rules) {
             // Room version 1: ruma does not implement its state resolution. The most recent
@@ -1753,7 +1757,10 @@ impl Federation {
             room_id,
             rules,
             maps,
-            &self.event_cache,
+            &crate::state_res::Pinned {
+                pinned,
+                cache: &self.event_cache,
+            },
             crate::state_res::WalkLimits::default(),
         )
         .await?;
@@ -1861,7 +1868,8 @@ impl Federation {
                     );
                 }
             }
-            self.resolve_states(room_id, rules, &maps).await?
+            self.resolve_states(room_id, rules, &maps, std::slice::from_ref(pdu))
+                .await?
         };
 
         // Diff against the stored current state.
