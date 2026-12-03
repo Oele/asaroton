@@ -70,7 +70,6 @@ listenfd = "1"
 sd-notify = { version = "0.5", features = ["fdstore"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 tower = "0.5"
-tower-http = { version = "0.7", features = ["trace", "cors", "limit", "timeout", "compression-gzip"] }
 http = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "http2", "hickory-dns", "charset"] }
 hickory-resolver = "0.26"
