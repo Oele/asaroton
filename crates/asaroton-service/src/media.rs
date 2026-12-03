@@ -492,13 +492,26 @@ fn snap_thumbnail_size(width: u32, height: u32, method: &str) -> (u32, u32, &'st
     (800, 600, method)
 }
 
+/// The formats that are read at all: what clients send as pictures (tracker #151: BMP, ICO
+/// and TIFF were decoded too, whatever the media's declared type).
+const READ_FORMATS: [image::ImageFormat; 4] = [
+    image::ImageFormat::Png,
+    image::ImageFormat::Jpeg,
+    image::ImageFormat::Gif,
+    image::ImageFormat::WebP,
+];
+
+/// A reader for an image in one of [`READ_FORMATS`], told by its first bytes.
+fn image_reader(src: &[u8]) -> Option<image::ImageReader<std::io::Cursor<&[u8]>>> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(src))
+        .with_guessed_format()
+        .ok()?;
+    READ_FORMATS.contains(&reader.format()?).then_some(reader)
+}
+
 /// The pixel dimensions an image declares, read from its header without decoding it.
 pub fn image_dimensions(src: &[u8]) -> Option<(u32, u32)> {
-    image::ImageReader::new(std::io::Cursor::new(src))
-        .with_guessed_format()
-        .ok()?
-        .into_dimensions()
-        .ok()
+    image_reader(src)?.into_dimensions().ok()
 }
 
 fn generate_thumbnail(
@@ -530,9 +543,9 @@ fn generate_thumbnail(
             format!("The image is too large to thumbnail ({w}x{h} pixels)."),
         ));
     }
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(src))
-        .with_guessed_format()
-        .map_err(|e| undecodable(&e))?;
+    let Some(mut reader) = image_reader(src) else {
+        return Err(undecodable(&"unrecognised image"));
+    };
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(MAX_DECODE_BYTES);
     reader.limits(limits);
@@ -689,6 +702,33 @@ mod tests {
             .err()
             .unwrap_or_else(|| panic!("an empty image was thumbnailed"));
         assert_eq!(status(&err), Some(http::StatusCode::BAD_REQUEST));
+    }
+
+    #[test]
+    fn only_the_usual_formats_are_read() {
+        // A 1x1 BMP (24 bits a pixel) and the start of a little-endian TIFF.
+        let mut bmp = b"BM".to_vec();
+        bmp.extend_from_slice(&58u32.to_le_bytes());
+        bmp.extend_from_slice(&[0; 4]);
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&1i32.to_le_bytes());
+        bmp.extend_from_slice(&1i32.to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&24u16.to_le_bytes());
+        bmp.extend_from_slice(&[0; 4]);
+        bmp.extend_from_slice(&4u32.to_le_bytes());
+        bmp.extend_from_slice(&[0; 16]);
+        bmp.extend_from_slice(&[0, 0, 0xff, 0]);
+        let tiff = b"II*\0\x08\0\0\0".to_vec();
+        for (name, src) in [("BMP", bmp), ("TIFF", tiff)] {
+            assert_eq!(image_dimensions(&src), None, "{name} was read");
+            let err = generate_thumbnail(&src, 96, 96, "crop", true)
+                .err()
+                .unwrap_or_else(|| panic!("a {name} was thumbnailed"));
+            assert_eq!(status(&err), Some(http::StatusCode::BAD_REQUEST), "{name}");
+        }
+        assert_eq!(image_dimensions(&real_png(2, 3)), Some((2, 3)));
     }
 
     #[test]
