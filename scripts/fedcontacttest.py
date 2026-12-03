@@ -8,6 +8,9 @@ up to an hour. Against mock destination servers:
   * "back" fails four times (backoff 2, 4, 8, then 16 s); a signed request from it brings the
     queued message at once instead of after the 16 s;
   * "quiet" fails the same way and never contacts us: its retry still waits the 16 s;
+  * "oneway" reaches us but we cannot reach it: the try its contact brings forward fails, and
+    the interval doubles from where it was (32 s), it does not start over at 2 s; a second
+    contact soon after does not bring the next try forward;
   * "asked" answers 429 with Retry-After 12; a signed request from it does not bring the
     retry forward;
   * "restart" fails three times and refuses the fourth try (the message is dropped, the
@@ -33,7 +36,7 @@ def contact(hs, peer, user_id):
 
 
 def main():
-    run_lab(["back", "quiet", "asked", "restart"], run)
+    run_lab(["back", "quiet", "asked", "oneway", "restart"], run)
 
 
 def run(hs, peers):
@@ -43,7 +46,8 @@ def run(hs, peers):
     p["back"].script += [FAIL] * 4
     p["quiet"].script += [FAIL] * 4
     p["asked"].script += [(429, limit, {"Retry-After": "12"})]
-    for label in ["back", "quiet", "asked"]:
+    p["oneway"].script += [FAIL] * 5
+    for label in ["back", "quiet", "asked", "oneway"]:
         hs.to_device(token, p[label], f"{label}-1")
 
     # "asked" contacts us while the delay it asked for runs.
@@ -60,6 +64,13 @@ def run(hs, peers):
         check(r[4]["t"] - contacted < 3, f"back: the retry follows the contact at once ({r[4]['t'] - contacted:.1f} s), not after the 16 s backoff")
         check(r[4]["txn"] == r[0]["txn"], "back: the retry is the same transaction")
 
+    # "oneway" contacts us in its 16 s wait; the early try fails too.
+    check(wait_for(lambda: p["oneway"].count() >= 4, 25), f"oneway: failed four times ({p['oneway'].count()} requests)")
+    contacted = contact(hs, p["oneway"], alice)
+    check(wait_for(lambda: p["oneway"].count() >= 5, 5), "oneway: its contact brings a try forward")
+    time.sleep(2)
+    contact(hs, p["oneway"], alice)
+
     wait_for(lambda: p["quiet"].count() >= 5, 25)
     r = p["quiet"].requests()
     check(len(r) == 5, f"quiet: delivered on the fifth try ({len(r)} requests)")
@@ -74,8 +85,16 @@ def run(hs, peers):
         gap = r[1]["t"] - r[0]["t"]
         check(gap >= 11.5, f"asked: contact does not cut short the Retry-After of 12 s ({gap:.1f} s)")
 
+    wait_for(lambda: p["oneway"].count() >= 6, 40)
+    r = p["oneway"].requests()
+    check(len(r) == 6, f"oneway: delivered on the sixth try ({len(r)} requests)")
+    if len(r) >= 6:
+        gap = r[5]["t"] - r[4]["t"]
+        check(gap >= 30, f"oneway: after the early try failed, the interval doubled to 32 s ({gap:.1f} s), it did not start over")
+
     lines = hs.log_lines("the destination contacted us")
-    check(len(lines) == 1 and p["back"].name in lines[0], f"one log line, for back ({len(lines)} lines)")
+    names = sorted(peer for peer in ("back", "oneway") for line in lines if p[peer].name in line)
+    check(names == ["back", "oneway"], f"one log line each for back and oneway ({len(lines)} lines: {names})")
 
     # ---- contact that comes before the worker exists: after a restart, with nothing queued
     p["restart"].script += [FAIL] * 3 + [(400, {"errcode": "M_BAD_JSON", "error": "mock"})]

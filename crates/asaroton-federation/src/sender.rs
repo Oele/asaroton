@@ -43,8 +43,9 @@ const MAX_EDUS: usize = 100;
 const MAX_ITEMS: usize = MAX_PDUS + MAX_EDUS;
 const MIN_RETRY: Duration = Duration::from_secs(2);
 const MAX_RETRY: Duration = Duration::from_hours(1);
-/// Contact from a destination ends its backoff at most once in this time, so a server that
-/// can reach us while we cannot reach it is not tried much more often than the backoff says.
+/// Contact from a destination brings its next try forward at most once in this time, so a
+/// server that can reach us while we cannot reach it is not tried much more often than the
+/// backoff says.
 const CONTACT_RESET_SPACING: Duration = Duration::from_mins(10);
 /// A batch that could not be delivered is retried unchanged for this long. After that the
 /// destination can no longer be busy with it, and the queue may hold fresher state.
@@ -582,7 +583,7 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
     let mut asked_until: Option<Ts> = None;
     let mut contact_reset: Option<Instant> = None;
     loop {
-        let mut state = store
+        let state = store
             .destination_state(&destination)
             .await
             .unwrap_or_default();
@@ -594,12 +595,12 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                 contacted_since_failure(fed.sender.last_contact(&destination), &state)
             };
             if ended {
+                // Only this try comes early: the interval stays, so a failure doubles it as
+                // any other would. A server that reaches us while we cannot reach it gets
+                // one extra try per CONTACT_RESET_SPACING, not a backoff started over.
                 wake.backing_off.store(false, Ordering::SeqCst);
                 tracing::info!(%destination, backoff_left = ?wait, "the destination contacted us; trying it now instead of after the backoff");
                 contact_reset = Some(Instant::now());
-                state.retry_last_ts = None;
-                state.retry_interval_ms = 0;
-                let _ = store.set_destination_state(&destination, &state).await;
             } else {
                 let wait = if opens_in.is_zero() {
                     wait
