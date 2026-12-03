@@ -165,6 +165,10 @@ def run(hs, peers):
     lines = hs.log_lines("again (once)")
     check(len(lines) == 2 and "devices=1" in lines[-1] and wait_for(lambda: os.path.exists(marker) and open(marker).read() == "1\n", 5),
           f"says how many in the log, and notes it ({[l.split('INFO')[-1].strip()[:80] for l in lines]})")
+    # A transaction that went out just before the stop, but was not yet crossed off, goes out
+    # again after the start with the same transaction ID (receivers drop the repeat): wait
+    # until it is crossed off, so that what follows is about announcing again.
+    wait_for(lambda: query("SELECT count(*) FROM federation_outbox") == [["0"]], 10, 0.1)
     hs.stop()
     mark = mock.count()
     hs.start()
