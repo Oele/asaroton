@@ -496,6 +496,12 @@ impl UserStore for PostgresStore {
             .bind(device_id.as_str())
             .execute(&mut *tx)
             .await?;
+        // Nothing fetches them any more, so nothing would delete them (tracker #138).
+        sqlx::query("DELETE FROM to_device_messages WHERE user_id = $1 AND device_id = $2")
+            .bind(user_id.as_str())
+            .bind(device_id.as_str())
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(())
     }

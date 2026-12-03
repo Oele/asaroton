@@ -459,6 +459,34 @@ impl Services {
         Ok((shared, Vec::new()))
     }
 
+    /// The devices of local `user` that messages keyed by device go to: every device for
+    /// `*`, otherwise the device named, if it exists. A message for a device that does not
+    /// exist would never be fetched, and so never deleted (tracker #138).
+    async fn to_device_targets<'a>(
+        &self,
+        user: &UserId,
+        per_device: &'a BTreeMap<String, Value>,
+    ) -> Result<Vec<(OwnedDeviceId, &'a Value)>> {
+        let devices: Vec<OwnedDeviceId> = self
+            .store
+            .list_devices(user)
+            .await?
+            .into_iter()
+            .map(|d| d.device_id)
+            .collect();
+        let mut targets = Vec::new();
+        for (key, content) in per_device {
+            if key == "*" {
+                targets.extend(devices.iter().map(|d| (d.clone(), content)));
+            } else if let Some(d) = devices.iter().find(|d| d.as_str() == key) {
+                targets.push((d.clone(), content));
+            } else {
+                tracing::debug!(%user, device = %key, "to-device message for a device that does not exist: not kept");
+            }
+        }
+        Ok(targets)
+    }
+
     /// `/sendToDevice`.
     pub async fn send_to_device(
         &self,
@@ -481,24 +509,12 @@ impl Services {
             }
             // The newest of this user's messages: the wake-up waits for that one.
             let mut newest = 0;
-            for (device, content) in per_device {
-                let targets: Vec<OwnedDeviceId> = if device == "*" {
-                    self.store
-                        .list_devices(user)
-                        .await?
-                        .into_iter()
-                        .map(|d| d.device_id)
-                        .collect()
-                } else {
-                    vec![OwnedDeviceId::from(device.as_str())]
-                };
-                for d in targets {
-                    let at = self
-                        .store
-                        .add_to_device_message(user, &d, sender, event_type, content)
-                        .await?;
-                    newest = newest.max(at);
-                }
+            for (d, content) in self.to_device_targets(user, per_device).await? {
+                let at = self
+                    .store
+                    .add_to_device_message(user, &d, sender, event_type, content)
+                    .await?;
+                newest = newest.max(at);
             }
             self.wake_when_reportable(
                 asaroton_store::SyncStream::ToDevice,
@@ -544,20 +560,8 @@ impl Services {
             if !self.is_local(user) {
                 continue;
             }
-            for (device, content) in per_device {
-                let targets: Vec<OwnedDeviceId> = if device == "*" {
-                    self.store
-                        .list_devices(user)
-                        .await?
-                        .into_iter()
-                        .map(|d| d.device_id)
-                        .collect()
-                } else {
-                    vec![OwnedDeviceId::from(device.as_str())]
-                };
-                for d in targets {
-                    rows.push((user.clone(), d, content.clone()));
-                }
+            for (d, content) in self.to_device_targets(user, per_device).await? {
+                rows.push((user.clone(), d, content.clone()));
             }
             recipients.push(user.clone());
         }
