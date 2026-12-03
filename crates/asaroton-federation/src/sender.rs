@@ -486,12 +486,26 @@ fn requested_delay(reply: &TransactionReply) -> Option<Duration> {
 /// How much of a failure's error is kept to compare with the next (an error page can be long).
 const FAILURE_KIND_MAX: usize = 1000;
 
+/// How a timeout reads: the connector's own deadline ("tcp connect error: deadline has
+/// elapsed") and the kernel's ("operation timed out") take turns for one unreachable server.
+const TIMEOUT_PHRASES: [&str; 2] = ["deadline has elapsed", "timed out"];
+
 /// A failure's error without what differs between transactions, so that the same trouble
 /// reads the same each time: the transaction ID in the URL, and the times and durations some
 /// errors carry (an expired certificate is reported with the time of the check and how many
 /// seconds ago it expired), which are digit runs of five or more, or a number of seconds. A
-/// status code (`502`, `503`) stays. At most [`FAILURE_KIND_MAX`] bytes.
+/// status code (`502`, `503`) stays. Every timeout is one kind, while connecting or after
+/// (a server that took the connection and then did not answer is other trouble). At most
+/// [`FAILURE_KIND_MAX`] bytes.
 fn failure_kind(error: &str, txn_id: &str) -> String {
+    if TIMEOUT_PHRASES.iter().any(|phrase| error.contains(phrase)) {
+        return if error.contains("(Connect)") {
+            "timed out while connecting"
+        } else {
+            "timed out"
+        }
+        .to_owned();
+    }
     let error = if txn_id.is_empty() {
         error.to_owned()
     } else {
@@ -1027,6 +1041,36 @@ mod tests {
         assert_eq!(
             failure_kind("request to https://x.test:8448/ failed (os error 111)", ""),
             "request to https://x.test:8448/ failed (os error 111)"
+        );
+    }
+
+    #[test]
+    fn a_timeout_is_one_kind_however_it_is_worded() {
+        // wombatx.me on cluephone.org, an hour apart.
+        let error = |cause: &str| {
+            format!(
+                "request to wombatx.me failed: error sending request for url (https://wombatx.me/_matrix/federation/v1/send/aaa111): client error (Connect): {cause}"
+            )
+        };
+        let deadline = failure_kind(&error("tcp connect error: deadline has elapsed"), "aaa111");
+        assert_eq!(
+            deadline,
+            failure_kind(&error("operation timed out"), "aaa111")
+        );
+        assert_ne!(
+            deadline,
+            failure_kind(
+                &error("tcp connect error: Connection refused (os error 111)"),
+                "aaa111"
+            )
+        );
+        // Connected, then no answer: other trouble.
+        assert_ne!(
+            deadline,
+            failure_kind(
+                "request to x.test failed: error sending request for url (https://x.test/): operation timed out",
+                ""
+            )
         );
     }
 
