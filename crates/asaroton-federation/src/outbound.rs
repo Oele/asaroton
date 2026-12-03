@@ -8,7 +8,8 @@
 //! and every redirect is checked like the first request. An operator can exempt ranges, for
 //! a push gateway on the local network for example.
 //!
-//! Requests to other homeservers' federation endpoints do not come through here.
+//! Requests to other homeservers' federation endpoints do not come through here, but are held
+//! to the same addresses: see [`parse_ranges`], [`permitted`] and [`guarded`].
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -133,7 +134,8 @@ fn public_v6(ip: Ipv6Addr) -> bool {
     !internal
 }
 
-fn permitted(allowed: &[IpRange], ip: IpAddr) -> bool {
+/// Whether a request may go to `ip`: a public address, or one in a range the operator exempted.
+pub(crate) fn permitted(allowed: &[IpRange], ip: IpAddr) -> bool {
     is_public(ip) || allowed.iter().any(|range| range.contains(ip))
 }
 
@@ -193,41 +195,59 @@ impl std::fmt::Debug for Outbound {
     }
 }
 
+/// The `allowed_internal_ranges` setting, parsed.
+pub(crate) fn parse_ranges(allowed: &[String]) -> Result<Arc<[IpRange]>> {
+    Ok(allowed
+        .iter()
+        .map(|s| s.parse())
+        .collect::<std::result::Result<Vec<IpRange>, String>>()
+        .map_err(|e| Error::Protocol(format!("allowed_internal_ranges: {e}")))?
+        .into())
+}
+
+/// A client builder that goes only to permitted addresses: host names are resolved to those
+/// only, and a redirect is followed (at most five) only where the first request could go. A
+/// URL with a literal address has to be checked by the caller ([`Outbound::parse`] does).
+pub(crate) fn guarded(
+    builder: reqwest::ClientBuilder,
+    allowed: &Arc<[IpRange]>,
+) -> Result<reqwest::ClientBuilder> {
+    let resolver = hickory_resolver::TokioResolver::builder_tokio()
+        .map_err(|e| Error::Protocol(format!("dns resolver: {e}")))?
+        .build()
+        .map_err(|e| Error::Protocol(format!("dns resolver: {e}")))?;
+    let hop_rules = Arc::clone(allowed);
+    Ok(builder
+        // A proxy from the environment would be handed the URL without these checks.
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= MAX_REDIRECTS {
+                return attempt.error("too many redirects");
+            }
+            match refusal(&hop_rules, attempt.url()) {
+                Some(why) => attempt.error(why),
+                None => attempt.follow(),
+            }
+        }))
+        .dns_resolver(Arc::new(PublicResolver {
+            inner: Arc::new(resolver),
+            allowed: Arc::clone(allowed),
+        })))
+}
+
 impl Outbound {
     /// `allowed` lists the ranges that may be reached although they are not public.
     pub fn new(allowed: &[String]) -> Result<Self> {
-        let allowed: Arc<[IpRange]> = allowed
-            .iter()
-            .map(|s| s.parse())
-            .collect::<std::result::Result<Vec<IpRange>, String>>()
-            .map_err(|e| Error::Protocol(format!("allowed_internal_ranges: {e}")))?
-            .into();
-        let resolver = hickory_resolver::TokioResolver::builder_tokio()
-            .map_err(|e| Error::Protocol(format!("dns resolver: {e}")))?
-            .build()
-            .map_err(|e| Error::Protocol(format!("dns resolver: {e}")))?;
-        let hop_rules = Arc::clone(&allowed);
-        let client = reqwest::Client::builder()
-            .user_agent(concat!("asaroton/", env!("CARGO_PKG_VERSION")))
-            .timeout(TIMEOUT)
-            .connect_timeout(Duration::from_secs(10))
-            // A proxy from the environment would be handed the URL without these checks.
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                if attempt.previous().len() >= MAX_REDIRECTS {
-                    return attempt.error("too many redirects");
-                }
-                match refusal(&hop_rules, attempt.url()) {
-                    Some(why) => attempt.error(why),
-                    None => attempt.follow(),
-                }
-            }))
-            .dns_resolver(Arc::new(PublicResolver {
-                inner: Arc::new(resolver),
-                allowed: Arc::clone(&allowed),
-            }))
-            .build()
-            .map_err(|e| Error::Protocol(format!("http client: {e}")))?;
+        let allowed = parse_ranges(allowed)?;
+        let client = guarded(
+            reqwest::Client::builder()
+                .user_agent(concat!("asaroton/", env!("CARGO_PKG_VERSION")))
+                .timeout(TIMEOUT)
+                .connect_timeout(Duration::from_secs(10)),
+            &allowed,
+        )?
+        .build()
+        .map_err(|e| Error::Protocol(format!("http client: {e}")))?;
         Ok(Self { client, allowed })
     }
 

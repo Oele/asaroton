@@ -103,13 +103,14 @@ proxy; asaroton answers them with an error when delegation is on. Clients discov
   default; `"open"` serves everything and fetches for anyone, as before; `"off"` answers
   404 to everything. The start logs one line saying which. Refusals are not logged.
 - URLs that somebody else chose only lead to the public internet: URL previews (the page,
-  its redirects and its image), the gateways of users' pushers, and media that another
-  homeserver redirects to. Loopback, private, link-local and similar addresses are refused,
+  its redirects and its image), the gateways of users' pushers, media that another
+  homeserver redirects to, and other homeservers (their names, `.well-known` answers and its
+  redirects, SRV targets). Loopback, private, link-local and similar addresses are refused,
   also when a public name resolves to them, so that nobody can make the server talk to
-  services on its own host or network. A push gateway or other target on an internal
-  address needs its range listed in `federation.allowed_internal_ranges`. Application
-  services are configured by the operator and are not affected, and neither is federation
-  itself.
+  services on its own host or network. A push gateway, homeserver or other target on an
+  internal address needs its range listed in `federation.allowed_internal_ranges`; servers
+  listed in `federation.insecure_http_servers` (test servers) are exempt. Application
+  services are configured by the operator and are not affected.
 - `deploy/systemd/asaroton.service` is the unit the server runs under. It restarts the server
   when it dies, and gives up after ten failed starts within five minutes, so that a start
   that cannot succeed is not tried every three seconds for ever. A unit that gave up has to

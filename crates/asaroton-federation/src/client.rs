@@ -90,14 +90,21 @@ pub(crate) fn error_chain(e: &reqwest::Error) -> String {
 struct OverrideResolver {
     overrides: Arc<dashmap::DashMap<String, Vec<SocketAddr>>>,
     fallback: Arc<hickory_resolver::TokioResolver>,
+    /// The ranges that may be reached although they are not public (tracker #144).
+    allowed: Arc<[crate::outbound::IpRange]>,
+    /// Hosts of `insecure_http_servers` (lower case), which may be anywhere.
+    exempt: Arc<std::collections::HashSet<String>>,
 }
 
 impl reqwest::dns::Resolve for OverrideResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let overrides = Arc::clone(&self.overrides);
         let fallback = Arc::clone(&self.fallback);
+        let allowed = Arc::clone(&self.allowed);
+        let exempt = Arc::clone(&self.exempt);
         Box::pin(async move {
             let host = name.as_str().to_ascii_lowercase();
+            // Checked when discovery put them there.
             if let Some(addrs) = overrides.get(&host) {
                 let v = addrs.clone();
                 return Ok(Box::new(v.into_iter()) as reqwest::dns::Addrs);
@@ -106,7 +113,16 @@ impl reqwest::dns::Resolve for OverrideResolver {
                 .lookup_ip(host.as_str())
                 .await
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
-            let addrs: Vec<SocketAddr> = ips.iter().map(|ip| SocketAddr::new(ip, 0)).collect();
+            let anywhere = exempt.contains(&host);
+            let addrs: Vec<SocketAddr> = ips
+                .iter()
+                .filter(|ip| anywhere || crate::outbound::permitted(&allowed, *ip))
+                .map(|ip| SocketAddr::new(ip, 0))
+                .collect();
+            if addrs.is_empty() {
+                tracing::info!(%host, "not contacting a server at an internal address");
+                return Err(format!("{host} does not resolve to a public address").into());
+            }
             Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
         })
     }
@@ -174,6 +190,14 @@ fn http_client(
         .dns_resolver(Arc::new(OverrideResolver {
             overrides,
             fallback: Arc::new(resolver),
+            allowed: crate::outbound::parse_ranges(&config.allowed_internal_ranges)?,
+            exempt: Arc::new(
+                config
+                    .insecure_http_servers
+                    .iter()
+                    .map(|s| s.host().to_ascii_lowercase())
+                    .collect(),
+            ),
         }));
     for pem in &config.extra_ca_certs_pem {
         for cert in reqwest::Certificate::from_pem_bundle(pem)

@@ -49,8 +49,8 @@ pub struct FederationConfig {
     /// Ceiling on transactions per minute that carry only EDUs, over all destinations. Zero
     /// selects the default.
     pub max_edu_transactions_per_minute: u32,
-    /// Address ranges (CIDR) that URL previews, push gateways and media redirects may reach
-    /// although they are not on the public internet.
+    /// Address ranges (CIDR) that URL previews, push gateways, media redirects and other
+    /// homeservers may be reached at although they are not on the public internet.
     pub allowed_internal_ranges: Vec<String>,
     /// Seconds before an event that could not be checked for want of its auth events is tried
     /// again for the first time (the waits double from there). Zero selects the default.
