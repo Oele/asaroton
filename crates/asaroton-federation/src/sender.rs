@@ -483,6 +483,37 @@ fn requested_delay(reply: &TransactionReply) -> Option<Duration> {
     })
 }
 
+/// A failure's error without what differs between transactions (the transaction ID in the
+/// URL), so that the same trouble reads the same each time.
+fn failure_kind(error: &str, txn_id: &str) -> String {
+    if txn_id.is_empty() {
+        error.to_owned()
+    } else {
+        error.replace(txn_id, "…")
+    }
+}
+
+/// Whether a failed transaction is worth a warning. A destination that stays down would
+/// otherwise warn every hour for as long as it is gone (most of the warnings on a host were
+/// such repeats, hiding the rest), so the warnings are: the first failure, the backoff
+/// reaching its maximum, a different error than the last, and dropped items. The repeats in
+/// between are logged at debug level, and a destination that answers again says so at info.
+fn failure_is_news(
+    discard: bool,
+    state: &DestinationState,
+    next: Duration,
+    last: Option<&str>,
+    kind: &str,
+) -> bool {
+    let first = state.failure_ts.is_none();
+    let reached_max = next >= MAX_RETRY
+        && u64::try_from(state.retry_interval_ms)
+            .is_ok_and(|ms| Duration::from_millis(ms) < MAX_RETRY);
+    // `None` after a restart: one warning per destination that is still down.
+    let changed = last != Some(kind);
+    discard || first || reached_max || changed
+}
+
 /// The wait before the next attempt: double the previous one, or what the destination
 /// asked for when that is longer.
 fn next_retry(previous_ms: i64, requested: Option<Duration>) -> Duration {
@@ -582,6 +613,8 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
     // backoff.
     let mut asked_until: Option<Ts> = None;
     let mut contact_reset: Option<Instant> = None;
+    // The last failure as logged (see `failure_is_news`).
+    let mut last_failure: Option<String> = None;
     loop {
         let state = store
             .destination_state(&destination)
@@ -695,8 +728,15 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                     }
                 }
                 tracing::debug!(%destination, pdu_count, edu_count, edu_types = %batch.edu_types.join(","), %txn_id, "transaction sent");
+                if let Some(since) = state.failure_ts {
+                    let down_for = Duration::from_millis(
+                        u64::try_from(now_ts().saturating_sub(since)).unwrap_or_default(),
+                    );
+                    tracing::info!(%destination, down_for = ?Duration::from_secs(down_for.as_secs()), "the destination answers again");
+                }
                 let _ = store.delete_outbox_items(&batch.ids).await;
                 asked_until = None;
+                last_failure = None;
                 let _ = store
                     .set_destination_state(
                         &destination,
@@ -719,7 +759,14 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                 let discard = verdict != Verdict::Retry;
                 let next = next_retry(state.retry_interval_ms, requested);
                 let action = if discard { "discard" } else { "retry" };
-                tracing::warn!(%destination, error = problem.as_deref().unwrap_or_default(), retry_in = ?next, action, pdu_count, edu_count, %txn_id, "transaction failed");
+                let error = problem.as_deref().unwrap_or_default();
+                let kind = failure_kind(error, txn_id.as_str());
+                if failure_is_news(discard, &state, next, last_failure.as_deref(), &kind) {
+                    tracing::warn!(%destination, error, retry_in = ?next, action, pdu_count, edu_count, %txn_id, "transaction failed");
+                } else {
+                    tracing::debug!(%destination, error, retry_in = ?next, action, pdu_count, edu_count, %txn_id, "transaction failed");
+                }
+                last_failure = Some(kind);
                 if discard {
                     let _ = store.delete_outbox_items(&batch.ids).await;
                 } else {
@@ -849,6 +896,78 @@ mod tests {
             Some(10_001),
             &DestinationState::default()
         ));
+    }
+
+    #[test]
+    fn a_failure_warns_only_when_it_is_news() {
+        let down = |interval_ms| DestinationState {
+            failure_ts: Some(1),
+            retry_last_ts: Some(1),
+            retry_interval_ms: interval_ms,
+            last_successful_ts: None,
+        };
+        let refused = "connection refused";
+        // The first failure.
+        assert!(failure_is_news(
+            false,
+            &DestinationState::default(),
+            MIN_RETRY,
+            None,
+            refused
+        ));
+        // Climbing the backoff with the same error: debug.
+        assert!(!failure_is_news(
+            false,
+            &down(4_000),
+            Duration::from_secs(8),
+            Some(refused),
+            refused
+        ));
+        // Reaching the maximum, and nothing more while it stays there.
+        assert!(failure_is_news(
+            false,
+            &down(2_048_000),
+            MAX_RETRY,
+            Some(refused),
+            refused
+        ));
+        assert!(!failure_is_news(
+            false,
+            &down(3_600_000),
+            MAX_RETRY,
+            Some(refused),
+            refused
+        ));
+        // Another error, or the first one after a restart (nothing remembered).
+        assert!(failure_is_news(
+            false,
+            &down(3_600_000),
+            MAX_RETRY,
+            Some(refused),
+            "401 Unauthorized"
+        ));
+        assert!(failure_is_news(
+            false,
+            &down(3_600_000),
+            MAX_RETRY,
+            None,
+            refused
+        ));
+        // Items dropped.
+        assert!(failure_is_news(
+            true,
+            &down(3_600_000),
+            MAX_RETRY,
+            Some(refused),
+            refused
+        ));
+    }
+
+    #[test]
+    fn the_transaction_id_does_not_make_an_error_new() {
+        let one = "error sending request for url (https://x.test/_matrix/federation/v1/send/aaa111): refused";
+        let two = "error sending request for url (https://x.test/_matrix/federation/v1/send/bbb222): refused";
+        assert_eq!(failure_kind(one, "aaa111"), failure_kind(two, "bbb222"));
     }
 
     #[test]

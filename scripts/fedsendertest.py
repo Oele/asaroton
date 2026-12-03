@@ -11,7 +11,9 @@ servers, and checks what those servers receive:
   * a batch the destination calls too large is sent again in smaller parts;
   * transactions with only EDUs are coalesced, spaced and held under the ceiling, while
     events and to-device messages go out at once;
-  * passing the ceiling is logged as an error.
+  * passing the ceiling is logged as an error;
+  * only news about a failing destination is a warning (the first failure, the backoff reaching
+    its maximum, another error); repeats are debug, answering again is info.
 
 Needs what scripts/fedlab.py needs. Takes about a minute.
 
@@ -69,7 +71,7 @@ def same_transaction(reqs, what):
 
 
 def main():
-    labels = ["limited", "busy", "silent", "nokey", "notfound", "denied", "malformed", "small", "queued", "restart", "room"]
+    labels = ["limited", "busy", "silent", "nokey", "notfound", "down", "denied", "malformed", "small", "queued", "restart", "room"]
     run_lab(labels, run)
 
 
@@ -88,7 +90,8 @@ def run(hs, peers):
     p["malformed"].script += [(400, {"errcode": "M_BAD_JSON", "error": "mock"})]
     p["small"].script += [(403, {"errcode": "M_FORBIDDEN", "error": "mock"}), (413, b"too large", None, "text/plain")]
     p["queued"].script += [(503, {"errcode": "M_UNKNOWN", "error": "mock"})]
-    for label in ["limited", "busy", "silent", "nokey", "notfound", "denied", "malformed", "small", "queued"]:
+    p["down"].script += [(503, {"errcode": "M_UNKNOWN", "error": "down"})] * 2
+    for label in ["limited", "busy", "silent", "nokey", "notfound", "down", "denied", "malformed", "small", "queued"]:
         hs.to_device(token, p[label], f"{label}-1")
 
     # While "queued" backs off, more arrives for it: the retry must not change.
@@ -131,6 +134,15 @@ def run(hs, peers):
     same_transaction(r, "404")
     lines = hs.log_lines(f"transaction failed destination={p['notfound'].name}")
     check(len(lines) == 1 and "answered 404 Not Found: <html> <body>Not Found</body> </html>" in lines[0] and 'action="retry"' in lines[0], "404: the answer is logged on one line, as a retry")
+
+    # Only news about a failing destination is a warning: the second failure with the same
+    # error is logged at debug level, and the destination answering again at info.
+    lines = hs.log_lines(f"transaction failed destination={p['down'].name}")
+    levels = [next((lv for lv in ("WARN", "DEBUG") if f" {lv} " in line), "?") for line in lines]
+    check(levels == ["WARN", "DEBUG"], f"the same failure again is not a second warning ({levels})")
+    for label in ("down", "notfound"):
+        back = hs.log_lines(f"the destination answers again destination={p[label].name}")
+        check(len(back) == 1 and " INFO " in back[0] and "down_for=" in back[0], f"{label}: answering again is logged once, at info ({len(back)})")
 
     for label, status in [("denied", 403), ("malformed", 400)]:
         r = p[label].requests()
