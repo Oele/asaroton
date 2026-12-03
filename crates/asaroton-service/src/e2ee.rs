@@ -20,6 +20,89 @@ pub struct KeyQueryResult {
     pub user_signing_keys: BTreeMap<OwnedUserId, Value>,
 }
 
+// Limits on uploaded keys (tracker #149). Device keys go out to every server that shares a
+// room with the user, in device-list updates and answers to key queries; a malformed or huge
+// set made other servers fail on the transaction, which was then tried again for days. Real
+// device keys take well under 2 KiB, a one-time key a few hundred bytes.
+
+/// Device keys as JSON, in bytes.
+pub const MAX_DEVICE_KEYS_BYTES: usize = 16 * 1024;
+/// Entries of `algorithms`, of `keys`, and signatures in all.
+pub const MAX_DEVICE_KEY_ENTRIES: usize = 32;
+/// One key or signature, or one algorithm name, in bytes.
+pub const MAX_KEY_VALUE_BYTES: usize = 1024;
+/// One-time or fallback keys in one upload.
+pub const MAX_KEYS_PER_UPLOAD: usize = 200;
+/// One one-time or fallback key as JSON, in bytes.
+pub const MAX_ONE_TIME_KEY_BYTES: usize = 4096;
+
+/// Why uploaded device keys are not taken, if so: they must be of the form the spec gives
+/// (`algorithms` a list of names, `keys` and `signatures` maps to strings) and small.
+fn device_keys_refusal(dk: &Value) -> Option<String> {
+    let size = serde_json::to_vec(dk).map_or(usize::MAX, |v| v.len());
+    if size > MAX_DEVICE_KEYS_BYTES {
+        return Some(format!(
+            "device keys may take at most {MAX_DEVICE_KEYS_BYTES} bytes"
+        ));
+    }
+    let short = |v: &Value| {
+        v.as_str()
+            .is_some_and(|s| !s.is_empty() && s.len() <= MAX_KEY_VALUE_BYTES)
+    };
+    let Some(algorithms) = dk.get("algorithms").and_then(Value::as_array) else {
+        return Some("device keys need a list of algorithms".to_owned());
+    };
+    if algorithms.len() > MAX_DEVICE_KEY_ENTRIES || !algorithms.iter().all(short) {
+        return Some("algorithms must be a short list of names".to_owned());
+    }
+    let Some(keys) = dk.get("keys").and_then(Value::as_object) else {
+        return Some("device keys need a map of keys".to_owned());
+    };
+    if keys.len() > MAX_DEVICE_KEY_ENTRIES
+        || !keys.iter().all(|(id, key)| id.contains(':') && short(key))
+    {
+        return Some("keys must map key IDs (algorithm:name) to keys".to_owned());
+    }
+    match dk.get("signatures") {
+        None => {}
+        Some(Value::Object(by_user)) => {
+            let mut count = 0;
+            for signatures in by_user.values() {
+                let Some(signatures) = signatures.as_object() else {
+                    return Some("signatures must map users to maps of signatures".to_owned());
+                };
+                count += signatures.len();
+                if !signatures.values().all(short) {
+                    return Some("a signature must be a string".to_owned());
+                }
+            }
+            if count > MAX_DEVICE_KEY_ENTRIES {
+                return Some("too many signatures".to_owned());
+            }
+        }
+        Some(_) => return Some("signatures must be a map".to_owned()),
+    }
+    None
+}
+
+/// Why uploaded one-time or fallback keys are not taken, if so.
+fn one_time_keys_refusal(keys: &BTreeMap<String, Value>) -> Option<String> {
+    if keys.len() > MAX_KEYS_PER_UPLOAD {
+        return Some(format!(
+            "at most {MAX_KEYS_PER_UPLOAD} one-time or fallback keys in one upload"
+        ));
+    }
+    for key in keys.values() {
+        let size = serde_json::to_vec(key).map_or(usize::MAX, |v| v.len());
+        if !(key.is_string() || key.is_object()) || size > MAX_ONE_TIME_KEY_BYTES {
+            return Some(format!(
+                "a one-time key is a string or a signed key of at most {MAX_ONE_TIME_KEY_BYTES} bytes"
+            ));
+        }
+    }
+    None
+}
+
 fn split_key_id(id: &str) -> Result<(String, String)> {
     let (alg, name) = id
         .split_once(':')
@@ -45,13 +128,14 @@ impl Services {
                     "Device keys do not belong to the authenticated device.",
                 ));
             }
-            let valid = dk
-                .get("algorithms")
-                .is_some_and(serde_json::Value::is_array)
-                && dk.get("keys").is_some_and(serde_json::Value::is_object);
-            if !valid {
-                return Err(Error::bad_json("Device keys are missing required fields."));
+            if let Some(why) = device_keys_refusal(dk) {
+                return Err(Error::bad_json(why));
             }
+        }
+        if let Some(why) =
+            one_time_keys_refusal(one_time_keys).or_else(|| one_time_keys_refusal(fallback_keys))
+        {
+            return Err(Error::bad_json(why));
         }
         // One-time and fallback keys go in before the device keys. Storing the device keys
         // is what makes the device visible to others, and whoever sees it will try to claim
