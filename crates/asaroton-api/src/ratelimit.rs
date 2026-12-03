@@ -69,8 +69,13 @@ impl Limiter {
 /// Which bucket a request draws from, if any.
 fn classify(method: &Method, path: &str) -> Option<Class> {
     let rest = path.strip_prefix("/_matrix/client/")?;
-    // Skip the version segment (`v3`, `r0`, `unstable`, `v1`).
+    // Skip the version segment (`v3`, `r0`, `unstable`, `v1`), and after `unstable` the
+    // proposal's namespace (`org.matrix.msc4140`): its endpoints count as the stable ones.
     let (_, rest) = rest.split_once('/')?;
+    let rest = match rest.split_once('/') {
+        Some((namespace, tail)) if namespace.starts_with("org.matrix.msc") => tail,
+        _ => rest,
+    };
     match *method {
         Method::POST if rest == "login" => Some(Class::Login),
         Method::POST if rest == "register" => Some(Class::Register),
@@ -78,7 +83,11 @@ fn classify(method: &Method, path: &str) -> Option<Class> {
         Method::POST if rest.ends_with("/requestToken") => Some(Class::Register),
         Method::PUT
             if rest.starts_with("rooms/")
-                && (rest.contains("/send/") || rest.contains("/state/")) =>
+                && (rest.contains("/send/")
+                    || rest.contains("/state/")
+                    // A delayed event is a message sent later; one with no delay is sent at
+                    // once, so it counts when it is scheduled (tracker #153).
+                    || rest.contains("/delayed_event/")) =>
         {
             Some(Class::Message)
         }
@@ -245,6 +254,16 @@ mod tests {
             classify(&Method::POST, "/_matrix/client/v3/rooms/!a:b/invite"),
             Some(Class::Invite)
         );
+        for delayed in [
+            "/_matrix/client/v3/rooms/!a:b/delayed_event/m.room.message/t1",
+            "/_matrix/client/unstable/org.matrix.msc4140/rooms/!a:b/delayed_event/m.room.message/t1",
+        ] {
+            assert_eq!(
+                classify(&Method::PUT, delayed),
+                Some(Class::Message),
+                "{delayed}"
+            );
+        }
         assert_eq!(classify(&Method::GET, "/_matrix/client/v3/sync"), None);
     }
 
