@@ -28,6 +28,15 @@ const LONG_TIMEOUT: Duration = Duration::from_secs(180);
 /// early only means it sees the retry while it is still working on the first attempt.
 const TRANSACTION_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// The most of an answer that is read, by kind of request. Without a limit, a server could
+/// stream for as long as the timeout allows and fill memory (tracker #139). Ordinary queries
+/// (profiles, keys, single events, directory) are small; a transaction's answer lists at most
+/// 50 PDUs; joins, state, auth chains and backfill of large rooms run to hundreds of
+/// megabytes.
+const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_TRANSACTION_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_LONG_RESPONSE_BYTES: usize = 512 * 1024 * 1024;
+
 /// What a destination answered to a transaction, whatever the status.
 #[derive(Debug)]
 pub struct TransactionReply {
@@ -202,8 +211,13 @@ impl FederationClient {
         R::PathBuilder: FedPath,
         R::EndpointError: std::fmt::Debug,
     {
-        self.send_with_timeout(destination, request, REQUEST_TIMEOUT, None)
-            .await
+        self.send_with_timeout(
+            destination,
+            request,
+            REQUEST_TIMEOUT,
+            Some(MAX_RESPONSE_BYTES),
+        )
+        .await
     }
 
     /// Send an unauthenticated federation request (server key discovery).
@@ -223,8 +237,14 @@ impl FederationClient {
         let http_req: http::Request<Vec<u8>> = request
             .try_into_http_request(&base, (), <R::PathBuilder as FedPath>::input(&versions))
             .map_err(|e| Error::Protocol(format!("building request: {e}")))?;
-        self.dispatch::<R>(destination, &resolved, http_req, REQUEST_TIMEOUT, None)
-            .await
+        self.dispatch::<R>(
+            destination,
+            &resolved,
+            http_req,
+            REQUEST_TIMEOUT,
+            Some(MAX_RESPONSE_BYTES),
+        )
+        .await
     }
 
     /// Like [`Self::send`] with a longer timeout (joins, state fetches, backfill).
@@ -238,8 +258,13 @@ impl FederationClient {
         R::PathBuilder: FedPath,
         R::EndpointError: std::fmt::Debug,
     {
-        self.send_with_timeout(destination, request, LONG_TIMEOUT, None)
-            .await
+        self.send_with_timeout(
+            destination,
+            request,
+            LONG_TIMEOUT,
+            Some(MAX_LONG_RESPONSE_BYTES),
+        )
+        .await
     }
 
     /// Like [`Self::send_long`], refusing a response body of more than `max_body` bytes
@@ -270,7 +295,13 @@ impl FederationClient {
         let resolved = self.discovery.resolve(destination).await?;
         let http_req = self.signed(destination, &resolved, request)?;
         let (status, headers, body) = self
-            .exchange(destination, &resolved, http_req, TRANSACTION_TIMEOUT, None)
+            .exchange(
+                destination,
+                &resolved,
+                http_req,
+                TRANSACTION_TIMEOUT,
+                Some(MAX_TRANSACTION_RESPONSE_BYTES),
+            )
             .await?;
         let retry_after = headers
             .get(http::header::RETRY_AFTER)
@@ -447,10 +478,7 @@ impl FederationClient {
             }
         };
         let status = resp.status();
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| Error::Transport(destination.to_owned(), error_chain(&e)))?;
+        let bytes = read_body(destination, resp, Some(MAX_RESPONSE_BYTES)).await?;
         if !status.is_success() {
             return Err(Error::RemoteError {
                 server: destination.to_owned(),
@@ -482,10 +510,7 @@ impl FederationClient {
                 Error::Transport(destination.to_owned(), error_chain(&e))
             })?;
         let status = resp.status();
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| Error::Transport(destination.to_owned(), error_chain(&e)))?;
+        let bytes = read_body(destination, resp, Some(MAX_RESPONSE_BYTES)).await?;
         if !status.is_success() {
             return Err(Error::RemoteError {
                 server: destination.to_owned(),
