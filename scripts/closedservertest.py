@@ -15,7 +15,7 @@ Needs what scripts/fedlab.py needs. Takes a few seconds.
 
 Usage: scripts/closedservertest.py [--keep]
 """
-import json, os, socket, tempfile, threading, urllib.parse
+import atexit, json, os, shutil, socket, sys, tempfile, threading, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from fedlab import SERVER_NAME, check, free_port, run_lab, wait_for
@@ -51,6 +51,8 @@ listener = ThreadingHTTPServer(("127.0.0.1", PORT), Listener)
 threading.Thread(target=listener.serve_forever, daemon=True).start()
 
 REG_DIR = tempfile.mkdtemp(prefix="fedlab-as-")
+if "--keep" not in sys.argv:
+    atexit.register(shutil.rmtree, REG_DIR, True)  # left behind on every run before
 with open(os.path.join(REG_DIR, "bridge.yaml"), "w") as f:
     f.write(f"""id: bridge
 url: http://127.0.0.1:{PORT}

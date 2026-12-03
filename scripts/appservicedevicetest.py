@@ -10,12 +10,14 @@ powers (before 2026-11-28 it could act as any user in the namespace).
 
     ASAROTON_BIN=target/debug/asaroton python3 scripts/appservicedevicetest.py
 """
-import os, tempfile, urllib.parse
+import atexit, os, shutil, sys, tempfile, urllib.parse
 
 from fedlab import SERVER_NAME, check, run_lab
 
 AS_TOKEN = "as-token-of-the-device-bridge"
 REG_DIR = tempfile.mkdtemp(prefix="fedlab-asdev-")
+if "--keep" not in sys.argv:
+    atexit.register(shutil.rmtree, REG_DIR, True)  # left behind on every run before
 with open(os.path.join(REG_DIR, "bridge.yaml"), "w") as f:
     f.write(f"""id: devicebridge
 url: http://127.0.0.1:9
