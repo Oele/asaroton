@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Regression test: a leave or ban that commits while a sliding sync answer is built (tracker #104).
 
-    scripts/ssleaveracetest.py http://127.0.0.1:18099 [TRIALS]   (a test server with open registration)
+    scripts/ssleaveracetest.py [URL] [TRIALS]   (a server with open registration; without URL it starts its own)
 
 Clients built on matrix-rust-sdk (Element X, smaltino) read the user's own membership only from
 `required_state`: a room in an answer without `invite_state` counts as joined unless
@@ -31,7 +31,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-HS = sys.argv[1].rstrip("/")
+from fedlab import serve_url  # noqa: E402
+
+HS = serve_url()  # the URL given, or a throwaway server of its own
 TRIALS = int(sys.argv[2]) if len(sys.argv) > 2 else 12
 SYNC = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"
 REQUIRED = [["m.room.member", "$ME"], ["m.room.member", "$LAZY"], ["m.room.name", ""],

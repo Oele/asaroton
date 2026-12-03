@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Regression test: a room subscribed again after a gap gets its timeline whole again (tracker #103).
 
-    scripts/ssresubscribetest.py http://127.0.0.1:18099      (a test server with open registration)
+    scripts/ssresubscribetest.py [URL]      (a server with open registration; without URL it starts its own)
 
 On one sliding sync connection:
 
@@ -25,7 +25,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-HS = sys.argv[1].rstrip("/")
+from fedlab import serve_url  # noqa: E402
+
+HS = serve_url()  # the URL given, or a throwaway server of its own
 SYNC = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"
 failures = []
 

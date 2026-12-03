@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Regression test: the limits on delayed events (MSC4140) and how they are reported.
 
-    scripts/delayedeventstest.py http://127.0.0.1:18099      (a test server with open registration)
+    scripts/delayedeventstest.py [URL]      (a server with open registration; without URL it starts its own)
 
 Clients read the limits from the capabilities and treat a missing capability as "no delayed
 events here"; Element Call then joins without the delayed leave that cleans up after a client
@@ -10,7 +10,9 @@ than allowed is a rate-limit error that says when room frees up.
 """
 import json, secrets, sys, urllib.error, urllib.parse, urllib.request
 
-HS = sys.argv[1].rstrip("/")
+from fedlab import serve_url  # noqa: E402
+
+HS = serve_url()  # the URL given, or a throwaway server of its own
 BASE = "/_matrix/client/unstable/org.matrix.msc4140"
 failures = []
 

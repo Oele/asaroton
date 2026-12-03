@@ -14,19 +14,20 @@ commit; the rest are tests that need a running server, tools for an operator, or
 ## End-to-end tests
 
 Each of these starts a throwaway server from `target/debug/asaroton` with a database of its
-own (through `fedlab.py`, which also plays the other homeservers), unless it takes a `URL`
-or `LAB`: then it runs against a server that is already there, with registration open.
+own (through `fedlab.py`, which also plays the other homeservers, or starts two real ones).
+Those with an optional `[URL]` run against a server that is already there (registration
+open) when given one; `rtctest.py` and `loadtest.py` always need one.
 They need `cargo build`, the development database role from `.env.example`, and PyNaCl.
 
 | Script | What it checks |
 |---|---|
 | `scripts/emulab/` | Element X in an Android emulator + headless Element Web, see its README |
 | `scripts/fedpresencetest.py` | Presence fan-out over federation stays bounded (two throwaway servers, fedlab's `run_pair`) |
-| `scripts/ssinvitetest.py URL` | A pending invite does not stop sliding sync from long-polling (test server with open registration) |
-| `scripts/syncaccesstest.py URL` | Sync shows a user only what they may read: knocks, bans, declined invites, history visibility |
-| `scripts/syncwaketest.py URL` | A waiting sync wakes for an invitation or a room created on another device |
-| `scripts/ssleaveracetest.py URL [TRIALS]` | A leave or ban that commits while a sliding sync answer is built still reaches the client as the user's own membership in `required_state` (#104); kicked and banned rooms stay in the lists (MSC4186); a self-left room does not |
-| `scripts/ssresubscribetest.py URL` | A room subscribed again after a `limited` list answer gets its latest events at once, as an expanded timeline (#103); without a gap nothing old is sent again |
+| `scripts/ssinvitetest.py [URL]` | A pending invite does not stop sliding sync from long-polling |
+| `scripts/syncaccesstest.py [URL]` | Sync shows a user only what they may read: knocks, bans, declined invites, history visibility |
+| `scripts/syncwaketest.py [URL]` | A waiting sync wakes for an invitation or a room created on another device |
+| `scripts/ssleaveracetest.py [URL] [TRIALS]` | A leave or ban that commits while a sliding sync answer is built still reaches the client as the user's own membership in `required_state` (#104); kicked and banned rooms stay in the lists (MSC4186); a self-left room does not |
+| `scripts/ssresubscribetest.py [URL]` | A room subscribed again after a `limited` list answer gets its latest events at once, as an expanded timeline (#103); without a gap nothing old is sent again |
 | `scripts/sslazytest.py` | Sliding sync with lazily loaded members hands out the memberships a timeline is about |
 | `scripts/v4synctest.py` | `/v4/sync` (MSC4186 as accepted), rooms: `pos`/`timeout` in the body, `M_UNKNOWN_POS` (made up, another device's, the other endpoint's), `pos` as `from` in `/messages`, waking; `M_INVALID_PARAM` for 101 lists or subscriptions, a bad list key, an unknown `set_presence`, a backwards range; one `range` or none, `count`; `membership` and `lists`; no counts or `txn_id`; `stripped_state` for an invite and a knock; `include`/`exclude`/`lazy_members` (`include: [{}]` stays lazy) and lazy rule 3; `name`/`avatar` as `null`, `is_dm: false`; the `tags`/`not_tags` and `spaces` filters; a `StateStub` after a staged state reset; heroes: joined, invited, then left, also with an alias |
 | `scripts/v4exttest.py` | `/v4/sync` extensions as their MSCs have them: to-device `messages`, `M_BAD_JSON` for `limit: 0`, `M_INVALID_PARAM` for a `since` never given out, acknowledgement across connections, 250 messages in pages without waiting (MSC4538); e2ee without `device_lists` when nothing changed, `/keys/changes` between two `pos` (MSC4543); account data in full when enabled later, `m.push_rules` once (MSC4548); bare receipts, own receipts on entry, receipts on an expanded timeline, no private receipts of others (MSC4551); bare typing (MSC4508); nothing for a room Alice was kicked or banned from; a room that drops out of range and comes back gets the tag, receipt and typing of while it was out, or `M_UNKNOWN_POS` after more than 100 receipts changed (then a new connection gets the initial receipts); `rooms` names subscriptions only; an unknown extension is ignored |
@@ -79,10 +80,10 @@ They need `cargo build`, the development database role from `.env.example`, and 
 | `scripts/remoteleavetest.py` | Leaving and being removed from rooms on other servers |
 | `scripts/remotemediatest.py` | Media fetched from other servers |
 | `scripts/legacymediatest.py` | The deprecated unauthenticated media endpoints, frozen (#119, `[media] legacy_unauthenticated`): the freeze recorded once at the first frozen start and kept; uploads and cached remote media from before it served over v3, r0, with a file name and as thumbnails (made from the file here); newer uploads, an ID reserved before and uploaded after, unknown IDs and remote media fetched after it get 404 `M_NOT_FOUND`, with or without a token, while the authenticated endpoints serve them; no request reaches the remote server and nothing is logged; `legacy_frozen_since` overrides the recorded time; `off` refuses everything, `open` fetches for anyone as before |
-| `scripts/inviteblocktest.py URL` | Invite filtering (MSC4155) |
-| `scripts/delayedeventstest.py URL` | Delayed events (MSC4140) |
+| `scripts/inviteblocktest.py [URL]` | Invite filtering (MSC4155) |
+| `scripts/delayedeventstest.py [URL]` | Delayed events (MSC4140) |
 | `scripts/delayedstabletest.py` | Delayed events through the stable API (#87): schedule, GET with `finalised`, send/cancel/restart with the 200 and 409 cases, a failed send left scheduled, the worker sending and cancelling with the error, `unsigned.delay_id` for the sender only (`/messages`, `/sync`, sliding sync); the unstable API unchanged |
-| `scripts/keyuploadtest.py URL` | A device is visible to others only once its one-time keys are there |
+| `scripts/keyuploadtest.py [URL]` | A device is visible to others only once its one-time keys are there |
 | `scripts/rtctest.py` | The MatrixRTC endpoints against a local LiveKit (see the note on its key in the script) |
 | `scripts/fedrtctest.py` | A call across two homeservers: tokens for the other server's SFU (in-process), the legacy flow, the errors (fedlab's `run_pair`) |
 

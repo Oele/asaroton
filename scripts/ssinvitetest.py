@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Regression test: invitations over sliding sync.
 
-    scripts/ssinvitetest.py http://127.0.0.1:18099      (a test server with open registration)
+    scripts/ssinvitetest.py [URL]      (a server with open registration; without URL it starts its own)
 
 Creates two users, has one invite the other, and syncs as the invitee with a timeout.
 
@@ -21,7 +21,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-HS = sys.argv[1].rstrip("/")
+from fedlab import serve_url  # noqa: E402
+
+HS = serve_url()  # the URL given, or a throwaway server of its own
 SYNC = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"
 TIMEOUT_MS = 2000
 

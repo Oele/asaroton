@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Regression test: a waiting sync wakes for a room its user was not in when the wait began.
 
-    scripts/syncwaketest.py http://127.0.0.1:18099      (a test server with open registration)
+    scripts/syncwaketest.py [URL]      (a server with open registration; without URL it starts its own)
 
 Starts a long poll, changes something one second in, and expects the response soon after the
 change is made, carrying it: an invitation, and a room created on the user's other device.
@@ -20,7 +20,9 @@ import time
 import urllib.error
 import urllib.request
 
-HS = sys.argv[1].rstrip("/")
+from fedlab import serve_url  # noqa: E402
+
+HS = serve_url()  # the URL given, or a throwaway server of its own
 TIMEOUT_MS = 8000
 SOON = 2.0  # seconds after a change is made within which a waiting sync has to carry it
 SLIDING = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"

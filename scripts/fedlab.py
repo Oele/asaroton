@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """A small federation lab for end-to-end tests: a throwaway asaroton with its own database,
 and mock homeservers it federates with over plain HTTP (`run_lab`); or two throwaway asarotons
-that federate with each other (`run_pair`).
+that federate with each other (`run_pair`); or just a throwaway server for a script written
+against a running one (`serve_url`).
 
 Used by scripts/fedsendertest.py and scripts/remotemediatest.py. Needs target/debug/asaroton
 (cargo build), the development database role (DATABASE_URL as in scripts/check.sh) and PyNaCl.
@@ -455,6 +456,38 @@ def signed_event(server, key, key_id, event):
     return "$" + b64(hashlib.sha256(canonical(redacted)).digest(), urlsafe=True), event
 
 
+
+
+def serve_url():
+    """The homeserver URL for a script written against a running server (open registration):
+    the URL given as its first argument, or else a throwaway server started here and put in
+    as that argument, so the script's other arguments keep their places. The throwaway
+    server is stopped, and its work directory and database removed, when the script exits;
+    `--keep` keeps them."""
+    import atexit
+
+    args = [a for a in sys.argv[1:] if a != "--keep"]
+    if args and args[0].startswith(("http://", "https://")):
+        sys.argv[1:] = args
+        return args[0].rstrip("/")
+    if not os.path.exists(BINARY):
+        raise SystemExit(f"{BINARY} missing: run cargo build first")
+    work = tempfile.mkdtemp(prefix="fedlab-")
+    hs = Homeserver(work, [Peer("unused")])
+    psql(f"CREATE DATABASE {DATABASE}")
+
+    def clean_up():
+        hs.stop()
+        if KEEP:
+            print(f"kept: {work} and database {DATABASE}")
+        else:
+            psql(f"DROP DATABASE IF EXISTS {DATABASE} WITH (FORCE)")
+            shutil.rmtree(work, ignore_errors=True)
+
+    atexit.register(clean_up)
+    hs.start()
+    sys.argv[1:] = [hs.url] + args
+    return hs.url
 
 
 def run_pair(scenario, hs1_config="", hs2_config=""):

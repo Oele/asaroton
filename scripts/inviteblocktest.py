@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Regression test: a user can refuse all invites (`m.invite_permission_config`).
 
-    scripts/inviteblocktest.py http://127.0.0.1:18099      (a test server with open registration)
+    scripts/inviteblocktest.py [URL]      (a server with open registration; without URL it starts its own)
 
 With `default_action: "block"` every invite to the user is refused with M_INVITE_BLOCKED, and
 invites they already hold are not shown while it is on. Any other content leaves invites as
@@ -9,7 +9,9 @@ they are, including the finer per-user rules of MSC4155.
 """
 import json, secrets, sys, urllib.error, urllib.parse, urllib.request
 
-HS = sys.argv[1].rstrip("/")
+from fedlab import serve_url  # noqa: E402
+
+HS = serve_url()  # the URL given, or a throwaway server of its own
 SS = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"
 failures = []
 q = urllib.parse.quote

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Regression test: sync shows a user only what they may read.
 
-    scripts/syncaccesstest.py http://127.0.0.1:18099      (a test server with open registration)
+    scripts/syncaccesstest.py [URL]      (a server with open registration; without URL it starts its own)
 
 Covers what once leaked: a pending knock read through a sliding sync room subscription, a
 banned user still receiving the room's state, and messages from before a user joined in a room
@@ -14,7 +14,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-HS = sys.argv[1].rstrip("/")
+from fedlab import serve_url  # noqa: E402
+
+HS = serve_url()  # the URL given, or a throwaway server of its own
 SLIDING = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync?timeout=0"
 failures = []
 

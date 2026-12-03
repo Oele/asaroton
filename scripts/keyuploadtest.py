@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Regression test: a new device is announced only once its one-time keys can be claimed.
 
-    scripts/keyuploadtest.py http://127.0.0.1:18099 [ROUNDS]     (a test server with open registration)
+    scripts/keyuploadtest.py [URL] [ROUNDS]     (a server with open registration; without URL it starts its own)
 
 Carol and Dave share a room. Each round Dave signs in on a new device and uploads its device
 keys together with 50 one-time keys in a single request, while Carol waits in /sync. The
@@ -12,7 +12,9 @@ unreadable on Dave's new device.
 """
 import base64, json, os, secrets, sys, threading, time, urllib.error, urllib.parse, urllib.request
 
-HS = sys.argv[1].rstrip("/")
+from fedlab import serve_url  # noqa: E402
+
+HS = serve_url()  # the URL given, or a throwaway server of its own
 ROUNDS = int(sys.argv[2]) if len(sys.argv) > 2 else 25
 
 
