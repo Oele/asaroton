@@ -131,15 +131,18 @@ async fn media_thumbnail_handler(
 // ---------------------------------------------------------------- media
 
 /// The `multipart/mixed` body of an authenticated-media response: an empty JSON metadata part
-/// followed by the file, terminated with a closing boundary.
-fn multipart_media_response(file: asaroton_service::media::MediaFile) -> axum::response::Response {
-    use axum::response::IntoResponse;
+/// followed by the file, terminated with a closing boundary. A stored file is streamed from
+/// disk (tracker #156).
+fn multipart_media_response(
+    media: asaroton_service::media::ServedMedia,
+) -> axum::response::Response {
+    use futures::StreamExt;
     use rand::{Rng, distr::Alphanumeric};
-    let asaroton_service::media::MediaFile {
-        bytes,
+    let asaroton_service::media::ServedMedia {
+        body,
         content_type,
         filename,
-    } = file;
+    } = media;
     let boundary: String = rand::rng()
         .sample_iter(&Alphanumeric)
         .take(30)
@@ -149,28 +152,28 @@ fn multipart_media_response(file: asaroton_service::media::MediaFile) -> axum::r
         ruma::http_headers::ContentDispositionType::Attachment,
     )
     .with_filename(filename);
-    let mut body: Vec<u8> = Vec::with_capacity(bytes.len() + 256);
-    body.extend_from_slice(
-        format!("--{boundary}\r\nContent-Type: application/json\r\n\r\n{{}}\r\n").as_bytes(),
+    let head = format!(
+        "--{boundary}\r\nContent-Type: application/json\r\n\r\n{{}}\r\n\
+         --{boundary}\r\nContent-Type: {content_type}\r\nContent-Disposition: {disposition}\r\n\r\n"
     );
-    body.extend_from_slice(
-        format!(
-            "--{boundary}\r\nContent-Type: {content_type}\r\nContent-Disposition: {disposition}\r\n\r\n"
-        )
-        .as_bytes(),
-    );
-    body.extend_from_slice(&bytes);
-    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    let mut resp = (
-        http::StatusCode::OK,
-        [(
-            http::header::CONTENT_TYPE,
-            format!("multipart/mixed; boundary={boundary}"),
-        )],
-        body,
-    )
-        .into_response();
-    crate::extract::add_cors(resp.headers_mut());
+    let tail = format!("\r\n--{boundary}--\r\n");
+    let (file, len) = crate::client::media::media_body(body);
+    let total = len
+        .saturating_add(head.len() as u64)
+        .saturating_add(tail.len() as u64);
+    let stream = futures::stream::once(async move { Ok(bytes::Bytes::from(head)) })
+        .chain(file.into_data_stream())
+        .chain(futures::stream::once(async move {
+            Ok(bytes::Bytes::from(tail))
+        }));
+    let mut resp = axum::response::Response::new(axum::body::Body::from_stream(stream));
+    let headers = resp.headers_mut();
+    if let Ok(value) = http::HeaderValue::from_str(&format!("multipart/mixed; boundary={boundary}"))
+    {
+        headers.insert(http::header::CONTENT_TYPE, value);
+    }
+    headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from(total));
+    crate::extract::add_cors(headers);
     resp
 }
 
@@ -179,8 +182,10 @@ pub async fn media_download(
     req: Ruma<fed_media::get_content::v1::Request>,
 ) -> Result<axum::response::Response> {
     let _ = req.origin()?;
-    let file = app.get_media(app.server_name(), &req.body.media_id).await?;
-    Ok(multipart_media_response(file))
+    let media = app
+        .serve_media(app.server_name(), &req.body.media_id)
+        .await?;
+    Ok(multipart_media_response(media))
 }
 
 pub async fn media_thumbnail(
@@ -205,7 +210,7 @@ pub async fn media_thumbnail(
             &method,
         )
         .await?;
-    Ok(multipart_media_response(file))
+    Ok(multipart_media_response(file.into()))
 }
 
 fn fed_err(e: asaroton_federation::Error) -> Error {

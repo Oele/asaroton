@@ -1,6 +1,6 @@
 //! Media endpoints: legacy `/_matrix/media/*` and authenticated `/_matrix/client/v1/media/*`.
 
-use asaroton_service::media::{MAX_UPLOAD_BYTES, MediaFile};
+use asaroton_service::media::{MAX_UPLOAD_BYTES, MediaBody, MediaFile, ServedMedia};
 use ruma::{
     UInt,
     api::client::{
@@ -13,9 +13,13 @@ use ruma::{
 use crate::{AppState, Error, Result, Ruma};
 
 fn disposition(file: &MediaFile) -> ContentDisposition {
+    disposition_of(&file.content_type, file.filename.clone())
+}
+
+fn disposition_of(content_type: &str, filename: Option<String>) -> ContentDisposition {
     // Only a safe allow-list of types is rendered inline; everything else downloads.
     let inline = matches!(
-        file.content_type.as_str(),
+        content_type,
         "text/css"
             | "text/plain"
             | "text/csv"
@@ -48,7 +52,55 @@ fn disposition(file: &MediaFile) -> ContentDisposition {
     } else {
         ContentDispositionType::Attachment
     };
-    ContentDisposition::new(ty).with_filename(file.filename.clone())
+    ContentDisposition::new(ty).with_filename(filename)
+}
+
+/// The body of media to send, and its length: a stored file is streamed from disk (tracker
+/// #156: each download held the whole file in memory about three times over).
+pub(crate) fn media_body(body: MediaBody) -> (axum::body::Body, u64) {
+    match body {
+        MediaBody::File { file, len } => (
+            axum::body::Body::from_stream(tokio_util::io::ReaderStream::with_capacity(
+                file,
+                64 * 1024,
+            )),
+            len,
+        ),
+        MediaBody::Bytes(bytes) => {
+            let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            (axum::body::Body::from(bytes), len)
+        }
+    }
+}
+
+/// A download's response, with the headers ruma's response types give it: the type, the
+/// disposition (`filename` instead of the uploaded name when the request names one) and, for
+/// the legacy endpoints, `Cross-Origin-Resource-Policy: cross-origin`.
+fn download_response(
+    media: ServedMedia,
+    filename: Option<String>,
+    legacy: bool,
+) -> axum::response::Response {
+    use http::{HeaderValue, header};
+    let disposition = disposition_of(&media.content_type, filename.or(media.filename));
+    let content_type = HeaderValue::from_str(&media.content_type)
+        .unwrap_or(HeaderValue::from_static("application/octet-stream"));
+    let (body, len) = media_body(media.body);
+    let mut resp = axum::response::Response::new(body);
+    let headers = resp.headers_mut();
+    headers.insert(header::CONTENT_TYPE, content_type);
+    if let Ok(value) = HeaderValue::from_str(&disposition.to_string()) {
+        headers.insert(header::CONTENT_DISPOSITION, value);
+    }
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    if legacy {
+        headers.insert(
+            header::HeaderName::from_static("cross-origin-resource-policy"),
+            HeaderValue::from_static("cross-origin"),
+        );
+    }
+    crate::extract::add_cors(headers);
+    resp
 }
 
 #[allow(deprecated)]
@@ -130,34 +182,27 @@ pub async fn upload_async(
 pub async fn download_v1(
     app: AppState,
     req: Ruma<am::get_content::v1::Request>,
-) -> Result<am::get_content::v1::Response> {
+) -> Result<axum::response::Response> {
     let _ = req.sender()?;
-    let file = app
-        .get_media(&req.body.server_name, &req.body.media_id)
+    let media = app
+        .serve_media(&req.body.server_name, &req.body.media_id)
         .await?;
-    let resp = am::get_content::v1::Response::new(
-        file.bytes.clone(),
-        file.content_type.clone(),
-        disposition(&file),
-    );
-    Ok(resp)
+    Ok(download_response(media, None, false))
 }
 
 pub async fn download_v1_named(
     app: AppState,
     req: Ruma<am::get_content_as_filename::v1::Request>,
-) -> Result<am::get_content_as_filename::v1::Response> {
+) -> Result<axum::response::Response> {
     let _ = req.sender()?;
-    let mut file = app
-        .get_media(&req.body.server_name, &req.body.media_id)
+    let media = app
+        .serve_media(&req.body.server_name, &req.body.media_id)
         .await?;
-    file.filename = Some(req.body.filename.clone());
-    let resp = am::get_content_as_filename::v1::Response::new(
-        file.bytes.clone(),
-        file.content_type.clone(),
-        disposition(&file),
-    );
-    Ok(resp)
+    Ok(download_response(
+        media,
+        Some(req.body.filename.clone()),
+        false,
+    ))
 }
 
 pub async fn thumbnail_v1(
@@ -203,35 +248,26 @@ pub async fn thumbnail_v1(
 pub async fn download_legacy(
     app: AppState,
     req: Ruma<media::get_content::v3::Request>,
-) -> Result<media::get_content::v3::Response> {
-    let file = app
-        .get_media_unauthenticated(&req.body.server_name, &req.body.media_id)
+) -> Result<axum::response::Response> {
+    let media = app
+        .serve_media_unauthenticated(&req.body.server_name, &req.body.media_id)
         .await?;
-    let mut resp = media::get_content::v3::Response::new(
-        file.bytes.clone(),
-        file.content_type.clone(),
-        disposition(&file),
-    );
-    resp.cross_origin_resource_policy = Some("cross-origin".to_owned());
-    Ok(resp)
+    Ok(download_response(media, None, true))
 }
 
 #[allow(deprecated)]
 pub async fn download_legacy_named(
     app: AppState,
     req: Ruma<media::get_content_as_filename::v3::Request>,
-) -> Result<media::get_content_as_filename::v3::Response> {
-    let mut file = app
-        .get_media_unauthenticated(&req.body.server_name, &req.body.media_id)
+) -> Result<axum::response::Response> {
+    let media = app
+        .serve_media_unauthenticated(&req.body.server_name, &req.body.media_id)
         .await?;
-    file.filename = Some(req.body.filename.clone());
-    let mut resp = media::get_content_as_filename::v3::Response::new(
-        file.bytes.clone(),
-        file.content_type.clone(),
-        disposition(&file),
-    );
-    resp.cross_origin_resource_policy = Some("cross-origin".to_owned());
-    Ok(resp)
+    Ok(download_response(
+        media,
+        Some(req.body.filename.clone()),
+        true,
+    ))
 }
 
 #[allow(deprecated)]

@@ -33,6 +33,7 @@ dashmap.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tokio.workspace = true
+tokio-util = { version = "0.7", features = ["io"] }
 bytes.workspace = true
 futures.workspace = true
 hmac.workspace = true

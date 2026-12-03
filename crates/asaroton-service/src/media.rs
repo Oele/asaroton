@@ -27,6 +27,33 @@ const MAX_DECODE_BYTES: u64 = 512 * 1024 * 1024;
 /// Thumbnails generated at the same time; each holds a decoded image in memory.
 static THUMBNAIL_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
+/// Media to send to a client or server: a stored file is streamed from disk, not read into
+/// memory first (tracker #156: each download held the whole file, up to 100 MiB, about three
+/// times over).
+#[derive(Debug)]
+pub enum MediaBody {
+    File { file: tokio::fs::File, len: u64 },
+    Bytes(Vec<u8>),
+}
+
+/// Media ready to serve, see [`MediaBody`].
+#[derive(Debug)]
+pub struct ServedMedia {
+    pub body: MediaBody,
+    pub content_type: String,
+    pub filename: Option<String>,
+}
+
+impl From<MediaFile> for ServedMedia {
+    fn from(file: MediaFile) -> Self {
+        Self {
+            body: MediaBody::Bytes(file.bytes),
+            content_type: file.content_type,
+            filename: file.filename,
+        }
+    }
+}
+
 /// A media file ready to serve.
 #[derive(Debug)]
 pub struct MediaFile {
@@ -227,6 +254,40 @@ impl Services {
 
     /// Media bytes. Another server's media that is not here yet is fetched over federation and
     /// cached.
+    /// Like [`Self::get_media`], to send on: a stored file is opened, not read.
+    pub async fn serve_media(
+        &self,
+        server_name: &ServerName,
+        media_id: &str,
+    ) -> Result<ServedMedia> {
+        match self.store.get_media(server_name, media_id).await? {
+            Some(info) => self.open_media(info).await,
+            None if server_name != self.config.server_name => self
+                .fetch_remote_media_once(server_name, media_id)
+                .await
+                .map(ServedMedia::from),
+            None => Err(Error::not_found("Media not found.")),
+        }
+    }
+
+    /// Like [`Self::get_media_unauthenticated`], to send on: a stored file is opened, not read.
+    pub async fn serve_media_unauthenticated(
+        &self,
+        server_name: &ServerName,
+        media_id: &str,
+    ) -> Result<ServedMedia> {
+        match self.config.legacy_media {
+            LegacyMedia::Open => self.serve_media(server_name, media_id).await,
+            LegacyMedia::FrozenSince(since) => {
+                let info = self
+                    .media_stored_before(server_name, media_id, since)
+                    .await?;
+                self.open_media(info).await
+            }
+            LegacyMedia::Off => Err(legacy_media_off()),
+        }
+    }
+
     pub async fn get_media(&self, server_name: &ServerName, media_id: &str) -> Result<MediaFile> {
         match self.store.get_media(server_name, media_id).await? {
             Some(info) => self.read_media(info).await,
@@ -380,8 +441,28 @@ impl Services {
         }
     }
 
-    /// The bytes of media that has a record here.
-    async fn read_media(&self, info: MediaInfo) -> Result<MediaFile> {
+    /// Media that has a record here, opened to be streamed.
+    async fn open_media(&self, info: MediaInfo) -> Result<ServedMedia> {
+        Self::servable(&info)?;
+        let file = tokio::fs::File::open(self.media_path(&info.server_name, &info.media_id))
+            .await
+            .map_err(|_| Error::not_found("Media not found."))?;
+        let len = file
+            .metadata()
+            .await
+            .map_err(|_| Error::not_found("Media not found."))?
+            .len();
+        Ok(ServedMedia {
+            body: MediaBody::File { file, len },
+            content_type: info
+                .content_type
+                .unwrap_or_else(|| "application/octet-stream".into()),
+            filename: info.upload_name,
+        })
+    }
+
+    /// Whether media with this record may be served: uploaded, and not quarantined.
+    fn servable(info: &MediaInfo) -> Result<()> {
         if info.uploaded_ts.is_none() {
             return Err(Error::matrix(
                 ruma::api::error::ErrorKind::NotYetUploaded,
@@ -392,6 +473,12 @@ impl Services {
         if info.quarantined {
             return Err(Error::not_found("Media not found."));
         }
+        Ok(())
+    }
+
+    /// The bytes of media that has a record here.
+    async fn read_media(&self, info: MediaInfo) -> Result<MediaFile> {
+        Self::servable(&info)?;
         let bytes = tokio::fs::read(self.media_path(&info.server_name, &info.media_id))
             .await
             .map_err(|_| Error::not_found("Media not found."))?;
@@ -688,9 +775,14 @@ fn generate_thumbnail(
 
 /// Hold the remote media cache to its size, hourly, starting a few minutes after start.
 pub fn start_worker(services: Arc<Services>) {
-    if services.config.remote_media_cache_max_bytes.is_none() {
+    let Some(max) = services.config.remote_media_cache_max_bytes else {
+        tracing::info!("copies of other servers' media: no size limit");
         return;
-    }
+    };
+    tracing::info!(
+        max_mib = max / (1024 * 1024),
+        "copies of other servers' media: held to a size, checked hourly"
+    );
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_mins(5)).await;
         loop {

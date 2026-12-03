@@ -563,20 +563,30 @@ pub fn routes(router: Router<AppState>) -> Router<AppState> {
         "/_matrix/media/v3/upload/{server_name}/{media_id}",
         axum::routing::put(upload_async_handler),
     );
-    let r = route::<c::authenticated_media::get_content::v1::Request, _, _>(r, media::download_v1);
-    let r = route::<c::authenticated_media::get_content_as_filename::v1::Request, _, _>(
+    let r = crate::router::route_raw::<c::authenticated_media::get_content::v1::Request, _, _>(
         r,
-        media::download_v1_named,
+        &[],
+        media::download_v1,
     );
+    let r = crate::router::route_raw::<
+        c::authenticated_media::get_content_as_filename::v1::Request,
+        _,
+        _,
+    >(r, &[], media::download_v1_named);
     let r = route::<c::authenticated_media::get_content_thumbnail::v1::Request, _, _>(
         r,
         media::thumbnail_v1,
     );
     #[allow(deprecated)]
-    let r = route::<c::media::get_content::v3::Request, _, _>(r, media::download_legacy);
-    #[allow(deprecated)]
-    let r = route::<c::media::get_content_as_filename::v3::Request, _, _>(
+    let r = crate::router::route_raw::<c::media::get_content::v3::Request, _, _>(
         r,
+        &[],
+        media::download_legacy,
+    );
+    #[allow(deprecated)]
+    let r = crate::router::route_raw::<c::media::get_content_as_filename::v3::Request, _, _>(
+        r,
+        &[],
         media::download_legacy_named,
     );
     #[allow(deprecated)]
