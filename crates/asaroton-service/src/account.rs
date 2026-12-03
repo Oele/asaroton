@@ -7,6 +7,13 @@ use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
 use crate::{Error, Result, Services};
 
 /// Access tokens from refreshable sessions live this long before a refresh is needed.
+/// Wrong passwords an account takes before it must wait: then one more each
+/// [`PASSWORD_FAILURE_EVERY`], until a right one clears the count. Per account, whatever the
+/// address or the API (login, OAuth sign-in, interactive auth): each check is an argon2
+/// verification, and nothing else stopped guessing, nor the work it costs (tracker #153).
+pub const PASSWORD_FAILURES_ALLOWED: f64 = 10.0;
+pub const PASSWORD_FAILURE_EVERY: std::time::Duration = std::time::Duration::from_secs(6);
+
 const REFRESHABLE_TOKEN_LIFETIME_MS: i64 = 60 * 60 * 1000;
 
 /// A freshly minted session.
@@ -133,6 +140,15 @@ impl Services {
         let Some(hash) = self.store.get_password_hash(user_id).await? else {
             return Ok(None);
         };
+        if let Some(wait) = self.password_failure_wait(user_id) {
+            let mut limit = ruma::api::error::LimitExceededErrorData::new();
+            limit.retry_after = Some(ruma::api::error::RetryAfter::Delay(wait));
+            return Err(Error::matrix(
+                ruma::api::error::ErrorKind::LimitExceeded(limit),
+                http::StatusCode::TOO_MANY_REQUESTS,
+                "Too many wrong passwords for this account: try again later.",
+            ));
+        }
         let password = password.to_owned();
         let legacy = asaroton_auth::is_bcrypt(&hash);
         let (ok, rehashed) = tokio::task::spawn_blocking(move || {
@@ -147,14 +163,45 @@ impl Services {
         .await
         .map_err(|e| Error::internal(e.to_string()))?;
         if !ok {
+            self.count_password_failure(user_id);
             return Ok(None);
         }
+        self.password_failures.remove(user_id);
         if let Some(new_hash) = rehashed {
             self.store
                 .set_password_hash(user_id, Some(&new_hash))
                 .await?;
         }
         self.store.get_user(user_id).await.map_err(Into::into)
+    }
+
+    /// What is left of an account's allowance of wrong passwords, refilled for the time since.
+    fn password_allowance(&self, user_id: &UserId, now: std::time::Instant) -> f64 {
+        self.password_failures
+            .get(user_id)
+            .map_or(PASSWORD_FAILURES_ALLOWED, |e| {
+                let (left, at) = *e;
+                (left + now.duration_since(at).as_secs_f64() / PASSWORD_FAILURE_EVERY.as_secs_f64())
+                    .min(PASSWORD_FAILURES_ALLOWED)
+            })
+    }
+
+    /// How long until the account's password may be checked again, if it may not be now.
+    fn password_failure_wait(&self, user_id: &UserId) -> Option<std::time::Duration> {
+        let left = self.password_allowance(user_id, std::time::Instant::now());
+        (left < 1.0).then(|| PASSWORD_FAILURE_EVERY.mul_f64(1.0 - left))
+    }
+
+    fn count_password_failure(&self, user_id: &UserId) {
+        let now = std::time::Instant::now();
+        if self.password_failures.len() > 100_000 {
+            self.password_failures.retain(|_, (_, at)| {
+                now.duration_since(*at) < PASSWORD_FAILURE_EVERY.mul_f64(PASSWORD_FAILURES_ALLOWED)
+            });
+        }
+        let left = self.password_allowance(user_id, now) - 1.0;
+        self.password_failures
+            .insert(user_id.to_owned(), (left.max(0.0), now));
     }
 
     /// Resolve a login identifier (`@user:server` or bare localpart) to a local user ID.

@@ -100,6 +100,11 @@ pub(super) async fn check_stage(
                 Ok(Some(_)) => StageResult::Passed {
                     user_id: Some(user_id),
                 },
+                Err(asaroton_service::Error::Matrix {
+                    kind: kind @ ErrorKind::LimitExceeded(_),
+                    message,
+                    ..
+                }) => StageResult::Failed { kind, message },
                 _ => StageResult::Failed {
                     kind: ErrorKind::Forbidden,
                     message: "Invalid username or password.".into(),

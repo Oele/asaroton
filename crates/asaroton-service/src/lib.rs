@@ -90,6 +90,9 @@ pub struct Services {
     /// Users the authentication service allowed to replace their cross-signing keys without
     /// further interactive auth, and when.
     pub cross_signing_reset_allowed: dashmap::DashMap<ruma::OwnedUserId, std::time::Instant>,
+    /// Failed password checks per account: what is left of the allowance, and when it was last
+    /// counted (`account::check_password`).
+    pub password_failures: dashmap::DashMap<ruma::OwnedUserId, (f64, std::time::Instant)>,
     /// Unread counts computed so far per (room, user).
     pub unread_cache:
         dashmap::DashMap<(ruma::OwnedRoomId, ruma::OwnedUserId), notifications::UnreadCacheEntry>,
@@ -167,6 +170,7 @@ impl Services {
             mas,
             oauth_metadata: std::sync::OnceLock::new(),
             cross_signing_reset_allowed: dashmap::DashMap::new(),
+            password_failures: dashmap::DashMap::new(),
             unread_cache: dashmap::DashMap::new(),
             appservices,
             uia: UiaSessions::default(),

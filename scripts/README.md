@@ -34,6 +34,7 @@ They need `cargo build`, the development database role from `.env.example`, and 
 | `scripts/invitestatetest.py` | The stripped state another server sends with an invite reaches the invitee only in the spec's form: no entries without a sender or with a non-object content, none over 16 KiB, one per type and state key, at most 50 |
 | `scripts/joinhistorytest.py` | After joining a room over federation whose newest event was a state event, the joiner still pages back through the history before the join (two asaroton servers) |
 | `scripts/keyformtest.py` | Uploaded keys have the spec's form and a sensible size: malformed or oversized device keys, more than 200 one-time keys in one upload, or one over 4 KiB are refused; a real set is taken and served |
+| `scripts/passwordlimittest.py` | Wrong passwords for one account are limited wherever they are tried (interactive auth, /login): ten, then one every six seconds; a right one clears the count |
 | `scripts/pushrulelimittest.py` | Push rules are limited (pattern 256 bytes, 20 conditions, 50 keyword rules, 1,000 rules, 4 KiB a rule, 512 KiB in all), and a keyword rule from before the limits that makes ruma's regex builder panic does not stop the push worker or the user's sync |
 | `scripts/remotereceipttest.py` | Read receipts from another server count only for users in the room, and not for events of another room |
 | `scripts/sslazytest.py` | Sliding sync with lazily loaded members hands out the memberships a timeline is about |
