@@ -155,7 +155,10 @@ impl Services {
     /// all rooms, and a room whose counts were worked out before and that has had no event
     /// since costs no query (where each room on its own costs several: tracker #100).
     pub async fn badge_count(&self, user: &UserId) -> Result<u64> {
-        let upto = self.store.max_stream_ordering().await?;
+        // Up to the position below which every event is written, as sync counts: the highest
+        // visible one can lie above events still being written, and the counts cached up to it
+        // never took those in, here or in sync (tracker #158).
+        let upto = self.store.stream_positions().await?.events;
         let joined: Vec<(OwnedRoomId, StreamOrdering)> = self
             .store
             .memberships_for_user(user)
