@@ -59,7 +59,12 @@ impl Federation {
                 from.clone(),
                 UInt::try_from(limit).unwrap_or(UInt::MAX),
             );
-            let resp = match self.client.send_long(&server, req).await {
+            // At most 100 events of 64 KiB, not the 512 MiB of a join (#156).
+            let resp = match self
+                .client
+                .send_bounded(&server, req, crate::client::MAX_SMALL_LONG_RESPONSE_BYTES)
+                .await
+            {
                 Ok(r) => r,
                 Err(e) => {
                     tracing::debug!(%server, error = %e, "backfill request failed");

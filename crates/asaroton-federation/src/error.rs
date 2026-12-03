@@ -8,7 +8,7 @@ pub enum Error {
     Discovery(OwnedServerName, String),
     #[error("request to {0} failed: {1}")]
     Transport(OwnedServerName, String),
-    #[error("{server} answered {status}: {body}")]
+    #[error("{server} answered {status}: {}", shortened(body))]
     RemoteError {
         server: OwnedServerName,
         status: http::StatusCode,
@@ -65,6 +65,20 @@ fn custom_errcode(body: &str) -> Option<String> {
         .as_str()?
         .to_owned();
     (!code.starts_with("M_")).then_some(code)
+}
+
+/// The beginning of a remote error answer, for messages and logs: a Matrix error is a short
+/// JSON object, and anything else is not worth a long log line (tracker #156).
+fn shortened(body: &str) -> std::borrow::Cow<'_, str> {
+    const SHOWN: usize = 512;
+    if body.len() <= SHOWN {
+        return body.into();
+    }
+    let mut end = SHOWN;
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}… ({} bytes)", &body[..end], body.len()).into()
 }
 
 impl From<Error> for asaroton_service::Error {
@@ -166,6 +180,28 @@ mod tests {
     use ruma::server_name;
 
     use super::Error;
+
+    #[test]
+    fn long_remote_errors_are_shortened() {
+        let server = ruma::OwnedServerName::try_from("example.org").unwrap();
+        let short = Error::RemoteError {
+            server: server.clone(),
+            status: http::StatusCode::NOT_FOUND,
+            body: r#"{"errcode":"M_NOT_FOUND"}"#.to_owned(),
+        };
+        assert_eq!(
+            short.to_string(),
+            r#"example.org answered 404 Not Found: {"errcode":"M_NOT_FOUND"}"#
+        );
+        let long = Error::RemoteError {
+            server,
+            status: http::StatusCode::INTERNAL_SERVER_ERROR,
+            body: "é".repeat(40_000),
+        };
+        let text = long.to_string();
+        assert!(text.len() < 700, "{}", text.len());
+        assert!(text.ends_with("… (80000 bytes)"), "{text}");
+    }
 
     #[test]
     fn a_remote_401_is_no_logout() {

@@ -1534,7 +1534,12 @@ impl Federation {
                 get_missing_events::v1::Request::new(room_id.to_owned(), earliest, latest.clone());
             req.limit = UInt::from(MAX_MISSING_EVENTS);
             req.min_depth = UInt::from(0u32);
-            let resp = match self.client.send_long(origin, req).await {
+            // At most MAX_MISSING_EVENTS events of 64 KiB, not the 512 MiB of a join (#156).
+            let resp = match self
+                .client
+                .send_bounded(origin, req, crate::client::MAX_SMALL_LONG_RESPONSE_BYTES)
+                .await
+            {
                 Ok(r) => r,
                 Err(e) => {
                     tracing::warn!(%origin, error = %e, "get_missing_events failed");
@@ -1706,7 +1711,11 @@ impl Federation {
             return Ok(cached.clone());
         }
         let req = get_room_state_ids::v1::Request::new(event_id.to_owned(), room_id.to_owned());
-        let resp = self.client.send_long(origin, req).await?;
+        // Event IDs only: 64 MiB holds a million of them (#156).
+        let resp = self
+            .client
+            .send_bounded(origin, req, crate::client::MAX_RESPONSE_BYTES)
+            .await?;
         let mut all: Vec<OwnedEventId> = resp.auth_chain_ids.clone();
         all.extend(resp.pdu_ids.iter().cloned());
         let have: HashSet<OwnedEventId> = self

@@ -94,6 +94,7 @@ They need `cargo build`, the development database role from `.env.example`, and 
 | `scripts/restrictedjointest.py` | A restricted room vouches only for joiners in a room its join rule allows: `make_join` refuses the others, and `send_join` refuses a join that names a local user without `make_join`; `send_leave` takes only a leave |
 | `scripts/outliervisibilitytest.py` | `/event` of an event whose state is not known (an outlier) goes out redacted where history visibility may forbid it, as other events do; the create event and the asking server's own memberships come whole |
 | `scripts/responselimittest.py` | An answer from another server is read only up to its limit (64 MiB for a profile query): announced larger, it is refused; streamed without a length, it is cut off; a small one still comes through |
+| `scripts/remoteerrortest.py` | An error answer from another server costs little however large: a 24 MiB one is read only to 64 KiB (it took 922 MB of memory), no log line over 4 KiB, ordinary remote errors still reach the client as they were (tracker #156). |
 | `scripts/fedsendertest.py` | The federation sender: order, retries, what a failing destination costs the others |
 | `scripts/fedcontacttest.py` | Contact from a destination ends the backoff towards it, except a delay it asked for |
 | `scripts/fedrechecktest.py` | Events that could not be checked when they came are checked again later |

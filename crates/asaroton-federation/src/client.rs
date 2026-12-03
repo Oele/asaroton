@@ -30,12 +30,21 @@ const TRANSACTION_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The most of an answer that is read, by kind of request. Without a limit, a server could
 /// stream for as long as the timeout allows and fill memory (tracker #139). Ordinary queries
-/// (profiles, keys, single events, directory) are small; a transaction's answer lists at most
-/// 50 PDUs; joins, state, auth chains and backfill of large rooms run to hundreds of
-/// megabytes.
-const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
-const MAX_TRANSACTION_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// (profiles, keys, single events, directory, `/state_ids`) are small; a transaction's answer
+/// says what became of at most 50 PDUs; backfill and missing events carry at most a hundred
+/// PDUs; only a join of a large room (its state and auth chain) runs to hundreds of megabytes.
+pub(crate) const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_TRANSACTION_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_LONG_RESPONSE_BYTES: usize = 512 * 1024 * 1024;
+/// Backfill and missing events: a hundred PDUs of at most 64 KiB, with room to spare.
+pub(crate) const MAX_SMALL_LONG_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Answers parsed into a JSON value (a server's own keys, a token for calls): small by nature,
+/// while a JSON value takes many times its text (tracker #156).
+const MAX_JSON_VALUE_RESPONSE_BYTES: usize = 1024 * 1024;
+/// The most of an error answer that is read and kept: a Matrix error is a short JSON object.
+/// The whole of it was read up to the endpoint's limit (512 MiB for joins), kept in the error
+/// and written into every log line about it (tracker #156).
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 /// What a destination answered to a transaction, whatever the status.
 #[derive(Debug)]
@@ -73,6 +82,20 @@ pub(crate) async fn read_body(
         body.extend_from_slice(&chunk);
     }
     Ok(body.freeze())
+}
+
+/// The beginning of an error answer, at most [`MAX_ERROR_BODY_BYTES`] of it; the rest is not
+/// read. A transport error while reading ends it early.
+pub(crate) async fn read_error_body(mut resp: reqwest::Response) -> String {
+    let mut body = Vec::new();
+    while body.len() < MAX_ERROR_BODY_BYTES {
+        let Ok(Some(chunk)) = resp.chunk().await else {
+            break;
+        };
+        let room = MAX_ERROR_BODY_BYTES - body.len();
+        body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+    }
+    String::from_utf8_lossy(&body).into_owned()
 }
 
 /// An error with its sources, as reqwest's top-level message hides the actual cause.
@@ -450,7 +473,11 @@ impl FederationClient {
         };
         let status = resp.status();
         let headers = resp.headers().clone();
-        let bytes = read_body(destination, resp, max_body).await?;
+        let bytes = if status.is_success() {
+            read_body(destination, resp, max_body).await?
+        } else {
+            bytes::Bytes::from(read_error_body(resp).await)
+        };
         Ok((status, headers, bytes))
     }
 
@@ -502,14 +529,14 @@ impl FederationClient {
             }
         };
         let status = resp.status();
-        let bytes = read_body(destination, resp, Some(MAX_RESPONSE_BYTES)).await?;
         if !status.is_success() {
             return Err(Error::RemoteError {
                 server: destination.to_owned(),
                 status,
-                body: String::from_utf8_lossy(&bytes).into_owned(),
+                body: read_error_body(resp).await,
             });
         }
+        let bytes = read_body(destination, resp, Some(MAX_JSON_VALUE_RESPONSE_BYTES)).await?;
         serde_json::from_slice(&bytes)
             .map_err(|e| Error::Protocol(format!("{destination}: bad JSON: {e}")))
     }
@@ -534,14 +561,14 @@ impl FederationClient {
                 Error::Transport(destination.to_owned(), error_chain(&e))
             })?;
         let status = resp.status();
-        let bytes = read_body(destination, resp, Some(MAX_RESPONSE_BYTES)).await?;
         if !status.is_success() {
             return Err(Error::RemoteError {
                 server: destination.to_owned(),
                 status,
-                body: String::from_utf8_lossy(&bytes).into_owned(),
+                body: read_error_body(resp).await,
             });
         }
+        let bytes = read_body(destination, resp, Some(MAX_JSON_VALUE_RESPONSE_BYTES)).await?;
         serde_json::from_slice(&bytes)
             .map_err(|e| Error::Protocol(format!("{destination}: bad JSON: {e}")))
     }
@@ -578,14 +605,14 @@ impl FederationClient {
             .get(http::header::CONTENT_DISPOSITION)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
-        let bytes = read_body(destination, resp, Some(max_body)).await?;
         if !status.is_success() {
             return Err(Error::RemoteError {
                 server: destination.to_owned(),
                 status,
-                body: String::from_utf8_lossy(&bytes).into_owned(),
+                body: read_error_body(resp).await,
             });
         }
+        let bytes = read_body(destination, resp, Some(max_body)).await?;
         Ok((bytes.to_vec(), content_type, disposition))
     }
 
