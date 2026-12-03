@@ -12,7 +12,8 @@ a session from there too.
   server's user, 404 for an unknown account, 403 for another admin and for changing their own
   account. The unstable MSC4323 paths answer too.
 - The capability: an admin's `/capabilities` has `m.account_moderation`, Bob's does not.
-- Locked: her OpenID token from before vouches for nobody over federation, and a delayed
+- Locked: nothing is pushed to her (Bob's messages are, before and after); her OpenID token
+  from before vouches for nobody over federation, and a delayed
   message she scheduled before is not sent (`M_USER_LOCKED`). `/sync`, `/send`, setting and
   reading `/profile` (reading needs no token, but she
   sends hers; a made-up token is still ignored there), `/versions`, `/whoami`, `/capabilities`,
@@ -39,12 +40,33 @@ Needs what scripts/fedlab.py needs. Takes about twenty seconds.
 
 Usage: scripts/moderationtest.py [--keep]
 """
-import hashlib, hmac, json, os, time, urllib.error, urllib.parse, urllib.request, uuid
+import hashlib, hmac, json, os, threading, time, urllib.error, urllib.parse, urllib.request, uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from fedlab import SERVER_NAME, SHARED_SECRET, check, query, run_lab
+from fedlab import SERVER_NAME, SHARED_SECRET, check, free_port, query, run_lab, wait_for
 from oauthtest import REDIRECT, Browser, b64, post_form
 
 q = urllib.parse.quote
+pushed = []  # event IDs Alice's push gateway was called with
+
+
+class Gateway(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        pushed.append(body.get("notification", {}).get("event_id"))
+        data = b'{"rejected": []}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+GATEWAY = free_port()
+threading.Thread(target=ThreadingHTTPServer(("127.0.0.1", GATEWAY), Gateway).serve_forever, daemon=True).start()
 LOCK, SUSPEND = "/_matrix/client/v1/admin/lock/", "/_matrix/client/v1/admin/suspend/"
 UNSTABLE = "/_matrix/client/unstable/uk.timedout.msc4323/admin/"
 DELAY = "org.matrix.msc4140.delay"
@@ -213,6 +235,13 @@ def run(hs, peers):
 
     # ---------------------------------------------------------------- locked
     print("-- locked")
+    ok(*hs.req("POST", "/_matrix/client/v3/pushers/set", {
+        "app_id": "test.moderation", "pushkey": "key-of-alice", "kind": "http", "app_display_name": "Test",
+        "device_display_name": "Device", "lang": "en",
+        "data": {"url": f"http://127.0.0.1:{GATEWAY}/_matrix/push/v1/notify"},
+    }, a), "Alice's pusher")
+    said = ok(*text(b, room, "bob, before the lock"), "bob")["event_id"]
+    check(wait_for(lambda: said in pushed, 10, 0.2), "before the lock, Bob's message is pushed to Alice")
     early_openid = openid(a)
     check(userinfo(early_openid) == (200, {"sub": alice}), "an OpenID token vouches for Alice before")
     st, r = send(a, room, {"msgtype": "m.text", "body": "alice locked out"}, query_string=f"{DELAY}=2500")
@@ -226,6 +255,9 @@ def run(hs, peers):
     ok(*sync(a), "sync before")
     st, r = hs.req("PUT", LOCK + q(alice), {"locked": True}, adm)
     check(st == 200 and r == {"locked": True}, f"admin PUT lock ({st} {r})")
+    said = ok(*text(b, room, "bob, during the lock"), "bob")["event_id"]
+    time.sleep(2)
+    check(said not in pushed, "while she is locked, nothing is pushed to Alice")
     st, r = hs.req("GET", LOCK + q(alice), None, adm)
     check(r == {"locked": True}, f"admin GET lock says so ({r})")
     check(locked(sync(a)), f"/sync: 401 M_USER_LOCKED with soft_logout, at once ({sync(a)})")
@@ -263,6 +295,8 @@ def run(hs, peers):
     st, r = hs.req("PUT", LOCK + q(alice), {"locked": False}, adm)
     check(st == 200 and r == {"locked": False}, f"admin PUT unlock ({st} {r})")
     check(sync(a)[0] == 200, "unlocked: the same token works again, at once")
+    said = ok(*text(b, room, "bob, after the lock"), "bob")["event_id"]
+    check(wait_for(lambda: said in pushed, 10, 0.2), "and pushes reach her again")
     check(whoami(oauth["access_token"])[0] == 200, "and the OAuth one")
     check(text(a, room, "back")[0] == 200, "and sends")
     st, r = hs.req("POST", "/_matrix/client/v3/refresh", {"refresh_token": refresh_token})
@@ -407,4 +441,5 @@ def run(hs, peers):
 
 
 if __name__ == "__main__":
-    run_lab(["mock"], run, federation_extra="\n[oauth]\nenabled = true\n")
+    # Internal addresses allowed for the push gateway on 127.0.0.1.
+    run_lab(["mock"], run, federation_extra='allowed_internal_ranges = ["127.0.0.0/8"]\n[oauth]\nenabled = true\n')

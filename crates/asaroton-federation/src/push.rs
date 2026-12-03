@@ -435,6 +435,17 @@ async fn pushes_for_event(
         if pushers.is_empty() {
             continue;
         }
+        // A locked account (Matrix v1.12) can do nothing with a notification: every request
+        // of its sessions is refused. A push would only show what was said on a device it
+        // cannot use, so it gets none until the lock is lifted.
+        if services
+            .store
+            .get_user(&user_id)
+            .await?
+            .is_some_and(|u| u.is_locked)
+        {
+            continue;
+        }
         // Nobody is woken for an event of someone they ignore (as Synapse does; tracker
         // issue 68). State events are not exempt here: they do not push anyway unless a rule
         // says so, and a member event of an ignored user is no reason to.
