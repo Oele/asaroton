@@ -18,6 +18,21 @@ use serde_json::{Value, json};
 
 use crate::{Error, Federation, Result};
 
+/// How a user may join a room this server is in (see `Federation::join_admission`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JoinAdmission {
+    /// Banned: no join.
+    Banned,
+    /// Needs nobody to vouch: joined or invited already, or the room is public.
+    Free,
+    /// Restricted, and in a room the join rule allows: a local user vouches.
+    Vouched,
+    /// Restricted, and in none of the rooms it allows.
+    NotQualified,
+    /// Invite-only (or knock): an invite first.
+    NotInvited,
+}
+
 impl Federation {
     // ------------------------------------------------------------------ outbound join
 
@@ -1000,36 +1015,23 @@ impl Federation {
         }
         let ctx = services.room_context(room_id).await?;
         let mut content = json!({ "membership": "join" });
-        match ctx.membership(user_id) {
-            Some(MembershipState::Ban) => return Err(Error::Rejected("user is banned".into())),
-            Some(MembershipState::Join | MembershipState::Invite) => {}
-            _ => {
-                let jr = ctx
-                    .get(StateEventType::RoomJoinRules, "")
-                    .and_then(|p| serde_json::from_str::<Value>(p.content().get()).ok())
-                    .and_then(|v| {
-                        v.get("join_rule")
-                            .and_then(|j| j.as_str())
-                            .map(str::to_owned)
-                    })
-                    .unwrap_or_else(|| "invite".into());
-                match jr.as_str() {
-                    "public" => {}
-                    "restricted" | "knock_restricted" => {
-                        // Vouch with a local member that can invite, if the user qualifies.
-                        if !services.satisfies_restricted_allow(&ctx, user_id).await? {
-                            return Err(Error::Rejected(
-                                "user does not satisfy the restricted join rule".into(),
-                            ));
-                        }
-                        let authoriser =
-                            services.find_join_authoriser(&ctx).await?.ok_or_else(|| {
-                                Error::Rejected("no local user can authorise this join".into())
-                            })?;
-                        content["join_authorised_via_users_server"] = json!(authoriser);
-                    }
-                    _ => return Err(Error::Rejected("you are not invited to this room".into())),
-                }
+        match self.join_admission(&ctx, user_id).await? {
+            JoinAdmission::Banned => return Err(Error::Rejected("user is banned".into())),
+            JoinAdmission::Free => {}
+            JoinAdmission::Vouched => {
+                // Vouch with a local member that can invite.
+                let authoriser = services.find_join_authoriser(&ctx).await?.ok_or_else(|| {
+                    Error::Rejected("no local user can authorise this join".into())
+                })?;
+                content["join_authorised_via_users_server"] = json!(authoriser);
+            }
+            JoinAdmission::NotQualified => {
+                return Err(Error::Rejected(
+                    "user does not satisfy the restricted join rule".into(),
+                ));
+            }
+            JoinAdmission::NotInvited => {
+                return Err(Error::Rejected("you are not invited to this room".into()));
             }
         }
         let template = self
@@ -1062,7 +1064,11 @@ impl Federation {
             .ok_or_else(|| Error::Rejected("unknown room".into()))?;
         let rules = room_version::rules(&room.room_version)?;
         // Restricted joins: a join we authorised must carry our signature too, so add it
-        // before the signature check that requires it.
+        // before the signature check that requires it. Only where make_join would have
+        // vouched for the joiner: the auth rules check the named user's power, not whether
+        // the joiner is in a room the join rule allows, so a server that skipped make_join
+        // could otherwise name one of our users and be let in. Unsigned, such a join fails
+        // the auth rules.
         let mut raw_signed = raw;
         let authorised_by_us = raw_signed
             .get("content")
@@ -1071,7 +1077,27 @@ impl Federation {
             .and_then(|v| v.as_str())
             .and_then(|u| OwnedUserId::try_from(u).ok())
             .is_some_and(|u| u.server_name() == services.config.server_name);
-        if authorised_by_us {
+        let joiner = raw_signed
+            .get("sender")
+            .and_then(|v| v.as_str())
+            .and_then(|u| OwnedUserId::try_from(u).ok());
+        let vouched = match (authorised_by_us, joiner) {
+            (true, Some(joiner)) => {
+                let ctx = services.room_context(room_id).await?;
+                matches!(
+                    self.join_admission(&ctx, &joiner).await?,
+                    JoinAdmission::Vouched | JoinAdmission::Free
+                )
+            }
+            _ => false,
+        };
+        if authorised_by_us && !vouched {
+            tracing::info!(%origin, %room_id, "refused to vouch for a join that names a local user: the joiner does not qualify");
+            return Err(Error::Rejected(
+                "user does not satisfy the restricted join rule".into(),
+            ));
+        }
+        if vouched {
             services.signing_key.sign_event(
                 &services.config.server_name,
                 &mut raw_signed,
@@ -1378,6 +1404,42 @@ impl Federation {
 
     /// An unsigned event template (as `make_join`/`make_leave` return) built on the current
     /// state: prev events, auth events, depth and content filled in.
+    /// How `user` may join, as the resident server sees it: what `make_join` answers, and
+    /// whether `send_join` may add our signature to a join that names one of our users.
+    async fn join_admission(
+        &self,
+        ctx: &asaroton_service::rooms::pipeline::RoomContext,
+        user: &UserId,
+    ) -> Result<JoinAdmission> {
+        match ctx.membership(user) {
+            Some(MembershipState::Ban) => return Ok(JoinAdmission::Banned),
+            Some(MembershipState::Join | MembershipState::Invite) => {
+                return Ok(JoinAdmission::Free);
+            }
+            _ => {}
+        }
+        let join_rule = ctx
+            .get(StateEventType::RoomJoinRules, "")
+            .and_then(|p| serde_json::from_str::<Value>(p.content().get()).ok())
+            .and_then(|v| {
+                v.get("join_rule")
+                    .and_then(|j| j.as_str())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "invite".into());
+        Ok(match join_rule.as_str() {
+            "public" => JoinAdmission::Free,
+            "restricted" | "knock_restricted" => {
+                if self.services.satisfies_restricted_allow(ctx, user).await? {
+                    JoinAdmission::Vouched
+                } else {
+                    JoinAdmission::NotQualified
+                }
+            }
+            _ => JoinAdmission::NotInvited,
+        })
+    }
+
     async fn event_template(
         &self,
         ctx: &asaroton_service::rooms::pipeline::RoomContext,
