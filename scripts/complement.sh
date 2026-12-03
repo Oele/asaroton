@@ -23,11 +23,13 @@ fi
 exec 9>"/tmp/asaroton-complement-$(id -u).lock"
 flock 9
 
-# Containers and networks of an earlier run that did not end cleanly: a dirty deployment whose
-# start failed (a port clash) stays behind under its fixed name, and every later dirty
-# deployment of that package fails with "Conflict. The container name ... is already in use"
-# (88 tests of one run, 2026-12-03). No other run is going (the lock above), and only
-# Complement's own names are touched: other labs share this Docker daemon.
+# Containers and networks of an earlier run that did not end cleanly (killed, timed out): its
+# dirty deployments keep their fixed names, and every dirty deployment of those packages in this
+# run, rerun included, would fail with "Conflict. The container name ... is already in use".
+# No other run is going (the lock above), and only Complement's own names are touched: other
+# labs share this Docker daemon. This does not help within a run: when a dirty container fails
+# to start (a port clash in rootless Docker), Complement keeps it, and the rest of that package's
+# dirty tests fail the same way (88 on 2026-12-03); the rerun of failed tests absorbs that.
 docker ps -a --format '{{.ID}} {{.Names}}' | awk '$2 ~ /^complement_/ { print $1 }' \
   | xargs -r docker rm -f >/dev/null || echo "complement.sh: removing old Complement containers failed" >&2
 docker network ls --format '{{.ID}} {{.Name}}' | awk '$2 ~ /^complement_/ { print $1 }' \
