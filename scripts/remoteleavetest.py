@@ -248,4 +248,6 @@ def run(hs, peers):
 
 
 if __name__ == "__main__":
-    run_lab(["mock", "silent"], run)
+    # The server that is not there is on 127.0.0.1 and not a lab peer: exempted, so that it is
+    # tried (and found absent) rather than refused as an internal address (tracker #144).
+    run_lab(["mock", "silent"], run, federation_extra='allowed_internal_ranges = ["127.0.0.0/8"]\n')

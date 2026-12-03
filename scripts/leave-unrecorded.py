@@ -54,13 +54,15 @@ GIVE_UP_AFTER = 3  # times in a row that a server could not be reached, or refus
 FINAL = ("left", "not-a-member", "server-banned", "turned-down")  # answers after which no other server is asked
 
 # How a server's answer is read; the first kind with a matching marker wins. The texts are
-# Synapse's, and this server's own for a server it cannot reach or that has no federation API.
+# Synapse's, and this server's own for a server it cannot reach, will not reach (an internal
+# address: tracker #144) or that has no federation API.
 # An answer that is not recognised counts as a refusal, and is recorded as it was given.
 ANSWERS = (
     ("server-banned", ("erver is banned from",)),
     ("not-a-member", ("not in room", "not in the room", "not a member", "is banned", "already left")),
     ("room-unknown", ("Could not find room_version", "nknown room", "Room is unknown", "oom does not exist", "not known to this server")),
-    ("unreachable", ("error sending request", "could not resolve server", "timed out", " answered 5", " answered 404", "Unrecognized request")),
+    ("unreachable", ("error sending request", "could not resolve server", "timed out", " answered 5", " answered 404", "Unrecognized request",
+                     "is not a public address", "does not resolve to a public address", "no public address for")),
 )
 
 
