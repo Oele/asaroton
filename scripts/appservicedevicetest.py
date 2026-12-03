@@ -6,13 +6,14 @@ A bridge registers users in its namespace without UIA, creates devices for them 
 devices with `DELETE /devices/{deviceId}` and `POST /delete_devices` without
 User-Interactive Authentication (it has no password to give). A normal user still needs UIA
 to delete a device, and the access token of a user the bridge registered gives no appservice
-powers (before 2026-11-28 it could act as any user in the namespace).
+powers (before 2026-11-28 it could act as any user in the namespace). The bridge cannot act as a
+user of its namespace that was deactivated (tracker #153).
 
     ASAROTON_BIN=target/debug/asaroton python3 scripts/appservicedevicetest.py
 """
 import atexit, os, shutil, sys, tempfile, urllib.parse
 
-from fedlab import SERVER_NAME, check, run_lab
+from fedlab import SERVER_NAME, check, query, run_lab
 
 AS_TOKEN = "as-token-of-the-device-bridge"
 REG_DIR = tempfile.mkdtemp(prefix="fedlab-asdev-")
@@ -78,6 +79,15 @@ def run(hs, peers):
     check(st == 401 and r.get("flows"), f"and deleting a device asks for UIA ({st}, {sorted(r)})")
     st, r = hs.req("POST", "/_matrix/client/v3/register", {"type": "m.login.application_service", "username": "bridge_carl"}, alice_token)
     check(st != 200, f"and it cannot register users as the appservice ({st}, {r.get('errcode')})")
+
+    print("-- a deactivated user is not acted as")
+    bob = f"@bridge_bob:{SERVER_NAME}"
+    query(f"UPDATE users SET is_deactivated = true WHERE user_id = '{bob}'")
+    st, r = hs.req("GET", f"/_matrix/client/v3/account/whoami?user_id={q(bob)}", None, AS_TOKEN)
+    check(st == 403 and r.get("errcode") == "M_USER_DEACTIVATED",
+          f"the bridge cannot act as its deactivated user ({st}, {r.get('errcode')}; tracker #153)")
+    st, r = hs.req("GET", f"/_matrix/client/v3/account/whoami?{as_user}", None, AS_TOKEN)
+    check(st == 200 and r.get("user_id") == user, f"while it still acts as its other user ({st})")
 
     print("-- a normal user still needs UIA")
     carol, c = hs.register("carol")

@@ -250,6 +250,10 @@ where
                 return Err(Error::forbidden("Unknown appservice."));
             };
             let account = services.ensure_appservice_user(&appservice, &user).await?;
+            // A deactivated account acts no more, through an appservice neither (tracker #153).
+            if account.is_deactivated {
+                return Err(AuthError::Deactivated.into());
+            }
             // The account acted as may be locked or suspended itself.
             s.locked = account.is_locked;
             s.suspended = account.is_suspended;
