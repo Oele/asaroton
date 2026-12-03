@@ -26,6 +26,9 @@ pub struct Config {
     pub media_dir: std::path::PathBuf,
     /// Whether link previews are offered (MSC4452).
     pub url_previews: bool,
+    /// The most bytes the copies of other servers' media may take on disk, thumbnails
+    /// included; beyond it the copies fetched longest ago are removed. `None`: no limit.
+    pub remote_media_cache_max_bytes: Option<u64>,
     /// What the deprecated unauthenticated download and thumbnail endpoints serve.
     pub legacy_media: LegacyMedia,
     /// Server notices, when enabled.

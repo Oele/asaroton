@@ -142,6 +142,53 @@ impl MediaStore for PostgresStore {
             .collect())
     }
 
+    async fn remote_media_bytes(&self, local: &ServerName) -> Result<i64> {
+        let bytes: i64 = sqlx::query_scalar(
+            "SELECT (SELECT COALESCE(SUM(size), 0) FROM media
+                     WHERE server_name <> $1 AND NOT quarantined)::BIGINT
+                  + (SELECT COALESCE(SUM(t.size), 0) FROM media_thumbnails t
+                     JOIN media m USING (server_name, media_id)
+                     WHERE t.server_name <> $1 AND NOT m.quarantined)::BIGINT",
+        )
+        .bind(local.as_str())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(bytes)
+    }
+
+    async fn oldest_remote_media(
+        &self,
+        local: &ServerName,
+        limit: usize,
+    ) -> Result<Vec<MediaInfo>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {COLS} FROM media
+             WHERE server_name <> $1 AND NOT quarantined AND uploaded_ts IS NOT NULL
+             ORDER BY created_ts, server_name, media_id LIMIT $2"
+        )))
+        .bind(local.as_str())
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(media_from_row).collect()
+    }
+
+    async fn delete_media(&self, server_name: &ServerName, media_id: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM media_thumbnails WHERE server_name = $1 AND media_id = $2")
+            .bind(server_name.as_str())
+            .bind(media_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM media WHERE server_name = $1 AND media_id = $2")
+            .bind(server_name.as_str())
+            .bind(media_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn legacy_media_frozen_since(&self, now: Ts) -> Result<Ts> {
         sqlx::query(
             "INSERT INTO server_settings (name, value) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING",

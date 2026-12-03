@@ -68,6 +68,10 @@ mode = "word"
 # "off": nothing, 404 for every request.
 # legacy_unauthenticated = "frozen"
 # legacy_frozen_since = 2026-12-01T00:00:00Z   # the freeze at this time instead
+# The copies of other servers' media held here, thumbnails included, in MiB (default 10240):
+# beyond it the copies fetched longest ago are removed, and fetched again when asked for.
+# 0 is no limit.
+# remote_cache_max_mib = 10240
 
 # Voice and video calls: the LiveKit SFU this server offers (MSC4195). asaroton signs the SFU
 # tokens itself, relays the SFU's signalling and writes its livekit.yaml with

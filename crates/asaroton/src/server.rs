@@ -277,6 +277,8 @@ fn service_config(
         software_version: env!("CARGO_PKG_VERSION").to_owned(),
         media_dir: config.data_dir.join("media"),
         url_previews: config.media.url_previews,
+        remote_media_cache_max_bytes: (config.media.remote_cache_max_mib > 0)
+            .then(|| config.media.remote_cache_max_mib.saturating_mul(1024 * 1024)),
         legacy_media,
         appservices: load_appservices(config)?,
         server_notices: config.server_notices.enabled.then(|| {
@@ -457,6 +459,7 @@ pub async fn serve(
         Some(fed)
     };
     asaroton_service::delayed_events::start_worker(Arc::clone(&services));
+    asaroton_service::media::start_worker(Arc::clone(&services));
     asaroton_service::presence::start_worker(Arc::clone(&services));
     asaroton_service::typing::start_worker(Arc::clone(&services));
     asaroton_service::rtc::delegation::start_worker(Arc::clone(&services));

@@ -1,7 +1,7 @@
 //! Media repository: uploads, downloads and thumbnails. Bytes live on disk under
 //! `<data_dir>/media/<server>/<id>`; metadata lives in the store.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use asaroton_store::{MediaInfo, ThumbnailInfo, now_ts};
 use ruma::{OwnedMxcUri, OwnedServerName, ServerName, UserId};
@@ -11,6 +11,12 @@ use crate::{Error, Result, Services, config::LegacyMedia};
 
 /// Maximum upload size in bytes.
 pub const MAX_UPLOAD_BYTES: u64 = 100 * 1024 * 1024;
+/// Fetches of other servers' media running at once; more wait their turn.
+pub const REMOTE_FETCHES_AT_ONCE: usize = 8;
+/// How often the remote media cache is held to its size: hourly, and after a fetch once a
+/// minute or once a tenth of the limit was fetched, so that a burst does not wait an hour.
+const CACHE_CHECK_EVERY: std::time::Duration = std::time::Duration::from_hours(1);
+const CACHE_CHECK_AFTER_FETCH_EVERY: std::time::Duration = std::time::Duration::from_mins(1);
 /// Async uploads must complete within this long.
 const PENDING_UPLOAD_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 /// Images with more pixels than this are not decoded for a thumbnail: a small file can
@@ -217,10 +223,120 @@ impl Services {
         match self.store.get_media(server_name, media_id).await? {
             Some(info) => self.read_media(info).await,
             None if server_name != self.config.server_name => {
-                self.fetch_remote_media(server_name, media_id).await
+                self.fetch_remote_media_once(server_name, media_id).await
             }
             None => Err(Error::not_found("Media not found.")),
         }
+    }
+
+    /// Fetch another server's media, one fetch per file at a time: a request that finds one
+    /// under way waits for it and is answered from the copy it made. Before, each of many
+    /// requests at once for a file not here yet fetched it into memory (tracker #152).
+    async fn fetch_remote_media_once(
+        &self,
+        server_name: &ServerName,
+        media_id: &str,
+    ) -> Result<MediaFile> {
+        let key = (server_name.to_owned(), media_id.to_owned());
+        let lock = Arc::clone(&self.remote_media_fetches.entry(key.clone()).or_default());
+        let held = lock.lock().await;
+        if let Some(info) = self.store.get_media(server_name, media_id).await? {
+            drop(held);
+            return self.read_media(info).await;
+        }
+        let fetched = match self.remote_media_permits.acquire().await {
+            Ok(_permit) => self.fetch_remote_media(server_name, media_id).await,
+            Err(e) => Err(Error::internal(e.to_string())),
+        };
+        // Who waits holds the lock it found; who comes later finds the copy, or fetches anew.
+        self.remote_media_fetches.remove(&key);
+        drop(held);
+        if let Ok(file) = &fetched
+            && self.remote_media_check_due(u64::try_from(file.bytes.len()).unwrap_or(u64::MAX))
+            && let Err(e) = self.trim_remote_media_cache().await
+        {
+            tracing::warn!(error = %e, "trimming the remote media cache failed");
+        }
+        fetched
+    }
+
+    /// Whether a fetch of `bytes` should hold the cache to its size now: once a minute, or
+    /// sooner when a tenth of the limit was fetched since the last time.
+    fn remote_media_check_due(&self, bytes: u64) -> bool {
+        let Some(max) = self.config.remote_media_cache_max_bytes else {
+            return false;
+        };
+        let Ok(mut state) = self.remote_media_checked_at.lock() else {
+            return false;
+        };
+        let (at, fetched) = &mut *state;
+        *fetched = fetched.saturating_add(bytes);
+        let due =
+            at.is_none_or(|t| t.elapsed() >= CACHE_CHECK_AFTER_FETCH_EVERY) || *fetched >= max / 10;
+        if due {
+            *at = Some(std::time::Instant::now());
+            *fetched = 0;
+        }
+        due
+    }
+
+    /// Hold the copies of other servers' media to `remote_media_cache_max_bytes`: when they
+    /// take more, remove those fetched longest ago until they take nine tenths of it. They
+    /// are fetched again when asked for.
+    pub async fn trim_remote_media_cache(&self) -> Result<()> {
+        let Some(max) = self.config.remote_media_cache_max_bytes else {
+            return Ok(());
+        };
+        let max = i64::try_from(max).unwrap_or(i64::MAX);
+        let local = &self.config.server_name;
+        let mut total = self.store.remote_media_bytes(local).await?;
+        if total <= max {
+            return Ok(());
+        }
+        let target = max / 10 * 9;
+        let (mut removed, mut freed) = (0u64, 0i64);
+        while total > target {
+            let oldest = self.store.oldest_remote_media(local, 100).await?;
+            if oldest.is_empty() {
+                break;
+            }
+            for info in oldest {
+                if total <= target {
+                    break;
+                }
+                let thumbs = self
+                    .store
+                    .thumbnails(&info.server_name, &info.media_id)
+                    .await?;
+                // The record first: a request after it fetches the file again.
+                self.store
+                    .delete_media(&info.server_name, &info.media_id)
+                    .await?;
+                let _ = tokio::fs::remove_file(self.media_path(&info.server_name, &info.media_id))
+                    .await;
+                let mut bytes = info.size.unwrap_or(0);
+                for t in &thumbs {
+                    let _ = tokio::fs::remove_file(self.thumbnail_path(
+                        &info.server_name,
+                        &info.media_id,
+                        t,
+                    ))
+                    .await;
+                    bytes += t.size;
+                }
+                total -= bytes;
+                freed += bytes;
+                removed += 1;
+            }
+        }
+        tracing::info!(
+            removed,
+            freed_bytes = freed,
+            left_bytes = total,
+            max_bytes = max,
+            "the remote media cache was over its size: removed the copies fetched longest ago"
+        );
+        Ok(())
     }
 
     /// Media bytes for the deprecated unauthenticated endpoints, as far as
@@ -560,6 +676,22 @@ fn generate_thumbnail(
         .write_to(&mut out, image::ImageFormat::Png)
         .map_err(|e| Error::internal(format!("encoding thumbnail: {e}")))?;
     Ok(out.into_inner())
+}
+
+/// Hold the remote media cache to its size, hourly, starting a few minutes after start.
+pub fn start_worker(services: Arc<Services>) {
+    if services.config.remote_media_cache_max_bytes.is_none() {
+        return;
+    }
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_mins(5)).await;
+        loop {
+            if let Err(e) = services.trim_remote_media_cache().await {
+                tracing::warn!(error = %e, "trimming the remote media cache failed");
+            }
+            tokio::time::sleep(CACHE_CHECK_EVERY).await;
+        }
+    });
 }
 
 /// Parse an `mxc://server/id` URI.

@@ -1086,6 +1086,15 @@ pub trait MediaStore: Send + Sync {
         server_name: &ServerName,
         media_id: &str,
     ) -> Result<Vec<ThumbnailInfo>>;
+    /// Bytes of the copies of other servers' media held here, thumbnails included (not
+    /// counting quarantined media, which is kept as a record).
+    async fn remote_media_bytes(&self, local: &ServerName) -> Result<i64>;
+    /// The copies of other servers' media fetched longest ago, oldest first, at most `limit`
+    /// (not quarantined, not pending).
+    async fn oldest_remote_media(&self, local: &ServerName, limit: usize)
+    -> Result<Vec<MediaInfo>>;
+    /// Remove the record of media and of its thumbnails.
+    async fn delete_media(&self, server_name: &ServerName, media_id: &str) -> Result<()>;
     /// When the deprecated unauthenticated download and thumbnail endpoints were frozen (ms
     /// since the epoch): the time recorded before, or else `now`, which is recorded and kept.
     async fn legacy_media_frozen_since(&self, now: Ts) -> Result<Ts>;

@@ -580,14 +580,14 @@ def run_pair(scenario, hs1_config="", hs2_config=""):
     sys.exit(1 if failures else 0)
 
 
-def run_lab(labels, scenario, federation_extra=""):
+def run_lab(labels, scenario, federation_extra="", extra_config=""):
     """Start mock peers named by `labels` and a homeserver, run `scenario(hs, peers)`, clean up
     and exit with the result."""
     if not os.path.exists(BINARY):
         raise SystemExit(f"{BINARY} missing: run cargo build first")
     work = tempfile.mkdtemp(prefix="fedlab-")
     peers = {label: Peer(label) for label in labels}
-    hs = Homeserver(work, list(peers.values()), federation_extra)
+    hs = Homeserver(work, list(peers.values()), federation_extra, extra_config=extra_config)
     psql(f"CREATE DATABASE {DATABASE}")
     try:
         hs.start()

@@ -93,6 +93,15 @@ pub struct Services {
     /// Failed password checks per account: what is left of the allowance, and when it was last
     /// counted (`account::check_password`).
     pub password_failures: dashmap::DashMap<ruma::OwnedUserId, (f64, std::time::Instant)>,
+    /// Fetches of other servers' media under way, one per file: a second request for the
+    /// same file waits for the first and is answered from the copy it made (tracker #152).
+    pub remote_media_fetches:
+        dashmap::DashMap<(ruma::OwnedServerName, String), Arc<tokio::sync::Mutex<()>>>,
+    /// How many fetches of other servers' media may run at once (each up to the upload limit
+    /// in memory).
+    pub remote_media_permits: tokio::sync::Semaphore,
+    /// When a fetch last held the remote media cache to its size, and the bytes fetched since.
+    pub remote_media_checked_at: std::sync::Mutex<(Option<std::time::Instant>, u64)>,
     /// Unread counts computed so far per (room, user).
     pub unread_cache:
         dashmap::DashMap<(ruma::OwnedRoomId, ruma::OwnedUserId), notifications::UnreadCacheEntry>,
@@ -171,6 +180,9 @@ impl Services {
             oauth_metadata: std::sync::OnceLock::new(),
             cross_signing_reset_allowed: dashmap::DashMap::new(),
             password_failures: dashmap::DashMap::new(),
+            remote_media_fetches: dashmap::DashMap::new(),
+            remote_media_permits: tokio::sync::Semaphore::new(media::REMOTE_FETCHES_AT_ONCE),
+            remote_media_checked_at: std::sync::Mutex::new((None, 0)),
             unread_cache: dashmap::DashMap::new(),
             appservices,
             uia: UiaSessions::default(),

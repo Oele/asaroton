@@ -276,6 +276,16 @@ pub struct MediaConfig {
     /// starts keep that. A TOML date-time with an offset (`2026-12-01T00:00:00Z`).
     #[serde(default)]
     pub legacy_frozen_since: Option<toml::value::Datetime>,
+    /// The most the copies of other servers' media may take on disk, thumbnails included, in
+    /// MiB; beyond it the copies fetched longest ago are removed, hourly, and fetched again
+    /// when asked for. 0: no limit. Without one, anyone on the server could fill the disk by
+    /// asking for other servers' large files (tracker #152).
+    #[serde(default = "default_remote_cache_max_mib")]
+    pub remote_cache_max_mib: u64,
+}
+
+fn default_remote_cache_max_mib() -> u64 {
+    10 * 1024
 }
 
 impl Default for MediaConfig {
@@ -284,6 +294,7 @@ impl Default for MediaConfig {
             url_previews: true,
             legacy_unauthenticated: LegacyUnauthenticated::default(),
             legacy_frozen_since: None,
+            remote_cache_max_mib: default_remote_cache_max_mib(),
         }
     }
 }
