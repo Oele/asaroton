@@ -303,8 +303,8 @@ pub async fn create_filter(
     }
     // Stored as the client sent it: the typed form drops fields it does not know, such as
     // the profile fields a sync should report (MSC4429).
-    let json = match &req.json {
-        Some(raw) if raw.is_object() => raw.clone(),
+    let json = match req.json()? {
+        Some(raw) if raw.is_object() => raw,
         _ => serde_json::to_value(&req.body.filter).map_err(|e| Error::bad_json(e.to_string()))?,
     };
     let id = services.store.create_filter(&sender.user_id, &json).await?;

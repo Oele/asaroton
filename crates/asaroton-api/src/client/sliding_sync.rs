@@ -273,7 +273,8 @@ pub async fn sliding_sync(
         })
         .collect();
     let x = &b.extensions;
-    let sticky = sticky_request(req.json.as_ref());
+    let json = req.json()?;
+    let sticky = sticky_request(json.as_ref());
     let extensions = ExtensionsRequest {
         to_device: x.to_device.enabled.then(|| ToDeviceRequest {
             since: x.to_device.since.clone(),
@@ -290,7 +291,7 @@ pub async fn sliding_sync(
             .thread_subscriptions
             .enabled
             .then(|| x.thread_subscriptions.limit.map_or(100, limit)),
-        profiles: profiles_request(req.json.as_ref()),
+        profiles: profiles_request(json.as_ref()),
         sticky: sticky.as_ref().map(|(s, _)| s.clone()),
     };
     let result = services

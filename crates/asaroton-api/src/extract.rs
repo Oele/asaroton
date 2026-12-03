@@ -21,8 +21,16 @@ use ruma::{
 
 use crate::{AppState, Error};
 
-/// Maximum request body we accept on the client and federation APIs.
+/// Maximum request body we accept on the client and media APIs from an authenticated user.
 pub(crate) const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// ... from someone not authenticated (login, registration and the like): such bodies are
+/// small, and a large one costs the server before it knows who sent it (tracker #141).
+const MAX_UNAUTHENTICATED_BODY_BYTES: usize = 1024 * 1024;
+/// ... on the federation API: a transaction holds at most 50 PDUs of 64 KiB and 100 EDUs.
+const MAX_FEDERATION_BODY_BYTES: usize = 20 * 1024 * 1024;
+/// The largest body an endpoint may ask for as a JSON value ([`Ruma::json`]). A JSON value
+/// takes up to ~40 times the size of its text (a 64 MiB array of zeros took 2.4 GB).
+const MAX_JSON_VALUE_BYTES: usize = 1024 * 1024;
 
 /// A parsed, authenticated request.
 #[derive(Debug)]
@@ -34,8 +42,10 @@ pub struct Ruma<T> {
     /// The authenticated remote server, for federation endpoints (filled in by the federation
     /// layer in a later phase).
     pub origin: Option<OwnedServerName>,
-    /// The raw JSON body, kept for endpoints that need to re-serialise or sign it.
-    pub json: Option<serde_json::Value>,
+    /// The body, when it is small enough to be had as a JSON value ([`Ruma::json`]).
+    raw: Option<Bytes>,
+    /// The body's length.
+    raw_len: usize,
     /// The raw query string, for parameters ruma's request type does not model.
     pub query: Option<String>,
 }
@@ -52,6 +62,23 @@ impl<T> Ruma<T> {
         self.origin
             .as_ref()
             .ok_or_else(|| Error::unauthorized("Missing server signature."))
+    }
+
+    /// The body as a JSON value, for endpoints that need what ruma's request type does not
+    /// model, or that re-serialise it. `None` for an empty body or one that is not JSON.
+    /// Parsed here, on demand, not for every request: a JSON value takes many times the size
+    /// of its text, and parsing every body up front let one unauthenticated request take
+    /// gigabytes (tracker #141). A body over 1 MiB is refused.
+    pub fn json(&self) -> Result<Option<serde_json::Value>, Error> {
+        match &self.raw {
+            _ if self.raw_len == 0 => Ok(None),
+            Some(bytes) => Ok(serde_json::from_slice(bytes).ok()),
+            None => Err(Error::matrix(
+                ErrorKind::TooLarge,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "The request body is too large for this endpoint.",
+            )),
+        }
     }
 }
 
@@ -282,15 +309,33 @@ where
         }
 
         // --- body -----------------------------------------------------------------------
-        let bytes = axum::body::to_bytes(body, MAX_BODY_BYTES)
-            .await
-            .map_err(|e| {
-                Error::matrix(
-                    ErrorKind::TooLarge,
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    e.to_string(),
-                )
-            })?;
+        // A server is asked for its key before its body is read: a made-up origin then costs
+        // no more than a cached key miss (tracker #141).
+        if auth == Auth::Server {
+            services
+                .fed()?
+                .origin_key_known(&parts.headers)
+                .await
+                .map_err(|e| {
+                    Error::matrix(
+                        ErrorKind::Unauthorized,
+                        StatusCode::UNAUTHORIZED,
+                        e.to_string(),
+                    )
+                })?;
+        }
+        let limit = match auth {
+            Auth::Server => MAX_FEDERATION_BODY_BYTES,
+            _ if sender.is_some() => MAX_BODY_BYTES,
+            _ => MAX_UNAUTHENTICATED_BODY_BYTES,
+        };
+        let bytes = axum::body::to_bytes(body, limit).await.map_err(|e| {
+            Error::matrix(
+                ErrorKind::TooLarge,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                e.to_string(),
+            )
+        })?;
         // Clients routinely send POST/PUT with no body where the spec body is all-optional.
         let bytes =
             if bytes.is_empty() && matches!(parts.method, http::Method::POST | http::Method::PUT) {
@@ -306,15 +351,10 @@ where
         if json_body && !bytes.is_empty() && std::str::from_utf8(&bytes).is_err() {
             return Err(Error::not_json("Request body is not valid UTF-8."));
         }
-        let json = if bytes.is_empty() {
-            None
-        } else {
-            serde_json::from_slice(&bytes).ok()
-        };
         // A client's JSON may not carry a NUL character either: account data, filters, keys
         // and the rest are stored as jsonb, which cannot hold one. Federation requests are
         // left alone here; their events and EDUs are dealt with one by one.
-        if auth != Auth::Server && json.as_ref().is_some_and(holds_nul) {
+        if auth != Auth::Server && holds_nul(&bytes) {
             return Err(Error::bad_json(
                 "NUL characters are not allowed in request bodies.",
             ));
@@ -340,23 +380,75 @@ where
             crate::suspension::check(services, s, &mut body).await?;
         }
 
+        let raw_len = bytes.len();
+        let raw = (raw_len <= MAX_JSON_VALUE_BYTES).then_some(bytes);
         Ok(Self {
             body,
             sender,
             origin,
-            json,
+            raw,
+            raw_len,
             query,
         })
     }
 }
 
-/// Whether any string or object key in the JSON holds a NUL character.
-fn holds_nul(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::String(s) => s.contains('\0'),
-        serde_json::Value::Array(items) => items.iter().any(holds_nul),
-        serde_json::Value::Object(map) => map.iter().any(|(k, v)| k.contains('\0') || holds_nul(v)),
-        _ => false,
+/// Whether the body is JSON in which a string or an object key holds a NUL character. Read
+/// in one pass without building the value (tracker #141); `false` for a body that is not
+/// JSON, which the request type then refuses.
+fn holds_nul(bytes: &[u8]) -> bool {
+    use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+
+    struct Nul(bool);
+    impl<'de> Deserialize<'de> for Nul {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+            d.deserialize_any(NulVisitor)
+        }
+    }
+    struct NulVisitor;
+    impl<'de> Visitor<'de> for NulVisitor {
+        type Value = Nul;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("JSON")
+        }
+        fn visit_str<E>(self, s: &str) -> std::result::Result<Nul, E> {
+            Ok(Nul(s.contains('\0')))
+        }
+        fn visit_bool<E>(self, _: bool) -> std::result::Result<Nul, E> {
+            Ok(Nul(false))
+        }
+        fn visit_i64<E>(self, _: i64) -> std::result::Result<Nul, E> {
+            Ok(Nul(false))
+        }
+        fn visit_u64<E>(self, _: u64) -> std::result::Result<Nul, E> {
+            Ok(Nul(false))
+        }
+        fn visit_f64<E>(self, _: f64) -> std::result::Result<Nul, E> {
+            Ok(Nul(false))
+        }
+        fn visit_unit<E>(self) -> std::result::Result<Nul, E> {
+            Ok(Nul(false))
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Nul, A::Error> {
+            let mut found = false;
+            while let Some(Nul(f)) = seq.next_element()? {
+                found |= f;
+            }
+            Ok(Nul(found))
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Nul, A::Error> {
+            let mut found = false;
+            while let Some(Nul(k)) = map.next_key()? {
+                let Nul(v) = map.next_value()?;
+                found |= k || v;
+            }
+            Ok(Nul(found))
+        }
+    }
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    match Nul::deserialize(&mut de) {
+        Ok(Nul(found)) => de.end().is_ok() && found,
+        Err(_) => false,
     }
 }
 
@@ -511,7 +603,7 @@ mod tests {
 
     #[test]
     fn nul_anywhere_in_a_body_is_found() {
-        let found = |s: &str| super::holds_nul(&serde_json::from_str(s).unwrap());
+        let found = |s: &str| super::holds_nul(s.as_bytes());
         assert!(found(r#"{"displayname": "a\u0000b"}"#));
         assert!(found(r#"{"a": [1, {"b": "\u0000"}]}"#));
         assert!(found(r#"{"a\u0000": 1}"#));

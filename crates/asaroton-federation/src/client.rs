@@ -571,7 +571,27 @@ impl FederationClient {
         fed: &crate::Federation,
         request: &http::Request<&[u8]>,
     ) -> Result<OwnedServerName> {
-        let xm = XMatrix::extract_from_http_headers(request.headers())
+        let (xm, keys) = self.inbound_keys(fed, request.headers()).await?;
+        xm.verify_http_request(request, &self.services.config.server_name, &keys)
+            .map_err(|e| Error::Unauthorized(format!("bad request signature: {e}")))?;
+        Ok(xm.origin)
+    }
+
+    /// The first half of [`Self::verify_inbound`], which needs no body.
+    pub async fn origin_key_known(
+        &self,
+        fed: &crate::Federation,
+        headers: &http::HeaderMap,
+    ) -> Result<()> {
+        self.inbound_keys(fed, headers).await.map(|_| ())
+    }
+
+    async fn inbound_keys(
+        &self,
+        fed: &crate::Federation,
+        headers: &http::HeaderMap,
+    ) -> Result<(XMatrix, ruma::signatures::PublicKeyMap)> {
+        let xm = XMatrix::extract_from_http_headers(headers)
             .map_err(|e| Error::Unauthorized(format!("invalid X-Matrix header: {e}")))?;
         if let Some(dest) = &xm.destination
             && *dest != self.services.config.server_name
@@ -587,9 +607,7 @@ impl FederationClient {
                 asaroton_store::now_ts(),
             )
             .await?;
-        xm.verify_http_request(request, &self.services.config.server_name, &keys)
-            .map_err(|e| Error::Unauthorized(format!("bad request signature: {e}")))?;
-        Ok(xm.origin)
+        Ok((xm, keys))
     }
 }
 

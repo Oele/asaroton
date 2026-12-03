@@ -349,7 +349,8 @@ pub async fn sliding_sync(
     req: Ruma<v4::Request>,
 ) -> Result<axum::response::Response> {
     let sender = req.sender()?;
-    let request = request(sender, &req.body, req.json.as_ref())?;
+    let json = req.json()?;
+    let request = request(sender, &req.body, json.as_ref())?;
     let result = services.sliding_sync(request).await?;
     let mut rooms = Map::new();
     for (room_id, r) in &result.rooms {
@@ -363,7 +364,7 @@ pub async fn sliding_sync(
         };
         rooms.insert(room_id.to_string(), room_json(r, state, timeline));
     }
-    let sticky = sticky_request(req.json.as_ref()).map(|(_, name)| name);
+    let sticky = sticky_request(json.as_ref()).map(|(_, name)| name);
     let mut resp = Json(body(&result, &rooms, sticky)).into_response();
     crate::extract::add_cors(resp.headers_mut());
     Ok(resp)

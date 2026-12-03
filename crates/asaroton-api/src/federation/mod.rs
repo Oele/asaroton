@@ -498,17 +498,17 @@ pub async fn invite_v2(
     let fed = app.fed()?;
     let raw = asaroton_core::canonical::from_str(req.body.event.get())?;
     // Absent and empty stripped state differ: only a present list is validated.
-    let stripped: Option<Vec<Value>> = req
-        .json
-        .as_ref()
-        .and_then(|j| j.get("invite_room_state"))
-        .map(|_| {
-            req.body
-                .invite_room_state
-                .iter()
-                .filter_map(|s| serde_json::to_value(s).ok())
-                .collect()
-        });
+    let json = req.json()?;
+    let stripped: Option<Vec<Value>> =
+        json.as_ref()
+            .and_then(|j| j.get("invite_room_state"))
+            .map(|_| {
+                req.body
+                    .invite_room_state
+                    .iter()
+                    .filter_map(|s| serde_json::to_value(s).ok())
+                    .collect()
+            });
     let signed = fed
         .receive_invite(
             &origin,

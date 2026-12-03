@@ -101,7 +101,7 @@ pub async fn join_by_id(
         &req.body.room_id,
         &[],
         req.body.reason.as_deref(),
-        extra_join_content(req.json.as_ref()),
+        extra_join_content(req.json()?.as_ref()),
     )
     .await?;
     Ok(join_room_by_id::v3::Response::new(req.body.room_id.clone()))
@@ -221,7 +221,7 @@ pub async fn join_by_id_or_alias(
         &room_id,
         &via,
         req.body.reason.as_deref(),
-        extra_join_content(req.json.as_ref()),
+        extra_join_content(req.json()?.as_ref()),
     )
     .await?;
     Ok(join_room_by_id_or_alias::v3::Response::new(room_id))
@@ -1516,8 +1516,8 @@ pub fn search_request(
             .map_err(|_| Error::invalid_param("Invalid next_batch token."))?,
         None => 0,
     };
-    let raw = req
-        .json
+    let json = req.json()?;
+    let raw = json
         .as_ref()
         .and_then(|j| j.pointer("/search_categories/room_events"));
     let mut filter = search_extension_filter(raw.and_then(|r| r.get("filter")))?;

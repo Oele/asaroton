@@ -17,4 +17,12 @@ impl Federation {
         self.sender.heard_from(&origin);
         Ok(origin)
     }
+
+    /// Check an incoming request's `X-Matrix` header as far as it goes without the body: it
+    /// parses, names this server, and its origin's key can be had. Done before the body is
+    /// read, so that a request from a made-up origin is refused before it costs anything
+    /// (tracker #141); the key is cached for the signature check that follows.
+    pub async fn origin_key_known(&self, headers: &http::HeaderMap) -> Result<()> {
+        self.client.origin_key_known(self, headers).await
+    }
 }
