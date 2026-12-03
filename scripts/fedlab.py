@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """A small federation lab for end-to-end tests: a throwaway asaroton with its own database,
-and mock homeservers it federates with over plain HTTP.
+and mock homeservers it federates with over plain HTTP (`run_lab`); or two throwaway asarotons
+that federate with each other (`run_pair`).
 
 Used by scripts/fedsendertest.py and scripts/remotemediatest.py. Needs target/debug/asaroton
 (cargo build), the development database role (DATABASE_URL as in scripts/check.sh) and PyNaCl.
@@ -299,7 +300,13 @@ class Peer:
 
 
 class Homeserver:
-    def __init__(self, work, peers, federation_extra=""):
+    """A throwaway asaroton. `peers` are the servers it may reach over plain HTTP (mock `Peer`s
+    or other `Homeserver`s), the first of them its key notary. `server_name` defaults to
+    SERVER_NAME; None makes it `127.0.0.1:<federation port>`, a name other servers resolve to
+    this server without DNS. `extra_config` is appended to the configuration file (sections
+    such as `[rtc.livekit]`)."""
+
+    def __init__(self, work, peers, federation_extra="", server_name=SERVER_NAME, database=DATABASE, extra_config=""):
         self.work = work
         # Lines for the [federation] section that every start of this lab gets, unless a
         # start names its own.
@@ -307,6 +314,9 @@ class Homeserver:
         self.client_port, self.fed_port = free_port(), free_port()
         self.url = f"http://127.0.0.1:{self.client_port}"
         self.fed = f"http://127.0.0.1:{self.fed_port}"
+        self.name = server_name or f"127.0.0.1:{self.fed_port}"
+        self.database = database
+        self.extra_config = extra_config
         self.peers = peers
         self.log = os.path.join(work, "server.log")
         self.proc = None
@@ -319,8 +329,8 @@ class Homeserver:
         config = os.path.join(self.work, "asaroton.toml")
         with open(config, "w") as f:
             f.write(
-                f"""server_name = "{SERVER_NAME}"
-database_url = "{base}/{DATABASE}"
+                f"""server_name = "{self.name}"
+database_url = "{base}/{self.database}"
 data_dir = "{self.work}/data"
 [listeners.client]
 bind = "127.0.0.1:{self.client_port}"
@@ -337,6 +347,7 @@ shared_secret = "{SHARED_SECRET}"
 enabled = false
 [logging]
 filter = "info,asaroton=debug,ruma_state_res=warn"
+{self.extra_config}
 """
             )
         out = open(self.log, "ab")
@@ -444,6 +455,37 @@ def signed_event(server, key, key_id, event):
     return "$" + b64(hashlib.sha256(canonical(redacted)).digest(), urlsafe=True), event
 
 
+
+
+def run_pair(scenario, hs1_config="", hs2_config=""):
+    """Start two homeservers that federate with each other over plain HTTP, each with its own
+    database, run `scenario(hs1, hs2)`, clean up and exit with the result. Their server names
+    are `127.0.0.1:<federation port>`; `hsN_config` is appended to that server's
+    configuration."""
+    if not os.path.exists(BINARY):
+        raise SystemExit(f"{BINARY} missing: run cargo build first")
+    works = [tempfile.mkdtemp(prefix=f"fedlab-hs{n}-") for n in (1, 2)]
+    hs1 = Homeserver(works[0], [], server_name=None, database=f"{DATABASE}_hs1", extra_config=hs1_config)
+    hs2 = Homeserver(works[1], [hs1], server_name=None, database=f"{DATABASE}_hs2", extra_config=hs2_config)
+    hs1.peers = [hs2]
+    for hs in (hs1, hs2):
+        psql(f"CREATE DATABASE {hs.database}")
+    try:
+        hs1.start()
+        hs2.start()
+        scenario(hs1, hs2)
+    finally:
+        for hs in (hs1, hs2):
+            hs.stop()
+        if KEEP or failures:
+            print(f"kept: {' '.join(works)} and databases {hs1.database} {hs2.database}")
+        else:
+            for hs in (hs1, hs2):
+                psql(f"DROP DATABASE IF EXISTS {hs.database} WITH (FORCE)")
+            for work in works:
+                shutil.rmtree(work, ignore_errors=True)
+    print("\nFAILED" if failures else "\nall passed")
+    sys.exit(1 if failures else 0)
 
 
 def run_lab(labels, scenario, federation_extra=""):

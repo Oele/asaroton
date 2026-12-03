@@ -21,7 +21,7 @@ They need `cargo build`, the development database role from `.env.example`, and 
 | Script | What it checks |
 |---|---|
 | `scripts/emulab/` | Element X in an Android emulator + headless Element Web, see its README |
-| `scripts/fedpresencetest.py LAB` | Presence fan-out over federation stays bounded (two-server lab) |
+| `scripts/fedpresencetest.py` | Presence fan-out over federation stays bounded (two throwaway servers, fedlab's `run_pair`) |
 | `scripts/ssinvitetest.py URL` | A pending invite does not stop sliding sync from long-polling (test server with open registration) |
 | `scripts/syncaccesstest.py URL` | Sync shows a user only what they may read: knocks, bans, declined invites, history visibility |
 | `scripts/syncwaketest.py URL` | A waiting sync wakes for an invitation or a room created on another device |
@@ -84,7 +84,7 @@ They need `cargo build`, the development database role from `.env.example`, and 
 | `scripts/delayedstabletest.py` | Delayed events through the stable API (#87): schedule, GET with `finalised`, send/cancel/restart with the 200 and 409 cases, a failed send left scheduled, the worker sending and cancelling with the error, `unsigned.delay_id` for the sender only (`/messages`, `/sync`, sliding sync); the unstable API unchanged |
 | `scripts/keyuploadtest.py URL` | A device is visible to others only once its one-time keys are there |
 | `scripts/rtctest.py` | The MatrixRTC endpoints against a local LiveKit (see the note on its key in the script) |
-| `scripts/fedrtctest.py` | A call across two homeservers |
+| `scripts/fedrtctest.py` | A call across two homeservers: tokens for the other server's SFU (in-process), the legacy flow, the errors (fedlab's `run_pair`) |
 
 ## Tools
 
