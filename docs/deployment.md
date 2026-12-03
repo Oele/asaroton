@@ -88,10 +88,12 @@ proxy; asaroton answers them with an error when delegation is on. Clients discov
 - URL previews can be switched off with `[media] url_previews = false`: `/media/preview_url`
   then answers 403 `M_FORBIDDEN`, and the `m.preview_url` capability tells clients (Matrix
   v1.20) so that they stop asking.
-- Copies of other servers' media take at most `[media] remote_cache_max_mib` on disk,
-  thumbnails included (10240, 10 GiB, by default; 0 for no limit). Beyond it the copies
-  fetched longest ago are removed, hourly and after fetches, and fetched again when asked
-  for. One fetch per file runs at a time, and at most eight at once.
+- Copies of other servers' media can be held to `[media] remote_cache_max_mib` on disk,
+  thumbnails included (0, no limit, by default; 10240 holds them to 10 GiB). Beyond it the
+  copies fetched longest ago are removed, hourly and after fetches, and fetched again when
+  asked for; those of a server that is gone are lost. Without a limit, users can fill the
+  disk by asking for other servers' large files. One fetch per file runs at a time, and at
+  most eight at once, either way.
 - The deprecated unauthenticated media endpoints, `/_matrix/media/v3/download` (with and
   without a file name), `/_matrix/media/v3/thumbnail` and their `r0` forms, are frozen, as
   Matrix v1.11 asks: they serve only media stored here before the freeze, which is local
