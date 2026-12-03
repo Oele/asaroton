@@ -415,6 +415,21 @@ def psql(statement):
     subprocess.run(["psql", "-q", ADMIN_DB, "-c", statement], check=True, stdout=subprocess.DEVNULL)
 
 
+def drop_database(name):
+    """Drops a lab database. `WITH (FORCE)` ends the lab server's leftover connections but is
+    refused ("permission denied to terminate process") when an autovacuum worker happens to be
+    in the database, as it runs under no role of ours; a plain DROP makes autovacuum leave and
+    waits a few seconds for it. A database that still cannot be dropped only warns: the test's
+    verdict stands, and nightly/lab-nightly.sh drops what dead lab runs left behind."""
+    for attempt in range(4):
+        force = " WITH (FORCE)" if attempt == 0 else ""
+        done = subprocess.run(["psql", "-q", ADMIN_DB, "-c", f"DROP DATABASE IF EXISTS {name}{force}"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        if done.returncode == 0:
+            return
+        time.sleep(1)
+    print(f"warning: could not drop database {name}: {done.stderr.strip()}", file=sys.stderr)
+
+
 def query(statement):
     """Rows of a query on the homeserver's database, each a list of column texts."""
     base, _, _ = ADMIN_DB.rpartition("/")
@@ -481,7 +496,7 @@ def serve_url():
         if KEEP:
             print(f"kept: {work} and database {DATABASE}")
         else:
-            psql(f"DROP DATABASE IF EXISTS {DATABASE} WITH (FORCE)")
+            drop_database(DATABASE)
             shutil.rmtree(work, ignore_errors=True)
 
     atexit.register(clean_up)
@@ -514,7 +529,7 @@ def run_pair(scenario, hs1_config="", hs2_config=""):
             print(f"kept: {' '.join(works)} and databases {hs1.database} {hs2.database}")
         else:
             for hs in (hs1, hs2):
-                psql(f"DROP DATABASE IF EXISTS {hs.database} WITH (FORCE)")
+                drop_database(hs.database)
             for work in works:
                 shutil.rmtree(work, ignore_errors=True)
     print("\nFAILED" if failures else "\nall passed")
@@ -538,7 +553,7 @@ def run_lab(labels, scenario, federation_extra=""):
         if KEEP or failures:
             print(f"kept: {work} and database {DATABASE}")
         else:
-            psql(f"DROP DATABASE IF EXISTS {DATABASE} WITH (FORCE)")
+            drop_database(DATABASE)
             shutil.rmtree(work, ignore_errors=True)
     print("\nFAILED" if failures else "\nall passed")
     sys.exit(1 if failures else 0)
