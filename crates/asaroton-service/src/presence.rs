@@ -36,7 +36,7 @@ pub const FEDERATION_MIN_INTERVAL_MS: i64 = 15_000;
 pub const FEDERATION_BURST: i64 = 3;
 
 /// A user's allowance of presence pushes to other servers.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 struct PushSlot {
     /// When the next push is due on the steady schedule (milliseconds).
     next: i64,
@@ -56,7 +56,7 @@ impl PushSlot {
 }
 
 /// A user's presence as clients and other servers see it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PresenceEntry {
     pub state: PresenceState,
     pub status_msg: Option<String>,
@@ -66,7 +66,7 @@ pub struct PresenceEntry {
 }
 
 /// What one device of a local user last asked for.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct DeviceState {
     state: PresenceState,
     last_seen: i64,
@@ -99,6 +99,30 @@ impl Default for PresenceMap {
     }
 }
 
+/// The version of the format [`PresenceMap::snapshot`] writes. Bump it whenever what the file
+/// holds changes shape or meaning; a file of another version is not taken back. The test
+/// `snapshot_format_is_current` fails until this and its fingerprint change together.
+pub const SNAPSHOT_FORMAT: u32 = 1;
+
+/// A saved presence older than this is not taken back: a deploy takes seconds, and after a
+/// longer stop who was online then says nothing about now.
+pub const SNAPSHOT_MAX_AGE_MS: i64 = 10 * 60 * 1000;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Snapshot {
+    format: u32,
+    saved_at: i64,
+    users: Vec<(OwnedUserId, PresenceEntry)>,
+    devices: Vec<(OwnedUserId, HashMap<String, DeviceState>)>,
+    federation: Vec<(OwnedUserId, PushSlot)>,
+}
+
+#[derive(serde::Deserialize)]
+struct SnapshotHead {
+    format: u32,
+    saved_at: i64,
+}
+
 fn rank(state: &PresenceState) -> u8 {
     match state {
         PresenceState::Online => 3,
@@ -109,6 +133,78 @@ fn rank(state: &PresenceState) -> u8 {
 }
 
 impl PresenceMap {
+    /// All presence as it stands, for [`Self::restore`] in the next process: taken when the
+    /// server stops, so that a restart (a deploy) keeps the status messages users set, the
+    /// presence other servers sent (which they do not send again until it changes), and the
+    /// pushes still held back by the spacing.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<u8> {
+        let snapshot = Snapshot {
+            format: SNAPSHOT_FORMAT,
+            saved_at: now_ts(),
+            users: self
+                .users
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            devices: self
+                .devices
+                .iter()
+                .map(|e| (e.key().clone(), e.value().clone()))
+                .collect(),
+            federation: self
+                .federation
+                .iter()
+                .map(|e| (e.key().clone(), *e.value()))
+                .collect(),
+        };
+        serde_json::to_vec(&snapshot).unwrap_or_default()
+    }
+
+    /// Takes back the presence a previous process saved with [`Self::snapshot`] and returns
+    /// for how many users. Each entry gets a new position, so syncing clients are told it once
+    /// more; devices that have not synced since drop out as usual, after [`DEVICE_TTL_MS`].
+    ///
+    /// # Errors
+    ///
+    /// When the file is unreadable, of another format, or older than [`SNAPSHOT_MAX_AGE_MS`];
+    /// nothing is taken back then.
+    pub fn restore(&self, bytes: &[u8]) -> std::result::Result<usize, String> {
+        self.restore_at(bytes, now_ts())
+    }
+
+    fn restore_at(&self, bytes: &[u8], now: i64) -> std::result::Result<usize, String> {
+        let head: SnapshotHead =
+            serde_json::from_slice(bytes).map_err(|e| format!("unreadable: {e}"))?;
+        if head.format != SNAPSHOT_FORMAT {
+            return Err(format!(
+                "format {} where this build reads {SNAPSHOT_FORMAT}",
+                head.format
+            ));
+        }
+        let age = now - head.saved_at;
+        if age > SNAPSHOT_MAX_AGE_MS {
+            return Err(format!(
+                "saved {} s ago, too long to still be true",
+                age / 1000
+            ));
+        }
+        let snapshot: Snapshot =
+            serde_json::from_slice(bytes).map_err(|e| format!("unreadable: {e}"))?;
+        let taken = snapshot.users.len();
+        for (user, mut entry) in snapshot.users {
+            entry.stream = self.bump();
+            self.users.insert(user, entry);
+        }
+        for (user, devices) in snapshot.devices {
+            self.devices.insert(user, devices);
+        }
+        for (user, slot) in snapshot.federation {
+            self.federation.insert(user, slot);
+        }
+        Ok(taken)
+    }
+
     pub fn position(&self) -> i64 {
         self.position.load(Ordering::SeqCst)
     }
@@ -365,6 +461,82 @@ pub fn start_worker(services: Arc<Services>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn user(id: &str) -> OwnedUserId {
+        OwnedUserId::try_from(id).unwrap()
+    }
+
+    #[test]
+    fn presence_survives_a_restart_through_the_snapshot() {
+        let old = PresenceMap::default();
+        let (ada, bob, far) = (
+            user("@ada:x.test"),
+            user("@bob:x.test"),
+            user("@far:y.test"),
+        );
+        let phone: &DeviceId = "PHONE".into();
+        old.set_device(
+            &ada,
+            Some(phone),
+            PresenceState::Online,
+            Some(Some("on leave".into())),
+        );
+        old.set_remote(&far, PresenceState::Unavailable, Some("busy".into()));
+        // Bob used up his allowance: his latest change waits for the spacing.
+        for state in [PresenceState::Online, PresenceState::Unavailable] {
+            old.set_device(&bob, None, state, None);
+            while old.federation_slot(&bob) {}
+        }
+        let bytes = old.snapshot();
+
+        let new = PresenceMap::default();
+        let before = new.position();
+        assert_eq!(new.restore(&bytes), Ok(3));
+        let ada_now = new.get(&ada).unwrap();
+        assert_eq!(ada_now.state, PresenceState::Online);
+        assert_eq!(ada_now.status_msg.as_deref(), Some("on leave"));
+        let far_now = new.get(&far).unwrap();
+        assert_eq!(
+            (far_now.state, far_now.status_msg.as_deref()),
+            (PresenceState::Unavailable, Some("busy"))
+        );
+        // Syncing clients are told once more.
+        assert_eq!(new.changed_since(before).len(), 3);
+        // The same device asking for the same state is no change, so no push to other servers.
+        assert!(!new.set_device(&ada, Some(phone), PresenceState::Online, None));
+        // Bob's held-back push is still due once the spacing allows it.
+        let later = now_ts() + FEDERATION_MIN_INTERVAL_MS * FEDERATION_BURST;
+        assert_eq!(new.due_pushes_at(later), vec![bob.clone()]);
+    }
+
+    #[test]
+    fn an_old_or_foreign_presence_snapshot_is_not_taken_back() {
+        let old = PresenceMap::default();
+        old.set_remote(&user("@far:y.test"), PresenceState::Online, None);
+        let bytes = old.snapshot();
+        let new = PresenceMap::default();
+        assert!(
+            new.restore_at(&bytes, now_ts() + SNAPSHOT_MAX_AGE_MS + 1000)
+                .is_err()
+        );
+        let mut other: Value = serde_json::from_slice(&bytes).unwrap();
+        other["format"] = json!(SNAPSHOT_FORMAT + 1);
+        assert!(new.restore(&serde_json::to_vec(&other).unwrap()).is_err());
+        assert!(new.restore(b"[]").is_err());
+        assert!(new.users.is_empty());
+        assert_eq!(new.restore(&bytes), Ok(1));
+    }
+
+    #[test]
+    fn snapshot_format_is_current() {
+        crate::snapshot_fingerprint::assert_current(
+            &[include_str!("presence.rs")],
+            &["Snapshot", "PresenceEntry", "DeviceState", "PushSlot"],
+            SNAPSHOT_FORMAT,
+            &[(1, "74b46439648cf953")],
+            "SNAPSHOT_FORMAT in presence.rs",
+        );
+    }
 
     #[test]
     fn strongest_device_wins_and_disagreement_does_not_flip() {

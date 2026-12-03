@@ -32,6 +32,8 @@ pub mod rooms;
 pub mod rtc;
 pub mod signing;
 pub mod sliding_sync;
+#[cfg(test)]
+mod snapshot_fingerprint;
 pub mod spaces;
 pub mod sync;
 pub mod thirdparty;

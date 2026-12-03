@@ -3263,72 +3263,36 @@ mod tests {
         assert_eq!(new.restore(&bytes, &level), Ok(1));
     }
 
-    /// The definitions of everything a snapshot holds, without comments: when one changes,
-    /// a snapshot of the previous build may no longer mean what this build would read into
-    /// it, so `SNAPSHOT_FORMAT` has to change with it.
+    /// The definitions of everything a snapshot holds: when one changes, a snapshot of the
+    /// previous build may no longer mean what this build would read into it, so
+    /// `SNAPSHOT_FORMAT` has to change with it.
     #[test]
     fn snapshot_format_is_current() {
-        use sha2::{Digest as _, Sha256};
-        let sources = [
-            include_str!("sliding_sync.rs"),
-            include_str!("sliding_sync/required_state.rs"),
-            include_str!("sync.rs"),
-        ];
-        let types = [
-            "Snapshot",
-            "Connection",
-            "ConnKey",
-            "Dialect",
-            "ConnState",
-            "RoomTrack",
-            "Shown",
-            "StateGiven",
-            "ScopeTrack",
-            "RequiredState",
-            "RequiredStateSpec",
-            "StateMatcher",
-            "KeyMatch",
-            "SyncToken",
-        ];
-        let mut text = String::new();
-        for name in types {
-            let found = sources.iter().find_map(|src| {
-                let lines: Vec<&str> = src.lines().collect();
-                let start = lines.iter().position(|l| {
-                    let l = l
-                        .trim_start_matches("pub(crate) ")
-                        .trim_start_matches("pub ");
-                    ["struct ", "enum ", "type "].iter().any(|kw| {
-                        l.strip_prefix(kw).is_some_and(|rest| {
-                            rest.strip_prefix(name)
-                                .is_some_and(|after| after.starts_with([' ', '{', '(', '<', ';']))
-                        })
-                    })
-                })?;
-                let end = if lines[start].trim_end().ends_with(';') {
-                    start
-                } else {
-                    start + lines[start..].iter().position(|l| *l == "}")?
-                };
-                Some(
-                    lines[start..=end]
-                        .iter()
-                        .map(|l| l.trim())
-                        .filter(|l| !l.starts_with("//"))
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                )
-            });
-            let found = found.unwrap_or_else(|| panic!("definition of {name} not found"));
-            text.push_str(&found);
-            text.push('\n');
-        }
-        let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
-        assert_eq!(
-            (SNAPSHOT_FORMAT, &digest[..16]),
-            (1, "71e39e5696cc1a1b"),
-            "what a sliding sync snapshot holds has changed: bump SNAPSHOT_FORMAT and put the \
-             new fingerprint here\n{text}"
+        crate::snapshot_fingerprint::assert_current(
+            &[
+                include_str!("sliding_sync.rs"),
+                include_str!("sliding_sync/required_state.rs"),
+                include_str!("sync.rs"),
+            ],
+            &[
+                "Snapshot",
+                "Connection",
+                "ConnKey",
+                "Dialect",
+                "ConnState",
+                "RoomTrack",
+                "Shown",
+                "StateGiven",
+                "ScopeTrack",
+                "RequiredState",
+                "RequiredStateSpec",
+                "StateMatcher",
+                "KeyMatch",
+                "SyncToken",
+            ],
+            SNAPSHOT_FORMAT,
+            &[(1, "71e39e5696cc1a1b")],
+            "SNAPSHOT_FORMAT in sliding_sync.rs",
         );
     }
 

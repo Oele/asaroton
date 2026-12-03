@@ -69,7 +69,7 @@ They need `cargo build`, the development database role from `.env.example`, and 
 | `scripts/ignoretest.py` | Events of an ignored user stay out of /messages, /context, /event, /relations, /threads, /search and pushes; state events stay |
 | `scripts/ssreceiptstest.py` | Sliding sync hands out read receipts for the rooms of a list, whichever of `lists` and `rooms` the extension names, and again after a lost answer |
 | `scripts/ssprevbatchtest.py` | Sliding sync gives a `prev_batch` with every timeline that has events, also in an answer that is not limited, and paging back from it gives what came before |
-| `scripts/ssrestarttest.py` | Sliding sync connections survive an orderly restart (a deploy): the old `pos` carries on, typing is reset; after a crash `M_UNKNOWN_POS` as before |
+| `scripts/ssrestarttest.py` | Sliding sync connections and presence survive an orderly restart (a deploy): the old `pos` carries on, typing is reset, a status message stays; after a crash `M_UNKNOWN_POS` and no presence, as before |
 | `scripts/idlewaketest.py` | A waiting `/sync` or sliding sync is not woken by the device lists of people it shares no room with, and is woken at once by those of a room mate (#133) |
 | `scripts/ssaccountdatatest.py [ROUNDS]` | A change to global account data reaches the user's sliding sync, also when the connection is being answered for another reason at that moment |
 | `scripts/fedsendertest.py` | The federation sender: order, retries, what a failing destination costs the others |
