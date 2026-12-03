@@ -376,8 +376,26 @@ filter = "info,asaroton=debug,ruma_state_res=warn"
             command = ["sh", "-c", f'exec 3<&{fd}; LISTEN_FDS=1 LISTEN_PID=$$ exec "$0" "$@"', *command]
             keep = (fd,)
         self.proc = subprocess.Popen(command, stdout=out, stderr=subprocess.STDOUT, env={**os.environ, "NO_COLOR": "1"}, pass_fds=keep)
-        if not wait_for(self.up, 30, 0.2):
+        started = time.monotonic()
+        wait_for(lambda: self.proc.poll() is not None or self.up(), 30, 0.2)
+        if not self.up():
+            # Counted as a failure, so that run_lab keeps the work directory, and the end of the
+            # log printed, so that the reason is in the script's own output too.
+            failures.append("server did not start")
+            code = self.proc.poll()
+            state = "still running" if code is None else f"exited with {code}"
+            try:
+                with open(self.log, errors="replace") as f:
+                    tail = f.read().splitlines()[-40:]
+            except OSError:
+                tail = []
+            print(f"server did not start ({state} after {time.monotonic() - started:.1f} s); the end of {self.log}:")
+            for line in tail:
+                print("    " + line)
             raise SystemExit(f"server did not start, see {self.log}")
+        self.start_seconds = time.monotonic() - started
+        if self.start_seconds > 10:
+            print(f"note: the server took {self.start_seconds:.1f} s to start")
 
     def up(self):
         try:
