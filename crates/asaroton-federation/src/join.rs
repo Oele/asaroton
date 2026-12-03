@@ -274,6 +274,15 @@ impl Federation {
             .ok()
             .map(|p| format!("{} ({} from {})", p.event_id(), p.event_type(), p.sender()));
         match self.parse_and_verify(server, obj, rules).await {
+            // An event of another room has no place in this room's state (tracker #142).
+            Ok(pdu) if pdu.room_id() != room_id => {
+                tracing::warn!(
+                    %room_id, %server,
+                    event = described.as_deref().unwrap_or("unparseable"),
+                    "leaving out an event of the join response that is in another room"
+                );
+                None
+            }
             Ok(pdu) => Some(pdu),
             Err(e) => {
                 tracing::warn!(
@@ -387,7 +396,18 @@ impl Federation {
         let mut unchecked: HashSet<OwnedEventId> = HashSet::new();
         let mut accepted: Vec<OwnedEventId> = Vec::new();
         let mut batch: Vec<PersistEvent> = Vec::new();
+        // Auth events of another room never get into `all`; prev events are looked up here,
+        // at once for the whole response (tracker #142).
+        let foreign = self.foreign_links(room_id, &ordered).await?;
         for p in &ordered {
+            if let Some(other) = p.prev_events().iter().find(|e| foreign.contains(*e)) {
+                tracing::warn!(
+                    %room_id, event_id = %p.event_id(), prev_event = %other,
+                    "not storing an event of the join response: it names an event of another room"
+                );
+                unchecked.insert(p.event_id().to_owned());
+                continue;
+            }
             if let Some(lacking) = p
                 .auth_events()
                 .iter()

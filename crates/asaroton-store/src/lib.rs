@@ -368,6 +368,11 @@ pub trait EventStore: Send + Sync {
     /// Take an event off the list: it has been checked, or is given up on.
     async fn forget_awaiting_auth(&self, event_id: &EventId) -> Result<()>;
     async fn have_events(&self, event_ids: &[OwnedEventId]) -> Result<Vec<OwnedEventId>>;
+    /// The stored ones among the given events, each with its room.
+    async fn rooms_of_events(
+        &self,
+        event_ids: &[OwnedEventId],
+    ) -> Result<Vec<(OwnedEventId, OwnedRoomId)>>;
     /// Whether an accepted event in the room's timeline names this event as a prev event:
     /// then it is no tip of the room, however late it is accepted itself.
     async fn has_accepted_child(&self, event_id: &EventId) -> Result<bool>;

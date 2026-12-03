@@ -683,6 +683,21 @@ impl Federation {
             return Err(e);
         }
 
+        // An event whose prev or auth events are events of another room is refused, and not
+        // stored: stored, it would carry that room's state and history into this one (tracker
+        // #142). Events not stored yet are checked when they are fetched.
+        if let Some(other) = self
+            .foreign_links(&room_id, std::slice::from_ref(&pdu))
+            .await?
+            .into_iter()
+            .next()
+        {
+            tracing::info!(event_id = %pdu.event_id(), %other, %origin, "refusing an event that names an event of another room");
+            return Err(Error::Rejected(format!(
+                "the event names {other}, an event of another room"
+            )));
+        }
+
         // Oversized fields: rejected outright, before anything is fetched on its behalf.
         if let Err(e) = auth::check_size_limits(&pdu) {
             let reason = e.to_string();
@@ -1096,6 +1111,34 @@ impl Federation {
                 .insert(ev.pdu.event_id().to_owned(), ev.pdu);
         }
         Ok(())
+    }
+
+    /// The events of another room among the prev and auth events of `pdus`, as far as they
+    /// are stored: one query for them all.
+    pub(crate) async fn foreign_links(
+        &self,
+        room_id: &RoomId,
+        pdus: &[Pdu],
+    ) -> Result<HashSet<OwnedEventId>> {
+        let linked: Vec<OwnedEventId> = pdus
+            .iter()
+            .flat_map(|p| p.prev_events().iter().chain(p.auth_events()))
+            .cloned()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if linked.is_empty() {
+            return Ok(HashSet::new());
+        }
+        Ok(self
+            .services
+            .store
+            .rooms_of_events(&linked)
+            .await?
+            .into_iter()
+            .filter(|(_, room)| room != room_id)
+            .map(|(id, _)| id)
+            .collect())
     }
 
     /// The verdict on an event that is kept outside the timeline (an auth or state event
@@ -1576,6 +1619,8 @@ impl Federation {
         let mut groups: Vec<Option<StateGroupId>> = Vec::new();
         for prev_id in pdu.prev_events() {
             match self.services.store.get_event(prev_id).await? {
+                // Never another room's state (tracker #142; such events are no longer stored).
+                Some(prev) if prev.pdu.room_id() != pdu.room_id() => {}
                 Some(prev) if prev.state_group.is_some() => {
                     let g = prev.state_group;
                     let entries = self
@@ -1681,7 +1726,19 @@ impl Federation {
         // events are rejected is rejected too; one whose auth events are not to be had cannot
         // be checked and is left unstored (and so out of the state map below).
         fetched.sort_by_key(|p| u64::from(p.depth()));
+        let foreign = self.foreign_links(room_id, &fetched).await?;
         for p in fetched {
+            // An event of another room, or one that names events of another room, has no
+            // place in this room's state (tracker #142).
+            if p.room_id() != room_id
+                || p.prev_events()
+                    .iter()
+                    .chain(p.auth_events())
+                    .any(|e| foreign.contains(e))
+            {
+                tracing::info!(event_id = %p.event_id(), %origin, %room_id, "not storing a state event: it is in, or names events of, another room");
+                continue;
+            }
             let rejected = match self.outlier_is_rejected(&p, room_id, rules).await? {
                 Ok(rejected) => rejected,
                 Err(lacking) => {
@@ -1708,6 +1765,7 @@ impl Federation {
         let mut map = StateMap::new();
         for id in &resp.pdu_ids {
             if let Some(p) = self.cached_event(id)
+                && p.room_id() == room_id
                 && !p.rejected()
                 && let Some((ty, key)) = p.state_tuple()
             {

@@ -580,9 +580,30 @@ async fn state_and_auth_at(
         None => Vec::new(),
     };
     let state_ids: Vec<OwnedEventId> = entries.into_iter().map(|e| e.event_id).collect();
+    let state_ids = only_in_room(app, room_id, state_ids).await?;
     let mut chain = app.store.auth_chain(&state_ids).await?;
     chain.retain(|id| !state_ids.contains(id));
+    let chain = only_in_room(app, room_id, chain).await?;
     Ok((state_ids, chain))
+}
+
+/// The given events that are events of the room. What is served for a room never holds
+/// another room's events, whatever links the store holds (tracker #142: events linked into
+/// other rooms carried their state, history and auth chains out).
+async fn only_in_room(
+    app: &AppState,
+    room_id: &ruma::RoomId,
+    ids: Vec<OwnedEventId>,
+) -> Result<Vec<OwnedEventId>> {
+    let in_room: std::collections::HashSet<OwnedEventId> = app
+        .store
+        .rooms_of_events(&ids)
+        .await?
+        .into_iter()
+        .filter(|(_, room)| room == room_id)
+        .map(|(id, _)| id)
+        .collect();
+    Ok(ids.into_iter().filter(|id| in_room.contains(id)).collect())
 }
 
 pub async fn state(
@@ -703,6 +724,7 @@ pub async fn event_auth(
     {
         chain_ids.push(create_id);
     }
+    let chain_ids = only_in_room(&app, &req.body.room_id, chain_ids).await?;
     let chain = app.store.get_events(&chain_ids).await?;
     asaroton_federation::warn_if_chain_incomplete(
         &req.body.room_id,

@@ -34,6 +34,11 @@ pub enum Error {
     /// A uniqueness constraint was violated (user exists, alias taken, ...).
     #[error("already exists: {0}")]
     AlreadyExists(&'static str),
+
+    /// A write that would break what the stored data holds to, such as an event linked to
+    /// events of another room.
+    #[error("refused: {0}")]
+    Refused(String),
 }
 
 impl Error {

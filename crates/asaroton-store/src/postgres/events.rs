@@ -137,6 +137,30 @@ async fn persist_one(
         return Ok(existing);
     }
 
+    // An event's prev and auth events are in its own room. One linked to events of another
+    // room would carry that room's state and history into this one: what is served for it
+    // (its state, its auth chain, backfill from it) would come from the other room (tracker
+    // #142). The pipeline refuses such events before they get here; this is the last stop.
+    let linked: Vec<&str> = pdu
+        .prev_events()
+        .iter()
+        .chain(pdu.auth_events())
+        .map(|id| id.as_str())
+        .collect();
+    if let Some(other) = sqlx::query_scalar::<_, String>(
+        "SELECT event_id FROM events WHERE event_id = ANY($1) AND room_id <> $2 LIMIT 1",
+    )
+    .bind(&linked)
+    .bind(room_id.as_str())
+    .fetch_optional(&mut *conn)
+    .await?
+    {
+        return Err(Error::Refused(format!(
+            "{} names {other}, an event of another room",
+            pdu.event_id()
+        )));
+    }
+
     let state_group = resolve_state_group(&mut *conn, room_id, &ev.state).await?;
     let outlier = matches!(ev.state, EventState::Outlier);
     let seq = if ev.backfilled {
@@ -1016,6 +1040,26 @@ impl EventStore for PostgresStore {
         Ok(())
     }
 
+    async fn rooms_of_events(
+        &self,
+        event_ids: &[OwnedEventId],
+    ) -> Result<Vec<(OwnedEventId, OwnedRoomId)>> {
+        let rows = sqlx::query("SELECT event_id, room_id FROM events WHERE event_id = ANY($1)")
+            .bind(strings(event_ids))
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter()
+            .map(|r| {
+                let event_id: String = r.get("event_id");
+                let room_id: String = r.get("room_id");
+                Ok((
+                    OwnedEventId::try_from(event_id).map_err(|e| Error::Corrupt(e.to_string()))?,
+                    OwnedRoomId::try_from(room_id).map_err(|e| Error::Corrupt(e.to_string()))?,
+                ))
+            })
+            .collect()
+    }
+
     async fn have_events(&self, event_ids: &[OwnedEventId]) -> Result<Vec<OwnedEventId>> {
         let rows = sqlx::query("SELECT event_id FROM events WHERE event_id = ANY($1)")
             .bind(strings(event_ids))
@@ -1687,7 +1731,7 @@ impl EventStore for PostgresStore {
              )
              SELECT {EVENT_COLUMNS} FROM (SELECT event_id, MIN(dist) AS dist FROM walk GROUP BY event_id) w
              JOIN events e ON e.event_id = w.event_id JOIN rooms r ON r.room_id = e.room_id
-             WHERE NOT e.outlier
+             WHERE NOT e.outlier AND e.room_id = $2
              ORDER BY w.dist ASC, COALESCE(e.topo, e.depth) DESC, e.stream_ordering DESC LIMIT $3"
         )))
         .bind(strings(latest))
