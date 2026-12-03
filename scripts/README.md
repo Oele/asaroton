@@ -30,6 +30,7 @@ They need `cargo build`, the development database role from `.env.example`, and 
 | `scripts/syncwaketest.py [URL]` | A waiting sync wakes for an invitation or a room created on another device |
 | `scripts/ssleaveracetest.py [URL] [TRIALS]` | A leave or ban that commits while a sliding sync answer is built still reaches the client as the user's own membership in `required_state` (#104); kicked and banned rooms stay in the lists (MSC4186); a self-left room does not |
 | `scripts/ssresubscribetest.py [URL]` | A room subscribed again after a `limited` list answer gets its latest events at once, as an expanded timeline (#103); without a gap nothing old is sent again |
+| `scripts/joinhistorytest.py` | After joining a room over federation whose newest event was a state event, the joiner still pages back through the history before the join (two asaroton servers) |
 | `scripts/keyformtest.py` | Uploaded keys have the spec's form and a sensible size: malformed or oversized device keys, more than 200 one-time keys in one upload, or one over 4 KiB are refused; a real set is taken and served |
 | `scripts/pushrulelimittest.py` | Push rules are limited (pattern 256 bytes, 20 conditions, 50 keyword rules, 1,000 rules, 4 KiB a rule, 512 KiB in all), and a keyword rule from before the limits that makes ruma's regex builder panic does not stop the push worker or the user's sync |
 | `scripts/remotereceipttest.py` | Read receipts from another server count only for users in the room, and not for events of another room |

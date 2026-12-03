@@ -1599,10 +1599,24 @@ impl EventStore for PostgresStore {
     }
 
     async fn backfill_points(&self, room_id: &RoomId, limit: usize) -> Result<Vec<OwnedEventId>> {
+        // Two kinds of gap: a prev event of the timeline that we lack, and one that we hold
+        // only as an outlier, part of the room's state from a join. The second is the usual
+        // case right after joining a room whose newest event was a state event; without it
+        // the joiner got no history at all (tracker #155). Backfill from there turns the
+        // outliers into history. Outliers are state events: the partial index on them finds
+        // a room's few without going through its timeline.
         let rows = sqlx::query(
-            "SELECT m.event_id FROM missing_events m JOIN events e ON e.event_id = m.referenced_by
-             WHERE m.room_id = $1 AND NOT e.outlier AND NOT e.rejected
-             GROUP BY m.event_id ORDER BY MIN(e.stream_ordering) LIMIT $2",
+            "SELECT event_id FROM (
+                SELECT m.event_id, e.stream_ordering FROM missing_events m
+                JOIN events e ON e.event_id = m.referenced_by
+                WHERE m.room_id = $1 AND NOT e.outlier AND NOT e.rejected
+                UNION ALL
+                SELECT o.event_id, e.stream_ordering FROM events o
+                JOIN event_edges ed ON ed.prev_event_id = o.event_id
+                JOIN events e ON e.event_id = ed.event_id
+                WHERE o.room_id = $1 AND o.state_key IS NOT NULL AND o.outlier
+                  AND NOT e.outlier AND NOT e.rejected
+             ) gaps GROUP BY event_id ORDER BY MIN(stream_ordering) LIMIT $2",
         )
         .bind(room_id.as_str())
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
