@@ -196,7 +196,21 @@ fn service_config(
         server_name: config.server_name.clone(),
         default_room_version: config.rooms.default_version.clone(),
         registration_enabled: config.registration.enabled,
-        registration_shared_secret: config.registration.shared_secret.clone(),
+        // An empty key would make every HMAC something anyone can compute: anyone could
+        // register admins (tracker #153). It switches the shared-secret registration off.
+        registration_shared_secret: config
+            .registration
+            .shared_secret
+            .clone()
+            .filter(|secret| {
+                let usable = !secret.trim().is_empty();
+                if !usable {
+                    tracing::error!(
+                        "registration.shared_secret is empty: registration with the shared secret is off"
+                    );
+                }
+                usable
+            }),
         registration_requires_token: config.registration.require_token,
         allow_guests: config.registration.allow_guests,
         federation_disabled: config.federation.disabled,
@@ -246,7 +260,17 @@ fn service_config(
                 ),
                 api_url: lk.api_url(),
                 api_key: lk.api_key.clone(),
-                api_secret: lk.api_secret.clone(),
+                // An empty secret would let anyone make tokens for the SFU (tracker #153). A
+                // random one for this run keeps the embedded SFU working; an SFU of its own
+                // needs the real one.
+                api_secret: if lk.api_secret.trim().is_empty() {
+                    tracing::error!(
+                        "rtc.livekit.api_secret is empty: using a random secret for this run"
+                    );
+                    random_secret()
+                } else {
+                    lk.api_secret.clone()
+                },
                 remote_can_publish: lk.remote_can_publish,
                 advertised_turn_port: lk.advertised_turn_port(),
             }),
@@ -867,6 +891,16 @@ fn parse_registration(text: &str) -> anyhow::Result<asaroton_service::appservice
     Ok(serde_saphyr::from_str(text)?)
 }
 
+/// 32 random alphanumeric characters, from the thread's cryptographic generator.
+fn random_secret() -> String {
+    use rand::{Rng, distr::Alphanumeric};
+    rand::rng()
+        .sample_iter(&Alphanumeric)
+        .take(32)
+        .map(char::from)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -935,6 +969,24 @@ protocols:
         );
         assert_eq!(reg.namespaces.aliases.len(), 1);
         assert!(reg.namespaces.rooms.is_empty());
+    }
+
+    #[test]
+    fn empty_secrets_are_not_used() {
+        // Tracker #153: an empty HMAC key would let anyone register admins, an empty SFU
+        // secret anyone make tokens.
+        let config: Config = toml::from_str(
+            "server_name = \"example.org\"\ndatabase_url = \"postgres://x/y\"\n\
+             [registration]\nshared_secret = \" \"\n\
+             [rtc.livekit]\nin_process = true\napi_key = \"key\"\napi_secret = \"\"\n",
+        )
+        .unwrap();
+        let built = service_config(&config, LegacyMedia::Off).unwrap();
+        assert!(built.registration_shared_secret.is_none());
+        let secret = &built.rtc.as_ref().unwrap().api_secret;
+        assert_eq!(secret.len(), 32);
+        let other = service_config(&config, LegacyMedia::Off).unwrap();
+        assert_ne!(secret, &other.rtc.unwrap().api_secret);
     }
 
     #[test]
