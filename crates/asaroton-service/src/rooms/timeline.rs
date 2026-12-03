@@ -270,16 +270,45 @@ impl Services {
             ));
         }
         // World-readable rooms.
+        Ok(self.history_visibility(room_id).await?.as_deref() == Some("world_readable"))
+    }
+
+    /// The room's current `history_visibility`, if it has one.
+    async fn history_visibility(&self, room_id: &RoomId) -> Result<Option<String>> {
         let ctx = self.room_context(room_id).await?;
-        let hv = ctx
+        Ok(ctx
             .get(StateEventType::RoomHistoryVisibility, "")
             .and_then(|p| serde_json::from_str::<Value>(p.content().get()).ok())
             .and_then(|v| {
                 v.get("history_visibility")
                     .and_then(|h| h.as_str())
                     .map(str::to_owned)
-            });
-        Ok(hv.as_deref() == Some("world_readable"))
+            }))
+    }
+
+    /// May `user` read the room's state (`/state`, `/members`)? As `can_read_room`, except that
+    /// someone who is only invited reads it only where the room's history is visible to the
+    /// invited: `invited` or `world_readable`, as for its events. Before, an invitation was
+    /// enough to read the member list and every state event of any room (tracker #153).
+    async fn require_state_readable(&self, room_id: &RoomId, user: &UserId) -> Result<()> {
+        if !self.can_read_room(room_id, user).await? {
+            return Err(Error::forbidden("You are not allowed to read this room."));
+        }
+        if self
+            .store
+            .get_membership(room_id, user)
+            .await?
+            .is_some_and(|m| m.membership == MembershipState::Invite)
+            && !matches!(
+                self.history_visibility(room_id).await?.as_deref(),
+                Some("invited" | "world_readable")
+            )
+        {
+            return Err(Error::forbidden(
+                "You are invited to this room; its state is yours to read once you join.",
+            ));
+        }
+        Ok(())
     }
 
     /// `/messages`: paginate the room timeline. `keep` is the client's event filter; history
@@ -457,9 +486,7 @@ impl Services {
 
     /// Current state of a room as stored events (visibility checked).
     pub async fn room_state(&self, room_id: &RoomId, user: &UserId) -> Result<Vec<StoredEvent>> {
-        if !self.can_read_room(room_id, user).await? {
-            return Err(Error::forbidden("You are not allowed to read this room."));
-        }
+        self.require_state_readable(room_id, user).await?;
         // Users who left see the state as of their departure.
         if let Some(m) = self.store.get_membership(room_id, user).await?
             && matches!(m.membership, MembershipState::Leave | MembershipState::Ban)
@@ -863,9 +890,7 @@ impl Services {
         user: &UserId,
         at: StreamToken,
     ) -> Result<Vec<StoredEvent>> {
-        if !self.can_read_room(room_id, user).await? {
-            return Err(Error::forbidden("You are not allowed to read this room."));
-        }
+        self.require_state_readable(room_id, user).await?;
         let mut bound = at.0;
         if let Some(m) = self.store.get_membership(room_id, user).await?
             && m.membership != MembershipState::Join
