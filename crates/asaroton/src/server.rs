@@ -610,7 +610,7 @@ fn save_sliding_sync(services: &Services, data_dir: &std::path::Path) {
             "saved the sliding sync connections for the next start"
         ),
         Err(e) => {
-            tracing::warn!(error = %e, "could not save the sliding sync connections; their clients will start over")
+            tracing::warn!(error = %e, "could not save the sliding sync connections; their clients will start over");
         }
     }
 }
@@ -639,7 +639,7 @@ async fn restore_sliding_sync(services: &Services, data_dir: &std::path::Path) {
             "took back the sliding sync connections of the previous process"
         ),
         Err(e) => {
-            tracing::warn!(error = %e, "not taking back the saved sliding sync connections; their clients start over")
+            tracing::warn!(error = %e, "not taking back the saved sliding sync connections; their clients start over");
         }
     }
 }
