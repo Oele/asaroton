@@ -77,6 +77,9 @@ class Peer:
     def __init__(self, label):
         self.label = label
         self.key = SigningKey.generate()
+        # The server its requests are signed for: the lab's homeserver, unless a test with
+        # homeservers of other names sets it.
+        self.destination = SERVER_NAME
         self.script = collections.deque()
         self.received = []
         self.lock = threading.Lock()
@@ -254,10 +257,10 @@ class Peer:
     # -- acting as a server towards the homeserver under test
 
     def fed(self, hs_fed, method, uri, content=None):
-        signed = {"method": method, "uri": uri, "origin": self.name, "destination": SERVER_NAME}
+        signed = {"method": method, "uri": uri, "origin": self.name, "destination": self.destination}
         if content is not None:
             signed["content"] = content
-        auth = f'X-Matrix origin="{self.name}",destination="{SERVER_NAME}",key="ed25519:k1",sig="{self.sign(signed)}"'
+        auth = f'X-Matrix origin="{self.name}",destination="{self.destination}",key="ed25519:k1",sig="{self.sign(signed)}"'
         data = None if content is None else canonical(content)
         r = urllib.request.Request(hs_fed + uri, data=data, method=method)
         r.add_header("Authorization", auth)
