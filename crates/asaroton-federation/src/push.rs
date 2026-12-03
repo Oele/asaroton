@@ -135,6 +135,46 @@ struct Pushing {
     services: Arc<Services>,
     outbound: Outbound,
     queues: Arc<PerKeyQueues<PusherKey, PushJob>>,
+    claims: Arc<Claims>,
+}
+
+/// The events of catch-up ranges that the live worker or the catch-up has taken on: whichever
+/// comes to an event first pushes it. A notification still in the channel when its event was
+/// handed to a catch-up is then pushed live, not after every older event of the range: the
+/// lag is often noticed after the newest events were written (tracker #157).
+#[derive(Default)]
+struct Claims {
+    taken: std::sync::Mutex<HashSet<i64>>,
+    /// Every position at or below this was dealt with by a finished catch-up.
+    done_to: std::sync::atomic::AtomicI64,
+}
+
+impl Claims {
+    /// Take the event at `at` on; false when the other side has it, or had it.
+    fn take(&self, at: i64) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        if at <= self.done_to.load(SeqCst) {
+            return false;
+        }
+        let taken = self
+            .taken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(at);
+        // A claim let go by a finished catch-up is free again: `done_to` is raised before
+        // claims are let go, so it tells.
+        taken && at > self.done_to.load(SeqCst)
+    }
+
+    /// A catch-up up to `upto` is over: its claims are let go.
+    fn done(&self, upto: i64) {
+        self.done_to
+            .fetch_max(upto, std::sync::atomic::Ordering::SeqCst);
+        self.taken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|&at| at > upto);
+    }
 }
 
 impl Pushing {
@@ -173,6 +213,7 @@ struct Live {
     services: Arc<Services>,
     with_pushers: WithPushers,
     catch_up: mpsc::UnboundedSender<CatchUp>,
+    claims: Arc<Claims>,
     /// Every event at or below this position has been handled, live or by a catch-up.
     floor: i64,
     /// The positions above `floor` handled live. Events are written in parallel, so their
@@ -202,7 +243,12 @@ impl Live {
                         continue;
                     };
                     let at = *stream_ordering;
-                    if at <= self.caught_up_to || !self.seen.insert(at) {
+                    if at <= self.caught_up_to {
+                        // Handed to a catch-up: pushed here unless the catch-up got to it.
+                        if !self.claims.take(at) {
+                            continue;
+                        }
+                    } else if !self.seen.insert(at) {
                         continue;
                     }
                     while self.seen.len() > SEEN_WINDOW {
@@ -256,6 +302,7 @@ async fn worker(services: Arc<Services>, outbound: Outbound) {
         services: Arc::clone(&services),
         outbound,
         queues: Arc::new(PerKeyQueues::new(MOST_QUEUED_PER_PUSHER)),
+        claims: Arc::default(),
     };
     let (catch_up, catch_ups) = mpsc::unbounded_channel();
     tokio::spawn(catch_up_worker(pushing.clone(), catch_ups));
@@ -277,6 +324,7 @@ async fn worker(services: Arc<Services>, outbound: Outbound) {
         floor,
         seen: BTreeSet::new(),
         caught_up_to: 0,
+        claims: Arc::clone(&pushing.claims),
     };
     // Several events at a time, their notifications queued in the order of the events.
     futures::stream::unfold(live, |mut live| async move {
@@ -314,6 +362,7 @@ async fn catch_up_worker(pushing: Pushing, mut jobs: mpsc::UnboundedReceiver<Cat
     while let Some(job) = jobs.recv().await {
         with_pushers.refresh(&pushing.services).await;
         catch_up(&pushing, &job, &with_pushers.users).await;
+        pushing.claims.done(job.upto);
     }
 }
 
@@ -343,6 +392,7 @@ async fn catch_up(pushing: &Pushing, job: &CatchUp, with_pushers: &Arc<HashSet<O
         let todo = batch.into_iter().filter(|ev| {
             !job.skip.contains(&ev.stream_ordering)
                 && (!ev.outlier || invitee_of(&ev.pdu).is_some())
+                && pushing.claims.take(ev.stream_ordering)
         });
         futures::stream::iter(todo)
             .map(|ev| async move {
@@ -628,7 +678,25 @@ async fn bounded_answer(mut resp: reqwest::Response) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::PerKeyQueues;
+    use super::{Claims, PerKeyQueues};
+
+    #[test]
+    fn an_event_of_a_catch_up_is_pushed_once() {
+        let claims = Claims::default();
+        // The live worker comes first to the newest event of a range...
+        assert!(claims.take(160));
+        // ...so the catch-up passes over it, and takes the others.
+        assert!(!claims.take(160));
+        assert!(claims.take(150));
+        assert!(!claims.take(150));
+        // When the catch-up is over, a late notification of its range is passed over,
+        // whether claimed or not.
+        claims.done(160);
+        assert!(!claims.take(150));
+        assert!(!claims.take(155));
+        // The next range is free.
+        assert!(claims.take(161));
+    }
 
     #[test]
     fn a_queue_per_key_drained_in_order_by_one_task() {
