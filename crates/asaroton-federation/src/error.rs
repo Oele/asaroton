@@ -111,7 +111,11 @@ impl From<Error> for asaroton_service::Error {
                             (kind, format!("{server}: {msg}"))
                         },
                     );
-                let status = if status.is_client_error() {
+                // A 401 here would tell the client that its own access token is no good, and
+                // clients log out on it (tracker #153, after Synapse's GHSA-95fh): what another
+                // server thinks of this server's request is a gateway failure.
+                let status = if status.is_client_error() && status != http::StatusCode::UNAUTHORIZED
+                {
                     status
                 } else {
                     http::StatusCode::BAD_GATEWAY
@@ -162,6 +166,40 @@ mod tests {
     use ruma::server_name;
 
     use super::Error;
+
+    #[test]
+    fn a_remote_401_is_no_logout() {
+        let remote = |status: http::StatusCode, errcode: &str| -> asaroton_service::Error {
+            Error::RemoteError {
+                server: server_name!("remote.example").to_owned(),
+                status,
+                body: format!(r#"{{"errcode":"{errcode}","error":"no"}}"#),
+            }
+            .into()
+        };
+        for errcode in [
+            "M_UNKNOWN_TOKEN",
+            "M_MISSING_TOKEN",
+            "M_FORBIDDEN",
+            "ORG_EXAMPLE",
+        ] {
+            let e = remote(http::StatusCode::UNAUTHORIZED, errcode);
+            assert!(
+                matches!(
+                    e,
+                    asaroton_service::Error::Matrix { status, .. }
+                        | asaroton_service::Error::Custom { status, .. }
+                        if status == http::StatusCode::BAD_GATEWAY
+                ),
+                "{errcode}: {e:?}"
+            );
+        }
+        let e = remote(http::StatusCode::FORBIDDEN, "M_FORBIDDEN");
+        assert!(
+            matches!(e, asaroton_service::Error::Matrix { status, .. } if status == http::StatusCode::FORBIDDEN),
+            "{e:?}"
+        );
+    }
 
     #[test]
     fn local_errors_are_this_servers_failures() {
