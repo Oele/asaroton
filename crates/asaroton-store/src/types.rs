@@ -498,6 +498,9 @@ pub struct DestinationState {
     pub retry_last_ts: Option<Ts>,
     pub retry_interval_ms: i64,
     pub last_successful_ts: Option<Ts>,
+    /// What the last failed transaction failed with, as the sender compares it (the error
+    /// without the transaction ID); `None` once one goes through.
+    pub last_failure: Option<String>,
 }
 
 /// Cached server discovery result.

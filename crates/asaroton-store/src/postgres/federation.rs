@@ -183,7 +183,7 @@ impl FederationStore for PostgresStore {
 
     async fn destination_state(&self, destination: &ServerName) -> Result<DestinationState> {
         let row = sqlx::query(
-            "SELECT failure_ts, retry_last_ts, retry_interval_ms, last_successful_ts FROM federation_destinations WHERE destination = $1",
+            "SELECT failure_ts, retry_last_ts, retry_interval_ms, last_successful_ts, last_failure FROM federation_destinations WHERE destination = $1",
         )
         .bind(destination.as_str())
         .fetch_optional(&self.pool)
@@ -194,6 +194,7 @@ impl FederationStore for PostgresStore {
                 retry_last_ts: r.get("retry_last_ts"),
                 retry_interval_ms: r.get("retry_interval_ms"),
                 last_successful_ts: r.get("last_successful_ts"),
+                last_failure: r.get("last_failure"),
             })
             .unwrap_or_default())
     }
@@ -204,16 +205,18 @@ impl FederationStore for PostgresStore {
         state: &DestinationState,
     ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO federation_destinations (destination, failure_ts, retry_last_ts, retry_interval_ms, last_successful_ts)
-             VALUES ($1, $2, $3, $4, $5)
+            "INSERT INTO federation_destinations (destination, failure_ts, retry_last_ts, retry_interval_ms, last_successful_ts, last_failure)
+             VALUES ($1, $2, $3, $4, $5, $6)
              ON CONFLICT (destination) DO UPDATE SET failure_ts = EXCLUDED.failure_ts, retry_last_ts = EXCLUDED.retry_last_ts,
-                retry_interval_ms = EXCLUDED.retry_interval_ms, last_successful_ts = EXCLUDED.last_successful_ts",
+                retry_interval_ms = EXCLUDED.retry_interval_ms, last_successful_ts = EXCLUDED.last_successful_ts,
+                last_failure = EXCLUDED.last_failure",
         )
         .bind(destination.as_str())
         .bind(state.failure_ts)
         .bind(state.retry_last_ts)
         .bind(state.retry_interval_ms)
         .bind(state.last_successful_ts)
+        .bind(state.last_failure.as_deref())
         .execute(&self.pool)
         .await?;
         Ok(())

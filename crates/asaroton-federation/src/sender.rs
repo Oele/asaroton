@@ -483,14 +483,25 @@ fn requested_delay(reply: &TransactionReply) -> Option<Duration> {
     })
 }
 
+/// How much of a failure's error is kept to compare with the next (an error page can be long).
+const FAILURE_KIND_MAX: usize = 1000;
+
 /// A failure's error without what differs between transactions (the transaction ID in the
-/// URL), so that the same trouble reads the same each time.
+/// URL), so that the same trouble reads the same each time; at most [`FAILURE_KIND_MAX`] bytes.
 fn failure_kind(error: &str, txn_id: &str) -> String {
-    if txn_id.is_empty() {
+    let mut kind = if txn_id.is_empty() {
         error.to_owned()
     } else {
         error.replace(txn_id, "…")
+    };
+    if kind.len() > FAILURE_KIND_MAX {
+        let mut end = FAILURE_KIND_MAX;
+        while !kind.is_char_boundary(end) {
+            end -= 1;
+        }
+        kind.truncate(end);
     }
+    kind
 }
 
 /// Whether a failed transaction is worth a warning. A destination that stays down would
@@ -498,6 +509,8 @@ fn failure_kind(error: &str, txn_id: &str) -> String {
 /// such repeats, hiding the rest), so the warnings are: the first failure, the backoff
 /// reaching its maximum, a different error than the last, and dropped items. The repeats in
 /// between are logged at debug level, and a destination that answers again says so at info.
+/// The last failure is kept with the destination's state, so a restart does not make every
+/// destination that is still down news again.
 fn failure_is_news(
     discard: bool,
     state: &DestinationState,
@@ -509,7 +522,6 @@ fn failure_is_news(
     let reached_max = next >= MAX_RETRY
         && u64::try_from(state.retry_interval_ms)
             .is_ok_and(|ms| Duration::from_millis(ms) < MAX_RETRY);
-    // `None` after a restart: one warning per destination that is still down.
     let changed = last != Some(kind);
     discard || first || reached_max || changed
 }
@@ -613,8 +625,6 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
     // backoff.
     let mut asked_until: Option<Ts> = None;
     let mut contact_reset: Option<Instant> = None;
-    // The last failure as logged (see `failure_is_news`).
-    let mut last_failure: Option<String> = None;
     loop {
         let state = store
             .destination_state(&destination)
@@ -736,7 +746,6 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                 }
                 let _ = store.delete_outbox_items(&batch.ids).await;
                 asked_until = None;
-                last_failure = None;
                 let _ = store
                     .set_destination_state(
                         &destination,
@@ -745,6 +754,7 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                             retry_last_ts: None,
                             retry_interval_ms: 0,
                             last_successful_ts: Some(now_ts()),
+                            last_failure: None,
                         },
                     )
                     .await;
@@ -761,12 +771,11 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                 let action = if discard { "discard" } else { "retry" };
                 let error = problem.as_deref().unwrap_or_default();
                 let kind = failure_kind(error, txn_id.as_str());
-                if failure_is_news(discard, &state, next, last_failure.as_deref(), &kind) {
+                if failure_is_news(discard, &state, next, state.last_failure.as_deref(), &kind) {
                     tracing::warn!(%destination, error, retry_in = ?next, action, pdu_count, edu_count, %txn_id, "transaction failed");
                 } else {
                     tracing::debug!(%destination, error, retry_in = ?next, action, pdu_count, edu_count, %txn_id, "transaction failed");
                 }
-                last_failure = Some(kind);
                 if discard {
                     let _ = store.delete_outbox_items(&batch.ids).await;
                 } else {
@@ -783,6 +792,7 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                             retry_last_ts: Some(now),
                             retry_interval_ms: i64::try_from(next.as_millis()).unwrap_or(i64::MAX),
                             last_successful_ts: state.last_successful_ts,
+                            last_failure: Some(kind),
                         },
                     )
                     .await;
@@ -873,6 +883,7 @@ mod tests {
             retry_last_ts: Some(10_000),
             retry_interval_ms: 4_000,
             last_successful_ts: None,
+            last_failure: None,
         };
         assert_eq!(backoff_left(&failing, 11_000), Some(Duration::from_secs(3)));
         assert_eq!(backoff_left(&failing, 14_000), None);
@@ -887,6 +898,7 @@ mod tests {
             retry_last_ts: Some(10_000),
             retry_interval_ms: 3_600_000,
             last_successful_ts: None,
+            last_failure: None,
         };
         assert!(!contacted_since_failure(None, &failing));
         assert!(!contacted_since_failure(Some(9_999), &failing));
@@ -905,6 +917,7 @@ mod tests {
             retry_last_ts: Some(1),
             retry_interval_ms: interval_ms,
             last_successful_ts: None,
+            last_failure: None,
         };
         let refused = "connection refused";
         // The first failure.
@@ -968,6 +981,18 @@ mod tests {
         let one = "error sending request for url (https://x.test/_matrix/federation/v1/send/aaa111): refused";
         let two = "error sending request for url (https://x.test/_matrix/federation/v1/send/bbb222): refused";
         assert_eq!(failure_kind(one, "aaa111"), failure_kind(two, "bbb222"));
+    }
+
+    #[test]
+    fn a_long_error_is_kept_in_part_and_cut_between_characters() {
+        // An error page of a proxy: kept to compare, but not whole.
+        let page = format!("answered 502 Bad Gateway: {}", "é".repeat(FAILURE_KIND_MAX));
+        let kind = failure_kind(&page, "");
+        assert!(kind.len() <= FAILURE_KIND_MAX && kind.len() > FAILURE_KIND_MAX - 2);
+        assert!(page.starts_with(&kind));
+        // The same page again is the same kind, so not news.
+        assert_eq!(failure_kind(&page, ""), kind);
+        assert_eq!(failure_kind("short", ""), "short");
     }
 
     #[test]

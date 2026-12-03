@@ -1216,6 +1216,7 @@ async fn prunes_federation_tables(pool: PgPool) {
                     retry_last_ts: Some(now),
                     retry_interval_ms: 3_600_000,
                     last_successful_ts: None,
+                    last_failure: None,
                 },
             )
             .await

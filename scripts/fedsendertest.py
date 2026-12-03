@@ -13,7 +13,8 @@ servers, and checks what those servers receive:
     events and to-device messages go out at once;
   * passing the ceiling is logged as an error;
   * only news about a failing destination is a warning (the first failure, the backoff reaching
-    its maximum, another error); repeats are debug, answering again is info.
+    its maximum, another error); repeats are debug, answering again is info, and a restart
+    does not make the same failure news again.
 
 Needs what scripts/fedlab.py needs. Takes about a minute.
 
@@ -164,15 +165,19 @@ def run(hs, peers):
     check(got == [["queued-1"], ["queued-1"], ["queued-2"]], f"a retry is not changed by what was queued meanwhile ({got})")
     same_transaction(r[:2], "queued meanwhile")
 
-    # ---- a restart between attempts keeps the transaction ID
-    p["restart"].script += [(503, {"errcode": "M_UNKNOWN", "error": "mock"})]
+    # ---- a restart between attempts keeps the transaction ID, and does not make the same
+    # failure news again
+    p["restart"].script += [(503, {"errcode": "M_UNKNOWN", "error": "mock"})] * 2
     hs.to_device(token, p["restart"], "restart-1")
     wait_for(lambda: p["restart"].count() >= 1, 5)
     hs.stop()
     hs.start()
-    wait_for(lambda: p["restart"].count() >= 2, 10)
+    wait_for(lambda: p["restart"].count() >= 3, 15)
     r = p["restart"].requests()
-    check(len(r) == 2 and r[0]["txn"] == r[1]["txn"] and markers(r[1]) == ["restart-1"], f"restart: the retry after a restart carries the same transaction ID ({len(r)} requests)")
+    check(len(r) == 3 and len({x["txn"] for x in r}) == 1 and markers(r[2]) == ["restart-1"], f"restart: the retries after a restart carry the same transaction ID ({len(r)} requests)")
+    lines = hs.log_lines(f"transaction failed destination={p['restart'].name}")
+    levels = [next((lv for lv in ("WARN", "DEBUG") if f" {lv} " in line), "?") for line in lines]
+    check(levels == ["WARN", "DEBUG"], f"restart: the same failure after a restart is not a second warning ({levels})")
     time.sleep(1)
 
     # ---- pacing, with a mock server that is a member of a room
