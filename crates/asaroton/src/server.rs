@@ -391,7 +391,10 @@ pub async fn show_key(config: Config) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn serve(config: Config) -> anyhow::Result<()> {
+pub async fn serve(
+    config: Config,
+    mut from_systemd: Vec<std::net::TcpListener>,
+) -> anyhow::Result<()> {
     // Several dependencies enable both rustls backends; pick one explicitly or TLS panics.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     std::fs::create_dir_all(&config.data_dir)
@@ -481,20 +484,27 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     let mut tasks = tokio::task::JoinSet::new();
     let handle = axum_server::Handle::new();
     if config.listeners.client.enabled {
+        let socket = take_socket(&mut from_systemd, config.listeners.client.bind);
         tasks.spawn(listen(
             config.listeners.client.clone(),
+            socket,
             app.clone(),
             "client",
             handle.clone(),
         ));
     }
     if config.listeners.federation.enabled && !config.federation.disabled {
+        let socket = take_socket(&mut from_systemd, config.listeners.federation.bind);
         tasks.spawn(listen(
             config.listeners.federation.clone(),
+            socket,
             app,
             "federation",
             handle.clone(),
         ));
+    }
+    for socket in &from_systemd {
+        tracing::warn!(address = ?socket.local_addr().ok(), "a socket from systemd matches no listener's `bind` in the config; not used");
     }
 
     tokio::select! {
@@ -701,13 +711,97 @@ fn reannounce_signed_devices_once(services: Arc<Services>, data_dir: &std::path:
     });
 }
 
+/// The listening sockets systemd handed over: those the previous process of the service left
+/// in systemd's file descriptor store (see [`keep_in_systemd`]), or those of a socket unit.
+/// systemd keeps them open while the service restarts, so a request made in between waits a
+/// few seconds in the queue instead of being refused (a 502 from the proxy in front). None
+/// without either. Call before any other thread runs: it removes `LISTEN_FDS` and
+/// `LISTEN_PID` from the environment.
+pub fn sockets_from_systemd() -> Vec<std::net::TcpListener> {
+    let mut fds = listenfd::ListenFd::from_env();
+    (0..fds.len())
+        .filter_map(|i| match fds.take_tcp_listener(i) {
+            Ok(socket) => socket,
+            Err(e) => {
+                tracing::warn!(error = %e, index = i, "a socket from systemd is not a TCP listener; not used");
+                None
+            }
+        })
+        .collect()
+}
+
+/// The socket from systemd listening at `bind`, if there is one. A listener without one binds
+/// its address itself, as without socket activation (and fails, loudly, if systemd holds that
+/// address on a socket that does not match, such as `[::]` for `0.0.0.0`).
+fn take_socket(
+    sockets: &mut Vec<std::net::TcpListener>,
+    bind: std::net::SocketAddr,
+) -> Option<std::net::TcpListener> {
+    let i = sockets
+        .iter()
+        .position(|s| s.local_addr().is_ok_and(|a| a == bind))?;
+    Some(sockets.swap_remove(i))
+}
+
+/// Binds `addr` as axum-server would (address reuse, a queue of 1024), but as a socket of
+/// our own, so that systemd can be given a copy.
+fn bind(addr: std::net::SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    let socket = if addr.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr)?;
+    socket.listen(1024)?.into_std()
+}
+
+/// Hands a copy of a listening socket to systemd to keep while the service restarts, when the
+/// unit allows it (`NotifyAccess=main`, `FileDescriptorStoreMax=`, and
+/// `FileDescriptorStorePreserve=restart` so that a restart keeps it while a stop lets it go).
+/// The next process gets it back through [`sockets_from_systemd`]. Without a notify socket
+/// (not under systemd, or a unit without these) this does nothing.
+fn keep_in_systemd(socket: &std::net::TcpListener, name: &str) {
+    use std::os::fd::AsFd as _;
+    if std::env::var_os("NOTIFY_SOCKET").is_none() {
+        return;
+    }
+    let state = [
+        sd_notify::NotifyState::FdStore,
+        sd_notify::NotifyState::FdName(name),
+    ];
+    match sd_notify::notify_with_fds(&state, &[socket.as_fd()]) {
+        Ok(()) => {
+            tracing::info!(%name, "gave systemd the listening socket to keep across restarts");
+        }
+        Err(e) => {
+            tracing::warn!(%name, error = %e, "could not give systemd the listening socket; a restart refuses requests for a few seconds");
+        }
+    }
+}
+
 async fn listen(
     listener: crate::config::Listener,
+    socket: Option<std::net::TcpListener>,
     app: axum::Router,
     name: &'static str,
     handle: axum_server::Handle<std::net::SocketAddr>,
 ) -> anyhow::Result<()> {
     let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let how = if socket.is_some() {
+        "socket from systemd"
+    } else {
+        "bound here"
+    };
+    let socket = match socket {
+        Some(socket) => socket,
+        None => {
+            let socket = bind(listener.bind)
+                .with_context(|| format!("listening at {} ({name})", listener.bind))?;
+            keep_in_systemd(&socket, name);
+            socket
+        }
+    };
     match listener.tls() {
         Some((cert, key)) => {
             let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)
@@ -719,15 +813,15 @@ async fn listen(
                         key.display()
                     )
                 })?;
-            tracing::info!(%name, bind = %listener.bind, "listening (https)");
-            axum_server::bind_rustls(listener.bind, tls)
+            tracing::info!(%name, bind = %listener.bind, how, "listening (https)");
+            axum_server::from_tcp_rustls(socket, tls)?
                 .handle(handle)
                 .serve(app)
                 .await?;
         }
         None => {
-            tracing::info!(%name, bind = %listener.bind, "listening (http)");
-            axum_server::bind(listener.bind)
+            tracing::info!(%name, bind = %listener.bind, how, "listening (http)");
+            axum_server::from_tcp(socket)?
                 .handle(handle)
                 .serve(app)
                 .await?;

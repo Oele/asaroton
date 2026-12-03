@@ -54,6 +54,12 @@ fn main() -> std::process::ExitCode {
         };
     }
     server::init_tracing(&config);
+    // Before the runtime starts its threads: this changes the environment.
+    let from_systemd = if matches!(cli.command, None | Some(Command::Serve)) {
+        server::sockets_from_systemd()
+    } else {
+        Vec::new()
+    };
     let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -61,7 +67,7 @@ fn main() -> std::process::ExitCode {
         .and_then(|runtime| {
             let result = runtime.block_on(async move {
                 match cli.command.unwrap_or(Command::Serve) {
-                    Command::Serve => server::serve(config).await,
+                    Command::Serve => server::serve(config, from_systemd).await,
                     Command::Migrate => server::migrate_only(config).await,
                     Command::ShowKey => server::show_key(config).await,
                     Command::SearchBackfill => server::search_backfill(config).await,

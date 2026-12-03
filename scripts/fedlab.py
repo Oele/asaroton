@@ -313,6 +313,9 @@ class Homeserver:
         # start names its own.
         self.federation_extra = federation_extra
         self.client_port, self.fed_port = free_port(), free_port()
+        # A listening socket for the client port held by the test, handed to each process as
+        # systemd's socket activation hands its sockets (fd 3, LISTEN_FDS, LISTEN_PID).
+        self.client_socket = None
         self.url = f"http://127.0.0.1:{self.client_port}"
         self.fed = f"http://127.0.0.1:{self.fed_port}"
         self.name = server_name or f"127.0.0.1:{self.fed_port}"
@@ -352,7 +355,13 @@ filter = "info,asaroton=debug,ruma_state_res=warn"
 """
             )
         out = open(self.log, "ab")
-        self.proc = subprocess.Popen([BINARY, "--config", config], stdout=out, stderr=subprocess.STDOUT, env={**os.environ, "NO_COLOR": "1"})
+        command, keep = [BINARY, "--config", config], ()
+        if self.client_socket is not None:
+            fd = self.client_socket.fileno()
+            # The shell puts the socket at fd 3 and execs the server under its own PID.
+            command = ["sh", "-c", f'exec 3<&{fd}; LISTEN_FDS=1 LISTEN_PID=$$ exec "$0" "$@"', *command]
+            keep = (fd,)
+        self.proc = subprocess.Popen(command, stdout=out, stderr=subprocess.STDOUT, env={**os.environ, "NO_COLOR": "1"}, pass_fds=keep)
         if not wait_for(self.up, 30, 0.2):
             raise SystemExit(f"server did not start, see {self.log}")
 

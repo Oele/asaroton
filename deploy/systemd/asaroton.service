@@ -26,6 +26,13 @@ Restart=always
 # TimeoutStopSec, 90 seconds unless set here, above that.
 RestartSec=3
 LimitNOFILE=65536
+# The server gives systemd a copy of its listening sockets to keep while it restarts (a
+# deploy, or a restart after a crash) and takes them back when it starts: a request made in
+# between waits a few seconds instead of being refused (a 502 from the proxy in front). A
+# stop lets them go, so a stopped server stays stopped. Needs systemd 254 or later.
+NotifyAccess=main
+FileDescriptorStoreMax=4
+FileDescriptorStorePreserve=restart
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true

@@ -119,6 +119,15 @@ proxy; asaroton answers them with an error when delegation is on. Clients discov
   seconds to finish and then ends with status 0. Its last log line says whether every
   request was finished or how many were not. `TimeoutStopSec` of the unit, 90 seconds unless
   set, has to stay above those five seconds.
+- With `NotifyAccess=main`, `FileDescriptorStoreMax=4` and `FileDescriptorStorePreserve=restart`
+  in the unit (systemd 254 or later), the server hands systemd a copy of each listening socket
+  it binds, and the next process of the service takes them back (matched by address): during
+  a restart the sockets stay open, so a request waits a few seconds and is answered instead of
+  being refused, and the proxy in front gives no 502. A `systemctl stop` releases them, so a
+  stopped server stays stopped; a changed `bind` takes effect after a stop and start, not a
+  restart (the old socket is reported as unused). The log says per listener whether it is
+  `bound here` or a `socket from systemd`. Sockets from a socket unit are taken the same way.
+  `scripts/fdstoretest.py` tries it on a systemd user instance.
 - `deploy/systemd/` also holds a watchdog that runs beside asaroton as its own service and stops
   it when it sends more than 1000 federation transactions in a minute, queues more than 5000
   outbox rows, or stays above 60% CPU. A homeserver that misbehaves bothers every server it
