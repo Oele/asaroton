@@ -486,14 +486,33 @@ fn requested_delay(reply: &TransactionReply) -> Option<Duration> {
 /// How much of a failure's error is kept to compare with the next (an error page can be long).
 const FAILURE_KIND_MAX: usize = 1000;
 
-/// A failure's error without what differs between transactions (the transaction ID in the
-/// URL), so that the same trouble reads the same each time; at most [`FAILURE_KIND_MAX`] bytes.
+/// A failure's error without what differs between transactions, so that the same trouble
+/// reads the same each time: the transaction ID in the URL, and the times and durations some
+/// errors carry (an expired certificate is reported with the time of the check and how many
+/// seconds ago it expired), which are digit runs of five or more, or a number of seconds. A
+/// status code (`502`, `503`) stays. At most [`FAILURE_KIND_MAX`] bytes.
 fn failure_kind(error: &str, txn_id: &str) -> String {
-    let mut kind = if txn_id.is_empty() {
+    let error = if txn_id.is_empty() {
         error.to_owned()
     } else {
         error.replace(txn_id, "…")
     };
+    let mut kind = String::with_capacity(error.len());
+    let mut rest = error.as_str();
+    while let Some(start) = rest.find(|c: char| c.is_ascii_digit()) {
+        kind.push_str(&rest[..start]);
+        let digits = rest[start..]
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len() - start);
+        let after = &rest[start + digits..];
+        if digits >= 5 || after.starts_with(" second") {
+            kind.push('…');
+        } else {
+            kind.push_str(&rest[start..start + digits]);
+        }
+        rest = after;
+    }
+    kind.push_str(rest);
     if kind.len() > FAILURE_KIND_MAX {
         let mut end = FAILURE_KIND_MAX;
         while !kind.is_char_boundary(end) {
@@ -981,6 +1000,34 @@ mod tests {
         let one = "error sending request for url (https://x.test/_matrix/federation/v1/send/aaa111): refused";
         let two = "error sending request for url (https://x.test/_matrix/federation/v1/send/bbb222): refused";
         assert_eq!(failure_kind(one, "aaa111"), failure_kind(two, "bbb222"));
+    }
+
+    #[test]
+    fn times_and_durations_in_an_error_do_not_make_it_new() {
+        // rustls on an expired certificate, an hour apart.
+        let at = |now: u64, ago: u64| {
+            format!(
+                "client error (Connect): invalid peer certificate: certificate expired: verification time {now} (UNIX), but certificate is not valid after 1782600613 ({ago} seconds ago)"
+            )
+        };
+        assert_eq!(
+            failure_kind(&at(1_796_296_691, 13_696_078), ""),
+            failure_kind(&at(1_796_300_291, 13_699_678), "")
+        );
+        // Also while it expired only minutes ago.
+        assert_eq!(
+            failure_kind(&at(1_782_600_913, 300), ""),
+            failure_kind(&at(1_782_604_513, 3_900), "")
+        );
+        // Another status code is another error; ports and short numbers stay.
+        assert_ne!(
+            failure_kind("x.test answered 502 Bad Gateway", ""),
+            failure_kind("x.test answered 503 Service Unavailable", "")
+        );
+        assert_eq!(
+            failure_kind("request to https://x.test:8448/ failed (os error 111)", ""),
+            "request to https://x.test:8448/ failed (os error 111)"
+        );
     }
 
     #[test]
