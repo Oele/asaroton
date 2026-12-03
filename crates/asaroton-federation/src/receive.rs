@@ -2015,34 +2015,50 @@ impl Federation {
                     // The newest of the room's receipts: the wake-up waits for that one.
                     let mut newest = 0;
                     for (user_id, data) in map.read {
-                        if user_id.server_name() != origin {
+                        // Only a member's receipt, for an event of the room (tracker #145: a
+                        // receipt was taken from any user of the origin, for any room). An
+                        // event we do not have yet is taken: the receipt may come first.
+                        if user_id.server_name() != origin
+                            || !services.is_joined(&room_id, &user_id).await?
+                        {
                             continue;
                         }
-                        for event_id in data.event_ids {
-                            let ts = data.data.ts.map_or(0, |t| u64::from(t.0));
-                            let at = services
-                                .store
-                                .set_receipt(asaroton_store::Receipt {
-                                    room_id: room_id.clone(),
-                                    user_id: user_id.clone(),
-                                    receipt_type: "m.read".into(),
-                                    thread_id: match &data.data.thread {
-                                        ruma::events::receipt::ReceiptThread::Unthreaded => None,
-                                        ruma::events::receipt::ReceiptThread::Main => {
-                                            Some("main".into())
-                                        }
-                                        ruma::events::receipt::ReceiptThread::Thread(id) => {
-                                            Some(id.to_string())
-                                        }
-                                        _ => None,
-                                    },
-                                    event_id,
-                                    data: serde_json::json!({ "ts": ts }),
-                                    stream_id: 0,
-                                })
-                                .await?;
-                            newest = newest.max(at);
+                        // One receipt per user and thread is kept: the last of the IDs.
+                        let Some(event_id) = data.event_ids.last().cloned() else {
+                            continue;
+                        };
+                        let elsewhere = services
+                            .store
+                            .rooms_of_events(std::slice::from_ref(&event_id))
+                            .await?
+                            .into_iter()
+                            .any(|(_, room)| room != room_id);
+                        if elsewhere {
+                            continue;
                         }
+                        let ts = data.data.ts.map_or(0, |t| u64::from(t.0));
+                        let at = services
+                            .store
+                            .set_receipt(asaroton_store::Receipt {
+                                room_id: room_id.clone(),
+                                user_id: user_id.clone(),
+                                receipt_type: "m.read".into(),
+                                thread_id: match &data.data.thread {
+                                    ruma::events::receipt::ReceiptThread::Unthreaded => None,
+                                    ruma::events::receipt::ReceiptThread::Main => {
+                                        Some("main".into())
+                                    }
+                                    ruma::events::receipt::ReceiptThread::Thread(id) => {
+                                        Some(id.to_string())
+                                    }
+                                    _ => None,
+                                },
+                                event_id,
+                                data: serde_json::json!({ "ts": ts }),
+                                stream_id: 0,
+                            })
+                            .await?;
+                        newest = newest.max(at);
                     }
                     services.wake_when_reportable(
                         asaroton_store::SyncStream::Receipts,
