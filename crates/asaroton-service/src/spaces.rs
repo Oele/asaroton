@@ -504,20 +504,39 @@ impl Services {
     }
 }
 
-/// Matrix server ACL glob: `*` matches any run of characters, `?` one.
+/// Matrix server ACL glob: `*` matches any run of characters, `?` one, case-insensitively.
+///
+/// Iterative, going back only to the last `*`: at most (pattern length x name length) steps.
+/// The recursive matcher it replaces tried every way of splitting the name between the stars,
+/// so one ACL event with a pattern of many stars could stall the server (tracker #143).
 fn acl_glob(pattern: &str, server: &str) -> bool {
-    fn rec(p: &[char], v: &[char]) -> bool {
-        match (p.first(), v.first()) {
-            (None, None) => true,
-            (Some('*'), _) => rec(&p[1..], v) || (!v.is_empty() && rec(p, &v[1..])),
-            (Some('?'), Some(_)) => rec(&p[1..], &v[1..]),
-            (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => rec(&p[1..], &v[1..]),
-            _ => false,
+    let pat: Vec<char> = pattern.chars().collect();
+    let name: Vec<char> = server.chars().collect();
+    let (mut at_pat, mut at_name) = (0, 0);
+    // Where the last `*` was, and where in the name its match ends so far.
+    let mut star: Option<(usize, usize)> = None;
+    while at_name < name.len() {
+        match pat.get(at_pat) {
+            Some('*') => {
+                star = Some((at_pat, at_name));
+                at_pat += 1;
+            }
+            Some(ch) if *ch == '?' || ch.eq_ignore_ascii_case(&name[at_name]) => {
+                at_pat += 1;
+                at_name += 1;
+            }
+            _ => match star {
+                // Let the last `*` take one more character and try again from after it.
+                Some((star_pat, star_end)) => {
+                    star = Some((star_pat, star_end + 1));
+                    at_pat = star_pat + 1;
+                    at_name = star_end + 1;
+                }
+                None => return false,
+            },
         }
     }
-    let p: Vec<char> = pattern.chars().collect();
-    let v: Vec<char> = server.chars().collect();
-    rec(&p, &v)
+    pat[at_pat..].iter().all(|ch| *ch == '*')
 }
 
 impl Services {
@@ -569,6 +588,95 @@ pub fn acl_permits(acl: &Value, server: &ServerName) -> bool {
 
 #[cfg(test)]
 mod acl_tests {
+    /// The matcher before tracker #143, as the reference for small cases.
+    fn reference_glob(pattern: &str, server: &str) -> bool {
+        fn rec(p: &[char], v: &[char]) -> bool {
+            match (p.first(), v.first()) {
+                (None, None) => true,
+                (Some('*'), _) => rec(&p[1..], v) || (!v.is_empty() && rec(p, &v[1..])),
+                (Some('?'), Some(_)) => rec(&p[1..], &v[1..]),
+                (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => rec(&p[1..], &v[1..]),
+                _ => false,
+            }
+        }
+        let p: Vec<char> = pattern.chars().collect();
+        let v: Vec<char> = server.chars().collect();
+        rec(&p, &v)
+    }
+
+    #[test]
+    fn glob_agrees_with_the_reference() {
+        let patterns = [
+            "",
+            "*",
+            "**",
+            "?",
+            "a",
+            "A",
+            "*a",
+            "a*",
+            "*a*",
+            "a?c",
+            "?b?",
+            "*.example",
+            "*.Example.org",
+            "a*b*c",
+            "*b*",
+            "a**c",
+            "*?",
+            "?*",
+            "*a?",
+            "ab*cd*",
+            "*x",
+            "x*y*z",
+            "*.*",
+            "?.?",
+        ];
+        let names = [
+            "",
+            "a",
+            "A",
+            "b",
+            "ab",
+            "abc",
+            "aXc",
+            "acb",
+            "abbc",
+            "abcabc",
+            "evil.example",
+            "x.example.org",
+            "X.EXAMPLE.ORG",
+            "abxcdyz",
+            "xyz",
+            "xaybz",
+            "a.b",
+            "aa",
+            "ba",
+        ];
+        for p in patterns {
+            for n in names {
+                assert_eq!(
+                    super::acl_glob(p, n),
+                    reference_glob(p, n),
+                    "pattern {p:?}, name {n:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn many_stars_take_no_time() {
+        let started = std::time::Instant::now();
+        let pattern = format!("{}#", "*".repeat(5000));
+        assert!(!super::acl_glob(
+            &pattern,
+            "matrix.example.org.with.a.long.name"
+        ));
+        let pattern = format!("{}a", "*a".repeat(2000));
+        assert!(!super::acl_glob(&pattern, &"a".repeat(200)));
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+    }
+
     use super::*;
 
     #[test]
