@@ -23,7 +23,7 @@ use crate::{Error, Notification, Result, Services, notifier, presence::presence_
 const TO_DEVICE_PER_ANSWER: usize = 100;
 
 /// Positions across all streams.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SyncToken {
     pub events: i64,
     pub account_data: i64,

@@ -10,7 +10,9 @@ use std::collections::BTreeSet;
 use ruma::UserId;
 
 /// Which state keys a matcher covers.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum KeyMatch {
     /// Every state key.
     Any,
@@ -21,7 +23,9 @@ pub enum KeyMatch {
 }
 
 /// A `(type, state_key)` pattern. `ty: None` covers every type.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct StateMatcher {
     pub ty: Option<String>,
     pub key: KeyMatch,
@@ -50,7 +54,18 @@ impl StateMatcher {
 const MEMBER: &str = "m.room.member";
 
 /// What one list or room subscription asks for.
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub struct RequiredStateSpec {
     pub include: BTreeSet<StateMatcher>,
     pub exclude: BTreeSet<StateMatcher>,
@@ -130,7 +145,7 @@ impl RequiredStateSpec {
 }
 
 /// A room's demand: the union of the specs of every list and subscription it is in.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RequiredState(BTreeSet<RequiredStateSpec>);
 
 impl RequiredState {

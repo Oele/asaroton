@@ -436,6 +436,7 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     if federation.is_some() {
         reannounce_signed_devices_once(Arc::clone(&services), &config.data_dir);
     }
+    restore_sliding_sync(&services, &config.data_dir).await;
     if config.retention.enabled {
         asaroton_service::admin::start_retention(
             Arc::clone(&services),
@@ -506,6 +507,7 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         }
     }
     stop(&services, &handle, tasks, STOP_WITHIN, sfu.as_deref()).await;
+    save_sliding_sync(&services, &config.data_dir);
     if let Some(embedded) = oauth {
         embedded.shutdown().await;
     }
@@ -578,6 +580,67 @@ async fn stop(
             connections = handle.connection_count(),
             "stopping with requests unfinished: they did not end within the time limit"
         );
+    }
+}
+
+/// Where a stopping server leaves its sliding sync connections for the next one.
+const SLIDING_SYNC_FILE: &str = "sliding-sync-connections.json";
+
+/// Saves the sliding sync connections when the server stops, after the last answers went out,
+/// so that the next process takes them back and their clients carry on instead of starting
+/// over (`M_UNKNOWN_POS` after every deploy). Written to a temporary file and renamed, readable
+/// by the server's user only: it names users, rooms and events.
+fn save_sliding_sync(services: &Services, data_dir: &std::path::Path) {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let bytes = services.sliding_sync.snapshot();
+    let path = data_dir.join(SLIDING_SYNC_FILE);
+    let tmp = data_dir.join(format!("{SLIDING_SYNC_FILE}.tmp"));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(&bytes).and_then(|()| f.sync_all()))
+        .and_then(|()| std::fs::rename(&tmp, &path));
+    match written {
+        Ok(()) => tracing::info!(
+            bytes = bytes.len(),
+            "saved the sliding sync connections for the next start"
+        ),
+        Err(e) => {
+            tracing::warn!(error = %e, "could not save the sliding sync connections; their clients will start over")
+        }
+    }
+}
+
+/// Takes back the sliding sync connections the previous process saved when it stopped, and
+/// removes the file at once: a server that later crashes must not take back positions that
+/// were overtaken in the meantime. Without the file (a first start, a crash) every client
+/// starts over, as before.
+async fn restore_sliding_sync(services: &Services, data_dir: &std::path::Path) {
+    let path = data_dir.join(SLIDING_SYNC_FILE);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not read the saved sliding sync connections");
+            return;
+        }
+    };
+    if let Err(e) = std::fs::remove_file(&path) {
+        tracing::warn!(error = %e, "could not remove the saved sliding sync connections; not taking them back");
+        return;
+    }
+    match services.restore_sliding_sync(&bytes).await {
+        Ok(taken) => tracing::info!(
+            connections = taken,
+            "took back the sliding sync connections of the previous process"
+        ),
+        Err(e) => {
+            tracing::warn!(error = %e, "not taking back the saved sliding sync connections; their clients start over")
+        }
     }
 }
 

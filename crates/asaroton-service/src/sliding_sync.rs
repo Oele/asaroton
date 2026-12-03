@@ -344,14 +344,16 @@ pub struct SlidingSyncResult {
 /// `org.matrix.simplified_msc3575`) and `/v4/sync` (MSC4186 accepted, with its extension
 /// MSCs). One engine serves both; the dialect decides the few places where they differ, and
 /// connections of one are never taken up by the other.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum Dialect {
     #[default]
     Unstable,
     V4,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 struct ConnKey {
     dialect: Dialect,
     user: OwnedUserId,
@@ -360,7 +362,7 @@ struct ConnKey {
 }
 
 /// What a connection has been told about one room.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct RoomTrack {
     timeline_upto: i64,
     /// The position of the user's membership event that the connection was told about.
@@ -385,7 +387,7 @@ struct RoomTrack {
 /// avatar and DM flag (so that it can be told when they change or go, see
 /// `RoomResult::name_cleared`), and the lists it is in (so that it is told when the room moves
 /// between them).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Shown {
     name: Option<String>,
     /// An avatar with an empty URL is none.
@@ -415,7 +417,7 @@ impl Shown {
 /// never wait. And with lazily loaded members (`$LAZY`) it says whose membership the
 /// connection has: someone it lacks gets theirs sent along when a timeline is about them, and
 /// a change to someone it has is sent whether the timeline shows it or not.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct StateGiven(BTreeMap<String, BTreeMap<String, OwnedEventId>>);
 
 impl StateGiven {
@@ -523,7 +525,7 @@ fn invite_fingerprint(stripped: &[Value], membership_event: &ruma::EventId) -> u
     hasher.finish()
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct ConnState {
     seq: u64,
     token: SyncToken,
@@ -546,6 +548,11 @@ struct ConnState {
     receipts_upto: Option<ScopeTrack>,
     /// The rooms in scope of the typing extension at this answer.
     typing_scope: Option<HashSet<OwnedRoomId>>,
+    /// Taken back after a restart (see `SlidingSyncConnections::restore`): who was typing went
+    /// with the old process, so the next answer tells every room in scope who types now, even
+    /// nobody, instead of only what changed.
+    #[serde(skip)]
+    typing_reset: bool,
 }
 
 /// For each room that has been in scope of an extension on a connection: the stream position up
@@ -557,7 +564,7 @@ type ScopeTrack = HashMap<OwnedRoomId, i64>;
 
 /// The last state the client acknowledged, and the one produced by the latest response (which
 /// the client may still fail to receive, in which case it retries with the older position).
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 struct Connection {
     confirmed: Option<ConnState>,
     pending: Option<ConnState>,
@@ -622,7 +629,99 @@ impl Default for SlidingSyncConnections {
     }
 }
 
+/// The version of the format [`SlidingSyncConnections::snapshot`] writes. Bump it whenever what
+/// a connection remembers changes shape or meaning (`ConnState` and everything in it): a file
+/// of another version is not taken back, and its clients start over as after any restart. The
+/// test `snapshot_format_is_current` fails until this and its fingerprint change together.
+pub const SNAPSHOT_FORMAT: u32 = 1;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Snapshot {
+    format: u32,
+    clock: u64,
+    conns: Vec<(ConnKey, Connection)>,
+}
+
+#[derive(serde::Deserialize)]
+struct SnapshotHead {
+    format: u32,
+}
+
 impl SlidingSyncConnections {
+    /// Every connection as it stands, for [`Self::restore`] in the next process. Taken when
+    /// the server stops, after the last answers went out, so that a restart (a deploy) does
+    /// not send every client back to the start with `M_UNKNOWN_POS`.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<u8> {
+        let conns = self
+            .conns
+            .iter()
+            .map(|c| (c.key().clone(), c.value().clone()))
+            .collect();
+        let snapshot = Snapshot {
+            format: SNAPSHOT_FORMAT,
+            clock: self.clock.load(Ordering::Relaxed),
+            conns,
+        };
+        serde_json::to_vec(&snapshot).unwrap_or_default()
+    }
+
+    /// Takes back the connections a previous process saved with [`Self::snapshot`], so that
+    /// their clients carry on from their positions. `now` is the current position of every
+    /// stream. Returns how many were taken back, or why none were: a file of another format,
+    /// or one with a position past `now` in a stream the database keeps (the database is older
+    /// than the file, so what the connections were told is not in it). Typing state went with
+    /// the old process: each connection's next answer tells its rooms who types now.
+    ///
+    /// # Errors
+    ///
+    /// When the file is unreadable, of another format, or ahead of the database; nothing is
+    /// taken back then.
+    pub fn restore(&self, bytes: &[u8], now: &SyncToken) -> std::result::Result<usize, String> {
+        let head: SnapshotHead =
+            serde_json::from_slice(bytes).map_err(|e| format!("unreadable: {e}"))?;
+        if head.format != SNAPSHOT_FORMAT {
+            return Err(format!(
+                "format {} where this build reads {SNAPSHOT_FORMAT}",
+                head.format
+            ));
+        }
+        let snapshot: Snapshot =
+            serde_json::from_slice(bytes).map_err(|e| format!("unreadable: {e}"))?;
+        let ahead = |t: &SyncToken| {
+            t.events > now.events
+                || t.account_data > now.account_data
+                || t.receipts > now.receipts
+                || t.to_device > now.to_device
+                || t.device_lists > now.device_lists
+                || t.thread_subscriptions > now.thread_subscriptions
+                || t.profile > now.profile
+        };
+        let states = |c: &Connection| {
+            c.confirmed
+                .iter()
+                .chain(c.pending.iter())
+                .map(|s| s.token)
+                .collect::<Vec<_>>()
+        };
+        if snapshot
+            .conns
+            .iter()
+            .any(|(_, c)| states(c).iter().any(ahead))
+        {
+            return Err("a saved position is ahead of the database".into());
+        }
+        self.clock.fetch_max(snapshot.clock, Ordering::Relaxed);
+        let taken = snapshot.conns.len();
+        for (key, mut conn) in snapshot.conns {
+            for state in conn.confirmed.iter_mut().chain(conn.pending.iter_mut()) {
+                state.typing_reset = true;
+            }
+            self.conns.insert(key, conn);
+        }
+        Ok(taken)
+    }
+
     fn with_limits(per_device: usize, max_total: usize, kept: usize) -> Self {
         Self {
             conns: DashMap::new(),
@@ -1004,6 +1103,17 @@ fn timeline_members(events: &[StoredEvent]) -> HashSet<OwnedUserId> {
 // ------------------------------------------------------------------ the sync
 
 impl Services {
+    /// Takes back the sliding sync connections the previous process saved when it stopped
+    /// (see [`SlidingSyncConnections::restore`]).
+    ///
+    /// # Errors
+    ///
+    /// When the stream positions cannot be read, or the saved connections are not taken back.
+    pub async fn restore_sliding_sync(&self, bytes: &[u8]) -> std::result::Result<usize, String> {
+        let now = self.current_token().await.map_err(|e| e.to_string())?;
+        self.sliding_sync.restore(bytes, &now)
+    }
+
     /// One sliding sync request: resolve the connection position, compute the response, long
     /// poll when nothing changed, and remember what was sent.
     pub async fn sliding_sync(&self, req: SlidingSyncRequest) -> Result<SlidingSyncResult> {
@@ -1634,6 +1744,7 @@ impl Services {
             }
         }
         let mut typing_scope = None;
+        let typing_reset = base.is_some_and(|b| b.typing_reset);
         if let Some(scope) = &req.extensions.typing
             && req.dialect == Dialect::V4
         {
@@ -1643,6 +1754,7 @@ impl Services {
                 &rooms,
                 base.and_then(|b| b.typing_scope.as_ref()),
                 since,
+                typing_reset,
             );
             ext.typing = typing;
             typing_scope = Some(in_scope);
@@ -1653,8 +1765,9 @@ impl Services {
                 }
                 let initial = base.is_none_or(|b| !b.rooms.contains_key(room_id))
                     || rooms.get(room_id).is_some_and(|r| r.initial);
-                let changed =
-                    initial || since.is_none_or(|s| self.typing.changed_since(room_id, s.typing));
+                let changed = initial
+                    || typing_reset
+                    || since.is_none_or(|s| self.typing.changed_since(room_id, s.typing));
                 if !changed {
                     continue;
                 }
@@ -1716,6 +1829,7 @@ impl Services {
             account_data_upto,
             receipts_upto,
             typing_scope,
+            typing_reset: false,
         };
         Ok((result, state))
     }
@@ -1893,6 +2007,7 @@ impl Services {
         rooms: &BTreeMap<OwnedRoomId, RoomResult>,
         previous: Option<&HashSet<OwnedRoomId>>,
         since: Option<SyncToken>,
+        reset: bool,
     ) -> (
         BTreeMap<OwnedRoomId, Vec<OwnedUserId>>,
         HashSet<OwnedRoomId>,
@@ -1911,7 +2026,7 @@ impl Services {
                 if !users.is_empty() {
                     out.insert(room_id.clone(), users);
                 }
-            } else if since.is_some_and(|s| self.typing.changed_since(room_id, s.typing)) {
+            } else if reset || since.is_some_and(|s| self.typing.changed_since(room_id, s.typing)) {
                 out.insert(room_id.clone(), self.typing.typing_users(room_id));
             }
         }
@@ -3066,6 +3181,7 @@ mod tests {
             account_data_upto: None,
             receipts_upto: None,
             typing_scope: None,
+            typing_reset: false,
         }
     }
 
@@ -3076,6 +3192,144 @@ mod tests {
         let (_, request, nonce) = conns.resolve(&key, None).unwrap();
         conns.store_pending(&key, empty_state(1), request, &nonce);
         format_pos(&SyncToken::default(), &nonce, 1)
+    }
+
+    #[test]
+    fn connections_survive_a_restart_through_the_snapshot() {
+        let old = SlidingSyncConnections::default();
+        let pos = start(&old, "@a:x.test", "D", "main");
+        let key = conn_key("@a:x.test", "D", "main");
+        // The client confirms its first answer; the second is still pending.
+        let (_, request, nonce) = old.resolve(&key, Some(&pos)).unwrap();
+        let mut second = empty_state(2);
+        second.token.events = 7;
+        old.store_pending(&key, second, request, &nonce);
+        let bytes = old.snapshot();
+
+        let new = SlidingSyncConnections::default();
+        let now = SyncToken {
+            events: 7,
+            ..SyncToken::default()
+        };
+        assert_eq!(new.restore(&bytes, &now), Ok(1));
+        // Both the confirmed position and the pending one work, and they know what they held.
+        // The pending position works and knows what it held...
+        let pending = format_pos(&now, &nonce, 2);
+        let (state, _, again) = new.resolve(&key, Some(&pending)).unwrap();
+        assert_eq!(again, nonce);
+        assert!(state.is_some_and(|s| s.seq == 2 && s.token.events == 7 && s.typing_reset));
+        // ...and so does the confirmed one, for a client that missed the last answer (on a
+        // copy: going back to it drops the pending one, as without a restart).
+        let copy = SlidingSyncConnections::default();
+        assert_eq!(copy.restore(&bytes, &now), Ok(1));
+        let (state, _, _) = copy.resolve(&key, Some(&pos)).unwrap();
+        assert!(state.is_some_and(|s| s.seq == 1 && s.typing_reset));
+        // A connection that was not saved is unknown, as before.
+        assert!(
+            new.resolve(&conn_key("@a:x.test", "D", "other"), Some(&pos))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_snapshot_ahead_of_the_database_or_of_another_format_is_not_taken_back() {
+        let old = SlidingSyncConnections::default();
+        start(&old, "@a:x.test", "D", "main");
+        let key = conn_key("@a:x.test", "D", "main");
+        let (_, request, nonce) = old.resolve(&key, None).unwrap();
+        let mut state = empty_state(1);
+        state.token.events = 50;
+        old.store_pending(&key, state, request, &nonce);
+        let bytes = old.snapshot();
+
+        let new = SlidingSyncConnections::default();
+        let behind = SyncToken {
+            events: 49,
+            ..SyncToken::default()
+        };
+        assert!(new.restore(&bytes, &behind).is_err());
+        assert!(new.conns.is_empty());
+
+        let mut other: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        other["format"] = serde_json::json!(SNAPSHOT_FORMAT + 1);
+        let other = serde_json::to_vec(&other).unwrap();
+        let level = SyncToken {
+            events: 50,
+            ..SyncToken::default()
+        };
+        assert!(new.restore(&other, &level).is_err());
+        assert!(new.restore(b"not json", &level).is_err());
+        assert!(new.conns.is_empty());
+        assert_eq!(new.restore(&bytes, &level), Ok(1));
+    }
+
+    /// The definitions of everything a snapshot holds, without comments: when one changes,
+    /// a snapshot of the previous build may no longer mean what this build would read into
+    /// it, so `SNAPSHOT_FORMAT` has to change with it.
+    #[test]
+    fn snapshot_format_is_current() {
+        use sha2::{Digest as _, Sha256};
+        let sources = [
+            include_str!("sliding_sync.rs"),
+            include_str!("sliding_sync/required_state.rs"),
+            include_str!("sync.rs"),
+        ];
+        let types = [
+            "Snapshot",
+            "Connection",
+            "ConnKey",
+            "Dialect",
+            "ConnState",
+            "RoomTrack",
+            "Shown",
+            "StateGiven",
+            "ScopeTrack",
+            "RequiredState",
+            "RequiredStateSpec",
+            "StateMatcher",
+            "KeyMatch",
+            "SyncToken",
+        ];
+        let mut text = String::new();
+        for name in types {
+            let found = sources.iter().find_map(|src| {
+                let lines: Vec<&str> = src.lines().collect();
+                let start = lines.iter().position(|l| {
+                    let l = l
+                        .trim_start_matches("pub(crate) ")
+                        .trim_start_matches("pub ");
+                    ["struct ", "enum ", "type "].iter().any(|kw| {
+                        l.strip_prefix(kw).is_some_and(|rest| {
+                            rest.strip_prefix(name)
+                                .is_some_and(|after| after.starts_with([' ', '{', '(', '<', ';']))
+                        })
+                    })
+                })?;
+                let end = if lines[start].trim_end().ends_with(';') {
+                    start
+                } else {
+                    start + lines[start..].iter().position(|l| *l == "}")?
+                };
+                Some(
+                    lines[start..=end]
+                        .iter()
+                        .map(|l| l.trim())
+                        .filter(|l| !l.starts_with("//"))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                )
+            });
+            let found = found.unwrap_or_else(|| panic!("definition of {name} not found"));
+            text.push_str(&found);
+            text.push('\n');
+        }
+        let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+        assert_eq!(
+            (SNAPSHOT_FORMAT, &digest[..16]),
+            (1, "71e39e5696cc1a1b"),
+            "what a sliding sync snapshot holds has changed: bump SNAPSHOT_FORMAT and put the \
+             new fingerprint here\n{text}"
+        );
     }
 
     fn conn_key(user: &str, device: &str, conn_id: &str) -> ConnKey {
@@ -3204,6 +3458,7 @@ mod tests {
             account_data_upto: None,
             receipts_upto: None,
             typing_scope: None,
+            typing_reset: false,
         };
         let conns = SlidingSyncConnections::default();
         let key = ConnKey {
@@ -3257,6 +3512,7 @@ mod tests {
             account_data_upto: None,
             receipts_upto: None,
             typing_scope: None,
+            typing_reset: false,
         };
         conns.store_pending(&key, state.clone(), first, &nonce);
         let pos = format_pos(&token, &nonce, 1);

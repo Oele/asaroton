@@ -82,7 +82,7 @@ tokio-rustls = "0.26"
 sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "postgres", "migrate", "json", "uuid"] }
 
 # serialization & data
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value", "preserve_order"] }
 toml = "1"
 bytes = "1"
