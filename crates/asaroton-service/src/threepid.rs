@@ -40,6 +40,9 @@ fn threepid_error(kind: ErrorKind, message: &str) -> Error {
     Error::matrix(kind, http::StatusCode::BAD_REQUEST, message)
 }
 
+/// The longest `next_link` a session keeps, in bytes.
+pub const MAX_NEXT_LINK_BYTES: usize = 2048;
+
 /// An email address as it is stored: trimmed and in lower case, if it looks like one.
 pub fn normalise_email(raw: &str) -> Option<String> {
     let email = raw.trim().to_lowercase();
@@ -77,6 +80,13 @@ impl Services {
         }
         let email = normalise_email(raw_email)
             .ok_or_else(|| Error::invalid_param("That is not an email address."))?;
+        // Anyone can ask (no access token), and the session keeps the link for an hour: no
+        // more of it than a link takes (tracker #146).
+        if next_link.is_some_and(|link| link.len() > MAX_NEXT_LINK_BYTES) {
+            return Err(Error::invalid_param(format!(
+                "next_link may take at most {MAX_NEXT_LINK_BYTES} bytes."
+            )));
+        }
         if self
             .store
             .threepid_owner(MEDIUM_EMAIL, &email)

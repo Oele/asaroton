@@ -5,7 +5,8 @@ A code goes to the address (`requestToken`); it comes back through the client (`
 through the link in the mail; the confirmed address goes on the account with the user's
 password (`/account/3pid/add`), shows in `/account/3pid` and comes off again
 (`/account/3pid/delete`). An address belongs to one account; repeated requests are idempotent
-by `send_attempt`; wrong codes run out; a deactivated account frees its addresses.
+by `send_attempt`; wrong codes run out; a deactivated account frees its addresses; a
+`next_link` over 2048 bytes is refused (tracker #146).
 
 The lab sends its mail into a directory (`transport = "directory"`); the test reads the codes
 from there.
@@ -136,6 +137,18 @@ def run(hs, peers):
           f"deactivation answers success: no address is bound to an identity server ({st}, {r})")
     st, r = request(a_token, "bob@example.org", "secret-a2", 1)
     check(st == 200, f"a deactivated account frees its addresses ({st}, {r.get('errcode')})")
+
+    # next_link is kept with the session, and anyone can ask: no longer than a link (tracker #146).
+    def with_link(secret, link):
+        return hs.req("POST", "/_matrix/client/v3/account/3pid/email/requestToken",
+                      {"client_secret": secret, "email": "next@example.org", "send_attempt": 1, "next_link": link})
+    before = len(mails())
+    long_link = "https://app.example/" + "x" * (2049 - len("https://app.example/"))
+    st, r = with_link("secret-n1", long_link)
+    check(st == 400 and r.get("errcode") == "M_INVALID_PARAM" and len(mails()) == before,
+          f"a next_link of 2049 bytes is refused, without a mail ({st}, {r.get('errcode')})")
+    st, r = with_link("secret-n2", long_link[:2048])
+    check(st == 200 and len(mails()) == before + 1, f"one of 2048 bytes is taken ({st}, {r.get('errcode')})")
 
 
 if __name__ == "__main__":
