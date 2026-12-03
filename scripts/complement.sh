@@ -23,6 +23,16 @@ fi
 exec 9>"/tmp/asaroton-complement-$(id -u).lock"
 flock 9
 
+# Containers and networks of an earlier run that did not end cleanly: a dirty deployment whose
+# start failed (a port clash) stays behind under its fixed name, and every later dirty
+# deployment of that package fails with "Conflict. The container name ... is already in use"
+# (88 tests of one run, 2026-12-03). No other run is going (the lock above), and only
+# Complement's own names are touched: other labs share this Docker daemon.
+docker ps -a --format '{{.ID}} {{.Names}}' | awk '$2 ~ /^complement_/ { print $1 }' \
+  | xargs -r docker rm -f >/dev/null || echo "complement.sh: removing old Complement containers failed" >&2
+docker network ls --format '{{.ID}} {{.Name}}' | awk '$2 ~ /^complement_/ { print $1 }' \
+  | xargs -r docker network rm >/dev/null 2>&1 || true
+
 DOCKER_BUILDKIT=1 docker build -q -t "$IMAGE" -f tests/complement/Dockerfile . >/dev/null
 echo "built $IMAGE"
 # Every build leaves the image before it untagged and adds to BuildKit's cache, which BuildKit
