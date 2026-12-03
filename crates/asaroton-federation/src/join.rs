@@ -819,11 +819,12 @@ impl Federation {
                         })
                         .await?
                         .stream_ordering;
-                    let stripped: Vec<Value> = resp
-                        .knock_room_state
-                        .iter()
-                        .filter_map(|s| serde_json::to_value(s).ok())
-                        .collect();
+                    let stripped = asaroton_service::sync::received_stripped_state(
+                        resp.knock_room_state
+                            .iter()
+                            .filter_map(|s| serde_json::to_value(s).ok())
+                            .collect(),
+                    );
                     services
                         .store
                         .set_invite_state(room_id, user_id, &stripped)
@@ -1319,6 +1320,7 @@ impl Federation {
         if content.get("membership").and_then(|m| m.as_str()) != Some("invite") {
             return Err(Error::Rejected("not an invite".into()));
         }
+        let stripped_state = stripped_state.map(asaroton_service::sync::received_stripped_state);
         // Rooms identified by their create event: the invite must prove which room it is.
         if rules.room_id_format == ruma::room_version_rules::RoomIdFormatVersion::V2
             && let Some(stripped) = &stripped_state

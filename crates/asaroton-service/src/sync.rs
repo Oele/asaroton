@@ -1375,6 +1375,34 @@ impl Services {
 }
 
 /// Event types that belong in stripped state.
+/// The most entries of stripped state kept from another server's invite or knock answer.
+pub const MAX_RECEIVED_STRIPPED_STATE: usize = 50;
+/// The most bytes one entry of it may have.
+pub const MAX_STRIPPED_STATE_ENTRY_BYTES: usize = 16 * 1024;
+
+/// What is kept of the stripped state another server sends with an invite, or answers a
+/// knock with: it reaches the invitee's sync as it is, so only entries of the form the spec
+/// gives (a string `type`, `state_key` and `sender`, an object `content`) of a sensible size,
+/// one per type and state key, at most [`MAX_RECEIVED_STRIPPED_STATE`] (tracker #153, after
+/// Synapse's GHSA-f3r3).
+pub fn received_stripped_state(entries: Vec<Value>) -> Vec<Value> {
+    let mut seen = std::collections::HashSet::new();
+    entries
+        .into_iter()
+        .filter(|e| {
+            let text = |k: &str| e.get(k).and_then(Value::as_str);
+            let (Some(ty), Some(key), Some(_)) = (text("type"), text("state_key"), text("sender"))
+            else {
+                return false;
+            };
+            e.get("content").is_some_and(Value::is_object)
+                && serde_json::to_vec(e).map_or(0, |b| b.len()) <= MAX_STRIPPED_STATE_ENTRY_BYTES
+                && seen.insert((ty.to_owned(), key.to_owned()))
+        })
+        .take(MAX_RECEIVED_STRIPPED_STATE)
+        .collect()
+}
+
 pub fn is_stripped_state_type(ty: Option<&StateEventType>) -> bool {
     matches!(
         ty,
