@@ -28,6 +28,7 @@ import hashlib, json, re, time, urllib.parse, uuid
 from nacl.signing import SigningKey
 
 from fedlab import SERVER_NAME, b64, canonical, check, run_lab, signed_event, wait_for
+from fedlab import query as db_query
 
 DAY = 86_400_000
 
@@ -234,6 +235,32 @@ def run(hs, peers):
     verdict = r.get("pdus", {}).get(m4_id, {})
     time.sleep(1)
     check(st == 200 and "no keys" in verdict.get("error", "") and "dated after the key runs out" not in bodies(), f"an event dated after its key's validity is refused ({st} {verdict})")
+
+    # ---- 5. a key is believed for at most seven days past the fetch, whatever its server
+    # states (the specification's bound; tracker #136: a year was believed for half a year)
+    def keys_for_a_year():
+        doc = {"server_name": rotated.name, "valid_until_ts": int(time.time() * 1000) + 365 * DAY,
+               "verify_keys": {"ed25519:k1": {"key": b64(bytes(rotated.key.verify_key))}}, "old_verify_keys": {}}
+        doc["signatures"] = {rotated.name: {"ed25519:k1": rotated.sign(doc)}}
+        return doc
+
+    rotated.server_keys = keys_for_a_year
+    # A fresh process: the key miss of step 4 is remembered for ten minutes, and would keep
+    # it from asking again.
+    hs.stop()
+    hs.start()
+    m5_id, m5 = room.message("dated six days ahead", m2_id, now + 6 * DAY)
+    st, r = send(m5)
+    wait_for(lambda: "dated six days ahead" in bodies(), 5)
+    check(st == 200 and r.get("pdus", {}).get(m5_id) == {}, f"a server stating a year: an event dated six days ahead is accepted ({st} {r.get('pdus')})")
+    rows = db_query(f"SELECT valid_until_ts FROM remote_server_keys WHERE server_name = '{rotated.name}' AND key_id = 'ed25519:k1'")
+    refresh = int(rows[0][0]) if rows else 0
+    check(0 < refresh - now <= 3.6 * DAY, f"its copy is due for a refresh within three and a half days, not half a year ({(refresh - now) / DAY:.1f} days)")
+    m6_id, m6 = room.message("dated eight days ahead", m2_id, now + 8 * DAY)
+    st, r = send(m6)
+    verdict = r.get("pdus", {}).get(m6_id, {})
+    time.sleep(1)
+    check(st == 200 and "no keys" in verdict.get("error", "") and "dated eight days ahead" not in bodies(), f"an event dated eight days ahead is refused ({st} {verdict})")
     check(hs.proc.poll() is None, "the server is still running")
 
 

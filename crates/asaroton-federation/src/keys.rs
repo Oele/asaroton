@@ -354,10 +354,12 @@ impl Federation {
         asaroton_core::signing::verify_json(&map, &to_verify)
             .map_err(|e| Error::Protocol(format!("server key response not validly signed: {e}")))?;
 
-        // Spec: cache for at most half the remaining validity period.
+        // Spec: a key is valid until the lesser of the stated validity and seven days from
+        // now; the copy is refreshed at half of that. (Without the cap, a server stating a year
+        // was believed for half a year, and not asked again before: tracker #136.)
         let valid_until = i64::try_from(u64::from(parsed.valid_until_ts.0)).unwrap_or(i64::MAX);
         let now = now_ts();
-        let effective_valid_until = now + (valid_until - now).max(0) / 2;
+        let effective_valid_until = refresh_at(valid_until, now);
         // A response that has run out is what a notary keeps of a key the server has since
         // replaced. It is stored with the validity it really had: enough for events signed
         // back then, and a newer event signed with it prompts a fresh look at the server.
@@ -474,18 +476,26 @@ pub fn event_signature_servers(event: &CanonicalJsonObject) -> Vec<OwnedServerNa
 /// fetched, whatever it states (the specification's bound).
 const MAX_VOUCHED_MS: i64 = 7 * 24 * 3600 * 1000;
 
+/// When a copy of a key document stating validity up to `stated`, fetched at `now`, is due for
+/// a refresh: halfway to the lesser of `stated` and seven days on.
+fn refresh_at(stated: i64, now: i64) -> i64 {
+    let until = stated.min(now.saturating_add(MAX_VOUCHED_MS));
+    now + (until - now).max(0) / 2
+}
+
 /// Until when a cached key is vouched for by the document it came in: what the server stated,
-/// bounded as the specification says. This is not `valid_until_ts`, which is when the copy is
-/// due for a refresh (half the stated validity).
+/// and never more than seven days past the fetch (the specification's bound, whatever the
+/// stored refresh time says). This is not `valid_until_ts`, which is when the copy is due for
+/// a refresh.
 fn vouched_until(key: &RemoteVerifyKey) -> i64 {
+    let bound = key.fetched_ts.saturating_add(MAX_VOUCHED_MS);
     serde_json::from_str::<serde_json::Value>(&key.key_json)
         .ok()
         .and_then(|doc| doc.get("valid_until_ts")?.as_i64())
         .map_or(key.valid_until_ts, |stated| {
-            stated
-                .min(key.fetched_ts.saturating_add(MAX_VOUCHED_MS))
-                .max(key.valid_until_ts)
+            stated.min(bound).max(key.valid_until_ts)
         })
+        .min(bound)
 }
 
 /// Whether the key vouches for a signature made at `at`: a retired key up to the moment it
@@ -520,10 +530,19 @@ mod validity_tests {
         assert!(vouches_at(&fresh, 100 * DAY + DAY / 2 + 1));
         assert!(vouches_at(&fresh, 101 * DAY));
         assert!(!vouches_at(&fresh, 101 * DAY + 1));
-        // A server that states a year is believed for seven days.
-        let generous = key(465 * DAY, 100 * DAY + DAY, 100 * DAY, None);
+        // A server that states a year is believed for seven days, and asked again after
+        // three and a half (tracker #136: it was believed for half the year).
+        assert_eq!(refresh_at(465 * DAY, 100 * DAY), 100 * DAY + 7 * DAY / 2);
+        let generous = key(465 * DAY, refresh_at(465 * DAY, 100 * DAY), 100 * DAY, None);
         assert!(vouches_at(&generous, 107 * DAY));
         assert!(!vouches_at(&generous, 107 * DAY + 1));
+        // A copy stored before the cap, due for a refresh half a year on, is bounded too.
+        let stored_before = key(465 * DAY, 282 * DAY, 100 * DAY, None);
+        assert!(!vouches_at(&stored_before, 107 * DAY + 1));
+        // A short stated validity is halved as before.
+        assert_eq!(refresh_at(101 * DAY, 100 * DAY), 100 * DAY + DAY / 2);
+        // One that has run out is due at once.
+        assert_eq!(refresh_at(99 * DAY, 100 * DAY), 100 * DAY);
         // A retired key vouches up to its retirement, whatever its document states.
         let retired = key(101 * DAY, 100 * DAY, 100 * DAY, Some(50 * DAY));
         assert!(vouches_at(&retired, 50 * DAY));
