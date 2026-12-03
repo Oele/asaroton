@@ -272,9 +272,15 @@ class Peer:
     def make_join_event(self, hs_fed, room_id, localpart):
         """Ask the homeserver for a join template (room version 11) and sign it as a user of
         this mock server. Returns (user_id, event_id, event); nothing is sent yet."""
+        return self.make_membership_event(hs_fed, room_id, localpart, "join")
+
+    def make_membership_event(self, hs_fed, room_id, localpart, kind):
+        """`make_join` or `make_leave` (`kind`), signed as a user of this mock server.
+        Returns (user_id, event_id, event); nothing is sent yet."""
         user = f"@{localpart}:{self.name}"
         q = urllib.parse.quote
-        st, r = self.fed(hs_fed, "GET", f"/_matrix/federation/v1/make_join/{q(room_id, safe='')}/{q(user, safe='')}?ver=11")
+        ver = "?ver=11" if kind == "join" else ""
+        st, r = self.fed(hs_fed, "GET", f"/_matrix/federation/v1/make_{kind}/{q(room_id, safe='')}/{q(user, safe='')}{ver}")
         assert st == 200, (st, r)
         ev = r["event"]
         ev.pop("origin", None)
@@ -295,6 +301,14 @@ class Peer:
         st, r = self.fed(hs_fed, "PUT", f"/_matrix/federation/v2/send_join/{q(room_id, safe='')}/{q(event_id, safe='')}", ev)
         assert st == 200, (st, r)
         return user
+
+    def leave(self, hs_fed, room_id, localpart):
+        """Leave a room as a user of this mock server. Returns the leave event's ID."""
+        _, event_id, ev = self.make_membership_event(hs_fed, room_id, localpart, "leave")
+        q = urllib.parse.quote
+        st, r = self.fed(hs_fed, "PUT", f"/_matrix/federation/v2/send_leave/{q(room_id, safe='')}/{q(event_id, safe='')}", ev)
+        assert st == 200, (st, r)
+        return event_id
 
 
 # ---------------------------------------------------------------- the server under test

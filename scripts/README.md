@@ -74,6 +74,7 @@ They need `cargo build`, the development database role from `.env.example`, and 
 | `scripts/ssrestarttest.py` | Sliding sync connections and presence survive an orderly restart (a deploy): the old `pos` carries on, typing is reset, a status message stays; after a crash `M_UNKNOWN_POS` and no presence, as before |
 | `scripts/idlewaketest.py` | A waiting `/sync` or sliding sync is not woken by the device lists of people it shares no room with, and is woken at once by those of a room mate (#133) |
 | `scripts/ssaccountdatatest.py [ROUNDS]` | A change to global account data reaches the user's sliding sync, also when the connection is being answered for another reason at that moment |
+| `scripts/partialjointest.py` | Partial-state joins (`omit_members`) as the resident server: no memberships (heroes kept in a room without a name), `servers_in_room`, an auth chain that covers the join, and the resync through `/state_ids` and `/state`; v1 ignores the flag |
 | `scripts/fedsendertest.py` | The federation sender: order, retries, what a failing destination costs the others |
 | `scripts/fedcontacttest.py` | Contact from a destination ends the backoff towards it, except a delay it asked for |
 | `scripts/fedrechecktest.py` | Events that could not be checked when they came are checked again later |

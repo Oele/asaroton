@@ -386,7 +386,7 @@ pub async fn send_join_v2(
     let raw = asaroton_core::canonical::from_str(req.body.pdu.get())?;
     check_membership_shape(&raw, "join")?;
     let room_state = fed
-        .send_join(&origin, &req.body.room_id, raw)
+        .send_join(&origin, &req.body.room_id, raw, req.body.omit_members)
         .await
         .map_err(fed_err)?;
     Ok(create_join_event::v2::Response::new(room_state))
@@ -394,9 +394,11 @@ pub async fn send_join_v2(
 
 async fn send_join_v1_handler(
     axum::extract::State(state): axum::extract::State<AppState>,
-    req: Ruma<create_join_event::v2::Request>,
+    mut req: Ruma<create_join_event::v2::Request>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
+    // v1 has no partial state: its answer has nowhere to say that members were left out.
+    req.body.omit_members = false;
     match send_join_v2(state, req).await {
         Ok(resp) => {
             let body = serde_json::to_value(&resp.room_state).unwrap_or(Value::Null);

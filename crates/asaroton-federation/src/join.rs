@@ -1024,11 +1024,14 @@ impl Federation {
     }
 
     /// `PUT /send_join`: accept a remote user's join.
+    /// `PUT /send_join`. With `omit_members` (Matrix v1.6, "faster joins") the answer leaves
+    /// out the memberships the joining server can fetch later: see [`partial_join_state`].
     pub async fn send_join(
         &self,
         origin: &ServerName,
         room_id: &RoomId,
         raw: CanonicalJsonObject,
+        omit_members: bool,
     ) -> Result<create_join_event::v2::RoomState> {
         let services = &self.services;
         let room = services
@@ -1100,11 +1103,24 @@ impl Federation {
                 s
             }
         };
+        let (state_before, servers_in_room) = if omit_members {
+            let (state, servers) = partial_join_state(&state_before, pdu.sender());
+            let state: Vec<asaroton_store::StoredEvent> = state.into_iter().cloned().collect();
+            (state, Some(servers))
+        } else {
+            (state_before, None)
+        };
         let state_ids: Vec<OwnedEventId> = state_before
             .iter()
             .map(|e| e.pdu.event_id().to_owned())
             .collect();
-        let mut chain_ids = services.store.auth_chain(&state_ids).await?;
+        // The auth chain of what is returned; with members left out, also that of the join
+        // itself, whose auth events may include an omitted membership (an invite).
+        let mut seeds = state_ids.clone();
+        if omit_members {
+            seeds.push(pdu.event_id().to_owned());
+        }
+        let mut chain_ids = services.store.auth_chain(&seeds).await?;
         chain_ids.retain(|id| !state_ids.contains(id));
         let chain = services.store.get_events(&chain_ids).await?;
         crate::warn_if_chain_incomplete(room_id, "send_join", &chain_ids, &chain);
@@ -1120,7 +1136,11 @@ impl Federation {
             .collect();
         out.auth_chain = chain.iter().filter_map(|e| to_raw(&e.pdu).ok()).collect();
         out.event = to_raw(&pdu).ok();
-        out.members_omitted = false;
+        out.members_omitted = servers_in_room.is_some();
+        if let Some(servers) = &servers_in_room {
+            tracing::info!(%origin, %room_id, state = out.state.len(), auth_chain = out.auth_chain.len(), servers = servers.len(), "send_join answered with partial state");
+        }
+        out.servers_in_room = servers_in_room;
         Ok(out)
     }
 
@@ -1472,6 +1492,224 @@ pub(crate) fn auth_order<T>(
     order.extend(rest);
     let mut slots: Vec<Option<T>> = items.into_iter().map(Some).collect();
     order.into_iter().filter_map(|i| slots[i].take()).collect()
+}
+
+/// What a `send_join` with `omit_members` returns of the state before the join (Matrix v1.6):
+/// every state event but the memberships, except, in a room without a name or canonical
+/// alias, the memberships of its heroes as `/sync` picks them (the first five joined or
+/// invited members by stream order, the joining user left out; those who left or were banned
+/// when there are none), so that the joining server can name the room before it has all
+/// members. Also the servers with joined members before the join, sorted.
+fn partial_join_state<'a>(
+    state: &'a [asaroton_store::StoredEvent],
+    joiner: &UserId,
+) -> (Vec<&'a asaroton_store::StoredEvent>, Vec<String>) {
+    let content = |e: &asaroton_store::StoredEvent| {
+        serde_json::from_str::<Value>(e.pdu.content().get()).unwrap_or(Value::Null)
+    };
+    let text = |e: &asaroton_store::StoredEvent, key: &str| {
+        content(e)
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+    };
+    // An empty name or alias names nothing, as for the room summary of `/sync`.
+    let named = state.iter().any(|e| {
+        e.pdu.state_key() == Some("")
+            && match e.pdu.event_type() {
+                TimelineEventType::RoomName => text(e, "name"),
+                TimelineEventType::RoomCanonicalAlias => text(e, "alias"),
+                _ => false,
+            }
+    });
+    let mut members: Vec<(&asaroton_store::StoredEvent, String)> = state
+        .iter()
+        .filter(|e| e.pdu.event_type() == &TimelineEventType::RoomMember)
+        .map(|e| {
+            let membership = content(e)
+                .get("membership")
+                .and_then(Value::as_str)
+                .unwrap_or("leave")
+                .to_owned();
+            (e, membership)
+        })
+        .collect();
+    members.sort_by_key(|(e, _)| e.stream_ordering);
+    let mut servers: Vec<String> = members
+        .iter()
+        .filter(|(_, m)| m == "join")
+        .filter_map(|(e, _)| e.pdu.state_key())
+        .filter_map(|u| UserId::parse(u).ok())
+        .map(|u| u.server_name().to_string())
+        .collect();
+    servers.sort();
+    servers.dedup();
+    let mut heroes: Vec<&asaroton_store::StoredEvent> = Vec::new();
+    if !named {
+        let others = |wanted: &[&str]| -> Vec<&'a asaroton_store::StoredEvent> {
+            members
+                .iter()
+                .filter(|(e, m)| {
+                    wanted.contains(&m.as_str()) && e.pdu.state_key() != Some(joiner.as_str())
+                })
+                .map(|(e, _)| *e)
+                .take(5)
+                .collect()
+        };
+        heroes = others(&["join", "invite"]);
+        if heroes.is_empty() {
+            heroes = others(&["leave", "ban"]);
+        }
+    }
+    let kept = state
+        .iter()
+        .filter(|e| {
+            e.pdu.event_type() != &TimelineEventType::RoomMember
+                || heroes.iter().any(|h| h.pdu.event_id() == e.pdu.event_id())
+        })
+        .collect();
+    (kept, servers)
+}
+
+#[cfg(test)]
+mod partial_join_state_tests {
+    use super::partial_join_state;
+    use asaroton_store::StoredEvent;
+    use ruma::{OwnedRoomId, OwnedUserId, UserId, events::TimelineEventType};
+    use serde_json::{Value, json};
+
+    /// A state event at stream position `n`.
+    fn ev(ty: &str, key: &str, content: &Value, n: i64) -> StoredEvent {
+        let rules = asaroton_core::room_version::rules(&ruma::RoomVersionId::V11).unwrap();
+        let key_pair = asaroton_core::SigningKey::generate("t").unwrap();
+        let pdu = asaroton_core::builder::PduBuilder::new(
+            OwnedUserId::try_from("@a:x.test").unwrap(),
+            TimelineEventType::from(ty),
+        )
+        .room_id(OwnedRoomId::try_from("!r:x.test").unwrap())
+        .state_key(key)
+        .content(content)
+        .unwrap()
+        .depth(ruma::UInt::try_from(n).unwrap())
+        .build(&rules, &key_pair, ruma::server_name!("x.test"))
+        .unwrap();
+        crate::receive::stored_from(pdu, n, None)
+    }
+
+    fn member(user: &str, membership: &str, n: i64) -> StoredEvent {
+        ev(
+            "m.room.member",
+            user,
+            &json!({ "membership": membership }),
+            n,
+        )
+    }
+
+    fn base() -> Vec<StoredEvent> {
+        vec![
+            ev("m.room.create", "", &json!({}), 1),
+            ev("m.room.power_levels", "", &json!({}), 3),
+            ev(
+                "m.room.join_rules",
+                "",
+                &json!({ "join_rule": "public" }),
+                4,
+            ),
+        ]
+    }
+
+    fn keys(kept: &[&StoredEvent]) -> Vec<String> {
+        let mut out: Vec<String> = kept
+            .iter()
+            .map(|e| format!("{}|{}", e.pdu.event_type(), e.pdu.state_key().unwrap_or("")))
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn joiner() -> &'static UserId {
+        ruma::user_id!("@charlie:remote.test")
+    }
+
+    #[test]
+    fn a_room_without_a_name_keeps_its_heroes_and_names_the_joined_servers() {
+        let mut state = base();
+        // Seven members, joined from three servers; one left, one is invited; the joiner was
+        // invited before.
+        for (i, user) in [
+            "@m1:x.test",
+            "@m2:y.test",
+            "@m3:x.test",
+            "@m4:z.test",
+            "@m5:x.test",
+            "@m6:x.test",
+        ]
+        .iter()
+        .enumerate()
+        {
+            state.push(member(user, "join", 10 + i64::try_from(i).unwrap()));
+        }
+        state.push(member("@gone:w.test", "leave", 2));
+        state.push(member("@inv:v.test", "invite", 30));
+        state.push(member("@charlie:remote.test", "invite", 5));
+        let (kept, servers) = partial_join_state(&state, joiner());
+        // The first five joined or invited by stream order, the joiner left out.
+        assert_eq!(
+            keys(&kept),
+            [
+                "m.room.create|",
+                "m.room.join_rules|",
+                "m.room.member|@m1:x.test",
+                "m.room.member|@m2:y.test",
+                "m.room.member|@m3:x.test",
+                "m.room.member|@m4:z.test",
+                "m.room.member|@m5:x.test",
+                "m.room.power_levels|",
+            ]
+        );
+        // Joined servers only: not the one that left, the invited one or the joiner's.
+        assert_eq!(servers, ["x.test", "y.test", "z.test"]);
+    }
+
+    #[test]
+    fn a_named_room_keeps_no_memberships() {
+        for named in [
+            ev("m.room.name", "", &json!({ "name": "Lobby" }), 6),
+            ev(
+                "m.room.canonical_alias",
+                "",
+                &json!({ "alias": "#lobby:x.test" }),
+                6,
+            ),
+        ] {
+            let mut state = base();
+            state.push(named);
+            state.push(member("@m1:x.test", "join", 10));
+            let (kept, servers) = partial_join_state(&state, joiner());
+            assert!(
+                kept.iter()
+                    .all(|e| e.pdu.event_type() != &TimelineEventType::RoomMember)
+            );
+            assert_eq!(kept.len(), 4);
+            assert_eq!(servers, ["x.test"]);
+        }
+    }
+
+    #[test]
+    fn an_empty_name_names_nothing_and_without_members_those_who_left_are_heroes() {
+        let mut state = base();
+        state.push(ev("m.room.name", "", &json!({ "name": "" }), 6));
+        state.push(member("@left:x.test", "leave", 10));
+        state.push(member("@banned:y.test", "ban", 11));
+        let (kept, servers) = partial_join_state(&state, joiner());
+        let members: Vec<&str> = kept
+            .iter()
+            .filter(|e| e.pdu.event_type() == &TimelineEventType::RoomMember)
+            .filter_map(|e| e.pdu.state_key())
+            .collect();
+        assert_eq!(members, ["@left:x.test", "@banned:y.test"]);
+        assert_eq!(servers, Vec::<String>::new());
+    }
 }
 
 #[cfg(test)]
