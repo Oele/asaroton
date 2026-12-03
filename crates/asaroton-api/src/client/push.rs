@@ -49,6 +49,13 @@ pub async fn set_rule(
     req: Ruma<set_pushrule::v3::Request>,
 ) -> Result<set_pushrule::v3::Response> {
     let user_id = &req.sender()?.user_id;
+    // The body holds the rule's pattern, conditions and actions, as sent.
+    if let Some(why) = req
+        .json()?
+        .and_then(|body| asaroton_service::push::push_rule_refusal(&body))
+    {
+        return Err(Error::invalid_param(why));
+    }
     let (_turn, mut rules) = services.push_rules_to_change(user_id).await?;
     rules
         .insert(
@@ -72,6 +79,9 @@ pub async fn set_rule(
             }
             _ => Error::invalid_param("Invalid push rule."),
         })?;
+    if let Some(why) = asaroton_service::push::push_ruleset_refusal(&rules) {
+        return Err(Error::invalid_param(why));
+    }
     services.save_push_rules(user_id, &rules).await?;
     Ok(set_pushrule::v3::Response::new())
 }
@@ -136,6 +146,12 @@ pub async fn set_actions(
     req: Ruma<set_pushrule_actions::v3::Request>,
 ) -> Result<set_pushrule_actions::v3::Response> {
     let user_id = &req.sender()?.user_id;
+    if let Some(why) = req
+        .json()?
+        .and_then(|body| asaroton_service::push::push_rule_refusal(&body))
+    {
+        return Err(Error::invalid_param(why));
+    }
     let (_turn, mut rules) = services.push_rules_to_change(user_id).await?;
     rules
         .set_actions(
@@ -144,6 +160,9 @@ pub async fn set_actions(
             req.body.actions.clone(),
         )
         .map_err(|_| rule_not_found())?;
+    if let Some(why) = asaroton_service::push::push_ruleset_refusal(&rules) {
+        return Err(Error::invalid_param(why));
+    }
     services.save_push_rules(user_id, &rules).await?;
     Ok(set_pushrule_actions::v3::Response::new())
 }

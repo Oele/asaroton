@@ -16,6 +16,28 @@ use serde_json::Value;
 
 use crate::{Result, Services};
 
+/// The actions of a user's push rules for an event. Where evaluating them panics (ruma's regex
+/// builder gives up on a long keyword pattern: rules from before the limits of tracker #145),
+/// the event does not notify: the panic costs neither the push worker, which serves every
+/// user, nor the user's sync.
+async fn actions_of<'a>(
+    ruleset: &'a ruma::push::Ruleset,
+    event: &Raw<Value>,
+    ctx: &PushConditionRoomCtx,
+) -> &'a [Action] {
+    use futures::FutureExt;
+    match std::panic::AssertUnwindSafe(ruleset.get_actions(event, ctx))
+        .catch_unwind()
+        .await
+    {
+        Ok(actions) => actions,
+        Err(_) => {
+            tracing::warn!(user = %ctx.user_id, room = %ctx.room_id, "evaluating the push rules panicked: the event does not notify");
+            &[]
+        }
+    }
+}
+
 /// Notification and highlight counts.
 #[derive(Debug, Clone, Default)]
 pub struct Counts {
@@ -260,7 +282,7 @@ impl Services {
                 continue;
             };
             let raw: Raw<Value> = Raw::from_json(raw);
-            let actions = ruleset.get_actions(&raw, &push_ctx).await;
+            let actions = actions_of(&ruleset, &raw, &push_ctx).await;
             let notify = actions.iter().any(|a| matches!(a, Action::Notify));
             if !notify {
                 continue;
@@ -377,7 +399,7 @@ impl Services {
     ) -> Option<bool> {
         let raw = serde_json::value::to_raw_value(&ev.pdu.to_client_json()).ok()?;
         let raw: Raw<Value> = Raw::from_json(raw);
-        let actions = ruleset.get_actions(&raw, push_ctx).await;
+        let actions = actions_of(ruleset, &raw, push_ctx).await;
         if !actions.iter().any(|a| matches!(a, Action::Notify)) {
             return None;
         }

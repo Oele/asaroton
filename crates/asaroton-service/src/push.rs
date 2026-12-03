@@ -12,6 +12,92 @@ use serde_json::Value;
 
 use crate::{Error, Notification, Result, Services, txn::TxnTurn};
 
+// Limits on the push rules a user sets (tracker #145). Every rule is evaluated for every event
+// in the user's rooms, in the push worker and for unread counts. A keyword (content) rule builds
+// a regular expression each time: against a message of 64 KiB one of 256 bytes costs 3-9 ms,
+// a hundred of them 220 ms, and one of some ten thousand bytes makes the regex builder give up
+// with a panic. Other patterns (`event_match`) cost a fraction of a millisecond each.
+
+/// The longest pattern of a rule, in bytes.
+pub const MAX_PUSH_PATTERN_BYTES: usize = 256;
+/// Keyword (content) rules a user may have, besides the server's.
+pub const MAX_KEYWORD_RULES: usize = 50;
+/// Rules of all kinds a user may have, besides the server's.
+pub const MAX_USER_PUSH_RULES: usize = 1000;
+/// Conditions of one rule.
+pub const MAX_PUSH_RULE_CONDITIONS: usize = 20;
+/// One rule, as JSON.
+pub const MAX_PUSH_RULE_BYTES: usize = 4096;
+/// A user's whole ruleset, as JSON.
+pub const MAX_PUSH_RULESET_BYTES: usize = 512 * 1024;
+
+/// Why a rule a user sends (a new one, or new actions for one) may not be stored, if so:
+/// `json` is the rule as sent.
+#[must_use]
+pub fn push_rule_refusal(json: &Value) -> Option<String> {
+    let size = serde_json::to_vec(json).map_or(usize::MAX, |v| v.len());
+    if size > MAX_PUSH_RULE_BYTES {
+        return Some(format!(
+            "a push rule may take at most {MAX_PUSH_RULE_BYTES} bytes ({size})"
+        ));
+    }
+    let conditions = json
+        .get("conditions")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    if conditions.len() > MAX_PUSH_RULE_CONDITIONS {
+        return Some(format!(
+            "a push rule may have at most {MAX_PUSH_RULE_CONDITIONS} conditions"
+        ));
+    }
+    let patterns = std::iter::once(json)
+        .chain(conditions)
+        .filter_map(|v| v.get("pattern").and_then(Value::as_str));
+    for pattern in patterns {
+        if pattern.len() > MAX_PUSH_PATTERN_BYTES {
+            return Some(format!(
+                "a push rule's pattern may take at most {MAX_PUSH_PATTERN_BYTES} bytes"
+            ));
+        }
+    }
+    None
+}
+
+/// Why a user's ruleset may not be stored, if so: too many rules, or too large.
+#[must_use]
+pub fn push_ruleset_refusal(rules: &Ruleset) -> Option<String> {
+    let Ok(json) = serde_json::to_value(rules) else {
+        return Some("the rules cannot be read".to_owned());
+    };
+    let own = |kind: &str| {
+        json.get(kind).and_then(Value::as_array).map_or(0, |rules| {
+            rules
+                .iter()
+                .filter(|r| r.get("default").and_then(Value::as_bool) != Some(true))
+                .count()
+        })
+    };
+    let keywords = own("content");
+    if keywords > MAX_KEYWORD_RULES {
+        return Some(format!(
+            "at most {MAX_KEYWORD_RULES} keyword push rules are kept"
+        ));
+    }
+    let all: usize = json
+        .as_object()
+        .map_or(0, |kinds| kinds.keys().map(|k| own(k)).sum());
+    if all > MAX_USER_PUSH_RULES {
+        return Some(format!("at most {MAX_USER_PUSH_RULES} push rules are kept"));
+    }
+    let size = serde_json::to_vec(&json).map_or(usize::MAX, |v| v.len());
+    if size > MAX_PUSH_RULESET_BYTES {
+        return Some(format!(
+            "push rules may take at most {MAX_PUSH_RULESET_BYTES} bytes in all"
+        ));
+    }
+    None
+}
+
 /// The server default ruleset. The poll rules (MSC3930) match the event type with
 /// `event_match`, as the MSC and Synapse do, rather than ruma's `event_property_is`.
 pub fn default_ruleset(user_id: &UserId) -> Ruleset {
