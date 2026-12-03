@@ -8,7 +8,8 @@ Starts a throwaway asaroton and a mock homeserver that serves media, and checks 
   * a remote file larger than an upload may be is refused with M_TOO_LARGE: at once when the
     size is announced, and after reading no more than the limit when it is not;
   * an image that declares enormous dimensions is not decoded for a thumbnail, whether it was
-    uploaded here or comes from a remote server, while ordinary images are thumbnailed.
+    uploaded here or comes from a remote server, while ordinary images are thumbnailed;
+  * an upload as large as /media/config allows is taken, a larger one refused.
 
 Needs what scripts/fedlab.py needs. Takes a few seconds.
 
@@ -169,6 +170,24 @@ def run(hs, peers):
     check(too_large(st, body, 413) and took < 3, f"an uploaded image declaring 40000x40000 pixels is not thumbnailed ({st}, {took:.2f} s)")
     st, body, ct, _ = fetch(hs, token, f"{local}/{upload(png(640, 480), 'ok.png')}?width=320&height=240&method=scale")
     check(st == 200 and ct == "image/png" and body[:4] == b"\x89PNG", f"an ordinary uploaded image is thumbnailed ({st})")
+
+    # ---- uploads up to the limit /media/config gives (tracker #154: above 64 MiB they failed)
+    def upload_status(size):
+        r = urllib.request.Request(hs.url + "/_matrix/media/v3/upload?filename=big.bin", data=b"\0" * size, method="POST")
+        r.add_header("Authorization", "Bearer " + token)
+        r.add_header("Content-Type", "application/octet-stream")
+        try:
+            with urllib.request.urlopen(r, timeout=120) as resp:
+                return resp.status
+        except urllib.error.HTTPError as e:
+            return e.code
+        except (urllib.error.URLError, ConnectionError):
+            return 0  # the server closed the connection before reading it all
+
+    st, body, _, _ = fetch(hs, token, "/_matrix/client/v1/media/config")
+    check(st == 200 and body and json.loads(body).get("m.upload.size") == LIMIT, f"/media/config gives {LIMIT // MIB} MiB")
+    got = upload_status(70 * MIB), upload_status(LIMIT + 1)
+    check(got == (200, 413), f"an upload of 70 MiB is taken, one over the limit refused ({got})")
     check(hs.proc.poll() is None, "the server is still running")
 
 

@@ -122,6 +122,9 @@ fn public_v6(ip: Ipv6Addr) -> bool {
     if s[0] == 0x0064 && s[1] == 0xff9b && s[2..6].iter().all(|x| *x == 0) {
         return public_v4(embedded(s[6], s[7])); // NAT64
     }
+    if s[..4].iter().all(|x| *x == 0) && s[4] == 0xffff && s[5] == 0 {
+        return public_v4(embedded(s[6], s[7])); // IPv4-translated (SIIT)
+    }
     if s[0] == 0x2002 {
         return public_v4(embedded(s[1], s[2])); // 6to4
     }
@@ -130,7 +133,13 @@ fn public_v6(ip: Ipv6Addr) -> bool {
         || (s[0] & 0xfe00) == 0xfc00                        // unique local
         || (s[0] & 0xffc0) == 0xfe80                        // link-local
         || (s[0] & 0xff00) == 0xff00                        // multicast
-        || (s[0] == 0x2001 && s[1] == 0x0db8); // documentation
+        || (s[0] & 0xffc0) == 0xfec0                        // site-local (deprecated)
+        || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 1)  // local-use NAT64, any network behind it
+        || (s[0] == 0x0100 && s[1..4].iter().all(|x| *x == 0)) // discard-only
+        // IETF protocol assignments (Teredo, which reaches any IPv4 address through relays,
+        // benchmarking, ORCHID), and documentation (tracker #154).
+        || (s[0] == 0x2001 && s[1] < 0x0200)
+        || (s[0] == 0x2001 && s[1] == 0x0db8);
     !internal
 }
 
@@ -348,6 +357,14 @@ mod tests {
             "fe80::1",
             "ff02::1",
             "2001:db8::1",
+            "64:ff9b:1::7f00:1",
+            "64:ff9b:1::808:808",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "2001:2::1",
+            "fec0::1",
+            "100::1",
+            "::ffff:0:7f00:1",
+            "::ffff:0:a00:1",
         ] {
             assert!(!is_public(ip(internal)), "{internal}");
         }
@@ -367,6 +384,8 @@ mod tests {
             "2002:0808:0808::1",
             "2a00:1450:400e::200e",
             "2001:4860:4860::8888",
+            "2001:200::1",
+            "::ffff:0:808:808",
         ] {
             assert!(is_public(ip(public)), "{public}");
         }

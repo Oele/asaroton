@@ -577,10 +577,9 @@ async fn deliver(services: &Services, outbound: &Outbound, pusher: &Pusher, noti
             .await
         {
             Ok(resp) if resp.status().is_success() => {
-                let rejected: Vec<String> = resp
-                    .json::<Value>()
+                let rejected: Vec<String> = bounded_answer(resp)
                     .await
-                    .ok()
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
                     .and_then(|v| v.get("rejected").cloned())
                     .and_then(|r| serde_json::from_value(r).ok())
                     .unwrap_or_default();
@@ -603,6 +602,28 @@ async fn deliver(services: &Services, outbound: &Outbound, pusher: &Pusher, noti
         tokio::time::sleep(delay).await;
         delay *= 2;
     }
+}
+
+/// The most of a push gateway's answer that is read: it is a short list of rejected pushkeys.
+const MAX_GATEWAY_ANSWER_BYTES: usize = 64 * 1024;
+
+/// A push gateway's answer, if it is no longer than [`MAX_GATEWAY_ANSWER_BYTES`]; a longer
+/// one is not read further (tracker #154: it was read whole, whatever its size).
+async fn bounded_answer(mut resp: reqwest::Response) -> Option<Vec<u8>> {
+    if resp
+        .content_length()
+        .is_some_and(|n| n > MAX_GATEWAY_ANSWER_BYTES as u64)
+    {
+        return None;
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if body.len() + chunk.len() > MAX_GATEWAY_ANSWER_BYTES {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Some(body)
 }
 
 #[cfg(test)]

@@ -938,6 +938,7 @@ impl Federation {
             || membership.as_deref() != Some("knock")
             || pdu.state_key() != Some(pdu.sender().as_str())
             || pdu.sender().server_name() != origin
+            || pdu.room_id() != room_id
         {
             return Err(Error::Rejected("not a knock event".into()));
         }
@@ -1261,8 +1262,11 @@ impl Federation {
             .ok_or_else(|| Error::Rejected("unknown room".into()))?;
         let rules = room_version::rules(&room.room_version)?;
         let pdu = self.parse_and_verify(origin, raw, &rules).await?;
+        // Everything that needs no one else before the room's policy server is asked (tracker
+        // #154): an event for another room than the one named got that far.
         if pdu.event_type() != &TimelineEventType::RoomMember
             || pdu.sender().server_name() != origin
+            || pdu.room_id() != room_id
         {
             return Err(Error::Rejected("not a valid leave event".into()));
         }
@@ -1475,12 +1479,15 @@ impl Federation {
     ) -> Result<Value> {
         let services = &self.services;
         let prev_pdus = services.store.get_events(&ctx.extremities).await?;
+        // At most the largest integer canonical JSON holds: past it the template would be no
+        // valid event (tracker #154), as an event the room's depth had reached there.
         let depth = prev_pdus
             .iter()
             .map(|e| u64::from(e.pdu.depth()))
             .max()
             .unwrap_or(0)
-            + 1;
+            .saturating_add(1)
+            .min(u64::from(UInt::MAX));
         let content_obj = asaroton_core::canonical::from_json_value(content.clone())?;
         let content_raw = serde_json::value::RawValue::from_string(
             asaroton_core::canonical::to_string(&content_obj),

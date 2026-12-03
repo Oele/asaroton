@@ -29,6 +29,7 @@ a room it has nobody in). Three rooms:
   asked again. Only the refusals the spec defines for /sign reach the client as they are (a
   401 M_UNKNOWN_TOKEN becomes a 403 M_FORBIDDEN); an upgrade the policy server refuses makes
   no successor room. The bot's own message, signed by its server and its policy key, is accepted.
+  An event for another room than the one named is refused before the policy server is asked.
   Last, a policy server that does not answer: the client gets a 502 after about five seconds,
   and for a while after that the policy server is not asked again (events fail at once).
 
@@ -192,6 +193,13 @@ def run(hs, peers):
     check(st == 200, f"and a topic ({st})")
     got = [(p["type"], p.get("state_key")) for p in asked(room, since)]
     check(got == [("m.room.policy", "extra"), ("m.room.policy", None), ("m.room.topic", "")], f"all three are asked about ({got})")
+
+    print("-- an event for another room is refused before the policy server is asked")
+    before = marks()
+    _, wrong_id, wrong = other.make_membership_event(hs.fed, open_room, "carol", "leave")
+    st, r = other.fed(hs.fed, "PUT", f"/_matrix/federation/v2/send_leave/{urllib.parse.quote(room, safe='')}/{urllib.parse.quote(wrong_id, safe='')}", wrong)
+    check(400 <= st < 500 and marks() == before,
+          f"Carol's leave of the open room, sent for the guarded one: refused ({st}), nobody asked ({marks()} vs {before}; tracker #154)")
 
     print("-- the way out: m.room.policy needs no signature")
     ps.policy_mode = "refuse"

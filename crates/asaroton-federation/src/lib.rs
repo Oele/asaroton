@@ -98,6 +98,8 @@ pub struct Federation {
     event_cache: dashmap::DashMap<ruma::OwnedEventId, asaroton_core::Pdu>,
     /// `/state_ids` answers fetched while processing events, keyed by event: the state at a
     /// gap is needed more than once while the events around it are processed.
+    /// URL previews made in the last hour, by URL, with when they were made.
+    pub(crate) preview_cache: dashmap::DashMap<String, (std::time::Instant, serde_json::Value)>,
     state_at_cache: dashmap::DashMap<
         ruma::OwnedEventId,
         (asaroton_core::state::StateMap, Vec<ruma::OwnedEventId>),
@@ -164,6 +166,7 @@ impl Federation {
             joins_in_progress: dashmap::DashMap::new(),
             sender,
             event_cache: dashmap::DashMap::new(),
+            preview_cache: dashmap::DashMap::new(),
             state_at_cache: dashmap::DashMap::new(),
             auth_misses: dashmap::DashMap::new(),
             foreign_room_events: dashmap::DashMap::new(),

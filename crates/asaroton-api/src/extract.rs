@@ -23,6 +23,13 @@ use crate::{AppState, Error};
 
 /// Maximum request body we accept on the client and media APIs from an authenticated user.
 pub(crate) const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// `POST /_matrix/media/{v3,r0}/upload` and `PUT .../upload/{serverName}/{mediaId}`.
+fn is_upload_path(path: &str) -> bool {
+    path.strip_prefix("/_matrix/media/")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(_, rest)| rest == "upload" || rest.starts_with("upload/"))
+}
 /// ... from someone not authenticated (login, registration and the like): such bodies are
 /// small, and a large one costs the server before it knows who sent it (tracker #141).
 const MAX_UNAUTHENTICATED_BODY_BYTES: usize = 1024 * 1024;
@@ -330,6 +337,11 @@ where
         }
         let limit = match auth {
             Auth::Server => MAX_FEDERATION_BODY_BYTES,
+            // An upload may be as large as /media/config says, not only as other bodies: those
+            // between the two failed with 413 (tracker #154).
+            _ if sender.is_some() && is_upload_path(parts.uri.path()) => {
+                usize::try_from(asaroton_service::media::MAX_UPLOAD_BYTES).unwrap_or(usize::MAX)
+            }
             _ if sender.is_some() => MAX_BODY_BYTES,
             _ => MAX_UNAUTHENTICATED_BODY_BYTES,
         };
@@ -537,6 +549,24 @@ pub(crate) fn add_cors(headers: &mut http::HeaderMap) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn upload_paths_are_known() {
+        for path in [
+            "/_matrix/media/v3/upload",
+            "/_matrix/media/r0/upload",
+            "/_matrix/media/v3/upload/example.org/abc",
+        ] {
+            assert!(super::is_upload_path(path), "{path}");
+        }
+        for path in [
+            "/_matrix/media/v3/download/example.org/abc",
+            "/_matrix/client/v3/upload",
+            "/_matrix/media/v3/uploads",
+        ] {
+            assert!(!super::is_upload_path(path), "{path}");
+        }
+    }
+
     #[test]
     fn cors_keeps_the_headers_a_handler_exposes() {
         let exposed = |own: Option<&'static str>| {

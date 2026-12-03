@@ -3,6 +3,8 @@
 Forbidden") or an error page is not the page the user linked, so there is no preview, not one
 titled after the error. An image that answers with an error is not stored as the preview image.
 
+A preview is given again for an hour without fetching the page anew.
+
 A page larger than the server reads (1 MB of HTML) is previewed from its beginning, where the
 title and the og: tags are, not refused. A page that cannot be fetched is a 502, and the log
 names the site's host and the reason, not the URL.
@@ -22,6 +24,7 @@ from fedlab import check, free_port, run_lab
 
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
 PORT = free_port()
+HITS, HITS_LOCK = {}, threading.Lock()  # requests per path
 SITE = f"http://127.0.0.1:{PORT}"
 
 
@@ -44,6 +47,8 @@ class Site(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        with HITS_LOCK:
+            HITS[self.path] = HITS.get(self.path, 0) + 1
         if self.path == "/kiln":
             self.answer(200, article("Kiln opening on Saturday", "/kiln.png"))
         elif self.path == "/kiln.png":
@@ -74,6 +79,9 @@ def run(hs, peers):
     st, r = preview("/kiln")
     check(st == 200 and r.get("og:title") == "Kiln opening on Saturday" and str(r.get("og:image", "")).startswith("mxc://"),
           f"an article gets its title and image ({st}, {r.get('og:title')}, {r.get('og:image')})")
+    again = preview("/kiln")
+    check(again == (st, r) and HITS.get("/kiln") == 1 and HITS.get("/kiln.png") == 1,
+          f"asked again, the same preview, without fetching the page or its image anew ({HITS.get('/kiln')}, {HITS.get('/kiln.png')}; tracker #154)")
     st, r = preview("/waf")
     check(st == 200 and "og:title" not in r, f"a page the site refuses with 406 has no preview, not one titled after the refusal ({st}, {r})")
     st, r = preview("/moved")

@@ -239,12 +239,14 @@ impl Services {
         let (prev_pdus, left) = choose_prev_events(prev_pdus);
         let unreferenced: Vec<OwnedEventId> =
             left.iter().map(|e| e.pdu.event_id().to_owned()).collect();
+        // Capped at the largest integer canonical JSON holds (tracker #154).
         let next_depth = prev_pdus
             .iter()
             .map(|e| u64::from(e.pdu.depth()))
             .max()
             .unwrap_or(0)
-            + 1;
+            .saturating_add(1)
+            .min(u64::from(ruma::UInt::MAX));
         let prev_refs = prev_pdus
             .iter()
             .map(|e| asaroton_core::builder::EventRef {

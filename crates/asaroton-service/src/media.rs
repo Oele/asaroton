@@ -44,9 +44,12 @@ fn random_media_id() -> String {
         .collect()
 }
 
-/// Only safe characters end up in file names.
+/// Only safe characters end up in file names, and never a name of only dots (or none), which
+/// would be the directory itself or the one above it (tracker #154). Other names map as they
+/// always did, so that the files stored under them are found.
 fn safe_component(s: &str) -> String {
-    s.chars()
+    let name: String = s
+        .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
                 c
@@ -54,7 +57,12 @@ fn safe_component(s: &str) -> String {
                 '_'
             }
         })
-        .collect()
+        .collect();
+    if name.chars().all(|c| c == '.') {
+        format!("_{name}")
+    } else {
+        name
+    }
 }
 
 impl Services {
@@ -834,6 +842,16 @@ mod tests {
             .err()
             .unwrap_or_else(|| panic!("an empty image was thumbnailed"));
         assert_eq!(status(&err), Some(http::StatusCode::BAD_REQUEST));
+    }
+
+    #[test]
+    fn file_names_stay_in_their_directory() {
+        assert_eq!(safe_component(".."), "_..");
+        assert_eq!(safe_component("."), "_.");
+        assert_eq!(safe_component(""), "_");
+        assert_eq!(safe_component("../etc"), ".._etc");
+        assert_eq!(safe_component("abc.DEF-1_2"), "abc.DEF-1_2");
+        assert_eq!(safe_component("a/b c"), "a_b_c");
     }
 
     #[test]

@@ -11,6 +11,10 @@ use crate::{Error, Federation, Result};
 const MAX_HTML_BYTES: usize = 1024 * 1024;
 /// Bytes of image we are willing to cache.
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+/// How long a preview is given again without fetching the page anew.
+const PREVIEW_KEPT: Duration = Duration::from_hours(1);
+/// Previews kept at most; past it the expired ones go, then all.
+const MAX_PREVIEWS_KEPT: usize = 10_000;
 
 impl Federation {
     /// Build the OpenGraph-style preview object for a URL.
@@ -18,7 +22,25 @@ impl Federation {
     /// logged with the site's host and the reason, never the full URL: the weekly look at the
     /// logs sees which causes are common.
     pub async fn preview_url(&self, url: &str) -> Result<Value> {
+        // Each request fetched the page again and stored another copy of its image (tracker
+        // #154): a preview made in the last hour is given again.
+        if let Some(kept) = self.preview_cache.get(url)
+            && kept.0.elapsed() < PREVIEW_KEPT
+        {
+            return Ok(kept.1.clone());
+        }
         let result = self.fetch_preview(url).await;
+        if let Ok(preview) = &result {
+            if self.preview_cache.len() >= MAX_PREVIEWS_KEPT {
+                self.preview_cache
+                    .retain(|_, (at, _)| at.elapsed() < PREVIEW_KEPT);
+                if self.preview_cache.len() >= MAX_PREVIEWS_KEPT {
+                    self.preview_cache.clear();
+                }
+            }
+            self.preview_cache
+                .insert(url.to_owned(), (std::time::Instant::now(), preview.clone()));
+        }
         if let Err(e) = &result {
             let host = reqwest::Url::parse(url)
                 .ok()
