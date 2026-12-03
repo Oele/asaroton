@@ -73,6 +73,8 @@ def run(hs1, hs2):
     room = r["room_id"]
     st, r = hs2.req("POST", f"/_matrix/client/v3/join/{q(room)}?server_name={q(hs1.name)}", {}, btok)
     check(st == 200, f"bob (hs2) joined hs1's room ({st} {r if st != 200 else ''})")
+    joined = [line for line in hs2.log_lines("joined a room on another server") if room in line]
+    check(len(joined) == 1 and f"via={hs1.name}" in joined[0] and all(f"{k}=" in joined[0] for k in ("state", "send_join_ms", "check_ms", "store_ms", "total_ms")), f"hs2 logs the join with its timings ({joined})")
     time.sleep(1)
     # The SFU's address as hs1 tells its clients: signalling under hs1's own address.
     st, r = hs1.req("GET", "/_matrix/client/v1/rtc/transports", None, atok)

@@ -52,5 +52,5 @@ newest state is taken instead of running the version 1 algorithm, which the stat
 library does not implement. Only rooms created with version 1 and never upgraded are affected;
 the server logs a warning when it comes to be in such a room and when the approximation is used.
 Experimental Complement packages
-still not targeted: faster joins (MSC3902), owned state (MSC3757, needs the `org.matrix.msc3757.10`
+still not targeted: faster joins as the joining server (MSC3902; asaroton asks for the whole state, and answers partial-state joins as the resident server), owned state (MSC3757, needs the `org.matrix.msc3757.10`
 room version), MSC2836, MSC3389, MSC4242.

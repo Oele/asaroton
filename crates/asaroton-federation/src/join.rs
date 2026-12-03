@@ -91,6 +91,10 @@ impl Federation {
         reason: Option<&str>,
     ) -> Result<()> {
         let services = &self.services;
+        // How long each part of a join takes, logged when it succeeds: a join of a large room
+        // can take long, and this says whether that is the resident server's answer, our
+        // checking of what it sent, or storing it.
+        let started = std::time::Instant::now();
 
         // make_join
         let mut mj = prepare_join_event::v1::Request::new(room_id.to_owned(), user_id.to_owned());
@@ -138,8 +142,11 @@ impl Federation {
             serde_json::value::to_raw_value(&pdu_json)?,
         );
         sj.omit_members = false;
+        let asked = std::time::Instant::now();
         let sj_resp = self.client.send_long(server, sj).await?;
+        let answered = asked.elapsed();
         let room_state = sj_resp.room_state;
+        let checking = std::time::Instant::now();
 
         // The resident server may have added its signature (restricted joins); prefer their copy.
         let join = match &room_state.event {
@@ -185,7 +192,10 @@ impl Federation {
             ));
         }
 
+        let checked = checking.elapsed();
+        let (state_count, chain_count) = (state_events.len(), auth_chain.len());
         let _guard = services.lock_room(room_id).await;
+        let storing = std::time::Instant::now();
         let join_event_id = join.event_id().to_owned();
         self.persist_joined_room(
             room_id,
@@ -197,6 +207,17 @@ impl Federation {
             server,
         )
         .await?;
+        tracing::info!(
+            %room_id,
+            via = %server,
+            state = state_count,
+            auth_chain = chain_count,
+            send_join_ms = answered.as_millis(),
+            check_ms = checked.as_millis(),
+            store_ms = storing.elapsed().as_millis(),
+            total_ms = started.elapsed().as_millis(),
+            "joined a room on another server"
+        );
         // We tell the other servers about our join ourselves (the resident server does not
         // forward events from other servers). In a room with a policy server, only with its
         // signature (Matrix v1.18): we could not ask before the join, not knowing the room.
