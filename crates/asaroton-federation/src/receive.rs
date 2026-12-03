@@ -1160,14 +1160,17 @@ impl Federation {
         if let Some(lacking) = pdu.auth_events().iter().find(|id| !cited.contains_key(*id)) {
             return Ok(Err(lacking.clone()));
         }
+        // All the auth rules that its auth events decide: the state-independent ones too (the
+        // exact set of auth events, in this room; tracker #148), not only the state-dependent.
+        let lookup = |id: &ruma::EventId| cited.get(id).cloned();
         Ok(Ok(pdu
             .auth_events()
             .iter()
             .any(|id| cited.get(id).is_some_and(Pdu::rejected))
-            || auth::check_against_auth_events(pdu, rules, |id| {
-                cited.get(id).cloned()
-            })
-            .is_err()))
+            || auth::check_state_independent(pdu, rules, lookup)
+                .is_err()
+            || auth::check_against_auth_events(pdu, rules, lookup)
+                .is_err()))
     }
 
     /// The given events, from the cache or else the store. Events that are not stored are

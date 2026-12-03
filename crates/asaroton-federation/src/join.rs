@@ -420,7 +420,10 @@ impl Federation {
                 unchecked.insert(p.event_id().to_owned());
                 continue;
             }
-            let ok = auth::check_against_auth_events(p, rules, |id| all.get(id).cloned()).is_ok()
+            // The state-independent rules too (tracker #148): the exact set of auth events.
+            let lookup = |id: &ruma::EventId| all.get(id).cloned();
+            let ok = auth::check_state_independent(p, rules, lookup).is_ok()
+                && auth::check_against_auth_events(p, rules, lookup).is_ok()
                 && p.auth_events().iter().all(|a| !rejected.contains(a));
             if ok {
                 accepted.push(p.event_id().to_owned());

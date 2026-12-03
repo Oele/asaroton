@@ -22,6 +22,7 @@ They need `cargo build`, the development database role from `.env.example`, and 
 | Script | What it checks |
 |---|---|
 | `scripts/emulab/` | Element X in an Android emulator + headless Element Web, see its README |
+| `scripts/authsettest.py` | An event's auth events must be exactly the right set: one named twice, or one of a type the event does not need (also on an outlier it rests on), gets it rejected |
 | `scripts/fedpresencetest.py` | Presence fan-out over federation stays bounded (two throwaway servers, fedlab's `run_pair`) |
 | `scripts/ssinvitetest.py [URL]` | A pending invite does not stop sliding sync from long-polling |
 | `scripts/syncaccesstest.py [URL]` | Sync shows a user only what they may read: knocks, bans, declined invites, history visibility |

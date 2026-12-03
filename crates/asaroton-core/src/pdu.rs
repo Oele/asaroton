@@ -488,6 +488,11 @@ fn required_str<'a>(obj: &'a CanonicalJsonObject, key: &str) -> Result<&'a str> 
 
 /// Parse `prev_events` / `auth_events`, which are plain string arrays in room versions 3+ and
 /// `[event_id, {hashes}]` pairs in versions 1-2.
+///
+/// A prev event named twice is the same edge; the second is left out. Auth events are kept as
+/// given: the auth rules reject an event with two entries for one type and state key, and an
+/// event ID named twice is that (tracker #148: they were left out here, so the rule never saw
+/// them, and events that other servers reject were accepted).
 fn event_id_list(
     obj: &CanonicalJsonObject,
     key: &str,
@@ -511,7 +516,7 @@ fn event_id_list(
             _ => return Err(Error::InvalidPdu(format!("invalid entry in `{key}`"))),
         };
         let id = OwnedEventId::try_from(id)?;
-        if seen.insert(id.clone()) {
+        if key != "prev_events" || seen.insert(id.clone()) {
             out.push(id);
         }
     }
