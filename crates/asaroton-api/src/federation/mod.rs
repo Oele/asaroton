@@ -981,13 +981,25 @@ async fn filter_visible_to_server(
     let suffix = format!(":{origin}");
     let mut out = Vec::with_capacity(events.len());
     for ev in events {
+        // A membership change is visible to the server of its subject.
+        let about_origin = ev.pdu.event_type() == &ruma::events::TimelineEventType::RoomMember
+            && ev.pdu.state_key().is_some_and(|k| k.ends_with(&suffix));
         let group = if ev.pdu.is_state() {
             app.store.state_group_before(ev.pdu.event_id()).await?
         } else {
             ev.state_group
         };
         let Some(group) = group else {
-            out.push(ev.pdu);
+            // The state at the event is not known: the create event, which has nothing
+            // before it, or an outlier (fetched on its own, or as an auth event). Whether the
+            // origin may see an outlier cannot be told, so it goes out redacted, which keeps
+            // what auth checks need; it went out whole (tracker #137).
+            if about_origin || ev.pdu.event_type() == &ruma::events::TimelineEventType::RoomCreate {
+                out.push(ev.pdu);
+            } else if let Ok(redacted) = asaroton_core::redaction::redact_pdu(&ev.pdu, rules, None)
+            {
+                out.push(redacted);
+            }
             continue;
         };
         let state = app.store.state_at_group(group).await?;
@@ -1030,10 +1042,7 @@ async fn filter_visible_to_server(
                 }
             }
         }
-        // A membership change is visible to the server of its subject.
-        if ev.pdu.event_type() == &ruma::events::TimelineEventType::RoomMember
-            && ev.pdu.state_key().is_some_and(|k| k.ends_with(&suffix))
-        {
+        if about_origin {
             best = "join".into();
         }
         let visible = match visibility.as_str() {
