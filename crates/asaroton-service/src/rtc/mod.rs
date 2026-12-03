@@ -683,12 +683,13 @@ impl Services {
                         .mark_delegated_leave_connected(&leave.delay_id, now_ts())
                         .await?;
                 }
-                // A participant whose Matrix membership ended before the SFU learnt about
-                // it gets removed again (self-hosted LiveKit cannot revoke tokens).
+                // A participant whose Matrix membership ended, or whose account was locked
+                // or suspended, before it connected gets removed again: self-hosted LiveKit
+                // cannot revoke tokens, and one issued before is valid for an hour.
                 if let Some(p) = self.store.rtc_participant(lk_room, identity).await?
-                    && !self.is_joined(&p.room_id, &p.user_id).await?
+                    && let Some(why) = self.barred_from_call(&p).await?
                 {
-                    tracing::info!(user_id = %p.user_id, room_id = %p.room_id, "removing SFU participant that is no longer in the room");
+                    tracing::info!(user_id = %p.user_id, room_id = %p.room_id, why, "removing SFU participant that connected");
                     if let Err(e) = self
                         .sfu_rooms()?
                         .remove_participant(lk_room, identity)
@@ -735,6 +736,41 @@ impl Services {
         }
     }
 
+    /// Why a participant this server issued a token to may not be in the call any more, if
+    /// that is so: its user left the room, or its account is locked or suspended.
+    async fn barred_from_call(&self, p: &RtcParticipant) -> Result<Option<&'static str>> {
+        if !self.is_joined(&p.room_id, &p.user_id).await? {
+            return Ok(Some("no longer in the room"));
+        }
+        Ok(match self.store.get_user(&p.user_id).await? {
+            Some(u) if u.is_locked => Some("account locked"),
+            Some(u) if u.is_suspended => Some("account suspended"),
+            _ => None,
+        })
+    }
+
+    /// Ends the call connections of a local account an admin locked or suspended (Matrix
+    /// v1.12, v1.13): every participant identity issued to it in its rooms is removed from the
+    /// SFU. Its tokens stay valid until they run out, so one that connects again is removed
+    /// when it does (see `rtc_sfu_event`).
+    pub async fn rtc_remove_account(&self, user_id: &UserId, why: &'static str) {
+        let Some(rooms) = self.rtc.rooms() else {
+            return;
+        };
+        let room_ids = match self.store.rooms_for_user(user_id, "join").await {
+            Ok(ids) => ids,
+            Err(e) => {
+                tracing::warn!(%user_id, error = %e, "could not list the rooms whose calls to end");
+                return;
+            }
+        };
+        for room_id in room_ids {
+            if let Err(e) = remove_user(&*self.store, &**rooms, &room_id, user_id, why).await {
+                tracing::warn!(%user_id, error = %e, "removing SFU participants failed");
+            }
+        }
+    }
+
     // --------------------------------------------------------------------- membership changes
 
     /// A membership event was persisted: a user who left or was removed is also removed
@@ -760,28 +796,37 @@ impl Services {
         let rooms = Arc::clone(rooms);
         let room_id = pdu.room_id().to_owned();
         tokio::spawn(async move {
-            if let Err(e) = remove_user(&*store, &*rooms, &room_id, &user_id).await {
+            if let Err(e) = remove_user(
+                &*store,
+                &*rooms,
+                &room_id,
+                &user_id,
+                "no longer in the room",
+            )
+            .await
+            {
                 tracing::warn!(error = %e, "removing SFU participants after membership change failed");
             }
         });
     }
 }
 
-/// Removes every SFU participant identity issued to the user for the room.
+/// Removes from the SFU every participant identity issued to the user for the room. The
+/// records stay (until they are purged, long after their tokens ran out): a token issued
+/// before is valid for an hour, and its identity has to be known when it connects again to
+/// be removed again.
 async fn remove_user(
     store: &dyn asaroton_store::Store,
     rooms: &dyn livekit::SfuRooms,
     room_id: &RoomId,
     user_id: &UserId,
+    why: &str,
 ) -> Result<()> {
     for p in store.rtc_participants_for(room_id, user_id).await? {
-        tracing::info!(%user_id, %room_id, lk_room = %p.lk_room, "removing SFU participant: no longer in the room");
+        tracing::info!(%user_id, %room_id, lk_room = %p.lk_room, why, "removing SFU participant");
         if let Err(e) = rooms.remove_participant(&p.lk_room, &p.lk_identity).await {
             tracing::warn!(error = %e, "removing SFU participant failed");
         }
-        store
-            .remove_rtc_participant(&p.lk_room, &p.lk_identity)
-            .await?;
     }
     Ok(())
 }

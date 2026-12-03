@@ -396,6 +396,9 @@ impl Services {
         self.store.set_locked(user_id, locked).await?;
         self.auth.forget_user(user_id);
         tracing::info!(%user_id, locked, "account lock changed");
+        if locked {
+            self.rtc_remove_account(user_id, "account locked").await;
+        }
         Ok(())
     }
 
@@ -405,6 +408,9 @@ impl Services {
         self.store.set_suspended(user_id, suspended).await?;
         self.auth.forget_user(user_id);
         tracing::info!(%user_id, suspended, "account suspension changed");
+        if suspended {
+            self.rtc_remove_account(user_id, "account suspended").await;
+        }
         Ok(())
     }
 
