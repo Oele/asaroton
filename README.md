@@ -43,7 +43,8 @@ give the tested revisions, the pass and skip counts, and the reasons for the pro
   ([musivum](https://github.com/Oele/musivum), a port of LiveKit's SFU to Rust): one process for
   chat and calls. A separate LiveKit server works as well.
 - **For the operator:** a subset of Synapse's admin API, rate limiting, message retention, an
-  importer for an existing Synapse database (`asaroton import-synapse`), a container image.
+  [importer for an existing Synapse PostgreSQL database](docs/deployment.md#migrating-from-synapse),
+  a container image.
 
 What is implemented, what is not and where it deviates on purpose is in
 [docs/spec-coverage.md](docs/spec-coverage.md).

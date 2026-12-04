@@ -23,6 +23,57 @@ in isolation with a fresh database, the same `server_name` and the matching file
 `pg_restore`, start the restored server and compare its public signing key and key ID with
 the original. Check that an existing session works and a known upload downloads unchanged.
 
+## Migrating from Synapse
+
+Rehearse the move on an isolated machine or network. A rehearsal uses the same Matrix
+identity as the live server and may contain real sessions and push registrations. Keep
+client traffic, federation and outbound push traffic isolated during the rehearsal.
+
+1. **Prepare the source.** Take a consistent copy of the Synapse PostgreSQL database,
+   its signing key file and its `media_store_path`. Stop all Synapse writers while taking
+   the final copy. Record the server name and the current key ID and public key from
+   `verify_keys` in Synapse's `/_matrix/key/v2/server` response. Choose an existing
+   session, a room message and a local upload that you can check after the import.
+2. **Prepare a fresh destination.** Set `server_name` in `asaroton.toml` to Synapse's
+   original Matrix server name. Set `database_url` to a separate, empty PostgreSQL
+   database owned by the Asaroton role and `data_dir` to a fresh writable directory.
+   Leave the Asaroton service stopped. Give the import process read access to the
+   source tables, signing key and local media. If an import stops partway through,
+   retry with a fresh destination database and data directory.
+3. **Import and compare.** In this example the two URLs refer to local databases.
+   Substitute your connection settings and paths. The destination URL passed to the
+   comparison script must refer to the database configured in `asaroton.toml`.
+
+   ```sh
+   SYNAPSE_URL='postgresql://synapse_reader@localhost/synapse_copy'
+   ASAROTON_URL='postgresql://asaroton@localhost/asaroton'
+   asaroton --config asaroton.toml import-synapse --from "$SYNAPSE_URL" \
+     --signing-key /backup/synapse/server.signing.key \
+     --media-src /backup/synapse/media_store
+   scripts/compare-synapse.py "$SYNAPSE_URL" "$ASAROTON_URL"
+   asaroton --config asaroton.toml show-key
+   ```
+
+   Look for `import finished` and review any skipped events and missing media files in
+   the import output. The comparison prints `OK` when its counts, latest stream positions
+   and forward extremities agree. Investigate any differences before proceeding. Check
+   the key ID and public key from `show-key` against the recorded Synapse key, then start
+   Asaroton in isolation. Use the existing session to read the chosen message and
+   download the upload. Check its contents, sign in again and send a message.
+4. **Switch traffic.** Repeat the verified procedure on the final, frozen source.
+   Before opening client or federation traffic, restore any account restrictions the
+   importer omits and check the settings for any external authentication service,
+   application services and push delivery you use. Keep the original database, key
+   and media together. Until Asaroton accepts live writes, you can route traffic back
+   to Synapse and restart it. After live writes begin, reverting to the old copy would
+   lose those changes.
+
+The importer selects rooms with a membership record for an active local user and skips
+rooms still listed in Synapse's `partial_state_rooms`. Let Synapse finish joining any
+such rooms you need before taking the final copy. Deactivated accounts retain their
+IDs. The importer copies sessions, keys and local uploads for active users.
+Synapse's account lock and suspension flags need to be reapplied separately.
+
 ## Federation
 
 Other servers reach `https://<server_name>:8448` (or the address given by
