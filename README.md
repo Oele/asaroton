@@ -20,9 +20,8 @@ It was written by one person working with an AI coding assistant, Claude, which 
 of the code; the commit history says so commit by commit. What keeps it honest is its tests:
 the unit and store tests, a set of end-to-end tests that run a real server against scripted
 clients and homeservers, and [Complement](https://github.com/matrix-org/complement), the
-conformance suite that Synapse is tested with. 207 of Complement's tests pass. Eleven tests
-and one subtest are skipped by decision, ten for features that are not implemented and two
-for deliberate deviations, each with its reason in `tests/complement/expected-failures.txt`.
+conformance suite that Synapse is tested with. The [Complement results](docs/spec-coverage.md#complement)
+give the tested revisions, the pass and skip counts, and the reasons for the project's exclusions.
 
 ## What it does
 

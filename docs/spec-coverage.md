@@ -5,12 +5,19 @@ Of v1.20, unreleased (the spec's changelog fragments as of 2026-11-28), what ask
 server is done: delayed events, sticky events, the `m.preview_url` and `m.delayed_events`
 capabilities, `unsigned.prev_sender` (and v1.19's `unsigned.replaces_state`), `/relations` with `dir=f` from the oldest, non-negative
 depths (scripts/v120test.py). v1.20 goes into `/versions` once it is released.
-The conformance gate is Complement (`scripts/complement.sh`). The tests that fail by decision
-are listed with their reasons in `tests/complement/expected-failures.txt` and skipped, so a
-clean run exits 0 and every failure it reports is a real one; `COMPLEMENT_ALL=1` runs
-everything. Last full run (2026-11-13): 207 top-level tests pass and none fail; the 12
-expected failures (11 tests and one subtest) are skipped: 10 for features that are not
-implemented, 2 deliberate deviations (see the end of this page).
+
+## Complement
+
+On 2026-12-04, 209 top-level tests and 574 subtests passed. Complement marked seven
+subtests as skipped and reported zero failures. [Asaroton `40b3740`](https://github.com/Oele/asaroton/commit/40b37405965ee0795ef95dacdc2a41bc526edaca) · [Complement `5a6e00b`](https://github.com/matrix-org/complement/commit/5a6e00b898311aaa5452dfcef780d1672d12cbcb)
+
+To reproduce the run, check out those revisions and run `scripts/complement.sh` from
+the Asaroton checkout with `COMPLEMENT_DIR` set to the Complement checkout.
+The script filtered out 11 top-level tests and one subtest before running the suite.
+Ten exclusions cover unimplemented features and two cover deliberate deviations. Run
+`COMPLEMENT_ALL=1 scripts/complement.sh` to include those cases. [Exclusions and reasons](../tests/complement/expected-failures.txt)
+
+## Coverage by area
 
 | Area | Status |
 |---|---|

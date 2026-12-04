@@ -6,7 +6,7 @@
 # COMPLEMENT_ALL=1 scripts/complement.sh runs everything, to see whether an entry can go.
 
 # Features that are not implemented.
-TestPartialStateJoin                                    faster joins (MSC3902)
+TestPartialStateJoin                                    faster joins as the joining server (MSC3902)
 TestEventRelationships                                  event relationships (MSC2836)
 TestFederatedEventRelationships                         event relationships (MSC2836)
 TestMSC3389RedactionPreservesPlainRelation              relation preservation on redaction (MSC3389)
