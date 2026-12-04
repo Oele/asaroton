@@ -4,17 +4,31 @@
 Runs the same counts on both sides for the selected rooms and users and prints the differences.
 Usage: compare-synapse.py SYNAPSE_DSN ASAROTON_DSN   (libpq connection strings or URLs)
 """
-import subprocess, sys, json
+import subprocess
+import sys
 
 def q(dsn, sql):
-    out = subprocess.run(["psql", dsn, "-At", "-F", "\t", "-c", sql], capture_output=True, text=True, check=True).stdout
-    return [line.split("\t") for line in out.splitlines()]
+    result = subprocess.run(
+        ["psql", "-XAt", "-F", "\t", "-v", "ON_ERROR_STOP=1", "-d", dsn],
+        input=sql + ";\n", stdout=subprocess.PIPE, text=True,
+    )
+    if result.returncode:
+        sys.exit(result.returncode)
+    return [line.split("\t") for line in result.stdout.splitlines()]
+
+def selection_array(dsn, query):
+    # PostgreSQL quotes the whole array so it can also be used on the other database.
+    literal = q(dsn, f"SELECT quote_literal(ARRAY({query})::text)")[0][0]
+    return literal + "::text[]"
 
 syn, tes = sys.argv[1], sys.argv[2]
-active = [r[0] for r in q(syn, "SELECT name FROM users WHERE deactivated = 0 ORDER BY 1")]
-rooms = [r[0] for r in q(syn, "SELECT DISTINCT room_id FROM local_current_membership WHERE user_id IN (SELECT name FROM users WHERE deactivated = 0) AND room_id NOT IN (SELECT room_id FROM partial_state_rooms) ORDER BY 1")]
-arr = "ARRAY[" + ",".join("'" + r.replace("'", "''") + "'" for r in rooms) + "]::text[]"
-users_arr = "ARRAY[" + ",".join("'" + u + "'" for u in active) + "]::text[]"
+users_arr = selection_array(syn, "SELECT name FROM users WHERE deactivated = 0 ORDER BY 1")
+arr = selection_array(syn, """
+    SELECT DISTINCT room_id FROM local_current_membership
+    WHERE user_id IN (SELECT name FROM users WHERE deactivated = 0)
+      AND room_id NOT IN (SELECT room_id FROM partial_state_rooms)
+    ORDER BY 1
+""")
 problems = 0
 
 def compare(label, syn_sql, tes_sql, key=lambda r: r[0]):
