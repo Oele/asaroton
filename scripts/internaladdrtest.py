@@ -27,7 +27,7 @@ Usage: scripts/internaladdrtest.py [--keep]     (--keep leaves the work director
 """
 import socket, threading, time, urllib.parse
 
-from fedlab import check, run_lab, wait_for
+from fedlab import check, on_lab_port, run_lab, wait_for
 
 q = urllib.parse.quote
 
@@ -36,8 +36,16 @@ class Trap:
     """A TCP listener on 127.0.0.1 that counts connections and closes them."""
 
     def __init__(self):
-        self.sock = socket.socket()
-        self.sock.bind(("127.0.0.1", 0))
+        def listen(port):
+            sock = socket.socket()
+            try:
+                sock.bind(("127.0.0.1", port))
+            except OSError:
+                sock.close()
+                raise
+            return sock
+
+        self.sock = on_lab_port(listen)
         self.sock.listen(16)
         self.port = self.sock.getsockname()[1]
         self.count = 0

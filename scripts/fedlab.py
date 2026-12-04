@@ -7,7 +7,7 @@ against a running one (`serve_url`).
 Used by scripts/fedsendertest.py and scripts/remotemediatest.py. Needs target/debug/asaroton
 (cargo build), the development database role (DATABASE_URL as in scripts/check.sh) and PyNaCl.
 """
-import base64, collections, hashlib, json, os, re, shutil, socket, subprocess, sys, tempfile
+import base64, collections, hashlib, json, os, random, re, shutil, socket, subprocess, sys, tempfile
 import threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -42,10 +42,35 @@ def unb64(text):
     return base64.b64decode(text + "=" * (-len(text) % 4))
 
 
+# Lab ports come from below the kernel's ephemeral range (32768 and up), where Docker publishes
+# Complement's containers: the check runs and the nightly run the lab and Complement side by
+# side, and a lab server on an ephemeral port made Docker's bind of that port fail, which broke
+# every later test of that Complement deployment (2026-12-03/04, "RootlessKit
+# PortManager.AddPort(): listen tcp4 0.0.0.0:34750: bind: address already in use").
+LAB_PORTS = range(20000, 32000)
+
+
 def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """A port in LAB_PORTS that is free now."""
+    for _ in range(500):
+        port = random.randrange(LAB_PORTS.start, LAB_PORTS.stop)
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            return port
+    raise SystemExit(f"no free port in {LAB_PORTS.start}-{LAB_PORTS.stop - 1}")
+
+
+def on_lab_port(make):
+    """`make(port)`, on a port in LAB_PORTS: another one when that one was taken meanwhile."""
+    for _ in range(50):
+        try:
+            return make(free_port())
+        except OSError:
+            continue
+    raise SystemExit("could not listen on a lab port")
 
 
 def wait_for(cond, timeout, step=0.05):
@@ -152,7 +177,7 @@ class Peer:
 
             do_POST = do_PUT
 
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd = on_lab_port(lambda port: ThreadingHTTPServer(("127.0.0.1", port), Handler))
         self.httpd.daemon_threads = True
         self.port = self.httpd.server_address[1]
         self.name = f"127.0.0.1:{self.port}"

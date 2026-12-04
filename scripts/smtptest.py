@@ -15,7 +15,7 @@ Usage: scripts/smtptest.py [--keep]
 """
 import email, email.utils, re, socketserver, threading
 
-from fedlab import check, run_lab
+from fedlab import check, on_lab_port, run_lab
 
 RECEIVED = []
 
@@ -68,7 +68,7 @@ class Server(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
 
-server = Server(("127.0.0.1", 0), Smtp)
+server = on_lab_port(lambda port: Server(("127.0.0.1", port), Smtp))
 PORT = server.server_address[1]
 threading.Thread(target=server.serve_forever, daemon=True).start()
 
