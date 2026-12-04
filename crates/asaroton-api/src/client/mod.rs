@@ -26,11 +26,66 @@ use axum::Router;
 
 use crate::{AppState, route, route_with_extra_paths};
 
+/// Compress large successful JSON responses on the endpoints used to read room data.
+fn room_data_routes() -> Router<AppState> {
+    use axum::routing::{get, post};
+    use http::{Extensions, HeaderMap, StatusCode, Version};
+    use ruma::api::client as c;
+    use tower_http::compression::{
+        CompressionLayer, CompressionLevel,
+        predicate::{Predicate as _, SizeAbove},
+    };
+
+    let compression = CompressionLayer::new()
+        .quality(CompressionLevel::Precise(4))
+        .compress_when(SizeAbove::new(1024).and(
+            |status: StatusCode, _: Version, _: &HeaderMap, _: &Extensions| {
+                status == StatusCode::OK
+            },
+        ));
+    let r = Router::new()
+        .route("/_matrix/client/r0/sync", get(sync_handler))
+        .route("/_matrix/client/v3/sync", get(sync_handler))
+        .route(sliding_sync::PATH, post(sliding_sync_handler))
+        .route(sliding_sync_v4::PATH, post(sliding_sync_v4_handler));
+    let r = route::<c::membership::get_member_events::v3::Request, _, _>(r, rooms::members);
+    let r = r
+        .route(
+            "/_matrix/client/r0/rooms/{room_id}/joined_members",
+            get(joined_members_handler),
+        )
+        .route(
+            "/_matrix/client/v3/rooms/{room_id}/joined_members",
+            get(joined_members_handler),
+        );
+    let r = route::<c::state::get_state_events::v3::Request, _, _>(r, rooms::state);
+    // `/messages` defaults `dir` to backwards, as the reference implementation does.
+    let r = r
+        .route(
+            "/_matrix/client/v3/rooms/{room_id}/messages",
+            get(messages_handler),
+        )
+        .route(
+            "/_matrix/client/r0/rooms/{room_id}/messages",
+            get(messages_handler),
+        );
+    let r = r
+        .route(
+            "/_matrix/client/v3/publicRooms",
+            get(public_rooms_handler).post(public_rooms_filtered_handler),
+        )
+        .route(
+            "/_matrix/client/r0/publicRooms",
+            get(public_rooms_handler).post(public_rooms_filtered_handler),
+        );
+    r.route_layer(compression)
+}
+
 /// Register every client-server endpoint.
 pub fn routes(router: Router<AppState>) -> Router<AppState> {
     use ruma::api::client as c;
 
-    let r = router;
+    let r = router.merge(room_data_routes());
     // discovery
     let r = route::<c::discovery::get_supported_versions::Request, _, _>(r, discovery::versions);
     let r = r.route(
@@ -140,16 +195,6 @@ pub fn routes(router: Router<AppState>) -> Router<AppState> {
     let r = route::<c::membership::ban_user::v3::Request, _, _>(r, rooms::ban);
     let r = route::<c::membership::unban_user::v3::Request, _, _>(r, rooms::unban);
     let r = route::<c::membership::joined_rooms::v3::Request, _, _>(r, rooms::joined);
-    let r = route::<c::membership::get_member_events::v3::Request, _, _>(r, rooms::members);
-    let r = r
-        .route(
-            "/_matrix/client/r0/rooms/{room_id}/joined_members",
-            axum::routing::get(joined_members_handler),
-        )
-        .route(
-            "/_matrix/client/v3/rooms/{room_id}/joined_members",
-            axum::routing::get(joined_members_handler),
-        );
     // events
     let r = crate::router::route_raw::<c::message::send_message_event::v3::Request, _, _>(
         r,
@@ -252,7 +297,6 @@ pub fn routes(router: Router<AppState>) -> Router<AppState> {
     let r =
         route::<c::account::request_openid_token::v3::Request, _, _>(r, rtc::request_openid_token);
     let r = route::<c::redact::redact_event::v3::Request, _, _>(r, rooms::redact);
-    let r = route::<c::state::get_state_events::v3::Request, _, _>(r, rooms::state);
     let r = route_with_extra_paths::<c::state::get_state_event_for_key::v3::Request, _, _>(
         r,
         &[
@@ -263,16 +307,6 @@ pub fn routes(router: Router<AppState>) -> Router<AppState> {
         ],
         rooms::state_key,
     );
-    // `/messages` defaults `dir` to backwards, as the reference implementation does.
-    let r = r
-        .route(
-            "/_matrix/client/v3/rooms/{room_id}/messages",
-            axum::routing::get(messages_handler),
-        )
-        .route(
-            "/_matrix/client/r0/rooms/{room_id}/messages",
-            axum::routing::get(messages_handler),
-        );
     let r = route::<c::room::get_room_event::v3::Request, _, _>(r, rooms::context);
     let r = route::<c::context::get_context::v3::Request, _, _>(r, rooms::event_context);
     let r = route::<c::relations::get_relating_events::v1::Request, _, _>(r, rooms::relations);
@@ -305,19 +339,8 @@ pub fn routes(router: Router<AppState>) -> Router<AppState> {
     let r = route::<c::room::aliases::v3::Request, _, _>(r, rooms::room_aliases);
     let r = route::<c::directory::get_room_visibility::v3::Request, _, _>(r, rooms::get_visibility);
     let r = route::<c::directory::set_room_visibility::v3::Request, _, _>(r, rooms::set_visibility);
-    let r = r
-        .route(
-            "/_matrix/client/v3/publicRooms",
-            axum::routing::get(public_rooms_handler).post(public_rooms_filtered_handler),
-        )
-        .route(
-            "/_matrix/client/r0/publicRooms",
-            axum::routing::get(public_rooms_handler).post(public_rooms_filtered_handler),
-        );
     // sync & misc
     let r = r
-        .route("/_matrix/client/r0/sync", axum::routing::get(sync_handler))
-        .route("/_matrix/client/v3/sync", axum::routing::get(sync_handler))
         .route(
             "/_synapse/admin/v1/register",
             axum::routing::get(synapse_admin::get_nonce).post(synapse_admin::register),
@@ -484,14 +507,6 @@ pub fn routes(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/_matrix/client/r0/thirdparty/user",
             axum::routing::get(thirdparty_user_by_id_handler),
-        )
-        .route(
-            sliding_sync::PATH,
-            axum::routing::post(sliding_sync_handler),
-        )
-        .route(
-            sliding_sync_v4::PATH,
-            axum::routing::post(sliding_sync_v4_handler),
         )
         // The code from a verification mail: given back by the client, or by the link.
         .route(

@@ -367,12 +367,15 @@ handshake for TLS) to send the first request headers. Subsequent HTTP/1 requests
 have 30 seconds to send their headers. Uploads and long-polling syncs can continue past
 that time once the headers have arrived.
 
+For client sync (including sliding sync), room history, full room state, member lists and
+the public room directory, asaroton negotiates gzip or Brotli through `Accept-Encoding`.
+It compresses successful JSON responses of at least 1 KiB and includes
+`Vary: Accept-Encoding` on those responses. Smaller responses are sent as plain JSON.
+
 A reverse proxy still does what asaroton does not:
 
 - several sites on one address and port: asaroton serves only itself on 443, so a website or
   Element Web on the same address needs the proxy (or another address);
-- compression: asaroton sends its answers uncompressed (not yet built in), which costs most
-  on large ones such as a first sync on a slow connection;
 - anything on port 80, such as a redirect to `https://` for browsers; Matrix clients and
   servers do not need it.
 
