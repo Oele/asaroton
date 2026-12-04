@@ -291,6 +291,35 @@ impl SyncResult {
 impl Services {
     /// Run a sync, long-polling up to `timeout` for an incremental sync with nothing new.
     pub async fn sync(&self, req: SyncRequest) -> Result<SyncResult> {
+        let began = std::time::Instant::now();
+        let answer = self.answer_sync(&req).await;
+        // What each classic sync came to, as for sliding sync: a client that asks again and
+        // again (on errors, or on answers it finds wanting) shows up here (tracker #159).
+        let device = req.device_id.as_ref().map_or("-", |d| d.as_str());
+        let waited_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match &answer {
+            Ok(result) => tracing::debug!(
+                user = %req.user_id,
+                device = %device,
+                initial = req.since.is_none(),
+                waited_ms,
+                empty = result.is_empty(),
+                "sync answered"
+            ),
+            Err(e) => tracing::debug!(
+                user = %req.user_id,
+                device = %device,
+                initial = req.since.is_none(),
+                waited_ms,
+                errcode = %e.to_error_json()["errcode"].as_str().unwrap_or("M_UNKNOWN"),
+                error = %e,
+                "sync failed"
+            ),
+        }
+        answer
+    }
+
+    async fn answer_sync(&self, req: &SyncRequest) -> Result<SyncResult> {
         // Syncing marks the user active with the requested presence.
         // `offline` on a sync means "do not affect my presence" (a background sync).
         if req.set_presence != PresenceState::Offline {
@@ -307,7 +336,7 @@ impl Services {
         }
 
         let mut rx = self.notifier.subscribe();
-        let mut result = self.compute_sync(&req).await?;
+        let mut result = self.compute_sync(req).await?;
         if req.since.is_some() && result.is_empty() && !req.timeout.is_zero() {
             let user_id = req.user_id.clone();
             let rooms: Vec<OwnedRoomId> = self
@@ -349,7 +378,7 @@ impl Services {
                 if !woke {
                     break;
                 }
-                result = self.compute_sync(&req).await?;
+                result = self.compute_sync(req).await?;
                 if !result.is_empty() {
                     break;
                 }

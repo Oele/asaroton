@@ -115,6 +115,7 @@ pub fn build_router(state: AppState) -> Router {
             state.clone(),
             crate::ratelimit::middleware,
         ))
+        .layer(axum::middleware::from_fn(log_failed_syncs))
         .layer(axum::middleware::from_fn(cors_and_options))
         .with_state(state)
 }
@@ -206,6 +207,52 @@ fn waits_for_news(path: &str) -> bool {
     path == crate::client::sliding_sync::PATH || path == crate::client::sliding_sync_v4::PATH
 }
 
+/// Whether `path` is a sync of any kind: sliding sync or the classic `/sync`.
+fn is_sync(path: &str) -> bool {
+    waits_for_news(path) || path == "/_matrix/client/v3/sync" || path == "/_matrix/client/r0/sync"
+}
+
+/// Logs a sync request that ends in an error, with its status, Matrix error code and client
+/// (its user agent). A client that asks again at once after each error makes a loop of failing
+/// syncs (some client asked about 180 times a minute for three hours, tracker #159), and the
+/// failures that come before the sync itself (the rate limit, the access token, a request that
+/// is not understood) are seen only here; the sync's own failures are logged with user and
+/// device where it is worked out. The query string is left out because it can carry tokens.
+async fn log_failed_syncs(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    if !is_sync(req.uri().path()) {
+        return next.run(req).await;
+    }
+    let path = req.uri().path().to_owned();
+    let agent: Option<String> = req
+        .headers()
+        .get(http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(|a| a.chars().take(120).collect());
+    let began = std::time::Instant::now();
+    let response = next.run(req).await;
+    let status = response.status();
+    if !(status.is_client_error() || status.is_server_error()) {
+        return response;
+    }
+    // An error's body is a small JSON object; the limit only guards against surprises.
+    let (parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, 1024 * 1024)
+        .await
+        .unwrap_or_default();
+    let errcode = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|v| v.get("errcode")?.as_str().map(str::to_owned));
+    tracing::debug!(
+        path = %path,
+        status = status.as_u16(),
+        errcode = %errcode.as_deref().unwrap_or("-"),
+        agent = agent.as_deref().unwrap_or("-"),
+        waited_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "sync request failed"
+    );
+    Response::from_parts(parts, axum::body::Body::from(bytes))
+}
+
 /// Answer CORS preflight requests and stamp CORS headers on every response.
 async fn cors_and_options(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     if req.method() == http::Method::OPTIONS {
@@ -273,6 +320,41 @@ mod tests {
         assert!(hung_up.is_err(), "the client was gone before the answer");
         tokio::time::sleep(Duration::from_millis(300)).await;
         finished.load(Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn a_failed_sync_is_answered_as_it_was() {
+        let limited = || async {
+            (
+                http::StatusCode::TOO_MANY_REQUESTS,
+                [(http::header::CONTENT_TYPE, "application/json")],
+                r#"{"errcode":"M_LIMIT_EXCEEDED","error":"Too many requests","retry_after_ms":2000}"#,
+            )
+        };
+        let mut app: Router = Router::new()
+            .route(READ, get(limited))
+            .layer(axum::middleware::from_fn(super::log_failed_syncs));
+        let request = http::Request::builder()
+            .uri(format!("{READ}?timeout=30000"))
+            .header(http::header::USER_AGENT, "some client/1.0")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.call(request).await.unwrap();
+        assert_eq!(response.status(), http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            response.headers()[http::header::CONTENT_TYPE],
+            "application/json"
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["errcode"], "M_LIMIT_EXCEEDED");
+        assert_eq!(body["retry_after_ms"], 2000);
+        assert!(super::is_sync(crate::client::sliding_sync::PATH));
+        assert!(super::is_sync(crate::client::sliding_sync_v4::PATH));
+        assert!(super::is_sync("/_matrix/client/r0/sync"));
+        assert!(!super::is_sync(WRITE));
     }
 
     #[tokio::test]

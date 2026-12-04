@@ -1117,6 +1117,34 @@ impl Services {
     /// One sliding sync request: resolve the connection position, compute the response, long
     /// poll when nothing changed, and remember what was sent.
     pub async fn sliding_sync(&self, req: SlidingSyncRequest) -> Result<SlidingSyncResult> {
+        let began = std::time::Instant::now();
+        let who = (
+            req.user_id.clone(),
+            req.device_id.clone(),
+            req.conn_id.clone(),
+            req.pos.clone(),
+        );
+        let answer = self.answer_sliding_sync(req).await;
+        if let Err(e) = &answer {
+            // A client that gets an error tends to ask again at once: a loop of failing syncs
+            // (some client asked about 180 times a minute for three hours, tracker #159) is
+            // seen only here, as an answered sync is logged where it is worked out.
+            let (user, device, conn, from) = who;
+            tracing::debug!(
+                %user,
+                device = %device.as_ref().map_or("-", |d| d.as_str()),
+                conn = %conn.as_deref().unwrap_or(""),
+                from = %from.as_deref().unwrap_or("-"),
+                waited_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
+                errcode = %e.to_error_json()["errcode"].as_str().unwrap_or("M_UNKNOWN"),
+                error = %e,
+                "sliding sync failed"
+            );
+        }
+        answer
+    }
+
+    async fn answer_sliding_sync(&self, req: SlidingSyncRequest) -> Result<SlidingSyncResult> {
         // `offline` on a sync means "do not affect my presence" (a background sync).
         if req.set_presence != PresenceState::Offline {
             self.set_presence(
@@ -1208,6 +1236,7 @@ impl Services {
         // reach it, this says whether the server sent it (the bodies are logged nowhere).
         tracing::debug!(
             user = %req.user_id,
+            device = %req.device_id.as_ref().map_or("-", |d| d.as_str()),
             dialect = ?req.dialect,
             conn = %key.conn_id,
             from = req.pos.as_deref().unwrap_or("-"),
