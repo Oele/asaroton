@@ -545,6 +545,26 @@ pub async fn serve(
             acme,
         ));
     }
+    if let Some((redirect, base)) = config.http_redirect()? {
+        let socket = take_socket(&mut from_systemd, redirect.bind);
+        let app =
+            axum::Router::new().fallback_service(axum::routing::get(move |uri: http::Uri| {
+                let path = uri
+                    .path_and_query()
+                    .filter(|p| p.path().starts_with('/'))
+                    .map_or("/", |p| p.as_str());
+                let response = axum::response::Redirect::permanent(&format!("{base}{path}"));
+                async move { response }
+            }));
+        tasks.spawn(listen(
+            redirect.clone(),
+            socket,
+            app,
+            "http_redirect",
+            handle.clone(),
+            None,
+        ));
+    }
     for socket in &from_systemd {
         tracing::warn!(address = ?socket.local_addr().ok(), "a socket from systemd matches no listener's `bind` in the config; not used");
     }

@@ -372,12 +372,20 @@ the public room directory, asaroton negotiates gzip or Brotli through `Accept-En
 It compresses successful JSON responses of at least 1 KiB and includes
 `Vary: Accept-Encoding` on those responses. Smaller responses are sent as plain JSON.
 
-A reverse proxy still does what asaroton does not:
+To send browsers arriving over HTTP to the public HTTPS address, enable a redirect listener.
+It answers GET and HEAD with a permanent redirect (308) to `public_base_url`, preserving
+the request path and query. The target must use HTTPS. For a client listener with TLS,
+`public_base_url` defaults to `https://<server_name>`. Set it explicitly for a delegated
+hostname or a different HTTPS port.
 
-- several sites on one address and port: asaroton serves only itself on 443, so a website or
-  Element Web on the same address needs the proxy (or another address);
-- anything on port 80, such as a redirect to `https://` for browsers; Matrix clients and
-  servers do not need it.
+```toml
+[listeners.http_redirect]
+bind = "[::]:80"
+```
+
+Port 80 needs the same binding capability or a systemd socket as port 443. Matrix clients
+and federation can use HTTPS directly. To serve several sites on the same address and port,
+such as the homeserver and Element Web, use a reverse proxy or give them separate addresses.
 
 ## Message search
 

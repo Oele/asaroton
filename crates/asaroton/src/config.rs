@@ -81,6 +81,8 @@ pub struct Listeners {
     pub client: Listener,
     #[serde(default = "default_federation_listener")]
     pub federation: Listener,
+    /// Optional plain HTTP listener that redirects browser requests to the public HTTPS URL.
+    pub http_redirect: Option<Listener>,
     /// Prometheus metrics listener; disabled when absent.
     #[serde(default)]
     #[allow(dead_code)]
@@ -92,6 +94,7 @@ impl Default for Listeners {
         Self {
             client: default_client_listener(),
             federation: default_federation_listener(),
+            http_redirect: None,
             metrics: None,
         }
     }
@@ -800,6 +803,34 @@ impl Config {
         }
     }
 
+    /// The enabled redirect listener and its fixed HTTPS destination.
+    pub fn http_redirect(&self) -> anyhow::Result<Option<(&Listener, String)>> {
+        let Some(listener) = self.listeners.http_redirect.as_ref().filter(|l| l.enabled) else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            matches!(listener.tls()?, ListenerTls::None),
+            "listeners.http_redirect serves plain HTTP"
+        );
+        let base = self.public_base_url();
+        let target = url::Url::parse(&base).map_err(|_| {
+            anyhow::anyhow!("listeners.http_redirect needs a valid public_base_url")
+        })?;
+        anyhow::ensure!(
+            target.scheme() == "https"
+                && target.has_host()
+                && target.username().is_empty()
+                && target.password().is_none()
+                && target.query().is_none()
+                && target.fragment().is_none(),
+            "listeners.http_redirect needs an HTTPS public_base_url without credentials, query or fragment"
+        );
+        Ok(Some((
+            listener,
+            target.as_str().trim_end_matches('/').to_owned(),
+        )))
+    }
+
     pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("reading config {}: {e}", path.display()))?;
@@ -812,6 +843,7 @@ impl Config {
 
     /// Refuses settings that contradict each other, before anything starts.
     pub fn check(&self) -> anyhow::Result<()> {
+        self.http_redirect()?;
         let listeners = [
             ("client", Some(&self.listeners.client)),
             ("federation", Some(&self.listeners.federation)),
@@ -1102,6 +1134,26 @@ mod tests {
     }
 
     use super::{LegacyUnauthenticated, MediaConfig};
+
+    #[test]
+    fn redirect_uses_a_public_https_base() {
+        let mut cfg: super::Config =
+            toml::from_str(include_str!("../../../deploy/asaroton.example.toml")).unwrap();
+        assert!(cfg.http_redirect().unwrap().is_none());
+        cfg.listeners.http_redirect = Some(super::default_client_listener());
+        for invalid in [
+            "http://matrix.example.org",
+            "https://matrix.example.org/?name=value",
+        ] {
+            cfg.public_base_url = Some(invalid.to_owned());
+            assert!(cfg.check().is_err());
+        }
+        cfg.public_base_url = Some("https://matrix.example.org:8443/homeserver/".to_owned());
+        assert_eq!(
+            cfg.http_redirect().unwrap().unwrap().1,
+            "https://matrix.example.org:8443/homeserver"
+        );
+    }
 
     #[test]
     fn example_config_loads() {

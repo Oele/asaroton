@@ -6,6 +6,7 @@ On a throwaway server whose client listener has TLS from two files that it looks
 second (`tls_check_secs = 1`):
 
   * it serves the certificate it started with;
+  * the optional HTTP listener directs GET and HEAD to the public HTTPS URL;
   * once the files are replaced by another certificate and key, new connections get the new
     one within seconds, from the same process, and the log says so at INFO;
   * a broken certificate file, and then a key that does not fit the certificate, leave the
@@ -19,6 +20,8 @@ Usage: scripts/tlsreloadtest.py [--keep]     (--keep leaves the work directories
 """
 import os, shutil, ssl, subprocess, tempfile, time
 
+from functools import partial
+from http.client import HTTPConnection
 import urllib.error
 from unittest.mock import patch
 
@@ -92,7 +95,10 @@ def main():
     second = make_cert("second.test", CERTS)
     install(*first)
     try:
-        run_lab(["unused"], run, client_listener=f'tls_cert = "{CERT}"\ntls_key = "{KEY}"\ntls_check_secs = 1\n')
+        port = fedlab.free_port()
+        run_lab(["unused"], partial(run, redirect_port=port),
+                client_listener=f'tls_cert = "{CERT}"\ntls_key = "{KEY}"\ntls_check_secs = 1\n',
+                extra_config=f'[listeners.http_redirect]\nbind = "127.0.0.1:{port}"\n')
     finally:
         if fedlab.KEEP or fedlab.failures:
             print(f"kept: {CERTS}")
@@ -100,13 +106,29 @@ def main():
             shutil.rmtree(CERTS, ignore_errors=True)
 
 
-def run(hs, peers):
+def run(hs, peers, redirect_port):
     first, second = (os.path.join(CERTS, f"{n}.test.crt") for n in ("first", "second"))
     second_key = os.path.join(CERTS, "second.test.key")
     first_key = os.path.join(CERTS, "first.test.key")
     pid = hs.proc.pid
     check(served(hs) == der(first), "the server serves the certificate it started with")
     check(hs.url.startswith("https://") and hs.req("GET", "/_matrix/client/versions")[0] == 200, "and answers over https")
+
+    path = "/_matrix/client/versions?label=a%2Fb"
+    conn = HTTPConnection("127.0.0.1", redirect_port, timeout=5)
+    try:
+        for method in ("GET", "HEAD"):
+            conn.request(method, path)
+            reply = conn.getresponse()
+            check(reply.status == 308 and reply.getheader("Location") == f"https://{hs.name}{path}",
+                  f"{method} preserves the path and query and uses the configured public host")
+            reply.read()
+        conn.request("POST", "/_matrix/client/v3/login", body=b"{}")
+        reply = conn.getresponse()
+        check(reply.status == 405 and reply.getheader("Location") is None, "the HTTP listener only serves browser redirects")
+        reply.read()
+    finally:
+        conn.close()
 
     # The admin scripts dial the local socket and authenticate the public certificate name.
     listener = {"bind": f"127.0.0.1:{hs.client_port}", "tls_cert": first}

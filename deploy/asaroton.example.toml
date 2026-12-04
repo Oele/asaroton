@@ -31,6 +31,10 @@ bind = "0.0.0.0:8448"
 # tls_key = "/data/privkey.pem"
 # acme = true                  # shares the client listener's certificate
 
+# Optional HTTP listener for browsers. GET and HEAD redirect to the HTTPS public_base_url.
+# [listeners.http_redirect]
+# bind = "[::]:80"
+
 # For the listeners with acme = true.
 # [acme]
 # domains = ["matrix.example.org"]   # default: the server name
