@@ -19,7 +19,7 @@ COPY --from=builder /asaroton /usr/local/bin/asaroton
 # and musivum's, which is built into it (the SFU in the process).
 COPY LICENSE NOTICE /usr/share/doc/asaroton/
 COPY --from=builder /licenses/musivum/ /usr/share/doc/asaroton/musivum/
-# Signing keys and media live here; mount a volume.
+# Mount the configuration and media here. PostgreSQL holds the server signing key.
 VOLUME ["/data"]
 EXPOSE 8008 8448
 ENTRYPOINT ["/usr/local/bin/asaroton"]

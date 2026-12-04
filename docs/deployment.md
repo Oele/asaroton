@@ -2,10 +2,26 @@
 
 ## Container
 
-`docker build -t asaroton .` builds a distroless image with the release binary. It expects a
-configuration file at `/data/asaroton.toml` and keeps signing keys and media under `/data`.
-`deploy/docker-compose.yml` runs it next to PostgreSQL 18; copy `deploy/asaroton.example.toml`
-to `deploy/data/asaroton.toml` and set `server_name` before `docker compose up -d`.
+`docker build -t asaroton .` builds a distroless image with the release binary.
+`deploy/docker-compose.yml` runs it alongside PostgreSQL 18. From the repository root,
+create `deploy/data/`, copy `deploy/asaroton.example.toml` to `deploy/data/asaroton.toml`
+and set `server_name`. Compose mounts that directory at `/data`. Make sure the container's
+non-root user can read the configuration and write to the directory, then run
+`docker compose -f deploy/docker-compose.yml up -d`.
+
+### Backup and restore
+
+PostgreSQL holds the server's private signing key, accounts, sessions, events and media
+metadata. Uploaded files live in `data_dir/media` (`deploy/data/media/` with Compose).
+Back up the database, the data directory and the configuration together. Include any
+certificate files or other secrets referenced from outside the directory. Keep the backup
+private because it contains the server identity and account credentials.
+
+For a consistent offline backup, stop Asaroton, leave PostgreSQL running, take a database
+dump with `pg_dump -Fc` and copy the files before restarting Asaroton. Rehearse a restore
+in isolation with a fresh database, the same `server_name` and the matching files. After
+`pg_restore`, start the restored server and compare its public signing key and key ID with
+the original. Check that an existing session works and a known upload downloads unchanged.
 
 ## Federation
 

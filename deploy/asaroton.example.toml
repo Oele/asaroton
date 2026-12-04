@@ -3,7 +3,7 @@
 # Appears in all user, room and event IDs. Cannot be changed later.
 server_name = "example.org"
 database_url = "postgres://asaroton:asaroton@postgres/asaroton"
-# Signing keys and media are stored here.
+# Files such as uploaded media are stored here. PostgreSQL holds the server signing key.
 data_dir = "/data"
 # Behind a reverse proxy: the URL clients use (announced in .well-known/matrix/client).
 # public_base_url = "https://matrix.example.org"

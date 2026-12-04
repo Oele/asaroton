@@ -2,6 +2,7 @@
 *.pem
 *.key
 /data
+/deploy/data/
 /.sqlx-offline
 .env
 __pycache__/
