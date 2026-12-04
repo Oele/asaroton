@@ -121,6 +121,15 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 /// or Apache's `mod_proxy`, keeps whatever the client sent in front), and taking one of those
 /// would let a client choose the address it is rate-limited by.
 fn client_ip(headers: &HeaderMap, addr: SocketAddr, trust_forwarded: bool) -> String {
+    client_address(headers, Some(addr), trust_forwarded)
+}
+
+/// [`client_ip`] for the request log, where the peer's address may not be known (`-`).
+pub(crate) fn client_address(
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    trust_forwarded: bool,
+) -> String {
     if trust_forwarded
         && let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
         && let Some(last) = xff.rsplit(',').next().map(str::trim)
@@ -128,7 +137,7 @@ fn client_ip(headers: &HeaderMap, addr: SocketAddr, trust_forwarded: bool) -> St
     {
         return last.to_owned();
     }
-    addr.ip().to_string()
+    peer.map_or_else(|| "-".to_owned(), |addr| addr.ip().to_string())
 }
 
 pub async fn middleware(

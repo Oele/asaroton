@@ -620,6 +620,12 @@ pub struct LoggingConfig {
     /// `transport.pion`). musivum's other DEBUG lines stay out. Ignored when `RUST_LOG` is set.
     #[serde(default)]
     pub sfu_debug_components: Vec<String>,
+    /// Whether the request log (target `asaroton::request`, one line per request) names each
+    /// client's address. Off: the log says who asked by account or server, not from where.
+    /// Behind a reverse proxy the address is the proxy's unless
+    /// `rate_limiting.trust_x_forwarded_for` is on.
+    #[serde(default)]
+    pub request_client_address: bool,
 }
 
 impl Default for LoggingConfig {
@@ -628,6 +634,7 @@ impl Default for LoggingConfig {
             filter: default_log_filter(),
             json: false,
             sfu_debug_components: Vec::new(),
+            request_client_address: false,
         }
     }
 }

@@ -11,6 +11,7 @@ mod error;
 mod extract;
 pub mod federation;
 pub mod ratelimit;
+mod request_log;
 mod router;
 mod suspension;
 

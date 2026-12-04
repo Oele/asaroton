@@ -8,11 +8,11 @@ way, and the log must show:
 
   * a sliding sync that is answered, with Alice's device;
   * a sliding sync with a position the server does not know: "sliding sync failed" with her
-    user, device and `M_UNKNOWN_POS`, and "sync request failed" with status 400, the error
-    code and the app's name (its user agent);
+    user, device and `M_UNKNOWN_POS`, and its line in the request log with status 400, the
+    error code, her device and the app's name (its user agent);
   * a classic sync that is answered: "sync answered" with her device;
-  * a classic sync with an access token that is not known: "sync request failed" with status
-    401 and `M_UNKNOWN_TOKEN`;
+  * a classic sync with an access token that is not known: its line in the request log with
+    status 401 and `M_UNKNOWN_TOKEN`;
   * no access token in any of these lines.
 
 Needs what scripts/fedlab.py needs. Takes a few seconds.
@@ -81,10 +81,11 @@ def run(hs, peers):
     one("an answered sliding sync names the device", "sliding sync answered", f"user={alice}", f"device={device}", "conn=synclog")
     one("a failed sliding sync names user, device and error", "sliding sync failed", f"user={alice}", f"device={device}", "conn=synclog",
         "errcode=M_UNKNOWN_POS")
-    one("and its request names the status, error and app", "sync request failed", "status=400", "errcode=M_UNKNOWN_POS", AGENT)
+    one("and its request names the status, error, device and app", "asaroton::request", "status=400", "errcode=M_UNKNOWN_POS",
+        f"device={device}", AGENT)
     one("an answered classic sync names the device", " sync answered", f"user={alice}", f"device={device}", "initial=true")
-    one("a classic sync with an unknown token is logged", "sync request failed", "status=401", "errcode=M_UNKNOWN_TOKEN",
-        "path=/_matrix/client/v3/sync")
+    one("a classic sync with an unknown token is logged", "asaroton::request", "status=401", "errcode=M_UNKNOWN_TOKEN",
+        "route=/_matrix/client/v3/sync")
     log = open(hs.log, errors="replace").read()
     check(token not in log and "not_a_token" not in log, "no access token is in the log")
 

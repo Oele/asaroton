@@ -277,6 +277,7 @@ fn service_config(
         software_version: env!("CARGO_PKG_VERSION").to_owned(),
         media_dir: config.data_dir.join("media"),
         url_previews: config.media.url_previews,
+        request_log_client_address: config.logging.request_client_address,
         remote_media_cache_max_bytes: (config.media.remote_cache_max_mib > 0)
             .then(|| config.media.remote_cache_max_mib.saturating_mul(1024 * 1024)),
         legacy_media,

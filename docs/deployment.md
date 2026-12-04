@@ -160,6 +160,37 @@ proxy; asaroton answers them with an error when delegation is on. Clients discov
 - `scripts/loadtest.py` is a synthetic client swarm for capacity checks and
   `scripts/fuzz.sh` runs the fuzz targets under `fuzz/` (needs the nightly toolchain).
 
+## The request log
+
+asaroton logs one line for every request it answers, at INFO under the target
+`asaroton::request`, whatever runs in front of it (nginx, another proxy, or nothing). Unlike a
+proxy's access log it says who asked and which Matrix error came back. A line has, when known:
+
+| Field | What |
+|---|---|
+| `method` | `GET`, `POST`, ... |
+| `route` | the endpoint's path with its parameters as names, e.g. `/_matrix/client/v3/rooms/{room_id}/messages`; for a path that is no endpoint, the path as asked (at most 120 characters). Never the query string, which can carry an access token. |
+| `status` | the HTTP status |
+| `ms` | milliseconds until the answer's head was sent (a sync that waits for news counts its wait; a download counts until its first bytes) |
+| `bytes` | the length of the answer's body, when known in advance |
+| `user`, `device` | the signed-in account and device (after an application service's `user_id`/`device_id`) |
+| `server` | the server that signed a federation request |
+| `errcode` | the Matrix error code of an error answer |
+| `agent` | the client's `User-Agent`, at most 120 characters |
+| `client` | the client's address, only with `request_client_address = true` under `[logging]`; behind a reverse proxy it is the proxy's own address unless `rate_limiting.trust_x_forwarded_for` is on (then the last `X-Forwarded-For` entry, the one the proxy added) |
+
+For example:
+
+```
+INFO asaroton::request: request method=GET route=/_matrix/client/v3/rooms/{room_id}/messages status=200 ms=70 bytes=1844 user=@alice:example.org device=XROYZYYEQG agent="Element X/1.0"
+INFO asaroton::request: request method=POST route=/_matrix/client/unstable/org.matrix.simplified_msc3575/sync status=400 ms=3 bytes=82 user=@alice:example.org device=XROYZYYEQG errcode=M_UNKNOWN_POS agent="Element X/1.0"
+```
+
+`asaroton::request=off` in `logging.filter` switches it off. Sync answers and failures have
+lines of their own at DEBUG (`sliding sync answered`, `sliding sync failed`, `sync answered`,
+`sync failed`) with the connection and how long the server waited. Requests to the embedded
+authorization server's own pages (`[oauth]`) are not in the request log.
+
 ## Sign-in through OAuth 2.0
 
 With `[oauth] enabled = true` asaroton serves the spec's OAuth 2.0 API itself: the

@@ -208,6 +208,17 @@ where
         // --- authentication -------------------------------------------------------------
         let auth = auth_kind::<T>();
         let token = extract_token(&req);
+        // Who asked, for the request log: noted as soon as it is known, so that a request
+        // refused further on is still logged with its account.
+        let who = req
+            .extensions()
+            .get::<crate::request_log::RequestWho>()
+            .cloned();
+        let note = |sender: Option<&Sender>| {
+            if let (Some(who), Some(s)) = (&who, sender) {
+                who.user(&s.user_id, s.device_id.as_deref());
+            }
+        };
         let sender = match (auth, token) {
             // A client endpoint without authentication ignores a token, even one it does not
             // know, but not a locked account's (v1.12: "all but" the logouts). Only on the
@@ -241,6 +252,7 @@ where
                 "This endpoint is for application services only.",
             ));
         }
+        note(sender.as_ref());
         // Appservices act as any user in their namespaces via `?user_id=`.
         let mut sender = sender;
         if let Some(s) = sender.as_mut()
@@ -380,17 +392,23 @@ where
         let http_req = http::Request::from_parts(parts, bytes.as_ref());
         let origin = if auth == Auth::Server {
             let fed = services.fed()?;
-            Some(fed.authenticate_request(&http_req).await.map_err(|e| {
+            let origin = fed.authenticate_request(&http_req).await.map_err(|e| {
                 Error::matrix(
                     ErrorKind::Unauthorized,
                     StatusCode::UNAUTHORIZED,
                     e.to_string(),
                 )
-            })?)
+            })?;
+            if let Some(who) = &who {
+                who.server(&origin);
+            }
+            Some(origin)
         } else {
             None
         };
         let mut body = T::try_from_http_request(http_req, &path_args).map_err(map_request_error)?;
+        // The account and device acted as, after `?user_id=` and `?device_id=`.
+        note(sender.as_ref());
         // A suspended account (Matrix v1.13) keeps reading but does not act towards others.
         if let Some(s) = &sender {
             crate::suspension::check(services, s, &mut body).await?;

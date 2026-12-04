@@ -26,6 +26,8 @@ pub struct Config {
     pub media_dir: std::path::PathBuf,
     /// Whether link previews are offered (MSC4452).
     pub url_previews: bool,
+    /// Whether the request log names each client's address (`logging.request_client_address`).
+    pub request_log_client_address: bool,
     /// The most bytes the copies of other servers' media may take on disk, thumbnails
     /// included; beyond it the copies fetched longest ago are removed. `None`: no limit.
     pub remote_media_cache_max_bytes: Option<u64>,
