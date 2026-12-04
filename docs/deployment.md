@@ -362,6 +362,11 @@ then need no `rate_limiting.trust_x_forwarded_for`, which must stay off (with it
 pick an address by sending the header), and with `logging.request_client_address = true` the
 request log (see "The request log") names the real client.
 
+On each listener, a client has 30 seconds after the connection is accepted (after the
+handshake for TLS) to send the first request headers. Subsequent HTTP/1 requests also
+have 30 seconds to send their headers. Uploads and long-polling syncs can continue past
+that time once the headers have arrived.
+
 A reverse proxy still does what asaroton does not:
 
 - several sites on one address and port: asaroton serves only itself on 443, so a website or

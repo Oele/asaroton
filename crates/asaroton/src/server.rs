@@ -848,6 +848,16 @@ async fn listen(
             socket
         }
     };
+    // Cover protocol detection on a new connection and HTTP/1 headers on reused connections.
+    // Once headers arrive, uploads, long polls and upgraded connections can take their time.
+    let header_timeout = std::time::Duration::from_secs(30);
+    let mut server = axum_server::from_tcp(socket)?
+        .handle(handle)
+        .first_request_timeout(header_timeout);
+    server
+        .http_builder()
+        .http1()
+        .header_read_timeout(header_timeout);
     match listener
         .tls()
         .with_context(|| format!("listeners.{name}"))?
@@ -875,26 +885,19 @@ async fn listen(
                 )
             });
             tracing::info!(%name, bind = %listener.bind, how, "listening (https)");
-            axum_server::from_tcp_rustls(socket, tls)?
-                .handle(handle)
+            server
+                .acceptor(axum_server::tls_rustls::RustlsAcceptor::new(tls))
                 .serve(app)
                 .await?;
         }
         crate::config::ListenerTls::Acme => {
             let acme = acme.context("ACME was not started for a listener with acme = true")?;
             tracing::info!(%name, bind = %listener.bind, how, "listening (https, certificate from ACME)");
-            axum_server::from_tcp(socket)?
-                .acceptor(acme)
-                .handle(handle)
-                .serve(app)
-                .await?;
+            server.acceptor(acme).serve(app).await?;
         }
         crate::config::ListenerTls::None => {
             tracing::info!(%name, bind = %listener.bind, how, "listening (http)");
-            axum_server::from_tcp(socket)?
-                .handle(handle)
-                .serve(app)
-                .await?;
+            server.serve(app).await?;
         }
     }
     Ok(())
