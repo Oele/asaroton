@@ -1169,7 +1169,7 @@ pub async fn local_directory_page(
         // A search has to look at every public room before it cuts a page; it looks only at
         // the text it matches on, and builds full entries for the rooms on the page.
         let matching = services.public_rooms_matching(&term).await?;
-        let total = matching.len();
+        let total = i64::try_from(matching.len()).unwrap_or(i64::MAX);
         let mut page = Vec::new();
         for room_id in matching
             .into_iter()
@@ -1180,13 +1180,13 @@ pub async fn local_directory_page(
         }
         (page, total)
     } else {
-        let total = services.store.list_public_rooms(i64::MAX, 0).await?.len();
+        let total = services.store.public_room_count().await?;
         (public_rooms_chunk(services, limit, offset).await?, total)
     };
-    let total_i64 = i64::try_from(total).unwrap_or(i64::MAX);
+    let next = offset.saturating_add(limit);
     Ok(RemotePublicRooms {
         chunk,
-        next_batch: (offset + limit < total_i64).then(|| (offset + limit).to_string()),
+        next_batch: (next < total).then(|| next.to_string()),
         prev_batch: (offset > 0).then(|| (offset - limit).max(0).to_string()),
         total_room_count_estimate: Some(UInt::try_from(total).unwrap_or(UInt::MAX)),
     })

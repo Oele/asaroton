@@ -43,6 +43,13 @@ def run(hs, peers):
     st, r = hs.req("GET", "/_matrix/client/v3/publicRooms", None, token)
     check(st == 200 and ids(r) == ours and r.get("total_room_count_estimate") == 3,
           f"our directory lists the three published rooms, not the private one ({st}, {len(ids(r))})")
+    st, first = hs.req("GET", "/_matrix/client/v3/publicRooms?limit=2", None, token)
+    check(st == 200 and len(ids(first)) == 2 and first.get("next_batch") == "2",
+          "the first directory page returns two rooms and a continuation")
+    st, last = hs.req("GET", f"/_matrix/client/v3/publicRooms?limit=2&since={first['next_batch']}", None, token)
+    check(st == 200 and len(ids(last)) == 1 and ids(first) | ids(last) == ours
+          and last.get("total_room_count_estimate") == 3 and "next_batch" not in last,
+          "the last page contains the remaining room and counts all three published rooms")
     st, r = hs.req("GET", f"/_matrix/client/v3/publicRooms?server={q(SERVER_NAME)}", None, token)
     check(st == 200 and ids(r) == ours, f"naming our own server gives the same list ({st})")
     st, r = hs.req("GET", "/_matrix/client/v3/publicRooms")

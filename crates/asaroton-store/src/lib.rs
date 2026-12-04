@@ -135,6 +135,7 @@ pub trait RoomStore: Send + Sync {
     async fn get_room(&self, room_id: &RoomId) -> Result<Option<RoomInfo>>;
     async fn room_exists(&self, room_id: &RoomId) -> Result<bool>;
     async fn set_room_public(&self, room_id: &RoomId, public: bool) -> Result<()>;
+    async fn public_room_count(&self) -> Result<i64>;
     async fn list_public_rooms(&self, limit: i64, offset: i64) -> Result<Vec<RoomInfo>>;
     /// Name, topic and canonical alias of the public rooms (all of them, or those in `rooms`),
     /// in the order of [`list_public_rooms`](Self::list_public_rooms): what a directory search

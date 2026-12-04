@@ -125,6 +125,13 @@ impl RoomStore for PostgresStore {
         Ok(())
     }
 
+    async fn public_room_count(&self) -> Result<i64> {
+        let count = sqlx::query_scalar("SELECT count(*) FROM rooms WHERE is_public")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(count)
+    }
+
     async fn list_public_rooms(&self, limit: i64, offset: i64) -> Result<Vec<RoomInfo>> {
         let rows: Vec<RoomRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {ROOM_COLUMNS} FROM rooms WHERE is_public ORDER BY created_ts, room_id LIMIT $1 OFFSET $2"
