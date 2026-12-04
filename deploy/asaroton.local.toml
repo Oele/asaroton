@@ -1,0 +1,3 @@
+# For a development server started from the repository root.
+server_name = "localhost"
+database_url = "postgres://asaroton:asaroton@localhost/asaroton"

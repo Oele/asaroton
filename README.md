@@ -55,12 +55,17 @@ What is implemented, what is not and where it deviates on purpose is in
 admin account, the reverse proxy, calls and the systemd units in `deploy/`. The settings are
 described in [deploy/asaroton.example.toml](deploy/asaroton.example.toml).
 
-To try it from a checkout, with PostgreSQL running and a role as in `.env.example`:
+To try it from a checkout, use a local PostgreSQL instance with the `pg_trgm` extension
+available. The local example expects a database named `asaroton`, owned by a role named
+`asaroton` with password `asaroton`. Run the following command from the repository root.
 
 ```sh
-cp .env.example .env
-cargo run -p asaroton -- --config deploy/asaroton.example.toml serve
+cargo run -p asaroton -- --config deploy/asaroton.local.toml serve
 ```
+
+In another terminal, run `curl --fail http://127.0.0.1:8008/_matrix/client/versions`
+to see which Matrix versions the server supports. The example listens on loopback and
+stores local files in `./data/`.
 
 ## Working on it
 
