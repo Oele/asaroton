@@ -26,6 +26,8 @@ def main():
     try:
         with open(args.config, "rb") as f:
             config = tomllib.load(f)
+    except FileNotFoundError:
+        sys.exit(f"{args.config} not found. Use --config to select the server's configuration file.")
     except PermissionError:
         sys.exit(f"cannot read {args.config}: run this with sudo")
     secret = config.get("registration", {}).get("shared_secret")
@@ -59,8 +61,12 @@ def main():
         sys.exit(f"cannot reach the server at {base}: {e.reason}")
 
     print(f"created {user_id}" + (" (admin)" if args.admin else ""))
-    public = config.get("public_base_url") or f"https://{config.get('server_name', '')}"
-    print(f"sign in with user name {args.name!r} on homeserver {public}")
+    public = config.get("public_base_url")
+    if public or base.startswith("https://"):
+        address = public or f"https://{config['server_name']}"
+        print(f"sign in with user name {args.name!r} on homeserver {address}")
+    else:
+        print(f"sign in on this host with user name {args.name!r} on homeserver {base}")
     if args.generate:
         print(f"password: {password}")
 

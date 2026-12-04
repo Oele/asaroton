@@ -32,13 +32,27 @@ of it. The client listener is plain HTTP by default and is normally proxied with
 
 ## First admin
 
-Register the first user with `sudo scripts/adduser.py NAME --admin` on the server's host. It
-uses the shared-secret registration endpoint, so `registration.shared_secret` must be set;
-the alternative is to enable `registration` temporarily. A user created without `--admin`
-becomes one when listed under `admins` (restart), or through the admin API by an existing
-admin. Admins use
-the Synapse-compatible API under `/_synapse/admin/` (users, rooms, deletion, history purge,
-server notices).
+For accounts managed by Asaroton, you can create the first admin while public registration
+is closed. Generate a secret with `openssl rand -hex 32` and set `shared_secret` to that
+value in the configuration file's `[registration]` section. Keep `enabled = false` for
+closed registration. Start or restart Asaroton so it reads the setting.
+
+With Docker Compose, run the helper **on the host** from the repository root, using the
+configuration file mounted into the container. It prompts for the new account's password.
+
+```sh
+scripts/adduser.py NAME --admin --config deploy/data/asaroton.toml
+```
+
+For the supplied systemd service, `sudo scripts/adduser.py NAME --admin` reads
+`/etc/asaroton/asaroton.toml`. Replace `NAME` with the account's local name.
+Omit `--admin` to create an ordinary account. Behind a reverse proxy, set the top-level
+`public_base_url` to the HTTPS address clients use to sign in.
+
+To promote an existing account, including one created through public registration, add its
+full Matrix user ID to the top-level `admins` list and restart Asaroton. An existing admin
+can also grant the role through the Synapse-compatible API under `/_synapse/admin/`, which
+supports managing users and rooms, deletion, history purge and server notices.
 
 ## Authentication service
 
