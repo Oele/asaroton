@@ -65,6 +65,10 @@ pub struct Config {
     pub rtc: RtcConfig,
     #[serde(default)]
     pub logging: LoggingConfig,
+    /// Certificates from Let's Encrypt (or another ACME certificate authority) for the
+    /// listeners with `acme = true`. Without such a listener this section is not used.
+    #[serde(default)]
+    pub acme: Option<AcmeConfig>,
     /// User IDs made server admins at startup (they must exist).
     #[serde(default)]
     pub admins: Vec<String>,
@@ -97,21 +101,101 @@ impl Default for Listeners {
 #[serde(deny_unknown_fields)]
 pub struct Listener {
     pub bind: SocketAddr,
-    /// PEM certificate chain; enables TLS when set together with `tls_key`.
+    /// PEM certificate chain; enables TLS when set together with `tls_key`. Both files are read
+    /// again when they change on disk (see `tls_check_secs`), so that a renewed certificate is
+    /// served without a restart.
     #[serde(default)]
     pub tls_cert: Option<PathBuf>,
+    /// PEM private key of `tls_cert`.
     #[serde(default)]
     pub tls_key: Option<PathBuf>,
+    /// How often, in seconds, to look whether `tls_cert` or `tls_key` changed (modification
+    /// time, size or inode). A change is loaded once the files have stood still for one such
+    /// interval, so that a certificate and key written one after the other are not read
+    /// halfway. The default is 60; 0 never looks.
+    #[serde(default = "default_tls_check_secs")]
+    pub tls_check_secs: u64,
+    /// TLS with a certificate that asaroton obtains and renews itself, from Let's Encrypt or
+    /// another ACME certificate authority (see `[acme]`). The authority's check is answered on
+    /// this listener (TLS-ALPN-01), so it must be reachable on port 443. Not together with
+    /// `tls_cert` and `tls_key`.
+    #[serde(default)]
+    pub acme: bool,
     /// Set to false to disable this listener entirely.
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
 
+/// How a listener speaks TLS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListenerTls<'a> {
+    /// Plain HTTP.
+    None,
+    /// A certificate and key from files (`tls_cert`, `tls_key`).
+    Files {
+        cert: &'a std::path::Path,
+        key: &'a std::path::Path,
+    },
+    /// A certificate from an ACME certificate authority (`acme = true`).
+    Acme,
+}
+
 impl Listener {
-    pub fn tls(&self) -> Option<(&PathBuf, &PathBuf)> {
-        self.tls_cert.as_ref().zip(self.tls_key.as_ref())
+    /// How this listener speaks TLS, or why its settings contradict each other.
+    pub fn tls(&self) -> anyhow::Result<ListenerTls<'_>> {
+        match (&self.tls_cert, &self.tls_key, self.acme) {
+            (None, None, false) => Ok(ListenerTls::None),
+            (None, None, true) => Ok(ListenerTls::Acme),
+            (Some(cert), Some(key), false) => Ok(ListenerTls::Files { cert, key }),
+            (_, _, true) => anyhow::bail!(
+                "`acme = true` and `tls_cert`/`tls_key` exclude each other: either asaroton \
+                 obtains the certificate itself, or it reads it from files"
+            ),
+            (Some(_), None, false) => anyhow::bail!("`tls_cert` is set without `tls_key`"),
+            (None, Some(_), false) => anyhow::bail!("`tls_key` is set without `tls_cert`"),
+        }
+    }
+
+    /// Whether this listener speaks TLS. Settings that contradict each other count as plain
+    /// HTTP here; [`Config::load`] has refused them already.
+    pub fn is_tls(&self) -> bool {
+        self.tls().is_ok_and(|tls| tls != ListenerTls::None)
     }
 }
+
+/// `[acme]`: one certificate for every listener with `acme = true`, obtained from the
+/// authority's ACME directory and renewed by asaroton, a third of its lifetime before it
+/// ends (for Let's Encrypt's 90 days: after 60).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AcmeConfig {
+    /// The host names the certificate is for. Default: the server name (without a port). When
+    /// clients and other servers reach this server under another name (delegation through
+    /// `.well-known`), that name, such as `matrix.example.org`.
+    pub domains: Vec<String>,
+    /// Email addresses the authority may write to about the account. Optional.
+    pub contact: Vec<String>,
+    /// Let's Encrypt's staging directory instead of its real one: certificates that no client
+    /// trusts, under far higher rate limits, for trying out a setup.
+    pub staging: bool,
+    /// The ACME directory of another certificate authority (or of a test one); overrides
+    /// `staging`.
+    pub directory_url: Option<String>,
+    /// CA certificates (PEM files) to trust for the connection to `directory_url`, besides
+    /// the usual ones: for an authority with a root of its own, such as a private CA or the
+    /// test CA Pebble.
+    pub extra_ca_certs: Vec<PathBuf>,
+    /// Where the account key and the certificate with its private key are kept, so that a
+    /// restart serves the same certificate instead of asking for a new one (the authority
+    /// limits how often it hands out one for the same names). Readable by the server's user
+    /// only. Default: `acme` in `data_dir`.
+    pub cache_dir: Option<PathBuf>,
+}
+
+/// Let's Encrypt's ACME directories.
+pub const LETS_ENCRYPT_DIRECTORY: &str = "https://acme-v02.api.letsencrypt.org/directory";
+pub const LETS_ENCRYPT_STAGING_DIRECTORY: &str =
+    "https://acme-staging-v02.api.letsencrypt.org/directory";
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -674,6 +758,8 @@ fn default_client_listener() -> Listener {
         bind: "127.0.0.1:8008".parse().unwrap_or_else(|_| unreachable!()),
         tls_cert: None,
         tls_key: None,
+        tls_check_secs: default_tls_check_secs(),
+        acme: false,
         enabled: true,
     }
 }
@@ -682,8 +768,13 @@ fn default_federation_listener() -> Listener {
         bind: "127.0.0.1:8448".parse().unwrap_or_else(|_| unreachable!()),
         tls_cert: None,
         tls_key: None,
+        tls_check_secs: default_tls_check_secs(),
+        acme: false,
         enabled: true,
     }
+}
+fn default_tls_check_secs() -> u64 {
+    60
 }
 fn default_room_version() -> RoomVersionId {
     asaroton_core::DEFAULT_ROOM_VERSION
@@ -702,7 +793,7 @@ impl Config {
     pub fn public_base_url(&self) -> String {
         match &self.public_base_url {
             Some(url) => url.trim_end_matches('/').to_owned(),
-            None if self.listeners.client.tls().is_some() => {
+            None if self.listeners.client.is_tls() => {
                 format!("https://{}", self.server_name)
             }
             None => format!("http://{}", self.listeners.client.bind),
@@ -714,7 +805,94 @@ impl Config {
             .map_err(|e| anyhow::anyhow!("reading config {}: {e}", path.display()))?;
         let cfg: Self = toml::from_str(&text)
             .map_err(|e| anyhow::anyhow!("parsing config {}: {e}", path.display()))?;
+        cfg.check()
+            .map_err(|e| anyhow::anyhow!("config {}: {e}", path.display()))?;
         Ok(cfg)
+    }
+
+    /// Refuses settings that contradict each other, before anything starts.
+    pub fn check(&self) -> anyhow::Result<()> {
+        let listeners = [
+            ("client", Some(&self.listeners.client)),
+            ("federation", Some(&self.listeners.federation)),
+            ("metrics", self.listeners.metrics.as_ref()),
+        ];
+        for (name, listener) in listeners {
+            if let Some(listener) = listener {
+                listener
+                    .tls()
+                    .map_err(|e| anyhow::anyhow!("listeners.{name}: {e}"))?;
+            }
+        }
+        if self.acme_listeners() > 0 {
+            anyhow::ensure!(
+                !self.acme_domains().is_empty(),
+                "acme.domains is empty: name the host names the certificate is for"
+            );
+            if let Some(url) = self.acme.as_ref().and_then(|a| a.directory_url.as_ref()) {
+                anyhow::ensure!(
+                    url.starts_with("https://"),
+                    "acme.directory_url must be an https:// URL, not {url:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// How many of the listeners that run ask for a certificate from the ACME CA.
+    pub fn acme_listeners(&self) -> usize {
+        let client = &self.listeners.client;
+        let federation = &self.listeners.federation;
+        usize::from(client.enabled && client.acme)
+            + usize::from(federation.enabled && federation.acme && !self.federation.disabled)
+    }
+
+    /// The host names the ACME certificate is for: `acme.domains`, or the server name without
+    /// a port.
+    pub fn acme_domains(&self) -> Vec<String> {
+        match self.acme.as_ref().map(|a| &a.domains) {
+            Some(domains) if !domains.is_empty() => domains.clone(),
+            _ => vec![self.server_name.host().to_owned()],
+        }
+    }
+
+    /// The ACME directory: `acme.directory_url`, or Let's Encrypt's (staging with
+    /// `acme.staging`).
+    pub fn acme_directory(&self) -> String {
+        let acme = self.acme.clone().unwrap_or_default();
+        match acme.directory_url {
+            Some(url) => url,
+            None if acme.staging => LETS_ENCRYPT_STAGING_DIRECTORY.to_owned(),
+            None => LETS_ENCRYPT_DIRECTORY.to_owned(),
+        }
+    }
+
+    /// Where the ACME account and certificate are kept: `acme.cache_dir`, or `acme` in the
+    /// data directory.
+    pub fn acme_cache_dir(&self) -> PathBuf {
+        self.acme
+            .as_ref()
+            .and_then(|a| a.cache_dir.clone())
+            .unwrap_or_else(|| self.data_dir.join("acme"))
+    }
+
+    /// The account's contacts as ACME wants them: `mailto:` URLs.
+    pub fn acme_contact(&self) -> Vec<String> {
+        self.acme
+            .as_ref()
+            .map(|a| {
+                a.contact
+                    .iter()
+                    .map(|c| {
+                        if c.starts_with("mailto:") {
+                            c.clone()
+                        } else {
+                            format!("mailto:{c}")
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 }
 

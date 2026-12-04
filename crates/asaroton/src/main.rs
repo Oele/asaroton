@@ -9,6 +9,7 @@ mod livekit_config;
 mod oauth;
 mod server;
 mod sfu;
+mod tls;
 
 use std::path::PathBuf;
 

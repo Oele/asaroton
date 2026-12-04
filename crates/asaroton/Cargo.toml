@@ -35,6 +35,9 @@ clap.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 rustls.workspace = true
+rustls-acme.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
 musivum.workspace = true
 musivum-server.workspace = true
 lithostroton.workspace = true
@@ -42,6 +45,11 @@ rand.workspace = true
 url.workspace = true
 http.workspace = true
 async-trait.workspace = true
+futures.workspace = true
+
+[dev-dependencies]
+# Certificates for the TLS tests; the version and backend rustls-acme builds already.
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs"] }
 
 [[bin]]
 name = "asaroton"

@@ -12,12 +12,33 @@ admins = []
 
 [listeners.client]
 bind = "0.0.0.0:8008"
-# tls = { cert = "/data/fullchain.pem", key = "/data/privkey.pem" }
+# TLS without a reverse proxy (docs/deployment.md, "Without a reverse proxy"), typically with
+# bind = "[::]:443". Either certificate files from certbot or elsewhere, read again when they
+# change, so that a renewal needs no restart:
+# tls_cert = "/data/fullchain.pem"
+# tls_key = "/data/privkey.pem"
+# tls_check_secs = 60          # how often to look at the files; 0 never looks
+# or a certificate that asaroton obtains and renews itself from Let's Encrypt (see [acme]);
+# the validation comes to port 443:
+# acme = true
 
 [listeners.federation]
 bind = "0.0.0.0:8448"
-# Federation must be reachable over HTTPS; terminate TLS here or in a reverse proxy.
-# tls = { cert = "/data/fullchain.pem", key = "/data/privkey.pem" }
+# Federation must be reachable over HTTPS: TLS here (as above), in a reverse proxy, or on the
+# client listener's port 443 with this listener disabled (enabled = false) and
+# federation.well_known_server = "example.org:443".
+# tls_cert = "/data/fullchain.pem"
+# tls_key = "/data/privkey.pem"
+# acme = true                  # shares the client listener's certificate
+
+# For the listeners with acme = true.
+# [acme]
+# domains = ["matrix.example.org"]   # default: the server name
+# contact = ["admin@example.org"]    # optional
+# staging = true                     # Let's Encrypt's staging directory, to try a setup first
+# directory_url = "https://ca.example.org/acme/directory"   # another ACME CA
+# extra_ca_certs = ["/data/ca.pem"]  # its root, if it has its own
+# cache_dir = "/data/acme"           # account key and certificate; default: acme in data_dir
 
 [federation]
 # Serve .well-known/matrix/server so other servers use the reverse proxy on 443 instead of 8448.

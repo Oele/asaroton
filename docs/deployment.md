@@ -11,8 +11,8 @@ to `deploy/data/asaroton.toml` and set `server_name` before `docker compose up -
 
 Other servers reach `https://<server_name>:8448` (or the address given by
 `/.well-known/matrix/server` or an SRV record). Either give the federation listener a
-certificate (`listeners.federation.tls`) or terminate TLS in a reverse proxy in front of it.
-The client listener is plain HTTP by default and is normally proxied with TLS as well.
+certificate (see "Without a reverse proxy" below) or terminate TLS in a reverse proxy in front
+of it. The client listener is plain HTTP by default and is normally proxied with TLS as well.
 
 ## First admin
 
@@ -233,6 +233,143 @@ WebSocket upgrades through on `/_matrix` if calls are enabled (Apache: `upgrade=
 `rate_limiting.trust_x_forwarded_for = true`. asaroton then takes the client's address from the
 last entry of `X-Forwarded-For`, the one the proxy added (nginx `$remote_addr` or
 `$proxy_add_x_forwarded_for`, Apache's mod_proxy), so put no second proxy in front of it.
+
+## Without a reverse proxy
+
+asaroton can face the internet itself, with TLS on its own listeners. A listener gets its
+certificate in one of two ways.
+
+**From files**, `tls_cert` (the full chain) and `tls_key`, from certbot or any other source.
+asaroton looks at both files every `tls_check_secs` seconds (60 by default; 0 never looks) and
+loads them again when their contents or metadata changed and they have stood still since the
+previous look, so that a certificate and key written one after the other are not read halfway.
+A renewal is served within two minutes, without a restart; connections that are open keep
+the certificate they started with. The log says so at INFO ("loaded the changed TLS
+certificate"). Files that cannot be loaded (missing, unreadable, a key that does not fit the
+certificate) leave the previous certificate in use, with a warning that names them, once per
+change. certbot keeps its keys readable by root only; a deploy hook copies them for the
+server's user, and asaroton picks the copies up by itself:
+
+```sh
+#!/bin/sh
+# /etc/letsencrypt/renewal-hooks/deploy/asaroton  (run once by hand with RENEWED_LINEAGE set)
+[ "$RENEWED_LINEAGE" = /etc/letsencrypt/live/matrix.example.org ] || exit 0
+install -d -o root -g asaroton -m 0750 /etc/asaroton/tls
+install -o root -g asaroton -m 0640 "$RENEWED_LINEAGE/fullchain.pem" "$RENEWED_LINEAGE/privkey.pem" /etc/asaroton/tls/
+```
+
+```toml
+[listeners.client]
+bind = "[::]:443"
+tls_cert = "/etc/asaroton/tls/fullchain.pem"
+tls_key = "/etc/asaroton/tls/privkey.pem"
+```
+
+**From Let's Encrypt, by asaroton itself**: `acme = true` on the listener, and an `[acme]`
+section where the defaults do not fit. asaroton asks the ACME directory for a certificate for
+`acme.domains` (the server name unless set), answers the certificate authority's validation on
+the listener itself (TLS-ALPN-01: a TLS handshake on port 443, so nothing has to listen on
+port 80), keeps the account key and the certificate in `acme.cache_dir` (`acme` in `data_dir`
+unless set). Use a dedicated directory owned by the service user with mode 0700. asaroton
+creates it with that mode if needed, checks that it is private and writable, and renews the certificate
+when a third of its lifetime is left (for 90 days: after 60). Listeners with `acme = true`
+share the one certificate. The validation always comes to port 443 of each name in `domains`,
+so one of them must answer there, directly or through a port forward. Until the first
+certificate is there, TLS handshakes on these listeners fail; the log follows the order
+("ACME: serving a new certificate from the certificate authority", or an error, which is
+retried with growing waits). Try a new setup with `staging = true`: Let's Encrypt's staging
+certificates are trusted by no client, but it allows far more attempts; remove it once that
+works, and the next start asks for a real certificate. `acme = true` and `tls_cert`/`tls_key`
+on the same listener exclude each other: asaroton refuses to start with both.
+
+```toml
+[listeners.client]
+bind = "[::]:443"
+acme = true
+
+[acme]
+# domains = ["matrix.example.org"]     # default: the server name
+contact = ["admin@example.org"]         # optional: for the certificate authority
+# staging = true                        # Let's Encrypt's staging directory, to try a setup
+# directory_url = "https://ca.example.org/acme/directory"   # another ACME CA
+# extra_ca_certs = ["/etc/asaroton/ca.pem"]                 # its root, if it has its own
+# cache_dir = "/var/lib/asaroton/acme"  # default: acme in data_dir
+```
+
+### Ports 443 and 8448 without root
+
+Ports below 1024 need a privilege that the server's user does not have. Either give the
+service that one capability, in the unit or a drop-in (`systemctl edit asaroton`); it works
+with the shipped unit's `NoNewPrivileges=true`:
+
+```ini
+[Service]
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+```
+
+or let systemd open the ports in a socket unit and hand them over. asaroton takes the
+sockets systemd passes (`LISTEN_FDS`) and gives each to the listener whose `bind` is exactly
+its address; a listener without one binds its address itself, and a socket that matches no
+listener is reported in the log and not used. `ListenStream=443` makes a socket on `[::]:443`
+(IPv6 and IPv4 together), which matches `bind = "[::]:443"`; `ListenStream=0.0.0.0:443`
+matches `bind = "0.0.0.0:443"`. The socket unit is named after the service, so that systemd
+passes its sockets to it:
+
+```ini
+# /etc/systemd/system/asaroton.socket
+[Socket]
+ListenStream=443
+# ListenStream=8448     # for a federation listener with bind = "[::]:8448"
+
+[Install]
+WantedBy=sockets.target
+```
+
+`systemctl enable --now asaroton.socket`, then `systemctl restart asaroton`. The log says
+`socket from systemd` for each listener that got one. Like the file descriptor store (see
+"Operations"), the socket stays open while the service restarts, so a request in between
+waits instead of being refused.
+
+### Client and federation on one port
+
+Other servers look for this server at port 8448 of the server name unless
+`https://<server_name>/.well-known/matrix/server` names another place. Either keep the
+federation listener on 8448 with TLS as above (with `acme = true` on both listeners they share
+the certificate, validated on the client listener's 443), or serve everything on 443: both
+listeners serve the same routes, so the client listener answers other servers as well. Set
+
+```toml
+[listeners.federation]
+enabled = false
+
+[federation]
+well_known_server = "example.org:443"
+```
+
+and asaroton answers `/.well-known/matrix/server` itself with that delegation. That works when
+asaroton runs on the host of the server name, which then also reaches its
+`/.well-known/matrix/client`; `public_base_url` defaults to `https://<server_name>` when the
+client listener has TLS. When the server name's host is another machine (a website at
+`example.org`, asaroton at `matrix.example.org`), that website serves both `.well-known`
+files, pointing at `matrix.example.org:443` and `https://matrix.example.org`, and asaroton gets
+`acme.domains = ["matrix.example.org"]` and `public_base_url = "https://matrix.example.org"`.
+
+### What changes, and what a proxy still does
+
+Without a proxy, each connection's address is the client's own. The rate limits per address
+then need no `rate_limiting.trust_x_forwarded_for`, which must stay off (with it, anyone could
+pick an address by sending the header), and with `logging.request_client_address = true` the
+request log (see "The request log") names the real client.
+
+A reverse proxy still does what asaroton does not:
+
+- several sites on one address and port: asaroton serves only itself on 443, so a website or
+  Element Web on the same address needs the proxy (or another address);
+- compression: asaroton sends its answers uncompressed (not yet built in), which costs most
+  on large ones such as a first sync on a slow connection;
+- anything on port 80, such as a redirect to `https://` for browsers; Matrix clients and
+  servers do not need it.
 
 ## Message search
 

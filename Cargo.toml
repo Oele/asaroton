@@ -75,6 +75,11 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "j
 hickory-resolver = "0.26"
 rustls = "0.23"
 tokio-rustls = "0.26"
+# Certificates from Let's Encrypt or another ACME CA for a listener with `acme = true`,
+# validated with TLS-ALPN-01 on the listener itself. Its `axum` feature is for axum-server 0.8, so
+# asaroton uses its low-level API with an acceptor of its own (crates/asaroton/src/tls.rs).
+rustls-acme = "0.15"
+webpki-roots = "1"
 
 # storage
 sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "postgres", "migrate", "json", "uuid"] }

@@ -7,7 +7,7 @@ against a running one (`serve_url`).
 Used by scripts/fedsendertest.py and scripts/remotemediatest.py. Needs target/debug/asaroton
 (cargo build), the development database role (DATABASE_URL as in scripts/check.sh) and PyNaCl.
 """
-import base64, collections, hashlib, json, os, random, re, shutil, socket, subprocess, sys, tempfile
+import base64, collections, hashlib, json, os, random, re, shutil, socket, ssl, subprocess, sys, tempfile
 import threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -71,6 +71,13 @@ def on_lab_port(make):
         except OSError:
             continue
     raise SystemExit("could not listen on a lab port")
+
+
+# For a lab server whose client listener has TLS: its certificate is the test's own (self-signed,
+# or from a test CA), so the lab's own requests do not check it. Tests check it themselves.
+UNCHECKED_TLS = ssl.create_default_context()
+UNCHECKED_TLS.check_hostname = False
+UNCHECKED_TLS.verify_mode = ssl.CERT_NONE
 
 
 def wait_for(cond, timeout, step=0.05):
@@ -347,9 +354,10 @@ class Homeserver:
     or other `Homeserver`s), the first of them its key notary. `server_name` defaults to
     SERVER_NAME; None makes it `127.0.0.1:<federation port>`, a name other servers resolve to
     this server without DNS. `extra_config` is appended to the configuration file (sections
-    such as `[rtc.livekit]`)."""
+    such as `[rtc.livekit]`). `client_listener` is added to the `[listeners.client]` table:
+    with `tls_cert` or `acme` in it, the server is reached over https."""
 
-    def __init__(self, work, peers, federation_extra="", server_name=SERVER_NAME, database=DATABASE, extra_config=""):
+    def __init__(self, work, peers, federation_extra="", server_name=SERVER_NAME, database=DATABASE, extra_config="", client_listener=""):
         self.work = work
         # Lines for the [federation] section that every start of this lab gets, unless a
         # start names its own.
@@ -358,7 +366,9 @@ class Homeserver:
         # A listening socket for the client port held by the test, handed to each process as
         # systemd's socket activation hands its sockets (fd 3, LISTEN_FDS, LISTEN_PID).
         self.client_socket = None
-        self.url = f"http://127.0.0.1:{self.client_port}"
+        self.client_listener = client_listener
+        tls = "tls_cert" in client_listener or "acme" in client_listener
+        self.url = f"{'https' if tls else 'http'}://127.0.0.1:{self.client_port}"
         self.fed = f"http://127.0.0.1:{self.fed_port}"
         self.name = server_name or f"127.0.0.1:{self.fed_port}"
         self.database = database
@@ -380,6 +390,7 @@ database_url = "{base}/{self.database}"
 data_dir = "{self.work}/data"
 [listeners.client]
 bind = "127.0.0.1:{self.client_port}"
+{self.client_listener}
 [listeners.federation]
 bind = "127.0.0.1:{self.fed_port}"
 [federation]
@@ -427,7 +438,7 @@ filter = "info,asaroton=debug,ruma_state_res=warn"
 
     def up(self):
         try:
-            urllib.request.urlopen(self.url + "/_matrix/client/versions", timeout=2).read()
+            urllib.request.urlopen(self.url + "/_matrix/client/versions", timeout=2, context=UNCHECKED_TLS).read()
             return True
         except Exception:
             return False
@@ -454,7 +465,7 @@ filter = "info,asaroton=debug,ruma_state_res=warn"
         if token:
             r.add_header("Authorization", "Bearer " + token)
         try:
-            with urllib.request.urlopen(r, timeout=30) as resp:
+            with urllib.request.urlopen(r, timeout=30, context=UNCHECKED_TLS) as resp:
                 return resp.status, json.loads(resp.read() or b"{}")
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read() or b"{}")
@@ -605,14 +616,14 @@ def run_pair(scenario, hs1_config="", hs2_config=""):
     sys.exit(1 if failures else 0)
 
 
-def run_lab(labels, scenario, federation_extra="", extra_config=""):
+def run_lab(labels, scenario, federation_extra="", extra_config="", client_listener=""):
     """Start mock peers named by `labels` and a homeserver, run `scenario(hs, peers)`, clean up
     and exit with the result."""
     if not os.path.exists(BINARY):
         raise SystemExit(f"{BINARY} missing: run cargo build first")
     work = tempfile.mkdtemp(prefix="fedlab-")
     peers = {label: Peer(label) for label in labels}
-    hs = Homeserver(work, list(peers.values()), federation_extra, extra_config=extra_config)
+    hs = Homeserver(work, list(peers.values()), federation_extra, extra_config=extra_config, client_listener=client_listener)
     psql(f"CREATE DATABASE {DATABASE}")
     try:
         hs.start()

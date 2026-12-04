@@ -48,6 +48,8 @@ configuration file, hence sudo. Run it on the server's host.
 import argparse, collections, concurrent.futures, hashlib, hmac, json, re, sys, threading, time, tomllib
 import urllib.error, urllib.request
 
+from local_client import local_client
+
 SETTLED = ("left", "nothing-to-leave", "room-gone", "server-banned")
 PREFIX = "No server completed the leave: "
 GIVE_UP_AFTER = 3  # times in a row that a server could not be reached, or refused
@@ -143,15 +145,13 @@ def main():
     secret = config.get("registration", {}).get("shared_secret")
     if not secret:
         sys.exit(f"{args.config} has no registration.shared_secret; set one and restart the server")
-    listener = config.get("listeners", {}).get("client", {})
-    bind = listener.get("bind", "127.0.0.1:8008").replace("0.0.0.0", "127.0.0.1")
-    base = ("https" if listener.get("tls_cert") else "http") + "://" + bind
+    base, opener = local_client(config)
 
     def call(method, path, body=None):
         data = None if body is None else json.dumps(body).encode()
         request = urllib.request.Request(base + path, data=data, method=method, headers={"Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(request, timeout=150) as r:
+            with opener.open(request, timeout=150) as r:
                 return r.status, json.load(r)
         except urllib.error.HTTPError as e:
             raw = e.read().decode(errors="replace")

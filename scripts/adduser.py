@@ -12,6 +12,8 @@ once; note it down, it is not stored anywhere else.
 """
 import argparse, getpass, hashlib, hmac, json, secrets, string, sys, tomllib, urllib.error, urllib.request
 
+from local_client import local_client
+
 
 def main():
     parser = argparse.ArgumentParser(description="Create a user on an asaroton server.")
@@ -29,10 +31,7 @@ def main():
     secret = config.get("registration", {}).get("shared_secret")
     if not secret:
         sys.exit(f"{args.config} has no registration.shared_secret; set one and restart the server")
-    listener = config.get("listeners", {}).get("client", {})
-    bind = listener.get("bind", "127.0.0.1:8008").replace("0.0.0.0", "127.0.0.1")
-    scheme = "https" if listener.get("tls_cert") else "http"
-    base = f"{scheme}://{bind}"
+    base, opener = local_client(config)
 
     if args.generate:
         alphabet = string.ascii_letters + string.digits
@@ -46,13 +45,13 @@ def main():
 
     url = base + "/_synapse/admin/v1/register"
     try:
-        with urllib.request.urlopen(url, timeout=20) as r:
+        with opener.open(url, timeout=20) as r:
             nonce = json.load(r)["nonce"]
         role = b"admin" if args.admin else b"notadmin"
         mac = hmac.new(secret.encode(), b"\0".join([nonce.encode(), args.name.encode(), password.encode(), role]), hashlib.sha1).hexdigest()
         body = json.dumps({"nonce": nonce, "username": args.name, "password": password, "admin": args.admin, "mac": mac}).encode()
         request = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
-        with urllib.request.urlopen(request, timeout=20) as r:
+        with opener.open(request, timeout=20) as r:
             user_id = json.load(r)["user_id"]
     except urllib.error.HTTPError as e:
         sys.exit(f"the server refused: {e.code} {e.read().decode()[:300]}")

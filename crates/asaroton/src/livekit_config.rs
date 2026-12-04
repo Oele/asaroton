@@ -33,11 +33,7 @@ fn render_with(config: &Config, config_path: &Path, webhook: bool) -> anyhow::Re
         );
     };
     let client = &config.listeners.client;
-    let scheme = if client.tls().is_some() {
-        "https"
-    } else {
-        "http"
-    };
+    let scheme = if client.is_tls() { "https" } else { "http" };
     let webhook_url = format!("{scheme}://{}{WEBHOOK_PATH}", client.bind);
     let sfu = &lk.sfu;
     let public_base_url = config.public_base_url();

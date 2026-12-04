@@ -509,6 +509,18 @@ pub async fn serve(
         None => app,
     };
 
+    // One certificate from the ACME certificate authority for every listener with
+    // `acme = true`.
+    let acme = if config.acme_listeners() > 0 {
+        Some(crate::tls::start_acme(&config).context("starting ACME")?)
+    } else {
+        if config.acme.is_some() {
+            tracing::warn!(
+                "an [acme] section, but no listener that runs has acme = true; not used"
+            );
+        }
+        None
+    };
     let mut tasks = tokio::task::JoinSet::new();
     let handle = axum_server::Handle::new();
     if config.listeners.client.enabled {
@@ -519,6 +531,7 @@ pub async fn serve(
             app.clone(),
             "client",
             handle.clone(),
+            acme.clone(),
         ));
     }
     if config.listeners.federation.enabled && !config.federation.disabled {
@@ -529,6 +542,7 @@ pub async fn serve(
             app,
             "federation",
             handle.clone(),
+            acme,
         ));
     }
     for socket in &from_systemd {
@@ -808,12 +822,16 @@ fn keep_in_systemd(socket: &std::net::TcpListener, name: &str) {
     }
 }
 
+/// Serves `app` on one listener until `handle` stops it: on the socket systemd handed over, or
+/// on one bound here; over plain HTTP, or TLS with certificate files (loaded again when they
+/// change) or with the certificate from the ACME certificate authority (`acme`).
 async fn listen(
     listener: crate::config::Listener,
     socket: Option<std::net::TcpListener>,
     app: axum::Router,
     name: &'static str,
     handle: axum_server::Handle<std::net::SocketAddr>,
+    acme: Option<crate::tls::AcmeAcceptor>,
 ) -> anyhow::Result<()> {
     let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
     let how = if socket.is_some() {
@@ -830,8 +848,13 @@ async fn listen(
             socket
         }
     };
-    match listener.tls() {
-        Some((cert, key)) => {
+    match listener
+        .tls()
+        .with_context(|| format!("listeners.{name}"))?
+    {
+        crate::config::ListenerTls::Files { cert, key } => {
+            // Taken before the files are read: a change in between is loaded at the next look.
+            let stamps = crate::tls::FileStamps::of(cert, key);
             let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)
                 .await
                 .with_context(|| {
@@ -841,13 +864,32 @@ async fn listen(
                         key.display()
                     )
                 })?;
+            let _watch = (listener.tls_check_secs > 0).then(|| {
+                crate::tls::reload_when_changed(
+                    tls.clone(),
+                    cert.to_owned(),
+                    key.to_owned(),
+                    stamps,
+                    std::time::Duration::from_secs(listener.tls_check_secs),
+                    name,
+                )
+            });
             tracing::info!(%name, bind = %listener.bind, how, "listening (https)");
             axum_server::from_tcp_rustls(socket, tls)?
                 .handle(handle)
                 .serve(app)
                 .await?;
         }
-        None => {
+        crate::config::ListenerTls::Acme => {
+            let acme = acme.context("ACME was not started for a listener with acme = true")?;
+            tracing::info!(%name, bind = %listener.bind, how, "listening (https, certificate from ACME)");
+            axum_server::from_tcp(socket)?
+                .acceptor(acme)
+                .handle(handle)
+                .serve(app)
+                .await?;
+        }
+        crate::config::ListenerTls::None => {
             tracing::info!(%name, bind = %listener.bind, how, "listening (http)");
             axum_server::from_tcp(socket)?
                 .handle(handle)
