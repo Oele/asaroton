@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare a Synapse database with the asaroton database imported from it.
 
-Runs the same counts on both sides for the selected rooms and users and prints the differences.
+Compares accounts by Matrix ID and checks records for the selected rooms and active users.
 Usage: compare-synapse.py SYNAPSE_DSN ASAROTON_DSN   (libpq connection strings or URLs)
 """
 import subprocess
@@ -80,8 +80,8 @@ compare("media per active user",
 compare("pushers per active user",
         f"SELECT user_name, count(*) FROM pushers WHERE user_name = ANY({users_arr}) AND COALESCE(enabled, true) GROUP BY 1",
         f"SELECT user_id, count(*) FROM pushers WHERE user_id = ANY({users_arr}) GROUP BY 1")
-compare("users (all) by deactivation",
-        "SELECT deactivated::text, count(*) FROM users GROUP BY 1",
-        "SELECT CASE WHEN is_deactivated THEN '1' ELSE '0' END, count(*) FROM users GROUP BY 1")
+compare("deactivation status per account",
+        "SELECT name, CASE deactivated WHEN 0 THEN 'active' WHEN 1 THEN 'deactivated' ELSE 'unknown' END FROM users",
+        "SELECT user_id, CASE WHEN is_deactivated THEN 'deactivated' ELSE 'active' END FROM users")
 print("OK" if problems == 0 else f"{problems} differences")
 sys.exit(1 if problems else 0)

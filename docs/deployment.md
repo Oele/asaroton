@@ -55,8 +55,9 @@ client traffic, federation and outbound push traffic isolated during the rehears
    ```
 
    Look for `import finished` and review any skipped events and missing media files in
-   the import output. The comparison prints `OK` when its counts, latest stream positions
-   and forward extremities agree. Investigate any differences before proceeding. Check
+   the import output. The comparison checks each Matrix user ID and its deactivation
+   status, along with counts, latest stream positions and forward extremities. Investigate
+   any differences before proceeding. When all comparisons agree, it prints `OK`. Check
    the key ID and public key from `show-key` against the recorded Synapse key, then start
    Asaroton in isolation. Use the existing session to read the chosen message and
    download the upload. Check its contents, sign in again and send a message.
