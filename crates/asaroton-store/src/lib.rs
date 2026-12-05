@@ -1312,6 +1312,33 @@ pub trait AccountEmailStore: Send + Sync {
     ) -> Result<Option<EmailResetResult>>;
 }
 
+/// Links from a verified upstream OIDC issuer and subject to an active local account.
+#[async_trait]
+pub trait ExternalIdentityStore: Send + Sync {
+    async fn lookup_external_identity(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Option<(OwnedUserId, Option<String>)>>;
+    async fn linked_external_identities(&self, user: &UserId) -> Result<Vec<(String, String)>>;
+    /// The same verified tuple may be linked repeatedly by its current owner.
+    async fn link_external_identity(
+        &self,
+        user: &UserId,
+        issuer: &str,
+        subject: &str,
+        expected_revision: i64,
+    ) -> Result<bool>;
+    /// Remove only this user's exact tuple at the revision they authenticated.
+    async fn unlink_external_identity(
+        &self,
+        user: &UserId,
+        issuer: &str,
+        subject: &str,
+        expected_revision: i64,
+    ) -> Result<bool>;
+}
+
 /// The full store.
 pub trait Store:
     UserStore
@@ -1330,6 +1357,7 @@ pub trait Store:
     + OauthStore
     + ThreepidStore
     + AccountEmailStore
+    + ExternalIdentityStore
 {
     /// Run pending migrations.
     fn migrate(&self) -> futures::future::BoxFuture<'_, Result<()>>;

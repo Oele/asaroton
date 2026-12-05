@@ -82,6 +82,15 @@ enabled = false
 # Browser signup follows the enabled and require_token settings under [registration].
 # registration = false
 
+# Optional external sign-in for existing accounts. Register the callback URI from
+# docs/deployment.md with the provider. Repeat this table for each provider.
+# [[oauth.oidc_providers]]
+# id = "work"
+# label = "Work account"
+# issuer = "https://id.example.org"
+# client_id = "matrix"
+# client_secret = "replace-with-the-provider-secret"  # for confidential clients
+
 [rate_limiting]
 enabled = true
 # trust_x_forwarded_for = true   # behind a reverse proxy

@@ -361,6 +361,34 @@ and account pages (sessions, password, cross-signing reset and account deactivat
 whether to erase their content. Deactivation signs out their devices. With erasure, people
 who join a room afterwards see the user's earlier events redacted.
 
+### Link an external OpenID Connect account
+
+To let people sign in to an existing Matrix account through an identity provider,
+enable `[oauth]` and add a provider to the homeserver configuration. For example,
+
+```toml
+[[oauth.oidc_providers]]
+id = "work"
+label = "Work account"
+issuer = "https://id.example.org"
+client_id = "matrix"
+# Set client_secret here if this provider registered a confidential client.
+```
+
+Copy the provider's issuer exactly, including any trailing slash. Register the
+callback URI with the provider. For a homeserver at `https://matrix.example.org`
+using the default OAuth path, the example above uses
+`https://matrix.example.org/_lithostroton/oidc/work/callback`. Use the configured
+`oauth.path` if you have changed it.
+
+Sign in to the Matrix account page, confirm the Matrix password, and sign in at
+the provider to link the accounts. Subsequent browser sign-ins can use the
+provider. The link identifies the account by the exact issuer and subject, so
+changing a display name or email address at the provider preserves the link.
+The account page also lets the user disconnect it with their Matrix password.
+
+### Browser registration
+
 To let people create accounts on the OAuth sign-in page, set `registration = true` in
 `[oauth]` and `enabled = true` in `[registration]`. Browser signup is off by default.
 With `registration.require_token = true`, the form asks for an invitation. It creates

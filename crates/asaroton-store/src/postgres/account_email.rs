@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use ruma::{OwnedDeviceId, OwnedUserId, UserId};
 use sqlx::PgConnection;
 
-use super::PostgresStore;
+use super::{PostgresStore, users::lock_active_version};
 use crate::{AccountEmailStore, EmailResetResult, Error, Result, Ts, now_ts};
 
 pub(super) async fn lock_email_address(conn: &mut PgConnection, address: &str) -> Result<()> {
@@ -29,16 +29,6 @@ pub(super) async fn lock_owned_mailboxes(conn: &mut PgConnection, user: &UserId)
         lock_email_address(conn, &address).await?;
     }
     Ok(())
-}
-
-async fn lock_active_version(conn: &mut PgConnection, user: &UserId) -> Result<Option<i64>> {
-    Ok(sqlx::query_scalar(
-        "SELECT credential_version FROM users WHERE user_id = $1
-         AND NOT is_deactivated AND NOT is_locked FOR NO KEY UPDATE",
-    )
-    .bind(user.as_str())
-    .fetch_optional(conn)
-    .await?)
 }
 
 // The caller holds the account lock. All classic and OAuth address removals take that

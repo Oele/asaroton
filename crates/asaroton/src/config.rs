@@ -842,8 +842,21 @@ impl Config {
     pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("reading config {}: {e}", path.display()))?;
-        let cfg: Self = toml::from_str(&text)
-            .map_err(|e| anyhow::anyhow!("parsing config {}: {e}", path.display()))?;
+        let cfg: Self = toml::from_str(&text).map_err(|mut e| {
+            // A TOML source excerpt can contain a provider client secret on the same line.
+            let line = e.span().map(|span| {
+                text.bytes()
+                    .take(span.start)
+                    .filter(|&b| b == b'\n')
+                    .count()
+                    + 1
+            });
+            e.set_input(None);
+            match line {
+                Some(n) => anyhow::anyhow!("parsing config {} at line {n}: {e}", path.display()),
+                None => anyhow::anyhow!("parsing config {}: {e}", path.display()),
+            }
+        })?;
         cfg.check()
             .map_err(|e| anyhow::anyhow!("config {}: {e}", path.display()))?;
         Ok(cfg)
@@ -1015,6 +1028,9 @@ pub struct OauthConfig {
     pub path: String,
     /// The device authorization grant (RFC 8628), which signing in with a QR code uses.
     pub device_authorization: bool,
+    /// External sign-in providers. The issuer string includes any significant trailing slash.
+    #[serde(default, deserialize_with = "deserialize_oidc_providers")]
+    pub oidc_providers: Vec<lithostroton::OidcProvider>,
 }
 
 impl Default for OauthConfig {
@@ -1024,8 +1040,38 @@ impl Default for OauthConfig {
             registration: false,
             path: "/_lithostroton".into(),
             device_authorization: true,
+            oidc_providers: Vec::new(),
         }
     }
+}
+
+fn deserialize_oidc_providers<'de, D>(
+    deserializer: D,
+) -> Result<Vec<lithostroton::OidcProvider>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Provider {
+        id: String,
+        label: String,
+        issuer: String,
+        client_id: String,
+        client_secret: Option<String>,
+    }
+
+    let providers = Vec::<Provider>::deserialize(deserializer).map_err(|_| {
+        <D::Error as serde::de::Error>::custom(
+            "expected OIDC providers with string id, label, issuer, client_id and optional client_secret",
+        )
+    })?;
+    Ok(providers
+        .into_iter()
+        .map(|p| {
+            lithostroton::OidcProvider::new(p.id, p.label, p.issuer, p.client_id, p.client_secret)
+        })
+        .collect())
 }
 
 /// How this server sends mail. With `enabled`, users can add email addresses to their
@@ -1164,6 +1210,32 @@ pub struct AppservicesConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn oidc_provider_issuers_are_exact_and_client_secrets_stay_out_of_diagnostics() {
+        let provider = r#"id = "upstream", label = "Example login", issuer = "https://id.example.org/Realm/", client_id = "homeserver", client_secret = "test-only-private-value""#;
+        let text = format!("oidc_providers = [{{ {provider} }}]");
+        let config: super::OauthConfig = toml::from_str(&text).unwrap();
+        assert_eq!(
+            config.oidc_providers[0].issuer,
+            "https://id.example.org/Realm/"
+        );
+        assert!(!format!("{config:?}").contains("test-only-private-value"));
+        let public: super::OauthConfig = toml::from_str(
+            "[[oidc_providers]]\nid = 'public'\nlabel = 'Public'\nissuer = 'https://id.example.org'\nclient_id = 'public-client'"
+        ).unwrap();
+        assert_eq!(public.oidc_providers.len(), 1);
+        assert!(super::OauthConfig::default().oidc_providers.is_empty());
+
+        let path =
+            std::env::temp_dir().join(format!("asaroton-oidc-{}.toml", rand::random::<u128>()));
+        std::fs::write(&path, format!(
+            "server_name = 'example.org'\ndatabase_url = 'postgres://localhost/example'\n[oauth]\noidc_providers = [{{ {provider}, unknown = true }}]"
+        )).unwrap();
+        let error = super::Config::load(&path).unwrap_err().to_string();
+        std::fs::remove_file(path).unwrap();
+        assert!(error.contains("parsing config") && !error.contains("test-only-private-value"));
+    }
+
     #[test]
     fn civil_dates_without_a_date_library() {
         use super::{days_from_civil, utc_text};

@@ -1167,22 +1167,212 @@ mod account_email {
     }
 }
 
+fn account(id: &asaroton_core::ruma::UserId) -> NewUser {
+    NewUser {
+        user_id: id.to_owned(),
+        password_hash: Some("new-hash".into()),
+        display_name: Some(id.localpart().to_owned()),
+        is_admin: false,
+        is_guest: false,
+        appservice_id: None,
+    }
+}
+
+mod external_identities {
+    use super::*;
+    use asaroton_store::{AccountEmailStore, ExternalIdentityStore};
+
+    const ISSUER: &str = "https://id.example.org/People";
+    const SUBJECT: &str = "Person-1";
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn external_identity_links_use_the_exact_pair_and_the_active_accounts_revision(
+        pool: PgPool,
+    ) {
+        let store = PostgresStore::from_pool(pool);
+        let alice = user_id!("@alice:example.org");
+        let bob = user_id!("@bob:example.org");
+        store.create_user(account(alice)).await.unwrap();
+        store.create_user(account(bob)).await.unwrap();
+        let revision = store
+            .active_credential_version(alice)
+            .await
+            .unwrap()
+            .unwrap();
+        let bob_revision = store.active_credential_version(bob).await.unwrap().unwrap();
+        let link = |id, version| store.link_external_identity(id, ISSUER, SUBJECT, version);
+        let unlink = |id, version| store.unlink_external_identity(id, ISSUER, SUBJECT, version);
+        let lookup = || store.lookup_external_identity(ISSUER, SUBJECT);
+        assert!(lookup().await.unwrap().is_none());
+        assert!(link(alice, revision).await.unwrap());
+        assert!(link(alice, revision).await.unwrap());
+        assert!(!link(bob, bob_revision).await.unwrap());
+        assert!(!unlink(bob, bob_revision).await.unwrap());
+        assert_eq!(
+            lookup().await.unwrap(),
+            Some((alice.to_owned(), Some("alice".to_owned())))
+        );
+
+        let other_issuer = "https://id.example.org/people";
+        let other_subject = "person-1";
+        assert!(
+            store
+                .lookup_external_identity(other_issuer, SUBJECT)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .lookup_external_identity(ISSUER, other_subject)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .link_external_identity(bob, other_issuer, SUBJECT, bob_revision)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .link_external_identity(alice, ISSUER, other_subject, revision)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.linked_external_identities(alice).await.unwrap(),
+            vec![
+                (ISSUER.to_owned(), SUBJECT.to_owned()),
+                (ISSUER.to_owned(), other_subject.to_owned())
+            ]
+        );
+
+        store.set_locked(alice, true).await.unwrap();
+        assert!(lookup().await.unwrap().is_none());
+        assert!(
+            store
+                .linked_external_identities(alice)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!link(alice, revision).await.unwrap());
+        assert!(!unlink(alice, revision).await.unwrap());
+        assert!(!link(bob, bob_revision).await.unwrap());
+        store.set_locked(alice, false).await.unwrap();
+        store
+            .set_password_hash(alice, Some("new password hash"))
+            .await
+            .unwrap();
+        assert!(!link(alice, revision).await.unwrap());
+        assert!(!unlink(alice, revision).await.unwrap());
+        assert!(lookup().await.unwrap().is_some());
+        let next_revision = store
+            .active_credential_version(alice)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(unlink(alice, next_revision).await.unwrap());
+        assert!(!unlink(alice, next_revision).await.unwrap());
+        assert!(link(bob, bob_revision).await.unwrap());
+        store.deactivate_account(bob).await.unwrap();
+        assert!(lookup().await.unwrap().is_none());
+        store.set_deactivated(bob, false).await.unwrap();
+        assert!(
+            store
+                .linked_external_identities(bob)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(lookup().await.unwrap().is_none());
+        assert!(!link(bob, bob_revision).await.unwrap());
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn external_identity_competing_claims_choose_one_owner(pool: PgPool) {
+        let store = PostgresStore::from_pool(pool);
+        let alice = user_id!("@alice:example.org");
+        let bob = user_id!("@bob:example.org");
+        store.create_user(account(alice)).await.unwrap();
+        store.create_user(account(bob)).await.unwrap();
+        let (a, b) = tokio::try_join!(
+            store.link_external_identity(alice, ISSUER, SUBJECT, 0),
+            store.link_external_identity(bob, ISSUER, SUBJECT, 0),
+        )
+        .unwrap();
+        assert_ne!(a, b);
+        let (winner, other) = if a { (alice, bob) } else { (bob, alice) };
+        let (user, _) = store
+            .lookup_external_identity(ISSUER, SUBJECT)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(user, winner);
+        assert!(
+            store
+                .linked_external_identities(other)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let (a, b) = tokio::try_join!(
+            store.unlink_external_identity(winner, ISSUER, SUBJECT, 0),
+            store.unlink_external_identity(winner, ISSUER, SUBJECT, 0),
+        )
+        .unwrap();
+        assert_ne!(a, b);
+        assert!(
+            store
+                .lookup_external_identity(ISSUER, SUBJECT)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn external_identity_changes_check_the_revision_after_the_account_lock_is_released(
+        pool: PgPool,
+    ) {
+        let store = PostgresStore::from_pool(pool.clone());
+        let alice = user_id!("@alice:example.org");
+        store.create_user(account(alice)).await.unwrap();
+        assert!(
+            store
+                .link_external_identity(alice, ISSUER, SUBJECT, 0)
+                .await
+                .unwrap()
+        );
+        let mut pending = pool.begin().await.unwrap();
+        sqlx::query(
+            "UPDATE users SET credential_version = credential_version + 1 WHERE user_id = $1",
+        )
+        .bind(alice.as_str())
+        .execute(&mut *pending)
+        .await
+        .unwrap();
+        let mut unlink = store.unlink_external_identity(alice, ISSUER, SUBJECT, 0);
+        tokio::select! {
+            result = &mut unlink => panic!("identity unlink finished before the revision update: {result:?}"),
+            () = until(&pool, LOCK_WAITERS, 1) => {}
+        }
+        pending.commit().await.unwrap();
+        assert!(!unlink.await.unwrap());
+        assert_eq!(
+            store.linked_external_identities(alice).await.unwrap(),
+            [(ISSUER.to_owned(), SUBJECT.to_owned())]
+        );
+    }
+}
+
 mod registration_invitations {
     use super::*;
     use asaroton_core::ruma::UserId;
 
     const DIGEST: &str = "3623a2254730d868eee7c91dede1e31415da3decfcf3c59ed7f209d0d5c44ed4";
-
-    fn account(id: &UserId) -> NewUser {
-        NewUser {
-            user_id: id.to_owned(),
-            password_hash: Some("new-hash".into()),
-            display_name: Some(id.localpart().to_owned()),
-            is_admin: false,
-            is_guest: false,
-            appservice_id: None,
-        }
-    }
 
     async fn database_now(pool: &PgPool) -> i64 {
         sqlx::query_scalar("SELECT FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint")

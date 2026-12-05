@@ -26,9 +26,9 @@ use asaroton_service::{
 use asaroton_store::{DynStore, RegistrationEmail, now_ts};
 use async_trait::async_trait;
 use lithostroton::{
-    AccountDeactivation, AccountEmail, Availability, Device, Embedded, Host, HostError, NewSession,
-    NewUser, RegistrationEvidence, Session, Store, StoreError, TokenKind, TokenStatus, Tokens,
-    User,
+    AccountDeactivation, AccountEmail, Availability, Device, Embedded, ExternalIdentities, Host,
+    HostError, NewSession, NewUser, RegistrationEvidence, Session, Store, StoreError, TokenKind,
+    TokenStatus, Tokens, User, VerifiedIdentity,
 };
 use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
 
@@ -50,6 +50,9 @@ pub async fn start(services: &Arc<Services>, config: &Config) -> anyhow::Result<
     let mut oauth = lithostroton::Config::new(issuer, config.server_name.clone());
     oauth.secret_key = Some(secret_key(&services.store).await?);
     oauth.device_authorization = config.oauth.device_authorization;
+    oauth
+        .oidc_providers
+        .clone_from(&config.oauth.oidc_providers);
     let registration = config.oauth.registration && config.registration.enabled;
     oauth.registration = registration;
     oauth.registration_policy.require_token = registration && config.registration.require_token;
@@ -72,6 +75,7 @@ pub async fn start(services: &Arc<Services>, config: &Config) -> anyhow::Result<
         Arc::new(AsarotonHost {
             services: services.clone(),
             registration,
+            external_identities: !config.oauth.oidc_providers.is_empty(),
             mail: services.config.email.as_ref().map(|settings| {
                 mail::MailQueue::new(settings.clone(), config.server_name.to_string())
             }),
@@ -115,6 +119,7 @@ async fn secret_key(store: &DynStore) -> anyhow::Result<[u8; 32]> {
 pub struct AsarotonHost {
     services: Arc<Services>,
     registration: bool,
+    external_identities: bool,
     mail: Option<mail::MailQueue>,
 }
 
@@ -158,6 +163,16 @@ async fn verify_against_dummy(password: &str) {
 }
 
 impl AsarotonHost {
+    fn local_account(&self, user_id: &str) -> Option<OwnedUserId> {
+        parse_user(user_id).filter(|user| self.services.is_local(user))
+    }
+
+    fn identity_update_account(&self, user_id: &str, revision: &str) -> Option<(OwnedUserId, i64)> {
+        let user = self.local_account(user_id)?;
+        let value = revision.parse::<i64>().ok()?;
+        (value.to_string() == revision).then_some((user, value))
+    }
+
     fn registration_user_id(&self, localpart: &str) -> Result<OwnedUserId, HostError> {
         if !self.registration {
             return Err(HostError::Unsupported);
@@ -300,7 +315,88 @@ impl AccountDeactivation for AsarotonHost {
 }
 
 #[async_trait]
+impl ExternalIdentities for AsarotonHost {
+    async fn lookup(&self, issuer: &str, subject: &str) -> Result<Option<User>, HostError> {
+        let account = self
+            .services
+            .store
+            .lookup_external_identity(issuer, subject)
+            .await
+            .map_err(failed)?;
+        Ok(account
+            .filter(|(user, _)| self.services.is_local(user))
+            .map(|(user, display_name)| User {
+                user_id: user.to_string(),
+                display_name,
+            }))
+    }
+
+    async fn linked(&self, user_id: &str) -> Result<Vec<(String, String)>, HostError> {
+        let Some(user) = self.local_account(user_id) else {
+            return Ok(Vec::new());
+        };
+        self.services
+            .store
+            .linked_external_identities(&user)
+            .await
+            .map_err(failed)
+    }
+
+    async fn account_revision(&self, user_id: &str) -> Result<Option<String>, HostError> {
+        let Some(user) = self.local_account(user_id) else {
+            return Ok(None);
+        };
+        Ok(self
+            .services
+            .store
+            .active_credential_version(&user)
+            .await
+            .map_err(failed)?
+            .map(|v| v.to_string()))
+    }
+
+    async fn link(
+        &self,
+        user_id: &str,
+        identity: &VerifiedIdentity,
+        expected_revision: &str,
+    ) -> Result<bool, HostError> {
+        let Some((user, revision)) = self.identity_update_account(user_id, expected_revision)
+        else {
+            return Ok(false);
+        };
+        self.services
+            .store
+            .link_external_identity(&user, &identity.issuer, &identity.subject, revision)
+            .await
+            .map_err(failed)
+    }
+
+    async fn unlink(
+        &self,
+        user_id: &str,
+        issuer: &str,
+        subject: &str,
+        expected_revision: &str,
+    ) -> Result<bool, HostError> {
+        let Some((user, revision)) = self.identity_update_account(user_id, expected_revision)
+        else {
+            return Ok(false);
+        };
+        self.services
+            .store
+            .unlink_external_identity(&user, issuer, subject, revision)
+            .await
+            .map_err(failed)
+    }
+}
+
+#[async_trait]
 impl Host for AsarotonHost {
+    fn external_identities(&self) -> Option<&dyn ExternalIdentities> {
+        self.external_identities.then_some(self)
+    }
+
     fn account_email(&self) -> Option<&dyn AccountEmail> {
         self.mail.is_some().then_some(self)
     }

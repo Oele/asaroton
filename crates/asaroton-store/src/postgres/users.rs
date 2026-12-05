@@ -209,6 +209,19 @@ async fn issue_device_session(
     }
 }
 
+pub(super) async fn lock_active_version(
+    conn: &mut PgConnection,
+    user: &UserId,
+) -> Result<Option<i64>> {
+    Ok(sqlx::query_scalar(
+        "SELECT credential_version FROM users WHERE user_id = $1
+         AND NOT is_deactivated AND NOT is_locked FOR NO KEY UPDATE",
+    )
+    .bind(user.as_str())
+    .fetch_optional(conn)
+    .await?)
+}
+
 async fn insert_user(conn: &mut PgConnection, user: NewUser) -> Result<User> {
     let now = now_ts();
     let res = sqlx::query(

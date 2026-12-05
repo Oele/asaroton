@@ -6,6 +6,7 @@ mod backup;
 mod delayed_events;
 mod e2ee;
 mod events;
+mod external_identities;
 mod federation;
 mod keys;
 mod media;
@@ -448,6 +449,10 @@ mod tests {
             (
                 36,
                 "23117acadb61b8fddb506504686bf702e2c3984508276342d883501c01b157108402a756ca9be0cb70c1b8c15688807c",
+            ),
+            (
+                37,
+                "1c62d343ccd3008513365e6613176ed7c9442f01b5d3243436e9b0b00bc40b81bda0f1188f33e7e2881d7b411014f72a",
             ),
         ];
         let actual: Vec<(i64, String)> = MIGRATOR
