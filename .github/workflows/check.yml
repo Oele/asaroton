@@ -41,7 +41,7 @@ jobs:
       DATABASE_URL: postgres://asaroton:asaroton@localhost/asaroton
       CARGO_TERM_COLOR: always
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # A fixed version, the one the tree is known to pass with: each new clippy brings
       # lints that would otherwise fail a pull request for code it did not touch. Raise it
       # together with whatever the new version asks for.
