@@ -26,9 +26,9 @@ use asaroton_service::{
 use asaroton_store::{DynStore, RegistrationEmail, TokenGrant, now_ts};
 use async_trait::async_trait;
 use lithostroton::{
-    AccountDeactivation, AccountEmail, Availability, Device, Embedded, ExternalIdentities, Host,
-    HostError, NewSession, NewUser, RegistrationEvidence, Session, Store, StoreError, TokenKind,
-    TokenStatus, Tokens, User, VerifiedIdentity,
+    AccountDeactivation, AccountEmail, AdminAuthorization, Availability, Device, Embedded,
+    ExternalIdentities, Host, HostError, NewSession, NewUser, RegistrationEvidence, Session, Store,
+    StoreError, TokenKind, TokenStatus, Tokens, User, VerifiedIdentity,
 };
 use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
 
@@ -168,9 +168,7 @@ impl AsarotonHost {
     }
 
     fn identity_update_account(&self, user_id: &str, revision: &str) -> Option<(OwnedUserId, i64)> {
-        let user = self.local_account(user_id)?;
-        let value = revision.parse::<i64>().ok()?;
-        (value.to_string() == revision).then_some((user, value))
+        Some((self.local_account(user_id)?, credential_version(revision)?))
     }
 
     fn registration_user_id(&self, localpart: &str) -> Result<OwnedUserId, HostError> {
@@ -301,6 +299,22 @@ fn tokens(session: asaroton_service::account::Session) -> Result<Tokens, HostErr
     })
 }
 
+fn credential_version(revision: &str) -> Option<i64> {
+    let version = revision.parse::<i64>().ok()?;
+    (version.to_string() == revision).then_some(version)
+}
+
+fn refreshed_tokens(
+    session: asaroton_service::Result<asaroton_service::account::Session>,
+) -> Result<Option<Tokens>, HostError> {
+    match session {
+        Ok(session) => tokens(session).map(Some),
+        // Unknown, expired, or no longer permitted: the client has to sign in again.
+        Err(asaroton_service::Error::Matrix { status, .. }) if status.is_client_error() => Ok(None),
+        Err(e) => Err(failed(e)),
+    }
+}
+
 fn expired(expires_ts: Option<i64>) -> bool {
     expires_ts.is_some_and(|e| e <= now_ts())
 }
@@ -398,7 +412,65 @@ impl ExternalIdentities for AsarotonHost {
 }
 
 #[async_trait]
+impl AdminAuthorization for AsarotonHost {
+    async fn allows(&self, user_id: &str, client_id: &str) -> Result<bool, HostError> {
+        let Some(user) = self.local_account(user_id) else {
+            return Ok(false);
+        };
+        self.services
+            .store
+            .oauth_admin_client_allowed(&user, client_id, &self.services.config.oauth_admin_clients)
+            .await
+            .map_err(failed)
+    }
+
+    async fn create_admin_session(
+        &self,
+        new: NewSession,
+        revision: Option<&str>,
+    ) -> Result<Tokens, HostError> {
+        let user = self.local_account(&new.user_id).ok_or_else(|| {
+            HostError::Refused("Administrator access requires a local account.".into())
+        })?;
+        let version = revision
+            .map(|value| {
+                credential_version(value).ok_or_else(|| HostError::Refused("Sign in again.".into()))
+            })
+            .transpose()?;
+        let session = self
+            .services
+            .create_admin_oauth_session(
+                &user,
+                new.device_id.into(),
+                new.client_name.as_deref(),
+                &new.client_id,
+                &new.scope,
+                version,
+            )
+            .await
+            .map_err(host_error)?;
+        tokens(session)
+    }
+
+    async fn refresh_admin_session(
+        &self,
+        refresh_token: &str,
+        client_id: &str,
+    ) -> Result<Option<Tokens>, HostError> {
+        refreshed_tokens(
+            self.services
+                .refresh_admin_oauth_session(refresh_token, client_id)
+                .await,
+        )
+    }
+}
+
+#[async_trait]
 impl Host for AsarotonHost {
+    fn admin_authorization(&self) -> Option<&dyn AdminAuthorization> {
+        (!self.services.config.oauth_admin_clients.is_empty()).then_some(self)
+    }
+
     fn external_identities(&self) -> Option<&dyn ExternalIdentities> {
         self.external_identities.then_some(self)
     }
@@ -563,14 +635,7 @@ impl Host for AsarotonHost {
     }
 
     async fn refresh_session(&self, refresh_token: &str) -> Result<Option<Tokens>, HostError> {
-        match self.services.refresh_session(refresh_token).await {
-            Ok(session) => tokens(session).map(Some),
-            // Unknown or expired: the client has to sign in again.
-            Err(asaroton_service::Error::Matrix { status, .. }) if status.is_client_error() => {
-                Ok(None)
-            }
-            Err(e) => Err(failed(e)),
-        }
+        refreshed_tokens(self.services.refresh_session(refresh_token).await)
     }
 
     async fn end_session(&self, user_id: &str, device_id: &str) -> Result<(), HostError> {
@@ -772,5 +837,13 @@ impl Store for KvStore {
             .oauth_kv_purge_expired()
             .await
             .map_err(store_failed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn stored_administrative_scope_matches_the_authorization_server() {
+        assert_eq!(asaroton_store::OAUTH_ADMIN_SCOPE, lithostroton::ADMIN_SCOPE);
     }
 }

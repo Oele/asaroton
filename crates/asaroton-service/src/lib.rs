@@ -162,6 +162,7 @@ impl Services {
             ))
         });
         let auth = Authenticator::new(Arc::clone(&store))
+            .with_oauth_admin_clients(config.oauth_admin_clients.clone())
             .with_appservices(
                 appservices
                     .all()

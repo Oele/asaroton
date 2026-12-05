@@ -363,12 +363,29 @@ who join a room afterwards see the user's earlier events redacted.
 
 ### Administrative sessions
 
-For local administration, use a classic Matrix password login for an account
-with the administrator role. An ordinary embedded OAuth client receives the
-Matrix API and device scopes. Its sessions have ordinary Matrix permissions,
-including when the person signing in is an administrator. The server stores
-the client and scope with each access and refresh token, and a refresh carries
-the same grant forward.
+An administrator can use a classic Matrix password login for local administration.
+To let an OAuth tool request administrator access, add its exact registered client
+ID to the homeserver configuration and restart Asaroton. For example,
+
+```toml
+[oauth]
+enabled = true
+admin_clients = ["<registered-client-id>"]
+```
+
+Use the `client_id` returned by this homeserver when the tool registered. Check
+the tool and its registered redirect URIs before adding it. The list is empty by
+default. With at least one entry, the OAuth metadata advertises
+`urn:synapse:admin:*`. The tool requests it alongside the normal Matrix API and
+device scopes. The consent page names the application and asks the administrator
+to approve administrative access.
+
+The server checks the client's ID and the user's current administrator role when
+issuing and refreshing the grant and when authenticating its access token.
+A locked, suspended or deactivated account cannot use the grant for administration.
+To withdraw trust, remove the client ID and restart the homeserver. Existing
+ordinary OAuth sessions keep ordinary Matrix permissions, including sessions
+for an administrator using a listed client.
 
 Before schema 38 the OAuth grant was stored on the device. During the upgrade,
 the server carries forward the recorded ordinary grant for matching tokens on

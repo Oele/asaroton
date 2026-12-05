@@ -31,6 +31,10 @@ pub enum Error {
     #[error("not found: {0}")]
     NotFound(&'static str),
 
+    /// Administrative OAuth issuance was refused by the current account or client policy.
+    #[error("administrative OAuth grant denied")]
+    AdminGrantDenied,
+
     /// The account no longer accepts new credentials.
     #[error("account is deactivated")]
     AccountDeactivated,

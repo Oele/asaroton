@@ -145,6 +145,32 @@ pub trait UserStore: Send + Sync {
         scope: &str,
         credential_version: Option<i64>,
     ) -> Result<Vec<String>>;
+    /// Check consent eligibility for an active administrator and trusted OAuth client.
+    async fn oauth_admin_client_allowed(
+        &self,
+        user: &UserId,
+        client_id: &str,
+        trusted_clients: &[String],
+    ) -> Result<bool>;
+    /// Issue only an explicitly administrative grant against current account and client policy.
+    async fn create_admin_oauth_device_session(
+        &self,
+        session: NewDeviceSession<'_>,
+        client_id: &str,
+        scope: &str,
+        credential_version: Option<i64>,
+        trusted_clients: &[String],
+    ) -> Result<Vec<String>>;
+    /// Recheck the bearer and account in one snapshot. A matching session survives loss
+    /// of client trust or admin eligibility. A missing or mismatched session returns None.
+    async fn oauth_admin_access_token_state(
+        &self,
+        token: &str,
+        user: &UserId,
+        device: &DeviceId,
+        client_id: &str,
+        trusted_clients: &[String],
+    ) -> Result<Option<OauthAdminAccessState>>;
     async fn create_device(
         &self,
         user_id: &UserId,
@@ -189,6 +215,16 @@ pub trait UserStore: Send + Sync {
         new_access: &str,
         new_refresh: &str,
         access_lifetime_ms: i64,
+    ) -> Result<RefreshRotation>;
+    /// Rotate a live admin grant of this exact trusted client, checking policy on retries too.
+    async fn rotate_admin_refresh_token(
+        &self,
+        source: &str,
+        client_id: &str,
+        new_access: &str,
+        new_refresh: &str,
+        access_lifetime_ms: i64,
+        trusted_clients: &[String],
     ) -> Result<RefreshRotation>;
     /// The access token that was handed out with this refresh token and has not expired,
     /// the newest if there are several.

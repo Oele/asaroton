@@ -1028,6 +1028,8 @@ pub struct OauthConfig {
     pub path: String,
     /// The device authorization grant (RFC 8628), which signing in with a QR code uses.
     pub device_authorization: bool,
+    /// Registered OAuth clients that may ask an administrator for administrative access.
+    pub admin_clients: Vec<String>,
     /// External sign-in providers. The issuer string includes any significant trailing slash.
     #[serde(default, deserialize_with = "deserialize_oidc_providers")]
     pub oidc_providers: Vec<lithostroton::OidcProvider>,
@@ -1041,6 +1043,7 @@ impl Default for OauthConfig {
             path: "/_lithostroton".into(),
             device_authorization: true,
             oidc_providers: Vec::new(),
+            admin_clients: Vec::new(),
         }
     }
 }

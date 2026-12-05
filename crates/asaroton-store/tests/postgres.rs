@@ -3876,6 +3876,417 @@ async fn oauth_and_classic_grants_follow_their_own_tokens_on_a_shared_device(poo
     }
 }
 
+mod trusted_admin_oauth {
+    use super::*;
+    use asaroton_store::{Error, NewDeviceSession, OAUTH_ADMIN_SCOPE, RefreshRotation, TokenGrant};
+
+    const CLIENT: &str = "operator";
+    const SCOPE: &str =
+        "urn:matrix:client:api:* urn:matrix:client:device:PHONE urn:synapse:admin:*";
+    const ORDINARY: &str = "urn:matrix:client:api:* urn:matrix:client:device:PHONE";
+
+    fn session<'a>(access_token: &'a str, refresh_token: &'a str) -> NewDeviceSession<'a> {
+        NewDeviceSession {
+            user_id: user_id!("@alice:example.org"),
+            device_id: device_id!("PHONE"),
+            display_name: None,
+            access_token,
+            access_expires_ts: Some(now_ts() + 300_000),
+            refresh_token: Some(refresh_token),
+        }
+    }
+
+    #[test]
+    fn exact_admin_scope_is_a_case_sensitive_oauth_word() {
+        use asaroton_store::has_oauth_admin_scope;
+        assert!(has_oauth_admin_scope(OAUTH_ADMIN_SCOPE));
+        assert!(has_oauth_admin_scope(SCOPE));
+        assert!(!has_oauth_admin_scope(ORDINARY));
+        assert!(!has_oauth_admin_scope("URN:synapse:admin:*"));
+        assert!(!has_oauth_admin_scope("urn:synapse:admin:*:extra"));
+        assert!(!has_oauth_admin_scope("other\turn:synapse:admin:*"));
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn admin_oauth_issuance_checks_the_grant_account_client_and_revision(pool: PgPool) {
+        let store = PostgresStore::from_pool(pool);
+        create_refreshable_session(&store).await;
+        let alice = user_id!("@alice:example.org");
+        let trusted = [CLIENT.to_owned()];
+        let allow = |client| store.oauth_admin_client_allowed(alice, client, &trusted);
+        let issue = |client, scope, revision| {
+            store.create_admin_oauth_device_session(
+                session("admin-a", "admin-r"),
+                client,
+                scope,
+                revision,
+                &trusted,
+            )
+        };
+        assert!(!allow(CLIENT).await.unwrap());
+        assert!(matches!(
+            issue(CLIENT, SCOPE, None).await,
+            Err(Error::AdminGrantDenied)
+        ));
+        store.set_admin(alice, true).await.unwrap();
+        assert!(allow(CLIENT).await.unwrap());
+        assert!(!allow("Operator").await.unwrap());
+        assert!(matches!(
+            issue("other", SCOPE, None).await,
+            Err(Error::AdminGrantDenied)
+        ));
+        assert!(matches!(
+            issue(CLIENT, ORDINARY, None).await,
+            Err(Error::AdminGrantDenied)
+        ));
+        assert!(matches!(
+            issue(CLIENT, SCOPE, Some(99)).await,
+            Err(Error::StalePasswordCredential)
+        ));
+        assert!(matches!(
+            store
+                .create_oauth_device_session(session("other-a", "other-r"), CLIENT, SCOPE, None)
+                .await,
+            Err(Error::AdminGrantDenied)
+        ));
+        store.set_suspended(alice, true).await.unwrap();
+        assert!(!allow(CLIENT).await.unwrap());
+        assert!(matches!(
+            issue(CLIENT, SCOPE, None).await,
+            Err(Error::AdminGrantDenied)
+        ));
+        store.set_suspended(alice, false).await.unwrap();
+        store.set_locked(alice, true).await.unwrap();
+        assert!(matches!(
+            issue(CLIENT, SCOPE, None).await,
+            Err(Error::AdminGrantDenied)
+        ));
+        store.set_locked(alice, false).await.unwrap();
+
+        let grant = TokenGrant::Oauth {
+            client_id: CLIENT.to_owned(),
+            scope: SCOPE.to_owned(),
+        };
+        let mut access = store.get_access_token("access0").await.unwrap().unwrap();
+        access.grant = grant.clone();
+        access.token = "unissued-a".into();
+        assert!(matches!(
+            store.create_access_token(access).await,
+            Err(Error::AdminGrantDenied)
+        ));
+        let mut refresh = store.get_refresh_token("refresh0").await.unwrap().unwrap();
+        refresh.grant = grant.clone();
+        refresh.token = "unissued-r".into();
+        assert!(matches!(
+            store.create_refresh_token(refresh).await,
+            Err(Error::AdminGrantDenied)
+        ));
+
+        assert_eq!(issue(CLIENT, SCOPE, Some(0)).await.unwrap(), ["access0"]);
+        assert_token_pair_grant(&store, "admin-a", "admin-r", &grant).await;
+        assert!(store.get_refresh_token("refresh0").await.unwrap().is_none());
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn admin_oauth_refresh_including_retries_requires_the_current_policy_and_grant(
+        pool: PgPool,
+    ) {
+        let store = PostgresStore::from_pool(pool.clone());
+        create_refreshable_session(&store).await;
+        let alice = user_id!("@alice:example.org");
+        store.set_admin(alice, true).await.unwrap();
+        let trusted = [CLIENT.to_owned(), "other".to_owned()];
+        let refresh = |source, client, a, r| {
+            store.rotate_admin_refresh_token(source, client, a, r, 60_000, &trusted)
+        };
+        let check = |token, client| {
+            store.oauth_admin_access_token_state(
+                token,
+                alice,
+                device_id!("PHONE"),
+                client,
+                &trusted,
+            )
+        };
+        assert_eq!(
+            refresh("refresh0", CLIENT, "unused", "unused")
+                .await
+                .unwrap(),
+            RefreshRotation::Unknown
+        );
+        store
+            .create_admin_oauth_device_session(
+                session("admin-a", "admin-r"),
+                CLIENT,
+                SCOPE,
+                None,
+                &trusted,
+            )
+            .await
+            .unwrap();
+        assert!(
+            check("admin-a", CLIENT)
+                .await
+                .unwrap()
+                .unwrap()
+                .admin_eligible
+        );
+        assert!(check("admin-a", "other").await.unwrap().is_none());
+        assert!(
+            store
+                .oauth_admin_access_token_state(
+                    "admin-a",
+                    alice,
+                    device_id!("OTHER"),
+                    CLIENT,
+                    &trusted
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !store
+                .oauth_admin_access_token_state("admin-a", alice, device_id!("PHONE"), CLIENT, &[])
+                .await
+                .unwrap()
+                .unwrap()
+                .admin_eligible
+        );
+
+        assert_eq!(
+            store
+                .rotate_refresh_token("admin-r", "unused", "unused", 60_000)
+                .await
+                .unwrap(),
+            RefreshRotation::Unknown
+        );
+        assert_eq!(
+            refresh("admin-r", "other", "unused", "unused")
+                .await
+                .unwrap(),
+            RefreshRotation::Unknown
+        );
+        let (first, retry) = tokio::try_join!(
+            refresh("admin-r", CLIENT, "next-a", "next-r"),
+            refresh("admin-r", CLIENT, "alternate-a", "alternate-r")
+        )
+        .unwrap();
+        assert_eq!(first, retry);
+        let RefreshRotation::Rotated(next) = first else {
+            panic!("admin grant should rotate")
+        };
+        assert_token_pair_grant(
+            &store,
+            &next.access_token,
+            &next.refresh_token,
+            &TokenGrant::Oauth {
+                client_id: CLIENT.into(),
+                scope: SCOPE.into(),
+            },
+        )
+        .await;
+
+        store.set_admin(alice, false).await.unwrap();
+        assert!(
+            !check(&next.access_token, CLIENT)
+                .await
+                .unwrap()
+                .unwrap()
+                .admin_eligible
+        );
+        assert_eq!(
+            refresh("admin-r", CLIENT, "unused", "unused")
+                .await
+                .unwrap(),
+            RefreshRotation::Unknown
+        );
+        store.set_admin(alice, true).await.unwrap();
+        store.set_locked(alice, true).await.unwrap();
+        assert!(
+            !check(&next.access_token, CLIENT)
+                .await
+                .unwrap()
+                .unwrap()
+                .admin_eligible
+        );
+        assert_eq!(
+            refresh("admin-r", CLIENT, "unused", "unused")
+                .await
+                .unwrap(),
+            RefreshRotation::Unknown
+        );
+        store.set_locked(alice, false).await.unwrap();
+        store.set_suspended(alice, true).await.unwrap();
+        assert_eq!(
+            refresh("admin-r", CLIENT, "unused", "unused")
+                .await
+                .unwrap(),
+            RefreshRotation::Unknown
+        );
+        store.set_suspended(alice, false).await.unwrap();
+        assert_eq!(
+            store
+                .rotate_admin_refresh_token("admin-r", CLIENT, "unused", "unused", 60_000, &[])
+                .await
+                .unwrap(),
+            RefreshRotation::Unknown
+        );
+        assert!(
+            check(&next.access_token, CLIENT)
+                .await
+                .unwrap()
+                .unwrap()
+                .admin_eligible
+        );
+        sqlx::query("UPDATE access_tokens SET puppets_user_id = user_id WHERE token = $1")
+            .bind(&next.access_token)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(check(&next.access_token, CLIENT).await.unwrap().is_none());
+        sqlx::query("UPDATE access_tokens SET expires_ts = 0 WHERE token = 'admin-a'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(check("admin-a", CLIENT).await.unwrap().unwrap().expired);
+        sqlx::query("DELETE FROM devices WHERE user_id = $1 AND device_id = 'PHONE'")
+            .bind(alice.as_str())
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            refresh("admin-r", CLIENT, "unused", "unused")
+                .await
+                .unwrap(),
+            RefreshRotation::Unknown
+        );
+        assert!(store.get_access_token("unused").await.unwrap().is_none());
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn admin_oauth_access_state_distinguishes_live_account_policy_from_revocation(
+        pool: PgPool,
+    ) {
+        use asaroton_store::OauthAdminAccessState;
+        let store = PostgresStore::from_pool(pool.clone());
+        create_refreshable_session(&store).await;
+        let alice = user_id!("@alice:example.org");
+        let trusted = [CLIENT.to_owned()];
+        store.set_admin(alice, true).await.unwrap();
+        store
+            .create_admin_oauth_device_session(
+                session("admin-a", "admin-r"),
+                CLIENT,
+                SCOPE,
+                None,
+                &trusted,
+            )
+            .await
+            .unwrap();
+        let state = |clients| {
+            store.oauth_admin_access_token_state(
+                "admin-a",
+                alice,
+                device_id!("PHONE"),
+                CLIENT,
+                clients,
+            )
+        };
+        let ordinary = OauthAdminAccessState {
+            expired: false,
+            refreshable: true,
+            is_guest: false,
+            is_deactivated: false,
+            is_locked: false,
+            is_suspended: false,
+            admin_eligible: false,
+        };
+        assert_eq!(state(&[]).await.unwrap(), Some(ordinary));
+        assert_eq!(
+            state(&trusted).await.unwrap(),
+            Some(OauthAdminAccessState {
+                admin_eligible: true,
+                ..ordinary
+            })
+        );
+        store.set_admin(alice, false).await.unwrap();
+        assert_eq!(state(&trusted).await.unwrap(), Some(ordinary));
+        store.set_locked(alice, true).await.unwrap();
+        store.set_suspended(alice, true).await.unwrap();
+        assert_eq!(
+            state(&trusted).await.unwrap(),
+            Some(OauthAdminAccessState {
+                is_locked: true,
+                is_suspended: true,
+                ..ordinary
+            })
+        );
+
+        // The account flags travel with a retained row even if it has also expired.
+        sqlx::query("UPDATE access_tokens SET expires_ts = 0 WHERE token = 'admin-a'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE users SET is_deactivated = TRUE WHERE user_id = $1")
+            .bind(alice.as_str())
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            state(&trusted).await.unwrap(),
+            Some(OauthAdminAccessState {
+                expired: true,
+                is_locked: true,
+                is_suspended: true,
+                is_deactivated: true,
+                ..ordinary
+            })
+        );
+        store
+            .delete_device(alice, device_id!("PHONE"))
+            .await
+            .unwrap();
+        assert_eq!(state(&trusted).await.unwrap(), None);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn admin_oauth_issuance_rechecks_role_after_waiting_for_the_account(pool: PgPool) {
+        let store = PostgresStore::from_pool(pool.clone());
+        create_refreshable_session(&store).await;
+        let alice = user_id!("@alice:example.org");
+        store.set_admin(alice, true).await.unwrap();
+        let trusted = [CLIENT.to_owned()];
+        assert!(
+            store
+                .oauth_admin_client_allowed(alice, CLIENT, &trusted)
+                .await
+                .unwrap()
+        );
+        let mut demote = pool.begin().await.unwrap();
+        sqlx::query("UPDATE users SET is_admin = FALSE WHERE user_id = $1")
+            .bind(alice.as_str())
+            .execute(&mut *demote)
+            .await
+            .unwrap();
+        let mut issue = store.create_admin_oauth_device_session(
+            session("admin-a", "admin-r"),
+            CLIENT,
+            SCOPE,
+            None,
+            &trusted,
+        );
+        tokio::select! {
+            result = &mut issue => panic!("issuance finished before the role update: {result:?}"),
+            () = until(&pool, LOCK_WAITERS, 1) => {}
+        }
+        demote.commit().await.unwrap();
+        assert!(matches!(issue.await, Err(Error::AdminGrantDenied)));
+        assert!(store.get_access_token("access0").await.unwrap().is_some());
+        assert!(store.get_refresh_token("admin-r").await.unwrap().is_none());
+    }
+}
+
 #[sqlx::test(migrations = false)]
 async fn migration_preserves_ordinary_oauth_grants_and_marks_ambiguous_historical_tokens(
     pool: PgPool,
@@ -3887,7 +4298,7 @@ async fn migration_preserves_ordinary_oauth_grants_and_marks_ambiguous_historica
         "INSERT INTO users (user_id, created_ts) VALUES ('@alice:example.org', 1);
          INSERT INTO devices (user_id, device_id, created_ts, oauth_client_id, oauth_scope) VALUES
             ('@alice:example.org', 'MATRIX', 1, NULL, NULL),
-            ('@alice:example.org', 'OIDC', 1, 'reader', 'openid urn:matrix:client:api:* urn:matrix:client:device:OIDC'),
+            ('@alice:example.org', 'OIDC', 1, 'reader', 'openid urn:matrix:client:api:* urn:synapse:admin:* urn:matrix:client:device:OIDC'),
             ('@alice:example.org', 'SHARED', 1, 'reader', 'urn:matrix:client:api:* urn:matrix:client:device:SHARED');
          INSERT INTO refresh_tokens (token, user_id, device_id, created_ts) VALUES
             ('matrix-r', '@alice:example.org', 'MATRIX', 1),

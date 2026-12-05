@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""Compare the moderation capabilities of one admin's classic and ordinary OAuth sessions.
+"""Exercise ordinary and explicitly consented administrative OAuth sessions for a local test account.
 
 Uses the disposable local PostgreSQL lab from scripts/fedlab.py. Run scripts/oauthgranttest.py.
 """
 import hashlib
 import hmac
-from urllib.parse import urlsplit
+import json
+import secrets
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from fedlab import SHARED_SECRET, run_lab
-from oauthemailtest import API, INITIAL_PASSWORD, authorization_code_sign_in, require
-from oauthtest import REDIRECT, post_form
+from oauthemailtest import API, INITIAL_PASSWORD, authorization_code_sign_in, require, submit
+from oauthtest import Browser, REDIRECT, b64, post_form
 
 CLASSIC_DEVICE = "GRANTCLASSIC"
 OAUTH_DEVICE = "GRANTOAUTH"
+ADMIN_SCOPE = "urn:synapse:admin:*"
 
 
 def prepare_sessions(hs):
@@ -62,8 +65,76 @@ def session_capabilities(hs, user, device, token, label, *, can_moderate):
         require("m.account_moderation" not in caps, f"{label} omits account moderation")
 
 
+def check_admin_consent(hs, user, client_id, ordinary_token):
+    # The disposable server registers this client before the operator can select its ID.
+    hs.stop()
+    hs.extra_config = "\n[oauth]\nenabled = true\nadmin_clients = " + json.dumps([client_id]) + "\n"
+    hs.start()
+    status, meta = hs.req("GET", "/_matrix/client/v1/auth_metadata")
+    require(status == 200 and ADMIN_SCOPE in meta["scopes_supported"],
+            "the configured homeserver advertises the administrative scope")
+    session_capabilities(hs, user, OAUTH_DEVICE, ordinary_token, "existing ordinary grant", can_moderate=False)
+
+    lab_origin = urlsplit(hs.url)
+    assert lab_origin.hostname == "127.0.0.1" and lab_origin.port == hs.client_port
+    for name in ("authorization_endpoint", "token_endpoint"):
+        assert urlsplit(meta[name])[:2] == lab_origin[:2]
+
+    for decision in ("deny", "allow"):
+        state = secrets.token_urlsafe(24)
+        verifier = secrets.token_urlsafe(32)
+        request = {
+            "client_id": client_id, "redirect_uri": REDIRECT, "response_type": "code", "state": state,
+            "scope": f"urn:matrix:client:api:* urn:matrix:client:device:CONSENTLAB {ADMIN_SCOPE}",
+            "code_challenge": b64(hashlib.sha256(verifier.encode()).digest()), "code_challenge_method": "S256",
+        }
+        browser = Browser()
+        login = browser.open(meta["authorization_endpoint"] + "?" + urlencode(request))
+        consent = submit(browser, login, {"username": user, "password": INITIAL_PASSWORD})
+        require(consent[0] == 200 and "Administrator access requested" in consent[2]
+                and "Allow administrator access" in consent[2] and "Grant lab" in consent[2],
+                "consent names the local client and explicitly describes administrator access")
+        status, location, _ = submit(browser, consent, {}, decision)
+        callback = urlsplit(location)
+        reply = parse_qs(callback.query)
+        require(status in (302, 303) and callback._replace(query="").geturl() == REDIRECT
+                and reply.get("state") == [state], "the decision returns to the disposable Matrix client")
+        if decision == "deny":
+            require(reply.get("error") == ["access_denied"] and "code" not in reply,
+                    "declining administrator access returns no authorization code")
+            continue
+        require(reply.get("iss") == [meta["issuer"]] and len(reply.get("code", [])) == 1,
+                "approving the displayed request returns the lab issuer's code")
+        status, approved = post_form(meta["token_endpoint"], {
+            "grant_type": "authorization_code", "code": reply["code"][0], "redirect_uri": REDIRECT,
+            "client_id": client_id, "code_verifier": verifier,
+        })
+        require(status == 200 and ADMIN_SCOPE in approved.get("scope", "").split()
+                and approved.get("access_token") and approved.get("refresh_token"),
+                "the granted scope matches the administrator's choice")
+        session_capabilities(hs, user, "CONSENTLAB", approved["access_token"],
+                             "explicitly approved client", can_moderate=True)
+        status, fresh = post_form(meta["token_endpoint"], {
+            "grant_type": "refresh_token", "client_id": client_id, "refresh_token": approved["refresh_token"],
+        })
+        require(status == 200 and fresh.get("access_token") and ADMIN_SCOPE in fresh.get("scope", "").split(),
+                "refresh retains the approved scope")
+        session_capabilities(hs, user, "CONSENTLAB", fresh["access_token"],
+                             "refreshed approved client", can_moderate=True)
+
+    hs.stop()
+    hs.extra_config = "\n[oauth]\nenabled = true\n"
+    hs.start()
+    status, meta = hs.req("GET", "/_matrix/client/v1/auth_metadata")
+    require(status == 200 and ADMIN_SCOPE not in meta["scopes_supported"],
+            "removing the trusted client withdraws the advertised administrative scope")
+    session_capabilities(hs, user, "CONSENTLAB", fresh["access_token"],
+                         "client removed from the allowlist", can_moderate=False)
+
+
 def run(hs, _peers):
     user, classic, meta, client_id, oauth = prepare_sessions(hs)
+    require(ADMIN_SCOPE not in meta["scopes_supported"], "administrative OAuth grants are off by default")
     session_capabilities(hs, user, CLASSIC_DEVICE, classic, "classic sign-in", can_moderate=True)
     session_capabilities(hs, user, OAUTH_DEVICE, oauth["access_token"], "OAuth sign-in", can_moderate=False)
     status, fresh = post_form(meta["token_endpoint"], {
@@ -73,6 +144,7 @@ def run(hs, _peers):
             "the OAuth client refreshes its grant")
     session_capabilities(hs, user, OAUTH_DEVICE, fresh["access_token"], "refreshed OAuth session", can_moderate=False)
     session_capabilities(hs, user, CLASSIC_DEVICE, classic, "original classic session", can_moderate=True)
+    check_admin_consent(hs, user, client_id, fresh["access_token"])
 
 
 if __name__ == "__main__":

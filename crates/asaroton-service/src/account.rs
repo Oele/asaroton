@@ -556,9 +556,41 @@ impl Services {
                 scope,
                 credential_version,
             )
-            .await
-            .map_err(session_write_error)?;
-        for token in revoked {
+            .await;
+        self.finish_oauth_session(session, revoked)
+    }
+
+    /// Issue the requested administrative grant after rechecking the role, trusted client and
+    /// credential version under the account lock.
+    pub async fn create_admin_oauth_session(
+        &self,
+        user_id: &UserId,
+        device_id: OwnedDeviceId,
+        display_name: Option<&str>,
+        client_id: &str,
+        scope: &str,
+        credential_version: Option<i64>,
+    ) -> Result<Session> {
+        let session = Session::mint(user_id, device_id, true);
+        let revoked = self
+            .store
+            .create_admin_oauth_device_session(
+                session.device_session(display_name),
+                client_id,
+                scope,
+                credential_version,
+                &self.config.oauth_admin_clients,
+            )
+            .await;
+        self.finish_oauth_session(session, revoked)
+    }
+
+    fn finish_oauth_session(
+        &self,
+        session: Session,
+        revoked: asaroton_store::Result<Vec<String>>,
+    ) -> Result<Session> {
+        for token in revoked.map_err(session_write_error)? {
             self.auth.forget_token(&token);
         }
         Ok(session)
@@ -582,6 +614,32 @@ impl Services {
             )
             .await
             .map_err(session_write_error)?;
+        self.finish_refresh(rotation)
+    }
+
+    /// Rotate an administrative client's refresh token. A retry of a lost response must
+    /// meet the same current policy as a fresh rotation.
+    pub async fn refresh_admin_oauth_session(
+        &self,
+        refresh_token: &str,
+        client_id: &str,
+    ) -> Result<Session> {
+        let rotation = self
+            .store
+            .rotate_admin_refresh_token(
+                refresh_token,
+                client_id,
+                &generate_token("tsa"),
+                &generate_token("tsr"),
+                REFRESHABLE_TOKEN_LIFETIME_MS,
+                &self.config.oauth_admin_clients,
+            )
+            .await
+            .map_err(session_write_error)?;
+        self.finish_refresh(rotation)
+    }
+
+    fn finish_refresh(&self, rotation: RefreshRotation) -> Result<Session> {
         let tokens = match rotation {
             RefreshRotation::Rotated(tokens) => tokens,
             RefreshRotation::Unknown => {
@@ -753,6 +811,9 @@ impl Services {
 
 fn session_write_error(error: asaroton_store::Error) -> Error {
     match error {
+        asaroton_store::Error::AdminGrantDenied => {
+            Error::forbidden("Administrator access is not available for this grant.")
+        }
         asaroton_store::Error::StalePasswordCredential => {
             Error::forbidden("Invalid username or password.")
         }

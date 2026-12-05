@@ -19,7 +19,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use asaroton_store::{DynStore, TokenGrant, now_ts};
+use asaroton_store::{
+    AccessToken, DynStore, OauthAdminAccessState, TokenGrant, has_oauth_admin_scope, now_ts,
+};
 use ruma::{OwnedDeviceId, OwnedUserId};
 
 pub use password::{hash_password, is_bcrypt, verify_password};
@@ -46,7 +48,7 @@ impl AdminAccess {
         }
     }
 
-    fn for_local_token(grant: &TokenGrant, account_is_admin: bool) -> Self {
+    fn for_ordinary_local_token(grant: &TokenGrant, account_is_admin: bool) -> Self {
         match grant {
             TokenGrant::Classic => Self::from_admin_flag(account_is_admin),
             TokenGrant::LegacyOauth | TokenGrant::Oauth { .. } => Self::None,
@@ -120,6 +122,21 @@ pub enum AuthError {
     Unavailable(String),
 }
 
+fn live_oauth_admin_session(
+    state: Option<OauthAdminAccessState>,
+) -> Result<OauthAdminAccessState, AuthError> {
+    let state = state.ok_or(AuthError::UnknownToken { soft_logout: false })?;
+    if state.expired {
+        return Err(AuthError::UnknownToken {
+            soft_logout: state.refreshable,
+        });
+    }
+    if state.is_deactivated {
+        return Err(AuthError::Deactivated);
+    }
+    Ok(state)
+}
+
 /// Resolves access tokens to senders.
 /// How long a validated token is trusted without going back to the store.
 const CACHE_TTL: Duration = Duration::from_secs(30);
@@ -130,6 +147,7 @@ const TOUCH_INTERVAL: Duration = Duration::from_secs(60);
 pub struct Authenticator {
     store: DynStore,
     appservices: Vec<AppserviceToken>,
+    oauth_admin_clients: Vec<String>,
     /// Delegated authentication: when set, every non-appservice token is introspected.
     mas: Option<Arc<mas::MasClient>>,
     /// Recently validated tokens and until when each is trusted. Logout, device deletion and
@@ -153,6 +171,7 @@ impl Authenticator {
         Self {
             store,
             appservices: Vec::new(),
+            oauth_admin_clients: Vec::new(),
             mas: None,
             cache: Arc::new(dashmap::DashMap::new()),
             generation: Arc::new(AtomicU64::new(0)),
@@ -212,6 +231,13 @@ impl Authenticator {
         self
     }
 
+    /// Embedded OAuth clients whose explicitly consented admin scope may authorize a request.
+    #[must_use]
+    pub fn with_oauth_admin_clients(mut self, clients: Vec<String>) -> Self {
+        self.oauth_admin_clients = clients;
+        self
+    }
+
     /// Look up a bearer token. A locked account's token is refused with
     /// [`AuthError::Locked`] (Matrix v1.12: every request but a logout).
     pub async fn authenticate(&self, token: &str) -> Result<Sender, AuthError> {
@@ -250,7 +276,10 @@ impl Authenticator {
             return Ok(sender);
         }
         let generation = self.generation.load(Ordering::SeqCst);
-        let (sender, valid_until) = self.authenticate_uncached(token).await?;
+        let (sender, cache_until) = self.authenticate_uncached(token).await?;
+        let Some(valid_until) = cache_until else {
+            return Ok(sender);
+        };
         if self.cache.len() > 100_000 {
             self.cache.retain(|_, (_, until)| *until > now);
         }
@@ -266,8 +295,11 @@ impl Authenticator {
     }
 
     /// Validates a token against the store (or the authentication service); returns the sender
-    /// and when the token itself expires.
-    async fn authenticate_uncached(&self, token: &str) -> Result<(Sender, Instant), AuthError> {
+    /// and the latest time it may be cached, or `None` if each request needs a new check.
+    async fn authenticate_uncached(
+        &self,
+        token: &str,
+    ) -> Result<(Sender, Option<Instant>), AuthError> {
         let far = Instant::now() + Duration::from_hours(24);
         if let Some(mas) = &self.mas {
             let id = mas.introspect(token).await?;
@@ -301,12 +333,20 @@ impl Authenticator {
                     locked: user.is_locked,
                     suspended: user.is_suspended,
                 },
-                far,
+                Some(far),
             ));
         }
         let Some(t) = self.store.get_access_token(token).await? else {
             return Err(AuthError::UnknownToken { soft_logout: false });
         };
+        if let TokenGrant::Oauth { client_id, scope } = &t.grant
+            && has_oauth_admin_scope(scope)
+        {
+            return Ok((
+                self.authenticate_oauth_admin_token(&t, client_id).await?,
+                None,
+            ));
+        }
         if let Some(exp) = t.expires_ts
             && exp <= now_ts()
         {
@@ -334,17 +374,8 @@ impl Authenticator {
         if deactivated {
             return Err(AuthError::Deactivated);
         }
-        // An access token that came out of a refresh is in use, so the client has the answer
-        // to that refresh: the refresh token it replaced ends here, and the access tokens
-        // of that one with it. Until now they were kept, for a client that lost the answer.
         if let Some(refresh_token) = &t.refresh_token {
-            for replaced in self
-                .store
-                .revoke_refresh_token_predecessor(refresh_token)
-                .await?
-            {
-                self.forget_token(&replaced);
-            }
+            self.acknowledge_refresh(refresh_token).await?;
         }
         if let Some(device_id) = &t.device_id {
             self.touch(&t.user_id, device_id);
@@ -360,12 +391,73 @@ impl Authenticator {
                 is_guest,
                 appservice_id: None,
                 token: token.to_owned(),
-                admin_access: AdminAccess::for_local_token(&t.grant, is_admin),
+                admin_access: AdminAccess::for_ordinary_local_token(&t.grant, is_admin),
                 locked,
                 suspended,
             },
-            valid_until,
+            Some(valid_until),
         ))
+    }
+
+    async fn authenticate_oauth_admin_token(
+        &self,
+        token: &AccessToken,
+        client_id: &str,
+    ) -> Result<Sender, AuthError> {
+        let Some(device) = token
+            .device_id
+            .as_ref()
+            .filter(|_| token.puppets_user_id.is_none())
+        else {
+            return Err(AuthError::UnknownToken { soft_logout: false });
+        };
+        let read_session = || async {
+            live_oauth_admin_session(
+                self.store
+                    .oauth_admin_access_token_state(
+                        &token.token,
+                        &token.user_id,
+                        device,
+                        client_id,
+                        &self.oauth_admin_clients,
+                    )
+                    .await?,
+            )
+        };
+        let mut state = read_session().await?;
+        if let Some(refresh_token) = &token.refresh_token {
+            self.acknowledge_refresh(refresh_token).await?;
+            // A revocation or account change may have completed while acknowledging the refresh.
+            state = read_session().await?;
+        }
+        self.touch(&token.user_id, device);
+        Ok(Sender {
+            user_id: token.user_id.clone(),
+            device_id: Some(device.clone()),
+            is_guest: state.is_guest,
+            appservice_id: None,
+            token: token.token.clone(),
+            admin_access: if state.admin_eligible {
+                AdminAccess::ServerAdmin
+            } else {
+                AdminAccess::None
+            },
+            locked: state.is_locked,
+            suspended: state.is_suspended,
+        })
+    }
+
+    // Using the access token acknowledges delivery of the refresh response. Its predecessor
+    // and that predecessor's access tokens are no longer needed for a retry.
+    async fn acknowledge_refresh(&self, refresh_token: &str) -> Result<(), AuthError> {
+        for replaced in self
+            .store
+            .revoke_refresh_token_predecessor(refresh_token)
+            .await?
+        {
+            self.forget_token(&replaced);
+        }
+        Ok(())
     }
 }
 
@@ -386,16 +478,45 @@ mod tests {
     };
     use ruma::{device_id, user_id};
 
-    use super::{AdminAccess, AuthError, Authenticator};
+    use super::{
+        AdminAccess, AuthError, Authenticator, OauthAdminAccessState, live_oauth_admin_session,
+    };
+
+    #[test]
+    fn scoped_session_rejection_uses_the_current_store_state() {
+        assert!(matches!(
+            live_oauth_admin_session(None),
+            Err(AuthError::UnknownToken { soft_logout: false })
+        ));
+        let mut state = OauthAdminAccessState {
+            expired: true,
+            refreshable: true,
+            is_guest: false,
+            is_deactivated: false,
+            is_locked: false,
+            is_suspended: false,
+            admin_eligible: false,
+        };
+        assert!(matches!(
+            live_oauth_admin_session(Some(state)),
+            Err(AuthError::UnknownToken { soft_logout: true })
+        ));
+        state.expired = false;
+        state.is_deactivated = true;
+        assert!(matches!(
+            live_oauth_admin_session(Some(state)),
+            Err(AuthError::Deactivated)
+        ));
+    }
 
     #[test]
     fn administrative_permissions_follow_the_local_token_grant() {
         assert_eq!(
-            AdminAccess::for_local_token(&TokenGrant::Classic, true),
+            AdminAccess::for_ordinary_local_token(&TokenGrant::Classic, true),
             AdminAccess::ServerAdmin
         );
         assert_eq!(
-            AdminAccess::for_local_token(&TokenGrant::Classic, false),
+            AdminAccess::for_ordinary_local_token(&TokenGrant::Classic, false),
             AdminAccess::AccountRoleOnly
         );
         let oauth = TokenGrant::Oauth {
@@ -405,11 +526,116 @@ mod tests {
         for grant in [&oauth, &TokenGrant::LegacyOauth] {
             for account_is_admin in [true, false] {
                 assert_eq!(
-                    AdminAccess::for_local_token(grant, account_is_admin),
+                    AdminAccess::for_ordinary_local_token(grant, account_is_admin),
                     AdminAccess::None
                 );
             }
         }
+    }
+
+    #[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+    async fn oauth_admin_access_follows_current_client_and_account_on_each_request(
+        pool: sqlx::PgPool,
+    ) {
+        use asaroton_store::{NewDeviceSession, OAUTH_ADMIN_SCOPE};
+
+        let store = Arc::new(PostgresStore::from_pool(pool));
+        let user = user_id!("@alice:example.org");
+        store
+            .create_user(NewUser {
+                user_id: user.to_owned(),
+                password_hash: None,
+                display_name: None,
+                is_admin: true,
+                is_guest: false,
+                appservice_id: None,
+            })
+            .await
+            .unwrap();
+        let clients = vec!["admin-console".to_owned()];
+        let scope =
+            format!("urn:matrix:client:api:* urn:matrix:client:device:CONSOLE {OAUTH_ADMIN_SCOPE}");
+        store
+            .create_admin_oauth_device_session(
+                NewDeviceSession {
+                    user_id: user,
+                    device_id: device_id!("CONSOLE"),
+                    display_name: None,
+                    access_token: "console-access",
+                    access_expires_ts: Some(now_ts() + 60_000),
+                    refresh_token: Some("console-refresh"),
+                },
+                &clients[0],
+                &scope,
+                None,
+                &clients,
+            )
+            .await
+            .unwrap();
+        let dyn_store: DynStore = store.clone();
+        let auth = Authenticator::new(dyn_store).with_oauth_admin_clients(clients);
+        assert!(
+            auth.authenticate("console-access")
+                .await
+                .unwrap()
+                .can_administer_server()
+        );
+        let other_client = auth
+            .clone()
+            .with_oauth_admin_clients(vec!["other-console".into()]);
+        assert!(
+            !other_client
+                .authenticate("console-access")
+                .await
+                .unwrap()
+                .can_administer_server()
+        );
+
+        store.set_admin(user, false).await.unwrap();
+        assert_eq!(
+            auth.authenticate("console-access")
+                .await
+                .unwrap()
+                .admin_access,
+            AdminAccess::None
+        );
+        store.set_admin(user, true).await.unwrap();
+        assert!(
+            auth.authenticate("console-access")
+                .await
+                .unwrap()
+                .can_administer_server()
+        );
+        store.set_suspended(user, true).await.unwrap();
+        let suspended = auth.authenticate("console-access").await.unwrap();
+        assert!(suspended.suspended && !suspended.can_administer_server());
+        store.set_locked(user, true).await.unwrap();
+        for authenticator in [&auth, &other_client] {
+            assert!(matches!(
+                authenticator.authenticate("console-access").await,
+                Err(AuthError::Locked)
+            ));
+            let logout = authenticator
+                .authenticate_allowing_locked("console-access")
+                .await
+                .unwrap();
+            assert!(logout.locked && logout.suspended);
+            assert_eq!(logout.admin_access, AdminAccess::None);
+        }
+        store.set_locked(user, false).await.unwrap();
+        store
+            .delete_device(user, device_id!("CONSOLE"))
+            .await
+            .unwrap();
+        for authenticator in [&auth, &other_client] {
+            assert!(matches!(
+                authenticator
+                    .authenticate_allowing_locked("console-access")
+                    .await,
+                Err(AuthError::UnknownToken { soft_logout: false })
+            ));
+        }
+        assert!(!auth.cache.contains_key("console-access"));
     }
 
     #[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]

@@ -16,6 +16,8 @@ pub struct Config {
     pub server_name: OwnedServerName,
     pub default_room_version: RoomVersionId,
     pub registration_enabled: bool,
+    /// Effective trusted client IDs for the embedded OAuth server.
+    pub oauth_admin_clients: Vec<String>,
     pub registration_shared_secret: Option<String>,
     pub registration_requires_token: bool,
     pub registration_requires_email: bool,

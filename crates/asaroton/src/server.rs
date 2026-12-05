@@ -196,6 +196,11 @@ fn service_config(
         server_name: config.server_name.clone(),
         default_room_version: config.rooms.default_version.clone(),
         registration_enabled: config.registration.enabled,
+        oauth_admin_clients: if config.oauth.enabled {
+            config.oauth.admin_clients.clone()
+        } else {
+            Vec::new()
+        },
         // An empty key would make every HMAC something anyone can compute: anyone could
         // register admins (tracker #153). It switches the shared-secret registration off.
         registration_shared_secret: config

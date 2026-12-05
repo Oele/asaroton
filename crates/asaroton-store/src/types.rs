@@ -105,6 +105,26 @@ pub struct RotatedTokens {
     pub revoked_access_tokens: Vec<String>,
 }
 
+/// Additional OAuth scope for the Synapse-compatible Matrix admin API.
+pub const OAUTH_ADMIN_SCOPE: &str = "urn:synapse:admin:*";
+
+/// OAuth scope tokens are separated by ASCII spaces and compared case-sensitively.
+pub fn has_oauth_admin_scope(scope: &str) -> bool {
+    scope.split(' ').any(|word| word == OAUTH_ADMIN_SCOPE)
+}
+
+/// Current local bearer and account state for authentication of an admin-scope OAuth token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, sqlx::FromRow)]
+pub struct OauthAdminAccessState {
+    pub expired: bool,
+    pub refreshable: bool,
+    pub is_guest: bool,
+    pub is_deactivated: bool,
+    pub is_locked: bool,
+    pub is_suspended: bool,
+    pub admin_eligible: bool,
+}
+
 /// The authority recorded when an access or refresh token was issued.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TokenGrant {

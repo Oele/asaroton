@@ -81,6 +81,8 @@ enabled = false
 enabled = false
 # Browser signup follows the enabled and require_token settings under [registration].
 # registration = false
+# Registered client IDs allowed to request explicit administrator consent.
+# admin_clients = []
 
 # Optional external sign-in for existing accounts. Register the callback URI from
 # docs/deployment.md with the provider. Repeat this table for each provider.

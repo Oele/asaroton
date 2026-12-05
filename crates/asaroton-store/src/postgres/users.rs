@@ -5,12 +5,12 @@ use sqlx::{PgConnection, Row};
 use super::{
     PostgresStore, account_email::lock_owned_mailboxes, threepids::attach_registration_email,
 };
-use crate::SyncStream as Stream;
 use crate::{
-    AccessToken, Device, Error, NewDeviceSession, NewUser, RefreshRotation, RefreshToken,
-    RegistrationEmail, Result, RotatedTokens, StreamOrdering, TokenGrant, Ts, User, UserListQuery,
-    UserStore, now_ts,
+    AccessToken, Device, Error, NewDeviceSession, NewUser, OauthAdminAccessState, RefreshRotation,
+    RefreshToken, RegistrationEmail, Result, RotatedTokens, StreamOrdering, TokenGrant, Ts, User,
+    UserListQuery, UserStore, now_ts,
 };
+use crate::{OAUTH_ADMIN_SCOPE, SyncStream as Stream, has_oauth_admin_scope};
 
 #[derive(sqlx::FromRow)]
 struct UserRow {
@@ -73,6 +73,10 @@ impl TryFrom<DeviceRow> for Device {
             last_seen_user_agent: r.last_seen_user_agent,
         })
     }
+}
+
+fn trusted_oauth_client(client_id: &str, trusted_clients: &[String]) -> bool {
+    !client_id.is_empty() && trusted_clients.iter().any(|trusted| trusted == client_id)
 }
 
 impl TokenGrant {
@@ -204,16 +208,17 @@ async fn issue_device_session(
     let (client_id, scope) = oauth.unzip();
     // FOR SHARE serializes the check and both inserts with a concurrent update to
     // the password or account status. Return the decision from that same locked row.
-    let status: Option<(bool, bool, bool)> = sqlx::query_as(
+    let status: Option<(bool, bool, bool, bool)> = sqlx::query_as(
         "WITH account AS (
             SELECT user_id, is_deactivated,
                 $8::bigint IS NOT NULL AND
                     (credential_version <> $8 OR ($9::text IS NULL AND password_hash IS NULL)) AS stale,
-                ($8::bigint IS NOT NULL OR $9::text IS NOT NULL) AND is_locked AS locked
+                ($8::bigint IS NOT NULL OR $9::text IS NOT NULL) AND is_locked AS locked,
+                $11::boolean AND (NOT is_admin OR is_deactivated OR is_locked OR is_suspended) AS admin_denied
             FROM users WHERE user_id = $1 FOR SHARE
          ), device AS (
             INSERT INTO devices (user_id, device_id, display_name, created_ts, oauth_client_id, oauth_scope)
-            SELECT user_id, $2, $3, $4, $9, $10 FROM account WHERE NOT (is_deactivated OR stale OR locked)
+            SELECT user_id, $2, $3, $4, $9, $10 FROM account WHERE NOT (is_deactivated OR stale OR locked OR admin_denied)
             ON CONFLICT (user_id, device_id) DO UPDATE
             SET display_name = COALESCE(EXCLUDED.display_name, devices.display_name),
                 oauth_client_id = COALESCE(EXCLUDED.oauth_client_id, devices.oauth_client_id),
@@ -226,7 +231,7 @@ async fn issue_device_session(
             INSERT INTO access_tokens (token, user_id, device_id, created_ts, expires_ts, refresh_token, oauth_client_id, oauth_scope)
             SELECT $6, user_id, device_id, $4, $7, $5, $9, $10 FROM device
          )
-         SELECT is_deactivated, stale, locked FROM account",
+         SELECT is_deactivated, stale, locked, admin_denied FROM account",
     )
     .bind(session.user_id.as_str())
     .bind(session.device_id.as_str())
@@ -238,14 +243,16 @@ async fn issue_device_session(
     .bind(credential_version)
     .bind(client_id)
     .bind(scope)
+    .bind(scope.is_some_and(has_oauth_admin_scope))
     .fetch_optional(conn)
     .await?;
     match status {
         None if credential_version.is_some() => Err(Error::StalePasswordCredential),
-        None | Some((true, _, _)) => Err(Error::AccountDeactivated),
-        Some((_, true, _)) => Err(Error::StalePasswordCredential),
-        Some((_, _, true)) => Err(Error::AccountLocked),
-        Some((false, false, false)) => Ok(()),
+        Some((_, _, _, true)) => Err(Error::AdminGrantDenied),
+        None | Some((true, _, _, _)) => Err(Error::AccountDeactivated),
+        Some((_, true, _, _)) => Err(Error::StalePasswordCredential),
+        Some((_, _, true, _)) => Err(Error::AccountLocked),
+        Some((false, false, false, false)) => Ok(()),
     }
 }
 
@@ -783,27 +790,81 @@ impl UserStore for PostgresStore {
         scope: &str,
         credential_version: Option<i64>,
     ) -> Result<Vec<String>> {
-        let mut tx = self.begin().await?;
-        // Taking the account's write lock before reading its tokens orders competing
-        // replacements even when both requests are the first to use this device ID.
-        let Some(revoked) =
-            delete_device_tokens(&mut tx, session.user_id, session.device_id).await?
-        else {
-            return Err(if credential_version.is_some() {
-                Error::StalePasswordCredential
-            } else {
-                Error::AccountDeactivated
-            });
-        };
-        issue_device_session(
-            &mut tx,
-            session,
-            credential_version,
-            Some((client_id, scope)),
+        if has_oauth_admin_scope(scope) {
+            return Err(Error::AdminGrantDenied);
+        }
+        self.replace_oauth_device_session(session, client_id, scope, credential_version)
+            .await
+    }
+
+    async fn oauth_admin_client_allowed(
+        &self,
+        user: &UserId,
+        client_id: &str,
+        trusted_clients: &[String],
+    ) -> Result<bool> {
+        if !trusted_oauth_client(client_id, trusted_clients) {
+            return Ok(false);
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM users WHERE user_id = $1 AND is_admin
+             AND NOT is_deactivated AND NOT is_locked AND NOT is_suspended)",
         )
-        .await?;
-        tx.commit().await?;
-        Ok(revoked)
+        .bind(user.as_str())
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    async fn create_admin_oauth_device_session(
+        &self,
+        session: NewDeviceSession<'_>,
+        client_id: &str,
+        scope: &str,
+        credential_version: Option<i64>,
+        trusted_clients: &[String],
+    ) -> Result<Vec<String>> {
+        if !trusted_oauth_client(client_id, trusted_clients)
+            || !has_oauth_admin_scope(scope)
+            || session.refresh_token.is_none()
+        {
+            return Err(Error::AdminGrantDenied);
+        }
+        self.replace_oauth_device_session(session, client_id, scope, credential_version)
+            .await
+    }
+
+    async fn oauth_admin_access_token_state(
+        &self,
+        token: &str,
+        user: &UserId,
+        device: &DeviceId,
+        client_id: &str,
+        trusted_clients: &[String],
+    ) -> Result<Option<OauthAdminAccessState>> {
+        Ok(sqlx::query_as(
+            "WITH session AS (
+                SELECT u.is_guest, u.is_deactivated, u.is_locked, u.is_suspended, u.is_admin,
+                    COALESCE(a.expires_ts <= EXTRACT(EPOCH FROM statement_timestamp()) * 1000, FALSE) AS expired,
+                    a.refresh_token IS NOT NULL AS refreshable,
+                    $5 = ANY(string_to_array(a.oauth_scope, ' ')) AS admin_scoped
+                FROM access_tokens a
+                JOIN devices d ON (d.user_id, d.device_id) = (a.user_id, a.device_id)
+                JOIN users u ON u.user_id = a.user_id
+                WHERE a.token = $1 AND a.user_id = $2 AND a.device_id = $3 AND a.oauth_client_id = $4
+                    AND NOT a.legacy_oauth AND a.puppets_user_id IS NULL
+             )
+             SELECT is_guest, is_deactivated, is_locked, is_suspended, expired, refreshable,
+                 $6::boolean AND admin_scoped AND is_admin AND NOT expired AND NOT is_deactivated
+                     AND NOT is_locked AND NOT is_suspended AS admin_eligible FROM session",
+        )
+        .bind(token)
+        .bind(user.as_str())
+        .bind(device.as_str())
+        .bind(client_id)
+        .bind(OAUTH_ADMIN_SCOPE)
+        .bind(trusted_oauth_client(client_id, trusted_clients))
+        .fetch_optional(&self.pool)
+        .await?)
     }
 
     async fn create_device(
@@ -911,6 +972,9 @@ impl UserStore for PostgresStore {
 
     async fn create_access_token(&self, token: AccessToken) -> Result<()> {
         let (client, scope, legacy) = token.grant.columns();
+        if scope.is_some_and(has_oauth_admin_scope) {
+            return Err(Error::AdminGrantDenied);
+        }
         let inserted = sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO access_tokens ({TOKEN_COLUMNS}) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10 FROM users WHERE user_id = $2 AND NOT is_deactivated FOR SHARE"
         )))
@@ -974,6 +1038,9 @@ impl UserStore for PostgresStore {
 
     async fn create_refresh_token(&self, token: RefreshToken) -> Result<()> {
         let (client, scope, legacy) = token.grant.columns();
+        if scope.is_some_and(has_oauth_admin_scope) {
+            return Err(Error::AdminGrantDenied);
+        }
         let inserted = sqlx::query(
             "INSERT INTO refresh_tokens (token, user_id, device_id, created_ts, expires_ts, next_token, oauth_client_id, oauth_scope, legacy_oauth)
              SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9 FROM users WHERE user_id = $2 AND NOT is_deactivated FOR SHARE",
@@ -1055,6 +1122,72 @@ impl UserStore for PostgresStore {
         new_refresh: &str,
         access_lifetime_ms: i64,
     ) -> Result<RefreshRotation> {
+        self.rotate_device_tokens(source, new_access, new_refresh, access_lifetime_ms, None)
+            .await
+    }
+
+    async fn rotate_admin_refresh_token(
+        &self,
+        source: &str,
+        client_id: &str,
+        new_access: &str,
+        new_refresh: &str,
+        access_lifetime_ms: i64,
+        trusted_clients: &[String],
+    ) -> Result<RefreshRotation> {
+        if !trusted_oauth_client(client_id, trusted_clients) {
+            return Ok(RefreshRotation::Unknown);
+        }
+        self.rotate_device_tokens(
+            source,
+            new_access,
+            new_refresh,
+            access_lifetime_ms,
+            Some(client_id),
+        )
+        .await
+    }
+}
+
+impl PostgresStore {
+    async fn replace_oauth_device_session(
+        &self,
+        session: NewDeviceSession<'_>,
+        client_id: &str,
+        scope: &str,
+        credential_version: Option<i64>,
+    ) -> Result<Vec<String>> {
+        let mut tx = self.begin().await?;
+        // Taking the account's write lock before reading its tokens orders competing
+        // replacements even when both requests are the first to use this device ID.
+        let Some(revoked) =
+            delete_device_tokens(&mut tx, session.user_id, session.device_id).await?
+        else {
+            return Err(if credential_version.is_some() {
+                Error::StalePasswordCredential
+            } else {
+                Error::AccountDeactivated
+            });
+        };
+        issue_device_session(
+            &mut tx,
+            session,
+            credential_version,
+            Some((client_id, scope)),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(revoked)
+    }
+
+    async fn rotate_device_tokens(
+        &self,
+        source: &str,
+        new_access: &str,
+        new_refresh: &str,
+        access_lifetime_ms: i64,
+        admin_client: Option<&str>,
+    ) -> Result<RefreshRotation> {
         let mut tx = self.begin().await?;
         let account: Option<(String, bool)> = sqlx::query_as(
             "SELECT u.user_id, u.is_deactivated FROM users u
@@ -1076,10 +1209,22 @@ impl UserStore for PostgresStore {
                 AND successor.token <> r.token
                 AND successor.oauth_client_id IS NOT DISTINCT FROM r.oauth_client_id
                 AND successor.oauth_scope IS NOT DISTINCT FROM r.oauth_scope AND successor.legacy_oauth = r.legacy_oauth
-             WHERE r.token = $1 AND r.user_id = $2 FOR UPDATE OF r",
+             WHERE r.token = $1 AND r.user_id = $2
+               AND COALESCE($4 = ANY(string_to_array(r.oauth_scope, ' ')), FALSE) = ($3::text IS NOT NULL)
+               AND ($3::text IS NULL OR (
+                   r.oauth_client_id = $3 AND NOT r.legacy_oauth
+                   AND (r.next_token IS NULL OR successor.token IS NOT NULL)
+                   AND (successor.expires_ts IS NULL OR successor.expires_ts > EXTRACT(EPOCH FROM clock_timestamp()) * 1000)
+                   AND EXISTS (SELECT FROM users u JOIN devices d ON u.user_id = d.user_id
+                       WHERE u.user_id = r.user_id AND d.device_id = r.device_id
+                         AND u.is_admin AND NOT u.is_deactivated AND NOT u.is_locked AND NOT u.is_suspended)
+               ))
+             FOR UPDATE OF r",
         )
         .bind(source)
         .bind(&user)
+        .bind(admin_client)
+        .bind(OAUTH_ADMIN_SCOPE)
         .fetch_optional(&mut *tx)
         .await?;
         let Some(RotationSource {
