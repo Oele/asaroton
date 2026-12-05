@@ -6,9 +6,11 @@ Usage: compare-synapse.py SYNAPSE_DSN ASAROTON_DSN   (libpq connection strings o
 """
 import csv
 import io
+import json
 import os
 import subprocess
 import sys
+from decimal import Decimal
 
 # Selection arrays for a large migration can exceed the csv module's default field limit.
 csv.field_size_limit(sys.maxsize)
@@ -38,16 +40,37 @@ arr = selection_array(syn, """
 """)
 problems = 0
 
-def compare(label, syn_sql, tes_sql, key=lambda r: r[0]):
+def compare(label, syn_sql, tes_sql, *, unpack=lambda r: (r[0], r[1:]), changed_message=None):
     global problems
-    a = {key(r): r[1:] for r in q(syn, syn_sql)}
-    b = {key(r): r[1:] for r in q(tes, tes_sql)}
-    diff = [(k, a.get(k), b.get(k)) for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k)]
+    a = dict(map(unpack, q(syn, syn_sql)))
+    b = dict(map(unpack, q(tes, tes_sql)))
+    diff = [k for k in sorted(a.keys() | b.keys()) if k not in a or k not in b or a[k] != b[k]]
     print(f"{label}: {len(a)} synapse, {len(b)} asaroton, {len(diff)} differences")
-    for k, x, y in diff[:15]:
+    for k in diff[:15]:
         label_key = k if k.isprintable() else repr(k)
-        print(f"   {label_key}: synapse={x} asaroton={y}")
+        if changed_message is None:
+            detail = f"synapse={a.get(k)} asaroton={b.get(k)}"
+        elif k not in a:
+            detail = "only in asaroton"
+        elif k not in b:
+            detail = "missing in asaroton"
+        else:
+            detail = changed_message
+        print(f"   {label_key}: {detail}")
     problems += len(diff)
+
+def json_number(value):
+    # Decimal compares numbers exactly. The tuple keeps 1 distinct from JSON true.
+    return (Decimal(value),)
+
+def saved_filter(row):
+    user_id, filter_id, definition = row
+    key = f"{user_id} filter {filter_id}"
+    try:
+        value = json.loads(definition, parse_int=json_number, parse_float=json_number)
+    except ValueError:
+        sys.exit(f"Invalid JSON for saved filter {key!r}")
+    return key, value
 
 listing = "CASE WHEN is_public THEN 'listed' ELSE 'unlisted' END"
 compare("version and directory listing per room",
@@ -89,11 +112,11 @@ compare("backup keys per active user",
 compare("global account data per active user",
         f"SELECT user_id, count(*) FROM account_data WHERE user_id = ANY({users_arr}) GROUP BY 1",
         f"SELECT user_id, count(*) FROM account_data WHERE user_id = ANY({users_arr}) AND room_id = '' GROUP BY 1")
-compare("saved filter IDs per active user",
-        f"""SELECT full_user_id, array_agg(filter_id ORDER BY filter_id) FROM user_filters
-            WHERE full_user_id = ANY({users_arr}) GROUP BY full_user_id""",
-        f"""SELECT user_id, array_agg(filter_id ORDER BY filter_id) FROM filters
-            WHERE user_id = ANY({users_arr}) GROUP BY user_id""")
+compare("saved filters for active users",
+        f"""SELECT full_user_id, filter_id, convert_from(filter_json, 'UTF8') FROM user_filters
+            WHERE full_user_id = ANY({users_arr})""",
+        f"SELECT user_id, filter_id, filter_json FROM filters WHERE user_id = ANY({users_arr})",
+        unpack=saved_filter, changed_message="filter definition differs")
 compare("media per active user",
         f"SELECT user_id, count(*) FROM local_media_repository WHERE user_id = ANY({users_arr}) GROUP BY 1",
         f"SELECT user_id, count(*) FROM media WHERE user_id = ANY({users_arr}) GROUP BY 1")
