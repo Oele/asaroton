@@ -22,7 +22,6 @@ REMOTE=${ASAROTON_DEPLOY_REMOTE:-$(cat "$HOME/.config/asaroton-deploy/remote" 2>
 KEY=${ASAROTON_DEPLOY_KEY:-$HOME/.config/asaroton-deploy/id_ed25519}
 TOOL=/usr/local/sbin/asaroton-deploy
 SOAK=${ASAROTON_DEPLOY_SOAK:-30}
-BINARY=target/release/asaroton
 
 die() { echo "deploy: $*" >&2; exit 1; }
 here() { sudo -n "$TOOL" "$@"; }
@@ -62,8 +61,17 @@ scripts/check.sh >"$CHECK_LOG" 2>&1 || {
   tail -n 20 "$CHECK_LOG"
   die "scripts/check.sh fails; not deploying (full log: $CHECK_LOG)"
 }
-cargo build --release 2>&1 | tail -n 1
-SHA=$(sha256sum "$BINARY" | cut -d' ' -f1)
+# Cargo may put the release in a configured target directory or a target-triple subdirectory.
+# Take the executable from this build even when it was already up to date.
+BINARY=$(cargo build --locked --release -p asaroton --bin asaroton --message-format=json-render-diagnostics |
+  python3 -c '
+import json, sys
+for artifact in map(json.loads, sys.stdin):
+    if artifact.get("executable") and artifact["target"]["name"] == "asaroton":
+        print(artifact["executable"])
+')
+[ -f "$BINARY" ] && [ -x "$BINARY" ] || die "Cargo did not report a usable asaroton executable"
+SHA=$(sha256sum < "$BINARY" | cut -d' ' -f1)
 echo "binary ${SHA:0:12}"
 DONE=""
 
