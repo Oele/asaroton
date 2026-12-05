@@ -1,5 +1,6 @@
-# asaroton with PostgreSQL. Copy deploy/asaroton.example.toml to ./data/asaroton.toml, set
-# server_name, then: docker compose up -d
+# Asaroton with PostgreSQL. From deploy/, copy asaroton.example.toml to data/asaroton.toml
+# and set server_name. For the first install or after a source update, run:
+#   docker compose up -d --build
 services:
   postgres:
     image: postgres:18

@@ -6,8 +6,10 @@
 `deploy/docker-compose.yml` runs it alongside PostgreSQL 18. From the repository root,
 create `deploy/data/`, copy `deploy/asaroton.example.toml` to `deploy/data/asaroton.toml`
 and set `server_name`. Compose mounts that directory at `/data`. Make sure the container's
-non-root user can read the configuration and write to the directory, then run
-`docker compose -f deploy/docker-compose.yml up -d`.
+non-root user can read the configuration and write to the directory. For the first install
+and after updating the checkout, run `docker compose -f deploy/docker-compose.yml up -d --build`.
+The `--build` flag builds Asaroton from the current checkout even when `asaroton:latest`
+already exists locally. For an ordinary start using the existing image, omit `--build`.
 
 ### Backup and restore
 
