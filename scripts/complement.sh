@@ -64,9 +64,16 @@ mkdir -p "$TMPDIR"
 # go test takes alternatives separated by `|`. COMPLEMENT_ALL=1 runs everything.
 SKIP=()
 if [ -z "${COMPLEMENT_ALL:-}" ]; then
-  PATTERN=$(grep -vE '^[[:space:]]*(#|$)' "$REPO/tests/complement/expected-failures.txt" \
-    | awk '{ n = split($1, part, "/"); out = ""; for (i = 1; i <= n; i++) out = out (i > 1 ? "/" : "") "^" part[i] "$"; print out }' \
-    | paste -sd'|')
+  PATTERN=$(awk '
+    match($0, /[^[:space:]]+/) {
+      name = substr($0, RSTART, RLENGTH)
+      if (name ~ /^#/) next
+      # The file lists literal Go test names. Escape regexp punctuation before anchoring each level.
+      gsub(/[][(){}.^$*+?|\\]/, "\\\\&", name)
+      gsub(/\//, "$/^", name)
+      print "^" name "$"
+    }
+  ' "$REPO/tests/complement/expected-failures.txt" | paste -sd'|')
   [ -n "$PATTERN" ] && SKIP=(-skip "$PATTERN")
 fi
 exec go test -count=1 -v -timeout "${COMPLEMENT_TIMEOUT:-90m}" "${SKIP[@]}" ./tests/... "$@"
