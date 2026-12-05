@@ -143,6 +143,12 @@ impl AccountDataStore for PostgresStore {
     }
 
     async fn create_filter(&self, user_id: &UserId, filter: &serde_json::Value) -> Result<i64> {
+        let mut tx = self.begin().await?;
+        // Allocate the next ID after earlier saves for this account have committed.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('filters:' || $1, 0))")
+            .bind(user_id.as_str())
+            .execute(&mut *tx)
+            .await?;
         let row = sqlx::query(
             "INSERT INTO filters (user_id, filter_id, filter_json)
              VALUES ($1, (SELECT COALESCE(MAX(filter_id), 0) + 1 FROM filters WHERE user_id = $1), $2)
@@ -150,8 +156,9 @@ impl AccountDataStore for PostgresStore {
         )
         .bind(user_id.as_str())
         .bind(filter)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(row.get::<i64, _>(0))
     }
 

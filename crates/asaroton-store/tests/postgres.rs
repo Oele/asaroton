@@ -919,6 +919,32 @@ async fn account_data_and_filters(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn concurrent_filter_creations_preserve_each_filter(pool: PgPool) {
+    let alice = user_id!("@alice:example.org");
+    // A migrated account can already have a saved filter with a high numeric ID.
+    sqlx::query("INSERT INTO filters (user_id, filter_id, filter_json) VALUES ($1, 150, '{}')")
+        .bind(alice.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let store = PostgresStore::from_pool(pool);
+    let calls = (1..=16).map(|limit| {
+        let store = &store;
+        async move {
+            let filter = json!({ "room": { "timeline": { "limit": limit } } });
+            let id = store.create_filter(alice, &filter).await.unwrap();
+            (id, filter)
+        }
+    });
+    let mut ids = std::collections::HashSet::new();
+    for (id, filter) in futures::future::join_all(calls).await {
+        assert!(id > 150 && ids.insert(id));
+        assert_eq!(store.get_filter(alice, id).await.unwrap(), Some(filter));
+    }
+    assert_eq!(store.get_filter(alice, 150).await.unwrap(), Some(json!({})));
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn signing_keys(pool: PgPool) {
     let store = PostgresStore::from_pool(pool);
     let key = LocalSigningKey {
