@@ -5,6 +5,9 @@ commit; the rest are tests that need a running server, tools for an operator, or
 
 ## Checks
 
+Clippy and the tests use the versions in `Cargo.lock`. When dependency changes require
+a lockfile update, commit it alongside the manifest.
+
 | Script | What it does |
 |---|---|
 | `scripts/check.sh` | `cargo fmt --check`, clippy with warnings as errors, and all unit and store tests (needs PostgreSQL, see `.env.example`) |
