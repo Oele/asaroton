@@ -154,12 +154,7 @@ async fn send_server_notice_inner(
             asaroton_auth::AuthError::Locked => e.into(),
             _ => crate::Error::forbidden("Invalid access token."),
         })?;
-    let is_admin = services
-        .store
-        .get_user(&sender.user_id)
-        .await?
-        .is_some_and(|u| u.is_admin);
-    if !is_admin {
+    if !sender.can_use_account_admin_role(&services.store).await? {
         return Err(crate::Error::forbidden("You are not a server admin."));
     }
     let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)

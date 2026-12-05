@@ -361,6 +361,22 @@ and account pages (sessions, password, cross-signing reset and account deactivat
 whether to erase their content. Deactivation signs out their devices. With erasure, people
 who join a room afterwards see the user's earlier events redacted.
 
+### Administrative sessions
+
+For local administration, use a classic Matrix password login for an account
+with the administrator role. An ordinary embedded OAuth client receives the
+Matrix API and device scopes. Its sessions have ordinary Matrix permissions,
+including when the person signing in is an administrator. The server stores
+the client and scope with each access and refresh token, and a refresh carries
+the same grant forward.
+
+Before schema 38 the OAuth grant was stored on the device. During the upgrade,
+the server carries forward the recorded ordinary grant for matching tokens on
+a device with one identifiable refresh-token family. Older tokens on an OAuth
+device with ambiguous ownership keep ordinary access until they expire. Sign
+in again if the OAuth client can no longer refresh, or use a fresh classic
+password login if a shared device previously provided administrative access.
+
 ### Link an external OpenID Connect account
 
 To let people sign in to an existing Matrix account through an identity provider,

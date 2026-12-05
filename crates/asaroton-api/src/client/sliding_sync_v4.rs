@@ -391,7 +391,7 @@ mod tests {
             is_guest: false,
             appservice_id: None,
             token: String::new(),
-            is_admin: false,
+            admin_access: asaroton_auth::AdminAccess::None,
             locked: false,
             suspended: false,
         }

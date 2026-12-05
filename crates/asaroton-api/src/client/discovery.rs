@@ -118,7 +118,7 @@ pub fn capabilities(
     });
     // Account moderation (v1.18): a server admin may lock and suspend accounts. Left out for
     // everyone else, as the spec asks when both would be false.
-    if sender.is_admin {
+    if sender.can_administer_server() {
         body["capabilities"]["m.account_moderation"] =
             serde_json::json!({ "suspend": true, "lock": true });
     }

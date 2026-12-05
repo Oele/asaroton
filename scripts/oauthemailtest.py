@@ -66,7 +66,7 @@ def submit(browser, response, fields, action=None):
     return browser.open(target, {**hidden, **fields})
 
 
-def authorization_code_sign_in(hs, meta, client, user, password, device):
+def authorization_code_sign_in(hs, meta, client, user, password, device, *, login_name=ADDRESS):
     browser = Browser()
     verifier = b64(os.urandom(32))
     state = b64(os.urandom(16))
@@ -77,8 +77,8 @@ def authorization_code_sign_in(hs, meta, client, user, password, device):
         "code_challenge_method": "S256",
     }
     login = browser.open(meta["authorization_endpoint"] + "?" + urllib.parse.urlencode(params))
-    consent = submit(browser, login, {"username": ADDRESS, "password": password})
-    require(consent[0] == 200 and device in consent[2], f"email sign-in reaches consent for {device}")
+    consent = submit(browser, login, {"username": login_name, "password": password})
+    require(consent[0] == 200 and device in consent[2], f"sign-in reaches consent for {device}")
     status, location, _ = submit(browser, consent, {}, "allow")
     callback = urllib.parse.urlsplit(location)
     query = urllib.parse.parse_qs(callback.query)

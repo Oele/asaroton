@@ -105,9 +105,22 @@ pub struct RotatedTokens {
     pub revoked_access_tokens: Vec<String>,
 }
 
+/// The authority recorded when an access or refresh token was issued.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TokenGrant {
+    Classic,
+    /// An older token on an OAuth device whose client and scope could not be established.
+    LegacyOauth,
+    Oauth {
+        client_id: String,
+        scope: String,
+    },
+}
+
 /// An access token and what it grants.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccessToken {
+    pub grant: TokenGrant,
     pub token: String,
     pub user_id: OwnedUserId,
     pub device_id: Option<OwnedDeviceId>,
@@ -120,6 +133,7 @@ pub struct AccessToken {
 /// A refresh token.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RefreshToken {
+    pub grant: TokenGrant,
     pub token: String,
     pub user_id: OwnedUserId,
     pub device_id: OwnedDeviceId,

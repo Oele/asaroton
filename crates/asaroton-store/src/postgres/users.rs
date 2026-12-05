@@ -8,8 +8,8 @@ use super::{
 use crate::SyncStream as Stream;
 use crate::{
     AccessToken, Device, Error, NewDeviceSession, NewUser, RefreshRotation, RefreshToken,
-    RegistrationEmail, Result, RotatedTokens, StreamOrdering, Ts, User, UserListQuery, UserStore,
-    now_ts,
+    RegistrationEmail, Result, RotatedTokens, StreamOrdering, TokenGrant, Ts, User, UserListQuery,
+    UserStore, now_ts,
 };
 
 #[derive(sqlx::FromRow)]
@@ -75,6 +75,39 @@ impl TryFrom<DeviceRow> for Device {
     }
 }
 
+impl TokenGrant {
+    fn from_columns(
+        client_id: Option<String>,
+        scope: Option<String>,
+        legacy: bool,
+    ) -> Result<Self> {
+        match (client_id, scope, legacy) {
+            (None, None, false) => Ok(Self::Classic),
+            (None, None, true) => Ok(Self::LegacyOauth),
+            (Some(client_id), Some(scope), false) => Ok(Self::Oauth { client_id, scope }),
+            _ => Err(Error::Corrupt("inconsistent OAuth token grant".into())),
+        }
+    }
+
+    fn columns(&self) -> (Option<&str>, Option<&str>, bool) {
+        match self {
+            Self::Classic => (None, None, false),
+            Self::LegacyOauth => (None, None, true),
+            Self::Oauth { client_id, scope } => (Some(client_id), Some(scope), false),
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct RotationSource {
+    device_id: String,
+    expires_ts: Option<Ts>,
+    successor: Option<String>,
+    oauth_client_id: Option<String>,
+    oauth_scope: Option<String>,
+    legacy_oauth: bool,
+}
+
 #[derive(sqlx::FromRow)]
 struct TokenRow {
     token: String,
@@ -84,12 +117,16 @@ struct TokenRow {
     expires_ts: Option<i64>,
     refresh_token: Option<String>,
     puppets_user_id: Option<String>,
+    oauth_client_id: Option<String>,
+    oauth_scope: Option<String>,
+    legacy_oauth: bool,
 }
 
 impl TryFrom<TokenRow> for AccessToken {
     type Error = Error;
     fn try_from(r: TokenRow) -> Result<Self> {
         Ok(AccessToken {
+            grant: TokenGrant::from_columns(r.oauth_client_id, r.oauth_scope, r.legacy_oauth)?,
             token: r.token,
             user_id: OwnedUserId::try_from(r.user_id).map_err(|e| Error::Corrupt(e.to_string()))?,
             device_id: r.device_id.map(OwnedDeviceId::from),
@@ -107,8 +144,7 @@ impl TryFrom<TokenRow> for AccessToken {
 
 const USER_COLUMNS: &str = "user_id, display_name, avatar_url, is_admin, is_guest, is_deactivated, is_locked, is_suspended, appservice_id, created_ts, profile_fields";
 const DEVICE_COLUMNS: &str = "user_id, device_id, display_name, created_ts, last_seen_ts, last_seen_ip, last_seen_user_agent";
-const TOKEN_COLUMNS: &str =
-    "token, user_id, device_id, created_ts, expires_ts, refresh_token, puppets_user_id";
+const TOKEN_COLUMNS: &str = "token, user_id, device_id, created_ts, expires_ts, refresh_token, puppets_user_id, oauth_client_id, oauth_scope, legacy_oauth";
 
 /// All token rotations and device credential revocations take the account lock first.
 /// Returns None if the account did not exist to lock.
@@ -143,16 +179,20 @@ async fn delete_device_tokens(
 // Using either member of a pair acknowledges delivery. The account lock orders this
 // deletion with device/account revocation and with exchanges on another connection.
 const REVOKE_REFRESH_PREDECESSOR: &str = "WITH current AS (
-         SELECT r.user_id, r.device_id FROM refresh_tokens r JOIN users u ON u.user_id = r.user_id
+         SELECT r.user_id, r.device_id, r.oauth_client_id, r.oauth_scope, r.legacy_oauth FROM refresh_tokens r JOIN users u ON u.user_id = r.user_id
          WHERE r.token = $1 FOR SHARE OF u
      ), replaced AS (
          DELETE FROM refresh_tokens p USING current
          WHERE p.next_token = $1 AND p.token <> $1
            AND p.user_id = current.user_id AND p.device_id = current.device_id
-         RETURNING p.token, p.user_id, p.device_id
+           AND p.oauth_client_id IS NOT DISTINCT FROM current.oauth_client_id
+           AND p.oauth_scope IS NOT DISTINCT FROM current.oauth_scope AND p.legacy_oauth = current.legacy_oauth
+         RETURNING p.token, p.user_id, p.device_id, p.oauth_client_id, p.oauth_scope, p.legacy_oauth
      )
      DELETE FROM access_tokens a USING replaced p
      WHERE a.refresh_token = p.token AND a.user_id = p.user_id AND a.device_id = p.device_id
+       AND a.oauth_client_id IS NOT DISTINCT FROM p.oauth_client_id
+       AND a.oauth_scope IS NOT DISTINCT FROM p.oauth_scope AND a.legacy_oauth = p.legacy_oauth
      RETURNING a.token";
 
 async fn issue_device_session(
@@ -180,11 +220,11 @@ async fn issue_device_session(
                 oauth_scope = COALESCE(EXCLUDED.oauth_scope, devices.oauth_scope)
             RETURNING user_id, device_id
          ), refresh AS (
-            INSERT INTO refresh_tokens (token, user_id, device_id, created_ts)
-            SELECT $5, user_id, device_id, $4 FROM device WHERE $5::text IS NOT NULL
+            INSERT INTO refresh_tokens (token, user_id, device_id, created_ts, oauth_client_id, oauth_scope)
+            SELECT $5, user_id, device_id, $4, $9, $10 FROM device WHERE $5::text IS NOT NULL
          ), access AS (
-            INSERT INTO access_tokens (token, user_id, device_id, created_ts, expires_ts, refresh_token)
-            SELECT $6, user_id, device_id, $4, $7, $5 FROM device
+            INSERT INTO access_tokens (token, user_id, device_id, created_ts, expires_ts, refresh_token, oauth_client_id, oauth_scope)
+            SELECT $6, user_id, device_id, $4, $7, $5, $9, $10 FROM device
          )
          SELECT is_deactivated, stale, locked FROM account",
     )
@@ -870,8 +910,9 @@ impl UserStore for PostgresStore {
     }
 
     async fn create_access_token(&self, token: AccessToken) -> Result<()> {
+        let (client, scope, legacy) = token.grant.columns();
         let inserted = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO access_tokens ({TOKEN_COLUMNS}) SELECT $1, $2, $3, $4, $5, $6, $7 FROM users WHERE user_id = $2 AND NOT is_deactivated FOR SHARE"
+            "INSERT INTO access_tokens ({TOKEN_COLUMNS}) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10 FROM users WHERE user_id = $2 AND NOT is_deactivated FOR SHARE"
         )))
         .bind(&token.token)
         .bind(token.user_id.as_str())
@@ -880,6 +921,9 @@ impl UserStore for PostgresStore {
         .bind(token.expires_ts)
         .bind(&token.refresh_token)
         .bind(token.puppets_user_id.as_ref().map(|u| u.as_str()))
+        .bind(client)
+        .bind(scope)
+        .bind(legacy)
         .execute(&self.pool)
         .await?;
         if inserted.rows_affected() == 0 {
@@ -929,9 +973,10 @@ impl UserStore for PostgresStore {
     }
 
     async fn create_refresh_token(&self, token: RefreshToken) -> Result<()> {
+        let (client, scope, legacy) = token.grant.columns();
         let inserted = sqlx::query(
-            "INSERT INTO refresh_tokens (token, user_id, device_id, created_ts, expires_ts, next_token)
-             SELECT $1, $2, $3, $4, $5, $6 FROM users WHERE user_id = $2 AND NOT is_deactivated FOR SHARE",
+            "INSERT INTO refresh_tokens (token, user_id, device_id, created_ts, expires_ts, next_token, oauth_client_id, oauth_scope, legacy_oauth)
+             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9 FROM users WHERE user_id = $2 AND NOT is_deactivated FOR SHARE",
         )
         .bind(&token.token)
         .bind(token.user_id.as_str())
@@ -939,6 +984,9 @@ impl UserStore for PostgresStore {
         .bind(token.created_ts)
         .bind(token.expires_ts)
         .bind(&token.next_token)
+        .bind(client)
+        .bind(scope)
+        .bind(legacy)
         .execute(&self.pool)
         .await?;
         if inserted.rows_affected() == 0 {
@@ -949,13 +997,18 @@ impl UserStore for PostgresStore {
 
     async fn get_refresh_token(&self, token: &str) -> Result<Option<RefreshToken>> {
         let row = sqlx::query(
-            "SELECT token, user_id, device_id, created_ts, expires_ts, next_token FROM refresh_tokens WHERE token = $1",
+            "SELECT token, user_id, device_id, created_ts, expires_ts, next_token, oauth_client_id, oauth_scope, legacy_oauth FROM refresh_tokens WHERE token = $1",
         )
         .bind(token)
         .fetch_optional(&self.pool)
         .await?;
         row.map(|r| {
             Ok(RefreshToken {
+                grant: TokenGrant::from_columns(
+                    r.get("oauth_client_id"),
+                    r.get("oauth_scope"),
+                    r.get("legacy_oauth"),
+                )?,
                 token: r.get("token"),
                 user_id: OwnedUserId::try_from(r.get::<String, _>("user_id"))
                     .map_err(|e| Error::Corrupt(e.to_string()))?,
@@ -973,8 +1026,12 @@ impl UserStore for PostgresStore {
         refresh_token: &str,
     ) -> Result<Option<AccessToken>> {
         let row: Option<TokenRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {TOKEN_COLUMNS} FROM access_tokens
-             WHERE refresh_token = $1 AND (expires_ts IS NULL OR expires_ts > $2)
+            "SELECT {TOKEN_COLUMNS} FROM access_tokens a
+             WHERE refresh_token = $1 AND (expires_ts IS NULL OR expires_ts > $2) AND puppets_user_id IS NULL
+               AND EXISTS (SELECT FROM refresh_tokens r WHERE r.token = a.refresh_token
+                   AND r.user_id = a.user_id AND r.device_id = a.device_id
+                   AND r.oauth_client_id IS NOT DISTINCT FROM a.oauth_client_id
+                   AND r.oauth_scope IS NOT DISTINCT FROM a.oauth_scope AND r.legacy_oauth = a.legacy_oauth)
              ORDER BY created_ts DESC LIMIT 1"
         )))
         .bind(refresh_token)
@@ -1012,18 +1069,28 @@ impl UserStore for PostgresStore {
         };
         // At READ COMMITTED this new statement sees revocations that finished while the
         // account lock was pending, even when the account has since been reactivated.
-        let credential: Option<(String, Option<Ts>, Option<String>)> = sqlx::query_as(
-            "SELECT r.device_id, r.expires_ts, successor.token FROM refresh_tokens r
+        let credential: Option<RotationSource> = sqlx::query_as(
+            "SELECT r.device_id, r.expires_ts, successor.token AS successor, r.oauth_client_id, r.oauth_scope, r.legacy_oauth FROM refresh_tokens r
              LEFT JOIN refresh_tokens successor ON successor.token = r.next_token
                 AND successor.user_id = r.user_id AND successor.device_id = r.device_id
                 AND successor.token <> r.token
+                AND successor.oauth_client_id IS NOT DISTINCT FROM r.oauth_client_id
+                AND successor.oauth_scope IS NOT DISTINCT FROM r.oauth_scope AND successor.legacy_oauth = r.legacy_oauth
              WHERE r.token = $1 AND r.user_id = $2 FOR UPDATE OF r",
         )
         .bind(source)
         .bind(&user)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((device, expires_ts, successor)) = credential else {
+        let Some(RotationSource {
+            device_id: device,
+            expires_ts,
+            successor,
+            oauth_client_id,
+            oauth_scope,
+            legacy_oauth,
+        }) = credential
+        else {
             return Ok(RefreshRotation::Unknown);
         };
         if deactivated {
@@ -1042,6 +1109,8 @@ impl UserStore for PostgresStore {
             let access: Option<(String, Option<Ts>)> = sqlx::query_as(
                 "SELECT token, expires_ts FROM access_tokens
                  WHERE refresh_token = $1 AND user_id = $2 AND device_id = $3
+                   AND oauth_client_id IS NOT DISTINCT FROM $5 AND oauth_scope IS NOT DISTINCT FROM $6
+                   AND legacy_oauth = $7
                    AND puppets_user_id IS NULL AND (expires_ts IS NULL OR expires_ts > $4)
                  ORDER BY created_ts DESC LIMIT 1",
             )
@@ -1049,14 +1118,17 @@ impl UserStore for PostgresStore {
             .bind(&user)
             .bind(&device)
             .bind(now)
+            .bind(&oauth_client_id)
+            .bind(&oauth_scope)
+            .bind(legacy_oauth)
             .fetch_optional(&mut *tx)
             .await?;
             (successor, access)
         } else {
             sqlx::query(
                 "WITH successor AS (
-                     INSERT INTO refresh_tokens (token, user_id, device_id, created_ts)
-                     VALUES ($2, $3, $4, $5) RETURNING token
+                     INSERT INTO refresh_tokens (token, user_id, device_id, created_ts, oauth_client_id, oauth_scope, legacy_oauth)
+                     VALUES ($2, $3, $4, $5, $6, $7, $8) RETURNING token
                  )
                  UPDATE refresh_tokens SET next_token = successor.token
                  FROM successor WHERE refresh_tokens.token = $1",
@@ -1066,6 +1138,9 @@ impl UserStore for PostgresStore {
             .bind(&user)
             .bind(&device)
             .bind(now)
+            .bind(&oauth_client_id)
+            .bind(&oauth_scope)
+            .bind(legacy_oauth)
             .execute(&mut *tx)
             .await?;
             (new_refresh.to_owned(), None)
@@ -1075,8 +1150,8 @@ impl UserStore for PostgresStore {
         } else {
             let expires = now.saturating_add(access_lifetime_ms);
             sqlx::query(
-                "INSERT INTO access_tokens (token, user_id, device_id, created_ts, expires_ts, refresh_token)
-                 VALUES ($1, $2, $3, $4, $5, $6)",
+                "INSERT INTO access_tokens (token, user_id, device_id, created_ts, expires_ts, refresh_token, oauth_client_id, oauth_scope, legacy_oauth)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
             )
             .bind(new_access)
             .bind(&user)
@@ -1084,6 +1159,9 @@ impl UserStore for PostgresStore {
             .bind(now)
             .bind(expires)
             .bind(&refresh)
+            .bind(&oauth_client_id)
+            .bind(&oauth_scope)
+            .bind(legacy_oauth)
             .execute(&mut *tx)
             .await?;
             (new_access.to_owned(), Some(expires))

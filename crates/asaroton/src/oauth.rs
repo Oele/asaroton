@@ -23,7 +23,7 @@ use asaroton_service::{
         registration_invitation_digest,
     },
 };
-use asaroton_store::{DynStore, RegistrationEmail, now_ts};
+use asaroton_store::{DynStore, RegistrationEmail, TokenGrant, now_ts};
 use async_trait::async_trait;
 use lithostroton::{
     AccountDeactivation, AccountEmail, Availability, Device, Embedded, ExternalIdentities, Host,
@@ -260,20 +260,26 @@ impl AsarotonHost {
             .is_some())
     }
 
-    /// The session a device of a user stands for, if the device exists.
+    /// Describe the presented token's grant while its device still exists.
     async fn session(
         &self,
         user_id: &UserId,
         device_id: &DeviceId,
+        grant: TokenGrant,
     ) -> Result<Option<Session>, HostError> {
-        let Some((client_id, scope)) = self
+        if self
             .services
             .store
-            .device_oauth(user_id, device_id)
+            .get_device(user_id, device_id)
             .await
             .map_err(failed)?
-        else {
+            .is_none()
+        {
             return Ok(None);
+        }
+        let (client_id, scope) = match grant {
+            TokenGrant::Oauth { client_id, scope } => (Some(client_id), Some(scope)),
+            TokenGrant::Classic | TokenGrant::LegacyOauth => (None, None),
         };
         Ok(Some(Session {
             user_id: user_id.to_string(),
@@ -527,25 +533,29 @@ impl Host for AsarotonHost {
             if expired(at.expires_ts) {
                 return Ok(TokenStatus::Unknown);
             }
-            return Ok(match self.session(&at.user_id, device_id).await? {
-                Some(session) => TokenStatus::Active {
-                    kind: TokenKind::Access,
-                    session,
+            return Ok(
+                match self.session(&at.user_id, device_id, at.grant).await? {
+                    Some(session) => TokenStatus::Active {
+                        kind: TokenKind::Access,
+                        session,
+                    },
+                    None => TokenStatus::Unknown,
                 },
-                None => TokenStatus::Unknown,
-            });
+            );
         }
         if let Some(rt) = store.get_refresh_token(token).await.map_err(failed)? {
             if expired(rt.expires_ts) {
                 return Ok(TokenStatus::Unknown);
             }
-            return Ok(match self.session(&rt.user_id, &rt.device_id).await? {
-                Some(session) => TokenStatus::Active {
-                    kind: TokenKind::Refresh,
-                    session,
+            return Ok(
+                match self.session(&rt.user_id, &rt.device_id, rt.grant).await? {
+                    Some(session) => TokenStatus::Active {
+                        kind: TokenKind::Refresh,
+                        session,
+                    },
+                    None => TokenStatus::Unknown,
                 },
-                None => TokenStatus::Unknown,
-            });
+            );
         }
         // A replaced refresh token is deleted once its successor is used, so it is not told
         // apart from an unknown one (the session survives a replay).

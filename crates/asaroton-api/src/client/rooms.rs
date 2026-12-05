@@ -979,8 +979,6 @@ pub async fn delete_alias(
     let is_creator = a.creator.as_ref() == Some(&sender.user_id);
     if !is_creator {
         let ctx = services.room_context(&a.room_id).await?;
-        let user = services.store.get_user(&sender.user_id).await?;
-        let admin = user.is_some_and(|u| u.is_admin);
         let can = asaroton_service::rooms::power::user_power_level(
             &ctx.state,
             &sender.user_id,
@@ -990,7 +988,7 @@ pub async fn delete_alias(
             &ruma::events::TimelineEventType::RoomCanonicalAlias,
             true,
         );
-        if !admin && !can {
+        if !can && !sender.can_use_account_admin_role(&services.store).await? {
             return Err(Error::forbidden(
                 "You are not allowed to delete this alias.",
             ));

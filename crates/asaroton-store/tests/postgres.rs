@@ -458,6 +458,7 @@ async fn deactivation_serializes_device_sessions_and_clears_all_credentials(pool
         created_ts: now_ts(),
         expires_ts: None,
         next_token: None,
+        grant: asaroton_store::TokenGrant::Classic,
     };
     assert!(matches!(
         store.create_refresh_token(next).await,
@@ -2104,6 +2105,7 @@ async fn users_devices_tokens(pool: PgPool) {
         expires_ts: None,
         refresh_token: None,
         puppets_user_id: None,
+        grant: asaroton_store::TokenGrant::Classic,
     };
     store.create_access_token(token.clone()).await.unwrap();
     assert_eq!(
@@ -3758,6 +3760,180 @@ async fn create_refreshable_session(store: &PostgresStore) {
         .unwrap();
 }
 
+async fn assert_token_pair_grant(
+    store: &PostgresStore,
+    access: &str,
+    refresh: &str,
+    expected: &asaroton_store::TokenGrant,
+) {
+    let access = store.get_access_token(access).await.unwrap().unwrap();
+    assert_eq!(access.refresh_token.as_deref(), Some(refresh));
+    assert_eq!(&access.grant, expected);
+    let refresh_token = store.get_refresh_token(refresh).await.unwrap().unwrap();
+    assert_eq!(&refresh_token.grant, expected);
+    assert_eq!(
+        store
+            .access_token_for_refresh_token(refresh)
+            .await
+            .unwrap()
+            .unwrap(),
+        access
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn oauth_and_classic_grants_follow_their_own_tokens_on_a_shared_device(pool: PgPool) {
+    use asaroton_store::{NewDeviceSession, RefreshRotation, TokenGrant};
+
+    let store = PostgresStore::from_pool(pool.clone());
+    create_refreshable_session(&store).await;
+    let session = |access_token, refresh_token| NewDeviceSession {
+        user_id: user_id!("@alice:example.org"),
+        device_id: device_id!("TABLET"),
+        display_name: None,
+        access_token,
+        access_expires_ts: Some(now_ts() + 60_000),
+        refresh_token: Some(refresh_token),
+    };
+    let scope = "openid urn:matrix:client:api:* urn:matrix:client:device:TABLET";
+    let grant = TokenGrant::Oauth {
+        client_id: "reader".into(),
+        scope: scope.into(),
+    };
+    store
+        .create_oauth_device_session(
+            session("oauth-access", "oauth-refresh"),
+            "reader",
+            scope,
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .create_device_session(session("classic-access", "classic-refresh"))
+        .await
+        .unwrap();
+
+    for (access, refresh, next_access, next_refresh, expected) in [
+        (
+            "oauth-access",
+            "oauth-refresh",
+            "oauth-next-access",
+            "oauth-next-refresh",
+            &grant,
+        ),
+        (
+            "classic-access",
+            "classic-refresh",
+            "classic-next-access",
+            "classic-next-refresh",
+            &TokenGrant::Classic,
+        ),
+    ] {
+        assert_token_pair_grant(&store, access, refresh, expected).await;
+        let RefreshRotation::Rotated(issued) = store
+            .rotate_refresh_token(refresh, next_access, next_refresh, 60_000)
+            .await
+            .unwrap()
+        else {
+            panic!("the initial refresh must rotate");
+        };
+        assert_eq!(issued.access_token, next_access);
+        assert_eq!(issued.refresh_token, next_refresh);
+        let RefreshRotation::Rotated(retry) = store
+            .rotate_refresh_token(refresh, "unused-access", "unused-refresh", 60_000)
+            .await
+            .unwrap()
+        else {
+            panic!("the source refresh token must remain usable for retry");
+        };
+        assert_eq!(issued, retry);
+        assert_token_pair_grant(&store, &retry.access_token, &retry.refresh_token, expected).await;
+
+        // A retry after its access token expires reuses the refresh successor and mints new access.
+        sqlx::query("UPDATE access_tokens SET expires_ts = 0 WHERE token = $1")
+            .bind(next_access)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let replacement = format!("{next_access}-renewed");
+        let RefreshRotation::Rotated(renewed) = store
+            .rotate_refresh_token(refresh, &replacement, "unused-refresh", 60_000)
+            .await
+            .unwrap()
+        else {
+            panic!("the source refresh token should still return its successor");
+        };
+        assert_eq!(renewed.access_token, replacement);
+        assert_eq!(renewed.refresh_token, next_refresh);
+        assert_token_pair_grant(
+            &store,
+            &renewed.access_token,
+            &renewed.refresh_token,
+            expected,
+        )
+        .await;
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn migration_preserves_ordinary_oauth_grants_and_marks_ambiguous_historical_tokens(
+    pool: PgPool,
+) {
+    use asaroton_store::{RefreshRotation, TokenGrant, postgres::MIGRATOR};
+
+    MIGRATOR.run_to(37, &pool).await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO users (user_id, created_ts) VALUES ('@alice:example.org', 1);
+         INSERT INTO devices (user_id, device_id, created_ts, oauth_client_id, oauth_scope) VALUES
+            ('@alice:example.org', 'MATRIX', 1, NULL, NULL),
+            ('@alice:example.org', 'OIDC', 1, 'reader', 'openid urn:matrix:client:api:* urn:matrix:client:device:OIDC'),
+            ('@alice:example.org', 'SHARED', 1, 'reader', 'urn:matrix:client:api:* urn:matrix:client:device:SHARED');
+         INSERT INTO refresh_tokens (token, user_id, device_id, created_ts) VALUES
+            ('matrix-r', '@alice:example.org', 'MATRIX', 1),
+            ('oidc-r', '@alice:example.org', 'OIDC', 1),
+            ('shared-r1', '@alice:example.org', 'SHARED', 1),
+            ('shared-r2', '@alice:example.org', 'SHARED', 2);
+         INSERT INTO access_tokens (token, user_id, device_id, created_ts, expires_ts, refresh_token) VALUES
+            ('matrix-a', '@alice:example.org', 'MATRIX', 1, 9000000000000, 'matrix-r'),
+            ('oidc-a', '@alice:example.org', 'OIDC', 1, 9000000000000, 'oidc-r'),
+            ('shared-a1', '@alice:example.org', 'SHARED', 1, 9000000000000, 'shared-r1'),
+            ('shared-a2', '@alice:example.org', 'SHARED', 2, 9000000000000, 'shared-r2'),
+            ('shared-access-only', '@alice:example.org', 'SHARED', 2, NULL, NULL);"
+    ).execute(&pool).await.unwrap();
+    MIGRATOR.run_to(38, &pool).await.unwrap();
+
+    let store = PostgresStore::from_pool(pool);
+    let grant = TokenGrant::Oauth {
+        client_id: "reader".into(),
+        scope: "urn:matrix:client:api:* urn:matrix:client:device:OIDC".into(),
+    };
+    for (access, refresh, expected) in [
+        ("matrix-a", "matrix-r", &TokenGrant::Classic),
+        ("oidc-a", "oidc-r", &grant),
+        ("shared-a1", "shared-r1", &TokenGrant::LegacyOauth),
+        ("shared-a2", "shared-r2", &TokenGrant::LegacyOauth),
+    ] {
+        assert_token_pair_grant(&store, access, refresh, expected).await;
+        let next_access = format!("{access}-next");
+        let next_refresh = format!("{refresh}-next");
+        let RefreshRotation::Rotated(next) = store
+            .rotate_refresh_token(refresh, &next_access, &next_refresh, 60_000)
+            .await
+            .unwrap()
+        else {
+            panic!("a migrated refresh token must remain usable");
+        };
+        assert_token_pair_grant(&store, &next.access_token, &next.refresh_token, expected).await;
+    }
+    let standalone = store
+        .get_access_token("shared-access-only")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(standalone.grant, TokenGrant::LegacyOauth);
+}
+
 #[sqlx::test(migrations = "./migrations")]
 async fn refresh_rotation_retries_return_one_committed_pair(pool: PgPool) {
     use asaroton_store::RefreshRotation;
@@ -4219,6 +4395,7 @@ async fn a_refresh_token_goes_when_what_replaced_it_is_used(pool: PgPool) {
         created_ts: now,
         expires_ts: None,
         next_token: next.map(Into::into),
+        grant: asaroton_store::TokenGrant::Classic,
     };
     let access = |token: &str, with: &str, created_ts: i64, expires_ts: i64| AccessToken {
         token: token.into(),
@@ -4228,6 +4405,7 @@ async fn a_refresh_token_goes_when_what_replaced_it_is_used(pool: PgPool) {
         expires_ts: Some(expires_ts),
         refresh_token: Some(with.into()),
         puppets_user_id: None,
+        grant: asaroton_store::TokenGrant::Classic,
     };
     // The old pair, the pair that replaced it, and a token that has nothing to do with them.
     store
@@ -4255,6 +4433,7 @@ async fn a_refresh_token_goes_when_what_replaced_it_is_used(pool: PgPool) {
             expires_ts: None,
             refresh_token: None,
             puppets_user_id: None,
+            grant: asaroton_store::TokenGrant::Classic,
         })
         .await
         .unwrap();

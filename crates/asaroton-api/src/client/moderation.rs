@@ -19,7 +19,7 @@ use crate::{AppState, Error, Result, Ruma};
 /// checked before any account is looked up (nobody else learns which accounts exist); the user
 /// must be local (400); and exist, not deactivated (404). Another admin is out of reach (403).
 async fn target(services: &AppState, sender: &Sender, user_id: &UserId) -> Result<User> {
-    if !sender.is_admin {
+    if !sender.can_administer_server() {
         return Err(Error::forbidden(
             "Requesting user is not a server administrator.",
         ));
@@ -46,7 +46,7 @@ async fn target(services: &AppState, sender: &Sender, user_id: &UserId) -> Resul
 /// [`target`] for a change: also not the admin's own account (checked before the lookup,
 /// like the admin check).
 async fn target_to_change(services: &AppState, sender: &Sender, user_id: &UserId) -> Result<User> {
-    if sender.is_admin && sender.user_id == user_id {
+    if sender.can_administer_server() && sender.user_id == user_id {
         return Err(Error::forbidden(
             "You cannot change this for your own account.",
         ));

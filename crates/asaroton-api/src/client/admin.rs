@@ -1,6 +1,6 @@
 //! Synapse-compatible administration API (`/_synapse/admin/*`), the subset that the common
-//! admin tools use: users, rooms, deletion and history purging. Callers must be server
-//! admins (`is_admin`, or an admin scope from the authentication service).
+//! admin tools use for managing users and rooms, deletion and history purging. Bearer
+//! tokens must carry the sender's effective permission to administer the server.
 
 use std::collections::BTreeMap;
 
@@ -68,7 +68,7 @@ async fn require_admin(services: &AppState, headers: &HeaderMap) -> Result<Sende
         .map(str::trim)
         .ok_or_else(Error::missing_token)?;
     let sender = services.auth.authenticate(token).await?;
-    if !sender.is_admin {
+    if !sender.can_administer_server() {
         return Err(Error::forbidden("You are not a server admin."));
     }
     Ok(sender)
@@ -748,7 +748,7 @@ pub async fn force_join(
                 is_guest: false,
                 appservice_id: None,
                 token: String::new(),
-                is_admin: false,
+                admin_access: asaroton_auth::AdminAccess::None,
                 locked: false,
                 suspended: false,
             };

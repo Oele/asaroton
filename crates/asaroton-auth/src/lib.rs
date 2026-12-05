@@ -19,12 +19,40 @@ use std::{
     time::{Duration, Instant},
 };
 
-use asaroton_store::{DynStore, now_ts};
+use asaroton_store::{DynStore, TokenGrant, now_ts};
 use ruma::{OwnedDeviceId, OwnedUserId};
 
 pub use password::{hash_password, is_bcrypt, verify_password};
 pub use token::{generate_device_id, generate_session_id, generate_token};
 pub use uia::{StageResult, UiaOutcome, UiaSessions};
+
+/// Administrative permissions of the credential used for this request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdminAccess {
+    /// This credential carries no administrative authority, even for an administrative account.
+    None,
+    /// Only endpoints that historically consult the acting account's current role.
+    AccountRoleOnly,
+    /// The general server administration API. Role-only endpoints still require the account role.
+    ServerAdmin,
+}
+
+impl AdminAccess {
+    fn from_admin_flag(is_admin: bool) -> Self {
+        if is_admin {
+            Self::ServerAdmin
+        } else {
+            Self::AccountRoleOnly
+        }
+    }
+
+    fn for_local_token(grant: &TokenGrant, account_is_admin: bool) -> Self {
+        match grant {
+            TokenGrant::Classic => Self::from_admin_flag(account_is_admin),
+            TokenGrant::LegacyOauth | TokenGrant::Oauth { .. } => Self::None,
+        }
+    }
+}
 
 /// Who is making an authenticated request.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,14 +69,35 @@ pub struct Sender {
     pub appservice_id: Option<String>,
     /// The access token used (kept for logout).
     pub token: String,
-    /// Server administrator (user flag, or an admin scope from the authentication service).
-    pub is_admin: bool,
+    pub admin_access: AdminAccess,
     /// The account is locked (Matrix v1.12). [`Authenticator::authenticate`] refuses such a
     /// sender; only [`Authenticator::authenticate_allowing_locked`] hands it out, for a logout.
     pub locked: bool,
     /// The account is suspended (Matrix v1.13): what it may still do is decided per request
     /// (asaroton-api's `suspension` module).
     pub suspended: bool,
+}
+
+impl Sender {
+    /// General administrative APIs and their discovery capability.
+    pub fn can_administer_server(&self) -> bool {
+        self.admin_access == AdminAccess::ServerAdmin
+    }
+
+    /// Server notices and the alias override historically require the current acting user's
+    /// local role. An appservice can have selected its namespace user after authentication.
+    pub async fn can_use_account_admin_role(
+        &self,
+        store: &DynStore,
+    ) -> asaroton_store::Result<bool> {
+        if self.admin_access == AdminAccess::None {
+            return Ok(false);
+        }
+        Ok(store
+            .get_user(&self.user_id)
+            .await?
+            .is_some_and(|u| u.is_admin))
+    }
 }
 
 /// Why a token was rejected.
@@ -184,7 +233,7 @@ impl Authenticator {
                 is_guest: false,
                 appservice_id: Some(a.id.clone()),
                 token: token.to_owned(),
-                is_admin: false,
+                admin_access: AdminAccess::AccountRoleOnly,
                 locked: false,
                 suspended: false,
             });
@@ -248,7 +297,7 @@ impl Authenticator {
                     is_guest: false,
                     appservice_id: None,
                     token: token.to_owned(),
-                    is_admin: id.admin || user.is_admin,
+                    admin_access: AdminAccess::from_admin_flag(id.admin || user.is_admin),
                     locked: user.is_locked,
                     suspended: user.is_suspended,
                 },
@@ -311,7 +360,7 @@ impl Authenticator {
                 is_guest,
                 appservice_id: None,
                 token: token.to_owned(),
-                is_admin,
+                admin_access: AdminAccess::for_local_token(&t.grant, is_admin),
                 locked,
                 suspended,
             },
@@ -332,10 +381,36 @@ pub struct AppserviceToken {
 mod tests {
     use std::sync::Arc;
 
-    use asaroton_store::{AccessToken, DynStore, NewUser, PostgresStore, UserStore, now_ts};
+    use asaroton_store::{
+        AccessToken, DynStore, NewUser, PostgresStore, TokenGrant, UserStore, now_ts,
+    };
     use ruma::{device_id, user_id};
 
-    use super::{AuthError, Authenticator};
+    use super::{AdminAccess, AuthError, Authenticator};
+
+    #[test]
+    fn administrative_permissions_follow_the_local_token_grant() {
+        assert_eq!(
+            AdminAccess::for_local_token(&TokenGrant::Classic, true),
+            AdminAccess::ServerAdmin
+        );
+        assert_eq!(
+            AdminAccess::for_local_token(&TokenGrant::Classic, false),
+            AdminAccess::AccountRoleOnly
+        );
+        let oauth = TokenGrant::Oauth {
+            client_id: "native-client".into(),
+            scope: "urn:matrix:client:api:* urn:matrix:client:device:MOBILE".into(),
+        };
+        for grant in [&oauth, &TokenGrant::LegacyOauth] {
+            for account_is_admin in [true, false] {
+                assert_eq!(
+                    AdminAccess::for_local_token(grant, account_is_admin),
+                    AdminAccess::None
+                );
+            }
+        }
+    }
 
     #[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
     async fn a_lock_or_suspension_shows_once_the_user_is_forgotten(pool: sqlx::PgPool) {
@@ -365,6 +440,7 @@ mod tests {
                 expires_ts: None,
                 refresh_token: None,
                 puppets_user_id: None,
+                grant: TokenGrant::Classic,
             })
             .await
             .unwrap();
