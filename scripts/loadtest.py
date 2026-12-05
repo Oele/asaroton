@@ -71,11 +71,22 @@ def percentiles(samples, *levels):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default="http://127.0.0.1:8008")
-    ap.add_argument("--users", type=int, default=50)
-    ap.add_argument("--rooms", type=int, default=10)
-    ap.add_argument("--messages", type=int, default=20, help="messages per user")
-    ap.add_argument("--threads", type=int, default=32)
+    ap.add_argument("--users", type=int, default=50, help="users to register (at least 1)")
+    ap.add_argument("--rooms", type=int, default=10, help="shared rooms (zero requires --messages 0)")
+    ap.add_argument("--messages", type=int, default=20, help="messages per user (zero skips sending)")
+    ap.add_argument("--threads", type=int, default=32, help="worker threads (at least 1)")
     a = ap.parse_args()
+    if a.users < 1:
+        ap.error("--users must be at least 1")
+    if a.threads < 1:
+        ap.error("--threads must be at least 1")
+    if a.messages < 0:
+        ap.error("--messages must be zero or greater")
+    if a.rooms < 0:
+        ap.error("--rooms must be zero or greater")
+    if a.rooms == 0 and a.messages > 0:
+        ap.error("--rooms must be at least 1 when --messages is greater than 0")
+
     tag = "".join(random.choices(string.ascii_lowercase, k=5))
     lat = {"join": [], "send": [], "sync": [], "sync_incr": []}
     failures = dict.fromkeys(lat, 0)
