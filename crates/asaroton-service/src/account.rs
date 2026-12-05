@@ -14,6 +14,10 @@ use crate::{Error, Result, Services};
 pub const PASSWORD_FAILURES_ALLOWED: f64 = 10.0;
 pub const PASSWORD_FAILURE_EVERY: std::time::Duration = std::time::Duration::from_secs(6);
 
+/// Maximum size of a password submitted through interactive signup.
+pub const MAX_REGISTRATION_PASSWORD_BYTES: usize = 512;
+
+const MAX_NUMERIC_USER_ID_ATTEMPTS: usize = 100;
 const REFRESHABLE_TOKEN_LIFETIME_MS: i64 = 60 * 60 * 1000;
 
 /// A freshly minted session.
@@ -86,9 +90,22 @@ impl Services {
         OwnedUserId::try_from(id).map_err(|e| Error::invalid_username(e.to_string()))
     }
 
-    /// Whether a localpart is free.
+    /// Validate a localpart requested through public signup.
+    pub fn validate_public_localpart(&self, localpart: &str) -> Result<OwnedUserId> {
+        let id = self.validate_localpart(localpart)?;
+        if self.appservices.exclusive_owner_of_user(&id).is_some() {
+            return Err(Error::matrix(
+                ruma::api::error::ErrorKind::Exclusive,
+                http::StatusCode::BAD_REQUEST,
+                "User ID is reserved by an application service.",
+            ));
+        }
+        Ok(id)
+    }
+
+    /// Whether a localpart is available for public signup.
     pub async fn is_username_available(&self, localpart: &str) -> Result<bool> {
-        let user_id = self.validate_localpart(localpart)?;
+        let user_id = self.validate_public_localpart(localpart)?;
         Ok(!self.store.user_exists(&user_id).await?)
     }
 
@@ -107,7 +124,7 @@ impl Services {
 
     /// Interactive signup also limits the size of the password in bytes.
     pub fn validate_registration_password(&self, password: &str) -> Result<()> {
-        if password.len() > 512 {
+        if password.len() > MAX_REGISTRATION_PASSWORD_BYTES {
             return Err(Error::invalid_param("Password too long."));
         }
         self.validate_new_password(password)
@@ -120,47 +137,55 @@ impl Services {
 
     /// Create an account. Does not create a device or token; see [`Services::create_session`].
     pub async fn register(&self, reg: Registration) -> Result<User> {
-        let user_id = match &reg.localpart {
-            Some(lp) => self.validate_localpart(lp)?,
-            None => {
-                // Pick a free random numeric localpart, like Synapse does for guests and
-                // username-less registrations.
-                let mut candidate;
-                loop {
-                    candidate = self.validate_localpart(&format!(
-                        "{}",
-                        rand::random::<u32>() % 1_000_000_000
-                    ))?;
-                    if !self.store.user_exists(&candidate).await? {
-                        break;
-                    }
-                }
-                candidate
-            }
-        };
+        let requested_id = reg
+            .localpart
+            .as_deref()
+            .map(|localpart| self.validate_localpart(localpart))
+            .transpose()?;
         let password_hash = match &reg.password {
             Some(pw) => Some(self.hash_new_password(pw).await?),
             None => None,
         };
-        let display_name = reg
-            .display_name
-            .or_else(|| Some(user_id.localpart().to_owned()));
-        match self
-            .store
-            .create_user(NewUser {
-                user_id,
-                password_hash,
-                display_name,
-                is_admin: reg.is_admin,
-                is_guest: reg.is_guest,
-                appservice_id: reg.appservice_id,
-            })
-            .await
-        {
-            Ok(u) => Ok(u),
-            Err(asaroton_store::Error::AlreadyExists(_)) => Err(Error::user_in_use()),
-            Err(e) => Err(e.into()),
+        for _ in 0..MAX_NUMERIC_USER_ID_ATTEMPTS {
+            let user_id = if let Some(id) = &requested_id {
+                id.clone()
+            } else {
+                // Guests and accounts without a requested name receive numeric localparts.
+                let localpart = (rand::random::<u32>() % 1_000_000_000).to_string();
+                let id = self.validate_localpart(&localpart)?;
+                if reg.appservice_id.is_none()
+                    && !reg.is_admin
+                    && self.appservices.exclusive_owner_of_user(&id).is_some()
+                {
+                    continue;
+                }
+                id
+            };
+            let display_name = reg
+                .display_name
+                .clone()
+                .unwrap_or_else(|| user_id.localpart().to_owned());
+            match self
+                .store
+                .create_user(NewUser {
+                    user_id,
+                    password_hash: password_hash.clone(),
+                    display_name: Some(display_name),
+                    is_admin: reg.is_admin,
+                    is_guest: reg.is_guest,
+                    appservice_id: reg.appservice_id.clone(),
+                })
+                .await
+            {
+                Ok(user) => return Ok(user),
+                Err(asaroton_store::Error::AlreadyExists(_)) if requested_id.is_none() => continue,
+                Err(asaroton_store::Error::AlreadyExists(_)) => return Err(Error::user_in_use()),
+                Err(e) => return Err(e.into()),
+            }
         }
+        Err(Error::internal(
+            "Could not allocate a free numeric user ID.",
+        ))
     }
 
     /// Check a password for a user. Returns the user if it matches. A user ID whose localpart

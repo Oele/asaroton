@@ -13,6 +13,7 @@ from fedlab import check, query, run_lab
 from oauthtest import Browser
 
 API = "/_matrix/client/v3"
+BRIDGE_TOKEN = "lab-as-registration"
 PASSWORD = "é日😀𝄞ñ界"  # six Unicode scalars, including two outside the BMP
 SHORT = PASSWORD[:-1]
 
@@ -97,6 +98,13 @@ def run(hs, peers):
     status, _, page = browser_register(browser, issuer, "bridge_member", PASSWORD)
     check(status == 400 and 'name="password2"' in page,
           "the browser asks for another username when the appservice owns the namespace")
+    status, result = hs.req("GET", API + "/register/available?username=bridge_member")
+    check(status == 400 and result.get("errcode") == "M_EXCLUSIVE",
+          "classic availability marks the unassigned bridge member name as reserved")
+    status, result = hs.req("POST", API + "/register",
+                            {"type": "m.login.application_service", "username": "bridge_member"}, BRIDGE_TOKEN)
+    check(status == 200 and result.get("user_id") == f"@bridge_member:{hs.name}",
+          "the registered bridge can provision a passwordless member in its namespace")
     status, url, page = browser_register(browser, issuer, "webreg", PASSWORD)
     user = f"@webreg:{hs.name}"
     check(status == 200 and url.startswith(issuer + "account") and user in page,
@@ -120,9 +128,9 @@ def run(hs, peers):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="asaroton-registration-appservice-") as directory:
         # A local namespace registration, with no network service attached.
-        (Path(directory) / "bridge.yaml").write_text("""id: registration-bridge
+        (Path(directory) / "bridge.yaml").write_text(f"""id: registration-bridge
 url: null
-as_token: lab-as-registration
+as_token: {BRIDGE_TOKEN}
 hs_token: lab-hs-registration
 sender_localpart: bridgebot
 namespaces:

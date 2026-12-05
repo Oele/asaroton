@@ -85,11 +85,13 @@ impl Appservice {
         user == self.sender || self.users.iter().any(|n| n.regex.is_match(user.as_str()))
     }
 
-    /// Whether `user` is in one of the appservice's *exclusive* user namespaces.
+    /// Whether `user` is the appservice's sender or in one of its exclusive user namespaces.
     pub fn owns_user(&self, user: &UserId) -> bool {
-        self.users
-            .iter()
-            .any(|n| n.exclusive && n.regex.is_match(user.as_str()))
+        user == self.sender
+            || self
+                .users
+                .iter()
+                .any(|n| n.exclusive && n.regex.is_match(user.as_str()))
     }
 
     pub fn matches_alias(&self, alias: &str) -> bool {
@@ -153,7 +155,7 @@ impl AppserviceRegistry {
         self.list.iter().find(|a| a.as_token == token).cloned()
     }
 
-    /// The appservice whose exclusive namespace covers `user`, if any.
+    /// The appservice that reserves `user` as its sender or through an exclusive namespace.
     pub fn exclusive_owner_of_user(&self, user: &UserId) -> Option<Arc<Appservice>> {
         self.list.iter().find(|a| a.owns_user(user)).cloned()
     }
@@ -256,5 +258,29 @@ impl Services {
             }
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sender_is_reserved_outside_the_exclusive_namespace() {
+        let registration: Registration = serde_json::from_value(serde_json::json!({
+            "id": "bridge", "as_token": "as", "hs_token": "hs", "sender_localpart": "bridge",
+            "namespaces": {"users": [
+                {"exclusive": true, "regex": "@bridged_.*:example[.]org"},
+                {"exclusive": false, "regex": "@shared:example[.]org"}
+            ]}
+        }))
+        .unwrap();
+        let registry =
+            AppserviceRegistry::new(&[registration], ruma::server_name!("example.org")).unwrap();
+        let reserved = |id| registry.exclusive_owner_of_user(id).is_some();
+        assert!(reserved(ruma::user_id!("@bridge:example.org")));
+        assert!(reserved(ruma::user_id!("@bridged_alice:example.org")));
+        assert!(!reserved(ruma::user_id!("@shared:example.org")));
+        assert!(!reserved(ruma::user_id!("@bridge:example.com")));
     }
 }

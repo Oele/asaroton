@@ -150,21 +150,9 @@ impl AsarotonHost {
         if !self.registration {
             return Err(HostError::Unsupported);
         }
-        let id = self
-            .services
-            .validate_localpart(localpart)
-            .map_err(host_error)?;
-        if self
-            .services
-            .appservices
-            .exclusive_owner_of_user(&id)
-            .is_some()
-        {
-            return Err(HostError::Refused(
-                "User ID is reserved by an application service.".into(),
-            ));
-        }
-        Ok(id)
+        self.services
+            .validate_public_localpart(localpart)
+            .map_err(host_error)
     }
 
     async fn password_user(

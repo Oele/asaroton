@@ -847,6 +847,11 @@ impl Config {
     /// Refuses settings that contradict each other, before anything starts.
     pub fn check(&self) -> anyhow::Result<()> {
         self.http_redirect()?;
+        let maximum = asaroton_service::account::MAX_REGISTRATION_PASSWORD_BYTES;
+        anyhow::ensure!(
+            !self.registration.enabled || self.registration.minimum_password_length <= maximum,
+            "registration.minimum_password_length exceeds the {maximum}-byte limit for public signup"
+        );
         let listeners = [
             ("client", Some(&self.listeners.client)),
             ("federation", Some(&self.listeners.federation)),
@@ -1159,6 +1164,19 @@ mod tests {
             cfg.http_redirect().unwrap().unwrap().1,
             "https://matrix.example.org:8443/homeserver"
         );
+    }
+
+    #[test]
+    fn public_signup_must_allow_a_password_that_fits() {
+        let mut cfg: super::Config =
+            toml::from_str(include_str!("../../../deploy/asaroton.example.toml")).unwrap();
+        assert!(!cfg.oauth.registration);
+        assert_eq!(cfg.registration.minimum_password_length, 0);
+        cfg.registration.enabled = true;
+        cfg.registration.minimum_password_length = 512;
+        assert!(cfg.check().is_ok());
+        cfg.registration.minimum_password_length = 513;
+        assert!(cfg.check().is_err());
     }
 
     #[test]

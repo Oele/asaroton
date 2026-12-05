@@ -186,26 +186,14 @@ pub async fn register(
     }
 
     // Validate the username up front so clients get M_INVALID_USERNAME before UIA.
-    if let Some(username) = &body.username {
-        let candidate = services.validate_localpart(username)?;
-        if services
-            .appservices
-            .exclusive_owner_of_user(&candidate)
-            .is_some()
-        {
-            return Err(Error::matrix(
-                ErrorKind::Exclusive,
-                http::StatusCode::BAD_REQUEST,
-                "User ID is reserved by an application service.",
-            ));
-        }
-        if !services.is_username_available(username).await? {
-            return Err(Error::matrix(
-                ErrorKind::UserInUse,
-                http::StatusCode::BAD_REQUEST,
-                "User ID already taken.",
-            ));
-        }
+    if let Some(username) = &body.username
+        && !services.is_username_available(username).await?
+    {
+        return Err(Error::matrix(
+            ErrorKind::UserInUse,
+            http::StatusCode::BAD_REQUEST,
+            "User ID already taken.",
+        ));
     }
 
     let flows = if services.config.registration_requires_token {

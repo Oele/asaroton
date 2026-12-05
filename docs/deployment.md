@@ -311,12 +311,14 @@ who join a room afterwards see the user's earlier events redacted.
 To let people create accounts on the OAuth sign-in page, set `registration = true` in
 `[oauth]` and `enabled = true` in `[registration]`. Browser signup is off by default
 and stays closed when `registration.require_token = true`. Browser signup creates
-ordinary local accounts and respects exclusive application-service usernames.
+ordinary local accounts. Each application service keeps its sender ID and the usernames
+in its exclusive namespaces.
 
 Set `minimum_password_length` in `[registration]` to require a minimum for newly
 chosen passwords, including password changes and recovery. The default is zero.
-The server counts Unicode scalar values. Existing users can still sign in with their
-current passwords.
+The server counts Unicode scalar values. Public signup also caps each password at 512
+bytes, so the configured minimum can be at most 512 when public registration is open.
+Existing users can still sign in with their current passwords.
 
 The embedded server issues Asaroton access tokens. Password login remains available.
 The `lithostroton_store` table holds registered clients and sign-ins in progress. Behind a reverse proxy, route
