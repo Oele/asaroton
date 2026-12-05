@@ -41,6 +41,10 @@ def compare(label, syn_sql, tes_sql, key=lambda r: r[0]):
         print(f"   {k}: synapse={x} asaroton={y}")
     problems += len(diff)
 
+listing = "CASE WHEN is_public THEN 'listed' ELSE 'unlisted' END"
+compare("version and directory listing per room",
+        f"SELECT room_id, COALESCE(room_version, '1'), {listing} FROM rooms WHERE room_id = ANY({arr})",
+        f"SELECT room_id, room_version, {listing} FROM rooms WHERE room_id = ANY({arr})")
 compare("events per room",
         f"SELECT room_id, count(*) FROM events WHERE room_id = ANY({arr}) GROUP BY 1",
         f"SELECT room_id, count(*) FROM events WHERE room_id = ANY({arr}) GROUP BY 1")
