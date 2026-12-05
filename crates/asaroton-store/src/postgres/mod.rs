@@ -1,6 +1,7 @@
 //! PostgreSQL backend.
 
 mod account_data;
+mod account_email;
 mod backup;
 mod delayed_events;
 mod e2ee;
@@ -431,6 +432,10 @@ mod tests {
             (
                 32,
                 "28b429d92c71f6025d21b04dfa76afb76ecd4fd2741ff97019f7b792aa100df277416f658b37f8f70fd00bf005b76651",
+            ),
+            (
+                33,
+                "5fdc5719b53e8a1e39bbbbd5dcc3d06cf5e09fbb0af115e04e2fa858d4f35d95bf907a6628947e73a2f1bbd7f3f3d2a4",
             ),
         ];
         let actual: Vec<(i64, String)> = MIGRATOR

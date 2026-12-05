@@ -246,7 +246,14 @@ impl Services {
         medium: &str,
         address: &str,
     ) -> Result<bool> {
-        let address = if medium == MEDIUM_EMAIL {
+        let address = if medium == MEDIUM_EMAIL && self.oauth_metadata.get().is_some() {
+            // The OAuth email forms can verify two different mailboxes that differ only
+            // in local-part case. Remove exactly the mailbox shown in the account list.
+            address.trim().rsplit_once('@').map_or_else(
+                || address.to_owned(),
+                |(local, domain)| format!("{local}@{}", domain.to_lowercase()),
+            )
+        } else if medium == MEDIUM_EMAIL {
             normalise_email(address).unwrap_or_else(|| address.to_owned())
         } else {
             address.to_owned()

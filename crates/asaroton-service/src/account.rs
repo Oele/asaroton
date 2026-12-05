@@ -113,15 +113,7 @@ impl Services {
             }
         };
         let password_hash = match &reg.password {
-            Some(pw) => {
-                let pw = pw.clone();
-                Some(
-                    tokio::task::spawn_blocking(move || hash_password(&pw))
-                        .await
-                        .map_err(|e| Error::internal(e.to_string()))?
-                        .map_err(|e| Error::internal(e.to_string()))?,
-                )
-            }
+            Some(pw) => Some(new_password_hash(pw).await?),
             None => None,
         };
         let display_name = reg
@@ -148,10 +140,27 @@ impl Services {
     /// Check a password for a user. Returns the user if it matches. A user ID whose localpart
     /// contains upper-case letters falls back to the lower-cased form, like Synapse.
     pub async fn check_password(&self, user_id: &UserId, password: &str) -> Result<Option<User>> {
-        let Some((user_id, _)) = self.verify_password_credential(user_id, password).await? else {
+        Ok(self
+            .check_password_versioned(user_id, password)
+            .await?
+            .map(|(user, _)| user))
+    }
+
+    /// Return the account with the credential version read alongside the checked hash.
+    pub async fn check_password_versioned(
+        &self,
+        user_id: &UserId,
+        password: &str,
+    ) -> Result<Option<(User, i64)>> {
+        let Some((user_id, version)) = self.verify_password_credential(user_id, password).await?
+        else {
             return Ok(None);
         };
-        Ok(self.store.get_user(&user_id).await?)
+        Ok(self
+            .store
+            .get_user(&user_id)
+            .await?
+            .map(|user| (user, version)))
     }
 
     /// Return the resolved account and the version read alongside the verified hash.
@@ -418,11 +427,7 @@ impl Services {
         keep_device: Option<&DeviceId>,
         keep_token: Option<&str>,
     ) -> Result<()> {
-        let pw = new_password.to_owned();
-        let hash = tokio::task::spawn_blocking(move || hash_password(&pw))
-            .await
-            .map_err(|e| Error::internal(e.to_string()))?
-            .map_err(|e| Error::internal(e.to_string()))?;
+        let hash = new_password_hash(new_password).await?;
         self.store.set_password_hash(user_id, Some(&hash)).await?;
         if logout_others {
             self.store
@@ -439,6 +444,38 @@ impl Services {
             self.auth.forget_user(user_id);
         }
         Ok(())
+    }
+
+    /// Finish an email recovery after the browser has claimed its single-use proof.
+    pub async fn reset_password_from_email(
+        &self,
+        user_id: &UserId,
+        digest: &str,
+        new_password: &str,
+        now: i64,
+    ) -> Result<bool> {
+        let hash = new_password_hash(new_password).await?;
+        let Some(reset) = self
+            .store
+            .finish_email_reset(user_id, digest, &hash, now)
+            .await?
+        else {
+            return Ok(false);
+        };
+        self.pushers_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.cross_signing_reset_allowed.remove(user_id);
+        for token in reset.revoked_access_tokens {
+            self.auth.forget_token(&token);
+        }
+        // The password and device revocations have already committed. A failed
+        // notification must not invite the user to retry with their spent code.
+        for device_id in reset.deleted_devices {
+            if let Err(e) = self.device_was_deleted(user_id, &device_id).await {
+                tracing::warn!(%user_id, %device_id, error = %e, "could not announce device deletion after password recovery");
+            }
+        }
+        Ok(true)
     }
 
     /// Deactivate an account: no more logins, all sessions gone, its delayed events cancelled,
@@ -520,6 +557,14 @@ fn session_write_error(error: asaroton_store::Error) -> Error {
     }
 }
 
+async fn new_password_hash(password: &str) -> Result<String> {
+    let password = password.to_owned();
+    tokio::task::spawn_blocking(move || hash_password(&password))
+        .await
+        .map_err(|e| Error::internal(e.to_string()))?
+        .map_err(|e| Error::internal(e.to_string()))
+}
+
 fn unknown_token_data(soft_logout: bool) -> ruma::api::error::UnknownTokenErrorData {
     let mut data = ruma::api::error::UnknownTokenErrorData::new();
     data.soft_logout = soft_logout;
@@ -532,6 +577,10 @@ impl Services {
         self.store.delete_device(user_id, device_id).await?;
         self.store.delete_device_keys(user_id, device_id).await?;
         self.auth.forget_user(user_id);
+        self.device_was_deleted(user_id, device_id).await
+    }
+
+    async fn device_was_deleted(&self, user_id: &UserId, device_id: &DeviceId) -> Result<()> {
         // The device's local notification settings go with it (MSC3890).
         for ty in [
             format!("m.local_notification_settings.{device_id}"),

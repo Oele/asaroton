@@ -4,7 +4,10 @@ use async_trait::async_trait;
 use ruma::{OwnedUserId, UserId};
 use sqlx::Row;
 
-use super::PostgresStore;
+use super::{
+    PostgresStore,
+    account_email::{lock_email_address, lock_owned_mailboxes},
+};
 use crate::{
     Error, Result, ThreepidBinding, ThreepidSession, ThreepidStore, Ts, UserThreepid, now_ts,
 };
@@ -67,6 +70,14 @@ impl ThreepidStore for PostgresStore {
     }
 
     async fn add_user_threepid(&self, t: UserThreepid) -> Result<bool> {
+        let mut tx = self.begin().await?;
+        sqlx::query("SELECT 1 FROM users WHERE user_id = $1 FOR SHARE")
+            .bind(t.user_id.as_str())
+            .execute(&mut *tx)
+            .await?;
+        if t.medium == "email" {
+            lock_email_address(&mut tx, &t.address).await?;
+        }
         let done = sqlx::query(
             "INSERT INTO user_threepids (user_id, medium, address, validated_at, added_at)
              VALUES ($1, $2, $3, $4, $5) ON CONFLICT (medium, address) DO NOTHING",
@@ -76,8 +87,9 @@ impl ThreepidStore for PostgresStore {
         .bind(&t.address)
         .bind(t.validated_at)
         .bind(t.added_at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(done.rows_affected() == 1)
     }
 
@@ -119,6 +131,11 @@ impl ThreepidStore for PostgresStore {
         let Some(validated_at) = proof.get::<Option<Ts>, _>("validated_at") else {
             return Ok(ThreepidBinding::Unconfirmed);
         };
+        let medium: &str = proof.get("medium");
+        let address: &str = proof.get("address");
+        if medium == "email" {
+            lock_email_address(&mut tx, address).await?;
+        }
         // A conflict may be a competing transaction's new row. The same owner is a
         // successful confirmation; a different owner's row is never modified.
         let bound = sqlx::query(
@@ -128,8 +145,8 @@ impl ThreepidStore for PostgresStore {
              WHERE user_threepids.user_id = EXCLUDED.user_id",
         )
         .bind(user.as_str())
-        .bind(proof.get::<&str, _>("medium"))
-        .bind(proof.get::<&str, _>("address"))
+        .bind(medium)
+        .bind(address)
         .bind(validated_at)
         .bind(now)
         .execute(&mut *tx)
@@ -157,22 +174,38 @@ impl ThreepidStore for PostgresStore {
         medium: &str,
         address: &str,
     ) -> Result<bool> {
+        let mut tx = self.begin().await?;
+        sqlx::query("SELECT 1 FROM users WHERE user_id = $1 FOR NO KEY UPDATE")
+            .bind(user.as_str())
+            .execute(&mut *tx)
+            .await?;
+        if medium == "email" {
+            lock_email_address(&mut tx, address).await?;
+        }
         let done = sqlx::query(
             "DELETE FROM user_threepids WHERE user_id = $1 AND medium = $2 AND address = $3",
         )
         .bind(user.as_str())
         .bind(medium)
         .bind(address)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(done.rows_affected() > 0)
     }
 
     async fn delete_user_threepids(&self, user: &UserId) -> Result<()> {
+        let mut tx = self.begin().await?;
+        sqlx::query("SELECT 1 FROM users WHERE user_id = $1 FOR NO KEY UPDATE")
+            .bind(user.as_str())
+            .execute(&mut *tx)
+            .await?;
+        lock_owned_mailboxes(&mut tx, user).await?;
         sqlx::query("DELETE FROM user_threepids WHERE user_id = $1")
             .bind(user.as_str())
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(())
     }
 

@@ -114,6 +114,13 @@ impl OauthStore for PostgresStore {
         sqlx::query("DELETE FROM lithostroton_store WHERE expires_at <= now()")
             .execute(&self.pool)
             .await?;
+        sqlx::query(
+            "DELETE FROM account_email_proofs WHERE digest IN
+               (SELECT digest FROM account_email_proofs WHERE expires_ts <= $1 FOR UPDATE SKIP LOCKED)",
+        )
+            .bind(crate::now_ts())
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 }

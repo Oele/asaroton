@@ -99,7 +99,12 @@ async fn import_profiles_and_replace_changed_fields(pool: PgPool) -> anyhow::Res
     }
 
     sqlx::raw_sql(
-        r#"UPDATE synapse.profiles SET fields = '{"m.tz":"UTC"}' WHERE full_user_id = '@alice:test';
+        r#"INSERT INTO users (user_id, created_ts, is_deactivated) VALUES ('@local:test', 0, TRUE);
+           INSERT INTO user_threepids (user_id, medium, address, validated_at, added_at) VALUES
+               ('@alice:test', 'email', 'alice@example.org', 11, 12),
+               ('@bob:test', 'email', 'bob@example.org', 21, 22),
+               ('@local:test', 'email', 'local@example.org', 31, 32);
+           UPDATE synapse.profiles SET fields = '{"m.tz":"UTC"}' WHERE full_user_id = '@alice:test';
            UPDATE synapse.users SET deactivated = 1 WHERE name = '@bob:test';
            UPDATE synapse.users SET password_hash = 'changed' WHERE name = '@null:test';"#,
     )
@@ -112,6 +117,20 @@ async fn import_profiles_and_replace_changed_fields(pool: PgPool) -> anyhow::Res
     );
     assert_eq!(profile(&pool, "@bob:test").await?, (None, None, json!({})));
 
+    // Bob was deactivated by this import. Alice and a destination-only account retain
+    // their verified addresses and original timestamps.
+    let retained: Vec<(String, i64, i64)> = sqlx::query_as(
+        "SELECT address, validated_at, added_at FROM user_threepids ORDER BY address",
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        retained,
+        [
+            ("alice@example.org".to_owned(), 11, 12),
+            ("local@example.org".to_owned(), 31, 32)
+        ]
+    );
     assert_eq!(imported_credential_versions(&pool).await?, [0, 1, 1]);
 
     // Synapse databases before schema delta 88 only have the two standard fields.

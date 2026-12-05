@@ -1218,6 +1218,42 @@ pub trait ThreepidStore: Send + Sync {
     async fn purge_expired_threepid_sessions(&self, now: Ts) -> Result<()>;
 }
 
+/// Verified email addresses, account-bound verification codes and password recovery.
+#[async_trait]
+pub trait AccountEmailStore: Send + Sync {
+    async fn active_credential_version(&self, user: &UserId) -> Result<Option<i64>>;
+    async fn verified_email_addresses(&self, user: &UserId) -> Result<Vec<String>>;
+    async fn verified_email_owner(&self, address: &str) -> Result<Option<OwnedUserId>>;
+    /// Return whether the caller should queue the message for delivery.
+    async fn put_email_verification(
+        &self,
+        user: &UserId,
+        address: &str,
+        digest: &str,
+        expires_ts: Ts,
+    ) -> Result<bool>;
+    async fn confirm_email_address(
+        &self,
+        user: &UserId,
+        address: &str,
+        digest: &str,
+        now: Ts,
+    ) -> Result<bool>;
+    async fn remove_email_address(&self, user: &UserId, address: &str) -> Result<()>;
+    /// Delivery eligibility stays inside the host; recovery requests always get the same reply.
+    async fn put_email_reset(&self, address: &str, digest: &str, expires_ts: Ts) -> Result<bool>;
+    async fn claim_email_reset(&self, digest: &str, now: Ts) -> Result<Option<OwnedUserId>>;
+    /// Recheck the claim and revoke the old sessions. On success the caller evicts the old
+    /// access tokens and publishes the device-list changes.
+    async fn finish_email_reset(
+        &self,
+        user: &UserId,
+        digest: &str,
+        new_password_hash: &str,
+        now: Ts,
+    ) -> Result<Option<EmailResetResult>>;
+}
+
 /// The full store.
 pub trait Store:
     UserStore
@@ -1235,6 +1271,7 @@ pub trait Store:
     + MediaStore
     + OauthStore
     + ThreepidStore
+    + AccountEmailStore
 {
     /// Run pending migrations.
     fn migrate(&self) -> futures::future::BoxFuture<'_, Result<()>>;

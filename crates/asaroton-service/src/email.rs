@@ -25,14 +25,13 @@ impl Services {
     }
 }
 
-type SendError = Box<dyn std::error::Error + Send + Sync>;
-
-async fn send(
+/// Deliver one message using the configured SMTP server or directory transport.
+pub async fn send(
     settings: &EmailSettings,
     to: &str,
     subject: &str,
     body: &str,
-) -> std::result::Result<(), SendError> {
+) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let from: Mailbox = settings.from.parse()?;
     let to: Mailbox = to.parse()?;
     let message = Message::builder()

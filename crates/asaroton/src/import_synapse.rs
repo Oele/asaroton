@@ -191,7 +191,7 @@ impl Importer {
         )
         .fetch(&self.src)
         .chunks(1000);
-        let mut n = 0usize;
+        let mut n = 0i64;
         while let Some(chunk) = chunks.next().await {
             let (
                 mut ids,
@@ -243,8 +243,11 @@ impl Importer {
                 });
                 profile_fields.push(r.get::<String, _>("profile_fields"));
             }
-            n += sqlx::query(
-                "INSERT INTO users (user_id, password_hash, display_name, avatar_url, is_admin, is_guest, is_deactivated, appservice_id, created_ts, profile_fields)
+            // Only the users written by this batch can release destination addresses.
+            // Count imported users independently of how many addresses were removed.
+            n += sqlx::query_scalar::<_, i64>(
+                "WITH imported AS (
+                 INSERT INTO users (user_id, password_hash, display_name, avatar_url, is_admin, is_guest, is_deactivated, appservice_id, created_ts, profile_fields)
                  SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::bool[], $6::bool[], $7::bool[], $8::text[], $9::bigint[], $10::text[]::jsonb[])
                  ON CONFLICT (user_id) DO UPDATE SET
                     credential_version = users.credential_version + CASE
@@ -252,12 +255,17 @@ impl Importer {
                           OR users.is_deactivated <> EXCLUDED.is_deactivated THEN 1 ELSE 0 END,
                     password_hash = EXCLUDED.password_hash, display_name = EXCLUDED.display_name,
                     avatar_url = EXCLUDED.avatar_url, is_admin = EXCLUDED.is_admin, is_deactivated = EXCLUDED.is_deactivated,
-                    profile_fields = EXCLUDED.profile_fields",
+                    profile_fields = EXCLUDED.profile_fields
+                 RETURNING user_id, is_deactivated
+                 ), released AS (
+                     DELETE FROM user_threepids t USING imported i
+                     WHERE i.is_deactivated AND t.user_id = i.user_id
+                 )
+                 SELECT count(*) FROM imported",
             )
             .bind(&ids).bind(&hashes).bind(&names).bind(&avatars).bind(&admins).bind(&guests).bind(&deact).bind(&appservices).bind(&created).bind(&profile_fields)
-            .execute(&self.dst)
-            .await?
-            .rows_affected() as usize;
+            .fetch_one(&self.dst)
+            .await?;
         }
         println!("users: {n}");
         Ok(())

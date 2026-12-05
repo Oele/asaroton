@@ -78,6 +78,13 @@ pub struct NewDeviceSession<'a> {
     pub refresh_token: Option<&'a str>,
 }
 
+/// Committed revocations from a password reset for cache eviction and device-list updates.
+#[derive(Debug, PartialEq, Eq)]
+pub struct EmailResetResult {
+    pub revoked_access_tokens: Vec<String>,
+    pub deleted_devices: Vec<OwnedDeviceId>,
+}
+
 /// Result of presenting a refresh credential.
 #[derive(Debug, PartialEq, Eq)]
 pub enum RefreshRotation {

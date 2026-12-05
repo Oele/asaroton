@@ -7,6 +7,9 @@
 //! beside it. lithostroton's own state (registered clients, sign-ins in progress, codes,
 //! browser sessions) lives in the `lithostroton_store` table through [`KvStore`].
 
+mod account_email;
+mod mail;
+
 use std::{
     net::IpAddr,
     sync::{Arc, OnceLock},
@@ -17,8 +20,8 @@ use asaroton_service::Services;
 use asaroton_store::{DynStore, now_ts};
 use async_trait::async_trait;
 use lithostroton::{
-    AccountDeactivation, Device, Embedded, Host, HostError, NewSession, Session, Store, StoreError,
-    TokenKind, TokenStatus, Tokens, User,
+    AccountDeactivation, AccountEmail, Device, Embedded, Host, HostError, NewSession, Session,
+    Store, StoreError, TokenKind, TokenStatus, Tokens, User,
 };
 use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
 
@@ -50,6 +53,9 @@ pub async fn start(services: &Arc<Services>, config: &Config) -> anyhow::Result<
         oauth,
         Arc::new(AsarotonHost {
             services: services.clone(),
+            mail: services.config.email.as_ref().map(|settings| {
+                mail::MailQueue::new(settings.clone(), config.server_name.to_string())
+            }),
         }),
         Arc::new(KvStore {
             store: services.store.clone(),
@@ -89,6 +95,7 @@ async fn secret_key(store: &DynStore) -> anyhow::Result<[u8; 32]> {
 /// What lithostroton asks of asaroton.
 pub struct AsarotonHost {
     services: Arc<Services>,
+    mail: Option<mail::MailQueue>,
 }
 
 fn failed(e: impl std::fmt::Display) -> HostError {
@@ -127,6 +134,58 @@ async fn verify_against_dummy(password: &str) {
 }
 
 impl AsarotonHost {
+    async fn password_user(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<Option<(User, i64)>, HostError> {
+        let Ok(user_id) = self.services.resolve_user_identifier(username.trim()) else {
+            verify_against_dummy(password).await;
+            return Ok(None);
+        };
+        if !self.has_password(&user_id).await? {
+            verify_against_dummy(password).await;
+            return Ok(None);
+        }
+        let checked = self
+            .services
+            .check_password_versioned(&user_id, password)
+            .await
+            .map_err(failed)?;
+        Ok(checked
+            .filter(|(u, _)| !u.is_deactivated && !u.is_locked)
+            .map(|(u, version)| {
+                (
+                    User {
+                        user_id: u.user_id.to_string(),
+                        display_name: u.display_name,
+                    },
+                    version,
+                )
+            }))
+    }
+
+    async fn issue_session(
+        &self,
+        new: NewSession,
+        version: Option<i64>,
+    ) -> Result<Tokens, HostError> {
+        let user_id = parse_user(&new.user_id).ok_or_else(|| failed("not a user ID"))?;
+        let session = self
+            .services
+            .create_oauth_session(
+                &user_id,
+                new.device_id.into(),
+                new.client_name.as_deref(),
+                &new.client_id,
+                &new.scope,
+                version,
+            )
+            .await
+            .map_err(host_error)?;
+        tokens(session)
+    }
+
     /// Whether asaroton has a password for the user, as `check_password` looks it up (with the
     /// lower-cased localpart as a fallback).
     async fn has_password(&self, user_id: &UserId) -> Result<bool, HostError> {
@@ -209,6 +268,10 @@ impl AccountDeactivation for AsarotonHost {
 
 #[async_trait]
 impl Host for AsarotonHost {
+    fn account_email(&self) -> Option<&dyn AccountEmail> {
+        self.mail.is_some().then_some(self)
+    }
+
     fn account_deactivation(&self) -> Option<&dyn AccountDeactivation> {
         Some(self)
     }
@@ -218,23 +281,10 @@ impl Host for AsarotonHost {
         username: &str,
         password: &str,
     ) -> Result<Option<User>, HostError> {
-        let Ok(user_id) = self.services.resolve_user_identifier(username.trim()) else {
-            verify_against_dummy(password).await;
-            return Ok(None);
-        };
-        if !self.has_password(&user_id).await? {
-            verify_against_dummy(password).await;
-            return Ok(None);
-        }
-        // A locked account signs in nowhere (v1.12), as the trait asks; a suspended one does.
-        match self.services.check_password(&user_id, password).await {
-            Ok(Some(u)) if !u.is_deactivated && !u.is_locked => Ok(Some(User {
-                user_id: u.user_id.to_string(),
-                display_name: u.display_name,
-            })),
-            Ok(_) => Ok(None),
-            Err(e) => Err(failed(e)),
-        }
+        Ok(self
+            .password_user(username, password)
+            .await?
+            .map(|(user, _)| user))
     }
 
     async fn user(&self, user_id: &str) -> Result<Option<User>, HostError> {
@@ -256,20 +306,7 @@ impl Host for AsarotonHost {
     }
 
     async fn create_session(&self, new: NewSession) -> Result<Tokens, HostError> {
-        let user_id = parse_user(&new.user_id).ok_or_else(|| failed("not a user ID"))?;
-        let session = self
-            .services
-            .create_oauth_session(
-                &user_id,
-                new.device_id.into(),
-                new.client_name.as_deref(),
-                &new.client_id,
-                &new.scope,
-                None,
-            )
-            .await
-            .map_err(host_error)?;
-        tokens(session)
+        self.issue_session(new, None).await
     }
 
     async fn token_status(&self, token: &str) -> Result<TokenStatus, HostError> {

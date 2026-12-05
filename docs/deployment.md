@@ -326,7 +326,20 @@ addresses. Mail goes over SMTP (`smtp_host`, `smtp_port`, `smtp_tls` = `none`, `
 needs `none`), or for labs into a directory as `.eml` files (`transport = "directory"`,
 `directory = "/path"`). `from` is the sender. The service's unit has `NoNewPrivileges`, which
 rules out a setgid `sendmail`; use SMTP to the local mail server instead. Password reset by
-email and phone numbers are not offered.
+email is available on the embedded OAuth server when both `[oauth]` and `[email]` are enabled.
+
+On the OAuth account page, a user can add a mailbox by entering the code delivered to it.
+The user can then sign in on the OAuth page with that address and their password. The
+password recovery form at `oauth.path` + `/recover` sends a single-use code to a verified
+address. Resetting the password signs out browsers and devices. A user with encrypted rooms
+may need their key backup to read older messages after signing in again.
+
+OAuth preserves the mailbox local-part and folds the domain to lower case. Use the spelling
+shown in the account's verified address list when removing an address. Classic verification
+continues to send mail to the lower-case address it records. OAuth verification and recovery
+mail waits in a bounded in-memory queue for the configured transport. Users can request a
+fresh code if the server restarts before delivery or delivery fails. On first enabling these
+flows, existing OAuth browser sessions require a fresh sign-in.
 
 ## Behind a reverse proxy on port 443
 

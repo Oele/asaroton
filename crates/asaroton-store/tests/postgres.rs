@@ -757,6 +757,322 @@ async fn verified_threepid_binding_requires_active_account_and_unexpired_confirm
     assert!(store.user_threepids(alice).await.unwrap().is_empty());
 }
 
+mod account_email {
+    use super::*;
+    use asaroton_core::ruma::{DeviceId, UserId};
+    use asaroton_store::{AccountEmailStore, NewDeviceSession};
+
+    const ADDRESS: &str = "Alice@example.org";
+    const OTHER_CASE: &str = "alice@example.org";
+
+    fn session<'a>(
+        user_id: &'a UserId,
+        device_id: &'a DeviceId,
+        access_token: &'a str,
+        refresh: &'a str,
+    ) -> NewDeviceSession<'a> {
+        NewDeviceSession {
+            user_id,
+            device_id,
+            display_name: None,
+            access_token,
+            access_expires_ts: None,
+            refresh_token: Some(refresh),
+        }
+    }
+
+    async fn accounts(pool: PgPool) -> PostgresStore {
+        let store = PostgresStore::from_pool(pool);
+        create_refreshable_session(&store).await;
+        store
+            .create_user(NewUser {
+                user_id: user_id!("@bob:example.org").to_owned(),
+                password_hash: Some("bob-hash".into()),
+                display_name: None,
+                is_admin: false,
+                is_guest: false,
+                appservice_id: None,
+            })
+            .await
+            .unwrap();
+        store
+    }
+
+    async fn verify(store: &PostgresStore, user: &UserId, address: &str, digest: &str) {
+        let now = now_ts();
+        assert!(
+            store
+                .put_email_verification(user, address, digest, now + 300_000)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .confirm_email_address(user, address, digest, now)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn verification_replaces_prior_proof_and_preserves_mailbox_case(pool: PgPool) {
+        let store = accounts(pool).await;
+        let alice = user_id!("@alice:example.org");
+        let bob = user_id!("@bob:example.org");
+        let now = now_ts();
+        let expires = now + 300_000;
+        let send = |user, digest| store.put_email_verification(user, ADDRESS, digest, expires);
+        let confirm = |user, digest, when| store.confirm_email_address(user, ADDRESS, digest, when);
+        assert!(send(alice, "older").await.unwrap());
+        assert!(send(alice, "expired").await.unwrap());
+        assert!(!confirm(alice, "older", now).await.unwrap());
+        assert!(!confirm(alice, "expired", expires).await.unwrap());
+        assert!(send(alice, "current").await.unwrap());
+        assert!(send(bob, "cancelled").await.unwrap());
+        store.remove_email_address(bob, ADDRESS).await.unwrap();
+        assert!(!confirm(bob, "cancelled", now).await.unwrap());
+        assert!(send(bob, "bob-pending").await.unwrap());
+        assert!(confirm(alice, "current", now).await.unwrap());
+        assert!(!confirm(alice, "current", now).await.unwrap());
+        assert!(!confirm(bob, "bob-pending", now).await.unwrap());
+        assert_eq!(
+            store.verified_email_addresses(alice).await.unwrap(),
+            [ADDRESS]
+        );
+        assert!(
+            store
+                .verified_email_owner(OTHER_CASE)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        verify(&store, bob, OTHER_CASE, "other-mailbox").await;
+        assert_eq!(
+            store
+                .verified_email_owner(OTHER_CASE)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(bob)
+        );
+        store.remove_email_address(bob, ADDRESS).await.unwrap();
+        assert_eq!(
+            store
+                .verified_email_owner(ADDRESS)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(alice)
+        );
+        store.set_locked(alice, true).await.unwrap();
+        assert!(store.verified_email_owner(ADDRESS).await.unwrap().is_none());
+        assert!(
+            store
+                .active_credential_version(alice)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !store
+                .put_email_reset(ADDRESS, "locked", expires)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn reset_consumes_one_claim_and_replaces_only_the_owners_credentials(pool: PgPool) {
+        use asaroton_store::{E2eeStore, Pusher};
+
+        let store = accounts(pool).await;
+        let alice = user_id!("@alice:example.org");
+        let bob = user_id!("@bob:example.org");
+        let phone = device_id!("PHONE");
+        store
+            .set_password_hash(alice, Some("before"))
+            .await
+            .unwrap();
+        store
+            .create_device_session(session(
+                alice,
+                device_id!("TABLET"),
+                "tablet-access",
+                "tablet-refresh",
+            ))
+            .await
+            .unwrap();
+        store
+            .create_device_session(session(bob, phone, "bob-access", "bob-refresh"))
+            .await
+            .unwrap();
+        let pusher = |user: &UserId, token: &str| Pusher {
+            user_id: user.to_owned(),
+            app_id: "org.example.chat".into(),
+            pushkey: format!("{}-phone", user.localpart()),
+            kind: "http".into(),
+            app_display_name: "Chat".into(),
+            device_display_name: "Phone".into(),
+            profile_tag: None,
+            lang: "en".into(),
+            data: json!({"url": "https://push.example.org/_matrix/push/v1/notify"}),
+            access_token: Some(token.into()),
+        };
+        let bob_pusher = pusher(bob, "bob-access");
+        store.set_pusher(pusher(alice, "access0")).await.unwrap();
+        store.set_pusher(bob_pusher.clone()).await.unwrap();
+        let old_version = store
+            .active_credential_version(alice)
+            .await
+            .unwrap()
+            .unwrap();
+        verify(&store, alice, ADDRESS, "primary").await;
+        let second = "second@example.org";
+        verify(&store, alice, second, "secondary").await;
+        let now = now_ts();
+        let expires = now + 300_000;
+        let send = |address, digest| store.put_email_reset(address, digest, expires);
+        let claim = |digest| store.claim_email_reset(digest, now);
+        let finish = || store.finish_email_reset(alice, "new", "after", now);
+        assert!(!send("unknown@example.org", "unknown").await.unwrap());
+        assert!(send(ADDRESS, "old").await.unwrap());
+        assert!(send(second, "new").await.unwrap());
+        assert!(claim("old").await.unwrap().is_none());
+        assert!(finish().await.unwrap().is_none());
+        assert_eq!(claim("new").await.unwrap().as_deref(), Some(alice));
+        assert!(claim("new").await.unwrap().is_none());
+        assert!(
+            store
+                .put_email_verification(alice, "pending@example.org", "pending", expires)
+                .await
+                .unwrap()
+        );
+        let mut reset = finish().await.unwrap().unwrap();
+        reset.revoked_access_tokens.sort();
+        reset.deleted_devices.sort();
+        assert_eq!(reset.revoked_access_tokens, ["access0", "tablet-access"]);
+        assert_eq!(
+            reset.deleted_devices,
+            [phone.to_owned(), device_id!("TABLET").to_owned()]
+        );
+        assert!(finish().await.unwrap().is_none());
+        assert!(
+            !store
+                .confirm_email_address(alice, "pending@example.org", "pending", now)
+                .await
+                .unwrap()
+        );
+        let (hash, version) = store.get_password_credential(alice).await.unwrap().unwrap();
+        assert_eq!(hash, "after");
+        assert_ne!(version, old_version);
+        assert!(store.list_devices(alice).await.unwrap().is_empty());
+        assert!(store.pushers(alice).await.unwrap().is_empty());
+        assert_eq!(store.pushers(bob).await.unwrap(), [bob_pusher]);
+        for token in ["access0", "tablet-access"] {
+            assert!(store.get_access_token(token).await.unwrap().is_none());
+        }
+        for token in ["refresh0", "tablet-refresh"] {
+            assert!(store.get_refresh_token(token).await.unwrap().is_none());
+        }
+        assert!(
+            store
+                .get_access_token("bob-access")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .get_refresh_token("bob-refresh")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            store.get_password_hash(bob).await.unwrap().as_deref(),
+            Some("bob-hash")
+        );
+        store
+            .create_device_session_for_password(
+                session(alice, phone, "signed-in", "fresh"),
+                version,
+            )
+            .await
+            .unwrap();
+        assert!(store.get_access_token("signed-in").await.unwrap().is_some());
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn claimed_reset_rechecks_expiry_credentials_and_address_ownership(pool: PgPool) {
+        let store = accounts(pool).await;
+        let alice = user_id!("@alice:example.org");
+        let bob = user_id!("@bob:example.org");
+        verify(&store, alice, ADDRESS, "initial").await;
+        let now = now_ts();
+        let expires = now + 300_000;
+        let send = |digest| store.put_email_reset(ADDRESS, digest, expires);
+        let claim = |digest, when| store.claim_email_reset(digest, when);
+        let finish = |digest, when| store.finish_email_reset(alice, digest, "replacement", when);
+        assert!(send("expired").await.unwrap());
+        assert!(claim("expired", expires).await.unwrap().is_none());
+        assert!(send("expires-after-claim").await.unwrap());
+        assert_eq!(
+            claim("expires-after-claim", now).await.unwrap().as_deref(),
+            Some(alice)
+        );
+        assert!(
+            finish("expires-after-claim", expires)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(send("locked-after-claim").await.unwrap());
+        assert_eq!(
+            claim("locked-after-claim", now).await.unwrap().as_deref(),
+            Some(alice)
+        );
+        store.set_locked(alice, true).await.unwrap();
+        assert!(finish("locked-after-claim", now).await.unwrap().is_none());
+        store.set_locked(alice, false).await.unwrap();
+        assert!(send("prior-version").await.unwrap());
+        store
+            .set_password_hash(alice, Some("intermediate"))
+            .await
+            .unwrap();
+        assert!(claim("prior-version", now).await.unwrap().is_none());
+        assert!(send("before-change").await.unwrap());
+        assert_eq!(
+            claim("before-change", now).await.unwrap().as_deref(),
+            Some(alice)
+        );
+        store
+            .set_password_hash(alice, Some("updated"))
+            .await
+            .unwrap();
+        assert!(finish("before-change", now).await.unwrap().is_none());
+        assert!(send("before-removal").await.unwrap());
+        assert_eq!(
+            claim("before-removal", now).await.unwrap().as_deref(),
+            Some(alice)
+        );
+        store.remove_email_address(alice, ADDRESS).await.unwrap();
+        verify(&store, bob, ADDRESS, "reassigned").await;
+        assert!(finish("before-removal", now).await.unwrap().is_none());
+        assert_eq!(
+            store.get_password_hash(alice).await.unwrap().as_deref(),
+            Some("updated")
+        );
+        assert_eq!(
+            store
+                .verified_email_owner(ADDRESS)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(bob)
+        );
+    }
+}
+
 #[sqlx::test(migrations = "./migrations")]
 async fn users_devices_tokens(pool: PgPool) {
     let store = PostgresStore::from_pool(pool);

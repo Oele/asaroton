@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
 use sqlx::{PgConnection, Row};
 
-use super::PostgresStore;
+use super::{PostgresStore, account_email::lock_owned_mailboxes};
 use crate::SyncStream as Stream;
 use crate::{
     AccessToken, Device, Error, NewDeviceSession, NewUser, RefreshRotation, RefreshToken, Result,
@@ -456,6 +456,11 @@ impl UserStore for PostgresStore {
         let mut tx = self.begin().await?;
         // Taking the account's write lock before deleting credentials also waits for
         // sessions that started issuing or rotating tokens while the account was active.
+        sqlx::query("SELECT 1 FROM users WHERE user_id = $1 FOR NO KEY UPDATE")
+            .bind(user_id.as_str())
+            .execute(&mut *tx)
+            .await?;
+        lock_owned_mailboxes(&mut tx, user_id).await?;
         sqlx::query(
             "UPDATE users SET is_deactivated = TRUE, password_hash = NULL,
                     credential_version = credential_version + 1
@@ -481,16 +486,13 @@ impl UserStore for PostgresStore {
     }
 
     async fn set_deactivated(&self, user_id: &UserId, deactivated: bool) -> Result<()> {
-        sqlx::query(
-            "UPDATE users SET is_deactivated = $2,
-                credential_version = CASE WHEN $2 AND NOT is_deactivated
-                    THEN credential_version + 1 ELSE credential_version END
-             WHERE user_id = $1",
-        )
-        .bind(user_id.as_str())
-        .bind(deactivated)
-        .execute(&self.pool)
-        .await?;
+        if deactivated {
+            return self.deactivate_account(user_id).await;
+        }
+        sqlx::query("UPDATE users SET is_deactivated = FALSE WHERE user_id = $1")
+            .bind(user_id.as_str())
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
