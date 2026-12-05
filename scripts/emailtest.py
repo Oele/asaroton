@@ -97,6 +97,11 @@ def run(hs, peers):
     tp = r.get("threepids", [])
     check(st == 200 and [(t["medium"], t["address"]) for t in tp] == [("email", "ann@example.org")] and tp[0]["validated_at"] > 0,
           f"/account/3pid lists it ({tp})")
+    st, signed_in = hs.req("POST", "/_matrix/client/v3/login", {
+        "type": "m.login.password", "password": "pwpwpwpw",
+        "identifier": {"type": "m.id.thirdparty", "medium": "email", "address": "ann@EXAMPLE.ORG"},
+    })
+    check(st == 200 and signed_in.get("user_id") == alice, "classic email sign-in works with only mail configured")
 
     # One account per address.
     st, r = request(b_token, "ANN@example.org", "secret-b1", 1)
