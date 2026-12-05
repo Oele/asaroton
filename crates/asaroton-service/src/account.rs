@@ -3,6 +3,7 @@
 use asaroton_auth::{Sender, generate_device_id, generate_token, hash_password, verify_password};
 use asaroton_store::{Device, NewDeviceSession, NewUser, RefreshRotation, User, now_ts};
 use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
+use sha2::{Digest, Sha256};
 
 use crate::{Error, Result, Services};
 
@@ -16,6 +17,14 @@ pub const PASSWORD_FAILURE_EVERY: std::time::Duration = std::time::Duration::fro
 
 /// Maximum size of a password submitted through interactive signup.
 pub const MAX_REGISTRATION_PASSWORD_BYTES: usize = 512;
+
+/// The same response for a missing, unknown, expired or spent invitation.
+pub const INVALID_REGISTRATION_INVITATION: &str = "Enter a valid invitation code.";
+
+/// Digest of the exact invitation code issued to or presented by the user.
+pub fn registration_invitation_digest(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
 
 const MAX_NUMERIC_USER_ID_ATTEMPTS: usize = 100;
 const REFRESHABLE_TOKEN_LIFETIME_MS: i64 = 60 * 60 * 1000;
@@ -137,10 +146,35 @@ impl Services {
 
     /// Create an account. Does not create a device or token; see [`Services::create_session`].
     pub async fn register(&self, reg: Registration) -> Result<User> {
+        self.register_account(reg, None).await
+    }
+
+    /// Create an ordinary member and redeem one invitation in the same transaction.
+    pub async fn register_with_invitation(&self, reg: Registration, digest: &str) -> Result<User> {
+        if reg.is_admin || reg.is_guest || reg.appservice_id.is_some() {
+            return Err(Error::forbidden(INVALID_REGISTRATION_INVITATION));
+        }
+        if let Some(password) = &reg.password {
+            self.validate_registration_password(password)?;
+        }
+        self.register_account(reg, Some(digest)).await
+    }
+
+    async fn register_account(
+        &self,
+        reg: Registration,
+        invitation_digest: Option<&str>,
+    ) -> Result<User> {
         let requested_id = reg
             .localpart
             .as_deref()
-            .map(|localpart| self.validate_localpart(localpart))
+            .map(|localpart| {
+                if invitation_digest.is_some() {
+                    self.validate_public_localpart(localpart)
+                } else {
+                    self.validate_localpart(localpart)
+                }
+            })
             .transpose()?;
         let password_hash = match &reg.password {
             Some(pw) => Some(self.hash_new_password(pw).await?),
@@ -165,19 +199,25 @@ impl Services {
                 .display_name
                 .clone()
                 .unwrap_or_else(|| user_id.localpart().to_owned());
-            match self
-                .store
-                .create_user(NewUser {
-                    user_id,
-                    password_hash: password_hash.clone(),
-                    display_name: Some(display_name),
-                    is_admin: reg.is_admin,
-                    is_guest: reg.is_guest,
-                    appservice_id: reg.appservice_id.clone(),
-                })
-                .await
-            {
-                Ok(user) => return Ok(user),
+            let new_user = NewUser {
+                user_id,
+                password_hash: password_hash.clone(),
+                display_name: Some(display_name),
+                is_admin: reg.is_admin,
+                is_guest: reg.is_guest,
+                appservice_id: reg.appservice_id.clone(),
+            };
+            let created = match invitation_digest {
+                Some(digest) => {
+                    self.store
+                        .create_user_with_invitation(new_user, digest)
+                        .await
+                }
+                None => self.store.create_user(new_user).await.map(Some),
+            };
+            match created {
+                Ok(Some(user)) => return Ok(user),
+                Ok(None) => return Err(Error::forbidden(INVALID_REGISTRATION_INVITATION)),
                 Err(asaroton_store::Error::AlreadyExists(_)) if requested_id.is_none() => {}
                 Err(asaroton_store::Error::AlreadyExists(_)) => return Err(Error::user_in_use()),
                 Err(e) => return Err(e.into()),

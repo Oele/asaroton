@@ -1151,6 +1151,150 @@ mod account_email {
     }
 }
 
+mod registration_invitations {
+    use super::*;
+    use asaroton_core::ruma::UserId;
+
+    const DIGEST: &str = "3623a2254730d868eee7c91dede1e31415da3decfcf3c59ed7f209d0d5c44ed4";
+
+    fn account(id: &UserId) -> NewUser {
+        NewUser {
+            user_id: id.to_owned(),
+            password_hash: Some("new-hash".into()),
+            display_name: Some(id.localpart().to_owned()),
+            is_admin: false,
+            is_guest: false,
+            appservice_id: None,
+        }
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn lifetime_is_positive_and_measured_from_the_database_clock(pool: PgPool) {
+        let store = PostgresStore::from_pool(pool.clone());
+        for lifetime_ms in [0, -1, i64::MAX] {
+            assert!(matches!(
+                store
+                    .issue_registration_invitation(DIGEST, lifetime_ms)
+                    .await,
+                Err(asaroton_store::Error::Refused(_))
+            ));
+        }
+        let db_now = || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint",
+            )
+            .fetch_one(&pool)
+        };
+        let before = db_now().await.unwrap();
+        store
+            .issue_registration_invitation(DIGEST, 60_000)
+            .await
+            .unwrap();
+        let after = db_now().await.unwrap();
+        let expiry: i64 =
+            sqlx::query_scalar("SELECT expires_ts FROM registration_invitations WHERE digest = $1")
+                .bind(DIGEST)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!((before + 60_000..=after + 60_000).contains(&expiry));
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn username_conflict_preserves_the_invitation_for_a_successful_retry(pool: PgPool) {
+        let store = PostgresStore::from_pool(pool);
+        let alice = user_id!("@alice:example.org");
+        let bob = user_id!("@bob:example.org");
+        let carol = user_id!("@carol:example.org");
+        store.create_user(account(alice)).await.unwrap();
+        store
+            .issue_registration_invitation(DIGEST, 300_000)
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .create_user_with_invitation(account(alice), DIGEST)
+                .await,
+            Err(asaroton_store::Error::AlreadyExists("user"))
+        ));
+        assert!(store.registration_invitation_valid(DIGEST).await.unwrap());
+
+        let created = store
+            .create_user_with_invitation(account(bob), DIGEST)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(created.user_id, bob);
+        assert_eq!(store.get_user(bob).await.unwrap(), Some(created));
+        assert_eq!(
+            store.get_password_hash(bob).await.unwrap().as_deref(),
+            Some("new-hash")
+        );
+        assert!(!store.registration_invitation_valid(DIGEST).await.unwrap());
+        assert!(
+            store
+                .create_user_with_invitation(account(carol), DIGEST)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!store.user_exists(carol).await.unwrap());
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn unknown_and_expired_invitations_leave_no_account(pool: PgPool) {
+        let store = PostgresStore::from_pool(pool.clone());
+        let alice = user_id!("@alice:example.org");
+        assert!(!store.registration_invitation_valid(DIGEST).await.unwrap());
+        assert!(
+            store
+                .create_user_with_invitation(account(alice), DIGEST)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        store
+            .issue_registration_invitation(DIGEST, 300_000)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE registration_invitations SET expires_ts = 0 WHERE digest = $1")
+            .bind(DIGEST)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!store.registration_invitation_valid(DIGEST).await.unwrap());
+        assert!(
+            store
+                .create_user_with_invitation(account(alice), DIGEST)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!store.user_exists(alice).await.unwrap());
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn concurrent_registrations_create_only_one_account_per_invitation(pool: PgPool) {
+        let store = PostgresStore::from_pool(pool);
+        store
+            .issue_registration_invitation(DIGEST, 300_000)
+            .await
+            .unwrap();
+        let alice = user_id!("@alice:example.org");
+        let bob = user_id!("@bob:example.org");
+        let (first, second) = tokio::try_join!(
+            store.create_user_with_invitation(account(alice), DIGEST),
+            store.create_user_with_invitation(account(bob), DIGEST),
+        )
+        .unwrap();
+        assert_ne!(first.is_some(), second.is_some());
+        assert_eq!(store.get_user(alice).await.unwrap(), first);
+        assert_eq!(store.get_user(bob).await.unwrap(), second);
+        assert!(!store.registration_invitation_valid(DIGEST).await.unwrap());
+    }
+}
+
 #[sqlx::test(migrations = "./migrations")]
 async fn users_devices_tokens(pool: PgPool) {
     let store = PostgresStore::from_pool(pool);

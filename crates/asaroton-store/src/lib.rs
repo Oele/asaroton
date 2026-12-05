@@ -29,6 +29,18 @@ pub type DynStore = Arc<dyn Store>;
 #[async_trait]
 pub trait UserStore: Send + Sync {
     async fn create_user(&self, user: NewUser) -> Result<User>;
+    /// Store the SHA-256 digest of a single-use invitation for a positive lifetime in
+    /// milliseconds, measured from the database clock.
+    async fn issue_registration_invitation(&self, digest: &str, lifetime_ms: i64) -> Result<()>;
+    /// Check current availability without reserving or spending the invitation.
+    async fn registration_invitation_valid(&self, digest: &str) -> Result<bool>;
+    /// Create an account and spend a live invitation together. An unredeemable invitation
+    /// returns None. A username conflict leaves the invitation available.
+    async fn create_user_with_invitation(
+        &self,
+        user: NewUser,
+        digest: &str,
+    ) -> Result<Option<User>>;
     async fn get_user(&self, user_id: &UserId) -> Result<Option<User>>;
     async fn user_exists(&self, user_id: &UserId) -> Result<bool>;
     async fn count_users(&self) -> Result<i64>;

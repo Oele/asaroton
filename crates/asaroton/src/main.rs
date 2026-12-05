@@ -32,6 +32,12 @@ enum Command {
     Serve,
     /// Run database migrations and exit.
     Migrate,
+    /// Issue a single-use registration invitation and print its token.
+    RegistrationToken {
+        /// How long the invitation is valid, in seconds.
+        #[arg(long, default_value_t = 86_400, value_parser = clap::value_parser!(i64).range(1..))]
+        valid_for_seconds: i64,
+    },
     /// Print the server's signing key ID and public key.
     ShowKey,
     /// Store the plain text of older messages for substring search (see `search.mode`).
@@ -54,7 +60,13 @@ fn main() -> std::process::ExitCode {
             Err(e) => failed_before_logging(&e),
         };
     }
-    server::init_tracing(&config);
+    if matches!(cli.command, Some(Command::RegistrationToken { .. })) {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .init();
+    } else {
+        server::init_tracing(&config);
+    }
     // Before the runtime starts its threads: this changes the environment.
     let from_systemd = if matches!(cli.command, None | Some(Command::Serve)) {
         server::sockets_from_systemd()
@@ -70,6 +82,9 @@ fn main() -> std::process::ExitCode {
                 match cli.command.unwrap_or(Command::Serve) {
                     Command::Serve => server::serve(config, from_systemd).await,
                     Command::Migrate => server::migrate_only(config).await,
+                    Command::RegistrationToken { valid_for_seconds } => {
+                        server::registration_token(config, valid_for_seconds).await
+                    }
                     Command::ShowKey => server::show_key(config).await,
                     Command::SearchBackfill => server::search_backfill(config).await,
                     Command::ImportSynapse(args) => import_synapse::run(config, args).await,

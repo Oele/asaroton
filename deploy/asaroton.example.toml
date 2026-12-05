@@ -66,6 +66,8 @@ bind = "0.0.0.0:8448"
 
 [registration]
 enabled = false
+# Require a single-use invitation issued with the registration-token command.
+# require_token = false
 # Minimum length for newly chosen passwords, in Unicode scalar values.
 # minimum_password_length = 0
 # Synapse-compatible shared-secret registration (/_synapse/admin/v1/register):
@@ -73,7 +75,7 @@ enabled = false
 
 [oauth]
 enabled = false
-# Browser signup also requires open registration without a registration token.
+# Browser signup follows the enabled and require_token settings under [registration].
 # registration = false
 
 [rate_limiting]

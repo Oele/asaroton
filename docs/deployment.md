@@ -126,6 +126,23 @@ full Matrix user ID to the top-level `admins` list and restart Asaroton. An exis
 can also grant the role through the Synapse-compatible API under `/_synapse/admin/`, which
 supports managing users and rooms, deletion, history purge and server notices.
 
+## Registration by invitation
+
+For local Matrix accounts, set `enabled = true` and `require_token = true` in
+`[registration]`. A local operator can issue a single-use invitation after the
+database has reached migration 0034. For a code that expires in one hour, run
+
+```sh
+asaroton -c /etc/asaroton/asaroton.toml registration-token --valid-for-seconds 3600
+```
+
+By default a code lasts 24 hours. Give the printed code privately to the person
+creating the account. The database stores its digest and expiration time. The
+classic Matrix registration form accepts the code, as does browser registration
+when enabled under `[oauth]`. Both use the same invitations. If the requested
+username is already taken, the person can choose another name and use the same code.
+A successful registration consumes the code.
+
 ## Authentication service
 
 With `[mas] enabled = true` asaroton validates access tokens through Matrix Authentication
@@ -309,8 +326,8 @@ whether to erase their content. Deactivation signs out their devices. With erasu
 who join a room afterwards see the user's earlier events redacted.
 
 To let people create accounts on the OAuth sign-in page, set `registration = true` in
-`[oauth]` and `enabled = true` in `[registration]`. Browser signup is off by default
-and stays closed when `registration.require_token = true`. Browser signup creates
+`[oauth]` and `enabled = true` in `[registration]`. Browser signup is off by default.
+With `registration.require_token = true`, the form asks for an invitation. It creates
 ordinary local accounts. Each application service keeps its sender ID and the usernames
 in its exclusive namespaces.
 

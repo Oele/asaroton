@@ -6,7 +6,7 @@ use anyhow::Context;
 use asaroton_api::App;
 use asaroton_federation::{Federation, FederationConfig, hooks::Hooks};
 use asaroton_service::{Services, config::LegacyMedia};
-use asaroton_store::{EventStore, MediaStore, PostgresStore, Store};
+use asaroton_store::{EventStore, MediaStore, PostgresStore, Store, UserStore};
 use tracing_subscriber::{EnvFilter, Layer as _, layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::config::Config;
@@ -405,6 +405,24 @@ pub async fn migrate_only(config: Config) -> anyhow::Result<()> {
     connect_store(&config).await?;
     tracing::info!("migrations applied");
     Ok(())
+}
+
+pub async fn registration_token(config: Config, valid_for_seconds: i64) -> anyhow::Result<()> {
+    use std::io::Write as _;
+
+    let lifetime_ms = valid_for_seconds
+        .checked_mul(1000)
+        .context("--valid-for-seconds is too large to express in milliseconds")?;
+    let store = PostgresStore::connect(&config.database_url, 1)
+        .await
+        .context("connecting to PostgreSQL")?;
+    let token = asaroton_auth::generate_token("reg");
+    let digest = asaroton_service::account::registration_invitation_digest(&token);
+    store
+        .issue_registration_invitation(&digest, lifetime_ms)
+        .await
+        .context("storing registration invitation")?;
+    writeln!(std::io::stdout().lock(), "{token}").context("writing registration token to stdout")
 }
 
 pub async fn show_key(config: Config) -> anyhow::Result<()> {

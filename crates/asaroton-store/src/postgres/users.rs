@@ -206,47 +206,123 @@ async fn issue_device_session(
     }
 }
 
+async fn insert_user(conn: &mut PgConnection, user: NewUser) -> Result<User> {
+    let now = now_ts();
+    let res = sqlx::query(
+        "INSERT INTO users (user_id, password_hash, display_name, is_admin, is_guest, appservice_id, created_ts)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(user.user_id.as_str())
+    .bind(&user.password_hash)
+    .bind(&user.display_name)
+    .bind(user.is_admin)
+    .bind(user.is_guest)
+    .bind(&user.appservice_id)
+    .bind(now)
+    .execute(conn)
+    .await;
+    match res {
+        Ok(_) => {}
+        Err(e) => {
+            let err = Error::from(e);
+            return Err(if err.is_unique_violation() {
+                Error::AlreadyExists("user")
+            } else {
+                err
+            });
+        }
+    }
+    Ok(User {
+        user_id: user.user_id,
+        display_name: user.display_name,
+        avatar_url: None,
+        is_admin: user.is_admin,
+        is_guest: user.is_guest,
+        is_deactivated: false,
+        is_locked: false,
+        is_suspended: false,
+        appservice_id: user.appservice_id,
+        created_ts: now,
+        profile_fields: serde_json::Map::new(),
+    })
+}
+
 #[async_trait]
 impl UserStore for PostgresStore {
     async fn create_user(&self, user: NewUser) -> Result<User> {
-        let now = now_ts();
-        let res = sqlx::query(
-            "INSERT INTO users (user_id, password_hash, display_name, is_admin, is_guest, appservice_id, created_ts)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        let mut conn = self.pool.acquire().await?;
+        insert_user(&mut conn, user).await
+    }
+
+    async fn issue_registration_invitation(&self, digest: &str, lifetime_ms: i64) -> Result<()> {
+        let issued = sqlx::query(
+            "WITH issued_at AS (
+                SELECT FLOOR(EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint AS now_ms
+             ), expired AS (
+                DELETE FROM registration_invitations WHERE expires_ts <= (SELECT now_ms FROM issued_at)
+             )
+             INSERT INTO registration_invitations (digest, expires_ts)
+             SELECT $1, now_ms + $2::bigint FROM issued_at
+             WHERE $2::bigint BETWEEN 1 AND 9223372036854775807 - now_ms",
         )
-        .bind(user.user_id.as_str())
-        .bind(&user.password_hash)
-        .bind(&user.display_name)
-        .bind(user.is_admin)
-        .bind(user.is_guest)
-        .bind(&user.appservice_id)
-        .bind(now)
+        .bind(digest)
+        .bind(lifetime_ms)
         .execute(&self.pool)
-        .await;
-        match res {
-            Ok(_) => {}
-            Err(e) => {
-                let err = Error::from(e);
-                return Err(if err.is_unique_violation() {
-                    Error::AlreadyExists("user")
-                } else {
-                    err
-                });
-            }
+        .await?;
+        if issued.rows_affected() == 0 {
+            return Err(Error::Refused(
+                "Invitation lifetime must be positive and fit in a Unix millisecond timestamp."
+                    .into(),
+            ));
         }
-        Ok(User {
-            user_id: user.user_id,
-            display_name: user.display_name,
-            avatar_url: None,
-            is_admin: user.is_admin,
-            is_guest: user.is_guest,
-            is_deactivated: false,
-            is_locked: false,
-            is_suspended: false,
-            appservice_id: user.appservice_id,
-            created_ts: now,
-            profile_fields: serde_json::Map::new(),
-        })
+        Ok(())
+    }
+
+    async fn registration_invitation_valid(&self, digest: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM registration_invitations WHERE digest = $1
+                AND expires_ts > EXTRACT(EPOCH FROM clock_timestamp()) * 1000)",
+        )
+        .bind(digest)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    async fn create_user_with_invitation(
+        &self,
+        user: NewUser,
+        digest: &str,
+    ) -> Result<Option<User>> {
+        let mut tx = self.begin().await?;
+        let valid = sqlx::query_scalar::<_, bool>(
+            "WITH invitation AS MATERIALIZED (
+                SELECT expires_ts FROM registration_invitations WHERE digest = $1 FOR UPDATE
+             )
+             SELECT expires_ts > EXTRACT(EPOCH FROM clock_timestamp()) * 1000 FROM invitation",
+        )
+        .bind(digest)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if valid != Some(true) {
+            return Ok(None);
+        }
+
+        let user = insert_user(&mut tx, user).await?;
+        // Inserting the username can also wait on another transaction. Check the database
+        // clock again while we still hold the invitation lock, rolling back a late insert.
+        let consumed = sqlx::query(
+            "DELETE FROM registration_invitations WHERE digest = $1
+             AND expires_ts > EXTRACT(EPOCH FROM clock_timestamp()) * 1000",
+        )
+        .bind(digest)
+        .execute(&mut *tx)
+        .await?;
+        if consumed.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        tx.commit().await?;
+        Ok(Some(user))
     }
 
     async fn get_user(&self, user_id: &UserId) -> Result<Option<User>> {

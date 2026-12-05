@@ -79,6 +79,15 @@ fn classify(method: &Method, path: &str) -> Option<Class> {
     match *method {
         Method::POST if rest == "login" => Some(Class::Login),
         Method::POST if rest == "register" => Some(Class::Register),
+        Method::GET
+            if matches!(
+                rest,
+                "register/m.login.registration_token/validity"
+                    | "register/org.matrix.msc3231.login.registration_token/validity"
+            ) =>
+        {
+            Some(Class::Register)
+        }
         // A verification mail goes out per request: as scarce as registrations.
         Method::POST if rest.ends_with("/requestToken") => Some(Class::Register),
         Method::PUT
@@ -240,6 +249,12 @@ mod tests {
 
     #[test]
     fn classifies_paths() {
+        for path in [
+            "/_matrix/client/v1/register/m.login.registration_token/validity",
+            "/_matrix/client/unstable/org.matrix.msc3231/register/org.matrix.msc3231.login.registration_token/validity",
+        ] {
+            assert_eq!(classify(&Method::GET, path), Some(Class::Register));
+        }
         assert_eq!(
             classify(&Method::POST, "/_matrix/client/v3/login"),
             Some(Class::Login)

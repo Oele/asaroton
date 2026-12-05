@@ -5,11 +5,12 @@ Run scripts/oauthregistrationtest.py [--keep] with the requirements of scripts/f
 The lab restarts its server for each registration policy and keeps the original accounts.
 """
 import json
+import subprocess
 import tempfile
 import urllib.parse
 from pathlib import Path
 
-from fedlab import check, query, run_lab
+from fedlab import BINARY, check, query, run_lab
 from oauthtest import Browser
 
 API = "/_matrix/client/v3"
@@ -38,11 +39,51 @@ def stopped_at_login(issuer, reason):
           and ">Create one</a>" not in page, f"the browser offers sign-in when {reason}")
 
 
-def browser_register(browser, issuer, username, password):
+def browser_register(browser, issuer, username, password, invitation=None):
     status, url, page = browser.open(issuer + "register")
     assert status == 200 and 'name="password2"' in page, "the browser registration form is missing"
     target, fields = Browser.form_with(page, url, 'name="password2"')
+    if invitation is not None:
+        assert 'name="registration_token"' in page, "the browser registration form is missing its invitation field"
+        fields["registration_token"] = invitation
     return browser.open(target, {**fields, "username": username, "password": password, "password2": password})
+
+
+def issue_invitation(hs):
+    result = subprocess.run([BINARY, "-c", Path(hs.work) / "asaroton.toml", "registration-token",
+                             "--valid-for-seconds", "3600"], capture_output=True, text=True, timeout=30)
+    lines = result.stdout.splitlines()
+    assert result.returncode == 0 and len(lines) == 1 and len(lines[0].split()) == 1, "lab invitation issuance failed"
+    return lines[0].strip()
+
+
+def valid(hs, invitation):
+    query_string = urllib.parse.urlencode({"token": invitation})
+    status, result = hs.req("GET", "/_matrix/client/v1/register/m.login.registration_token/validity?" + query_string)
+    assert status == 200 and isinstance(result.get("valid"), bool), "invitation validity check failed"
+    return result["valid"]
+
+
+def use_invitations(hs, issuer):
+    web_token, matrix_token = issue_invitation(hs), issue_invitation(hs)
+    check(web_token != matrix_token and valid(hs, web_token) and valid(hs, matrix_token),
+          "the local operator can issue two distinct, valid invitations")
+    status, url, page = browser_register(Browser(), issuer, "webinvite", PASSWORD, web_token)
+    check(status == 200 and url.startswith(issuer + "account") and f"@webinvite:{hs.name}" in page,
+          "the browser invitation creates the regular account and signs it in")
+    check(not valid(hs, web_token) and valid(hs, matrix_token),
+          "browser registration consumes only its own invitation")
+
+    body = {"username": "tokenuser", "password": PASSWORD}
+    status, challenge = hs.req("POST", API + "/register", body)
+    assert status == 401 and challenge.get("session"), "expected a classic registration challenge"
+    check(any("m.login.registration_token" in flow["stages"] for flow in challenge.get("flows", [])),
+          "classic registration offers the invitation stage")
+    body["auth"] = {"type": "m.login.registration_token", "session": challenge["session"], "token": matrix_token}
+    status, result = hs.req("POST", API + "/register", body)
+    check(status == 200 and result.get("user_id") == f"@tokenuser:{hs.name}" and result.get("access_token"),
+          "the separate invitation completes classic registration")
+    check(not valid(hs, matrix_token), "classic registration consumes its invitation")
 
 
 def run(hs, peers):
@@ -62,10 +103,7 @@ def run(hs, peers):
 
     hs.stop()
     hs.start(registration="enabled = true\nrequire_token = true")
-    stopped_at_login(issuer, "homeserver registration requires a token")
-    status, result = hs.req("POST", API + "/register", {"username": "tokenuser", "password": PASSWORD})
-    check(status == 401 and any("m.login.registration_token" in flow["stages"] for flow in result.get("flows", [])),
-          "the classic endpoint offers registration-token authentication")
+    use_invitations(hs, issuer)
 
     hs.stop()
     hs.start(registration="enabled = true\nminimum_password_length = 6")

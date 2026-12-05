@@ -16,12 +16,16 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use asaroton_service::{Services, account::Registration};
+use asaroton_service::{
+    Services,
+    account::{INVALID_REGISTRATION_INVITATION, Registration, registration_invitation_digest},
+};
 use asaroton_store::{DynStore, now_ts};
 use async_trait::async_trait;
 use lithostroton::{
     AccountDeactivation, AccountEmail, Availability, Device, Embedded, Host, HostError, NewSession,
-    NewUser, Session, Store, StoreError, TokenKind, TokenStatus, Tokens, User,
+    NewUser, RegistrationEvidence, Session, Store, StoreError, TokenKind, TokenStatus, Tokens,
+    User,
 };
 use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
 
@@ -43,11 +47,9 @@ pub async fn start(services: &Arc<Services>, config: &Config) -> anyhow::Result<
     let mut oauth = lithostroton::Config::new(issuer, config.server_name.clone());
     oauth.secret_key = Some(secret_key(&services.store).await?);
     oauth.device_authorization = config.oauth.device_authorization;
-    // The browser host currently creates accounts without invitation evidence.
-    let registration = config.oauth.registration
-        && config.registration.enabled
-        && !config.registration.require_token;
+    let registration = config.oauth.registration && config.registration.enabled;
     oauth.registration = registration;
+    oauth.registration_policy.require_token = registration && config.registration.require_token;
     oauth.registration_policy.minimum_password_length = config.registration.minimum_password_length;
     // A lab without asaroton's rate limits goes without lithostroton's as well (its password
     // limits included): never in production.
@@ -313,19 +315,43 @@ impl Host for AsarotonHost {
     }
 
     async fn create_user(&self, new: NewUser) -> Result<User, HostError> {
+        self.register_user(new, RegistrationEvidence::default())
+            .await
+    }
+
+    fn supports_registration_evidence(&self) -> bool {
+        self.registration && self.services.config.registration_requires_token
+    }
+
+    async fn register_user(
+        &self,
+        new: NewUser,
+        evidence: RegistrationEvidence<'_>,
+    ) -> Result<User, HostError> {
+        if evidence.terms.is_some() || evidence.verified_email.is_some() {
+            return Err(HostError::Unsupported);
+        }
         let id = self.registration_user_id(&new.localpart)?;
         self.services
             .validate_registration_password(&new.password)
             .map_err(host_error)?;
-        let user = self
-            .services
-            .register(Registration {
-                localpart: Some(id.localpart().to_owned()),
-                password: Some(new.password),
-                ..Registration::default()
-            })
-            .await
-            .map_err(host_error)?;
+        let reg = Registration {
+            localpart: Some(id.localpart().to_owned()),
+            password: Some(new.password),
+            ..Registration::default()
+        };
+        let user = match (
+            self.services.config.registration_requires_token,
+            evidence.token,
+        ) {
+            (false, None) => self.services.register(reg).await,
+            (true, Some(token)) if !token.is_empty() && token.len() <= 1024 => {
+                let digest = registration_invitation_digest(token);
+                self.services.register_with_invitation(reg, &digest).await
+            }
+            _ => return Err(HostError::Refused(INVALID_REGISTRATION_INVITATION.into())),
+        }
+        .map_err(host_error)?;
         Ok(User {
             user_id: user.user_id.to_string(),
             display_name: user.display_name,

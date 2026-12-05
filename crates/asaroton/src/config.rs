@@ -975,7 +975,7 @@ fn default_notices_name() -> String {
 #[serde(deny_unknown_fields, default)]
 pub struct OauthConfig {
     pub enabled: bool,
-    /// Allow browser signup when public registration is open and requires no token.
+    /// Allow browser signup under the configured public registration policy.
     pub registration: bool,
     /// Where the authorization server's pages and endpoints live, below the public URL.
     pub path: String,

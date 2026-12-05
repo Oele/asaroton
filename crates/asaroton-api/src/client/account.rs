@@ -3,14 +3,17 @@
 use std::time::Duration;
 
 use asaroton_auth::{Sender, StageResult, UiaOutcome};
-use asaroton_service::{Services, account::Registration};
+use asaroton_service::{
+    Services,
+    account::{INVALID_REGISTRATION_INVITATION, Registration, registration_invitation_digest},
+};
 use ruma::api::error::ErrorKind;
 use ruma::{
     MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, UInt,
     api::client::{
         account::{
-            add_3pid, change_password, deactivate, delete_3pid, get_3pids,
-            get_username_availability,
+            add_3pid, change_password, check_registration_token_validity, deactivate, delete_3pid,
+            get_3pids, get_username_availability,
             register::{self, RegistrationKind},
             request_3pid_management_token_via_email, unbind_3pid, whoami,
         },
@@ -111,10 +114,6 @@ pub(super) async fn check_stage(
                 },
             }
         }
-        (AuthType::RegistrationToken, AuthData::RegistrationToken(_)) => StageResult::Failed {
-            kind: ErrorKind::Forbidden,
-            message: "Registration tokens are not enabled.".into(),
-        },
         _ => StageResult::Failed {
             kind: ErrorKind::Unrecognized,
             message: "Unsupported authentication stage.".into(),
@@ -196,19 +195,34 @@ pub async fn register(
         ));
     }
 
-    let flows = if services.config.registration_requires_token {
-        vec![AuthFlow::new(vec![AuthType::RegistrationToken])]
+    let required = if services.config.registration_requires_token {
+        AuthType::RegistrationToken
     } else {
-        vec![AuthFlow::new(vec![AuthType::Dummy])]
+        AuthType::Dummy
+    };
+    let invitation = match &body.auth {
+        Some(AuthData::RegistrationToken(data)) if required == AuthType::RegistrationToken => {
+            valid_invitation_digest(&services, &data.token).await?
+        }
+        _ => None,
     };
     let outcome = services
         .uia
         .step(
-            flows,
+            vec![AuthFlow::new(vec![required.clone()])],
             body.auth.as_ref(),
             None,
             None,
-            async |stage, data, user| check_stage(&services, stage, data, user).await,
+            async |stage, _, _| {
+                if stage == required && (stage == AuthType::Dummy || invitation.is_some()) {
+                    StageResult::Passed { user_id: None }
+                } else {
+                    StageResult::Failed {
+                        kind: ErrorKind::Forbidden,
+                        message: "Registration authentication failed.".into(),
+                    }
+                }
+            },
         )
         .await;
     match outcome {
@@ -223,16 +237,19 @@ pub async fn register(
         return Err(Error::missing_param("Missing password."));
     };
     services.validate_registration_password(&password)?;
-    let user = services
-        .register(Registration {
-            localpart: body.username.clone(),
-            password: Some(password),
-            display_name: None,
-            is_guest: false,
-            is_admin: false,
-            appservice_id: None,
-        })
-        .await?;
+    let registration = Registration {
+        localpart: body.username.clone(),
+        password: Some(password),
+        ..Registration::default()
+    };
+    let user = if services.config.registration_requires_token {
+        let digest = invitation.ok_or_else(|| Error::forbidden(INVALID_REGISTRATION_INVITATION))?;
+        services
+            .register_with_invitation(registration, &digest)
+            .await?
+    } else {
+        services.register(registration).await?
+    };
     finish_registration(&services, user.user_id, &body).await
 }
 
@@ -260,6 +277,35 @@ async fn finish_registration(
         .expires_in_ms
         .map(|ms| Duration::from_millis(ms.unsigned_abs()));
     Ok(resp)
+}
+
+/// A point-in-time check. Account creation rechecks and consumes the invitation in one transaction.
+async fn valid_invitation_digest(services: &Services, token: &str) -> Result<Option<String>> {
+    if token.is_empty() || token.len() > 64 {
+        return Ok(None);
+    }
+    let digest = registration_invitation_digest(token);
+    Ok(services
+        .store
+        .registration_invitation_valid(&digest)
+        .await?
+        .then_some(digest))
+}
+
+pub async fn registration_token_validity(
+    services: AppState,
+    req: Ruma<check_registration_token_validity::v1::Request>,
+) -> Result<check_registration_token_validity::v1::Response> {
+    if !services.config.registration_enabled || services.mas.is_some() {
+        return Err(Error::forbidden(
+            "Registration is not enabled on this homeserver.",
+        ));
+    }
+    let valid = services.config.registration_requires_token
+        && valid_invitation_digest(&services, &req.body.token)
+            .await?
+            .is_some();
+    Ok(check_registration_token_validity::v1::Response::new(valid))
 }
 
 pub async fn available(
