@@ -22,6 +22,7 @@ use std::{
 
 use anyhow::Context;
 use asaroton_core::Pdu;
+use futures::StreamExt;
 use ruma::{OwnedEventId, OwnedRoomId, RoomVersionId};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row, postgres::PgPoolOptions};
@@ -30,6 +31,8 @@ use crate::config::Config;
 
 #[cfg(test)]
 mod media_tests;
+#[cfg(test)]
+mod profile_tests;
 mod push_rules;
 
 #[derive(Debug, clap::Args)]
@@ -173,15 +176,19 @@ impl Importer {
     }
 
     async fn users(&self) -> anyhow::Result<()> {
-        let rows = sqlx::query(
+        // Reading the row as JSON also works on older schemas without profiles.fields.
+        // Transfer the object as PostgreSQL text to retain exact JSON numbers.
+        let mut chunks = sqlx::query(
             "SELECT u.name, u.password_hash, u.creation_ts, u.admin, u.is_guest, u.appservice_id,
-                    u.deactivated, p.displayname, p.avatar_url
+                    u.deactivated, p.displayname, p.avatar_url,
+                    CASE WHEN u.deactivated = 0 AND jsonb_typeof(to_jsonb(p)->'fields') = 'object'
+                         THEN (to_jsonb(p)->'fields')::text ELSE '{}' END AS profile_fields
                FROM users u LEFT JOIN profiles p ON p.full_user_id = u.name",
         )
-        .fetch_all(&self.src)
-        .await?;
+        .fetch(&self.src)
+        .chunks(1000);
         let mut n = 0usize;
-        for chunk in rows.chunks(1000) {
+        while let Some(chunk) = chunks.next().await {
             let (
                 mut ids,
                 mut hashes,
@@ -192,7 +199,9 @@ impl Importer {
                 mut deact,
                 mut names,
                 mut avatars,
+                mut profile_fields,
             ) = (
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
@@ -204,6 +213,7 @@ impl Importer {
                 Vec::new(),
             );
             for r in chunk {
+                let r = r?;
                 let deactivated = r.get::<i16, _>("deactivated") != 0;
                 ids.push(r.get::<String, _>("name"));
                 // Deactivated accounts keep no credentials.
@@ -227,14 +237,16 @@ impl Importer {
                 } else {
                     r.get::<Option<String>, _>("avatar_url")
                 });
+                profile_fields.push(r.get::<String, _>("profile_fields"));
             }
             n += sqlx::query(
-                "INSERT INTO users (user_id, password_hash, display_name, avatar_url, is_admin, is_guest, is_deactivated, appservice_id, created_ts)
-                 SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::bool[], $6::bool[], $7::bool[], $8::text[], $9::bigint[])
+                "INSERT INTO users (user_id, password_hash, display_name, avatar_url, is_admin, is_guest, is_deactivated, appservice_id, created_ts, profile_fields)
+                 SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::bool[], $6::bool[], $7::bool[], $8::text[], $9::bigint[], $10::text[]::jsonb[])
                  ON CONFLICT (user_id) DO UPDATE SET password_hash = EXCLUDED.password_hash, display_name = EXCLUDED.display_name,
-                    avatar_url = EXCLUDED.avatar_url, is_admin = EXCLUDED.is_admin, is_deactivated = EXCLUDED.is_deactivated",
+                    avatar_url = EXCLUDED.avatar_url, is_admin = EXCLUDED.is_admin, is_deactivated = EXCLUDED.is_deactivated,
+                    profile_fields = EXCLUDED.profile_fields",
             )
-            .bind(&ids).bind(&hashes).bind(&names).bind(&avatars).bind(&admins).bind(&guests).bind(&deact).bind(&appservices).bind(&created)
+            .bind(&ids).bind(&hashes).bind(&names).bind(&avatars).bind(&admins).bind(&guests).bind(&deact).bind(&appservices).bind(&created).bind(&profile_fields)
             .execute(&self.dst)
             .await?
             .rows_affected() as usize;

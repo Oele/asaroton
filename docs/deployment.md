@@ -82,7 +82,8 @@ client traffic, federation and outbound push traffic isolated during the rehears
 The importer selects rooms with a membership record for an active local user and skips
 rooms still listed in Synapse's `partial_state_rooms`. Let Synapse finish joining any
 such rooms you need before taking the final copy. Deactivated accounts retain their
-IDs. The importer copies sessions, keys and local uploads for active users. Clients
+IDs. For active users the importer copies the display name, avatar and any custom
+profile fields, including `m.tz`. It also copies sessions, keys and local uploads. Clients
 can finish a pending upload at its original MXC URI within Asaroton's 24-hour
 window, measured from the time the client reserved the ID on Synapse. The
 comparison script checks each active user's counts of pending and completed uploads.
