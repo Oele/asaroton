@@ -34,6 +34,8 @@ mod media_tests;
 #[cfg(test)]
 mod profile_tests;
 mod push_rules;
+#[cfg(test)]
+mod state_tests;
 
 #[derive(Debug, clap::Args)]
 pub struct ImportArgs {
@@ -927,29 +929,29 @@ impl Importer {
             n += sqlx::query("INSERT INTO state_groups (id, room_id, prev_group) SELECT * FROM UNNEST($1::bigint[], $2::text[], $3::bigint[]) ON CONFLICT DO NOTHING")
                 .bind(&ids).bind(&rooms).bind(&prevs).execute(&self.dst).await?.rows_affected() as usize;
         }
-        let mut after = i64::MIN;
+        // A single state group can span several destination batches. Stream the
+        // selected rows once so no partial group has to be reread at the boundary.
+        let mut chunks = sqlx::query_as::<_, (i64, String, String, String)>(
+            "SELECT state_group, type, state_key, event_id FROM state_groups_state WHERE room_id = ANY($1)",
+        )
+        .bind(&self.rooms)
+        .fetch(&self.src)
+        .chunks(20_000);
         let mut rows_n = 0usize;
-        loop {
-            let rows = sqlx::query("SELECT state_group, type, state_key, event_id FROM state_groups_state WHERE room_id = ANY($1) AND state_group > $2 ORDER BY state_group LIMIT 20000")
-                .bind(&self.rooms).bind(after).fetch_all(&self.src).await?;
-            if rows.is_empty() {
-                break;
+        while let Some(chunk) = chunks.next().await {
+            let mut groups = Vec::with_capacity(chunk.len());
+            let mut types = Vec::with_capacity(chunk.len());
+            let mut keys = Vec::with_capacity(chunk.len());
+            let mut events = Vec::with_capacity(chunk.len());
+            for row in chunk {
+                let (group, event_type, state_key, event_id) = row?;
+                groups.push(group);
+                types.push(event_type);
+                keys.push(state_key);
+                events.push(event_id);
             }
-            // Keep every row of the last group in the batch together with its group.
-            let last: i64 = rows.last().map(|r| r.get("state_group")).unwrap_or(after);
-            let mut rows: Vec<_> = rows;
-            if rows.len() == 20000 {
-                rows.retain(|r| r.get::<i64, _>("state_group") < last);
-                after = last - 1;
-            } else {
-                after = last;
-            }
-            let g: Vec<i64> = rows.iter().map(|r| r.get("state_group")).collect();
-            let t: Vec<String> = rows.iter().map(|r| r.get("type")).collect();
-            let k: Vec<String> = rows.iter().map(|r| r.get("state_key")).collect();
-            let e: Vec<String> = rows.iter().map(|r| r.get("event_id")).collect();
             rows_n += sqlx::query("INSERT INTO state_groups_state (state_group, event_type, state_key, event_id) SELECT * FROM UNNEST($1::bigint[], $2::text[], $3::text[], $4::text[]) ON CONFLICT DO NOTHING")
-                .bind(&g).bind(&t).bind(&k).bind(&e).execute(&self.dst).await?.rows_affected() as usize;
+                .bind(&groups).bind(&types).bind(&keys).bind(&events).execute(&self.dst).await?.rows_affected() as usize;
         }
         let max: Option<i64> = sqlx::query("SELECT max(id) FROM state_groups")
             .fetch_one(&self.dst)
