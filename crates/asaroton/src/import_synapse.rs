@@ -503,12 +503,12 @@ impl Importer {
                 .put_account_data(&user, &room, "m.tag", json!({ "tags": map }))
                 .await?;
         }
-        let rows = sqlx::query("SELECT user_id, filter_id, convert_from(filter_json, 'UTF8') AS filter_json FROM user_filters WHERE full_user_id = ANY($1)")
+        let rows = sqlx::query("SELECT full_user_id, filter_id, convert_from(filter_json, 'UTF8') AS filter_json FROM user_filters WHERE full_user_id = ANY($1)")
             .bind(&self.active_users).fetch_all(&self.src).await?;
         let mut nf = 0usize;
         for r in &rows {
             nf += sqlx::query("INSERT INTO filters (user_id, filter_id, filter_json) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING")
-                .bind(r.get::<String, _>("user_id")).bind(r.get::<i64, _>("filter_id")).bind(to_jsonb(&r.get::<String, _>("filter_json")))
+                .bind(r.get::<String, _>("full_user_id")).bind(r.get::<i64, _>("filter_id")).bind(to_jsonb(&r.get::<String, _>("filter_json")))
                 .execute(&self.dst).await?.rows_affected() as usize;
         }
         println!("account data: {n}, filters: {nf}");

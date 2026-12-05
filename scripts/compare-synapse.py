@@ -89,6 +89,11 @@ compare("backup keys per active user",
 compare("global account data per active user",
         f"SELECT user_id, count(*) FROM account_data WHERE user_id = ANY({users_arr}) GROUP BY 1",
         f"SELECT user_id, count(*) FROM account_data WHERE user_id = ANY({users_arr}) AND room_id = '' GROUP BY 1")
+compare("saved filter IDs per active user",
+        f"""SELECT full_user_id, array_agg(filter_id ORDER BY filter_id) FROM user_filters
+            WHERE full_user_id = ANY({users_arr}) GROUP BY full_user_id""",
+        f"""SELECT user_id, array_agg(filter_id ORDER BY filter_id) FROM filters
+            WHERE user_id = ANY({users_arr}) GROUP BY user_id""")
 compare("media per active user",
         f"SELECT user_id, count(*) FROM local_media_repository WHERE user_id = ANY({users_arr}) GROUP BY 1",
         f"SELECT user_id, count(*) FROM media WHERE user_id = ANY({users_arr}) GROUP BY 1")

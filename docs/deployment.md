@@ -58,8 +58,9 @@ client traffic, federation and outbound push traffic isolated during the rehears
 
    Look for `import finished` and review any skipped events and missing media files in
    the import output. The comparison checks deactivation, administrator privileges and
-   guest status for each Matrix user ID. For each selected room it checks the room version
-   and whether the room is listed in the public directory. Each local alias for a selected
+   guest status for each Matrix user ID. It also checks that each active account retains
+   the same saved filter IDs. For each selected room it checks the room version and
+   whether the room is listed in the public directory. Each local alias for a selected
    room must point to the same room after the import. The script also checks record counts,
    latest stream positions and forward extremities. It prints `OK` when all comparisons
    agree. Investigate any differences before proceeding.
