@@ -20,13 +20,13 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && rust_docs="$(rustc --print sysroot)/share/doc/rust" \
     && mkdir -p /licenses/rust-std \
     && cp -R "$rust_docs/COPYRIGHT-library.html" "$rust_docs/licenses" /licenses/rust-std/ \
+    && install -m 0644 LICENSE NOTICE /licenses/ \
     && chmod -R a+rX /licenses \
     && rm /tmp/build.jsonl
 
 FROM gcr.io/distroless/cc-debian12:nonroot
 COPY --from=builder /asaroton /usr/local/bin/asaroton
 # Keep Asaroton's licence with the binary and the dependency notices from this build.
-COPY --chmod=0644 LICENSE NOTICE /usr/share/doc/asaroton/
 COPY --from=builder /licenses/ /usr/share/doc/asaroton/
 # Mount the configuration and media here. PostgreSQL holds the server signing key.
 VOLUME ["/data"]

@@ -329,7 +329,9 @@ proxy in front would make that address the second proxy's.
 
 - If Asaroton and the proxy run directly on the same host, set `listeners.client.bind`
   to `"127.0.0.1:8008"`. Set `listeners.federation.enabled = false` when federation
-  also uses the proxied client listener on port 443.
+  also uses the proxied client listener on port 443. Keep the `bind` entry in
+  `[listeners.federation]`. The configuration requires an address even when that
+  listener is disabled.
 - If the proxy runs on the host and Asaroton uses the supplied Compose file, **replace**
   the two entries under the Asaroton service's `ports` with `"127.0.0.1:8008:8008"`.
   Point the proxy at `http://127.0.0.1:8008`. Keep the listener bound to
