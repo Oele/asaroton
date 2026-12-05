@@ -292,8 +292,9 @@ authorization grant and the rendezvous (under `/_matrix/client`) that signing in
 and account pages (sessions, password, cross-signing reset) at `oauth.path` + `/account/`. The tokens it hands out are
 asaroton's own; password login keeps working beside it. Its state (registered clients,
 sign-ins in progress) is in the `lithostroton_store` table. Behind a reverse proxy, route
-`oauth.path` to the client listener as well, and set `rate_limiting.trust_x_forwarded_for` so
-that its rate limits see the client's address. It cannot be combined with `[mas]`.
+`oauth.path` to the client listener as well, and follow the [reverse proxy
+setup](#behind-a-reverse-proxy-on-port-443) for client-address rate limits.
+The built-in OAuth server cannot be combined with `[mas]`.
 With `rate_limiting.enabled = false` (labs only) its own rate limits are off as well.
 
 ## Email addresses on accounts
@@ -318,10 +319,28 @@ of port 8448 (the federation listener can then be disabled). Proxy `/_matrix`, `
 `/.well-known/matrix` to the client listener with `nocanon` and `AllowEncodedSlashes NoDecode`
 (Apache) or the equivalent, keep the proxy timeout above the longest `/sync` long-poll, let
 WebSocket upgrades through on `/_matrix` if calls are enabled (Apache: `upgrade=websocket` on the
-`ProxyPass`; nginx: `proxy_http_version 1.1` and the `Upgrade`/`Connection` headers), and set
-`rate_limiting.trust_x_forwarded_for = true`. asaroton then takes the client's address from the
-last entry of `X-Forwarded-For`, the one the proxy added (nginx `$remote_addr` or
-`$proxy_add_x_forwarded_for`, Apache's mod_proxy), so put no second proxy in front of it.
+`ProxyPass`; nginx: `proxy_http_version 1.1` and the `Upgrade`/`Connection` headers).
+
+Before enabling `rate_limiting.trust_x_forwarded_for`, make the proxy the only public route
+to **both** Matrix listeners. Asaroton uses the last address in `X-Forwarded-For` for rate
+limits and, if enabled, request logging. Configure the internet-facing proxy to set or
+append its peer's address (nginx `$remote_addr` or `$proxy_add_x_forwarded_for`). A second
+proxy in front would make that address the second proxy's.
+
+- If Asaroton and the proxy run directly on the same host, set `listeners.client.bind`
+  to `"127.0.0.1:8008"`. Set `listeners.federation.enabled = false` when federation
+  also uses the proxied client listener on port 443.
+- If the proxy runs on the host and Asaroton uses the supplied Compose file, **replace**
+  the two entries under the Asaroton service's `ports` with `"127.0.0.1:8008:8008"`.
+  Point the proxy at `http://127.0.0.1:8008`. Keep the listener bound to
+  `0.0.0.0:8008` inside the container.
+- If the proxy is another Compose service, place it on a private Docker network with
+  Asaroton and only trusted services. Remove the Asaroton service's `ports` section and
+  point the proxy at `http://asaroton:8008` on that network.
+
+For a remote proxy, restrict access to each backend listener to that proxy's address
+in the firewall. Once the network restrictions are in effect, set
+`rate_limiting.trust_x_forwarded_for = true` and restart Asaroton.
 
 ## Without a reverse proxy
 

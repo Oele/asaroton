@@ -1,15 +1,19 @@
 # Performance notes
 
-Measured on a 16-core desktop with PostgreSQL 18 on the same machine, release build,
-`scripts/loadtest.py` (threads issue sends and incremental syncs back to back, so the server is
-saturated). The database had grown through many earlier runs, so the numbers are a floor.
+## Load test, October 2026
+
+These runs used a release build on a 16-core desktop with PostgreSQL 18 on the same machine.
+Client threads issued sends and incremental syncs back to back against a database populated
+by earlier runs. The benchmark at the time counted all attempts, including failed responses,
+in its throughput and latency figures. The published figures omit error counts. The [current benchmark](../scripts/loadtest.py) reports successes and errors
+separately and computes latency for successful requests.
 
 | Scenario (100 users, 10 shared rooms, 48 client threads) | 2026-10-25 | 2026-10-26 |
 |---|---|---|
-| Sends | 177 msg/s; p50 67 ms, p95 140 ms | 338 msg/s; p50 26 ms, p95 62 ms |
+| Sends | 177 attempts/s, p50 67 ms, p95 140 ms | 338 attempts/s, p50 26 ms, p95 62 ms |
 | Incremental sync under that load | p50 544 ms, p95 724 ms | p50 349 ms, p95 429 ms |
 | Initial sync under that load | p50 914 ms | p50 645 ms |
-| Joins | 990 in 1.5 s | 990 in 1.2 s |
+| Joins | 990 attempts in 1.5 s | 990 attempts in 1.2 s |
 
 Quiet server, user in ten rooms: an incremental sync with one new event takes 8 ms, an idle one
 3.5 ms.
@@ -85,14 +89,15 @@ array of text IDs and `SELECT 'x' FROM unnest($1) LIMIT 1`: 500 IDs take 41 ms, 
 483-495 ms) and 12-17 ms with the state cached (before: 121-126 ms). Any query with large
 parameters pays this wait over TCP, not only this one.
 
-Since tracker #129 the chains are the spec's (the event being processed, not stored yet, has
-its auth events' chains in its own) and room version 12 adds the conflicted state subgraph,
-worked out in memory from the events loaded for resolution. The same measurement afterwards,
-on a machine with a load of 20-30: still 33 events loaded with an empty cache and 13 with the
-state cached, 59 ms and 16 ms (full chains: 612 ms and 227 ms). The same room as version 12
-(`BIG_ROOM_VERSION=12`): the same counts, 73 ms and 14 ms.
+After the first measurements, state resolution was updated to include the auth chains of
+the new event’s auth events, even before the new event is stored. Room
+version 12 also includes the conflicted state subgraph, computed from events already in
+memory. Repeating the measurement on a machine with a load average of 20–30 gave 33 events
+loaded in 59 ms with an empty cache and 13 in 16 ms with the state cached. The full-chain
+implementation took 612 ms and 227 ms respectively. With `BIG_ROOM_VERSION=12` the counts
+stayed the same and the timings were 73 ms and 14 ms.
 
-## Next steps
+## Follow-up ideas from the benchmark runs
 
 1. The incremental sync with new events still spends most of its statements per room (timeline,
    receipts, unread counts, state lookups for the summary); a per-room batch for several rooms at

@@ -16,9 +16,8 @@ run with many users or in many rooms of the largest size, and nobody outside its
 operated it yet. Expect rough edges, and read `docs/deployment.md` before trusting it with
 data you cannot lose.
 
-It was written by one person working with an AI coding assistant, Claude, which wrote most
-of the code; the commit history says so commit by commit. What keeps it honest is its tests:
-the unit and store tests, a set of end-to-end tests that run a real server against scripted
+The project began with one developer working with Claude and now also uses Codex. Tests
+include unit and store tests, end-to-end checks that run a real server against scripted
 clients and homeservers, and [Complement](https://github.com/matrix-org/complement), the
 conformance suite that Synapse is tested with. The [Complement results](docs/spec-coverage.md#complement)
 give the tested revisions, the pass and skip counts, and the reasons for the project's exclusions.
@@ -36,8 +35,9 @@ give the tested revisions, the pass and skip counts, and the reasons for the pro
   checks on authorisation and state, backfill, server ACLs, media, space hierarchy.
 - **Application services:** registration files, namespaces, transactions, third-party
   lookups.
-- **Authentication:** its own passwords and tokens, or delegated to Matrix Authentication
-  Service (MSC3861).
+- **Authentication:** local passwords and tokens, an optional [built-in OAuth 2.0
+  server](docs/deployment.md#sign-in-through-oauth-20), or delegation to
+  [Matrix Authentication Service](docs/deployment.md#authentication-service).
 - **Voice and video calls:** MatrixRTC over LiveKit's protocol (MSC4195) with the token service
   built in, and with the media server built in too if you like
   ([musivum](https://github.com/Oele/musivum), a port of LiveKit's SFU to Rust): one process for
@@ -57,7 +57,8 @@ described in [deploy/asaroton.example.toml](deploy/asaroton.example.toml).
 
 To try it from a checkout, use a local PostgreSQL instance with the `pg_trgm` extension
 available. The local example expects a database named `asaroton`, owned by a role named
-`asaroton` with password `asaroton`. Run the following command from the repository root.
+`asaroton` with password `asaroton`. The [development setup](scripts/README.md#checks)
+shows how to create both. From the repository root, run:
 
 ```sh
 cargo run -p asaroton -- --config deploy/asaroton.local.toml serve
@@ -69,14 +70,18 @@ stores local files in `./data/`.
 
 ## Working on it
 
-Rust stable and PostgreSQL 15 or newer are enough for most things; Docker and Go are needed
-for Complement, and the nightly toolchain for fuzzing.
+For the workspace checks on Linux, install Rust with rustfmt and Clippy, `cargo-nextest`,
+Python 3.11 or newer, `flock`, and PostgreSQL 15 or newer with `pg_trgm` available.
+The [development setup](scripts/README.md#checks) includes commands to install the Rust
+tools and create the local PostgreSQL role. CI pins its Rust version in the
+[check workflow](.github/workflows/check.yml).
 
 ```sh
-scripts/check.sh                              # formatting, clippy, all unit and store tests
-scripts/complement.sh -run TestRegistration   # part of the conformance suite
-scripts/droppedrequesttest.py                 # one of the end-to-end tests
+scripts/check.sh
 ```
+
+The [end-to-end tests](scripts/README.md#end-to-end-tests) also need a built server and
+Python dependencies. Complement needs Docker, Go and a Complement checkout.
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) describes how the crates fit together, how an
 event travels through the server and what a request may rely on.
@@ -92,4 +97,8 @@ Please report a vulnerability privately, not in a public issue: see
 
 ## License
 
-Apache License 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Asaroton uses the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for its
+copyright notice. The release container includes the licence texts and notices under
+`/usr/share/doc/asaroton/`. Its `dependencies.json` lists the Cargo packages compiled for
+that build and where to find their files. The Rust standard library's notices are in
+`rust-std/` in the same directory.

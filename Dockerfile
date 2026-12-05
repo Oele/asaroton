@@ -16,15 +16,18 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && sync target/release/asaroton \
     && cp target/release/asaroton /asaroton \
     && cmp target/release/asaroton /asaroton \
-    && python3 scripts/copy-musivum-notices.py /licenses/musivum < /tmp/build.jsonl \
+    && python3 scripts/copy-dependency-notices.py /licenses < /tmp/build.jsonl \
+    && rust_docs="$(rustc --print sysroot)/share/doc/rust" \
+    && mkdir -p /licenses/rust-std \
+    && cp -R "$rust_docs/COPYRIGHT-library.html" "$rust_docs/licenses" /licenses/rust-std/ \
+    && chmod -R a+rX /licenses \
     && rm /tmp/build.jsonl
 
 FROM gcr.io/distroless/cc-debian12:nonroot
 COPY --from=builder /asaroton /usr/local/bin/asaroton
-# The Apache License asks for the licence and the notice to travel with the binary: asaroton's,
-# and musivum's, which is built into it (the SFU in the process).
-COPY LICENSE NOTICE /usr/share/doc/asaroton/
-COPY --from=builder /licenses/musivum/ /usr/share/doc/asaroton/musivum/
+# Keep Asaroton's licence with the binary and the dependency notices from this build.
+COPY --chmod=0644 LICENSE NOTICE /usr/share/doc/asaroton/
+COPY --from=builder /licenses/ /usr/share/doc/asaroton/
 # Mount the configuration and media here. PostgreSQL holds the server signing key.
 VOLUME ["/data"]
 EXPOSE 8008 8448

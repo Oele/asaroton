@@ -9,5 +9,6 @@ logs
 watch
 docs
 scripts
-!scripts/copy-musivum-notices.py
+!scripts/copy-dependency-notices.py
+!scripts/license-sources/
 deploy

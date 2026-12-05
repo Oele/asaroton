@@ -1,0 +1,20 @@
+{
+  "0794b7da2ed15824fbe529427068d6e5fa0c60b1": "ruma",
+  "0a81fd6928ea3b33c8cd484aa4575d50ffb98012": "rust-alloc-no-stdlib",
+  "0d81d1f19339008b89fced2673f1fe21af0f29d3": "ruma",
+  "15e80ec778407db997365bb6faf26ef9353c733b": "ruma",
+  "48ee5989564e0ace82ad71b87736d3d1b2e0e1cd": "pbjson",
+  "5641196ec4d9f25649b853908da8daf171d35b8c": "ruma",
+  "6ffbbf72030c2d3304f2b343b75e7d66a6a8af0b": "Apache-2.0",
+  "85d6b5f190d13c4258560dd217faded630b4b080": "ruma",
+  "94200a9f6db48a55a235259c3de455942c2f9a5f": "ruma",
+  "9ceda7b2ca0dfa3cdf8ded06e43342df6863715d": "ruma",
+  "a20e5f7319c896737ad0f2557037817b91ad854f": "asn1-rs",
+  "b7e65f9a4c317494cce2d18ea02b3d6eaaea7985": "yasna.rs",
+  "cc0bdeae8043f07d8c2232a4e8a3d6030f3255e1": "ruma",
+  "cdcdc05a44dde5a7d282be9d803013d7cae84e54": "ruma",
+  "d37c9a5feb5efcc5c5d4ad67115b910cf220fa4c": "rtc",
+  "dac7be206b95ee0bb103e156c490908c4354d4b9": "ruma",
+  "dcd3d7d3164f1f9a39329791d7304eacd0cfaaa7": "Apache-2.0",
+  "dfbd1f78b4b6f119684d185ca50bf2f4cdf35e4f": "ruma"
+}

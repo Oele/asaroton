@@ -1,16 +1,35 @@
 # Scripts
 
-Everything here is run from the repository's root. `check.sh` is the one to run before every
+Run the commands below from the repository root. `check.sh` is the one to run before every
 commit; the rest are tests that need a running server, tools for an operator, or both.
 
 ## Checks
 
-Clippy and the tests use the versions in `Cargo.lock`. When dependency changes require
-a lockfile update, commit it alongside the manifest.
+Run `scripts/check.sh` on Linux with Python 3.11 or later and `flock` (util-linux).
+With a rustup installation, set up the Rust tools once:
+
+```sh
+rustup component add rustfmt clippy
+cargo install cargo-nextest --locked
+```
+
+The store tests create and remove databases for individual tests. On a fresh **local
+development** PostgreSQL instance (15 or newer, with `pg_trgm` available), run the
+following SQL as a PostgreSQL administrator:
+
+```sql
+CREATE ROLE asaroton LOGIN CREATEDB PASSWORD 'asaroton';
+CREATE DATABASE asaroton OWNER asaroton;
+```
+
+This matches the default connection in [.env.example](../.env.example). If you already
+have a test role with `CREATEDB` and a database it owns, export `DATABASE_URL` with that
+connection before running the checks. The tests use the dependency versions in
+`Cargo.lock`; commit any lockfile update alongside the corresponding manifest.
 
 | Script | What it does |
 |---|---|
-| `scripts/check.sh` | `cargo fmt --check`, clippy with warnings as errors, and all unit and store tests (needs PostgreSQL, see `.env.example`) |
+| `scripts/check.sh` | Checks the dependency pins, formatting and Clippy, then runs the workspace tests with cargo-nextest against PostgreSQL |
 | `scripts/complement.sh [go test args]` | Builds the image in `tests/complement/` and runs the [Complement](https://github.com/matrix-org/complement) conformance suite; needs Docker, Go and a checkout of Complement in `~/src/complement` (or `COMPLEMENT_DIR`) |
 | `scripts/fuzz.sh` | Runs the fuzz targets under `fuzz/` (nightly toolchain) |
 
@@ -20,19 +39,23 @@ Each of these starts a throwaway server from `target/debug/asaroton` with a data
 own (through `fedlab.py`, which also plays the other homeservers, or starts two real ones).
 Those with an optional `[URL]` run against a server that is already there (registration
 open) when given one; `rtctest.py` and `loadtest.py` always need one.
-They need `cargo build`, the development database role from `.env.example`, and PyNaCl.
+For a local lab, build the binary with `cargo build --locked -p asaroton`, put the
+PostgreSQL client (`psql`) on your path, and use the development role described above.
+Install PyNaCl in your Python environment (for example, `python3 -m pip install PyNaCl`
+in an active virtual environment). From the repository root, `scripts/createroomtest.py`
+starts a temporary server and exercises room creation.
 
 | Script | What it checks |
 |---|---|
-| `scripts/emulab/` | Element X in an Android emulator + headless Element Web, see its README |
+| `scripts/emulab/` | Element X calls in an Android emulator with headless Element Web. See the [emulator lab guide](emulab/README.md). |
 | `scripts/authsettest.py` | An event's auth events must be exactly the right set: one named twice, or one of a type the event does not need (also on an outlier it rests on), gets it rejected |
 | `scripts/backfillordertest.py` | One server in a room cannot end everyone's history: with a mock that has the most members and answers every /backfill with a fresh event of its own, a user on another asaroton still pages back through all of the room's history |
 | `scripts/fedpresencetest.py` | Presence fan-out over federation stays bounded (two throwaway servers, fedlab's `run_pair`) |
 | `scripts/ssinvitetest.py [URL]` | A pending invite does not stop sliding sync from long-polling |
 | `scripts/syncaccesstest.py [URL]` | Sync shows a user only what they may read: knocks, bans, declined invites, history visibility |
 | `scripts/syncwaketest.py [URL]` | A waiting sync wakes for an invitation or a room created on another device |
-| `scripts/ssleaveracetest.py [URL] [TRIALS]` | A leave or ban that commits while a sliding sync answer is built still reaches the client as the user's own membership in `required_state` (#104); kicked and banned rooms stay in the lists (MSC4186); a self-left room does not |
-| `scripts/ssresubscribetest.py [URL]` | A room subscribed again after a `limited` list answer gets its latest events at once, as an expanded timeline (#103); without a gap nothing old is sent again |
+| `scripts/ssleaveracetest.py [URL] [TRIALS]` | A leave or ban that commits while a sliding sync answer is built still reaches the client as the user's own membership in `required_state`; kicked and banned rooms stay in the lists (MSC4186); a self-left room does not |
+| `scripts/ssresubscribetest.py [URL]` | A room subscribed again after a `limited` list answer gets its latest events at once, as an expanded timeline; without a gap nothing old is sent again |
 | `scripts/invitedreadtest.py` | Someone who is only invited reads a room's state and members (`/state`, `/members`) only where its history is visible to the invited (`invited` or `world_readable`); joined members always |
 | `scripts/invitestatetest.py` | The stripped state another server sends with an invite reaches the invitee only in the spec's form: no entries without a sender or with a non-object content, none over 16 KiB, one per type and state key, at most 50 |
 | `scripts/joinhistorytest.py` | After joining a room over federation whose newest event was a state event, the joiner still pages back through the history before the join (two asaroton servers) |
@@ -44,21 +67,21 @@ They need `cargo build`, the development database role from `.env.example`, and 
 | `scripts/sslazytest.py` | Sliding sync with lazily loaded members hands out the memberships a timeline is about |
 | `scripts/v4synctest.py` | `/v4/sync` (MSC4186 as accepted), rooms: `pos`/`timeout` in the body, `M_UNKNOWN_POS` (made up, another device's, the other endpoint's), `pos` as `from` in `/messages`, waking; `M_INVALID_PARAM` for 101 lists or subscriptions, a bad list key, an unknown `set_presence`, a backwards range; one `range` or none, `count`; `membership` and `lists`; no counts or `txn_id`; `stripped_state` for an invite and a knock; `include`/`exclude`/`lazy_members` (`include: [{}]` stays lazy) and lazy rule 3; `name`/`avatar` as `null`, `is_dm: false`; the `tags`/`not_tags` and `spaces` filters; a `StateStub` after a staged state reset; heroes: joined, invited, then left, also with an alias |
 | `scripts/v4exttest.py` | `/v4/sync` extensions as their MSCs have them: to-device `messages`, `M_BAD_JSON` for `limit: 0`, `M_INVALID_PARAM` for a `since` never given out, acknowledgement across connections, 250 messages in pages without waiting (MSC4538); e2ee without `device_lists` when nothing changed, `/keys/changes` between two `pos` (MSC4543); account data in full when enabled later, `m.push_rules` once (MSC4548); bare receipts, own receipts on entry, receipts on an expanded timeline, no private receipts of others (MSC4551); bare typing (MSC4508); nothing for a room Alice was kicked or banned from; a room that drops out of range and comes back gets the tag, receipt and typing of while it was out, or `M_UNKNOWN_POS` after more than 100 receipts changed (then a new connection gets the initial receipts); `rooms` names subscriptions only; an unknown extension is ignored |
-| `scripts/synclogtest.py` | A sync is in the server's log with who asked: an answered sliding or classic sync with the device; a failed sliding sync (`M_UNKNOWN_POS`) with user, device and error code; the request log's line of a failed sync (a position or access token the server does not know) with status, error code, device and the app's user agent; no access token in the log (tracker #159) |
+| `scripts/synclogtest.py` | A sync is in the server's log with who asked: an answered sliding or classic sync with the device; a failed sliding sync (`M_UNKNOWN_POS`) with user, device and error code; the request log's line of a failed sync (a position or access token the server does not know) with status, error code, device and the app's user agent; no access token in the log |
 | `scripts/tlsreloadtest.py` | Replaces the certificate and key of a running TLS listener. Checks which certificate new clients receive after renewal or a broken update, and verifies the local admin client's certificate checks. |
 | `scripts/acmetest.py` | Exercises TLS-ALPN-01 issuance against a local Pebble test CA, checks the certificate chain and confirms that a restart uses the cache. Requires rootless Docker. |
 | `scripts/roomcompressiontest.py` | Gzip and Brotli negotiation for large room data, a small incremental sync and an uploaded JSON file |
-| `scripts/requestlogtest.py` | The request log (`asaroton::request`, one line per request): route with parameters as names, status, time, user and device, or the signing server; the Matrix error code of an error answer, which still reaches the client whole; a path that is no endpoint without its query; no access token, also not from the query; no client address unless `logging.request_client_address` is on (tracker #159) |
+| `scripts/requestlogtest.py` | The request log (`asaroton::request`, one line per request): route with parameters as names, status, time, user and device, or the signing server; the Matrix error code of an error answer, which still reaches the client whole; a path that is no endpoint without its query; no access token, also not from the query; no client address unless `logging.request_client_address` is on |
 | `scripts/createroomtest.py` | CreateRoom under pressure: several rooms at once, and a sync that shows a new room whole or not yet |
 | `scripts/clientendpointstest.py` | Small client endpoints: capabilities under r0, the empty 3pid list, /keys/changes |
 | `scripts/fedinvitetest.py` | An invitation to another server goes there once, over /invite |
 | `scripts/v120test.py` | What Matrix v1.20 asks of a server besides sticky and delayed events: the `m.preview_url` capability and `[media] url_previews = false` (403), `/relations` with `dir=f` from the oldest, `unsigned.prev_sender` also for later joiners, a negative PDU depth refused |
-| `scripts/stickytest.py` | Sticky events (MSC4354, tracker #90) in both dialects: sending (also delayed), the marker and the time left in `unsigned`, the `/sync` section for a late joiner and incremental syncs, the sliding sync extension (MSC4480) with its per-room limit, the push to a server that joins, a soft-failed sticky event accepted after a state change |
+| `scripts/stickytest.py` | Sticky events (MSC4354) in both dialects: sending (also delayed), the marker and the time left in `unsigned`, the `/sync` section for a late joiner and incremental syncs, the sliding sync extension (MSC4480) with its per-room limit, the push to a server that joins, a soft-failed sticky event accepted after a state change |
 | `scripts/erasetest.py` | Account erasure (`erase: true` on `/account/deactivate`, v1.10): who was in the room keeps the originals; who joins afterwards gets redacted copies (`/sync`, sliding sync, `/messages`, `/event`, `/context`, `/relations`, no bundled edit, `prev_content`; not found by `/search`; no sticky event), the room's current state stays; a server that joins afterwards gets redacted copies over `/event` and `/backfill` and no sticky push; account data, push rules, filters, email addresses and profile are gone; no redactions are sent; without `erase` nothing changes |
 | `scripts/moderationtest.py` | Account locking and suspension (v1.12, v1.13) and their admin endpoints and capability (v1.18): a non-admin gets 403 before any lookup, the same for an existing and an unknown account; 400/404/403 for a remote user, an unknown account, another admin, the admin's own; `m.account_moderation` for admins only. Locked: 401 `M_USER_LOCKED` with `soft_logout` on `/sync`, `/send`, `/profile` (also the token-less `GET`), `/versions`, `/login`, `/refresh` and the rest, `/logout` works, the tokens stay and work again once unlocked; the same for a session from the OAuth sign-in (`[oauth]`), which turns a locked account away. Suspended: sync, `/messages`, leave and reject, own redactions (`/send` and `/redact`), key backup, keys, cross-signing, to-device and a new login work (the new session and the OAuth one suspended too); sending, joining, accepting and sending invites, profile changes, `/createRoom`, state, typing, uploads and redacting others' events give 403 `M_USER_SUSPENDED`; a public receipt is kept private; a delayed message scheduled before is not sent, a call's delayed leave is; lifted, everything works again |
 | `scripts/policytest.py` | Policy servers (v1.18): a room whose `m.room.policy` names a mock policy server with a member has every event signed (signed federation request, signature stored and sent, the `m.room.policy` event never asked about); a refusal reaches the client verbatim and nothing is stored or sent, unless it is an answer the spec does not define for `/sign` (then a plain 403); a wrong signature is refused; the room can drop its policy server without it; `/send_join`, invitations and upgrades are signed or refused; events from another server without a valid signature are asked about once and soft-failed or accepted; a policy server that does not answer gives a 502 after 5 s and is then not asked for a while; a room whose policy server has no member there, and a room without one, ask nothing |
 | `scripts/softfailtest.py` | A soft-failed event (a banned user's message that builds on older history) is kept and not shown to clients |
-| `scripts/localfailuretest.py` | A local failure fails the transaction, not the event (#114; debug build, failures made on purpose with `ASAROTON_TEST_LOCAL_FAILURES`): 500 `M_UNKNOWN` and nothing noted as received; sent again, the event is stored once and a to-device message delivered once, also one that the failed attempt took in (`message_id`), and also in another transaction; a local failure while fetching a missing prev event fails the transaction instead of refusing the pushed event; a bad signature or failed auth rules still get a 200; a transaction that keeps failing is taken in without what fails after three attempts and `local_failure_retry_secs`, once, with a warning |
+| `scripts/localfailuretest.py` | A local failure fails the transaction, not the event (debug build, failures made on purpose with `ASAROTON_TEST_LOCAL_FAILURES`): 500 `M_UNKNOWN` and nothing noted as received; sent again, the event is stored once and a to-device message delivered once, also one that the failed attempt took in (`message_id`), and also in another transaction; a local failure while fetching a missing prev event fails the transaction instead of refusing the pushed event; a bad signature or failed auth rules still get a 200; a transaction that keeps failing is taken in without what fails after three attempts and `local_failure_retry_secs`, once, with a warning |
 | `scripts/todevicetest.py` | To-device messages all arrive, however many are waiting, over both sync flavours |
 | `scripts/todevicekepttest.py` | To-device messages are kept only for devices that exist (local and from another server; `*` reaches each device), and go with a device that is signed out |
 | `scripts/crossroomtest.py` | An event cannot pull in another room's events by naming them: prev or auth events of another room are refused, and nothing of a private room comes back through state, state_ids, backfill or event_auth of another room, also from links stored before the fix |
@@ -79,22 +102,22 @@ They need `cargo build`, the development database role from `.env.example`, and 
 | `scripts/smtptest.py` | Mail over plain SMTP to a mail server on localhost, as production sends it (defaults: `localhost:25`, no TLS): envelope and headers, the code in subject and body; a refused recipient gives a 500 and a log line |
 | `scripts/internaladdrtest.py` | Federation does not go to internal addresses: server names that are or resolve to loopback addresses are not contacted, test servers in `insecure_http_servers` still are, and with the range exempted the same lookups go through |
 | `scripts/invitepushtest.py` | An invitation pushes the invited user (`.m.rule.invite_for_me`), on this server and from another one over `/invite`; messages after the join push as before; nobody else is woken |
-| `scripts/pushcatchuptest.py` | A push worker that falls behind its notifications (a tiny channel, `ASAROTON_NOTIFIER_CAPACITY=8`, and a burst of 1,200 messages, 400 of them to a user in 40 rooms) catches up from the database: every message pushed, each once; the push of a message right after the burst comes within 2 s (#78, #100) |
+| `scripts/pushcatchuptest.py` | A push worker that falls behind its notifications (a tiny channel, `ASAROTON_NOTIFIER_CAPACITY=8`, and a burst of 1,200 messages, 400 of them to a user in 40 rooms) catches up from the database: every message pushed, each once; the push of a message right after the burst comes within 2 s |
 | `scripts/aclglobtest.py` | A server ACL with a pattern of many stars costs no time: set, then a message out and a typing notice in, each at once; the ACL still shuts out a denied server |
 | `scripts/backupversiontest.py` | Key backup versions created at the same moment for one user each get their own number; the newest is current |
 | `scripts/previewtest.py` | URL previews of pages a site does not give (a 406 from a site firewall, a redirect to it, a 404) are empty, not titled after the error; an image that answers with an error is left out |
 | `scripts/nultest.py` | A remote member's state event with NUL (a display name) stalls no room; one with NUL in its state key is refused alone; local NUL is a 400; a remote message with NUL in its body is found by `/search`, also with the content filters |
-| `scripts/missingeventstest.py` | `/get_missing_events` answers with the events nearest to `latest_events` (#86): with a fork in range a small limit still gives the direct prev events, oldest first; `earliest_events` stops the walk |
-| `scripts/depthresettest.py` | A remote server that resets (or inflates) `depth` does not decide what a first sync shows (#99): events built on the room with depth 0, 1, 2 and 10^9 come first, in the order they were built, before older events with a higher depth |
-| `scripts/fedreadtest.py` | Federation readers given an event ID hand out only what the caller may see (#98): `/event` applies history visibility (redacted before the join in a `joined` room), `/event_auth` answers only for an event of the named room |
-| `scripts/searchfiltertest.py` | `/search` filters in the query (#81): senders, types, `contains_url` and ignored users with the right count, full pages and `next_batch`; the `net.oele.search_filters` extension (#82): period, message kind (an edit by its new content), links (true and false; `www.` addresses, #84), refused bad values; context only when asked; `keys`; search without words (#83: `net.oele.search_without_words`, newest first, a 400 without a filter) |
+| `scripts/missingeventstest.py` | `/get_missing_events` answers with the events nearest to `latest_events`: with a fork in range a small limit still gives the direct prev events, oldest first; `earliest_events` stops the walk |
+| `scripts/depthresettest.py` | A remote server that resets (or inflates) `depth` does not decide what a first sync shows: events built on the room with depth 0, 1, 2 and 10^9 come first, in the order they were built, before older events with a higher depth |
+| `scripts/fedreadtest.py` | Federation readers given an event ID hand out only what the caller may see: `/event` applies history visibility (redacted before the join in a `joined` room), `/event_auth` answers only for an event of the named room |
+| `scripts/searchfiltertest.py` | `/search` filters in the query: senders, types, `contains_url` and ignored users with the right count, full pages and `next_batch`; the `net.oele.search_filters` extension: period, message kind (an edit by its new content), links (true and false; `www.` addresses), refused bad values; context only when asked; `keys`; search without words (`net.oele.search_without_words`, newest first, a 400 without a filter) |
 | `scripts/ignoretest.py` | Events of an ignored user stay out of /messages, /context, /event, /relations, /threads, /search and pushes; state events stay |
 | `scripts/ssreceiptstest.py` | Sliding sync hands out read receipts for the rooms of a list, whichever of `lists` and `rooms` the extension names, and again after a lost answer |
 | `scripts/ssprevbatchtest.py` | Sliding sync gives a `prev_batch` with every timeline that has events, also in an answer that is not limited, and paging back from it gives what came before |
 | `scripts/socketactivationtest.py` | A listening socket held from outside (as systemd holds it) is taken over by address: a request during a restart waits and is answered; without it, it is refused |
 | `scripts/fdstoretest.py` | Under systemd (`--user`, transient unit): with the fd store settings no request is refused during a restart; without them some are; a stop closes the port |
 | `scripts/ssrestarttest.py` | Sliding sync connections and presence survive an orderly restart (a deploy): the old `pos` carries on, typing is reset, a status message stays; after a crash `M_UNKNOWN_POS` and no presence, as before |
-| `scripts/idlewaketest.py` | A waiting `/sync` or sliding sync is not woken by the device lists of people it shares no room with, and is woken at once by those of a room mate (#133) |
+| `scripts/idlewaketest.py` | A waiting `/sync` or sliding sync is not woken by the device lists of people it shares no room with, and is woken at once by those of a room mate |
 | `scripts/ssaccountdatatest.py [ROUNDS]` | A change to global account data reaches the user's sliding sync, also when the connection is being answered for another reason at that moment |
 | `scripts/partialjointest.py` | Partial-state joins (`omit_members`) as the resident server: no memberships (heroes kept in a room without a name), `servers_in_room`, an auth chain that covers the join, and the resync through `/state_ids` and `/state`; v1 ignores the flag |
 | `scripts/bodylimittest.py` | A request body costs the server little before it knows who sent it: unauthenticated bodies over 1 MiB and signed federation bodies over 20 MiB are refused, a made-up origin before its body is read; JSON values only on demand (peak memory measured per request) |
@@ -102,7 +125,7 @@ They need `cargo build`, the development database role from `.env.example`, and 
 | `scripts/restrictedjointest.py` | A restricted room vouches only for joiners in a room its join rule allows: `make_join` refuses the others, and `send_join` refuses a join that names a local user without `make_join`; `send_leave` takes only a leave |
 | `scripts/outliervisibilitytest.py` | `/event` of an event whose state is not known (an outlier) goes out redacted where history visibility may forbid it, as other events do; the create event and the asking server's own memberships come whole |
 | `scripts/responselimittest.py` | An answer from another server is read only up to its limit (64 MiB for a profile query): announced larger, it is refused; streamed without a length, it is cut off; a small one still comes through |
-| `scripts/remoteerrortest.py` | An error answer from another server costs little however large: a 24 MiB one is read only to 64 KiB (it took 922 MB of memory), no log line over 4 KiB, ordinary remote errors still reach the client as they were (tracker #156). |
+| `scripts/remoteerrortest.py` | An error answer from another server costs little however large: a 24 MiB one is read only to 64 KiB (it took 922 MB of memory), no log line over 4 KiB, ordinary remote errors still reach the client as they were. |
 | `scripts/fedsendertest.py` | The federation sender: order, retries, what a failing destination costs the others |
 | `scripts/fedcontacttest.py` | Contact from a destination ends the backoff towards it, except a delay it asked for |
 | `scripts/fedrechecktest.py` | Events that could not be checked when they came are checked again later |
@@ -111,14 +134,19 @@ They need `cargo build`, the development database role from `.env.example`, and 
 | `scripts/outboundtest.py` | Requests to addresses somebody else chose (previews, pushers, media) reach public addresses only |
 | `scripts/remoteleavetest.py` | Leaving and being removed from rooms on other servers |
 | `scripts/remotemediatest.py` | Media fetched from other servers |
-| `scripts/mediastreamtest.py` | Downloads are streamed from disk: eight at once of a 48 MiB file cost +7 MB of peak memory (+604 MB before), four federation downloads +5 MB (+347 MB); the file arrives whole with its length, type, disposition and CORS headers (tracker #156). |
-| `scripts/legacymediatest.py` | The deprecated unauthenticated media endpoints, frozen (#119, `[media] legacy_unauthenticated`): the freeze recorded once at the first frozen start and kept; uploads and cached remote media from before it served over v3, r0, with a file name and as thumbnails (made from the file here); newer uploads, an ID reserved before and uploaded after, unknown IDs and remote media fetched after it get 404 `M_NOT_FOUND`, with or without a token, while the authenticated endpoints serve them; no request reaches the remote server and nothing is logged; `legacy_frozen_since` overrides the recorded time; `off` refuses everything, `open` fetches for anyone as before |
+| `scripts/mediastreamtest.py` | Downloads are streamed from disk: eight at once of a 48 MiB file cost +7 MB of peak memory (+604 MB before), four federation downloads +5 MB (+347 MB); the file arrives whole with its length, type, disposition and CORS headers. |
+| `scripts/legacymediatest.py` | The deprecated unauthenticated media endpoints, frozen (`[media] legacy_unauthenticated`): the freeze recorded once at the first frozen start and kept; uploads and cached remote media from before it served over v3, r0, with a file name and as thumbnails (made from the file here); newer uploads, an ID reserved before and uploaded after, unknown IDs and remote media fetched after it get 404 `M_NOT_FOUND`, with or without a token, while the authenticated endpoints serve them; no request reaches the remote server and nothing is logged; `legacy_frozen_since` overrides the recorded time; `off` refuses everything, `open` fetches for anyone as before |
 | `scripts/inviteblocktest.py [URL]` | Invite filtering (MSC4155) |
 | `scripts/delayedeventstest.py [URL]` | Delayed events (MSC4140) |
-| `scripts/delayedstabletest.py` | Delayed events through the stable API (#87): schedule, GET with `finalised`, send/cancel/restart with the 200 and 409 cases, a failed send left scheduled, the worker sending and cancelling with the error, `unsigned.delay_id` for the sender only (`/messages`, `/sync`, sliding sync); the unstable API unchanged |
+| `scripts/delayedstabletest.py` | Delayed events through the stable API: schedule, GET with `finalised`, send/cancel/restart with the 200 and 409 cases, a failed send left scheduled, the worker sending and cancelling with the error, `unsigned.delay_id` for the sender only (`/messages`, `/sync`, sliding sync); the unstable API unchanged |
 | `scripts/keyuploadtest.py [URL]` | A device is visible to others only once its one-time keys are there |
 | `scripts/rtctest.py` | The MatrixRTC endpoints against a local LiveKit (see the note on its key in the script) |
 | `scripts/fedrtctest.py` | A call across two homeservers: tokens for the other server's SFU (in-process), the legacy flow, the errors (fedlab's `run_pair`) |
+| `scripts/forgetleavetest.py` | A room left and forgotten on one device is shown as left, once, to another device's sliding sync connection; invite and joined, both dialects. |
+| `scripts/reinvitetest.py` | A new invite after one declined and forgotten at once reaches sliding sync, unstable and v4. |
+| `scripts/quarantinetest.py` | Quarantined media is served nowhere, cached thumbnails included. |
+| `scripts/forgettest.py` | `/forget` is refused while an invite or knock is pending and works once rejected or withdrawn. |
+| `scripts/appservicedevicetest.py` | An application service registers a user, creates devices for it (201), acts as one, and deletes them without UIA (v1.17, MSC4190/MSC4326); a normal user still needs UIA. |
 
 ## Tools
 
@@ -129,9 +157,3 @@ They need `cargo build`, the development database role from `.env.example`, and 
 | `scripts/loadtest.py --users 50` | A synthetic client swarm against a running server |
 | `scripts/compare-synapse.py SYNAPSE_DSN ASAROTON_DSN` | After `asaroton import-synapse`: checks deactivation, administrator privileges and guest status by Matrix ID, and reports differences in the selected room and user data |
 | `scripts/leave-unrecorded.py LIST` | After a migration that left rooms out: makes this server's accounts leave rooms that other servers still count them in |
-| `scripts/emulab/` | Element X in an Android emulator and a headless Element Web against a test server; see its README |
-- `forgetleavetest.py`: a room left and forgotten on one device is shown as left, once, to another device's sliding sync connection; invite and joined, both dialects (#125).
-- `reinvitetest.py`: a new invite after one declined and forgotten at once reaches sliding sync, unstable and v4 (#124).
-- `quarantinetest.py`: quarantined media is served nowhere, cached thumbnails included (#123).
-- `forgettest.py`: `/forget` is refused while an invite or knock is pending and works once rejected or withdrawn (#116).
-- `appservicedevicetest.py`: an application service registers a user, creates devices for it (201), acts as one, and deletes them without UIA (v1.17, MSC4190/MSC4326); a normal user still needs UIA.

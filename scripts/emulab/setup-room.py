@@ -2,7 +2,7 @@
 
 usage: setup-room.py [HS_URL]  (default http://localhost:8008; registration must be enabled)
 """
-import json, os, sys, urllib.request, urllib.error, urllib.parse
+import json, os, sys, tempfile, urllib.request, urllib.error, urllib.parse
 HS = sys.argv[1].rstrip("/") if len(sys.argv) > 1 else "http://localhost:8008"
 def req(method, path, body=None, token=None):
     data = json.dumps(body).encode() if body is not None else None
@@ -28,5 +28,11 @@ print(req("PUT", f"/_matrix/client/v3/rooms/{q}/state/m.room.encryption/", {"alg
 pl = req("GET", f"/_matrix/client/v3/rooms/{q}/state/m.room.power_levels/", None, tw)
 pl.setdefault("events", {}).update({"org.matrix.msc3401.call.member": 0, "m.call.member": 0, "m.rtc.member": 0})
 print(req("PUT", f"/_matrix/client/v3/rooms/{q}/state/m.room.power_levels/", pl, tw))
-print("ROOM", rid); print("USERS", uw, ux, "PW", PW)
-json.dump({"hs": HS, "room_id": rid, "web": [uw, PW, tw], "ex": [ux, PW, tx]}, open("lab.json", "w"))
+with tempfile.TemporaryDirectory(dir=".") as scratch:
+    session_path = os.path.join(scratch, "lab.json")
+    with open(session_path, "w") as session:
+        os.fchmod(session.fileno(), 0o600)
+        json.dump({"hs": HS, "room_id": rid, "web": [uw, PW, tw], "ex": [ux, PW, tx]}, session)
+    os.replace(session_path, "lab.json")
+print("ROOM", rid)
+print("USERS", uw, ux)

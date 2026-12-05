@@ -2,14 +2,24 @@
 and stay in it, reporting the video elements it renders.
 
 usage: webcall.py USER PASS ROOM_ID [SECONDS]
+       webcall.py --lab [SECONDS]  (read the web account and room from lab.json)
 Environment: ELEMENT_WEB (default http://localhost:8089), EMULAB_OUT (screenshots and
 web-console.log, default .). Needs `pip install playwright && playwright install chromium`.
 """
 import os, shlex, sys, time, json
 from playwright.sync_api import sync_playwright
 
-user, pw, room_id = sys.argv[1], sys.argv[2], sys.argv[3]
-stay = int(sys.argv[4]) if len(sys.argv) > 4 else 180
+if sys.argv[1:2] == ["--lab"]:
+    with open("lab.json") as session:
+        lab = json.load(session)
+    account, pw, _ = lab["web"]
+    user = account.removeprefix("@").split(":", 1)[0]
+    room_id = lab["room_id"]
+    duration = sys.argv[2:]
+else:
+    user, pw, room_id = sys.argv[1:4]
+    duration = sys.argv[4:]
+stay = int(duration[0]) if duration else 180
 BASE = os.environ.get("ELEMENT_WEB", "http://localhost:8089")
 OUT = os.environ.get("EMULAB_OUT", ".")
 log = open(f"{OUT}/web-console.log", "a")
@@ -36,7 +46,8 @@ with sync_playwright() as p:
             const P = window.RTCPeerConnection; if (!P) return;
             const W = function(cfg, ...rest) {
                 const pc = new P(cfg, ...rest);
-                console.log('[icedebug] iceServers ' + JSON.stringify((cfg || {}).iceServers || []).slice(0, 800));
+                const servers = ((cfg || {}).iceServers || []).map(s => s.urls);
+                console.log('[icedebug] iceServers ' + JSON.stringify(servers).slice(0, 800));
                 pc.addEventListener('icecandidateerror', e => console.log(`[icedebug] error ${e.errorCode} ${e.url} ${e.errorText}`));
                 pc.addEventListener('iceconnectionstatechange', () => console.log('[icedebug] state ' + pc.iceConnectionState));
                 pc.addEventListener('icecandidate', e => { if (e.candidate) console.log('[icedebug] local ' + e.candidate.candidate.split(' ').slice(2, 8).join(' ')); });

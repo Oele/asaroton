@@ -1,69 +1,116 @@
 # Emulator lab: Element X calls without a phone
 
-A headless Android emulator running the release Element X APK, a headless Element Web driven by
-Playwright, and a dev asaroton with a lab LiveKit, all on one machine and all in user space.
-This is how the sliding-sync `required_state` bugs that showed up as grey call tiles on phones
-were reproduced and verified.
+Run a headless Android emulator with Element X and a Chromium instance with Element Web
+against a local Asaroton server. Both clients join an encrypted room and make a MatrixRTC
+call. `sstest.py` can also inspect the room state returned by sliding sync.
 
-## One-time setup
+## Prepare a Linux lab
 
-- Android SDK under `~/android-sdk`: unpack an OpenJDK 21 tarball to `jdk/` and the
-  command-line tools to `cmdline-tools/latest/`, then
-  `sdkmanager platform-tools emulator "system-images;android-35;google_apis;x86_64"` and
-  `avdmanager create avd -n calltest -k "system-images;android-35;google_apis;x86_64" -d pixel_6`;
-  add `hw.camera.back=emulated`, `hw.camera.front=emulated`, `hw.ramSize=4096` to the AVD's
-  `config.ini`. Write an `env.sh` exporting `JAVA_HOME`, `ANDROID_HOME` and the tool paths;
-  `ui.sh` sources it (`ANDROID_ENV` overrides the location).
-- Element X: the `app-fdroid-x86_64-release-signed.apk` of the wanted version from the
-  element-x-android GitHub releases (same code as the Play Store build minus push).
-- Element Web: a release tarball served with `python3 -m http.server 8089`, its `config.json`
-  pointing `default_server_config` at the dev server. A Python venv with
-  `pip install playwright && playwright install chromium`.
-- Dev asaroton with `public_base_url = "http://localhost:8008"` and
-  `[rtc.livekit] url = "ws://localhost:7890"` plus a `livekit-server` on 7890/7891 with the
-  matching key. Both must be reachable as `localhost` inside the emulator and on the host:
-  Element X allows cleartext HTTP only to localhost/10.0.2.2, and the Element Call WebView
-  only accepts `ws://` towards localhost.
+Use a disposable Asaroton instance with registration enabled, `public_base_url =
+"http://localhost:8008"` and a lab LiveKit server. Configure `[rtc.livekit]` with
+`url = "ws://localhost:7890"` and the API key and secret of that LiveKit instance.
+Keep the development services accessible only to the lab. See the [deployment
+guide](../../docs/deployment.md) for RTC configuration.
 
-## Running
-
-This lab has its own emulator, `calltest`, on its own adb server. Another emulator (`ex`, on
-the default adb server, port 5037) belongs to other work on this machine and must never be
-started, driven, reset or stopped from here. So every shell that touches the emulator starts
-with the first two lines below, and no `adb` command is ever run without them: a bare `adb`
-talks to the default server. `ui.sh` refuses to run otherwise.
+In the Asaroton checkout, start a Bash shell and create a private directory for this
+run. It will hold `lab.json` (passwords and access tokens), screenshots and browser logs.
 
 ```sh
-. ~/android-sdk/env.sh
-export ANDROID_AVD_HOME=~/.config/.android/avd ANDROID_ADB_SERVER_PORT=5038 ANDROID_SERIAL=emulator-5600
-QT_QPA_PLATFORM=offscreen emulator -avd calltest -port 5600 -no-window -no-audio -gpu swiftshader_indirect \
-    -no-boot-anim -no-snapshot -camera-back emulated -camera-front emulated &
-adb wait-for-device; adb reverse tcp:8008 tcp:8008; adb reverse tcp:7890 tcp:7890
-adb install -r app-fdroid-x86_64-release-signed.apk
-python3 setup-room.py                 # users webdev/exdev, encrypted room, lab.json
-~/.venvs/pw/bin/python webcall.py webdev callTest2026x '!room:localhost' 600 &   # web peer in the call
-./ui.sh shot1                         # screenshot shot1.png + dump of the UI tree
-./ui.sh shot2 tap 540 1882 text exdev key 4   # actions: tap X Y | text STR | key KEYCODE | sleep S
-python3 sstest.py                     # what required_state carries on initial and incremental sync
+emulab_scripts="$(git rev-parse --show-toplevel)/scripts/emulab"
+umask 077
+lab=$(mktemp -d)
+cd "$lab"
+python3 -m venv venv
+. venv/bin/activate
+python -m pip install playwright
+export PLAYWRIGHT_BROWSERS_PATH="$lab/browsers"
+python -m playwright install chromium
 ```
 
-Sign in by hand through `ui.sh` taps (the dump prints bounds); the password must be
-alphanumeric because `adb shell input text` mangles punctuation. Dismiss the keyboard
-(`key 4`) before tapping a button it covers. The emulator renders in software and is slow: wait
-10–30 s after taps and for sync updates. `uiautomator` cannot see inside the Element Call
-WebView, so read screenshots there. A member of a room created through the raw API cannot
-join calls until power levels allow the call membership state events, which `setup-room.py`
-sets like Element does on room creation.
+- **Element Web.** Extract a release of Element Web into its own directory. In that
+  directory, set `default_server_config` in `config.json` to your lab server, then run
+  `python3 -m http.server 8089 --bind 127.0.0.1` from a second shell there. Serve only
+  the extracted web app. `webcall.py` opens `http://localhost:8089` by default.
+- **Element X.** Download the x86_64 release APK from Element X Android. Set
+  `ELEMENT_X_APK` to its absolute path in the lab shell.
+- **Android tools.** Install a JDK (the lab uses OpenJDK 21), the Android SDK command-line
+  tools and the emulator's Linux prerequisites. Set `JAVA_HOME` and `ANDROID_HOME` to
+  their installation directories. The commands below use the SDK's `latest` directory;
+  adjust it if you installed a numbered version.
 
-## Testing the TURN relay
+```sh
+export PATH="$JAVA_HOME/bin:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+export ANDROID_AVD_HOME="$lab/avd" ANDROID_ADB_SERVER_PORT=5038 ANDROID_SERIAL=emulator-5600
+mkdir -p "$ANDROID_AVD_HOME"
+sdkmanager platform-tools emulator 'system-images;android-35;google_apis;x86_64'
+avdmanager create avd -n calltest -k 'system-images;android-35;google_apis;x86_64' -d pixel_6
+```
 
-To imitate a client whose network blocks UDP, pass `ICE_DEBUG=1` and
-`CHROME_ARGS='--force-webrtc-ip-handling-policy=disable_non_proxied_udp'` to `webcall.py`; the
-console log then shows the ICE servers the client received, its candidates and the nominated
-pair (`relay/udp/tls` when it went through TURN). Run the lab SFU with `tcp_port: 0` so ICE-TCP
-cannot mask a broken relay, and list the SFU's own private address in `allow_peer_cidrs`, as
-LiveKit refuses private relay peers by default. Chromium only uses TURN over TLS with a
-certificate it trusts: generate one for a lab name (`turn.lab.test`), point the name at the lab
-with `--host-resolver-rules="MAP turn.lab.test 127.0.0.1"` and trust it in a throwaway profile,
-never in your own: `HOME=$lab/fakehome` with `certutil -d sql:$HOME/.pki/nssdb -A -t C,, -i cert.pem`
-(`libnss3-tools`), plus `PLAYWRIGHT_BROWSERS_PATH` pointing at the real browser cache.
+## Run the two clients
+
+Keep the AVD directory, adb server port and emulator serial set in each shell that drives
+the lab. The examples use a dedicated adb server and one emulator on port 5600. Choose
+unused ports if those are occupied, updating `ANDROID_SERIAL` to match the emulator port.
+`ui.sh` uses `adb` on your `PATH`. If your SDK needs a setup script, `ANDROID_ENV` can
+point to it.
+
+```sh
+adb start-server
+QT_QPA_PLATFORM=offscreen emulator -avd calltest -port 5600 -no-window -no-audio \
+    -gpu swiftshader_indirect -no-boot-anim -no-snapshot -memory 4096 \
+    -camera-back emulated -camera-front emulated &
+adb wait-for-device
+until [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ]; do sleep 2; done
+adb reverse tcp:8008 tcp:8008
+adb reverse tcp:7890 tcp:7890
+adb install -r "$ELEMENT_X_APK"
+adb shell monkey -p "$(apkanalyzer manifest application-id "$ELEMENT_X_APK")" 1
+
+lab_password=$(openssl rand -hex 16)
+LAB_PASSWORD="$lab_password" python "$emulab_scripts/setup-room.py"
+python "$emulab_scripts/webcall.py" --lab 600 &
+"$emulab_scripts/ui.sh" shot1
+```
+
+`setup-room.py` creates the lab accounts `webdev` and `exdev`, an encrypted room and
+its call permissions. `webcall.py --lab` reads the web account and the actual room ID
+from `lab.json`. When repeating setup against the same accounts, use their existing lab
+password. The adb reverse mappings make the host's HTTP and WebSocket services available
+at `localhost` on Android.
+
+Sign in to Element X as `exdev` on `http://localhost:8008` using the lab password. Each
+`ui.sh` invocation writes a screenshot and prints the bounds of UI controls. Use the
+bounds on your own screen to locate the inputs and buttons. For example, after focusing
+the password field, `"$emulab_scripts/ui.sh" password-entry text "$lab_password" key 4`
+types the password and dismisses the keyboard. Open the lab room and join the call.
+The embedded call screen is visible in screenshots even when its controls do not appear in
+the UI tree. To inspect the room's initial and incremental sync, run
+`python "$emulab_scripts/sstest.py"` from the lab directory.
+
+When finished, `adb emu kill` stops the selected emulator. Stop the lab adb server with
+`adb kill-server`. Keep any results you need private, then discard the temporary lab
+directory and its test credentials.
+
+## Test the TURN relay
+
+For this optional check, configure the lab SFU for TURN over TLS with a certificate for
+`turn.lab.test`. Disable ICE-TCP with `tcp_port: 0` and allow the SFU's own private
+address in `allow_peer_cidrs` if needed. Install `certutil` (Debian: `libnss3-tools`), and
+set `LAB_CA_CERT` to the path of the CA certificate that signed the lab server certificate.
+Create an NSS certificate database in the temporary directory and run the web peer with
+that browser home. Keep the explicit `PLAYWRIGHT_BROWSERS_PATH` from setup.
+
+```sh
+browser_home=$(mktemp -d "$lab/chromium-home.XXXXXX")
+nss_dir="$browser_home/.pki/nssdb"
+mkdir -p "$nss_dir"
+certutil -N --empty-password -d "sql:$nss_dir"
+certutil -A -d "sql:$nss_dir" -n 'Emulab TURN CA' -t 'C,,' -i "$LAB_CA_CERT"
+HOME="$browser_home" XDG_CONFIG_HOME="$browser_home/.config" \
+    XDG_CACHE_HOME="$browser_home/.cache" XDG_DATA_HOME="$browser_home/.local/share" ICE_DEBUG=1 \
+    CHROME_ARGS='--host-resolver-rules="MAP turn.lab.test 127.0.0.1" --force-webrtc-ip-handling-policy=disable_non_proxied_udp' \
+    python "$emulab_scripts/webcall.py" --lab 600
+```
+
+The web console log records the selected candidate pair. A local `relay` candidate with
+the TLS relay protocol confirms the call used TURN over TLS.
