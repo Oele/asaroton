@@ -16,7 +16,7 @@
 )]
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::{Path, PathBuf},
 };
 
@@ -909,23 +909,29 @@ impl Importer {
     }
 
     async fn state(&self) -> anyhow::Result<()> {
-        // Groups of the selected rooms, with their delta chain. Ids are kept.
-        let groups = sqlx::query("SELECT g.id, g.room_id, e.prev_state_group FROM state_groups g LEFT JOIN state_group_edges e ON e.state_group = g.id WHERE g.room_id = ANY($1) ORDER BY g.id")
-            .bind(&self.rooms).fetch_all(&self.src).await?;
-        let known: HashSet<i64> = groups.iter().map(|r| r.get::<i64, _>("id")).collect();
+        // A parent outside the selection is omitted. Read by ID so older
+        // groups are in the destination when later batches refer to them.
+        let mut chunks = sqlx::query_as::<_, (i64, String, Option<i64>)>(
+            "SELECT g.id, g.room_id, parent.id
+             FROM state_groups g
+             LEFT JOIN state_group_edges e ON e.state_group = g.id
+             LEFT JOIN state_groups parent ON parent.id = e.prev_state_group AND parent.room_id = ANY($1)
+             WHERE g.room_id = ANY($1) ORDER BY g.id",
+        )
+        .bind(&self.rooms)
+        .fetch(&self.src)
+        .chunks(5_000);
         let mut n = 0usize;
-        for chunk in groups.chunks(5000) {
-            let ids: Vec<i64> = chunk.iter().map(|r| r.get("id")).collect();
-            let rooms: Vec<String> = chunk.iter().map(|r| r.get("room_id")).collect();
-            // A previous group outside the selection (should not happen) breaks the chain
-            // rather than the import.
-            let prevs: Vec<Option<i64>> = chunk
-                .iter()
-                .map(|r| {
-                    r.get::<Option<i64>, _>("prev_state_group")
-                        .filter(|p| known.contains(p))
-                })
-                .collect();
+        while let Some(chunk) = chunks.next().await {
+            let mut ids = Vec::with_capacity(chunk.len());
+            let mut rooms = Vec::with_capacity(chunk.len());
+            let mut prevs = Vec::with_capacity(chunk.len());
+            for row in chunk {
+                let (id, room, parent) = row?;
+                ids.push(id);
+                rooms.push(room);
+                prevs.push(parent);
+            }
             n += sqlx::query("INSERT INTO state_groups (id, room_id, prev_group) SELECT * FROM UNNEST($1::bigint[], $2::text[], $3::bigint[]) ON CONFLICT DO NOTHING")
                 .bind(&ids).bind(&rooms).bind(&prevs).execute(&self.dst).await?.rows_affected() as usize;
         }
