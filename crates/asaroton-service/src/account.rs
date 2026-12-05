@@ -1,7 +1,7 @@
 //! Accounts and sessions: registration, password login, devices and tokens.
 
 use asaroton_auth::{Sender, generate_device_id, generate_token, hash_password, verify_password};
-use asaroton_store::{AccessToken, Device, NewDeviceSession, NewUser, RefreshToken, User, now_ts};
+use asaroton_store::{Device, NewDeviceSession, NewUser, RefreshRotation, User, now_ts};
 use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
 
 use crate::{Error, Result, Services};
@@ -260,74 +260,36 @@ impl Services {
     /// and not a second one, so that an answer that did arrive stays good as well. The access
     /// token from before the refresh lives until then too, or until it expires.
     pub async fn refresh_session(&self, refresh_token: &str) -> Result<Session> {
-        // One at a time: a second attempt that meets the first still at work waits for it.
-        let _turn = self.refresh_turn(refresh_token).await;
-        let Some(rt) = self.store.get_refresh_token(refresh_token).await? else {
-            return Err(Error::matrix(
-                ruma::api::error::ErrorKind::UnknownToken(unknown_token_data(false)),
-                http::StatusCode::UNAUTHORIZED,
-                "Unknown refresh token.",
-            ));
-        };
-        if let Some(exp) = rt.expires_ts
-            && exp <= now_ts()
-        {
-            return Err(Error::forbidden("Refresh token expired."));
-        }
-        // This token is in use, so the client has the answer to the refresh that handed it
-        // out: the token it replaced ends here.
-        for replaced in self
+        let rotation = self
             .store
-            .revoke_refresh_token_predecessor(&rt.token)
-            .await?
-        {
-            self.auth.forget_token(&replaced);
+            .rotate_refresh_token(
+                refresh_token,
+                &generate_token("tsa"),
+                &generate_token("tsr"),
+                REFRESHABLE_TOKEN_LIFETIME_MS,
+            )
+            .await
+            .map_err(session_write_error)?;
+        let tokens = match rotation {
+            RefreshRotation::Rotated(tokens) => tokens,
+            RefreshRotation::Unknown => {
+                return Err(Error::matrix(
+                    ruma::api::error::ErrorKind::UnknownToken(unknown_token_data(false)),
+                    http::StatusCode::UNAUTHORIZED,
+                    "Unknown refresh token.",
+                ));
+            }
+            RefreshRotation::Expired => return Err(Error::forbidden("Refresh token expired.")),
+        };
+        for replaced in &tokens.revoked_access_tokens {
+            self.auth.forget_token(replaced);
         }
-        let now = now_ts();
-        let next = match rt.next_token {
-            Some(next) if self.store.get_refresh_token(&next).await?.is_some() => next,
-            _ => {
-                let next = generate_token("tsr");
-                self.store
-                    .create_refresh_token(RefreshToken {
-                        token: next.clone(),
-                        user_id: rt.user_id.clone(),
-                        device_id: rt.device_id.clone(),
-                        created_ts: now,
-                        expires_ts: None,
-                        next_token: None,
-                    })
-                    .await
-                    .map_err(session_write_error)?;
-                self.store.set_refresh_token_next(&rt.token, &next).await?;
-                next
-            }
-        };
-        let access = match self.store.access_token_for_refresh_token(&next).await? {
-            Some(access) => access,
-            None => {
-                let access = AccessToken {
-                    token: generate_token("tsa"),
-                    user_id: rt.user_id.clone(),
-                    device_id: Some(rt.device_id.clone()),
-                    created_ts: now,
-                    expires_ts: Some(now + REFRESHABLE_TOKEN_LIFETIME_MS),
-                    refresh_token: Some(next.clone()),
-                    puppets_user_id: None,
-                };
-                self.store
-                    .create_access_token(access.clone())
-                    .await
-                    .map_err(session_write_error)?;
-                access
-            }
-        };
         Ok(Session {
-            user_id: rt.user_id,
-            device_id: rt.device_id,
-            access_token: access.token,
-            refresh_token: Some(next),
-            expires_in_ms: access.expires_ts.map(|expires| expires - now),
+            user_id: tokens.user_id,
+            device_id: tokens.device_id,
+            access_token: tokens.access_token,
+            refresh_token: Some(tokens.refresh_token),
+            expires_in_ms: tokens.access_expires_ts.map(|ts| (ts - now_ts()).max(0)),
         })
     }
 

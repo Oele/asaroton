@@ -32,7 +32,7 @@ pub struct TxnTurn<'a> {
     held: Option<OwnedMutexGuard<()>>,
 }
 
-// A key can hold a refresh token: neither of these shows its keys.
+// Keep request identifiers out of debug output.
 impl std::fmt::Debug for Turns {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Turns")
@@ -103,14 +103,6 @@ impl Services {
     pub(crate) async fn push_rules_turn(&self, user_id: &UserId) -> TxnTurn<'_> {
         self.txn_turns
             .take(format!("\npush rules\n{user_id}"))
-            .await
-    }
-
-    /// Waits for the turn of a refresh token: a client that asks again with the same one
-    /// waits for the first request, and gets the same answer.
-    pub(crate) async fn refresh_turn(&self, refresh_token: &str) -> TxnTurn<'_> {
-        self.txn_turns
-            .take(format!("\nrefresh\n{refresh_token}"))
             .await
     }
 }

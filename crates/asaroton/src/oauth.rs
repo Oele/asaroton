@@ -265,11 +265,7 @@ impl Host for AsarotonHost {
             .is_some()
         {
             store
-                .delete_access_tokens_for_device(&user_id, &device_id)
-                .await
-                .map_err(failed)?;
-            store
-                .delete_refresh_tokens_for_device(&user_id, &device_id)
+                .delete_device_tokens(&user_id, &device_id)
                 .await
                 .map_err(failed)?;
             self.services.auth.forget_user(&user_id);

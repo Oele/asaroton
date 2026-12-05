@@ -111,15 +111,19 @@ pub trait UserStore: Send + Sync {
         user_id: &UserId,
         except_device: Option<&DeviceId>,
     ) -> Result<()>;
-    async fn delete_access_tokens_for_device(
-        &self,
-        user_id: &UserId,
-        device_id: &DeviceId,
-    ) -> Result<()>;
+    /// Revoke both kinds of credentials together, preserving the device itself.
+    async fn delete_device_tokens(&self, user_id: &UserId, device_id: &DeviceId) -> Result<()>;
     async fn create_refresh_token(&self, token: RefreshToken) -> Result<()>;
     async fn get_refresh_token(&self, token: &str) -> Result<Option<RefreshToken>>;
-    async fn set_refresh_token_next(&self, token: &str, next: &str) -> Result<()>;
-    async fn delete_refresh_token(&self, token: &str) -> Result<()>;
+    /// Rotate a current refresh token for an active account, or return its existing pair.
+    /// The source, successor, and predecessor revocation are checked and committed together.
+    async fn rotate_refresh_token(
+        &self,
+        source: &str,
+        new_access: &str,
+        new_refresh: &str,
+        access_lifetime_ms: i64,
+    ) -> Result<RefreshRotation>;
     /// The access token that was handed out with this refresh token and has not expired,
     /// the newest if there are several.
     async fn access_token_for_refresh_token(
@@ -1129,13 +1133,6 @@ pub trait OauthStore: Send + Sync {
         user_id: &UserId,
         device_id: &DeviceId,
     ) -> Result<Option<(Option<String>, Option<String>)>>;
-    /// Delete a device's refresh tokens (its access tokens go with
-    /// `delete_access_tokens_for_device`).
-    async fn delete_refresh_tokens_for_device(
-        &self,
-        user_id: &UserId,
-        device_id: &DeviceId,
-    ) -> Result<()>;
     /// Add an entry unless a live one exists; whether it was added.
     async fn oauth_kv_insert(
         &self,

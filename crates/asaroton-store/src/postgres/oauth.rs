@@ -49,19 +49,6 @@ impl OauthStore for PostgresStore {
         Ok(row.map(|r| (r.get(0), r.get(1))))
     }
 
-    async fn delete_refresh_tokens_for_device(
-        &self,
-        user_id: &UserId,
-        device_id: &DeviceId,
-    ) -> Result<()> {
-        sqlx::query("DELETE FROM refresh_tokens WHERE user_id = $1 AND device_id = $2")
-            .bind(user_id.as_str())
-            .bind(device_id.as_str())
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
     async fn oauth_kv_insert(
         &self,
         kind: &str,

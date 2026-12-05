@@ -294,7 +294,7 @@ impl Authenticator {
                 .revoke_refresh_token_predecessor(refresh_token)
                 .await?
             {
-                self.cache.remove(&replaced);
+                self.forget_token(&replaced);
             }
         }
         if let Some(device_id) = &t.device_id {

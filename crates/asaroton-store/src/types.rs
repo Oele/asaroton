@@ -78,6 +78,26 @@ pub struct NewDeviceSession<'a> {
     pub refresh_token: Option<&'a str>,
 }
 
+/// Result of presenting a refresh credential.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RefreshRotation {
+    Unknown,
+    Expired,
+    Rotated(RotatedTokens),
+}
+
+/// Credentials committed for a rotation, including the pair reused by a retry.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RotatedTokens {
+    pub user_id: OwnedUserId,
+    pub device_id: OwnedDeviceId,
+    pub access_token: String,
+    pub refresh_token: String,
+    pub access_expires_ts: Option<Ts>,
+    /// Access tokens belonging to the source's predecessor, to evict after commit.
+    pub revoked_access_tokens: Vec<String>,
+}
+
 /// An access token and what it grants.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccessToken {

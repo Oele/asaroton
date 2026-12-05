@@ -1,12 +1,12 @@
 use async_trait::async_trait;
 use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
-use sqlx::Row;
+use sqlx::{PgConnection, Row};
 
 use super::PostgresStore;
 use crate::SyncStream as Stream;
 use crate::{
-    AccessToken, Device, Error, NewDeviceSession, NewUser, RefreshToken, Result, StreamOrdering,
-    Ts, User, UserListQuery, UserStore, now_ts,
+    AccessToken, Device, Error, NewDeviceSession, NewUser, RefreshRotation, RefreshToken, Result,
+    RotatedTokens, StreamOrdering, Ts, User, UserListQuery, UserStore, now_ts,
 };
 
 #[derive(sqlx::FromRow)]
@@ -106,6 +106,44 @@ const USER_COLUMNS: &str = "user_id, display_name, avatar_url, is_admin, is_gues
 const DEVICE_COLUMNS: &str = "user_id, device_id, display_name, created_ts, last_seen_ts, last_seen_ip, last_seen_user_agent";
 const TOKEN_COLUMNS: &str =
     "token, user_id, device_id, created_ts, expires_ts, refresh_token, puppets_user_id";
+
+/// All token rotations and device credential revocations take the account lock first.
+async fn delete_device_tokens(
+    conn: &mut PgConnection,
+    user_id: &UserId,
+    device_id: &DeviceId,
+) -> Result<()> {
+    sqlx::query("SELECT 1 FROM users WHERE user_id = $1 FOR NO KEY UPDATE")
+        .bind(user_id.as_str())
+        .execute(&mut *conn)
+        .await?;
+    for statement in [
+        "DELETE FROM access_tokens WHERE user_id = $1 AND device_id = $2",
+        "DELETE FROM refresh_tokens WHERE user_id = $1 AND device_id = $2",
+    ] {
+        sqlx::query(statement)
+            .bind(user_id.as_str())
+            .bind(device_id.as_str())
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
+// Using either member of a pair acknowledges delivery. The account lock orders this
+// deletion with device/account revocation and with exchanges on another connection.
+const REVOKE_REFRESH_PREDECESSOR: &str = "WITH current AS (
+         SELECT r.user_id, r.device_id FROM refresh_tokens r JOIN users u ON u.user_id = r.user_id
+         WHERE r.token = $1 FOR SHARE OF u
+     ), replaced AS (
+         DELETE FROM refresh_tokens p USING current
+         WHERE p.next_token = $1 AND p.token <> $1
+           AND p.user_id = current.user_id AND p.device_id = current.device_id
+         RETURNING p.token, p.user_id, p.device_id
+     )
+     DELETE FROM access_tokens a USING replaced p
+     WHERE a.refresh_token = p.token AND a.user_id = p.user_id AND a.device_id = p.device_id
+     RETURNING a.token";
 
 #[async_trait]
 impl UserStore for PostgresStore {
@@ -549,16 +587,7 @@ impl UserStore for PostgresStore {
 
     async fn delete_device(&self, user_id: &UserId, device_id: &DeviceId) -> Result<()> {
         let mut tx = self.begin().await?;
-        sqlx::query("DELETE FROM access_tokens WHERE user_id = $1 AND device_id = $2")
-            .bind(user_id.as_str())
-            .bind(device_id.as_str())
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM refresh_tokens WHERE user_id = $1 AND device_id = $2")
-            .bind(user_id.as_str())
-            .bind(device_id.as_str())
-            .execute(&mut *tx)
-            .await?;
+        delete_device_tokens(&mut tx, user_id, device_id).await?;
         sqlx::query("DELETE FROM devices WHERE user_id = $1 AND device_id = $2")
             .bind(user_id.as_str())
             .bind(device_id.as_str())
@@ -626,16 +655,10 @@ impl UserStore for PostgresStore {
         Ok(())
     }
 
-    async fn delete_access_tokens_for_device(
-        &self,
-        user_id: &UserId,
-        device_id: &DeviceId,
-    ) -> Result<()> {
-        sqlx::query("DELETE FROM access_tokens WHERE user_id = $1 AND device_id = $2")
-            .bind(user_id.as_str())
-            .bind(device_id.as_str())
-            .execute(&self.pool)
-            .await?;
+    async fn delete_device_tokens(&self, user_id: &UserId, device_id: &DeviceId) -> Result<()> {
+        let mut tx = self.begin().await?;
+        delete_device_tokens(&mut tx, user_id, device_id).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -696,32 +719,118 @@ impl UserStore for PostgresStore {
     }
 
     async fn revoke_refresh_token_predecessor(&self, refresh_token: &str) -> Result<Vec<String>> {
-        // One statement, so that the refresh token does not go without its access tokens.
-        let rows = sqlx::query(
-            "WITH replaced AS (DELETE FROM refresh_tokens WHERE next_token = $1 RETURNING token)
-             DELETE FROM access_tokens WHERE refresh_token IN (SELECT token FROM replaced)
-             RETURNING token",
+        Ok(sqlx::query_scalar(REVOKE_REFRESH_PREDECESSOR)
+            .bind(refresh_token)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    async fn rotate_refresh_token(
+        &self,
+        source: &str,
+        new_access: &str,
+        new_refresh: &str,
+        access_lifetime_ms: i64,
+    ) -> Result<RefreshRotation> {
+        let mut tx = self.begin().await?;
+        let account: Option<(String, bool)> = sqlx::query_as(
+            "SELECT u.user_id, u.is_deactivated FROM users u
+             JOIN refresh_tokens r ON r.user_id = u.user_id
+             WHERE r.token = $1 FOR NO KEY UPDATE OF u",
         )
-        .bind(refresh_token)
-        .fetch_all(&self.pool)
+        .bind(source)
+        .fetch_optional(&mut *tx)
         .await?;
-        Ok(rows.iter().map(|r| r.get(0)).collect())
-    }
+        let Some((user, deactivated)) = account else {
+            return Ok(RefreshRotation::Unknown);
+        };
+        // At READ COMMITTED this new statement sees revocations that finished while the
+        // account lock was pending, even when the account has since been reactivated.
+        let credential: Option<(String, Option<Ts>, Option<String>)> = sqlx::query_as(
+            "SELECT r.device_id, r.expires_ts, successor.token FROM refresh_tokens r
+             LEFT JOIN refresh_tokens successor ON successor.token = r.next_token
+                AND successor.user_id = r.user_id AND successor.device_id = r.device_id
+                AND successor.token <> r.token
+             WHERE r.token = $1 AND r.user_id = $2 FOR UPDATE OF r",
+        )
+        .bind(source)
+        .bind(&user)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((device, expires_ts, successor)) = credential else {
+            return Ok(RefreshRotation::Unknown);
+        };
+        if deactivated {
+            return Err(Error::AccountDeactivated);
+        }
+        let now = now_ts();
+        if expires_ts.is_some_and(|expires| expires <= now) {
+            return Ok(RefreshRotation::Expired);
+        }
 
-    async fn set_refresh_token_next(&self, token: &str, next: &str) -> Result<()> {
-        sqlx::query("UPDATE refresh_tokens SET next_token = $2 WHERE token = $1")
-            .bind(token)
-            .bind(next)
-            .execute(&self.pool)
+        let revoked_access_tokens = sqlx::query_scalar(REVOKE_REFRESH_PREDECESSOR)
+            .bind(source)
+            .fetch_all(&mut *tx)
             .await?;
-        Ok(())
-    }
-
-    async fn delete_refresh_token(&self, token: &str) -> Result<()> {
-        sqlx::query("DELETE FROM refresh_tokens WHERE token = $1")
-            .bind(token)
-            .execute(&self.pool)
+        let (refresh, access) = if let Some(successor) = successor {
+            let access: Option<(String, Option<Ts>)> = sqlx::query_as(
+                "SELECT token, expires_ts FROM access_tokens
+                 WHERE refresh_token = $1 AND user_id = $2 AND device_id = $3
+                   AND puppets_user_id IS NULL AND (expires_ts IS NULL OR expires_ts > $4)
+                 ORDER BY created_ts DESC LIMIT 1",
+            )
+            .bind(&successor)
+            .bind(&user)
+            .bind(&device)
+            .bind(now)
+            .fetch_optional(&mut *tx)
             .await?;
-        Ok(())
+            (successor, access)
+        } else {
+            sqlx::query(
+                "WITH successor AS (
+                     INSERT INTO refresh_tokens (token, user_id, device_id, created_ts)
+                     VALUES ($2, $3, $4, $5) RETURNING token
+                 )
+                 UPDATE refresh_tokens SET next_token = successor.token
+                 FROM successor WHERE refresh_tokens.token = $1",
+            )
+            .bind(source)
+            .bind(new_refresh)
+            .bind(&user)
+            .bind(&device)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            (new_refresh.to_owned(), None)
+        };
+        let (access_token, access_expires_ts) = if let Some(access) = access {
+            access
+        } else {
+            let expires = now.saturating_add(access_lifetime_ms);
+            sqlx::query(
+                "INSERT INTO access_tokens (token, user_id, device_id, created_ts, expires_ts, refresh_token)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(new_access)
+            .bind(&user)
+            .bind(&device)
+            .bind(now)
+            .bind(expires)
+            .bind(&refresh)
+            .execute(&mut *tx)
+            .await?;
+            (new_access.to_owned(), Some(expires))
+        };
+        let user_id = OwnedUserId::try_from(user).map_err(|e| Error::Corrupt(e.to_string()))?;
+        tx.commit().await?;
+        Ok(RefreshRotation::Rotated(RotatedTokens {
+            user_id,
+            device_id: OwnedDeviceId::from(device),
+            access_token,
+            refresh_token: refresh,
+            access_expires_ts,
+            revoked_access_tokens,
+        }))
     }
 }

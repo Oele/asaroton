@@ -2155,6 +2155,201 @@ async fn a_call_dropped_while_its_transaction_begins_leaves_the_connection_clean
     }
 }
 
+async fn create_refreshable_session(store: &PostgresStore) {
+    let alice = user_id!("@alice:example.org");
+    store
+        .create_user(NewUser {
+            user_id: alice.to_owned(),
+            password_hash: None,
+            display_name: None,
+            is_admin: false,
+            is_guest: false,
+            appservice_id: None,
+        })
+        .await
+        .unwrap();
+    store
+        .create_device_session(asaroton_store::NewDeviceSession {
+            user_id: alice,
+            device_id: device_id!("PHONE"),
+            display_name: Some("Alice's phone"),
+            access_token: "access0",
+            access_expires_ts: None,
+            refresh_token: Some("refresh0"),
+        })
+        .await
+        .unwrap();
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn refresh_rotation_retries_return_one_committed_pair(pool: PgPool) {
+    use asaroton_store::RefreshRotation;
+
+    let store = PostgresStore::from_pool(pool);
+    create_refreshable_session(&store).await;
+    let (a, b) = tokio::join!(
+        store.rotate_refresh_token("refresh0", "accessA", "refreshA", 60_000),
+        store.rotate_refresh_token("refresh0", "accessB", "refreshB", 60_000),
+    );
+    let (RefreshRotation::Rotated(a), RefreshRotation::Rotated(b)) = (a.unwrap(), b.unwrap())
+    else {
+        panic!("both requests should get the same pair");
+    };
+    assert_eq!(a.refresh_token, b.refresh_token);
+    assert_eq!(a.access_token, b.access_token);
+    assert_eq!(a.access_expires_ts, b.access_expires_ts);
+    assert!(a.revoked_access_tokens.is_empty() && b.revoked_access_tokens.is_empty());
+
+    // A conflicting final access-token write must roll back both the successor link and
+    // predecessor revocation. A fresh attempt can then finish the rotation.
+    assert!(
+        store
+            .rotate_refresh_token(&a.refresh_token, &a.access_token, "aborted", 60_000)
+            .await
+            .is_err()
+    );
+    assert!(store.get_refresh_token("aborted").await.unwrap().is_none());
+    assert!(store.get_refresh_token("refresh0").await.unwrap().is_some());
+    assert!(store.get_access_token("access0").await.unwrap().is_some());
+    assert!(
+        store
+            .get_refresh_token(&a.refresh_token)
+            .await
+            .unwrap()
+            .unwrap()
+            .next_token
+            .is_none()
+    );
+    let RefreshRotation::Rotated(next) = store
+        .rotate_refresh_token(&a.refresh_token, "access2", "refresh2", 60_000)
+        .await
+        .unwrap()
+    else {
+        panic!("the next rotation should succeed");
+    };
+    assert_eq!(next.revoked_access_tokens, ["access0"]);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn refresh_rotation_after_device_reuse_keeps_device_keys_and_metadata(pool: PgPool) {
+    use asaroton_store::{E2eeStore, NewDeviceSession, RefreshRotation};
+
+    let store = PostgresStore::from_pool(pool);
+    create_refreshable_session(&store).await;
+    let alice = user_id!("@alice:example.org");
+    let phone = device_id!("PHONE");
+    let device = store.get_device(alice, phone).await.unwrap().unwrap();
+    let keys = json!({"keys": {"ed25519:PHONE": "fixture"}});
+    store.set_device_keys(alice, phone, &keys).await.unwrap();
+
+    store.delete_device_tokens(alice, phone).await.unwrap();
+    store
+        .create_device_session(NewDeviceSession {
+            user_id: alice,
+            device_id: phone,
+            display_name: None,
+            access_token: "new-access",
+            access_expires_ts: None,
+            refresh_token: Some("new-refresh"),
+        })
+        .await
+        .unwrap();
+    assert_eq!(store.get_device(alice, phone).await.unwrap(), Some(device));
+    assert_eq!(
+        store.get_device_keys(alice, phone).await.unwrap(),
+        Some(keys)
+    );
+    assert!(store.get_access_token("access0").await.unwrap().is_none());
+    assert!(matches!(
+        store
+            .rotate_refresh_token("refresh0", "a", "r", 60_000)
+            .await
+            .unwrap(),
+        RefreshRotation::Unknown
+    ));
+    assert!(matches!(
+        store.rotate_refresh_token("new-refresh", "a", "r", 60_000).await.unwrap(),
+        RefreshRotation::Rotated(pair) if pair.user_id.as_str() == alice.as_str() && pair.device_id.as_str() == phone.as_str()
+    ));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn refresh_rotation_handles_expired_access_and_refresh_tokens(pool: PgPool) {
+    use asaroton_store::RefreshRotation;
+
+    let store = PostgresStore::from_pool(pool.clone());
+    create_refreshable_session(&store).await;
+    let rotate =
+        |source, access, refresh| store.rotate_refresh_token(source, access, refresh, 60_000);
+    assert!(matches!(
+        rotate("refresh0", "access1", "refresh1").await.unwrap(),
+        RefreshRotation::Rotated(_)
+    ));
+    sqlx::query("UPDATE access_tokens SET expires_ts=created_ts WHERE token='access1'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let RefreshRotation::Rotated(retry) = rotate("refresh0", "access2", "unused").await.unwrap()
+    else {
+        panic!("retrying a live refresh token should succeed");
+    };
+    assert_eq!(retry.access_token, "access2");
+    assert_eq!(retry.refresh_token, "refresh1");
+    assert!(store.get_refresh_token("unused").await.unwrap().is_none());
+
+    sqlx::query("UPDATE refresh_tokens SET expires_ts=created_ts WHERE token='refresh1'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        rotate("refresh1", "access3", "refresh3").await.unwrap(),
+        RefreshRotation::Expired
+    ));
+    assert!(store.get_refresh_token("refresh0").await.unwrap().is_some());
+    assert!(store.get_refresh_token("refresh3").await.unwrap().is_none());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn refresh_rotation_queued_during_admin_deactivation_and_reactivation(pool: PgPool) {
+    use asaroton_store::RefreshRotation;
+
+    let store = PostgresStore::from_pool(pool.clone());
+    let alice = user_id!("@alice:example.org");
+    create_refreshable_session(&store).await;
+
+    // Queue the real administrative writes and the rotation on the same account, in that
+    // order. Wait for PostgreSQL to confirm each arrival before starting the next operation.
+    let mut gate = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM users WHERE user_id = $1 FOR UPDATE")
+        .bind(alice.as_str())
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    const WAITERS: &str = "SELECT count(*) >= $1 FROM pg_stat_activity
+        WHERE datname=current_database() AND wait_event_type='Lock'";
+    let mut deactivate = store.deactivate_account(alice);
+    tokio::select! {
+        r = &mut deactivate => panic!("deactivation finished before the account was released: {r:?}"),
+        () = until(&pool, WAITERS, 1) => {}
+    }
+    let mut reactivate = store.set_deactivated(alice, false);
+    tokio::select! {
+        r = &mut reactivate => panic!("reactivation finished before the account was released: {r:?}"),
+        () = until(&pool, WAITERS, 2) => {}
+    }
+    let mut refresh = store.rotate_refresh_token("refresh0", "access1", "refresh1", 60_000);
+    tokio::select! {
+        r = &mut refresh => panic!("rotation finished before the account was released: {r:?}"),
+        () = until(&pool, WAITERS, 3) => {}
+    }
+    gate.rollback().await.unwrap();
+    let ((), (), result) = tokio::try_join!(deactivate, reactivate, refresh).unwrap();
+    assert!(!store.get_user(alice).await.unwrap().unwrap().is_deactivated);
+    assert!(matches!(result, RefreshRotation::Unknown));
+    assert!(store.get_refresh_token("refresh1").await.unwrap().is_none());
+    assert!(store.get_access_token("access1").await.unwrap().is_none());
+}
+
 /// A refresh token is kept until what replaced it is used, and then goes together with the
 /// access tokens that were handed out with it.
 #[sqlx::test(migrations = "./migrations")]
