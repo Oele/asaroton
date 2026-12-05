@@ -30,6 +30,8 @@ use sqlx::{PgPool, Row, postgres::PgPoolOptions};
 use crate::config::Config;
 
 #[cfg(test)]
+mod current_state_tests;
+#[cfg(test)]
 mod media_tests;
 #[cfg(test)]
 mod profile_tests;
@@ -976,17 +978,21 @@ impl Importer {
     }
 
     async fn memberships_and_extremities(&self) -> anyhow::Result<()> {
-        let rows = sqlx::query("SELECT room_id, type, state_key, event_id, membership FROM current_state_events WHERE room_id = ANY($1)")
-            .bind(&self.rooms).fetch_all(&self.src).await?;
+        const BATCH_SIZE: usize = 5_000;
+        let mut chunks = sqlx::query_as::<_, (String, String, String, String, Option<String>)>(
+            "SELECT room_id, type, state_key, event_id, membership FROM current_state_events WHERE room_id = ANY($1)",
+        )
+        .bind(&self.rooms)
+        .fetch(&self.src)
+        .chunks(BATCH_SIZE);
         let mut n = 0usize;
-        for chunk in rows.chunks(5000) {
-            let r: Vec<String> = chunk.iter().map(|x| x.get("room_id")).collect();
-            let t: Vec<String> = chunk.iter().map(|x| x.get("type")).collect();
-            let k: Vec<String> = chunk.iter().map(|x| x.get("state_key")).collect();
-            let e: Vec<String> = chunk.iter().map(|x| x.get("event_id")).collect();
-            let m: Vec<Option<String>> = chunk.iter().map(|x| x.get("membership")).collect();
+        while let Some(chunk) = chunks.next().await {
+            let (rooms, types, keys, events, memberships) = chunk
+                .into_iter()
+                .collect::<sqlx::Result<(Vec<_>, Vec<_>, Vec<_>, Vec<_>, Vec<_>)>>()?;
             n += sqlx::query("INSERT INTO current_state_events (room_id, event_type, state_key, event_id, membership) SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[]) ON CONFLICT DO NOTHING")
-                .bind(&r).bind(&t).bind(&k).bind(&e).bind(&m).execute(&self.dst).await?.rows_affected() as usize;
+                .bind(&rooms).bind(&types).bind(&keys).bind(&events).bind(&memberships)
+                .execute(&self.dst).await?.rows_affected() as usize;
         }
         // Membership rows from the current member events, with Synapse's forgotten flag.
         let nm = sqlx::query(
@@ -1000,26 +1006,48 @@ impl Importer {
              ON CONFLICT (room_id, user_id) DO NOTHING",
         )
         .execute(&self.dst).await?.rows_affected();
-        let forgotten = sqlx::query("SELECT DISTINCT room_id, user_id FROM room_memberships WHERE forgotten = 1 AND user_id = ANY($1) AND room_id = ANY($2)")
-            .bind(&self.active_users).bind(&self.rooms).fetch_all(&self.src).await?;
-        for r in &forgotten {
+        let mut chunks = sqlx::query_as::<_, (String, String)>(
+            "SELECT DISTINCT room_id, user_id FROM room_memberships
+             WHERE forgotten = 1 AND user_id = ANY($1) AND room_id = ANY($2)",
+        )
+        .bind(&self.active_users)
+        .bind(&self.rooms)
+        .fetch(&self.src)
+        .chunks(BATCH_SIZE);
+        let mut forgotten = 0usize;
+        while let Some(chunk) = chunks.next().await {
+            let (rooms, users): (Vec<_>, Vec<_>) =
+                chunk.into_iter().collect::<sqlx::Result<_>>()?;
             sqlx::query(
-                "UPDATE room_memberships SET forgotten = TRUE WHERE room_id = $1 AND user_id = $2",
+                "UPDATE room_memberships m SET forgotten = TRUE
+                 FROM UNNEST($1::text[], $2::text[]) AS f(room_id, user_id)
+                 WHERE m.room_id = f.room_id AND m.user_id = f.user_id",
             )
-            .bind(r.get::<String, _>("room_id"))
-            .bind(r.get::<String, _>("user_id"))
+            .bind(&rooms)
+            .bind(&users)
             .execute(&self.dst)
             .await?;
+            forgotten += rooms.len();
         }
-        let ext = sqlx::query(
+        let mut chunks = sqlx::query_as::<_, (String, String)>(
             "SELECT room_id, event_id FROM event_forward_extremities WHERE room_id = ANY($1)",
         )
         .bind(&self.rooms)
-        .fetch_all(&self.src)
-        .await?;
-        for r in &ext {
-            sqlx::query("INSERT INTO forward_extremities (room_id, event_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
-                .bind(r.get::<String, _>("room_id")).bind(r.get::<String, _>("event_id")).execute(&self.dst).await?;
+        .fetch(&self.src)
+        .chunks(BATCH_SIZE);
+        let mut extremities = 0usize;
+        while let Some(chunk) = chunks.next().await {
+            let (rooms, events): (Vec<_>, Vec<_>) =
+                chunk.into_iter().collect::<sqlx::Result<_>>()?;
+            sqlx::query(
+                "INSERT INTO forward_extremities (room_id, event_id)
+                 SELECT * FROM UNNEST($1::text[], $2::text[]) ON CONFLICT DO NOTHING",
+            )
+            .bind(&rooms)
+            .bind(&events)
+            .execute(&self.dst)
+            .await?;
+            extremities += rooms.len();
         }
         // Gaps: prev events referenced but not held.
         let missing = sqlx::query(
@@ -1030,9 +1058,7 @@ impl Importer {
         )
         .execute(&self.dst).await?.rows_affected();
         println!(
-            "current state: {n}, memberships: {nm}, forgotten: {}, extremities: {}, missing prevs: {missing}",
-            forgotten.len(),
-            ext.len()
+            "current state: {n}, memberships: {nm}, forgotten: {forgotten}, extremities: {extremities}, missing prevs: {missing}"
         );
         Ok(())
     }
