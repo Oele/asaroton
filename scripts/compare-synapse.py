@@ -117,9 +117,11 @@ compare("saved filters for active users",
             WHERE full_user_id = ANY({users_arr})""",
         f"SELECT user_id, filter_id, filter_json FROM filters WHERE user_id = ANY({users_arr})",
         unpack=saved_filter, changed_message="filter definition differs")
-compare("media per active user",
-        f"SELECT user_id, count(*) FROM local_media_repository WHERE user_id = ANY({users_arr}) GROUP BY 1",
-        f"SELECT user_id, count(*) FROM media WHERE user_id = ANY({users_arr}) GROUP BY 1")
+compare("pending and completed media per active user",
+        f"""SELECT user_id, count(*) FILTER (WHERE media_length IS NULL), count(media_length)
+            FROM local_media_repository WHERE user_id = ANY({users_arr}) GROUP BY user_id""",
+        f"""SELECT user_id, count(*) FILTER (WHERE uploaded_ts IS NULL), count(uploaded_ts)
+            FROM media WHERE user_id = ANY({users_arr}) GROUP BY user_id""")
 compare("pushers per active user",
         f"SELECT user_name, count(*) FROM pushers WHERE user_name = ANY({users_arr}) AND COALESCE(enabled, true) GROUP BY 1",
         f"SELECT user_id, count(*) FROM pushers WHERE user_id = ANY({users_arr}) GROUP BY 1")

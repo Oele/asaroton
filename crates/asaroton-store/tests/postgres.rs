@@ -1000,6 +1000,51 @@ async fn signing_keys(pool: PgPool) {
     );
 }
 
+#[sqlx::test(migrations = "./migrations")]
+async fn completing_media_preserves_reservation_metadata(pool: PgPool) {
+    use asaroton_store::MediaInfo;
+
+    let store = PostgresStore::from_pool(pool);
+    let reservation = MediaInfo {
+        server_name: server_name!("example.org").to_owned(),
+        media_id: "reserved".into(),
+        user_id: Some(user_id!("@alice:example.org").to_owned()),
+        content_type: None,
+        size: None,
+        upload_name: None,
+        sha256: None,
+        created_ts: 100,
+        uploaded_ts: None,
+        quarantined: true,
+    };
+    store.create_media(&reservation).await.unwrap();
+    let upload = MediaInfo {
+        content_type: Some("text/plain".into()),
+        size: Some(5),
+        upload_name: Some("hello.txt".into()),
+        sha256: Some("digest".into()),
+        uploaded_ts: Some(200),
+        user_id: None,
+        created_ts: 200,
+        quarantined: false,
+        ..reservation.clone()
+    };
+    store.complete_media_upload(&upload).await.unwrap();
+    let stored = store
+        .get_media(&reservation.server_name, &reservation.media_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        stored,
+        Some(MediaInfo {
+            user_id: reservation.user_id,
+            created_ts: reservation.created_ts,
+            quarantined: reservation.quarantined,
+            ..upload
+        })
+    );
+}
+
 /// The freeze of the unauthenticated media endpoints is recorded once: later starts get the
 /// first time back, not their own.
 #[sqlx::test(migrations = "./migrations")]

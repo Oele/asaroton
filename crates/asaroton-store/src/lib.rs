@@ -1070,7 +1070,9 @@ pub trait FederationStore: Send + Sync {
 #[async_trait]
 pub trait MediaStore: Send + Sync {
     async fn create_media(&self, info: &MediaInfo) -> Result<()>;
-    async fn update_media(&self, info: &MediaInfo) -> Result<()>;
+    /// Record file metadata and upload time for a reservation. Its stored owner, creation
+    /// time and quarantine status remain authoritative.
+    async fn complete_media_upload(&self, info: &MediaInfo) -> Result<()>;
     async fn get_media(
         &self,
         server_name: &ServerName,

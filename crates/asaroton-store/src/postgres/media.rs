@@ -62,20 +62,18 @@ impl MediaStore for PostgresStore {
         }
     }
 
-    async fn update_media(&self, m: &MediaInfo) -> Result<()> {
+    async fn complete_media_upload(&self, m: &MediaInfo) -> Result<()> {
         sqlx::query(
-            "UPDATE media SET user_id = $3, content_type = $4, size = $5, upload_name = $6, sha256 = $7,
-                uploaded_ts = $8, quarantined = $9 WHERE server_name = $1 AND media_id = $2",
+            "UPDATE media SET content_type = $3, size = $4, upload_name = $5, sha256 = $6,
+                uploaded_ts = $7 WHERE server_name = $1 AND media_id = $2",
         )
         .bind(m.server_name.as_str())
         .bind(&m.media_id)
-        .bind(m.user_id.as_ref().map(|u| u.as_str()))
         .bind(&m.content_type)
         .bind(m.size)
         .bind(&m.upload_name)
         .bind(&m.sha256)
         .bind(m.uploaded_ts)
-        .bind(m.quarantined)
         .execute(&self.pool)
         .await?;
         Ok(())

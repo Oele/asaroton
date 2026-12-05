@@ -28,6 +28,8 @@ use sqlx::{PgPool, Row, postgres::PgPoolOptions};
 
 use crate::config::Config;
 
+#[cfg(test)]
+mod media_tests;
 mod push_rules;
 
 #[derive(Debug, clap::Args)]
@@ -1080,15 +1082,27 @@ impl Importer {
         }
         for r in &rows {
             let media_id: String = r.get("media_id");
+            let size = r.get::<Option<i32>, _>("media_length").map(i64::from);
+            // A NULL length reserves the ID. Keep its original age for the upload deadline.
+            let created_ts = r
+                .get::<Option<i64>, _>("created_ts")
+                .unwrap_or(if size.is_some() { self.now } else { 0 });
+            let uploaded_ts = size.map(|_| created_ts);
+            // A rehearsal rerun can repair reservations an older importer stamped as uploaded.
+            // An upload completed since that import has a size (including zero).
             n += sqlx::query(
                 "INSERT INTO media (server_name, media_id, user_id, content_type, size, upload_name, sha256, created_ts, uploaded_ts, quarantined)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9) ON CONFLICT DO NOTHING",
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                 ON CONFLICT (server_name, media_id) DO UPDATE SET uploaded_ts = NULL, created_ts = EXCLUDED.created_ts
+                 WHERE EXCLUDED.size IS NULL AND media.size IS NULL AND media.user_id = EXCLUDED.user_id
+                   AND media.uploaded_ts = media.created_ts",
             )
             .bind(&self.server_name).bind(&media_id).bind(r.get::<Option<String>, _>("user_id")).bind(r.get::<Option<String>, _>("media_type"))
-            .bind(r.get::<Option<i32>, _>("media_length").map(i64::from)).bind(r.get::<Option<String>, _>("upload_name")).bind(r.get::<Option<String>, _>("sha256"))
-            .bind(r.get::<Option<i64>, _>("created_ts").unwrap_or(self.now)).bind(r.get::<Option<String>, _>("quarantined_by").is_some())
+            .bind(size).bind(r.get::<Option<String>, _>("upload_name")).bind(r.get::<Option<String>, _>("sha256"))
+            .bind(created_ts).bind(uploaded_ts).bind(r.get::<Option<String>, _>("quarantined_by").is_some())
             .execute(&self.dst).await?.rows_affected() as usize;
             if let Some(src) = src
+                && uploaded_ts.is_some()
                 && media_id.len() > 4
             {
                 let from = src

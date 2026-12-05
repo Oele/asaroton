@@ -209,7 +209,7 @@ impl Services {
             quarantined: false,
         };
         if existing.is_some() {
-            self.store.update_media(&info).await?;
+            self.store.complete_media_upload(&info).await?;
         } else {
             self.store.create_media(&info).await?;
         }
