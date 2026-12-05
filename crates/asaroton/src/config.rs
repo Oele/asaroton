@@ -262,6 +262,9 @@ pub struct RegistrationConfig {
     /// Require a registration token (MSC3231) when `enabled`.
     #[serde(default)]
     pub require_token: bool,
+    /// Minimum length of a newly chosen password, in Unicode scalar values.
+    #[serde(default)]
+    pub minimum_password_length: usize,
     /// Allow guest accounts.
     #[serde(default)]
     pub allow_guests: bool,
@@ -967,6 +970,8 @@ fn default_notices_name() -> String {
 #[serde(deny_unknown_fields, default)]
 pub struct OauthConfig {
     pub enabled: bool,
+    /// Allow browser signup when public registration is open and requires no token.
+    pub registration: bool,
     /// Where the authorization server's pages and endpoints live, below the public URL.
     pub path: String,
     /// The device authorization grant (RFC 8628), which signing in with a QR code uses.
@@ -977,6 +982,7 @@ impl Default for OauthConfig {
     fn default() -> Self {
         OauthConfig {
             enabled: false,
+            registration: false,
             path: "/_lithostroton".into(),
             device_authorization: true,
         }

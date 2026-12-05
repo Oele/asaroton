@@ -92,6 +92,32 @@ impl Services {
         Ok(!self.store.user_exists(&user_id).await?)
     }
 
+    /// Check a password being set on an account, counting Unicode scalar values.
+    pub fn validate_new_password(&self, password: &str) -> Result<()> {
+        let minimum = self.config.minimum_password_length;
+        if password.chars().take(minimum).count() < minimum {
+            return Err(Error::matrix(
+                ruma::api::error::ErrorKind::WeakPassword,
+                http::StatusCode::BAD_REQUEST,
+                format!("Choose a password with at least {minimum} characters."),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Interactive signup also limits the size of the password in bytes.
+    pub fn validate_registration_password(&self, password: &str) -> Result<()> {
+        if password.len() > 512 {
+            return Err(Error::invalid_param("Password too long."));
+        }
+        self.validate_new_password(password)
+    }
+
+    async fn hash_new_password(&self, password: &str) -> Result<String> {
+        self.validate_new_password(password)?;
+        hash_password_async(password).await
+    }
+
     /// Create an account. Does not create a device or token; see [`Services::create_session`].
     pub async fn register(&self, reg: Registration) -> Result<User> {
         let user_id = match &reg.localpart {
@@ -113,7 +139,7 @@ impl Services {
             }
         };
         let password_hash = match &reg.password {
-            Some(pw) => Some(new_password_hash(pw).await?),
+            Some(pw) => Some(self.hash_new_password(pw).await?),
             None => None,
         };
         let display_name = reg
@@ -331,7 +357,7 @@ impl Services {
             self.store.get_email_password_credential(&address).await?
         else {
             // Spend one password hash whether or not a verified account has a password.
-            drop(new_password_hash(password).await?);
+            drop(hash_password_async(password).await?);
             return Err(Error::forbidden("Invalid username or password."));
         };
         if !self
@@ -482,7 +508,7 @@ impl Services {
         keep_device: Option<&DeviceId>,
         keep_token: Option<&str>,
     ) -> Result<()> {
-        let hash = new_password_hash(new_password).await?;
+        let hash = self.hash_new_password(new_password).await?;
         self.store.set_password_hash(user_id, Some(&hash)).await?;
         if logout_others {
             self.store
@@ -509,7 +535,7 @@ impl Services {
         new_password: &str,
         now: i64,
     ) -> Result<bool> {
-        let hash = new_password_hash(new_password).await?;
+        let hash = self.hash_new_password(new_password).await?;
         let Some(reset) = self
             .store
             .finish_email_reset(user_id, digest, &hash, now)
@@ -612,7 +638,7 @@ fn session_write_error(error: asaroton_store::Error) -> Error {
     }
 }
 
-async fn new_password_hash(password: &str) -> Result<String> {
+async fn hash_password_async(password: &str) -> Result<String> {
     let password = password.to_owned();
     tokio::task::spawn_blocking(move || hash_password(&password))
         .await

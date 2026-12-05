@@ -66,8 +66,15 @@ bind = "0.0.0.0:8448"
 
 [registration]
 enabled = false
+# Minimum length for newly chosen passwords, in Unicode scalar values.
+# minimum_password_length = 0
 # Synapse-compatible shared-secret registration (/_synapse/admin/v1/register):
 # shared_secret = "change-me"
+
+[oauth]
+enabled = false
+# Browser signup also requires open registration without a registration token.
+# registration = false
 
 [rate_limiting]
 enabled = true

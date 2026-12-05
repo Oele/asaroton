@@ -212,6 +212,7 @@ fn service_config(
                 usable
             }),
         registration_requires_token: config.registration.require_token,
+        minimum_password_length: config.registration.minimum_password_length,
         allow_guests: config.registration.allow_guests,
         federation_disabled: config.federation.disabled,
         trusted_key_servers: trusted,

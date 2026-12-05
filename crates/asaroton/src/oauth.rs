@@ -16,12 +16,12 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use asaroton_service::Services;
+use asaroton_service::{Services, account::Registration};
 use asaroton_store::{DynStore, now_ts};
 use async_trait::async_trait;
 use lithostroton::{
-    AccountDeactivation, AccountEmail, Device, Embedded, Host, HostError, NewSession, Session,
-    Store, StoreError, TokenKind, TokenStatus, Tokens, User,
+    AccountDeactivation, AccountEmail, Availability, Device, Embedded, Host, HostError, NewSession,
+    NewUser, Session, Store, StoreError, TokenKind, TokenStatus, Tokens, User,
 };
 use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
 
@@ -43,6 +43,12 @@ pub async fn start(services: &Arc<Services>, config: &Config) -> anyhow::Result<
     let mut oauth = lithostroton::Config::new(issuer, config.server_name.clone());
     oauth.secret_key = Some(secret_key(&services.store).await?);
     oauth.device_authorization = config.oauth.device_authorization;
+    // The browser host currently creates accounts without invitation evidence.
+    let registration = config.oauth.registration
+        && config.registration.enabled
+        && !config.registration.require_token;
+    oauth.registration = registration;
+    oauth.registration_policy.minimum_password_length = config.registration.minimum_password_length;
     // A lab without asaroton's rate limits goes without lithostroton's as well (its password
     // limits included): never in production.
     if !config.rate_limiting.enabled {
@@ -53,6 +59,7 @@ pub async fn start(services: &Arc<Services>, config: &Config) -> anyhow::Result<
         oauth,
         Arc::new(AsarotonHost {
             services: services.clone(),
+            registration,
             mail: services.config.email.as_ref().map(|settings| {
                 mail::MailQueue::new(settings.clone(), config.server_name.to_string())
             }),
@@ -95,6 +102,7 @@ async fn secret_key(store: &DynStore) -> anyhow::Result<[u8; 32]> {
 /// What lithostroton asks of asaroton.
 pub struct AsarotonHost {
     services: Arc<Services>,
+    registration: bool,
     mail: Option<mail::MailQueue>,
 }
 
@@ -104,6 +112,10 @@ fn failed(e: impl std::fmt::Display) -> HostError {
 
 fn host_error(e: asaroton_service::Error) -> HostError {
     match e {
+        asaroton_service::Error::Matrix {
+            kind: ruma::api::error::ErrorKind::UserInUse,
+            ..
+        } => HostError::Taken,
         asaroton_service::Error::Matrix {
             status, message, ..
         } if status.is_client_error() => HostError::Refused(message),
@@ -134,6 +146,27 @@ async fn verify_against_dummy(password: &str) {
 }
 
 impl AsarotonHost {
+    fn registration_user_id(&self, localpart: &str) -> Result<OwnedUserId, HostError> {
+        if !self.registration {
+            return Err(HostError::Unsupported);
+        }
+        let id = self
+            .services
+            .validate_localpart(localpart)
+            .map_err(host_error)?;
+        if self
+            .services
+            .appservices
+            .exclusive_owner_of_user(&id)
+            .is_some()
+        {
+            return Err(HostError::Refused(
+                "User ID is reserved by an application service.".into(),
+            ));
+        }
+        Ok(id)
+    }
+
     async fn password_user(
         &self,
         username: &str,
@@ -274,6 +307,41 @@ impl Host for AsarotonHost {
 
     fn account_deactivation(&self) -> Option<&dyn AccountDeactivation> {
         Some(self)
+    }
+
+    async fn localpart_available(&self, localpart: &str) -> Result<Availability, HostError> {
+        let id = match self.registration_user_id(localpart) {
+            Ok(id) => id,
+            Err(HostError::Refused(reason)) => return Ok(Availability::Invalid(reason)),
+            Err(e) => return Err(e),
+        };
+        Ok(
+            if self.services.store.user_exists(&id).await.map_err(failed)? {
+                Availability::Taken
+            } else {
+                Availability::Available
+            },
+        )
+    }
+
+    async fn create_user(&self, new: NewUser) -> Result<User, HostError> {
+        let id = self.registration_user_id(&new.localpart)?;
+        self.services
+            .validate_registration_password(&new.password)
+            .map_err(host_error)?;
+        let user = self
+            .services
+            .register(Registration {
+                localpart: Some(id.localpart().to_owned()),
+                password: Some(new.password),
+                ..Registration::default()
+            })
+            .await
+            .map_err(host_error)?;
+        Ok(User {
+            user_id: user.user_id.to_string(),
+            display_name: user.display_name,
+        })
     }
 
     async fn check_password(

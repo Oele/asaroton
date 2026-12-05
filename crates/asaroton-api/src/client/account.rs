@@ -234,9 +234,7 @@ pub async fn register(
     let Some(password) = body.password.clone() else {
         return Err(Error::missing_param("Missing password."));
     };
-    if password.len() > 512 {
-        return Err(Error::invalid_param("Password too long."));
-    }
+    services.validate_registration_password(&password)?;
     let user = services
         .register(Registration {
             localpart: body.username.clone(),
