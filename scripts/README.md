@@ -127,7 +127,7 @@ They need `cargo build`, the development database role from `.env.example`, and 
 | `scripts/adduser.py NAME [--admin]` | Registers a user through the shared-secret endpoint (see `docs/deployment.md`) |
 | `scripts/deploy.sh [status]` | Checks, builds and deploys: this machine first, then the remote host named in `ASAROTON_DEPLOY_REMOTE` (see `docs/deployment.md`) |
 | `scripts/loadtest.py --users 50` | A synthetic client swarm against a running server |
-| `scripts/compare-synapse.py SYNAPSE_DSN ASAROTON_DSN` | After `asaroton import-synapse`: compares accounts by Matrix ID and deactivation status, and reports differences in the selected room and user data |
+| `scripts/compare-synapse.py SYNAPSE_DSN ASAROTON_DSN` | After `asaroton import-synapse`: checks deactivation, administrator privileges and guest status by Matrix ID, and reports differences in the selected room and user data |
 | `scripts/leave-unrecorded.py LIST` | After a migration that left rooms out: makes this server's accounts leave rooms that other servers still count them in |
 | `scripts/emulab/` | Element X in an Android emulator and a headless Element Web against a test server; see its README |
 - `forgetleavetest.py`: a room left and forgotten on one device is shown as left, once, to another device's sliding sync connection; invite and joined, both dialects (#125).

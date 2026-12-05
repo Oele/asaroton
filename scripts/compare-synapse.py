@@ -95,8 +95,16 @@ compare("media per active user",
 compare("pushers per active user",
         f"SELECT user_name, count(*) FROM pushers WHERE user_name = ANY({users_arr}) AND COALESCE(enabled, true) GROUP BY 1",
         f"SELECT user_id, count(*) FROM pushers WHERE user_id = ANY({users_arr}) GROUP BY 1")
-compare("deactivation status per account",
-        "SELECT name, CASE deactivated WHEN 0 THEN 'active' WHEN 1 THEN 'deactivated' ELSE 'unknown' END FROM users",
-        "SELECT user_id, CASE WHEN is_deactivated THEN 'deactivated' ELSE 'active' END FROM users")
+compare("deactivation, admin and guest status per account",
+        """SELECT name,
+                  CASE deactivated WHEN 0 THEN 'active' WHEN 1 THEN 'deactivated' ELSE 'unknown' END,
+                  CASE WHEN admin <> 0 THEN 'admin' ELSE 'non-admin' END,
+                  CASE WHEN is_guest <> 0 THEN 'guest' ELSE 'non-guest' END
+           FROM users""",
+        """SELECT user_id,
+                  CASE WHEN is_deactivated THEN 'deactivated' ELSE 'active' END,
+                  CASE WHEN is_admin THEN 'admin' ELSE 'non-admin' END,
+                  CASE WHEN is_guest THEN 'guest' ELSE 'non-guest' END
+           FROM users""")
 print("OK" if problems == 0 else f"{problems} differences")
 sys.exit(1 if problems else 0)
