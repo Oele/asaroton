@@ -63,8 +63,10 @@ client traffic, federation and outbound push traffic isolated during the rehears
    definition. It expects deactivated accounts to have empty profiles. The report
    identifies profile mismatches by Matrix user ID.
    For each selected room it checks the room version and whether the room is listed
-   in the public directory. Each local alias for a selected
-   room must point to the same room after the import. The script also checks record counts,
+   in the public directory. Each local alias for a selected room must point to the same
+   room after the import. The script compares each selected state group's ID, room and
+   parent group. If the source parent is missing or belongs to an excluded room, the
+   imported group must have no parent. The script also checks record counts,
    latest stream positions and forward extremities. It prints `OK` when all comparisons
    agree. Investigate any differences before proceeding.
 

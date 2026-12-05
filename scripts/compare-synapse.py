@@ -78,7 +78,11 @@ def account_profile(row):
     user, definition = row
     return user, user, parse_definition(definition, "profile", user)
 
-def json_rows(side, dsn, sql, parse):
+def state_group(row):
+    group_id, room, parent = row
+    return int(group_id), f"state group {group_id}", (room, parent)
+
+def ordered_rows(side, dsn, sql, parse):
     # FETCH_COUNT bounds libpq's result buffer. A large account list can exceed the
     # command-line size limit, so pass the query on stdin.
     with tempfile.TemporaryFile() as query:
@@ -97,12 +101,12 @@ def json_rows(side, dsn, sql, parse):
             if status := proc.wait():
                 sys.exit(status)
 
-def compare_json_records(title, source_sql, target_sql, parse, changed):
+def compare_records(title, source_sql, target_sql, parse, changed):
     source_count = target_count = differences = 0
     examples = []
     by_id = itemgetter(0)
-    with closing(json_rows("synapse", syn, source_sql, parse)) as source, \
-         closing(json_rows("asaroton", tes, target_sql, parse)) as target:
+    with closing(ordered_rows("synapse", syn, source_sql, parse)) as source, \
+         closing(ordered_rows("asaroton", tes, target_sql, parse)) as target:
         for _, rows in groupby(merge(source, target, key=by_id), key=by_id):
             values = {}
             for _, side, label, value in rows:
@@ -132,8 +136,8 @@ def compare_saved_filters():
                      WHERE full_user_id = ANY({users_arr}) ORDER BY full_user_id COLLATE "C", filter_id"""
     target_sql = f"""SELECT user_id, filter_id, filter_json FROM filters
                      WHERE user_id = ANY({users_arr}) ORDER BY user_id COLLATE "C", filter_id"""
-    return compare_json_records("saved filters for active users", source_sql, target_sql,
-                                saved_filter, "filter definition differs")
+    return compare_records("saved filters for active users", source_sql, target_sql,
+                           saved_filter, "filter definition differs")
 
 def compare_profiles():
     # Build one JSON value so SQL NULL remains distinct from an empty name or avatar.
@@ -147,8 +151,22 @@ def compare_profiles():
                     ORDER BY u.name COLLATE "C" """
     target_sql = """SELECT user_id, jsonb_build_array(display_name, avatar_url, profile_fields)
                     FROM users ORDER BY user_id COLLATE "C" """
-    return compare_json_records("profiles per account", source_sql, target_sql,
-                                account_profile, "profile differs")
+    return compare_records("profiles per account", source_sql, target_sql,
+                           account_profile, "profile differs")
+
+def compare_state_groups():
+    # The importer retains a parent only if its ID belongs to a selected group.
+    source_sql = f"""SELECT g.id, g.room_id, parent.id
+                     FROM (SELECT {arr} AS rooms) selection
+                     CROSS JOIN state_groups g
+                     LEFT JOIN state_group_edges e ON e.state_group = g.id
+                     LEFT JOIN state_groups parent ON parent.id = e.prev_state_group
+                                                  AND parent.room_id = ANY(selection.rooms)
+                     WHERE g.room_id = ANY(selection.rooms) ORDER BY g.id"""
+    target_sql = f"""SELECT id, room_id, prev_group FROM state_groups
+                     WHERE room_id = ANY({arr}) ORDER BY id"""
+    return compare_records("state group identities and parents", source_sql, target_sql,
+                           state_group, "room or parent differs")
 
 listing = "CASE WHEN is_public THEN 'listed' ELSE 'unlisted' END"
 compare("version and directory listing per room",
@@ -175,6 +193,7 @@ compare("latest event per room",
 compare("state groups per room",
         f"SELECT room_id, count(*) FROM state_groups WHERE room_id = ANY({arr}) GROUP BY 1",
         f"SELECT room_id, count(*) FROM state_groups WHERE room_id = ANY({arr}) GROUP BY 1")
+problems += compare_state_groups()
 compare("devices per active user",
         f"SELECT user_id, count(*) FROM devices WHERE user_id = ANY({users_arr}) GROUP BY 1",
         f"SELECT user_id, count(*) FROM devices WHERE user_id = ANY({users_arr}) GROUP BY 1")

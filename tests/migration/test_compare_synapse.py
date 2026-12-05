@@ -31,6 +31,8 @@ case "$sql" in
     *"FROM filters"*) kind=filters; side=destination ;;
     *"JOIN profiles"*) kind=profiles; side=source ;;
     *jsonb_build_array*profile_fields*) kind=profiles; side=destination ;;
+    *state_group_edges*) kind=groups; side=source ;;
+    *prev_group*"FROM state_groups"*) kind=groups; side=destination ;;
     *) exit 0 ;;
 esac
 [ "${batch:-0}" -gt 0 ] || { echo 'missing psql fetch batch' >&2; exit 2; }
@@ -131,6 +133,36 @@ if [ "$side" = source ]; then exit "$SOURCE_STATUS"; else exit "$DEST_STATUS"; f
         self.assertIn("   @left:test: missing in asaroton", lines)
         self.assertIn("   @right:test: only in asaroton", lines)
         self.assertEqual(lines[-1], "5 differences")
+
+    def test_state_group_rooms_and_parents(self):
+        red, blue = "!red:example.org", "!blue:example.org"
+        source = [(0, red, None), (2, red, 0), (10, red, None), (11, blue, None)]
+        result = self.compare(source, source, comparison="groups")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("state group identities and parents: 4 synapse, 4 asaroton, 0 differences",
+                      result.stdout.splitlines())
+
+        # Both rooms retain their original counts. Group 2 loses its parent; 10 and 11 swap rooms.
+        destination = [(0, red, None), (2, red, None), (10, blue, None), (11, red, None)]
+        result = self.compare(source, destination, comparison="groups")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertIn("state group identities and parents: 4 synapse, 4 asaroton, 3 differences", lines)
+        for group in (2, 10, 11):
+            self.assertIn(f"   state group {group}: room or parent differs", lines)
+        self.assertEqual(lines[-1], "3 differences")
+
+    def test_replaced_state_group_id(self):
+        room = "!red:example.org"
+        source = [(1, room, None), (2, room, 1), (10, room, 1)]
+        destination = [(1, room, None), (10, room, 1), (12, room, 1)]
+        result = self.compare(source, destination, comparison="groups")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertIn("state group identities and parents: 3 synapse, 3 asaroton, 2 differences", lines)
+        self.assertIn("   state group 2: missing in asaroton", lines)
+        self.assertIn("   state group 12: only in asaroton", lines)
+        self.assertEqual(lines[-1], "2 differences")
 
 
 if __name__ == "__main__":
