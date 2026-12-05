@@ -4,21 +4,28 @@
 Compares accounts by Matrix ID and checks records for the selected rooms and active users.
 Usage: compare-synapse.py SYNAPSE_DSN ASAROTON_DSN   (libpq connection strings or URLs)
 """
+import csv
+import io
+import os
 import subprocess
 import sys
 
+# Selection arrays for a large migration can exceed the csv module's default field limit.
+csv.field_size_limit(sys.maxsize)
+
 def q(dsn, sql):
     result = subprocess.run(
-        ["psql", "-XAt", "-F", "\t", "-v", "ON_ERROR_STOP=1", "-d", dsn],
-        input=sql + ";\n", stdout=subprocess.PIPE, text=True,
+        ["psql", "-Xt", "--csv", "-v", "ON_ERROR_STOP=1", "-d", dsn],
+        input=(sql + ";\n").encode("utf-8"), stdout=subprocess.PIPE,
+        env={**os.environ, "PGCLIENTENCODING": "UTF8"},
     )
     if result.returncode:
         sys.exit(result.returncode)
-    return [line.split("\t") for line in result.stdout.splitlines()]
+    return csv.reader(io.StringIO(result.stdout.decode("utf-8"), newline=""))
 
 def selection_array(dsn, query):
     # PostgreSQL quotes the whole array so it can also be used on the other database.
-    literal = q(dsn, f"SELECT quote_literal(ARRAY({query})::text)")[0][0]
+    literal = next(q(dsn, f"SELECT quote_literal(ARRAY({query})::text)"))[0]
     return literal + "::text[]"
 
 syn, tes = sys.argv[1], sys.argv[2]
@@ -38,13 +45,17 @@ def compare(label, syn_sql, tes_sql, key=lambda r: r[0]):
     diff = [(k, a.get(k), b.get(k)) for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k)]
     print(f"{label}: {len(a)} synapse, {len(b)} asaroton, {len(diff)} differences")
     for k, x, y in diff[:15]:
-        print(f"   {k}: synapse={x} asaroton={y}")
+        label_key = k if k.isprintable() else repr(k)
+        print(f"   {label_key}: synapse={x} asaroton={y}")
     problems += len(diff)
 
 listing = "CASE WHEN is_public THEN 'listed' ELSE 'unlisted' END"
 compare("version and directory listing per room",
         f"SELECT room_id, COALESCE(room_version, '1'), {listing} FROM rooms WHERE room_id = ANY({arr})",
         f"SELECT room_id, room_version, {listing} FROM rooms WHERE room_id = ANY({arr})")
+compare("room alias destinations",
+        f"SELECT room_alias, room_id FROM room_aliases WHERE room_id = ANY({arr})",
+        f"SELECT alias, room_id FROM room_aliases WHERE room_id = ANY({arr})")
 compare("events per room",
         f"SELECT room_id, count(*) FROM events WHERE room_id = ANY({arr}) GROUP BY 1",
         f"SELECT room_id, count(*) FROM events WHERE room_id = ANY({arr}) GROUP BY 1")
