@@ -15,6 +15,7 @@ export DATABASE_URL="${DATABASE_URL:-postgres://asaroton:asaroton@localhost/asar
 # Patched crates must stay patched: a `cargo update` can silently drop a [patch] entry.
 python3 -I scripts/check-patches.py
 python3 -I tests/packaging/test_notices.py
+python3 -I tests/deploy/test_check_logs.py
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo nextest run --locked --workspace

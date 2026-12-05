@@ -50,18 +50,39 @@ git fetch -q origin
 [ -z "$(git status --porcelain --untracked-files=no)" ] || die "there are uncommitted changes; commit and push first"
 [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || die "HEAD is not origin/main; push first"
 echo "checking $(git log -1 --format='%h %s')"
-# The whole log is kept (one per run, the last few) so a failure can be read afterwards.
+# Keep ten completed check logs. An overlapping check keeps its log locked while it writes.
 CHECK_LOGS="${XDG_CACHE_HOME:-$HOME/.cache}/asaroton-deploy"
 mkdir -p "$CHECK_LOGS"
-CHECK_LOG="$CHECK_LOGS/check-$(date +%Y%m%d-%H%M%S).log"
-# Under pipefail a failing `ls` (no logs yet) would stop the script: find never fails here.
-find "$CHECK_LOGS" -maxdepth 1 -name 'check-*.log' -printf '%T@ %p\n' | sort -rn | tail -n +11 | cut -d' ' -f2- | xargs -r rm -f
-scripts/check.sh >"$CHECK_LOG" 2>&1 || {
-  # A formatting or compiler failure may have none of these markers. Always show the tail and path.
-  grep -m 40 -E "FAIL \[|panicked|assertion|Error" "$CHECK_LOG" || true
-  tail -n 20 "$CHECK_LOG"
-  die "scripts/check.sh fails; not deploying (full log: $CHECK_LOG)"
-}
+(
+  # Serialize creating and pruning logs. Release the directory lock during the check.
+  flock 8
+  CHECK_LOG=$(mktemp "$CHECK_LOGS/check-$(date +%Y%m%d-%H%M%S)-XXXXXXXX.log")
+  exec 9>>"$CHECK_LOG"
+  flock 9
+  flock -u 8
+
+  status=0
+  scripts/check.sh >&9 2>&1 8<&- || status=$?
+
+  flock 8
+  touch -- "$CHECK_LOG"
+  kept=1  # This check's locked log already occupies one slot.
+  find "$CHECK_LOGS" -maxdepth 1 -type f -name 'check-*.log' -printf '%T@ %p\0' |
+    sort -zrn |
+    while IFS= read -r -d '' entry; do
+      path=${entry#* }
+      if flock -n "$path" true; then
+        kept=$((kept + 1))
+        if (( kept > 10 )); then rm -f -- "$path"; fi
+      fi
+    done
+  if (( status != 0 )); then
+    # A formatting or compiler failure may have none of these markers. Always show the tail and path.
+    grep -m 40 -E "FAIL \[|panicked|assertion|Error" "$CHECK_LOG" || true
+    tail -n 20 "$CHECK_LOG"
+    die "scripts/check.sh fails; not deploying (full log: $CHECK_LOG)"
+  fi
+) 8<"$CHECK_LOGS"
 # Cargo may put the release in a configured target directory or a target-triple subdirectory.
 # Take the executable from this build even when it was already up to date.
 BINARY=$(cargo build --locked --release -p asaroton --bin asaroton --message-format=json-render-diagnostics |
