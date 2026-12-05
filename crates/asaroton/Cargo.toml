@@ -48,6 +48,7 @@ async-trait.workspace = true
 futures.workspace = true
 
 [dev-dependencies]
+lithostroton = { workspace = true, features = ["testing"] }
 # Certificates for the TLS tests; the version and backend rustls-acme builds already.
 rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs"] }
 

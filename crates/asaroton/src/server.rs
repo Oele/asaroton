@@ -181,7 +181,7 @@ async fn legacy_media(config: &Config, store: &PostgresStore) -> anyhow::Result<
     Ok(LegacyMedia::FrozenSince(since))
 }
 
-fn service_config(
+pub(super) fn service_config(
     config: &Config,
     legacy_media: LegacyMedia,
 ) -> anyhow::Result<asaroton_service::Config> {

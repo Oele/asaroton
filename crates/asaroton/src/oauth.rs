@@ -842,6 +842,44 @@ impl Store for KvStore {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use asaroton_service::{Services, account::Registration, config::LegacyMedia};
+    use asaroton_store::PostgresStore;
+
+    use super::AsarotonHost;
+
+    #[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+    async fn ordinary_account_satisfies_lithostroton_host_contract(
+        pool: sqlx::PgPool,
+    ) -> anyhow::Result<()> {
+        let config = toml::from_str(
+            "server_name = 'example.org'\ndatabase_url = 'postgres:///unused'\n[oauth]\nenabled = true",
+        )?;
+        let services = Services::new(
+            crate::server::service_config(&config, LegacyMedia::Off)?,
+            Arc::new(PostgresStore::from_pool(pool)),
+        )
+        .await?;
+        let username = "alice";
+        let password = "ordinary contract test password";
+        services
+            .register(Registration {
+                localpart: Some(username.to_owned()),
+                password: Some(password.to_owned()),
+                ..Registration::default()
+            })
+            .await?;
+        let host = AsarotonHost {
+            services,
+            registration: false,
+            external_identities: false,
+            mail: None,
+        };
+        lithostroton::testing::check_host(&host, username, password).await?;
+        Ok(())
+    }
+
     #[test]
     fn stored_administrative_scope_matches_the_authorization_server() {
         assert_eq!(asaroton_store::OAUTH_ADMIN_SCOPE, lithostroton::ADMIN_SCOPE);
