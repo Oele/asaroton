@@ -17,6 +17,7 @@ python3 -I scripts/check-patches.py
 python3 -I tests/packaging/test_notices.py
 python3 -I tests/deploy/test_check_logs.py
 python3 -I tests/loadtest/test_arguments.py
+python3 -I tests/migration/test_compare_filters.py
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo nextest run --locked --workspace
