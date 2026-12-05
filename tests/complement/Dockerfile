@@ -23,7 +23,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target \
     find crates -type f -exec touch {} + \
-    && cargo build --release -p asaroton \
+    && cargo build --locked --release -p asaroton \
     && sync target/release/asaroton \
     && cp target/release/asaroton /asaroton \
     && cmp target/release/asaroton /asaroton

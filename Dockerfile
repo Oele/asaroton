@@ -8,7 +8,7 @@ COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target \
-    cargo build --release -p asaroton && cp target/release/asaroton /asaroton \
+    cargo build --locked --release -p asaroton && cp target/release/asaroton /asaroton \
     && mkdir -p /licenses/musivum \
     && m=$(dirname "$(find /usr/local/cargo/git/checkouts -maxdepth 3 -name NOTICE -path '*musivum*' | head -n 1)") \
     && cp "$m/LICENSE" "$m/NOTICE" /licenses/musivum/
