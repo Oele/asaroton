@@ -2450,6 +2450,272 @@ async fn refresh_rotation_after_device_reuse_keeps_device_keys_and_metadata(pool
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn oauth_device_session_replaces_credentials_and_grant_together(pool: PgPool) {
+    use asaroton_store::{E2eeStore, NewDeviceSession, OauthStore};
+
+    let store = PostgresStore::from_pool(pool);
+    create_refreshable_session(&store).await;
+    let alice = user_id!("@alice:example.org");
+    let tablet = device_id!("TABLET");
+    let session = |display_name, access_token, refresh_token| NewDeviceSession {
+        user_id: alice,
+        device_id: tablet,
+        display_name,
+        access_token,
+        access_expires_ts: None,
+        refresh_token: Some(refresh_token),
+    };
+    let grant = |client: &str, scope: &str| Some((Some(client.to_owned()), Some(scope.to_owned())));
+    let replaced = store
+        .create_oauth_device_session(
+            session(Some("Alice's tablet"), "first-access", "first-refresh"),
+            "first-client",
+            "read",
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(replaced.is_empty());
+    assert_eq!(
+        store.device_oauth(alice, tablet).await.unwrap(),
+        grant("first-client", "read")
+    );
+    let keys = json!({"keys": {"ed25519:TABLET": "fixture"}});
+    store.set_device_keys(alice, tablet, &keys).await.unwrap();
+    let device = store.get_device(alice, tablet).await.unwrap().unwrap();
+
+    // The phone already owns access0. A failed replacement leaves the whole tablet grant intact.
+    assert!(
+        store
+            .create_oauth_device_session(
+                session(Some("Renamed tablet"), "access0", "unused-refresh"),
+                "next-client",
+                "write",
+                None,
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store.get_device(alice, tablet).await.unwrap().as_ref(),
+        Some(&device)
+    );
+    assert_eq!(
+        store.device_oauth(alice, tablet).await.unwrap(),
+        grant("first-client", "read")
+    );
+    assert!(
+        store
+            .get_access_token("first-access")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .get_refresh_token("first-refresh")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .get_refresh_token("unused-refresh")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let replaced = store
+        .create_oauth_device_session(
+            session(None, "next-access", "next-refresh"),
+            "next-client",
+            "write",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(replaced, ["first-access"]);
+    assert_eq!(store.get_device(alice, tablet).await.unwrap(), Some(device));
+    assert_eq!(
+        store.get_device_keys(alice, tablet).await.unwrap(),
+        Some(keys)
+    );
+    assert_eq!(
+        store.device_oauth(alice, tablet).await.unwrap(),
+        grant("next-client", "write")
+    );
+    assert!(
+        store
+            .get_access_token("first-access")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .get_refresh_token("first-refresh")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let access = store
+        .get_access_token("next-access")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(access.refresh_token.as_deref(), Some("next-refresh"));
+    let refresh = store
+        .get_refresh_token("next-refresh")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(refresh.device_id.as_str(), tablet.as_str());
+    assert!(store.get_access_token("access0").await.unwrap().is_some());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn oauth_device_session_checks_version_for_passwordless_accounts(pool: PgPool) {
+    use asaroton_store::{Error, NewDeviceSession};
+
+    let store = PostgresStore::from_pool(pool.clone());
+    create_refreshable_session(&store).await;
+    let alice = user_id!("@alice:example.org");
+    let version = || {
+        sqlx::query_scalar("SELECT credential_version FROM users WHERE user_id = $1")
+            .bind(alice.as_str())
+            .fetch_one(&pool)
+    };
+    let previous = version().await.unwrap();
+    let grant = |checked, access, refresh| {
+        store.create_oauth_device_session(
+            NewDeviceSession {
+                user_id: alice,
+                device_id: device_id!("TABLET"),
+                display_name: None,
+                access_token: access,
+                access_expires_ts: None,
+                refresh_token: Some(refresh),
+            },
+            "client",
+            "read",
+            checked,
+        )
+    };
+    assert!(
+        store
+            .get_password_credential(alice)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    store
+        .set_password_hash(alice, Some("temporary"))
+        .await
+        .unwrap();
+    store.set_password_hash(alice, None).await.unwrap();
+    assert!(
+        store
+            .get_password_credential(alice)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let current = version().await.unwrap();
+    assert_ne!(current, previous);
+    assert!(
+        grant(Some(current), "first-access", "first-refresh")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        grant(Some(previous), "new-access", "new-refresh").await,
+        Err(Error::StalePasswordCredential)
+    ));
+    store.set_locked(alice, true).await.unwrap();
+    assert!(matches!(
+        grant(None, "new-access", "new-refresh").await,
+        Err(Error::AccountLocked)
+    ));
+    assert!(
+        store
+            .get_access_token("first-access")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .get_refresh_token("new-refresh")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    store.deactivate_account(alice).await.unwrap();
+    assert!(matches!(
+        grant(None, "new-access", "new-refresh").await,
+        Err(Error::AccountDeactivated)
+    ));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn oauth_device_session_concurrent_grants_leave_one_matching_pair(pool: PgPool) {
+    use asaroton_store::{NewDeviceSession, OauthStore};
+
+    let store = PostgresStore::from_pool(pool);
+    create_refreshable_session(&store).await;
+    let alice = user_id!("@alice:example.org");
+    let phone = device_id!("PHONE");
+    let grant = |client, scope, access, refresh| {
+        store.create_oauth_device_session(
+            NewDeviceSession {
+                user_id: alice,
+                device_id: phone,
+                display_name: None,
+                access_token: access,
+                access_expires_ts: None,
+                refresh_token: Some(refresh),
+            },
+            client,
+            scope,
+            None,
+        )
+    };
+    let (a, b) = tokio::try_join!(
+        grant("client-a", "read", "a1", "r1"),
+        grant("client-b", "write", "a2", "r2")
+    )
+    .unwrap();
+    let last = if a == ["access0"] {
+        assert_eq!(b, ["a1"]);
+        ("client-b", "write", "a2", "r2", "a1", "r1")
+    } else {
+        assert_eq!(b, ["access0"]);
+        assert_eq!(a, ["a2"]);
+        ("client-a", "read", "a1", "r1", "a2", "r2")
+    };
+    let (client, scope, access, refresh, old_access, old_refresh) = last;
+    assert_eq!(
+        store.device_oauth(alice, phone).await.unwrap(),
+        Some((Some(client.into()), Some(scope.into())))
+    );
+    let token = store.get_access_token(access).await.unwrap().unwrap();
+    assert_eq!(token.refresh_token.as_deref(), Some(refresh));
+    assert!(store.get_refresh_token(refresh).await.unwrap().is_some());
+    assert!(store.get_access_token(old_access).await.unwrap().is_none());
+    assert!(
+        store
+            .get_refresh_token(old_refresh)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.get_access_token("access0").await.unwrap().is_none());
+    assert!(store.get_refresh_token("refresh0").await.unwrap().is_none());
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn refresh_rotation_handles_expired_access_and_refresh_tokens(pool: PgPool) {
     use asaroton_store::RefreshRotation;
 

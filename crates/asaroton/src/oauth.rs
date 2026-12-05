@@ -100,6 +100,9 @@ fn host_error(e: asaroton_service::Error) -> HostError {
         asaroton_service::Error::Matrix {
             status, message, ..
         } if status.is_client_error() => HostError::Refused(message),
+        asaroton_service::Error::Auth(asaroton_auth::AuthError::Locked) => {
+            HostError::Refused("This account has been locked.".into())
+        }
         e => failed(e),
     }
 }
@@ -254,36 +257,18 @@ impl Host for AsarotonHost {
 
     async fn create_session(&self, new: NewSession) -> Result<Tokens, HostError> {
         let user_id = parse_user(&new.user_id).ok_or_else(|| failed("not a user ID"))?;
-        let device_id: OwnedDeviceId = new.device_id.as_str().into();
-        let store = &self.services.store;
-        // A device that exists keeps its keys and loses its tokens, as the user agreed to on
-        // the consent page.
-        if store
-            .device_oauth(&user_id, &device_id)
-            .await
-            .map_err(failed)?
-            .is_some()
-        {
-            store
-                .delete_device_tokens(&user_id, &device_id)
-                .await
-                .map_err(failed)?;
-            self.services.auth.forget_user(&user_id);
-        }
         let session = self
             .services
-            .create_session(
+            .create_oauth_session(
                 &user_id,
-                Some(device_id.clone()),
+                new.device_id.into(),
                 new.client_name.as_deref(),
-                true,
+                &new.client_id,
+                &new.scope,
+                None,
             )
             .await
             .map_err(host_error)?;
-        store
-            .set_device_oauth(&user_id, &device_id, Some(&new.client_id), Some(&new.scope))
-            .await
-            .map_err(failed)?;
         tokens(session)
     }
 

@@ -188,6 +188,15 @@ def run(hs, peers):
     client_id = client["client_id"]
     check(bool(client_id), "a client registers itself")
 
+    # Alice moves an already signed-in device from password login to this OAuth client.
+    st, previous = hs.req("POST", "/_matrix/client/v3/login", {
+        "type": "m.login.password", "identifier": {"type": "m.id.user", "user": alice},
+        "password": "pwpwpwpw", "device_id": DEVICE, "refresh_token": True,
+    })
+    assert st == 200 and previous.get("refresh_token"), f"initial device login failed ({st})"
+    st, who = hs.req("GET", "/_matrix/client/v3/account/whoami", None, previous["access_token"])
+    check(st == 200 and who.get("device_id") == DEVICE, "the password session is active before consent")
+
     # The authorization code flow with PKCE, through the pages.
     browser = Browser()
     verifier = b64(os.urandom(32))
@@ -224,6 +233,8 @@ def run(hs, peers):
           f"the access token is asaroton's own: whoami says Alice on {DEVICE} ({st}, {who.get('device_id')})")
     rows = query(f"SELECT oauth_client_id, oauth_scope FROM devices WHERE device_id = '{DEVICE}'")
     check(rows and rows[0][0] == client_id and rows[0][1] == scope, f"the device remembers the client and the scope ({rows})")
+    st, who = hs.req("GET", "/_matrix/client/v3/account/whoami", None, previous["access_token"])
+    check(st == 401 and who.get("errcode") == "M_UNKNOWN_TOKEN", "the previous device session has ended")
 
     # Refresh rotation: a lost answer can be asked again; once the new tokens are used the old
     # refresh token is gone.

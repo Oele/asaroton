@@ -108,26 +108,33 @@ const TOKEN_COLUMNS: &str =
     "token, user_id, device_id, created_ts, expires_ts, refresh_token, puppets_user_id";
 
 /// All token rotations and device credential revocations take the account lock first.
+/// Returns None if the account did not exist to lock.
 async fn delete_device_tokens(
     conn: &mut PgConnection,
     user_id: &UserId,
     device_id: &DeviceId,
-) -> Result<()> {
-    sqlx::query("SELECT 1 FROM users WHERE user_id = $1 FOR NO KEY UPDATE")
+) -> Result<Option<Vec<String>>> {
+    if sqlx::query("SELECT 1 FROM users WHERE user_id = $1 FOR NO KEY UPDATE")
         .bind(user_id.as_str())
+        .fetch_optional(&mut *conn)
+        .await?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let revoked = sqlx::query_scalar(
+        "DELETE FROM access_tokens WHERE user_id = $1 AND device_id = $2 RETURNING token",
+    )
+    .bind(user_id.as_str())
+    .bind(device_id.as_str())
+    .fetch_all(&mut *conn)
+    .await?;
+    sqlx::query("DELETE FROM refresh_tokens WHERE user_id = $1 AND device_id = $2")
+        .bind(user_id.as_str())
+        .bind(device_id.as_str())
         .execute(&mut *conn)
         .await?;
-    for statement in [
-        "DELETE FROM access_tokens WHERE user_id = $1 AND device_id = $2",
-        "DELETE FROM refresh_tokens WHERE user_id = $1 AND device_id = $2",
-    ] {
-        sqlx::query(statement)
-            .bind(user_id.as_str())
-            .bind(device_id.as_str())
-            .execute(&mut *conn)
-            .await?;
-    }
-    Ok(())
+    Ok(Some(revoked))
 }
 
 // Using either member of a pair acknowledges delivery. The account lock orders this
@@ -145,52 +152,57 @@ const REVOKE_REFRESH_PREDECESSOR: &str = "WITH current AS (
      WHERE a.refresh_token = p.token AND a.user_id = p.user_id AND a.device_id = p.device_id
      RETURNING a.token";
 
-impl PostgresStore {
-    async fn issue_device_session(
-        &self,
-        session: NewDeviceSession<'_>,
-        credential_version: Option<i64>,
-    ) -> Result<()> {
-        // FOR SHARE serializes the check and both inserts with a concurrent update to
-        // the password or account status. Return the decision from that same locked row.
-        let status: Option<(bool, bool, bool)> = sqlx::query_as(
-            "WITH account AS (
-                SELECT user_id, is_deactivated,
-                    $8::bigint IS NOT NULL AND (password_hash IS NULL OR credential_version <> $8) AS stale,
-                    $8::bigint IS NOT NULL AND is_locked AS locked
-                FROM users WHERE user_id = $1 FOR SHARE
-             ), device AS (
-                INSERT INTO devices (user_id, device_id, display_name, created_ts)
-                SELECT user_id, $2, $3, $4 FROM account WHERE NOT (is_deactivated OR stale OR locked)
-                ON CONFLICT (user_id, device_id) DO UPDATE
-                SET display_name = COALESCE(EXCLUDED.display_name, devices.display_name)
-                RETURNING user_id, device_id
-             ), refresh AS (
-                INSERT INTO refresh_tokens (token, user_id, device_id, created_ts)
-                SELECT $5, user_id, device_id, $4 FROM device WHERE $5::text IS NOT NULL
-             ), access AS (
-                INSERT INTO access_tokens (token, user_id, device_id, created_ts, expires_ts, refresh_token)
-                SELECT $6, user_id, device_id, $4, $7, $5 FROM device
-             )
-             SELECT is_deactivated, stale, locked FROM account",
-        )
-        .bind(session.user_id.as_str())
-        .bind(session.device_id.as_str())
-        .bind(session.display_name)
-        .bind(now_ts())
-        .bind(session.refresh_token)
-        .bind(session.access_token)
-        .bind(session.access_expires_ts)
-        .bind(credential_version)
-        .fetch_optional(&self.pool)
-        .await?;
-        match status {
-            None if credential_version.is_some() => Err(Error::StalePasswordCredential),
-            None | Some((true, _, _)) => Err(Error::AccountDeactivated),
-            Some((_, true, _)) => Err(Error::StalePasswordCredential),
-            Some((_, _, true)) => Err(Error::AccountLocked),
-            Some((false, false, false)) => Ok(()),
-        }
+async fn issue_device_session(
+    conn: &mut PgConnection,
+    session: NewDeviceSession<'_>,
+    credential_version: Option<i64>,
+    oauth: Option<(&str, &str)>,
+) -> Result<()> {
+    let (client_id, scope) = oauth.unzip();
+    // FOR SHARE serializes the check and both inserts with a concurrent update to
+    // the password or account status. Return the decision from that same locked row.
+    let status: Option<(bool, bool, bool)> = sqlx::query_as(
+        "WITH account AS (
+            SELECT user_id, is_deactivated,
+                $8::bigint IS NOT NULL AND
+                    (credential_version <> $8 OR ($9::text IS NULL AND password_hash IS NULL)) AS stale,
+                ($8::bigint IS NOT NULL OR $9::text IS NOT NULL) AND is_locked AS locked
+            FROM users WHERE user_id = $1 FOR SHARE
+         ), device AS (
+            INSERT INTO devices (user_id, device_id, display_name, created_ts, oauth_client_id, oauth_scope)
+            SELECT user_id, $2, $3, $4, $9, $10 FROM account WHERE NOT (is_deactivated OR stale OR locked)
+            ON CONFLICT (user_id, device_id) DO UPDATE
+            SET display_name = COALESCE(EXCLUDED.display_name, devices.display_name),
+                oauth_client_id = COALESCE(EXCLUDED.oauth_client_id, devices.oauth_client_id),
+                oauth_scope = COALESCE(EXCLUDED.oauth_scope, devices.oauth_scope)
+            RETURNING user_id, device_id
+         ), refresh AS (
+            INSERT INTO refresh_tokens (token, user_id, device_id, created_ts)
+            SELECT $5, user_id, device_id, $4 FROM device WHERE $5::text IS NOT NULL
+         ), access AS (
+            INSERT INTO access_tokens (token, user_id, device_id, created_ts, expires_ts, refresh_token)
+            SELECT $6, user_id, device_id, $4, $7, $5 FROM device
+         )
+         SELECT is_deactivated, stale, locked FROM account",
+    )
+    .bind(session.user_id.as_str())
+    .bind(session.device_id.as_str())
+    .bind(session.display_name)
+    .bind(now_ts())
+    .bind(session.refresh_token)
+    .bind(session.access_token)
+    .bind(session.access_expires_ts)
+    .bind(credential_version)
+    .bind(client_id)
+    .bind(scope)
+    .fetch_optional(conn)
+    .await?;
+    match status {
+        None if credential_version.is_some() => Err(Error::StalePasswordCredential),
+        None | Some((true, _, _)) => Err(Error::AccountDeactivated),
+        Some((_, true, _)) => Err(Error::StalePasswordCredential),
+        Some((_, _, true)) => Err(Error::AccountLocked),
+        Some((false, false, false)) => Ok(()),
     }
 }
 
@@ -540,7 +552,8 @@ impl UserStore for PostgresStore {
     }
 
     async fn create_device_session(&self, session: NewDeviceSession<'_>) -> Result<()> {
-        self.issue_device_session(session, None).await
+        let mut conn = self.pool.acquire().await?;
+        issue_device_session(&mut conn, session, None, None).await
     }
 
     async fn create_device_session_for_password(
@@ -548,8 +561,38 @@ impl UserStore for PostgresStore {
         session: NewDeviceSession<'_>,
         credential_version: i64,
     ) -> Result<()> {
-        self.issue_device_session(session, Some(credential_version))
-            .await
+        let mut conn = self.pool.acquire().await?;
+        issue_device_session(&mut conn, session, Some(credential_version), None).await
+    }
+
+    async fn create_oauth_device_session(
+        &self,
+        session: NewDeviceSession<'_>,
+        client_id: &str,
+        scope: &str,
+        credential_version: Option<i64>,
+    ) -> Result<Vec<String>> {
+        let mut tx = self.begin().await?;
+        // Taking the account's write lock before reading its tokens orders competing
+        // replacements even when both requests are the first to use this device ID.
+        let Some(revoked) =
+            delete_device_tokens(&mut tx, session.user_id, session.device_id).await?
+        else {
+            return Err(if credential_version.is_some() {
+                Error::StalePasswordCredential
+            } else {
+                Error::AccountDeactivated
+            });
+        };
+        issue_device_session(
+            &mut tx,
+            session,
+            credential_version,
+            Some((client_id, scope)),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(revoked)
     }
 
     async fn create_device(
@@ -639,7 +682,7 @@ impl UserStore for PostgresStore {
 
     async fn delete_device(&self, user_id: &UserId, device_id: &DeviceId) -> Result<()> {
         let mut tx = self.begin().await?;
-        delete_device_tokens(&mut tx, user_id, device_id).await?;
+        let _ = delete_device_tokens(&mut tx, user_id, device_id).await?;
         sqlx::query("DELETE FROM devices WHERE user_id = $1 AND device_id = $2")
             .bind(user_id.as_str())
             .bind(device_id.as_str())
@@ -709,7 +752,7 @@ impl UserStore for PostgresStore {
 
     async fn delete_device_tokens(&self, user_id: &UserId, device_id: &DeviceId) -> Result<()> {
         let mut tx = self.begin().await?;
-        delete_device_tokens(&mut tx, user_id, device_id).await?;
+        let _ = delete_device_tokens(&mut tx, user_id, device_id).await?;
         tx.commit().await?;
         Ok(())
     }

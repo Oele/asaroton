@@ -13,26 +13,6 @@ const LIVE: &str = "(expires_at IS NULL OR expires_at > now())";
 
 #[async_trait]
 impl OauthStore for PostgresStore {
-    async fn set_device_oauth(
-        &self,
-        user_id: &UserId,
-        device_id: &DeviceId,
-        client_id: Option<&str>,
-        scope: Option<&str>,
-    ) -> Result<()> {
-        sqlx::query(
-            "UPDATE devices SET oauth_client_id = $3, oauth_scope = $4
-              WHERE user_id = $1 AND device_id = $2",
-        )
-        .bind(user_id.as_str())
-        .bind(device_id.as_str())
-        .bind(client_id)
-        .bind(scope)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
     async fn device_oauth(
         &self,
         user_id: &UserId,

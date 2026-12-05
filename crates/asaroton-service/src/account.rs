@@ -27,6 +27,29 @@ pub struct Session {
     pub expires_in_ms: Option<i64>,
 }
 
+impl Session {
+    fn mint(user_id: &UserId, device_id: OwnedDeviceId, refreshable: bool) -> Self {
+        Self {
+            user_id: user_id.to_owned(),
+            device_id,
+            access_token: generate_token("tsa"),
+            refresh_token: refreshable.then(|| generate_token("tsr")),
+            expires_in_ms: refreshable.then_some(REFRESHABLE_TOKEN_LIFETIME_MS),
+        }
+    }
+
+    fn device_session<'a>(&'a self, display_name: Option<&'a str>) -> NewDeviceSession<'a> {
+        NewDeviceSession {
+            user_id: &self.user_id,
+            device_id: &self.device_id,
+            display_name,
+            access_token: &self.access_token,
+            access_expires_ts: self.expires_in_ms.map(|lifetime| now_ts() + lifetime),
+            refresh_token: self.refresh_token.as_deref(),
+        }
+    }
+}
+
 /// Parameters for creating an account.
 #[derive(Clone, Debug, Default)]
 pub struct Registration {
@@ -277,34 +300,50 @@ impl Services {
         initial_display_name: Option<&str>,
         refreshable: bool,
     ) -> Result<Session> {
-        let device_id = device_id.unwrap_or_else(generate_device_id);
-        let access_token = generate_token("tsa");
-        let refresh_token = refreshable.then(|| generate_token("tsr"));
-        let expires_ts = refreshable.then(|| now_ts() + REFRESHABLE_TOKEN_LIFETIME_MS);
-        let session = NewDeviceSession {
+        let session = Session::mint(
             user_id,
-            device_id: &device_id,
-            display_name: initial_display_name,
-            access_token: &access_token,
-            access_expires_ts: expires_ts,
-            refresh_token: refresh_token.as_deref(),
-        };
+            device_id.unwrap_or_else(generate_device_id),
+            refreshable,
+        );
+        let device = session.device_session(initial_display_name);
         match password_version {
             Some(version) => {
                 self.store
-                    .create_device_session_for_password(session, version)
+                    .create_device_session_for_password(device, version)
                     .await
             }
-            None => self.store.create_device_session(session).await,
+            None => self.store.create_device_session(device).await,
         }
         .map_err(session_write_error)?;
-        Ok(Session {
-            user_id: user_id.to_owned(),
-            device_id,
-            access_token,
-            refresh_token,
-            expires_in_ms: expires_ts.map(|_| REFRESHABLE_TOKEN_LIFETIME_MS),
-        })
+        Ok(session)
+    }
+
+    /// Issue the OAuth grant for a device and retire its previous tokens together.
+    /// A versioned grant carries the credential version recorded at sign-in.
+    pub async fn create_oauth_session(
+        &self,
+        user_id: &UserId,
+        device_id: OwnedDeviceId,
+        display_name: Option<&str>,
+        client_id: &str,
+        scope: &str,
+        credential_version: Option<i64>,
+    ) -> Result<Session> {
+        let session = Session::mint(user_id, device_id, true);
+        let revoked = self
+            .store
+            .create_oauth_device_session(
+                session.device_session(display_name),
+                client_id,
+                scope,
+                credential_version,
+            )
+            .await
+            .map_err(session_write_error)?;
+        for token in revoked {
+            self.auth.forget_token(&token);
+        }
+        Ok(session)
     }
 
     /// Exchange a refresh token for a new access + refresh token pair.

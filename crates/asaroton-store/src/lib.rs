@@ -99,6 +99,16 @@ pub trait UserStore: Send + Sync {
         session: NewDeviceSession<'_>,
         credential_version: i64,
     ) -> Result<()>;
+    /// Replace a device's credentials and OAuth grant together, retaining its keys.
+    /// A locked or deactivated account, or a stale credential version, leaves the device
+    /// unchanged. Returns the revoked access tokens to evict after commit.
+    async fn create_oauth_device_session(
+        &self,
+        session: NewDeviceSession<'_>,
+        client_id: &str,
+        scope: &str,
+        credential_version: Option<i64>,
+    ) -> Result<Vec<String>>;
     async fn create_device(
         &self,
         user_id: &UserId,
@@ -1138,15 +1148,6 @@ pub trait MediaStore: Send + Sync {
 /// seconds since the epoch; an entry past it counts as absent everywhere.
 #[async_trait]
 pub trait OauthStore: Send + Sync {
-    /// Remember the OAuth client and scope a device's tokens were granted to (`None` for a
-    /// password login).
-    async fn set_device_oauth(
-        &self,
-        user_id: &UserId,
-        device_id: &DeviceId,
-        client_id: Option<&str>,
-        scope: Option<&str>,
-    ) -> Result<()>;
     /// The OAuth client and scope of a device: `None` if there is no such device.
     async fn device_oauth(
         &self,
