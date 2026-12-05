@@ -2,9 +2,9 @@
 
 use asaroton_core::Pdu;
 use ruma::{
-    MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedEventId, OwnedRoomAliasId, OwnedRoomId,
-    OwnedServerName, OwnedServerSigningKeyId, OwnedUserId, RoomVersionId, UInt,
-    events::StateEventType,
+    DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedEventId, OwnedRoomAliasId,
+    OwnedRoomId, OwnedServerName, OwnedServerSigningKeyId, OwnedUserId, RoomVersionId, UInt,
+    UserId, events::StateEventType,
 };
 
 /// Position in the event stream. Positive for live events, negative for backfilled ones.
@@ -65,6 +65,17 @@ pub struct Device {
     pub last_seen_ts: Option<Ts>,
     pub last_seen_ip: Option<String>,
     pub last_seen_user_agent: Option<String>,
+}
+
+/// A new Matrix device session. Its device and both credentials are issued together.
+#[derive(Debug)]
+pub struct NewDeviceSession<'a> {
+    pub user_id: &'a UserId,
+    pub device_id: &'a DeviceId,
+    pub display_name: Option<&'a str>,
+    pub access_token: &'a str,
+    pub access_expires_ts: Option<Ts>,
+    pub refresh_token: Option<&'a str>,
 }
 
 /// An access token and what it grants.

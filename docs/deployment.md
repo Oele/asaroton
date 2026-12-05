@@ -302,9 +302,13 @@ on the client listener under `oauth.path` (default `/_lithostroton`). Clients fi
 login and consent pages, client registration, the authorization code flow with PKCE, refresh
 and revocation, and (with `oauth.device_authorization`, on by default) the device
 authorization grant and the rendezvous (under `/_matrix/client`) that signing in with a QR code uses,
-and account pages (sessions, password, cross-signing reset) at `oauth.path` + `/account/`. The tokens it hands out are
-asaroton's own; password login keeps working beside it. Its state (registered clients,
-sign-ins in progress) is in the `lithostroton_store` table. Behind a reverse proxy, route
+and account pages (sessions, password, cross-signing reset and account deactivation) at
+`oauth.path` + `/account/`. Users can confirm deactivation with their password and choose
+whether to erase their content. Deactivation signs out their devices. With erasure, people
+who join a room afterwards see the user's earlier events redacted.
+
+The embedded server issues Asaroton access tokens. Password login remains available.
+The `lithostroton_store` table holds registered clients and sign-ins in progress. Behind a reverse proxy, route
 `oauth.path` to the client listener as well, and follow the [reverse proxy
 setup](#behind-a-reverse-proxy-on-port-443) for client-address rate limits.
 The built-in OAuth server cannot be combined with `[mas]`.

@@ -34,6 +34,8 @@ pub trait UserStore: Send + Sync {
     async fn count_users(&self) -> Result<i64>;
     async fn get_password_hash(&self, user_id: &UserId) -> Result<Option<String>>;
     async fn set_password_hash(&self, user_id: &UserId, hash: Option<&str>) -> Result<()>;
+    /// Upgrade a legacy password hash only while it is still the account's current hash.
+    async fn upgrade_password_hash(&self, user_id: &UserId, old: &str, new: &str) -> Result<()>;
     async fn set_profile(
         &self,
         user_id: &UserId,
@@ -58,6 +60,8 @@ pub trait UserStore: Send + Sync {
         until: i64,
         fields: Option<&[String]>,
     ) -> Result<Vec<(OwnedUserId, String)>>;
+    /// Revoke the account's credentials, addresses and devices and mark it deactivated atomically.
+    async fn deactivate_account(&self, user_id: &UserId) -> Result<()>;
     async fn set_deactivated(&self, user_id: &UserId, deactivated: bool) -> Result<()>;
     /// Marks an account as erased (`erase: true` on `/account/deactivate`) at the current end
     /// of the events stream, and returns that position. An account erased before keeps the
@@ -73,6 +77,8 @@ pub trait UserStore: Send + Sync {
     /// A page of users (admin listing) and the total matching count.
     async fn list_users(&self, query: &UserListQuery) -> Result<(Vec<User>, i64)>;
 
+    /// Issue a device and its credentials atomically, unless the account is deactivated.
+    async fn create_device_session(&self, session: NewDeviceSession<'_>) -> Result<()>;
     async fn create_device(
         &self,
         user_id: &UserId,

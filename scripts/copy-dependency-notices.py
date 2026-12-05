@@ -96,9 +96,9 @@ def collect(output, records):
             else:
                 shutil.copytree(SUPPLEMENTS / supplement, destination, dirs_exist_ok=True)
             entry["upstream_revision"] = revision
-        if name in {"as_variant", "ring"}:
-            # Convey the MPL source for as_variant. ring's upstream LICENSE also
-            # refers to individual source headers for BoringSSL/ISC attribution.
+        if name in {"as_variant", "libm", "ring"}:
+            # Convey the MPL source for as_variant. libm and ring also retain
+            # third-party copyright and permission notices in source headers.
             archive = crate.parents[2] / "cache" / crate.parent.name / f"{name}-{version}.crate"
             shutil.copyfile(archive, destination / archive.name)
         index.append(entry)

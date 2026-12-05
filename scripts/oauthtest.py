@@ -3,6 +3,8 @@
 lithostroton): discovery, client registration, the authorization code flow with PKCE through the
 login and consent pages, the tokens working as asaroton's own, refresh rotation with the retry
 window, revocation, the device authorization grant, and password login beside it.
+Deactivation through the account page ends other devices' sessions and respects a user's
+choice about showing earlier messages to people who join the room later.
 
 The lab: Alice has an account; a client registers itself and signs her in, as a browser would
 (the pages' forms are filled in here).
@@ -101,6 +103,72 @@ def post_form(url, data):
             return r.status, json.loads(r.read() or b"{}")
     except urllib.error.HTTPError as e:
         return e.code, json.loads(e.read() or b"{}")
+
+
+def check_deactivation(hs, meta, owner_token):
+    action_name = "org.matrix.account_deactivate"
+    advertised = action_name in meta.get("account_management_actions_supported", [])
+    check(advertised, "the homeserver advertises account deactivation")
+    if not advertised:
+        return
+    account = meta["account_management_uri"]
+
+    def open_as(name, target):
+        browser = Browser()
+        st, url, page = browser.open(target)
+        action, fields = Browser.form_with(page, url, 'name="password"')
+        st, url, page = browser.open(action, {**fields, "username": name, "password": "pwpwpwpw"})
+        assert st == 200 and url.startswith(account), f"{name} could not open the account page ({st})"
+        return browser, url, page
+
+    api = "/_matrix/client/v3"
+    st, data = hs.req("POST", api + "/createRoom", {"preset": "public_chat"}, owner_token)
+    assert st == 200, (st, data)
+    room = urllib.parse.quote(data["room_id"], safe="")
+    events = []
+    for name, erase in [("keep_history", False), ("erase_history", True)]:
+        user, token = hs.register(name)
+        st, data = hs.req("POST", f"{api}/join/{room}", {}, token)
+        assert st == 200, (st, data)
+        content = {"msgtype": "m.text", "body": name}
+        st, data = hs.req("PUT", f"{api}/rooms/{room}/send/m.room.message/first", content, token)
+        assert st == 200, (st, data)
+        events.append((urllib.parse.quote(data["event_id"], safe=""), content, erase))
+
+        st, device = hs.req("POST", api + "/login", {
+            "type": "m.login.password", "identifier": {"type": "m.id.user", "user": user},
+            "password": "pwpwpwpw", "device_id": "SECOND", "refresh_token": True,
+        })
+        assert st == 200 and device.get("refresh_token"), f"second device login failed ({st})"
+        other_browser, _, _ = open_as(name, account)
+        browser, url, page = open_as(name, account + "?action=" + action_name)
+        action, fields = Browser.form_with(page, url, 'name="erase"')
+        if erase:
+            fields["erase"] = "1"
+        st, _, _ = browser.open(action, {**fields, "password": "pwpwpwpw"})
+        check(st == 200, f"{name} confirms deactivation through the OAuth page ({st})")
+        st, url, page = other_browser.open(account)
+        check(st == 200 and url.startswith(meta["issuer"] + "login?") and 'name="password"' in page,
+              f"{name}'s other signed-in browser is back at the login page")
+        for label, access in [("registration device", token), ("second device", device["access_token"])]:
+            st, data = hs.req("GET", api + "/account/whoami", None, access)
+            check(st == 401 and data.get("errcode") == "M_UNKNOWN_TOKEN",
+                  f"{name}'s {label} has lost access ({st})")
+        st, data = hs.req("POST", api + "/refresh", {"refresh_token": device["refresh_token"]})
+        check(st == 401 and data.get("errcode") == "M_UNKNOWN_TOKEN",
+              f"{name}'s second device cannot refresh its session ({st})")
+
+    _, newcomer = hs.register("late_reader")
+    st, data = hs.req("POST", f"{api}/join/{room}", {}, newcomer)
+    assert st == 200, (st, data)
+    for event_id, original, erase in events:
+        path = f"{api}/rooms/{room}/event/{event_id}"
+        st, event = hs.req("GET", path, None, newcomer)
+        check(st == 200 and event.get("content") == ({} if erase else original),
+              f"the late reader gets the chosen message visibility for erase={erase} ({st})")
+        st, event = hs.req("GET", path, None, owner_token)
+        check(st == 200 and event.get("content") == original,
+              f"the original room member keeps the message for erase={erase} ({st})")
 
 
 def run(hs, peers):
@@ -335,6 +403,18 @@ def run(hs, peers):
     # Password login is still there beside it.
     st, r = hs.req("POST", "/_matrix/client/v3/login", {"type": "m.login.password", "identifier": {"type": "m.id.user", "user": "alice"}, "password": "pwpwpwpw"})
     check(st == 200 and r.get("access_token"), f"password login still works ({st})")
+    check_deactivation(hs, meta, a_token)
+
+    # Alice still has the device and refresh token from the OAuth device grant.
+    st, url, page = browser.open(account + "?action=org.matrix.account_deactivate")
+    action, fields = Browser.form_with(page, url, 'name="erase"')
+    st, _, _ = browser.open(action, {**fields, "password": "pwpwpwpw"})
+    check(st == 200, f"Alice confirms deactivation ({st})")
+    st, who = hs.req("GET", "/_matrix/client/v3/account/whoami", None, dtokens["access_token"])
+    check(st == 401 and who.get("errcode") == "M_UNKNOWN_TOKEN", f"Alice's OAuth device is signed out ({st})")
+    st, result = post_form(meta["token_endpoint"], {"grant_type": "refresh_token",
+                           "refresh_token": dtokens["refresh_token"], "client_id": client_id})
+    check(st == 400 and result.get("error") == "invalid_grant", f"Alice's OAuth refresh token is retired ({st})")
 
 
 if __name__ == "__main__":

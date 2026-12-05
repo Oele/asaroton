@@ -17,8 +17,8 @@ use asaroton_service::Services;
 use asaroton_store::{DynStore, now_ts};
 use async_trait::async_trait;
 use lithostroton::{
-    Device, Embedded, Host, HostError, NewSession, Session, Store, StoreError, TokenKind,
-    TokenStatus, Tokens, User,
+    AccountDeactivation, Device, Embedded, Host, HostError, NewSession, Session, Store, StoreError,
+    TokenKind, TokenStatus, Tokens, User,
 };
 use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
 
@@ -93,6 +93,15 @@ pub struct AsarotonHost {
 
 fn failed(e: impl std::fmt::Display) -> HostError {
     HostError::Failed(e.to_string())
+}
+
+fn host_error(e: asaroton_service::Error) -> HostError {
+    match e {
+        asaroton_service::Error::Matrix {
+            status, message, ..
+        } if status.is_client_error() => HostError::Refused(message),
+        e => failed(e),
+    }
 }
 
 fn parse_user(user_id: &str) -> Option<OwnedUserId> {
@@ -181,7 +190,26 @@ fn expired(expires_ts: Option<i64>) -> bool {
 }
 
 #[async_trait]
+impl AccountDeactivation for AsarotonHost {
+    async fn deactivate_account(&self, user_id: &str, erase: bool) -> Result<(), HostError> {
+        let user_id = parse_user(user_id).ok_or_else(|| failed("not a user ID"))?;
+        self.services.deactivate(&user_id).await.map_err(failed)?;
+        if erase {
+            self.services
+                .erase_account(&user_id)
+                .await
+                .map_err(failed)?;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
 impl Host for AsarotonHost {
+    fn account_deactivation(&self) -> Option<&dyn AccountDeactivation> {
+        Some(self)
+    }
+
     async fn check_password(
         &self,
         username: &str,
@@ -255,7 +283,7 @@ impl Host for AsarotonHost {
                 true,
             )
             .await
-            .map_err(failed)?;
+            .map_err(host_error)?;
         store
             .set_device_oauth(&user_id, &device_id, Some(&new.client_id), Some(&new.scope))
             .await
@@ -393,17 +421,10 @@ impl Host for AsarotonHost {
     /// `logout_devices` does; a password the server refuses comes back with the reason.
     async fn set_password(&self, user_id: &str, new_password: &str) -> Result<(), HostError> {
         let user_id = parse_user(user_id).ok_or_else(|| failed("not a user ID"))?;
-        match self
-            .services
+        self.services
             .change_password(&user_id, new_password, false, None, None)
             .await
-        {
-            Ok(()) => Ok(()),
-            Err(asaroton_service::Error::Matrix {
-                status, message, ..
-            }) if status.is_client_error() => Err(HostError::Refused(message)),
-            Err(e) => Err(failed(e)),
-        }
+            .map_err(host_error)
     }
 
     async fn authenticate(&self, access_token: &str) -> Result<Option<String>, HostError> {

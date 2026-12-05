@@ -1,7 +1,7 @@
 //! Accounts and sessions: registration, password login, devices and tokens.
 
 use asaroton_auth::{Sender, generate_device_id, generate_token, hash_password, verify_password};
-use asaroton_store::{AccessToken, Device, NewUser, RefreshToken, User, now_ts};
+use asaroton_store::{AccessToken, Device, NewDeviceSession, NewUser, RefreshToken, User, now_ts};
 use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
 
 use crate::{Error, Result, Services};
@@ -158,7 +158,7 @@ impl Services {
             let rehashed = (ok && legacy)
                 .then(|| hash_password(&password).ok())
                 .flatten();
-            (ok, rehashed)
+            (ok, rehashed.map(|new| (hash, new)))
         })
         .await
         .map_err(|e| Error::internal(e.to_string()))?;
@@ -167,9 +167,9 @@ impl Services {
             return Ok(None);
         }
         self.password_failures.remove(user_id);
-        if let Some(new_hash) = rehashed {
+        if let Some((old_hash, new_hash)) = rehashed {
             self.store
-                .set_password_hash(user_id, Some(&new_hash))
+                .upgrade_password_hash(user_id, &old_hash, &new_hash)
                 .await?;
         }
         self.store.get_user(user_id).await.map_err(Into::into)
@@ -229,38 +229,20 @@ impl Services {
         refreshable: bool,
     ) -> Result<Session> {
         let device_id = device_id.unwrap_or_else(generate_device_id);
-        self.store
-            .create_device(user_id, &device_id, initial_display_name)
-            .await?;
-        let now = now_ts();
         let access_token = generate_token("tsa");
-        let (refresh_token, expires_ts) = if refreshable {
-            let rt = generate_token("tsr");
-            self.store
-                .create_refresh_token(RefreshToken {
-                    token: rt.clone(),
-                    user_id: user_id.to_owned(),
-                    device_id: device_id.clone(),
-                    created_ts: now,
-                    expires_ts: None,
-                    next_token: None,
-                })
-                .await?;
-            (Some(rt), Some(now + REFRESHABLE_TOKEN_LIFETIME_MS))
-        } else {
-            (None, None)
-        };
+        let refresh_token = refreshable.then(|| generate_token("tsr"));
+        let expires_ts = refreshable.then(|| now_ts() + REFRESHABLE_TOKEN_LIFETIME_MS);
         self.store
-            .create_access_token(AccessToken {
-                token: access_token.clone(),
-                user_id: user_id.to_owned(),
-                device_id: Some(device_id.clone()),
-                created_ts: now,
-                expires_ts,
-                refresh_token: refresh_token.clone(),
-                puppets_user_id: None,
+            .create_device_session(NewDeviceSession {
+                user_id,
+                device_id: &device_id,
+                display_name: initial_display_name,
+                access_token: &access_token,
+                access_expires_ts: expires_ts,
+                refresh_token: refresh_token.as_deref(),
             })
-            .await?;
+            .await
+            .map_err(session_write_error)?;
         Ok(Session {
             user_id: user_id.to_owned(),
             device_id,
@@ -315,7 +297,8 @@ impl Services {
                         expires_ts: None,
                         next_token: None,
                     })
-                    .await?;
+                    .await
+                    .map_err(session_write_error)?;
                 self.store.set_refresh_token_next(&rt.token, &next).await?;
                 next
             }
@@ -332,7 +315,10 @@ impl Services {
                     refresh_token: Some(next.clone()),
                     puppets_user_id: None,
                 };
-                self.store.create_access_token(access.clone()).await?;
+                self.store
+                    .create_access_token(access.clone())
+                    .await
+                    .map_err(session_write_error)?;
                 access
             }
         };
@@ -403,12 +389,8 @@ impl Services {
     /// its rooms left, its invites rejected and its knocks withdrawn. Every way of deactivating comes here (the
     /// client API, the admin API, MAS).
     pub async fn deactivate(&self, user_id: &UserId) -> Result<()> {
-        self.store.set_password_hash(user_id, None).await?;
-        // A deactivated account keeps no email addresses: they can go to another account.
-        self.store.delete_user_threepids(user_id).await?;
-        self.store.set_deactivated(user_id, true).await?;
+        self.store.deactivate_account(user_id).await?;
         self.auth.forget_user(user_id);
-        self.logout_all(user_id).await?;
         // An account that can no longer log in sends nothing more: not a delayed event it
         // scheduled before (tracker #107). A call's delayed leave is not needed either: the
         // leave from the room below ends the call membership as well. Finalising is the same
@@ -464,6 +446,17 @@ impl Services {
     /// Devices of a user, newest last.
     pub async fn devices(&self, user_id: &UserId) -> Result<Vec<Device>> {
         Ok(self.store.list_devices(user_id).await?)
+    }
+}
+
+fn session_write_error(error: asaroton_store::Error) -> Error {
+    match error {
+        asaroton_store::Error::AccountDeactivated => Error::matrix(
+            ruma::api::error::ErrorKind::UserDeactivated,
+            http::StatusCode::FORBIDDEN,
+            "This account has been deactivated.",
+        ),
+        error => error.into(),
     }
 }
 

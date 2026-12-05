@@ -5,8 +5,8 @@ use sqlx::Row;
 use super::PostgresStore;
 use crate::SyncStream as Stream;
 use crate::{
-    AccessToken, Device, Error, NewUser, RefreshToken, Result, StreamOrdering, Ts, User,
-    UserListQuery, UserStore, now_ts,
+    AccessToken, Device, Error, NewDeviceSession, NewUser, RefreshToken, Result, StreamOrdering,
+    Ts, User, UserListQuery, UserStore, now_ts,
 };
 
 #[derive(sqlx::FromRow)]
@@ -305,6 +305,16 @@ impl UserStore for PostgresStore {
             .collect()
     }
 
+    async fn upgrade_password_hash(&self, user_id: &UserId, old: &str, new: &str) -> Result<()> {
+        sqlx::query("UPDATE users SET password_hash = $3 WHERE user_id = $1 AND password_hash = $2 AND NOT is_deactivated")
+            .bind(user_id.as_str())
+            .bind(old)
+            .bind(new)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     async fn set_profile(
         &self,
         user_id: &UserId,
@@ -325,6 +335,32 @@ impl UserStore for PostgresStore {
                 .execute(&self.pool)
                 .await?;
         }
+        Ok(())
+    }
+
+    async fn deactivate_account(&self, user_id: &UserId) -> Result<()> {
+        let mut tx = self.begin().await?;
+        // Taking the account's write lock before deleting credentials also waits for
+        // sessions that started issuing or rotating tokens while the account was active.
+        sqlx::query(
+            "UPDATE users SET is_deactivated = TRUE, password_hash = NULL WHERE user_id = $1",
+        )
+        .bind(user_id.as_str())
+        .execute(&mut *tx)
+        .await?;
+        for statement in [
+            "DELETE FROM user_threepids WHERE user_id = $1",
+            "DELETE FROM access_tokens WHERE user_id = $1",
+            "DELETE FROM refresh_tokens WHERE user_id = $1",
+            "DELETE FROM devices WHERE user_id = $1",
+            "DELETE FROM to_device_messages WHERE user_id = $1",
+        ] {
+            sqlx::query(statement)
+                .bind(user_id.as_str())
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -391,6 +427,38 @@ impl UserStore for PostgresStore {
             .bind(suspended)
             .execute(&self.pool)
             .await?;
+        Ok(())
+    }
+
+    async fn create_device_session(&self, session: NewDeviceSession<'_>) -> Result<()> {
+        let created = sqlx::query(
+            "WITH active AS (
+                SELECT user_id FROM users WHERE user_id = $1 AND NOT is_deactivated FOR SHARE
+             ), device AS (
+                INSERT INTO devices (user_id, device_id, display_name, created_ts)
+                SELECT user_id, $2, $3, $4 FROM active
+                ON CONFLICT (user_id, device_id) DO UPDATE
+                SET display_name = COALESCE(EXCLUDED.display_name, devices.display_name)
+                RETURNING user_id, device_id
+             ), refresh AS (
+                INSERT INTO refresh_tokens (token, user_id, device_id, created_ts)
+                SELECT $5, user_id, device_id, $4 FROM device WHERE $5::text IS NOT NULL
+             )
+             INSERT INTO access_tokens (token, user_id, device_id, created_ts, expires_ts, refresh_token)
+             SELECT $6, user_id, device_id, $4, $7, $5 FROM device",
+        )
+        .bind(session.user_id.as_str())
+        .bind(session.device_id.as_str())
+        .bind(session.display_name)
+        .bind(now_ts())
+        .bind(session.refresh_token)
+        .bind(session.access_token)
+        .bind(session.access_expires_ts)
+        .execute(&self.pool)
+        .await?;
+        if created.rows_affected() == 0 {
+            return Err(Error::AccountDeactivated);
+        }
         Ok(())
     }
 
@@ -507,8 +575,8 @@ impl UserStore for PostgresStore {
     }
 
     async fn create_access_token(&self, token: AccessToken) -> Result<()> {
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO access_tokens ({TOKEN_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7)"
+        let inserted = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO access_tokens ({TOKEN_COLUMNS}) SELECT $1, $2, $3, $4, $5, $6, $7 FROM users WHERE user_id = $2 AND NOT is_deactivated FOR SHARE"
         )))
         .bind(&token.token)
         .bind(token.user_id.as_str())
@@ -519,6 +587,9 @@ impl UserStore for PostgresStore {
         .bind(token.puppets_user_id.as_ref().map(|u| u.as_str()))
         .execute(&self.pool)
         .await?;
+        if inserted.rows_affected() == 0 {
+            return Err(Error::AccountDeactivated);
+        }
         Ok(())
     }
 
@@ -569,9 +640,9 @@ impl UserStore for PostgresStore {
     }
 
     async fn create_refresh_token(&self, token: RefreshToken) -> Result<()> {
-        sqlx::query(
+        let inserted = sqlx::query(
             "INSERT INTO refresh_tokens (token, user_id, device_id, created_ts, expires_ts, next_token)
-             VALUES ($1, $2, $3, $4, $5, $6)",
+             SELECT $1, $2, $3, $4, $5, $6 FROM users WHERE user_id = $2 AND NOT is_deactivated FOR SHARE",
         )
         .bind(&token.token)
         .bind(token.user_id.as_str())
@@ -581,6 +652,9 @@ impl UserStore for PostgresStore {
         .bind(&token.next_token)
         .execute(&self.pool)
         .await?;
+        if inserted.rows_affected() == 0 {
+            return Err(Error::AccountDeactivated);
+        }
         Ok(())
     }
 

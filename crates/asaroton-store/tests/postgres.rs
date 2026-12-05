@@ -353,6 +353,122 @@ async fn auth_graph_reads(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn deactivation_serializes_device_sessions_and_clears_all_credentials(pool: PgPool) {
+    use asaroton_store::{Error, NewDeviceSession, RefreshToken};
+
+    let store = PostgresStore::from_pool(pool.clone());
+    let alice = user_id!("@alice:example.org");
+    store
+        .create_user(NewUser {
+            user_id: alice.to_owned(),
+            password_hash: Some("initial".into()),
+            display_name: None,
+            is_admin: false,
+            is_guest: false,
+            appservice_id: None,
+        })
+        .await
+        .unwrap();
+    let session = |device, token, refresh| NewDeviceSession {
+        user_id: alice,
+        device_id: device,
+        display_name: None,
+        access_token: token,
+        access_expires_ts: None,
+        refresh_token: Some(refresh),
+    };
+    store
+        .create_device_session(session(device_id!("FIRST"), "access1", "refresh1"))
+        .await
+        .unwrap();
+    let access = store.get_access_token("access1").await.unwrap().unwrap();
+    // Even when the final write fails, neither a partial device nor its refresh token survives.
+    assert!(
+        store
+            .create_device_session(session(device_id!("SECOND"), "access1", "refresh2"))
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .get_device(alice, device_id!("SECOND"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.get_refresh_token("refresh2").await.unwrap().is_none());
+
+    store
+        .set_password_hash(alice, Some("changed"))
+        .await
+        .unwrap();
+    store
+        .upgrade_password_hash(alice, "initial", "stale")
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_password_hash(alice).await.unwrap().as_deref(),
+        Some("changed")
+    );
+    sqlx::query("UPDATE devices SET hidden=TRUE WHERE user_id=$1")
+        .bind(alice.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut pending = pool.begin().await.unwrap();
+    let blocker = sqlx::query_scalar("SELECT pg_backend_pid()::bigint")
+        .fetch_one(&mut *pending)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET is_deactivated=TRUE WHERE user_id=$1")
+        .bind(alice.as_str())
+        .execute(&mut *pending)
+        .await
+        .unwrap();
+    let mut issuance =
+        store.create_device_session(session(device_id!("LATE"), "access3", "refresh3"));
+    tokio::select! {
+        result = &mut issuance => panic!("session issuance finished before deactivation: {result:?}"),
+        () = until(&pool, "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE datname=current_database() AND $1::bigint = ANY(pg_blocking_pids(pid)))", blocker) => {}
+    }
+    pending.commit().await.unwrap();
+    assert!(matches!(issuance.await, Err(Error::AccountDeactivated)));
+
+    store.deactivate_account(alice).await.unwrap();
+    assert!(store.user_exists(alice).await.unwrap());
+    assert!(
+        store
+            .get_device(alice, device_id!("FIRST"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.get_access_token("access1").await.unwrap().is_none());
+    assert!(matches!(
+        store.create_access_token(access).await,
+        Err(Error::AccountDeactivated)
+    ));
+    assert!(store.get_refresh_token("refresh1").await.unwrap().is_none());
+    let next = RefreshToken {
+        token: "next".into(),
+        user_id: alice.to_owned(),
+        device_id: device_id!("FIRST").to_owned(),
+        created_ts: now_ts(),
+        expires_ts: None,
+        next_token: None,
+    };
+    assert!(matches!(
+        store.create_refresh_token(next).await,
+        Err(Error::AccountDeactivated)
+    ));
+    store
+        .upgrade_password_hash(alice, "changed", "late rehash")
+        .await
+        .unwrap();
+    assert!(store.get_password_hash(alice).await.unwrap().is_none());
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn users_devices_tokens(pool: PgPool) {
     let store = PostgresStore::from_pool(pool);
     let alice = user_id!("@alice:example.org");
