@@ -57,7 +57,8 @@ CHECK_LOG="$CHECK_LOGS/check-$(date +%Y%m%d-%H%M%S).log"
 # Under pipefail a failing `ls` (no logs yet) would stop the script: find never fails here.
 find "$CHECK_LOGS" -maxdepth 1 -name 'check-*.log' -printf '%T@ %p\n' | sort -rn | tail -n +11 | cut -d' ' -f2- | xargs -r rm -f
 scripts/check.sh >"$CHECK_LOG" 2>&1 || {
-  grep -E "FAIL \[|panicked|assertion|Error" "$CHECK_LOG" | head -n 40
+  # A formatting or compiler failure may have none of these markers. Always show the tail and path.
+  grep -m 40 -E "FAIL \[|panicked|assertion|Error" "$CHECK_LOG" || true
   tail -n 20 "$CHECK_LOG"
   die "scripts/check.sh fails; not deploying (full log: $CHECK_LOG)"
 }
