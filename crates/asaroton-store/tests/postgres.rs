@@ -910,6 +910,48 @@ mod account_email {
     }
 
     #[sqlx::test(migrations = "./migrations")]
+    async fn suspension_preserves_verified_email_and_its_recovery_proof(pool: PgPool) {
+        let store = accounts(pool).await;
+        let bob = user_id!("@bob:example.org");
+        store.set_suspended(bob, true).await.unwrap();
+        verify(&store, bob, ADDRESS, "verification").await;
+        let now = now_ts();
+        assert!(
+            store
+                .put_email_reset(ADDRESS, "reset", now + 300_000)
+                .await
+                .unwrap()
+        );
+
+        assert!(matches!(
+            store.remove_email_address(bob, ADDRESS).await,
+            Err(asaroton_store::Error::Refused(_))
+        ));
+        assert_eq!(
+            store.verified_email_addresses(bob).await.unwrap(),
+            [ADDRESS]
+        );
+        assert_eq!(
+            store
+                .claim_email_reset("reset", now)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(bob)
+        );
+
+        store.set_suspended(bob, false).await.unwrap();
+        store.remove_email_address(bob, ADDRESS).await.unwrap();
+        assert!(
+            store
+                .verified_email_addresses(bob)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
     async fn verification_replaces_prior_proof_and_preserves_mailbox_case(pool: PgPool) {
         let store = accounts(pool).await;
         let alice = user_id!("@alice:example.org");

@@ -175,7 +175,20 @@ impl AccountEmailStore for PostgresStore {
 
     async fn remove_email_address(&self, user: &UserId, address: &str) -> Result<()> {
         let mut tx = self.begin().await?;
-        if lock_active_version(&mut tx, user).await?.is_some() {
+        // Serialize the suspension decision with changes to the account and its contacts.
+        let suspended: Option<bool> = sqlx::query_scalar(
+            "SELECT is_suspended FROM users WHERE user_id = $1
+             AND NOT is_deactivated AND NOT is_locked FOR NO KEY UPDATE",
+        )
+        .bind(user.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(suspended) = suspended {
+            if suspended {
+                return Err(Error::Refused(
+                    "You cannot remove an email address while your account is suspended.".into(),
+                ));
+            }
             lock_email_address(&mut tx, address).await?;
             sqlx::query(
                 "DELETE FROM user_threepids WHERE user_id = $1 AND medium = 'email' AND address = $2",

@@ -127,7 +127,10 @@ impl AccountEmail for AsarotonHost {
             .store
             .remove_email_address(&user, address)
             .await
-            .map_err(failed)
+            .map_err(|error| match error {
+                asaroton_store::Error::Refused(reason) => HostError::Refused(reason),
+                error => failed(error),
+            })
     }
 
     async fn enqueue_reset(&self, address: &str, code: &EmailCode) -> Result<(), HostError> {
