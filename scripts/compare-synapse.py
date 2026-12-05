@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 from bisect import insort
+from collections import Counter
 from contextlib import closing
 from decimal import Decimal
 from heapq import merge
@@ -101,9 +102,7 @@ def ordered_rows(side, dsn, sql, parse):
             if status := proc.wait():
                 sys.exit(status)
 
-def compare_records(title, source_sql, target_sql, parse, changed):
-    source_count = target_count = differences = 0
-    examples = []
+def compared_rows(source_sql, target_sql, parse):
     by_id = itemgetter(0)
     with closing(ordered_rows("synapse", syn, source_sql, parse)) as source, \
          closing(ordered_rows("asaroton", tes, target_sql, parse)) as target:
@@ -111,20 +110,30 @@ def compare_records(title, source_sql, target_sql, parse, changed):
             values = {}
             for _, side, label, value in rows:
                 values[side] = value
-            source_count += "synapse" in values
-            target_count += "asaroton" in values
             if "synapse" not in values:
-                detail = "only in asaroton"
+                result = "extra"
             elif "asaroton" not in values:
-                detail = "missing in asaroton"
+                result = "missing"
             elif values["synapse"] != values["asaroton"]:
-                detail = changed
+                result = "changed"
             else:
+                result = "equal"
+            yield label, result
+
+def compare_records(title, source_sql, target_sql, parse, changed):
+    source_count = target_count = differences = 0
+    examples = []
+    details = {"extra": "only in asaroton", "missing": "missing in asaroton", "changed": changed}
+    with closing(compared_rows(source_sql, target_sql, parse)) as records:
+        for label, result in records:
+            source_count += result != "extra"
+            target_count += result != "missing"
+            if result == "equal":
                 continue
             differences += 1
             # Keep the first 15 display labels in the original report's lexical order.
             if len(examples) < 15 or label < examples[-1][0]:
-                insort(examples, (label, detail))
+                insort(examples, (label, details[result]))
                 del examples[15:]
     print(f"{title}: {source_count} synapse, {target_count} asaroton, {differences} differences")
     for label, detail in examples:
@@ -168,6 +177,34 @@ def compare_state_groups():
     return compare_records("state group identities and parents", source_sql, target_sql,
                            state_group, "room or parent differs")
 
+def current_state(row):
+    room, event_type, state_key, event, membership_is_null, membership = row
+    return (room, event_type, state_key), room, (event, membership_is_null, membership)
+
+def compare_current_state():
+    # CSV decodes SQL NULL and the empty string alike, so include nullness explicitly.
+    sql = '''SELECT room_id, {event_type}, state_key, event_id, membership IS NULL, membership
+             FROM current_state_events WHERE room_id = ANY({rooms})
+             ORDER BY room_id COLLATE "C", {event_type} COLLATE "C", state_key COLLATE "C"'''
+    source_sql = sql.format(event_type="type", rooms=arr)
+    target_sql = sql.format(event_type="event_type", rooms=arr)
+    source_rooms = target_rooms = differences = 0
+    examples = []
+    with closing(compared_rows(source_sql, target_sql, current_state)) as records:
+        for room, entries in groupby(records, key=itemgetter(0)):
+            counts = Counter(result for _, result in entries)
+            source_rooms += any(result != "extra" for result in counts)
+            target_rooms += any(result != "missing" for result in counts)
+            missing, extra, changed = counts["missing"], counts["extra"], counts["changed"]
+            if missing or extra or changed:
+                differences += 1
+                if len(examples) < 15:
+                    examples.append((room, missing, extra, changed))
+    print(f"current state rows per room: {source_rooms} synapse, {target_rooms} asaroton, {differences} differences")
+    for room, missing, extra, changed in examples:
+        print(f"   {room if room.isprintable() else repr(room)}: {missing} missing, {extra} extra, {changed} changed")
+    return differences
+
 listing = "CASE WHEN is_public THEN 'listed' ELSE 'unlisted' END"
 compare("version and directory listing per room",
         f"SELECT room_id, COALESCE(room_version, '1'), {listing} FROM rooms WHERE room_id = ANY({arr})",
@@ -178,9 +215,7 @@ compare("room alias destinations",
 compare("events per room",
         f"SELECT room_id, count(*) FROM events WHERE room_id = ANY({arr}) GROUP BY 1",
         f"SELECT room_id, count(*) FROM events WHERE room_id = ANY({arr}) GROUP BY 1")
-compare("current state rows per room",
-        f"SELECT room_id, count(*) FROM current_state_events WHERE room_id = ANY({arr}) GROUP BY 1",
-        f"SELECT room_id, count(*) FROM current_state_events WHERE room_id = ANY({arr}) GROUP BY 1")
+problems += compare_current_state()
 compare("joined members per room",
         f"SELECT room_id, count(*) FROM current_state_events WHERE room_id = ANY({arr}) AND type = 'm.room.member' AND membership = 'join' GROUP BY 1",
         f"SELECT room_id, count(*) FROM current_state_events WHERE room_id = ANY({arr}) AND event_type = 'm.room.member' AND membership = 'join' GROUP BY 1")

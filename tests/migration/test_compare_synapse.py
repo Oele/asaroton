@@ -33,6 +33,9 @@ case "$sql" in
     *jsonb_build_array*profile_fields*) kind=profiles; side=destination ;;
     *state_group_edges*) kind=groups; side=source ;;
     *prev_group*"FROM state_groups"*) kind=groups; side=destination ;;
+    *"membership IS NULL"*)
+        kind=state
+        case " $* " in *" -d source "*) side=source ;; *) side=destination ;; esac ;;
     *) exit 0 ;;
 esac
 [ "${batch:-0}" -gt 0 ] || { echo 'missing psql fetch batch' >&2; exit 2; }
@@ -163,6 +166,45 @@ if [ "$side" = source ]; then exit "$SOURCE_STATUS"; else exit "$DEST_STATUS"; f
         self.assertIn("   state group 2: missing in asaroton", lines)
         self.assertIn("   state group 12: only in asaroton", lines)
         self.assertEqual(lines[-1], "2 differences")
+
+    def test_current_state_reports_differences_by_room(self):
+        room = "!blue:example.org"
+        def member(key, event, membership):
+            return (room, "m.room.member", "@private-state-" + key, "$private-state-" + event,
+                    "t" if membership is None else "f", membership)
+
+        stable = ("!red:example.org", "m.room.name", "", "$private-state-name", "t", None)
+        source = [member("a", "1", "join"), member("b", "2", "join"), member("c", "3", None),
+                  member("d", "4", "invite"), (room, "org.example.old", "", "$same", "t", None), stable]
+        result = self.compare(source, source, comparison="state")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("current state rows per room: 2 synapse, 2 asaroton, 0 differences",
+                      result.stdout.splitlines())
+
+        # Equal totals. Swap two event IDs, change two memberships and replace one type.
+        destination = [member("a", "2", "join"), member("b", "1", "join"), member("c", "3", ""),
+                       member("d", "4", "leave"), (room, "org.example.new", "", "$same", "t", None), stable]
+        result = self.compare(source, destination, comparison="state")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn("private-state-", result.stdout + result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertIn("current state rows per room: 2 synapse, 2 asaroton, 1 differences", lines)
+        self.assertIn(f"   {room}: 1 missing, 1 extra, 4 changed", lines)
+        self.assertEqual(lines[-1], "1 differences")
+
+    def test_current_state_rooms_only_on_one_side(self):
+        rooms = [f"!room{i:02}:example.org" for i in range(17)]
+        rows = [(room, "m.room.name", "", "$private-state-name", "t", None) for room in rooms]
+        result = self.compare(rows[::2], rows[1::2], comparison="state")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn("private-state-", result.stdout + result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertIn("current state rows per room: 9 synapse, 8 asaroton, 17 differences", lines)
+        details = [line for line in lines if line.startswith("   ")]
+        self.assertEqual(len(details), 15)
+        self.assertIn(f"   {rooms[0]}: 1 missing, 0 extra, 0 changed", details)
+        self.assertIn(f"   {rooms[1]}: 0 missing, 1 extra, 0 changed", details)
+        self.assertEqual(lines[-1], "17 differences")
 
 
 if __name__ == "__main__":

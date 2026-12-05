@@ -66,7 +66,9 @@ client traffic, federation and outbound push traffic isolated during the rehears
    in the public directory. Each local alias for a selected room must point to the same
    room after the import. The script compares each selected state group's ID, room and
    parent group. If the source parent is missing or belongs to an excluded room, the
-   imported group must have no parent. The script also checks record counts,
+   imported group must have no parent. For each event type and state key in a selected
+   room, the script compares the current event ID and membership value. It reports
+   current-state differences by room. The script also checks record counts,
    latest stream positions and forward extremities. It prints `OK` when all comparisons
    agree. Investigate any differences before proceeding.
 
