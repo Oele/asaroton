@@ -178,7 +178,7 @@ impl Services {
                 .await
             {
                 Ok(user) => return Ok(user),
-                Err(asaroton_store::Error::AlreadyExists(_)) if requested_id.is_none() => continue,
+                Err(asaroton_store::Error::AlreadyExists(_)) if requested_id.is_none() => {}
                 Err(asaroton_store::Error::AlreadyExists(_)) => return Err(Error::user_in_use()),
                 Err(e) => return Err(e.into()),
             }
