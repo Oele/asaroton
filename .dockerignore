@@ -9,4 +9,5 @@ logs
 watch
 docs
 scripts
+!scripts/copy-musivum-notices.py
 deploy

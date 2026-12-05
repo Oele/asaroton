@@ -12,13 +12,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target,sharing=locked \
     find crates -type f -exec touch {} + \
-    && cargo build --locked --release -p asaroton \
+    && cargo build --locked --release -p asaroton --message-format=json-render-diagnostics > /tmp/build.jsonl \
     && sync target/release/asaroton \
     && cp target/release/asaroton /asaroton \
     && cmp target/release/asaroton /asaroton \
-    && mkdir -p /licenses/musivum \
-    && m=$(dirname "$(find /usr/local/cargo/git/checkouts -maxdepth 3 -name NOTICE -path '*musivum*' | head -n 1)") \
-    && cp "$m/LICENSE" "$m/NOTICE" /licenses/musivum/
+    && python3 scripts/copy-musivum-notices.py /licenses/musivum < /tmp/build.jsonl \
+    && rm /tmp/build.jsonl
 
 FROM gcr.io/distroless/cc-debian12:nonroot
 COPY --from=builder /asaroton /usr/local/bin/asaroton
