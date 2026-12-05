@@ -143,6 +143,24 @@ when enabled under `[oauth]`. Both use the same invitations. If the requested
 username is already taken, the person can choose another name and use the same code.
 A successful registration consumes the code.
 
+## Terms at signup
+
+To require agreement when people create a local account, add a `terms` entry in
+`[registration]`. Publish the terms at a versioned HTTPS URL and change the
+version when the text changes. A minimal configuration looks like this.
+
+```toml
+[registration]
+enabled = true
+terms = { version = "1", url = "https://matrix.example.org/terms/1" }
+```
+
+Classic Matrix clients receive the terms in the registration challenge. The OAuth
+signup page shows a link and asks the user to accept. When invitations are also
+required, the same signup must satisfy both conditions. Migration 0035 records
+the version, URL and time of acceptance when the account is created. Existing
+accounts can continue signing in. The default configuration does not request agreement.
+
 ## Authentication service
 
 With `[mas] enabled = true` asaroton validates access tokens through Matrix Authentication

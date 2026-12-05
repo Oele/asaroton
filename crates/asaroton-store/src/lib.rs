@@ -40,6 +40,17 @@ pub trait UserStore: Send + Sync {
         &self,
         user: NewUser,
         digest: &str,
+    ) -> Result<Option<User>> {
+        self.create_user_with_registration_evidence(user, Some(digest), None)
+            .await
+    }
+    /// Create an account with its initial terms acceptance (version, URL) and spend the
+    /// optional invitation digest in one transaction. An unredeemable invitation returns None.
+    async fn create_user_with_registration_evidence(
+        &self,
+        user: NewUser,
+        invitation: Option<&str>,
+        terms: Option<(&str, &str)>,
     ) -> Result<Option<User>>;
     async fn get_user(&self, user_id: &UserId) -> Result<Option<User>>;
     async fn user_exists(&self, user_id: &UserId) -> Result<bool>;

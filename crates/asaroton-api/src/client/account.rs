@@ -5,7 +5,7 @@ use std::time::Duration;
 use asaroton_auth::{Sender, StageResult, UiaOutcome};
 use asaroton_service::{
     Services,
-    account::{INVALID_REGISTRATION_INVITATION, Registration, registration_invitation_digest},
+    account::{Registration, registration_invitation_digest},
 };
 use ruma::api::error::ErrorKind;
 use ruma::{
@@ -195,13 +195,27 @@ pub async fn register(
         ));
     }
 
-    let required = if services.config.registration_requires_token {
-        AuthType::RegistrationToken
-    } else {
-        AuthType::Dummy
-    };
+    let terms = services.config.registration_terms.as_ref();
+    let mut stages = Vec::new();
+    if terms.is_some() {
+        stages.push(AuthType::Terms);
+    }
+    if services.config.registration_requires_token {
+        stages.push(AuthType::RegistrationToken);
+    }
+    if stages.is_empty() {
+        stages.push(AuthType::Dummy);
+    }
+    let params = terms.map(|terms| {
+        serde_json::json!({
+            "m.login.terms": {"policies": {"terms": {
+                "version": terms.version,
+                "en": {"name": "Terms of service", "url": terms.url}
+            }}}
+        })
+    });
     let invitation = match &body.auth {
-        Some(AuthData::RegistrationToken(data)) if required == AuthType::RegistrationToken => {
+        Some(AuthData::RegistrationToken(data)) if services.config.registration_requires_token => {
             valid_invitation_digest(&services, &data.token).await?
         }
         _ => None,
@@ -209,47 +223,50 @@ pub async fn register(
     let outcome = services
         .uia
         .step(
-            vec![AuthFlow::new(vec![required.clone()])],
+            vec![AuthFlow::new(stages)],
             body.auth.as_ref(),
             None,
-            None,
-            async |stage, _, _| {
-                if stage == required && (stage == AuthType::Dummy || invitation.is_some()) {
-                    StageResult::Passed { user_id: None }
-                } else {
-                    StageResult::Failed {
-                        kind: ErrorKind::Forbidden,
-                        message: "Registration authentication failed.".into(),
-                    }
+            params,
+            async |stage, _, _| match (stage, terms, &invitation) {
+                (AuthType::Dummy, _, _) => StageResult::Passed { user_id: None },
+                (AuthType::Terms, Some(policy), _) => {
+                    StageResult::PassedWithEvidence(policy.version.clone())
                 }
+                (AuthType::RegistrationToken, _, Some(digest)) => {
+                    StageResult::PassedWithEvidence(digest.clone())
+                }
+                _ => StageResult::Failed {
+                    kind: ErrorKind::Forbidden,
+                    message: "Registration authentication failed.".into(),
+                },
             },
         )
         .await;
-    match outcome {
-        UiaOutcome::Complete { .. } => {}
+    let evidence = match outcome {
+        UiaOutcome::Complete { stage_evidence, .. } => stage_evidence,
         UiaOutcome::Incomplete(info) => return Err(Error::Uiaa(info)),
         UiaOutcome::Rejected { kind, message } => {
             return Err(Error::matrix(kind, http::StatusCode::FORBIDDEN, message));
         }
-    }
+    };
 
     let Some(password) = body.password.clone() else {
         return Err(Error::missing_param("Missing password."));
     };
-    services.validate_registration_password(&password)?;
     let registration = Registration {
         localpart: body.username.clone(),
         password: Some(password),
         ..Registration::default()
     };
-    let user = if services.config.registration_requires_token {
-        let digest = invitation.ok_or_else(|| Error::forbidden(INVALID_REGISTRATION_INVITATION))?;
-        services
-            .register_with_invitation(registration, &digest)
-            .await?
-    } else {
-        services.register(registration).await?
-    };
+    let user = services
+        .register_public(
+            registration,
+            evidence
+                .get(&AuthType::RegistrationToken)
+                .map(String::as_str),
+            evidence.get(&AuthType::Terms).map(String::as_str),
+        )
+        .await?;
     finish_registration(&services, user.user_id, &body).await
 }
 

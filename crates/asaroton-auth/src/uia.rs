@@ -4,7 +4,10 @@
 //! `auth`, receives a 401 with the flows and a session ID, then repeats the call with `auth`
 //! for each stage until one flow is complete.
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use dashmap::DashMap;
 use ruma::{
@@ -27,6 +30,8 @@ pub struct UiaSession {
     pub user_id: Option<OwnedUserId>,
     /// Request-specific data a handler wants to remember across stages.
     pub params: Option<serde_json::Value>,
+    /// Proofs supplied by successful stage validators, never included in the UIA challenge.
+    stage_evidence: BTreeMap<AuthType, String>,
 }
 
 /// In-memory UIA session store.
@@ -43,6 +48,7 @@ pub enum UiaOutcome {
         session: String,
         user_id: Option<OwnedUserId>,
         params: Option<serde_json::Value>,
+        stage_evidence: BTreeMap<AuthType, String>,
     },
     /// More stages are needed: respond 401 with this info.
     Incomplete(Box<UiaaInfo>),
@@ -57,6 +63,8 @@ pub enum StageResult {
     Passed {
         user_id: Option<OwnedUserId>,
     },
+    /// A successful stage with private evidence needed when the whole flow is complete.
+    PassedWithEvidence(String),
     /// The stage failed; the client may retry within the same session (401).
     Failed {
         kind: ErrorKind,
@@ -96,28 +104,45 @@ impl UiaSessions {
     {
         self.evict_expired();
 
+        let params = Some(params.unwrap_or_else(|| serde_json::json!({})));
         let Some(auth) = auth else {
             return UiaOutcome::Incomplete(Box::new(self.new_session(flows, user_id, params)));
         };
 
         let stage_type = auth.auth_type();
-        let session_id = auth.session().map(str::to_owned);
+        // Continue only the flows and public parameters shown by this handler for this user.
+        // In particular, changing the terms URL or revision calls for a fresh challenge.
+        let found = auth.session().and_then(|id| {
+            self.sessions.remove_if(id, |_, session| {
+                session.user_id == user_id
+                    && session.params == params
+                    && session
+                        .flows
+                        .iter()
+                        .map(|f| &f.stages)
+                        .eq(flows.iter().map(|f| &f.stages))
+            })
+        });
 
         // Find or create the session.
-        let (session_id, mut session) =
-            if let Some(found) = session_id.and_then(|id| self.sessions.remove(&id)) {
-                found
-            } else {
-                let info = self.new_session(flows, user_id.clone(), params);
-                let id = info.session.clone().unwrap_or_default();
-                match self.sessions.remove(&id) {
-                    Some((id, s)) => (id, s),
-                    None => return UiaOutcome::Incomplete(Box::new(info)),
-                }
-            };
+        let (session_id, mut session) = if let Some(found) = found {
+            found
+        } else {
+            let info = self.new_session(flows, user_id.clone(), params);
+            // A terms submission is consent only after the client received the policy.
+            if stage_type == Some(AuthType::Terms) {
+                return UiaOutcome::Incomplete(Box::new(info));
+            }
+            let id = info.session.clone().unwrap_or_default();
+            match self.sessions.remove(&id) {
+                Some((id, s)) => (id, s),
+                None => return UiaOutcome::Incomplete(Box::new(info)),
+            }
+        };
 
         let Some(stage_type) = stage_type else {
             session.completed.clear();
+            session.stage_evidence.clear();
             return UiaOutcome::Incomplete(Box::new(self.reinsert_with_error(
                 session_id,
                 session,
@@ -147,9 +172,9 @@ impl UiaSessions {
                 if session.user_id.is_none() {
                     session.user_id = authed;
                 }
-                if !session.completed.contains(&stage_type) {
-                    session.completed.push(stage_type);
-                }
+            }
+            StageResult::PassedWithEvidence(value) => {
+                session.stage_evidence.insert(stage_type.clone(), value);
             }
             StageResult::Failed { kind, message } => {
                 return UiaOutcome::Incomplete(Box::new(
@@ -162,6 +187,9 @@ impl UiaSessions {
             }
         }
 
+        if !session.completed.contains(&stage_type) {
+            session.completed.push(stage_type);
+        }
         let done = session
             .flows
             .iter()
@@ -171,6 +199,7 @@ impl UiaSessions {
                 session: session_id,
                 user_id: session.user_id,
                 params: session.params,
+                stage_evidence: session.stage_evidence,
             }
         } else {
             let info = info_for(&session_id, &session, None);
@@ -191,7 +220,8 @@ impl UiaSessions {
             completed: Vec::new(),
             created: Instant::now(),
             user_id,
-            params: Some(params.unwrap_or_else(|| serde_json::json!({}))),
+            params,
+            stage_evidence: BTreeMap::new(),
         };
         let info = info_for(&id, &session, None);
         self.sessions.insert(id, session);

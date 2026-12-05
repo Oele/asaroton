@@ -288,38 +288,58 @@ impl UserStore for PostgresStore {
         .await?)
     }
 
-    async fn create_user_with_invitation(
+    async fn create_user_with_registration_evidence(
         &self,
         user: NewUser,
-        digest: &str,
+        invitation: Option<&str>,
+        terms: Option<(&str, &str)>,
     ) -> Result<Option<User>> {
+        if invitation.is_none() && terms.is_none() {
+            return self.create_user(user).await.map(Some);
+        }
+
         let mut tx = self.begin().await?;
-        let valid = sqlx::query_scalar::<_, bool>(
-            "WITH invitation AS MATERIALIZED (
-                SELECT expires_ts FROM registration_invitations WHERE digest = $1 FOR UPDATE
-             )
-             SELECT expires_ts > EXTRACT(EPOCH FROM clock_timestamp()) * 1000 FROM invitation",
-        )
-        .bind(digest)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if valid != Some(true) {
-            return Ok(None);
+        if let Some(digest) = invitation {
+            let valid = sqlx::query_scalar::<_, bool>(
+                "WITH invitation AS MATERIALIZED (
+                    SELECT expires_ts FROM registration_invitations WHERE digest = $1 FOR UPDATE
+                 )
+                 SELECT expires_ts > EXTRACT(EPOCH FROM clock_timestamp()) * 1000 FROM invitation",
+            )
+            .bind(digest)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if valid != Some(true) {
+                return Ok(None);
+            }
         }
 
         let user = insert_user(&mut tx, user).await?;
-        // Inserting the username can also wait on another transaction. Check the database
-        // clock again while we still hold the invitation lock, rolling back a late insert.
-        let consumed = sqlx::query(
-            "DELETE FROM registration_invitations WHERE digest = $1
-             AND expires_ts > EXTRACT(EPOCH FROM clock_timestamp()) * 1000",
-        )
-        .bind(digest)
-        .execute(&mut *tx)
-        .await?;
-        if consumed.rows_affected() == 0 {
-            tx.rollback().await?;
-            return Ok(None);
+        if let Some((version, url)) = terms {
+            sqlx::query(
+                "INSERT INTO registration_terms_acceptances (user_id, version, url, accepted_ts)
+                 VALUES ($1, $2, $3, FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint)",
+            )
+            .bind(user.user_id.as_str())
+            .bind(version)
+            .bind(url)
+            .execute(&mut *tx)
+            .await?;
+        }
+        // Account creation can also wait on another transaction. Check the database clock
+        // after those writes, rolling back the account and acceptance if the invitation expired.
+        if let Some(digest) = invitation {
+            let consumed = sqlx::query(
+                "DELETE FROM registration_invitations WHERE digest = $1
+                 AND expires_ts > EXTRACT(EPOCH FROM clock_timestamp()) * 1000",
+            )
+            .bind(digest)
+            .execute(&mut *tx)
+            .await?;
+            if consumed.rows_affected() == 0 {
+                tx.rollback().await?;
+                return Ok(None);
+            }
         }
         tx.commit().await?;
         Ok(Some(user))

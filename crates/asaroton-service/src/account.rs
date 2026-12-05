@@ -20,6 +20,8 @@ pub const MAX_REGISTRATION_PASSWORD_BYTES: usize = 512;
 
 /// The same response for a missing, unknown, expired or spent invitation.
 pub const INVALID_REGISTRATION_INVITATION: &str = "Enter a valid invitation code.";
+/// The same response for missing or stale terms acceptance on public signup.
+pub const INVALID_REGISTRATION_TERMS: &str = "Read and accept the current server terms of service.";
 
 /// Digest of the exact invitation code issued to or presented by the user.
 pub fn registration_invitation_digest(token: &str) -> String {
@@ -146,36 +148,66 @@ impl Services {
 
     /// Create an account. Does not create a device or token; see [`Services::create_session`].
     pub async fn register(&self, reg: Registration) -> Result<User> {
-        self.register_account(reg, None).await
+        let requested_id = reg
+            .localpart
+            .as_deref()
+            .map(|localpart| self.validate_localpart(localpart))
+            .transpose()?;
+        self.register_account(reg, requested_id, None, None).await
     }
 
     /// Create an ordinary member and redeem one invitation in the same transaction.
     pub async fn register_with_invitation(&self, reg: Registration, digest: &str) -> Result<User> {
+        self.register_public(reg, Some(digest), None).await
+    }
+
+    /// Create an ordinary member under the current public registration policy. An
+    /// invitation and the accepted version of the terms are committed with the account.
+    pub async fn register_public(
+        &self,
+        reg: Registration,
+        invitation_digest: Option<&str>,
+        accepted_terms: Option<&str>,
+    ) -> Result<User> {
+        if !self.config.registration_enabled {
+            return Err(Error::forbidden("Registration has been disabled."));
+        }
         if reg.is_admin || reg.is_guest || reg.appservice_id.is_some() {
+            return Err(Error::forbidden(
+                "This type of account cannot be registered here.",
+            ));
+        }
+        if self.config.registration_requires_token != invitation_digest.is_some() {
             return Err(Error::forbidden(INVALID_REGISTRATION_INVITATION));
+        }
+        let terms = self.config.registration_terms.as_ref();
+        if accepted_terms != terms.map(|terms| terms.version.as_str()) {
+            return Err(Error::forbidden(INVALID_REGISTRATION_TERMS));
         }
         if let Some(password) = &reg.password {
             self.validate_registration_password(password)?;
         }
-        self.register_account(reg, Some(digest)).await
+        let requested_id = reg
+            .localpart
+            .as_deref()
+            .map(|localpart| self.validate_public_localpart(localpart))
+            .transpose()?;
+        self.register_account(
+            reg,
+            requested_id,
+            invitation_digest,
+            terms.map(|terms| (terms.version.as_str(), terms.url.as_str())),
+        )
+        .await
     }
 
     async fn register_account(
         &self,
         reg: Registration,
+        requested_id: Option<OwnedUserId>,
         invitation_digest: Option<&str>,
+        terms: Option<(&str, &str)>,
     ) -> Result<User> {
-        let requested_id = reg
-            .localpart
-            .as_deref()
-            .map(|localpart| {
-                if invitation_digest.is_some() {
-                    self.validate_public_localpart(localpart)
-                } else {
-                    self.validate_localpart(localpart)
-                }
-            })
-            .transpose()?;
         let password_hash = match &reg.password {
             Some(pw) => Some(self.hash_new_password(pw).await?),
             None => None,
@@ -207,13 +239,12 @@ impl Services {
                 is_guest: reg.is_guest,
                 appservice_id: reg.appservice_id.clone(),
             };
-            let created = match invitation_digest {
-                Some(digest) => {
-                    self.store
-                        .create_user_with_invitation(new_user, digest)
-                        .await
-                }
-                None => self.store.create_user(new_user).await.map(Some),
+            let created = if invitation_digest.is_some() || terms.is_some() {
+                self.store
+                    .create_user_with_registration_evidence(new_user, invitation_digest, terms)
+                    .await
+            } else {
+                self.store.create_user(new_user).await.map(Some)
             };
             match created {
                 Ok(Some(user)) => return Ok(user),

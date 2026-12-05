@@ -1168,6 +1168,105 @@ mod registration_invitations {
         }
     }
 
+    async fn database_now(pool: &PgPool) -> i64 {
+        sqlx::query_scalar("SELECT FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn acceptance(pool: &PgPool, id: &UserId) -> Option<(String, String, i64)> {
+        sqlx::query_as(
+            "SELECT version, url, accepted_ts FROM registration_terms_acceptances WHERE user_id = $1",
+        )
+        .bind(id.as_str())
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn registration_terms_record_the_version_url_and_database_time_for_new_acceptances(
+        pool: PgPool,
+    ) {
+        use asaroton_store::postgres::MIGRATOR;
+
+        MIGRATOR.run_to(34, &pool).await.unwrap();
+        let store = PostgresStore::from_pool(pool.clone());
+        let alice = user_id!("@alice:example.org");
+        let bob = user_id!("@bob:example.org");
+        let carol = user_id!("@carol:example.org");
+        let previous = store.create_user(account(alice)).await.unwrap();
+        MIGRATOR.run_to(35, &pool).await.unwrap();
+        assert_eq!(store.get_user(alice).await.unwrap(), Some(previous));
+        assert!(acceptance(&pool, alice).await.is_none());
+
+        let terms = ("2026-12", "https://example.org/terms?revision=December");
+        let before = database_now(&pool).await;
+        let created = store
+            .create_user_with_registration_evidence(account(bob), None, Some(terms))
+            .await
+            .unwrap()
+            .unwrap();
+        let after = database_now(&pool).await;
+        assert_eq!(created.user_id, bob);
+        let (version, url, accepted_ts) = acceptance(&pool, bob).await.unwrap();
+        assert_eq!((version.as_str(), url.as_str()), terms);
+        assert!((before..=after).contains(&accepted_ts));
+
+        assert!(
+            store
+                .create_user_with_registration_evidence(account(carol), None, None)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(acceptance(&pool, carol).await.is_none());
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn registration_terms_and_an_invitation_commit_only_with_a_new_account(pool: PgPool) {
+        let store = PostgresStore::from_pool(pool.clone());
+        let alice = user_id!("@alice:example.org");
+        let bob = user_id!("@bob:example.org");
+        let carol = user_id!("@carol:example.org");
+        let previous_terms = ("first", "https://example.org/first");
+        let current_terms = ("second", "https://example.org/second");
+        store
+            .create_user_with_registration_evidence(account(alice), None, Some(previous_terms))
+            .await
+            .unwrap()
+            .unwrap();
+        let previous = acceptance(&pool, alice).await.unwrap();
+        store
+            .issue_registration_invitation(DIGEST, 300_000)
+            .await
+            .unwrap();
+        let register = |id, terms| {
+            store.create_user_with_registration_evidence(account(id), Some(DIGEST), Some(terms))
+        };
+        assert!(matches!(
+            register(alice, current_terms).await,
+            Err(asaroton_store::Error::AlreadyExists("user"))
+        ));
+        assert_eq!(acceptance(&pool, alice).await, Some(previous));
+        assert!(store.registration_invitation_valid(DIGEST).await.unwrap());
+
+        // An acceptance constraint failure after inserting the account rolls it back too.
+        assert!(register(bob, ("", current_terms.1)).await.is_err());
+        assert!(!store.user_exists(bob).await.unwrap());
+        assert!(acceptance(&pool, bob).await.is_none());
+        assert!(store.registration_invitation_valid(DIGEST).await.unwrap());
+
+        assert!(register(bob, current_terms).await.unwrap().is_some());
+        let (version, url, _) = acceptance(&pool, bob).await.unwrap();
+        assert_eq!((version.as_str(), url.as_str()), current_terms);
+        assert!(!store.registration_invitation_valid(DIGEST).await.unwrap());
+        assert!(register(carol, current_terms).await.unwrap().is_none());
+        assert!(!store.user_exists(carol).await.unwrap());
+        assert!(acceptance(&pool, carol).await.is_none());
+    }
+
     #[sqlx::test(migrations = "./migrations")]
     async fn lifetime_is_positive_and_measured_from_the_database_clock(pool: PgPool) {
         let store = PostgresStore::from_pool(pool.clone());
@@ -1179,18 +1278,12 @@ mod registration_invitations {
                 Err(asaroton_store::Error::Refused(_))
             ));
         }
-        let db_now = || {
-            sqlx::query_scalar::<_, i64>(
-                "SELECT FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint",
-            )
-            .fetch_one(&pool)
-        };
-        let before = db_now().await.unwrap();
+        let before = database_now(&pool).await;
         store
             .issue_registration_invitation(DIGEST, 60_000)
             .await
             .unwrap();
-        let after = db_now().await.unwrap();
+        let after = database_now(&pool).await;
         let expiry: i64 =
             sqlx::query_scalar("SELECT expires_ts FROM registration_invitations WHERE digest = $1")
                 .bind(DIGEST)

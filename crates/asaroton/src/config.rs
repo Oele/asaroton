@@ -262,6 +262,8 @@ pub struct RegistrationConfig {
     /// Require a registration token (MSC3231) when `enabled`.
     #[serde(default)]
     pub require_token: bool,
+    /// Published terms ordinary users must accept when creating an account.
+    pub terms: Option<asaroton_service::config::RegistrationTerms>,
     /// Minimum length of a newly chosen password, in Unicode scalar values.
     #[serde(default)]
     pub minimum_password_length: usize,
@@ -847,6 +849,31 @@ impl Config {
     /// Refuses settings that contradict each other, before anything starts.
     pub fn check(&self) -> anyhow::Result<()> {
         self.http_redirect()?;
+        if let Some(terms) = &self.registration.terms {
+            anyhow::ensure!(
+                !terms.version.trim().is_empty()
+                    && terms.version.len() <= 255
+                    && !terms.version.chars().any(char::is_control),
+                "registration.terms.version must be nonempty and at most 255 bytes without control characters"
+            );
+            let url = url::Url::parse(&terms.url)
+                .map_err(|e| anyhow::anyhow!("registration.terms.url: {e}"))?;
+            let loopback = match url.host() {
+                Some(url::Host::Domain(host)) => host == "localhost",
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                None => false,
+            };
+            anyhow::ensure!(
+                url.has_host()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && (url.scheme() == "https" || url.scheme() == "http" && loopback)
+                    && terms.url.trim() == terms.url
+                    && !terms.url.chars().any(char::is_control),
+                "registration.terms.url must be an HTTPS URL without credentials (HTTP is allowed on loopback)"
+            );
+        }
         let maximum = asaroton_service::account::MAX_REGISTRATION_PASSWORD_BYTES;
         anyhow::ensure!(
             !self.registration.enabled || self.registration.minimum_password_length <= maximum,
@@ -1177,6 +1204,26 @@ mod tests {
         assert!(cfg.check().is_ok());
         cfg.registration.minimum_password_length = 513;
         assert!(cfg.check().is_err());
+    }
+
+    #[test]
+    fn registration_terms_require_a_version_and_a_published_url() {
+        let mut cfg: super::Config =
+            toml::from_str(include_str!("../../../deploy/asaroton.example.toml")).unwrap();
+        assert!(cfg.registration.terms.is_none());
+        for (version, url, valid) in [
+            ("2026-12", "https://example.org/terms", true),
+            ("draft", "http://127.0.0.1/terms", true),
+            ("  ", "https://example.org/terms", false),
+            ("v1", "http://example.org/terms", false),
+            ("v1", "https://user:pass@example.org/terms", false),
+        ] {
+            cfg.registration.terms = Some(asaroton_service::config::RegistrationTerms {
+                version: version.into(),
+                url: url.into(),
+            });
+            assert_eq!(cfg.check().is_ok(), valid);
+        }
     }
 
     #[test]

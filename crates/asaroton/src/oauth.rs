@@ -18,7 +18,10 @@ use std::{
 
 use asaroton_service::{
     Services,
-    account::{INVALID_REGISTRATION_INVITATION, Registration, registration_invitation_digest},
+    account::{
+        INVALID_REGISTRATION_INVITATION, INVALID_REGISTRATION_TERMS, Registration,
+        registration_invitation_digest,
+    },
 };
 use asaroton_store::{DynStore, now_ts};
 use async_trait::async_trait;
@@ -50,6 +53,12 @@ pub async fn start(services: &Arc<Services>, config: &Config) -> anyhow::Result<
     let registration = config.oauth.registration && config.registration.enabled;
     oauth.registration = registration;
     oauth.registration_policy.require_token = registration && config.registration.require_token;
+    if registration && let Some(terms) = &config.registration.terms {
+        oauth.registration_policy.terms = Some(lithostroton::RegistrationTerms {
+            version: terms.version.clone(),
+            url: url::Url::parse(&terms.url)?,
+        });
+    }
     oauth.registration_policy.minimum_password_length = config.registration.minimum_password_length;
     // A lab without asaroton's rate limits goes without lithostroton's as well (its password
     // limits included): never in production.
@@ -320,7 +329,9 @@ impl Host for AsarotonHost {
     }
 
     fn supports_registration_evidence(&self) -> bool {
-        self.registration && self.services.config.registration_requires_token
+        self.registration
+            && (self.services.config.registration_requires_token
+                || self.services.config.registration_terms.is_some())
     }
 
     async fn register_user(
@@ -328,30 +339,43 @@ impl Host for AsarotonHost {
         new: NewUser,
         evidence: RegistrationEvidence<'_>,
     ) -> Result<User, HostError> {
-        if evidence.terms.is_some() || evidence.verified_email.is_some() {
+        if !self.registration || evidence.verified_email.is_some() {
             return Err(HostError::Unsupported);
         }
-        let id = self.registration_user_id(&new.localpart)?;
-        self.services
-            .validate_registration_password(&new.password)
-            .map_err(host_error)?;
+        if let Some(presented) = evidence.terms
+            && !self
+                .services
+                .config
+                .registration_terms
+                .as_ref()
+                .is_some_and(|expected| {
+                    presented.version == expected.version
+                        && url::Url::parse(&expected.url).is_ok_and(|url| url == presented.url)
+                })
+        {
+            return Err(HostError::Refused(INVALID_REGISTRATION_TERMS.into()));
+        }
+        if evidence
+            .token
+            .is_some_and(|token| token.is_empty() || token.len() > 1024)
+        {
+            return Err(HostError::Refused(INVALID_REGISTRATION_INVITATION.into()));
+        }
+        let invitation_digest = evidence.token.map(registration_invitation_digest);
         let reg = Registration {
-            localpart: Some(id.localpart().to_owned()),
+            localpart: Some(new.localpart),
             password: Some(new.password),
             ..Registration::default()
         };
-        let user = match (
-            self.services.config.registration_requires_token,
-            evidence.token,
-        ) {
-            (false, None) => self.services.register(reg).await,
-            (true, Some(token)) if !token.is_empty() && token.len() <= 1024 => {
-                let digest = registration_invitation_digest(token);
-                self.services.register_with_invitation(reg, &digest).await
-            }
-            _ => return Err(HostError::Refused(INVALID_REGISTRATION_INVITATION.into())),
-        }
-        .map_err(host_error)?;
+        let user = self
+            .services
+            .register_public(
+                reg,
+                invitation_digest.as_deref(),
+                evidence.terms.map(|terms| terms.version.as_str()),
+            )
+            .await
+            .map_err(host_error)?;
         Ok(User {
             user_id: user.user_id.to_string(),
             display_name: user.display_name,
