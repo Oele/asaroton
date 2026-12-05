@@ -318,6 +318,25 @@ impl UserStore for PostgresStore {
         .await?)
     }
 
+    async fn get_email_password_credential(
+        &self,
+        address: &str,
+    ) -> Result<Option<(OwnedUserId, String, i64)>> {
+        let row: Option<(String, String, i64)> = sqlx::query_as(
+            "SELECT u.user_id, u.password_hash, u.credential_version
+             FROM user_threepids t JOIN users u USING (user_id)
+             WHERE t.medium = 'email' AND t.address = $1 AND u.password_hash IS NOT NULL",
+        )
+        .bind(address)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|(owner, hash, version)| {
+            let user = OwnedUserId::try_from(owner).map_err(|e| Error::Corrupt(e.to_string()))?;
+            Ok((user, hash, version))
+        })
+        .transpose()
+    }
+
     async fn set_password_hash(&self, user_id: &UserId, hash: Option<&str>) -> Result<()> {
         sqlx::query(
             "UPDATE users SET password_hash = $2, credential_version = credential_version + 1
@@ -565,6 +584,40 @@ impl UserStore for PostgresStore {
     ) -> Result<()> {
         let mut conn = self.pool.acquire().await?;
         issue_device_session(&mut conn, session, Some(credential_version), None).await
+    }
+
+    async fn create_device_session_for_email(
+        &self,
+        session: NewDeviceSession<'_>,
+        address: &str,
+        credential_version: i64,
+    ) -> Result<()> {
+        let mut tx = self.begin().await?;
+        // Address removal, password changes and deactivation lock the account first.
+        let deactivated: Option<bool> =
+            sqlx::query_scalar("SELECT is_deactivated FROM users WHERE user_id = $1 FOR SHARE")
+                .bind(session.user_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await?;
+        match deactivated {
+            None => return Err(Error::StalePasswordCredential),
+            Some(true) => return Err(Error::AccountDeactivated),
+            Some(false) => {}
+        }
+        // A separate statement sees removals committed while acquiring the account lock.
+        let owned = sqlx::query(
+            "SELECT 1 FROM user_threepids WHERE medium = 'email' AND address = $1 AND user_id = $2 FOR SHARE",
+        )
+        .bind(address)
+        .bind(session.user_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if owned.is_none() {
+            return Err(Error::StalePasswordCredential);
+        }
+        issue_device_session(&mut tx, session, Some(credential_version), None).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn create_oauth_device_session(

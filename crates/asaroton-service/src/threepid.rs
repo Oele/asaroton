@@ -61,6 +61,14 @@ pub fn normalise_email(raw: &str) -> Option<String> {
     ok.then_some(email)
 }
 
+/// Match the stored mailbox, preserving local-part case and folding its domain.
+pub(crate) fn email_lookup_address(address: &str) -> String {
+    address.trim().rsplit_once('@').map_or_else(
+        || address.to_owned(),
+        |(local, domain)| format!("{local}@{}", domain.to_lowercase()),
+    )
+}
+
 impl Services {
     /// Mails a code for adding `email` to an account. A repeated request with the same client
     /// secret and a `send_attempt` that is not higher gets the same session without a mail.
@@ -249,10 +257,7 @@ impl Services {
         let address = if medium == MEDIUM_EMAIL && self.oauth_metadata.get().is_some() {
             // The OAuth email forms can verify two different mailboxes that differ only
             // in local-part case. Remove exactly the mailbox shown in the account list.
-            address.trim().rsplit_once('@').map_or_else(
-                || address.to_owned(),
-                |(local, domain)| format!("{local}@{}", domain.to_lowercase()),
-            )
+            email_lookup_address(address)
         } else if medium == MEDIUM_EMAIL {
             normalise_email(address).unwrap_or_else(|| address.to_owned())
         } else {

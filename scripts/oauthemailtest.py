@@ -154,12 +154,29 @@ def run(hs, maildir):
     status, devices = hs.req("GET", API + "/devices", None, login["access_token"])
     check(status == 200 and {d["device_id"] for d in devices["devices"]} == {"CLASSICAFTER"},
           "only the newly signed-in device remains")
+    email_login = {
+        "type": "m.login.password",
+        "identifier": {"type": "m.id.thirdparty", "medium": "email", "address": TYPED_ADDRESS},
+        "password": NEW_PASSWORD, "device_id": "CLASSICEMAIL", "refresh_token": True,
+    }
+    status, email_session = hs.req("POST", API + "/login", email_login)
+    require(status == 200 and email_session.get("user_id") == user
+            and email_session.get("device_id") == "CLASSICEMAIL" and email_session.get("refresh_token"),
+            "classic password sign-in accepts the verified mixed-case mailbox and uppercase domain")
+    status, refreshed = hs.req("POST", API + "/refresh", {"refresh_token": email_session["refresh_token"]})
+    require(status == 200 and refreshed.get("access_token") and refreshed.get("refresh_token"),
+            "the classic email session refreshes")
+    status, who = hs.req("GET", API + "/account/whoami", None, refreshed["access_token"])
+    check(status == 200 and who.get("user_id") == user and who.get("device_id") == "CLASSICEMAIL",
+          "the refreshed token identifies the same user and device")
     fresh_browser, _ = authorization_code_sign_in(hs, meta, client_id, user, NEW_PASSWORD, "MAILAFTER")
     status, _ = hs.req("POST", API + "/account/3pid/delete",
                        {"medium": "email", "address": listed_address}, login["access_token"])
     require(status == 200, "the classic account API accepts removal of the exact listed address")
     status, data = hs.req("GET", API + "/account/3pid", None, login["access_token"])
     check(status == 200 and data.get("threepids") == [], "the classic account list is empty after removal")
+    status, data = hs.req("POST", API + "/login", email_login)
+    check(status == 403 and data.get("errcode") == "M_FORBIDDEN", "the removed address no longer signs in")
     status, _, page = fresh_browser.open(email_page)
     check(status == 200 and "You have no verified email addresses" in page,
           "the signed-in OAuth account page reflects the removal")

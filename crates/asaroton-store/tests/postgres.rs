@@ -815,6 +815,84 @@ mod account_email {
     }
 
     #[sqlx::test(migrations = "./migrations")]
+    async fn classic_email_login_issues_only_for_the_current_owner_and_password(pool: PgPool) {
+        use asaroton_store::Error;
+
+        let store = accounts(pool).await;
+        let alice = user_id!("@alice:example.org");
+        let bob = user_id!("@bob:example.org");
+        let tablet = device_id!("EMAILTABLET");
+        let credential = |address| store.get_email_password_credential(address);
+        let issue = |user, version| {
+            store.create_device_session_for_email(
+                session(user, tablet, "issued-access", "issued-refresh"),
+                ADDRESS,
+                version,
+            )
+        };
+        verify(&store, alice, ADDRESS, "first-owner").await;
+        assert!(credential(ADDRESS).await.unwrap().is_none()); // passwordless account
+        store.set_password_hash(alice, Some("first")).await.unwrap();
+        let (owner, hash, checked) = credential(ADDRESS).await.unwrap().unwrap();
+        assert_eq!(owner.as_str(), alice.as_str());
+        assert_eq!(hash, "first");
+        assert!(credential(OTHER_CASE).await.unwrap().is_none());
+
+        store
+            .set_password_hash(alice, Some("updated"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            issue(alice, checked).await,
+            Err(Error::StalePasswordCredential)
+        ));
+        let (_, _, updated) = credential(ADDRESS).await.unwrap().unwrap();
+        store.set_locked(alice, true).await.unwrap();
+        assert!(matches!(
+            issue(alice, updated).await,
+            Err(Error::AccountLocked)
+        ));
+        store.set_locked(alice, false).await.unwrap();
+        store.remove_email_address(alice, ADDRESS).await.unwrap();
+        verify(&store, bob, ADDRESS, "second-owner").await;
+        assert_eq!(
+            store.active_credential_version(alice).await.unwrap(),
+            Some(updated)
+        );
+        assert!(matches!(
+            issue(alice, updated).await,
+            Err(Error::StalePasswordCredential)
+        ));
+        assert!(store.get_device(alice, tablet).await.unwrap().is_none());
+        assert!(
+            store
+                .get_access_token("issued-access")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_refresh_token("issued-refresh")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let (owner, hash, valid) = credential(ADDRESS).await.unwrap().unwrap();
+        assert_eq!(owner.as_str(), bob.as_str());
+        assert_eq!(hash, "bob-hash");
+        issue(bob, valid).await.unwrap();
+        let refresh = store
+            .get_refresh_token("issued-refresh")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(refresh.user_id.as_str(), bob.as_str());
+        assert_eq!(refresh.device_id.as_str(), tablet.as_str());
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
     async fn verification_replaces_prior_proof_and_preserves_mailbox_case(pool: PgPool) {
         let store = accounts(pool).await;
         let alice = user_id!("@alice:example.org");

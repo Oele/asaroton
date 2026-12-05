@@ -44,23 +44,33 @@ pub async fn login(
     reject_if_delegated(&services)?;
     let body = req.body;
     let session = match &body.login_info {
-        LoginInfo::Password(p) => {
-            let ident = match &p.identifier {
-                Some(UserIdentifier::Matrix(m)) => &m.user,
-                Some(_) => return Err(Error::unknown("Unsupported identifier type.")),
-                None => return Err(Error::bad_json("Missing user identifier.")),
-            };
-            let user_id = services.resolve_user_identifier(ident)?;
-            services
-                .login_with_password(
-                    &user_id,
-                    &p.password,
-                    body.device_id,
-                    body.initial_device_display_name.as_deref(),
-                    body.refresh_token,
-                )
-                .await?
-        }
+        LoginInfo::Password(p) => match &p.identifier {
+            Some(UserIdentifier::Matrix(m)) => {
+                let user_id = services.resolve_user_identifier(&m.user)?;
+                services
+                    .login_with_password(
+                        &user_id,
+                        &p.password,
+                        body.device_id,
+                        body.initial_device_display_name.as_deref(),
+                        body.refresh_token,
+                    )
+                    .await?
+            }
+            Some(UserIdentifier::Email(email)) => {
+                services
+                    .login_with_email(
+                        &email.address,
+                        &p.password,
+                        body.device_id,
+                        body.initial_device_display_name.as_deref(),
+                        body.refresh_token,
+                    )
+                    .await?
+            }
+            Some(_) => return Err(Error::unknown("Unsupported identifier type.")),
+            None => return Err(Error::bad_json("Missing user identifier.")),
+        },
         LoginInfo::ApplicationService(a) => {
             let Some(sender) = req.sender.as_ref().filter(|s| s.appservice_id.is_some()) else {
                 return Err(Error::forbidden(

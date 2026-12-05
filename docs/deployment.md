@@ -328,6 +328,10 @@ needs `none`), or for labs into a directory as `.eml` files (`transport = "direc
 rules out a setgid `sendmail`; use SMTP to the local mail server instead. Password reset by
 email is available on the embedded OAuth server when both `[oauth]` and `[email]` are enabled.
 
+With `[email]` enabled, a Matrix client can sign in with a verified address and a password
+by sending an `m.id.thirdparty` identifier with `medium` set to `email`. Use the mailbox
+local-part as it appears in the verified address list. Domain names are case-insensitive.
+
 On the OAuth account page, a user can add a mailbox by entering the code delivered to it.
 The user can then sign in on the OAuth page with that address and their password. The
 password recovery form at `oauth.path` + `/recover` sends a single-use code to a verified

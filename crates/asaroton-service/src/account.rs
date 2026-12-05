@@ -185,7 +185,19 @@ impl Services {
         let Some((hash, version)) = credential else {
             return Ok(None);
         };
-        let user_id = candidate.as_ref();
+        let valid = self
+            .check_stored_password(&candidate, password, hash, version)
+            .await?;
+        Ok(valid.then_some((candidate, version)))
+    }
+
+    async fn check_stored_password(
+        &self,
+        user_id: &UserId,
+        password: &str,
+        hash: String,
+        version: i64,
+    ) -> Result<bool> {
         if let Some(wait) = self.password_failure_wait(user_id) {
             let mut limit = ruma::api::error::LimitExceededErrorData::new();
             limit.retry_after = Some(ruma::api::error::RetryAfter::Delay(wait));
@@ -210,7 +222,7 @@ impl Services {
         .map_err(|e| Error::internal(e.to_string()))?;
         if !ok {
             self.count_password_failure(user_id);
-            return Ok(None);
+            return Ok(false);
         }
         self.password_failures.remove(user_id);
         if let Some((old_hash, new_hash)) = rehashed {
@@ -218,7 +230,7 @@ impl Services {
                 .upgrade_password_hash(user_id, &old_hash, &new_hash, version)
                 .await?;
         }
-        Ok(Some((candidate, version)))
+        Ok(true)
     }
 
     /// What is left of an account's allowance of wrong passwords, refilled for the time since.
@@ -299,6 +311,49 @@ impl Services {
             refreshable,
         )
         .await
+    }
+
+    /// Sign in as the active owner of an exact verified mailbox. Ownership and the
+    /// checked credential version must both still match when the session is written.
+    pub async fn login_with_email(
+        &self,
+        address: &str,
+        password: &str,
+        device_id: Option<OwnedDeviceId>,
+        initial_display_name: Option<&str>,
+        refreshable: bool,
+    ) -> Result<Session> {
+        if self.config.email.is_none() {
+            return Err(Error::unknown("Unsupported identifier type."));
+        }
+        let address = crate::threepid::email_lookup_address(address);
+        let Some((user, hash, version)) =
+            self.store.get_email_password_credential(&address).await?
+        else {
+            // Spend one password hash whether or not a verified account has a password.
+            drop(new_password_hash(password).await?);
+            return Err(Error::forbidden("Invalid username or password."));
+        };
+        if !self
+            .check_stored_password(&user, password, hash, version)
+            .await?
+        {
+            return Err(Error::forbidden("Invalid username or password."));
+        }
+        let session = Session::mint(
+            &user,
+            device_id.unwrap_or_else(generate_device_id),
+            refreshable,
+        );
+        self.store
+            .create_device_session_for_email(
+                session.device_session(initial_display_name),
+                &address,
+                version,
+            )
+            .await
+            .map_err(session_write_error)?;
+        Ok(session)
     }
 
     async fn issue_session(

@@ -34,6 +34,11 @@ pub trait UserStore: Send + Sync {
     async fn count_users(&self) -> Result<i64>;
     /// The hash and credential version read from the same account row.
     async fn get_password_credential(&self, user_id: &UserId) -> Result<Option<(String, i64)>>;
+    /// Look up the verified mailbox's exact owner, password hash and version in one snapshot.
+    async fn get_email_password_credential(
+        &self,
+        address: &str,
+    ) -> Result<Option<(OwnedUserId, String, i64)>>;
     async fn get_password_hash(&self, user_id: &UserId) -> Result<Option<String>> {
         Ok(self
             .get_password_credential(user_id)
@@ -97,6 +102,13 @@ pub trait UserStore: Send + Sync {
     async fn create_device_session_for_password(
         &self,
         session: NewDeviceSession<'_>,
+        credential_version: i64,
+    ) -> Result<()>;
+    /// Recheck both the verified address and the password version at session issuance.
+    async fn create_device_session_for_email(
+        &self,
+        session: NewDeviceSession<'_>,
+        address: &str,
         credential_version: i64,
     ) -> Result<()>;
     /// Replace a device's credentials and OAuth grant together, retaining its keys.
