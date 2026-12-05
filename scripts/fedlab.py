@@ -377,7 +377,8 @@ class Homeserver:
         self.log = os.path.join(work, "server.log")
         self.proc = None
 
-    def start(self, federation_extra=None):
+    def start(self, federation_extra=None, *, registration="enabled = true"):
+        """Start the disposable server with the given lines in its registration table."""
         if federation_extra is None:
             federation_extra = self.federation_extra
         names = ", ".join(f'"{p.name}"' for p in self.peers)
@@ -398,7 +399,7 @@ insecure_http_servers = [{names}]
 trusted_key_servers = ["{self.peers[0].name}"]
 {federation_extra}
 [registration]
-enabled = true
+{registration}
 shared_secret = "{SHARED_SECRET}"
 [rate_limiting]
 enabled = false
@@ -616,7 +617,7 @@ def run_pair(scenario, hs1_config="", hs2_config=""):
     sys.exit(1 if failures else 0)
 
 
-def run_lab(labels, scenario, federation_extra="", extra_config="", client_listener=""):
+def run_lab(labels, scenario, federation_extra="", extra_config="", client_listener="", *, registration="enabled = true"):
     """Start mock peers named by `labels` and a homeserver, run `scenario(hs, peers)`, clean up
     and exit with the result."""
     if not os.path.exists(BINARY):
@@ -626,7 +627,7 @@ def run_lab(labels, scenario, federation_extra="", extra_config="", client_liste
     hs = Homeserver(work, list(peers.values()), federation_extra, extra_config=extra_config, client_listener=client_listener)
     psql(f"CREATE DATABASE {DATABASE}")
     try:
-        hs.start()
+        hs.start(registration=registration)
         scenario(hs, peers)
     finally:
         hs.stop()

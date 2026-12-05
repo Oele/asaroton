@@ -131,9 +131,12 @@ def run(hs, maildir):
     requested = submit(requester, requester.open(recovery), {"address": TYPED_ADDRESS}, "request")
     require(requested[0] == 200, "the public recovery form accepts the request")
     code = read_code(maildir, before, recovery)
+    rejected = submit(requester, requester.open(recovery), {"code": code, "new": "界日", "new2": "界日"}, "reset")
+    require(rejected[0] == 400 and "at least 8 characters" in rejected[2], "recovery explains the password minimum")
     result = submit(requester, requester.open(recovery),
                     {"code": code, "new": NEW_PASSWORD, "new2": NEW_PASSWORD}, "reset")
-    require(result[0] == 200 and "Your password has changed" in result[2], "the recovery form confirms the password change")
+    require(result[0] == 200 and "Your password has changed" in result[2],
+            "the same recovery code accepts the corrected password")
     for label, token in (("classic", original_access), ("OAuth", old_tokens["access_token"])):
         status, who = hs.req("GET", API + "/account/whoami", None, token)
         check(status == 401 and who.get("errcode") == "M_UNKNOWN_TOKEN", f"the previous {label} access token is signed out")
@@ -193,4 +196,5 @@ from = "Lab homeserver <matrix@sender.test>"
 transport = "directory"
 directory = {json.dumps(directory)}
 """
-        run_lab(["mock"], lambda hs, peers: run(hs, Path(directory)), federation_extra=config)
+        run_lab(["mock"], lambda hs, peers: run(hs, Path(directory)), federation_extra=config,
+                registration="enabled = true\nminimum_password_length = 8")
