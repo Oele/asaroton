@@ -3,6 +3,7 @@
 services:
   postgres:
     image: postgres:18
+    restart: unless-stopped
     environment:
       POSTGRES_USER: asaroton
       POSTGRES_PASSWORD: asaroton
