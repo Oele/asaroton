@@ -47,9 +47,15 @@ case "$MODE" in
 esac
 
 git fetch -q origin
-[ -z "$(git status --porcelain --untracked-files=no)" ] || die "there are uncommitted changes; commit and push first"
-[ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || die "HEAD is not origin/main; push first"
-echo "checking $(git log -1 --format='%h %s')"
+REVISION=$(git rev-parse HEAD)
+check_revision() {
+  [ -z "$(git status --porcelain --untracked-files=no)" ] || die "there are uncommitted changes; commit and push first"
+  [ "$(git rev-parse HEAD)" = "$REVISION" ] || die "the checkout changed during the deployment"
+  [ "$REVISION" = "$(git rev-parse origin/main)" ] || die "HEAD is not origin/main; push first"
+}
+check_revision
+DESCRIPTION=$(git log -1 --format='%h %s' "$REVISION")
+echo "checking $DESCRIPTION"
 # Keep ten completed check logs. An overlapping check keeps its log locked while it writes.
 CHECK_LOGS="${XDG_CACHE_HOME:-$HOME/.cache}/asaroton-deploy"
 mkdir -p "$CHECK_LOGS"
@@ -83,9 +89,16 @@ mkdir -p "$CHECK_LOGS"
     die "scripts/check.sh fails; not deploying (full log: $CHECK_LOG)"
   fi
 ) 8<"$CHECK_LOGS"
-# Cargo may put the release in a configured target directory or a target-triple subdirectory.
-# Take the executable from this build even when it was already up to date.
-BINARY=$(cargo build --locked --release -p asaroton --bin asaroton --message-format=json-render-diagnostics |
+# Keep the release on the configured build volume. Another worktree can share the
+# normal target and intermediate directories, including Cargo's freshness fingerprints.
+TARGET_DIR=$(cargo metadata --locked --no-deps --format-version 1 |
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+mkdir -p -- "$TARGET_DIR"
+RELEASE_DIR=$(mktemp -d -- "$TARGET_DIR/asaroton-release-XXXXXXXX")
+trap 'rm -rf -- "$RELEASE_DIR"' EXIT
+# Cargo reports the executable under the selected target triple when one is configured.
+BINARY=$(CARGO_BUILD_BUILD_DIR="$RELEASE_DIR" cargo build --target-dir "$RELEASE_DIR" \
+  --locked --release -p asaroton --bin asaroton --message-format=json-render-diagnostics |
   python3 -c '
 import json, sys
 for artifact in map(json.loads, sys.stdin):
@@ -93,6 +106,7 @@ for artifact in map(json.loads, sys.stdin):
         print(artifact["executable"])
 ')
 [ -f "$BINARY" ] && [ -x "$BINARY" ] || die "Cargo did not report a usable asaroton executable"
+check_revision
 SHA=$(sha256sum < "$BINARY" | cut -d' ' -f1)
 echo "binary ${SHA:0:12}"
 DONE=""
@@ -110,5 +124,5 @@ if [ "$MODE" != local ]; then
   there "deploy $SHA" < "$BINARY"
   DONE="${DONE:+$DONE and }${REMOTE#*@}"
 fi
-announce "Deployed \`$(git log -1 --format='%h %s')\` to $DONE (binary ${SHA:0:12})."
+announce "Deployed \`$DESCRIPTION\` to $DONE (binary ${SHA:0:12})."
 echo "deployed to $DONE"

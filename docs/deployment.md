@@ -258,7 +258,8 @@ proxy; asaroton answers them with an error when delegation is on. Clients discov
   `install-deploy.sh` sets it up and
   can admit an ssh key that is allowed to run only this tool. `scripts/deploy.sh` drives it:
   it deploys what is on `origin/main` after `scripts/check.sh` passes, the building machine
-  first and the remote host half a minute later.
+  first and the remote host half a minute later. Each release builds in a temporary directory
+  under Cargo’s configured target directory. The launcher removes it after deployment.
 - `scripts/loadtest.py` is a synthetic client swarm for capacity checks and
   `scripts/fuzz.sh` runs the fuzz targets under `fuzz/` (needs the nightly toolchain).
 
