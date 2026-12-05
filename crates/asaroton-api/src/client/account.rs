@@ -2,11 +2,12 @@
 
 use std::time::Duration;
 
-use asaroton_auth::{Sender, StageResult, UiaOutcome};
+use asaroton_auth::{Sender, StageResult, UiaOutcome, uia::VerifiedEmailSession};
 use asaroton_service::{
     Services,
     account::{Registration, registration_invitation_digest},
 };
+use asaroton_store::{RegistrationEmail, ThreepidPurpose};
 use ruma::api::error::ErrorKind;
 use ruma::{
     MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, UInt,
@@ -15,7 +16,8 @@ use ruma::{
             add_3pid, change_password, check_registration_token_validity, deactivate, delete_3pid,
             get_3pids, get_username_availability,
             register::{self, RegistrationKind},
-            request_3pid_management_token_via_email, unbind_3pid, whoami,
+            request_3pid_management_token_via_email, request_registration_token_via_email,
+            unbind_3pid, whoami,
         },
         device::{
             self, Device, delete_device, delete_devices, get_device, get_devices, update_device,
@@ -200,6 +202,9 @@ pub async fn register(
     if terms.is_some() {
         stages.push(AuthType::Terms);
     }
+    if services.config.registration_requires_email {
+        stages.push(AuthType::EmailIdentity);
+    }
     if services.config.registration_requires_token {
         stages.push(AuthType::RegistrationToken);
     }
@@ -220,6 +225,21 @@ pub async fn register(
         }
         _ => None,
     };
+    let email_evidence = match &body.auth {
+        Some(AuthData::EmailIdentity(data)) if services.config.registration_requires_email => {
+            let creds = &data.thirdparty_id_creds;
+            let sid = creds.sid.as_str();
+            let client_secret = creds.client_secret.as_str();
+            services
+                .registration_email_validated(sid, client_secret)
+                .await?
+                .then(|| VerifiedEmailSession {
+                    sid: sid.to_owned(),
+                    client_secret: client_secret.to_owned(),
+                })
+        }
+        _ => None,
+    };
     let outcome = services
         .uia
         .step(
@@ -227,23 +247,29 @@ pub async fn register(
             body.auth.as_ref(),
             None,
             params,
-            async |stage, _, _| match (stage, terms, &invitation) {
-                (AuthType::Dummy, _, _) => StageResult::Passed { user_id: None },
-                (AuthType::Terms, Some(policy), _) => {
-                    StageResult::PassedWithEvidence(policy.version.clone())
+            async |stage, _, _| {
+                match stage {
+                    AuthType::Dummy => Some(StageResult::Passed { user_id: None }),
+                    AuthType::Terms => {
+                        terms.map(|policy| StageResult::PassedWithEvidence(policy.version.clone()))
+                    }
+                    AuthType::RegistrationToken => invitation.map(StageResult::PassedWithEvidence),
+                    AuthType::EmailIdentity => email_evidence.map(StageResult::PassedWithEmail),
+                    _ => None,
                 }
-                (AuthType::RegistrationToken, _, Some(digest)) => {
-                    StageResult::PassedWithEvidence(digest.clone())
-                }
-                _ => StageResult::Failed {
+                .unwrap_or_else(|| StageResult::Failed {
                     kind: ErrorKind::Forbidden,
                     message: "Registration authentication failed.".into(),
-                },
+                })
             },
         )
         .await;
-    let evidence = match outcome {
-        UiaOutcome::Complete { stage_evidence, .. } => stage_evidence,
+    let (evidence, email) = match outcome {
+        UiaOutcome::Complete {
+            stage_evidence,
+            email_session,
+            ..
+        } => (stage_evidence, email_session),
         UiaOutcome::Incomplete(info) => return Err(Error::Uiaa(info)),
         UiaOutcome::Rejected { kind, message } => {
             return Err(Error::matrix(kind, http::StatusCode::FORBIDDEN, message));
@@ -265,6 +291,12 @@ pub async fn register(
                 .get(&AuthType::RegistrationToken)
                 .map(String::as_str),
             evidence.get(&AuthType::Terms).map(String::as_str),
+            email
+                .as_ref()
+                .map(|proof| RegistrationEmail::ClassicSession {
+                    sid: &proof.sid,
+                    client_secret: &proof.client_secret,
+                }),
         )
         .await?;
     finish_registration(&services, user.user_id, &body).await
@@ -377,6 +409,28 @@ pub async fn get_3pids(
     Ok(get_3pids::v3::Response::new(threepids))
 }
 
+/// `POST /register/email/requestToken`: mail a local account-registration code.
+pub async fn request_registration_email_token(
+    services: AppState,
+    req: Ruma<request_registration_token_via_email::v3::Request>,
+) -> Result<request_registration_token_via_email::v3::Response> {
+    let b = &req.body;
+    let done = services
+        .request_email_token(
+            ThreepidPurpose::Registration,
+            b.client_secret.as_str(),
+            &b.email,
+            u64::from(b.send_attempt),
+            b.next_link.as_deref(),
+        )
+        .await?;
+    let sid =
+        ruma::OwnedSessionId::try_from(done.sid).map_err(|e| Error::internal(e.to_string()))?;
+    let mut resp = request_registration_token_via_email::v3::Response::new(sid);
+    resp.submit_url = Some(done.submit_url);
+    Ok(resp)
+}
+
 /// `POST /account/3pid/email/requestToken`: mail a code for adding an address. This server
 /// verifies addresses itself; `id_server` and `id_access_token` are ignored.
 pub async fn request_3pid_email_token(
@@ -386,6 +440,7 @@ pub async fn request_3pid_email_token(
     let b = &req.body;
     let done = services
         .request_email_token(
+            ThreepidPurpose::Add,
             b.client_secret.as_str(),
             &b.email,
             u64::from(b.send_attempt),

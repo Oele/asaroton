@@ -23,7 +23,7 @@ use asaroton_service::{
         registration_invitation_digest,
     },
 };
-use asaroton_store::{DynStore, now_ts};
+use asaroton_store::{DynStore, RegistrationEmail, now_ts};
 use async_trait::async_trait;
 use lithostroton::{
     AccountDeactivation, AccountEmail, Availability, Device, Embedded, Host, HostError, NewSession,
@@ -53,6 +53,7 @@ pub async fn start(services: &Arc<Services>, config: &Config) -> anyhow::Result<
     let registration = config.oauth.registration && config.registration.enabled;
     oauth.registration = registration;
     oauth.registration_policy.require_token = registration && config.registration.require_token;
+    oauth.registration_policy.require_email = registration && config.registration.require_email;
     if registration && let Some(terms) = &config.registration.terms {
         oauth.registration_policy.terms = Some(lithostroton::RegistrationTerms {
             version: terms.version.clone(),
@@ -329,9 +330,12 @@ impl Host for AsarotonHost {
     }
 
     fn supports_registration_evidence(&self) -> bool {
+        let config = &self.services.config;
         self.registration
-            && (self.services.config.registration_requires_token
-                || self.services.config.registration_terms.is_some())
+            && (!config.registration_requires_email || self.mail.is_some())
+            && (config.registration_requires_token
+                || config.registration_terms.is_some()
+                || config.registration_requires_email)
     }
 
     async fn register_user(
@@ -339,7 +343,7 @@ impl Host for AsarotonHost {
         new: NewUser,
         evidence: RegistrationEvidence<'_>,
     ) -> Result<User, HostError> {
-        if !self.registration || evidence.verified_email.is_some() {
+        if !self.registration || (evidence.verified_email.is_some() && self.mail.is_none()) {
             return Err(HostError::Unsupported);
         }
         if let Some(presented) = evidence.terms
@@ -373,6 +377,9 @@ impl Host for AsarotonHost {
                 reg,
                 invitation_digest.as_deref(),
                 evidence.terms.map(|terms| terms.version.as_str()),
+                evidence
+                    .verified_email
+                    .map(RegistrationEmail::VerifiedAddress),
             )
             .await
             .map_err(host_error)?;

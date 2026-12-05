@@ -143,6 +143,24 @@ when enabled under `[oauth]`. Both use the same invitations. If the requested
 username is already taken, the person can choose another name and use the same code.
 A successful registration consumes the code.
 
+## Verified email at signup
+
+Set `require_email = true` in `[registration]` to require mailbox verification
+for new public accounts. Enable registration and configure mail delivery under
+`[email]`. The setting is off by default. Existing accounts can continue signing in.
+
+Classic Matrix clients request a code at `/_matrix/client/v3/register/email/requestToken`,
+confirm it at the returned `submit_url`, and complete the `m.login.email.identity`
+registration stage. On the OAuth signup page, request a code and enter it in the
+same browser. If the browser form asks for a fresh code after a failed signup,
+request one before submitting again.
+
+Both flows verify the exact mailbox local-part and fold the domain to lower case.
+A successful signup attaches that address to the new account, where it is
+available for sign-in. Invitations and terms can be required alongside the
+mailbox. Account creation, mailbox attachment, terms recording and invitation
+redemption commit together.
+
 ## Terms at signup
 
 To require agreement when people create a local account, add a `terms` entry in
@@ -386,7 +404,7 @@ address. Resetting the password signs out browsers and devices. A user with encr
 may need their key backup to read older messages after signing in again.
 
 OAuth preserves the mailbox local-part and folds the domain to lower case. Use the spelling
-shown in the account's verified address list when removing an address. Classic verification
+shown in the account's verified address list when removing an address. Classic account-management verification
 continues to send mail to the lower-case address it records. OAuth verification and recovery
 mail waits in a bounded in-memory queue for the configured transport. Users can request a
 fresh code if the server restarts before delivery or delivery fails. On first enabling these

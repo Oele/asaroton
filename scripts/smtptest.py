@@ -7,7 +7,8 @@ SMTP server on 127.0.0.1 and checks what arrives there:
 
 - the code mail: envelope and headers from `from` to the address, the code in subject and body;
 - a recipient the mail server refuses (550): no mail, a 500 for the client, the reason in the
-  server log.
+  server log;
+- after a refused resend the recipient can still confirm the previously delivered code.
 
 Needs what scripts/fedlab.py needs. Takes a few seconds.
 
@@ -15,9 +16,11 @@ Usage: scripts/smtptest.py [--keep]
 """
 import email, email.utils, re, socketserver, threading
 
-from fedlab import check, on_lab_port, run_lab
+from fedlab import check, on_lab_port, query, run_lab
 
 RECEIVED = []
+REFUSED = {"<refused@example.org>"}
+REJECTIONS = []
 
 
 class Smtp(socketserver.StreamRequestHandler):
@@ -41,7 +44,8 @@ class Smtp(socketserver.StreamRequestHandler):
                 self.w("250 OK")
             elif up.startswith("RCPT TO:"):
                 address = cmd[8:].strip()
-                if "refused@" in address:
+                if address in REFUSED:
+                    REJECTIONS.append(address)
                     self.w("550 5.1.1 no such user here")
                 else:
                     rcpt.append(address)
@@ -76,11 +80,11 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 def run(hs, peers):
     alice, a = hs.register("alice")
 
-    def request(address, secret):
+    def request(address, secret, attempt=1):
         return hs.req("POST", "/_matrix/client/v3/account/3pid/email/requestToken",
-                      {"client_secret": secret, "email": address, "send_attempt": 1}, a)
+                      {"client_secret": secret, "email": address, "send_attempt": attempt}, a)
 
-    st, r = request("ann@example.org", "secret-1")
+    st, delivered = request("ann@example.org", "secret-1")
     got = RECEIVED[-1] if RECEIVED else {}
     code = re.search(r"The code is: (\d{6})", got.get("body", ""))
     check(st == 200 and len(RECEIVED) == 1, f"the code mail went to the mail server over SMTP ({st}, {len(RECEIVED)} mail)")
@@ -89,11 +93,27 @@ def run(hs, peers):
     check(email.utils.parseaddr(got.get("from") or "") == ("Lab homeserver", "noreply@sender.test")
           and email.utils.parseaddr(got.get("to") or "")[1] == "ann@example.org",
           f"and the same in the headers ({got.get('from')} -> {got.get('to')})")
-    check(code and code.group(1) in (got.get("subject") or ""), f"the code is in the body and the subject ({got.get('subject')})")
+    check(code and code.group(1) in (got.get("subject") or ""), "the same code is in the body and the subject")
 
     st, r = request("refused@example.org", "secret-2")
     check(st == 500 and len(RECEIVED) == 1, f"a recipient the mail server refuses: no mail, a 500 ({st}, {r.get('errcode')})")
     check(any("no such user here" in l for l in hs.log_lines("sending mail failed")), "and the server log says why")
+
+    # Age just the delivered fixture past the one-minute resend interval.
+    proof = "purpose = 'add' AND medium = 'email' AND address = 'ann@example.org'"
+    aged = query("UPDATE threepid_sessions SET created_ts = created_ts - 120000, "
+                 "last_sent_ts = last_sent_ts - 120000, expires_ts = expires_ts - 120000 "
+                 f"WHERE {proof} RETURNING send_attempt")
+    assert aged == [["1"]] and code and delivered.get("sid"), "expected one delivered verification session"
+    REFUSED.add("<ann@example.org>")
+    st, _ = request("ann@example.org", "secret-1", attempt=2)
+    check(st == 500 and REJECTIONS[-1:] == ["<ann@example.org>"] and len(RECEIVED) == 1,
+          "the relay rejects the requested resend without delivering another code")
+    check(query(f"SELECT send_attempt FROM threepid_sessions WHERE {proof}") == [["1"]],
+          "the failed resend preserves the delivered attempt")
+    st, confirmed = hs.req("POST", "/_matrix/client/unstable/add_threepid/email/submit_token",
+                           {"sid": delivered["sid"], "client_secret": "secret-1", "token": code.group(1)})
+    check(st == 200 and confirmed.get("success") is True, "the code from the first message still confirms")
 
 
 if __name__ == "__main__":

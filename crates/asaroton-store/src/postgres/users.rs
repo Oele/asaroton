@@ -2,11 +2,14 @@ use async_trait::async_trait;
 use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
 use sqlx::{PgConnection, Row};
 
-use super::{PostgresStore, account_email::lock_owned_mailboxes};
+use super::{
+    PostgresStore, account_email::lock_owned_mailboxes, threepids::attach_registration_email,
+};
 use crate::SyncStream as Stream;
 use crate::{
-    AccessToken, Device, Error, NewDeviceSession, NewUser, RefreshRotation, RefreshToken, Result,
-    RotatedTokens, StreamOrdering, Ts, User, UserListQuery, UserStore, now_ts,
+    AccessToken, Device, Error, NewDeviceSession, NewUser, RefreshRotation, RefreshToken,
+    RegistrationEmail, Result, RotatedTokens, StreamOrdering, Ts, User, UserListQuery, UserStore,
+    now_ts,
 };
 
 #[derive(sqlx::FromRow)]
@@ -293,8 +296,9 @@ impl UserStore for PostgresStore {
         user: NewUser,
         invitation: Option<&str>,
         terms: Option<(&str, &str)>,
+        email: Option<RegistrationEmail<'_>>,
     ) -> Result<Option<User>> {
-        if invitation.is_none() && terms.is_none() {
+        if invitation.is_none() && terms.is_none() && email.is_none() {
             return self.create_user(user).await.map(Some);
         }
 
@@ -325,6 +329,9 @@ impl UserStore for PostgresStore {
             .bind(url)
             .execute(&mut *tx)
             .await?;
+        }
+        if let Some(email) = email {
+            attach_registration_email(&mut tx, &user.user_id, email).await?;
         }
         // Account creation can also wait on another transaction. Check the database clock
         // after those writes, rolling back the account and acceptance if the invitation expired.

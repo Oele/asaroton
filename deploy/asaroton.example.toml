@@ -68,6 +68,8 @@ bind = "0.0.0.0:8448"
 enabled = false
 # Require a single-use invitation issued with the registration-token command.
 # require_token = false
+# Require a verified mailbox for public signup. Configure [email] delivery first.
+# require_email = false
 # Require ordinary local signups to accept this published version of the terms.
 # terms = { version = "1", url = "https://matrix.example.org/terms/1" }
 # Minimum length for newly chosen passwords, in Unicode scalar values.

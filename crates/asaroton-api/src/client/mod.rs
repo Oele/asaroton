@@ -115,6 +115,10 @@ pub fn routes(router: Router<AppState>) -> Router<AppState> {
     let r = route::<c::account::register::v3::Request, _, _>(r, account::register);
     let r =
         route::<c::account::get_username_availability::v3::Request, _, _>(r, account::available);
+    let r = route::<c::account::request_registration_token_via_email::v3::Request, _, _>(
+        r,
+        account::request_registration_email_token,
+    );
     let r = route::<c::account::check_registration_token_validity::v1::Request, _, _>(
         r,
         account::registration_token_validity,

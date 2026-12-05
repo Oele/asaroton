@@ -18,6 +18,7 @@ pub struct Config {
     pub registration_enabled: bool,
     pub registration_shared_secret: Option<String>,
     pub registration_requires_token: bool,
+    pub registration_requires_email: bool,
     pub registration_terms: Option<RegistrationTerms>,
     pub minimum_password_length: usize,
     pub allow_guests: bool,

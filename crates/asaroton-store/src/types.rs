@@ -169,9 +169,46 @@ pub enum ThreepidBinding {
     InUse,
 }
 
+/// Verified mailbox evidence for public registration.
+#[derive(Clone, Copy)]
+pub enum RegistrationEmail<'a> {
+    /// The OAuth registration host has already checked control of this exact mailbox.
+    VerifiedAddress(&'a str),
+    /// A locally validated registration proof that must be consumed with account creation.
+    ClassicSession {
+        sid: &'a str,
+        client_secret: &'a str,
+    },
+}
+
+impl std::fmt::Debug for RegistrationEmail<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::VerifiedAddress(_) => "VerifiedAddress(..)",
+            Self::ClassicSession { .. } => "ClassicSession { .. }",
+        })
+    }
+}
+
+/// Which account operation a verification authorizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreepidPurpose {
+    Add,
+    Registration,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ThreepidConfirmation {
+    Confirmed(Option<String>),
+    WrongCode,
+    UnknownOrExpired,
+    TooManyFailures,
+}
+
 /// A verification of a third-party identifier in progress.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreepidSession {
+    pub purpose: ThreepidPurpose,
     pub sid: String,
     pub client_secret: String,
     pub medium: String,
@@ -185,6 +222,33 @@ pub struct ThreepidSession {
     pub expires_ts: Ts,
     pub validated_at: Option<Ts>,
     pub failures: i32,
+}
+
+/// Result of reserving a verification code for mail delivery.
+#[derive(Debug)]
+pub enum ThreepidIssue {
+    Reuse(String),
+    InFlight,
+    RetryAfter(std::time::Duration),
+    Send(ThreepidDelivery),
+}
+
+/// The code becomes visible when delivery succeeds and this transaction commits.
+/// Dropping the reservation rolls back the proposed code and releases the session lock.
+#[derive(Debug)]
+pub struct ThreepidDelivery {
+    pub sid: String,
+    pub(crate) transaction: sqlx::Transaction<'static, sqlx::Postgres>,
+}
+
+impl ThreepidDelivery {
+    pub async fn commit(self) -> crate::Result<()> {
+        Ok(self.transaction.commit().await?)
+    }
+
+    pub async fn rollback(self) -> crate::Result<()> {
+        Ok(self.transaction.rollback().await?)
+    }
 }
 
 /// A room alias mapping.

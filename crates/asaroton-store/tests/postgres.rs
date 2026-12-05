@@ -647,6 +647,7 @@ async fn password_session_observes_a_password_change_queued_before_issuance(pool
 fn email_verification() -> asaroton_store::ThreepidSession {
     let now = now_ts();
     asaroton_store::ThreepidSession {
+        purpose: asaroton_store::ThreepidPurpose::Add,
         sid: "first".into(),
         client_secret: "client".into(),
         medium: "email".into(),
@@ -660,6 +661,14 @@ fn email_verification() -> asaroton_store::ThreepidSession {
         validated_at: None,
         failures: 0,
     }
+}
+
+async fn save_threepid_session(store: &PostgresStore, proof: asaroton_store::ThreepidSession) {
+    use asaroton_store::{ThreepidIssue, ThreepidStore};
+    let ThreepidIssue::Send(delivery) = store.put_threepid_session(proof, 0).await.unwrap() else {
+        panic!("fixture should create a verification session")
+    };
+    delivery.commit().await.unwrap();
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -682,13 +691,19 @@ async fn verified_threepid_binding_consumes_confirmation_for_its_owner(pool: PgP
         .await
         .unwrap();
     let proof = email_verification();
-    store.put_threepid_session(proof.clone()).await.unwrap();
+    save_threepid_session(&store, proof.clone()).await;
     let bind = |user, sid| store.bind_validated_threepid(user, sid, "client");
     assert_eq!(bind(alice, "first").await.unwrap(), Unconfirmed);
-    let confirmed = now_ts() - 500;
     store
-        .update_threepid_session("first", Some(confirmed))
+        .confirm_threepid_session("first", "client", &proof.token_hash, 5)
         .await
+        .unwrap();
+    let confirmed = store
+        .threepid_session("first")
+        .await
+        .unwrap()
+        .unwrap()
+        .validated_at
         .unwrap();
     assert_eq!(bind(alice, "first").await.unwrap(), Bound);
     assert!(store.threepid_session("first").await.unwrap().is_none());
@@ -699,14 +714,15 @@ async fn verified_threepid_binding_consumes_confirmation_for_its_owner(pool: PgP
     assert_eq!(saved[0].validated_at, confirmed);
     assert!(saved[0].added_at >= confirmed);
 
-    store
-        .put_threepid_session(ThreepidSession {
+    save_threepid_session(
+        &store,
+        ThreepidSession {
             sid: "second".into(),
             validated_at: Some(now_ts()),
             ..proof
-        })
-        .await
-        .unwrap();
+        },
+    )
+    .await;
     assert_eq!(bind(bob, "second").await.unwrap(), InUse);
     assert!(store.user_threepids(bob).await.unwrap().is_empty());
     assert_eq!(bind(alice, "second").await.unwrap(), Bound);
@@ -733,7 +749,7 @@ async fn verified_threepid_binding_requires_active_account_and_unexpired_confirm
         expires_ts: now_ts(),
         ..live.clone()
     };
-    store.put_threepid_session(expired.clone()).await.unwrap();
+    save_threepid_session(&store, expired.clone()).await;
     assert_eq!(
         bind("expired").await.unwrap(),
         ThreepidBinding::UnknownOrExpired
@@ -743,7 +759,7 @@ async fn verified_threepid_binding_requires_active_account_and_unexpired_confirm
         Some(expired)
     );
 
-    store.put_threepid_session(live.clone()).await.unwrap();
+    save_threepid_session(&store, live.clone()).await;
     store.set_locked(alice, true).await.unwrap();
     assert!(matches!(bind("first").await, Err(Error::AccountLocked)));
     assert!(store.user_threepids(alice).await.unwrap().is_empty());
@@ -1186,6 +1202,447 @@ mod registration_invitations {
     }
 
     #[sqlx::test(migrations = false)]
+    async fn registration_email_migration_preserves_existing_add_proofs_and_legacy_removal(
+        pool: PgPool,
+    ) {
+        use asaroton_store::{ThreepidBinding, ThreepidPurpose, ThreepidStore, postgres::MIGRATOR};
+
+        MIGRATOR.run_to(35, &pool).await.unwrap();
+        let store = PostgresStore::from_pool(pool.clone());
+        let alice = user_id!("@alice:example.org");
+        store.create_user(account(alice)).await.unwrap();
+        let proof = email_verification();
+        sqlx::query(
+            "INSERT INTO threepid_sessions (sid, client_secret, medium, address, token_hash,
+            send_attempt, created_ts, last_sent_ts, expires_ts, validated_at)
+            VALUES ($1, $2, 'email', $3, $4, 1, 0, 0, $5, 123)",
+        )
+        .bind(&proof.sid)
+        .bind(&proof.client_secret)
+        .bind(&proof.address)
+        .bind(&proof.token_hash)
+        .bind(proof.expires_ts)
+        .execute(&pool)
+        .await
+        .unwrap();
+        MIGRATOR.run_to(36, &pool).await.unwrap();
+        let original = store
+            .threepid_session_for("client", "email", &proof.address)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(original.purpose, ThreepidPurpose::Add);
+        assert_eq!(original.validated_at, Some(123));
+        let registration = asaroton_store::ThreepidSession {
+            purpose: ThreepidPurpose::Registration,
+            sid: "register".into(),
+            ..original.clone()
+        };
+        save_threepid_session(&store, registration.clone()).await;
+        assert_eq!(
+            store
+                .threepid_session_for_purpose(
+                    "client",
+                    "email",
+                    &proof.address,
+                    ThreepidPurpose::Registration
+                )
+                .await
+                .unwrap(),
+            Some(registration)
+        );
+        assert_eq!(
+            store
+                .bind_validated_threepid(alice, "register", "client")
+                .await
+                .unwrap(),
+            ThreepidBinding::UnknownOrExpired
+        );
+        assert_eq!(
+            store
+                .bind_validated_threepid(alice, &original.sid, "client")
+                .await
+                .unwrap(),
+            ThreepidBinding::Bound
+        );
+        assert!(
+            store
+                .delete_legacy_email_alias(alice, &original.address)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn registration_email_consumes_only_a_current_signup_proof_with_terms_and_invitation(
+        pool: PgPool,
+    ) {
+        use asaroton_store::{
+            Error, RegistrationEmail, ThreepidPurpose, ThreepidSession, ThreepidStore,
+        };
+        let store = PostgresStore::from_pool(pool.clone());
+        let alice = user_id!("@alice:example.org");
+        let bob = user_id!("@bob:example.org");
+        let carol = user_id!("@carol:example.org");
+        let address = "Alice@example.org";
+        let proof = ThreepidSession {
+            address: address.into(),
+            validated_at: Some(123),
+            ..email_verification()
+        };
+        save_threepid_session(&store, proof.clone()).await;
+        store
+            .issue_registration_invitation(DIGEST, 300_000)
+            .await
+            .unwrap();
+        let create = |id, sid, client_secret| {
+            store.create_user_with_registration_evidence(
+                account(id),
+                Some(DIGEST),
+                Some(("v1", "https://example.org/terms")),
+                Some(RegistrationEmail::ClassicSession { sid, client_secret }),
+            )
+        };
+        assert!(matches!(
+            create(alice, "first", "client").await,
+            Err(Error::InvalidRegistrationEmailProof)
+        ));
+        let registration = ThreepidSession {
+            sid: "registration".into(),
+            purpose: ThreepidPurpose::Registration,
+            validated_at: None,
+            ..proof.clone()
+        };
+        save_threepid_session(&store, registration.clone()).await;
+        assert!(matches!(
+            create(alice, "registration", "client").await,
+            Err(Error::InvalidRegistrationEmailProof)
+        ));
+        let expired = ThreepidSession {
+            purpose: ThreepidPurpose::Registration,
+            address: "expired@example.org".into(),
+            sid: "expired".into(),
+            expires_ts: 0,
+            ..proof.clone()
+        };
+        save_threepid_session(&store, expired).await;
+        assert!(matches!(
+            create(alice, "expired", "client").await,
+            Err(Error::InvalidRegistrationEmailProof)
+        ));
+        store
+            .confirm_threepid_session("registration", "client", &registration.token_hash, 5)
+            .await
+            .unwrap();
+        assert!(matches!(
+            create(alice, "registration", "wrong").await,
+            Err(Error::InvalidRegistrationEmailProof)
+        ));
+        assert!(store.registration_invitation_valid(DIGEST).await.unwrap());
+        assert!(!store.user_exists(alice).await.unwrap());
+        assert!(acceptance(&pool, alice).await.is_none());
+
+        store.create_user(account(bob)).await.unwrap();
+        assert!(matches!(
+            create(bob, "registration", "client").await,
+            Err(Error::AlreadyExists("user"))
+        ));
+        let current = store
+            .threepid_session("registration")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(store.registration_invitation_valid(DIGEST).await.unwrap());
+        assert!(
+            create(alice, "registration", "client")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let bound = store.user_threepids(alice).await.unwrap();
+        assert_eq!(bound.len(), 1);
+        assert_eq!(bound[0].address, address);
+        assert_eq!(Some(bound[0].validated_at), current.validated_at);
+        assert!(acceptance(&pool, alice).await.is_some());
+        assert!(!store.registration_invitation_valid(DIGEST).await.unwrap());
+        assert!(
+            store
+                .threepid_session("registration")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(store.threepid_session("first").await.unwrap(), Some(proof));
+
+        store
+            .issue_registration_invitation(DIGEST, 300_000)
+            .await
+            .unwrap();
+        assert!(matches!(
+            create(carol, "registration", "client").await,
+            Err(Error::InvalidRegistrationEmailProof)
+        ));
+        assert!(store.registration_invitation_valid(DIGEST).await.unwrap());
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn registration_email_preserves_exact_mailbox_ownership_under_concurrent_signups(
+        pool: PgPool,
+    ) {
+        use asaroton_store::{Error, RegistrationEmail::VerifiedAddress, ThreepidStore};
+        let store = PostgresStore::from_pool(pool.clone());
+        let alice = user_id!("@alice:example.org");
+        let bob = user_id!("@bob:example.org");
+        let carol = user_id!("@carol:example.org");
+        let address = "Alice@example.org";
+        let folded = "alice@example.org";
+        let register = |id, address| {
+            store.create_user_with_registration_evidence(
+                account(id),
+                None,
+                Some(("v1", "https://example.org/terms")),
+                Some(VerifiedAddress(address)),
+            )
+        };
+        let (a, b) = tokio::join!(register(alice, address), register(bob, address));
+        let (owner, other) = match (a, b) {
+            (Ok(Some(_)), Err(Error::RegistrationEmailInUse)) => (alice, bob),
+            (Err(Error::RegistrationEmailInUse), Ok(Some(_))) => (bob, alice),
+            other => panic!("unexpected registration results {other:?}"),
+        };
+        assert_eq!(
+            store
+                .threepid_owner("email", address)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(owner)
+        );
+        assert!(!store.user_exists(other).await.unwrap());
+        assert!(acceptance(&pool, other).await.is_none());
+        store.set_locked(owner, true).await.unwrap();
+        assert!(matches!(
+            register(other, address).await,
+            Err(Error::RegistrationEmailInUse)
+        ));
+        assert!(register(carol, folded).await.unwrap().is_some());
+        assert!(
+            !store
+                .delete_legacy_email_alias(carol, folded)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .delete_user_threepid(carol, "email", folded)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .threepid_owner("email", address)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(owner)
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn registration_email_confirmation_and_delivery_follow_the_winning_send_attempt(
+        pool: PgPool,
+    ) {
+        use asaroton_store::{
+            ThreepidConfirmation::*, ThreepidIssue, ThreepidPurpose, ThreepidSession, ThreepidStore,
+        };
+        let store = PostgresStore::from_pool(pool);
+        let first = ThreepidSession {
+            purpose: ThreepidPurpose::Registration,
+            ..email_verification()
+        };
+        let simultaneous = ThreepidSession {
+            sid: "parallel".into(),
+            token_hash: "11".repeat(32),
+            ..first.clone()
+        };
+        let (a, b) = tokio::try_join!(
+            store.put_threepid_session(first.clone(), 0),
+            store.put_threepid_session(simultaneous, 0)
+        )
+        .unwrap();
+        let delivery = match (a, b) {
+            (ThreepidIssue::Send(delivery), ThreepidIssue::InFlight)
+            | (ThreepidIssue::InFlight, ThreepidIssue::Send(delivery)) => delivery,
+            other => panic!("unexpected results of simultaneous mail requests {other:?}"),
+        };
+        let sid = delivery.sid.clone();
+        assert!(store.threepid_session(&sid).await.unwrap().is_none());
+        delivery.commit().await.unwrap();
+        assert!(matches!(
+            store.put_threepid_session(first, 0).await.unwrap(),
+            ThreepidIssue::Reuse(existing) if existing == sid
+        ));
+
+        let original = store.threepid_session(&sid).await.unwrap().unwrap();
+        let replacement = ThreepidSession {
+            sid: "unused-proposal".into(),
+            send_attempt: 2,
+            token_hash: "22".repeat(32),
+            ..original.clone()
+        };
+        assert!(matches!(
+            store.put_threepid_session(replacement.clone(), 60_000).await.unwrap(),
+            ThreepidIssue::RetryAfter(duration) if !duration.is_zero()
+        ));
+        let ThreepidIssue::Send(delivery) = store
+            .put_threepid_session(replacement.clone(), 0)
+            .await
+            .unwrap()
+        else {
+            panic!("resend should deliver")
+        };
+        assert_eq!(delivery.sid, sid);
+        delivery.commit().await.unwrap();
+        assert_eq!(
+            store
+                .confirm_threepid_session(&sid, "wrong", &replacement.token_hash, 2)
+                .await
+                .unwrap(),
+            UnknownOrExpired
+        );
+        assert_eq!(
+            store
+                .confirm_threepid_session(&sid, "client", &original.token_hash, 2)
+                .await
+                .unwrap(),
+            WrongCode
+        );
+        assert_eq!(
+            store
+                .confirm_threepid_session(&sid, "client", &replacement.token_hash, 2)
+                .await
+                .unwrap(),
+            Confirmed(None)
+        );
+        let confirmed = store.threepid_session(&sid).await.unwrap().unwrap();
+        assert_eq!(confirmed.failures, 1);
+        assert_eq!(confirmed.created_ts, original.created_ts);
+        assert!(matches!(
+            store.put_threepid_session(ThreepidSession { send_attempt: 3, ..replacement }, 0).await.unwrap(),
+            ThreepidIssue::Reuse(existing) if existing == sid
+        ));
+        assert_eq!(store.threepid_session(&sid).await.unwrap(), Some(confirmed));
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn registration_email_failed_delivery_preserves_the_prior_code_and_concurrent_failed_attempts(
+        pool: PgPool,
+    ) {
+        use asaroton_store::{
+            ThreepidConfirmation::*, ThreepidIssue, ThreepidSession, ThreepidStore,
+        };
+        let store = PostgresStore::from_pool(pool.clone());
+        let original = ThreepidSession {
+            next_link: Some("https://example.org/first".into()),
+            ..email_verification()
+        };
+        let sid = &original.sid;
+        let ThreepidIssue::Send(first) = store
+            .put_threepid_session(original.clone(), 0)
+            .await
+            .unwrap()
+        else {
+            panic!("a new code needs delivery")
+        };
+        assert!(matches!(
+            store
+                .put_threepid_session(original.clone(), 0)
+                .await
+                .unwrap(),
+            ThreepidIssue::InFlight
+        ));
+        first.rollback().await.unwrap();
+        assert!(store.threepid_session(sid).await.unwrap().is_none());
+
+        save_threepid_session(&store, original.clone()).await;
+        assert_eq!(
+            store
+                .confirm_threepid_session(sid, "client", "wrong", 5)
+                .await
+                .unwrap(),
+            WrongCode
+        );
+        let replacement = ThreepidSession {
+            token_hash: "aa".repeat(32),
+            send_attempt: 2,
+            last_sent_ts: now_ts(),
+            expires_ts: original.expires_ts + 500,
+            next_link: Some("https://example.org/second".into()),
+            ..original.clone()
+        };
+        let ThreepidIssue::Send(failed) = store
+            .put_threepid_session(replacement.clone(), 0)
+            .await
+            .unwrap()
+        else {
+            panic!("a newer attempt needs delivery")
+        };
+        assert!(matches!(
+            store
+                .put_threepid_session(original.clone(), 0)
+                .await
+                .unwrap(),
+            ThreepidIssue::InFlight
+        ));
+
+        let (waiting_store, checking_sid) = (store.clone(), original.sid.clone());
+        let confirming = tokio::spawn(async move {
+            waiting_store
+                .confirm_threepid_session(&checking_sid, "client", "wrong", 5)
+                .await
+                .unwrap()
+        });
+        until(&pool, LOCK_WAITERS, 1).await;
+        failed.rollback().await.unwrap();
+        assert_eq!(confirming.await.unwrap(), WrongCode);
+        assert_eq!(
+            store.threepid_session(sid).await.unwrap(),
+            Some(ThreepidSession {
+                failures: 2,
+                ..original.clone()
+            })
+        );
+
+        // A cancelled request drops its transaction, releasing the reservation too.
+        let ThreepidIssue::Send(interrupted) = store
+            .put_threepid_session(replacement.clone(), 0)
+            .await
+            .unwrap()
+        else {
+            panic!("the failed attempt should be retryable")
+        };
+        drop(interrupted);
+        assert_eq!(
+            store
+                .confirm_threepid_session(sid, "client", &replacement.token_hash, 5)
+                .await
+                .unwrap(),
+            WrongCode
+        );
+        assert_eq!(
+            store
+                .confirm_threepid_session(sid, "client", &original.token_hash, 5)
+                .await
+                .unwrap(),
+            Confirmed(original.next_link)
+        );
+        assert!(matches!(
+            store.put_threepid_session(replacement, 0).await.unwrap(),
+            ThreepidIssue::Reuse(_)
+        ));
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn registration_terms_record_the_version_url_and_database_time_for_new_acceptances(
         pool: PgPool,
     ) {
@@ -1204,7 +1661,7 @@ mod registration_invitations {
         let terms = ("2026-12", "https://example.org/terms?revision=December");
         let before = database_now(&pool).await;
         let created = store
-            .create_user_with_registration_evidence(account(bob), None, Some(terms))
+            .create_user_with_registration_evidence(account(bob), None, Some(terms), None)
             .await
             .unwrap()
             .unwrap();
@@ -1216,7 +1673,7 @@ mod registration_invitations {
 
         assert!(
             store
-                .create_user_with_registration_evidence(account(carol), None, None)
+                .create_user_with_registration_evidence(account(carol), None, None, None)
                 .await
                 .unwrap()
                 .is_some()
@@ -1233,7 +1690,12 @@ mod registration_invitations {
         let previous_terms = ("first", "https://example.org/first");
         let current_terms = ("second", "https://example.org/second");
         store
-            .create_user_with_registration_evidence(account(alice), None, Some(previous_terms))
+            .create_user_with_registration_evidence(
+                account(alice),
+                None,
+                Some(previous_terms),
+                None,
+            )
             .await
             .unwrap()
             .unwrap();
@@ -1243,7 +1705,12 @@ mod registration_invitations {
             .await
             .unwrap();
         let register = |id, terms| {
-            store.create_user_with_registration_evidence(account(id), Some(DIGEST), Some(terms))
+            store.create_user_with_registration_evidence(
+                account(id),
+                Some(DIGEST),
+                Some(terms),
+                None,
+            )
         };
         assert!(matches!(
             register(alice, current_terms).await,

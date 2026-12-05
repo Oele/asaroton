@@ -3,9 +3,12 @@
 //! code back (or opens the link in the mail), and the client adds the validated address to the
 //! account with the user's password. An address belongs to at most one account.
 
-use std::fmt::Write as _;
+use std::{fmt::Write as _, time::Duration};
 
-use asaroton_store::{ThreepidBinding, ThreepidSession, UserThreepid, now_ts};
+use asaroton_store::{
+    ThreepidBinding, ThreepidConfirmation, ThreepidIssue, ThreepidPurpose, ThreepidSession,
+    UserThreepid, now_ts,
+};
 use ruma::{OwnedUserId, UserId, api::error::ErrorKind};
 use sha2::{Digest, Sha256};
 
@@ -15,6 +18,9 @@ use crate::{Error, Result, Services};
 const SESSION_LIFETIME_MS: i64 = 60 * 60 * 1000;
 /// The least time between two mails to one address.
 const RESEND_AFTER_MS: i64 = 60 * 1000;
+/// A delivery keeps its proof transaction open until the mail transport acknowledges it.
+static DELIVERY_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Wrong codes a session takes before it is spent.
 const MAX_FAILURES: i32 = 5;
 pub const MEDIUM_EMAIL: &str = "email";
@@ -40,6 +46,16 @@ fn threepid_error(kind: ErrorKind, message: &str) -> Error {
     Error::matrix(kind, http::StatusCode::BAD_REQUEST, message)
 }
 
+fn retry_delivery(delay: Duration) -> Error {
+    let mut limit = ruma::api::error::LimitExceededErrorData::new();
+    limit.retry_after = Some(ruma::api::error::RetryAfter::Delay(delay));
+    Error::matrix(
+        ErrorKind::LimitExceeded(limit),
+        http::StatusCode::TOO_MANY_REQUESTS,
+        "Please wait before requesting another verification mail.",
+    )
+}
+
 /// The longest `next_link` a session keeps, in bytes.
 pub const MAX_NEXT_LINK_BYTES: usize = 2048;
 
@@ -61,6 +77,31 @@ pub fn normalise_email(raw: &str) -> Option<String> {
     ok.then_some(email)
 }
 
+/// Signup uses the same SMTP dot-atom mailbox grammar as the OAuth registration forms.
+fn registration_email(raw: &str) -> Option<String> {
+    let value = raw.trim_matches(' ');
+    let (local, domain) = value.split_once('@')?;
+    let atom = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~".contains(&b);
+    if value.len() > 254
+        || local.len() > 64
+        || local
+            .split('.')
+            .any(|part| part.is_empty() || !part.bytes().all(atom))
+        || domain.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return None;
+    }
+    Some(format!("{local}@{}", domain.to_ascii_lowercase()))
+}
+
 /// Match the stored mailbox, preserving local-part case and folding its domain.
 pub(crate) fn email_lookup_address(address: &str) -> String {
     address.trim().rsplit_once('@').map_or_else(
@@ -70,24 +111,37 @@ pub(crate) fn email_lookup_address(address: &str) -> String {
 }
 
 impl Services {
-    /// Mails a code for adding `email` to an account. A repeated request with the same client
-    /// secret and a `send_attempt` that is not higher gets the same session without a mail.
+    /// Mails a code for adding an email address or creating an account. Retries with the
+    /// same purpose, client secret, address and send attempt return the existing session.
     pub async fn request_email_token(
         &self,
+        purpose: ThreepidPurpose,
         client_secret: &str,
         raw_email: &str,
         send_attempt: u64,
         next_link: Option<&str>,
     ) -> Result<TokenRequested> {
+        if purpose == ThreepidPurpose::Registration
+            && (!self.config.registration_enabled
+                || !self.config.registration_requires_email
+                || self.mas.is_some())
+        {
+            return Err(Error::forbidden(
+                "Email verification for registration is not enabled.",
+            ));
+        }
         if self.config.email.is_none() {
             return Err(Error::matrix(
                 ErrorKind::ThreepidDenied,
                 http::StatusCode::FORBIDDEN,
-                "This server does not send mail, so email addresses cannot be added.",
+                "This server does not send verification mail.",
             ));
         }
-        let email = normalise_email(raw_email)
-            .ok_or_else(|| Error::invalid_param("That is not an email address."))?;
+        let email = match purpose {
+            ThreepidPurpose::Add => normalise_email(raw_email),
+            ThreepidPurpose::Registration => registration_email(raw_email),
+        }
+        .ok_or_else(|| Error::invalid_param("That is not an email address."))?;
         // Anyone can ask (no access token), and the session keeps the link for an hour: no
         // more of it than a link takes (tracker #146).
         if next_link.is_some_and(|link| link.len() > MAX_NEXT_LINK_BYTES) {
@@ -109,67 +163,72 @@ impl Services {
         let submit_url = format!("{}{SUBMIT_PATH}", self.config.public_base_url);
         let send_attempt = i64::try_from(send_attempt).unwrap_or(i64::MAX);
         let now = now_ts();
-        let existing = self
-            .store
-            .threepid_session_for(client_secret, MEDIUM_EMAIL, &email)
-            .await?
-            .filter(|s| s.expires_ts > now);
-        if let Some(s) = &existing {
-            if send_attempt <= s.send_attempt {
-                return Ok(TokenRequested {
-                    sid: s.sid.clone(),
-                    submit_url,
-                });
-            }
-            if now - s.last_sent_ts < RESEND_AFTER_MS {
-                let mut limit = ruma::api::error::LimitExceededErrorData::new();
-                limit.retry_after = Some(ruma::api::error::RetryAfter::Delay(
-                    std::time::Duration::from_millis(
-                        (RESEND_AFTER_MS - (now - s.last_sent_ts)).unsigned_abs(),
-                    ),
-                ));
-                return Err(Error::matrix(
-                    ErrorKind::LimitExceeded(limit),
-                    http::StatusCode::TOO_MANY_REQUESTS,
-                    "A mail went to that address a moment ago.",
-                ));
-            }
-        }
+        let _slot = DELIVERY_SLOTS
+            .try_acquire()
+            .map_err(|_| retry_delivery(Duration::from_secs(1)))?;
         let token = format!("{:06}", rand::random_range(0..1_000_000u32));
-        let sid = existing
-            .as_ref()
-            .map_or_else(asaroton_auth::generate_session_id, |s| s.sid.clone());
+        let issue = self
+            .store
+            .put_threepid_session(
+                ThreepidSession {
+                    sid: asaroton_auth::generate_session_id(),
+                    purpose,
+                    client_secret: client_secret.to_owned(),
+                    medium: MEDIUM_EMAIL.to_owned(),
+                    address: email.clone(),
+                    token_hash: digest(&token),
+                    send_attempt,
+                    next_link: next_link.map(str::to_owned),
+                    created_ts: now,
+                    last_sent_ts: now,
+                    expires_ts: now + SESSION_LIFETIME_MS,
+                    validated_at: None,
+                    failures: 0,
+                },
+                RESEND_AFTER_MS,
+            )
+            .await?;
+        let delivery = match issue {
+            ThreepidIssue::Reuse(sid) => return Ok(TokenRequested { sid, submit_url }),
+            ThreepidIssue::InFlight => return Err(retry_delivery(Duration::from_secs(1))),
+            ThreepidIssue::RetryAfter(delay) => return Err(retry_delivery(delay)),
+            ThreepidIssue::Send(delivery) => delivery,
+        };
+        let sid = &delivery.sid;
         let link = format!(
             "{submit_url}?sid={}&client_secret={}&token={token}",
-            percent(&sid),
+            percent(sid),
             percent(client_secret)
         );
         let server = &self.config.server_name;
+        let purpose_text = match purpose {
+            ThreepidPurpose::Add => "add this email address to a Matrix account",
+            ThreepidPurpose::Registration => {
+                "register a new Matrix account using this email address"
+            }
+        };
         let body = format!(
-            "Someone, hopefully you, asked to add this email address to a Matrix account on {server}.\n\n\
+            "Someone, hopefully you, asked to {purpose_text} on {server}.\n\n\
              The code is: {token}\n\n\
              Or open this link to confirm it:\n{link}\n\n\
              The code works for an hour. If you did not ask for this, you can ignore this mail; \
              nothing changes unless the code is used.\n"
         );
-        self.send_mail(&email, &format!("Your code for {server}: {token}"), &body)
-            .await?;
-        self.store
-            .put_threepid_session(ThreepidSession {
-                sid: sid.clone(),
-                client_secret: client_secret.to_owned(),
-                medium: MEDIUM_EMAIL.to_owned(),
-                address: email,
-                token_hash: digest(&token),
-                send_attempt,
-                next_link: next_link.map(str::to_owned),
-                created_ts: existing.as_ref().map_or(now, |s| s.created_ts),
-                last_sent_ts: now,
-                expires_ts: now + SESSION_LIFETIME_MS,
-                validated_at: None,
-                failures: 0,
-            })
-            .await?;
+        let subject = format!("Your code for {server}: {token}");
+        match tokio::time::timeout(DELIVERY_TIMEOUT, self.send_mail(&email, &subject, &body)).await
+        {
+            Ok(Ok(())) => {}
+            Err(_) => {
+                delivery.rollback().await?;
+                return Err(Error::internal("Verification mail delivery timed out."));
+            }
+            Ok(Err(err)) => {
+                delivery.rollback().await?;
+                return Err(err);
+            }
+        }
+        let sid = delivery.sid.clone();
+        delivery.commit().await?;
         let _ = self.store.purge_expired_threepid_sessions(now).await;
         Ok(TokenRequested { sid, submit_url })
     }
@@ -181,36 +240,35 @@ impl Services {
         client_secret: &str,
         token: &str,
     ) -> Result<Option<String>> {
-        let now = now_ts();
-        let session = self
+        let message = match self
             .store
-            .threepid_session(sid)
+            .confirm_threepid_session(sid, client_secret, &digest(token.trim()), MAX_FAILURES)
             .await?
-            .filter(|s| s.client_secret == client_secret && s.expires_ts > now)
-            .ok_or_else(|| {
-                threepid_error(
-                    ErrorKind::ThreepidAuthFailed,
-                    "Unknown or expired verification. Ask for a new code.",
-                )
-            })?;
-        if session.validated_at.is_some() {
-            return Ok(session.next_link);
-        }
-        if session.failures >= MAX_FAILURES {
-            return Err(threepid_error(
-                ErrorKind::ThreepidAuthFailed,
-                "Too many wrong codes. Ask for a new one.",
-            ));
-        }
-        if digest(token.trim()) != session.token_hash {
-            self.store.update_threepid_session(sid, None).await?;
-            return Err(threepid_error(
-                ErrorKind::ThreepidAuthFailed,
-                "That code is not right.",
-            ));
-        }
-        self.store.update_threepid_session(sid, Some(now)).await?;
-        Ok(session.next_link)
+        {
+            ThreepidConfirmation::Confirmed(next) => return Ok(next),
+            ThreepidConfirmation::UnknownOrExpired => {
+                "Unknown or expired verification. Ask for a new code."
+            }
+            ThreepidConfirmation::TooManyFailures => "Too many wrong codes. Ask for a new one.",
+            ThreepidConfirmation::WrongCode => "That code is not right.",
+        };
+        Err(threepid_error(ErrorKind::ThreepidAuthFailed, message))
+    }
+
+    /// Check the local signup proof before marking the email UIA stage complete. Account
+    /// creation rechecks and consumes the proof in its own transaction.
+    pub async fn registration_email_validated(
+        &self,
+        sid: &str,
+        client_secret: &str,
+    ) -> Result<bool> {
+        Ok(self.store.threepid_session(sid).await?.is_some_and(|s| {
+            s.purpose == ThreepidPurpose::Registration
+                && s.medium == MEDIUM_EMAIL
+                && s.client_secret == client_secret
+                && s.validated_at.is_some()
+                && s.expires_ts > now_ts()
+        }))
     }
 
     /// Adds the address of a validated session to `user`'s account.
@@ -254,19 +312,29 @@ impl Services {
         medium: &str,
         address: &str,
     ) -> Result<bool> {
-        let address = if medium == MEDIUM_EMAIL && self.oauth_metadata.get().is_some() {
-            // The OAuth email forms can verify two different mailboxes that differ only
-            // in local-part case. Remove exactly the mailbox shown in the account list.
-            email_lookup_address(address)
-        } else if medium == MEDIUM_EMAIL {
-            normalise_email(address).unwrap_or_else(|| address.to_owned())
-        } else {
-            address.to_owned()
-        };
-        Ok(self
+        if medium != MEDIUM_EMAIL {
+            return Ok(self
+                .store
+                .delete_user_threepid(user, medium, address)
+                .await?);
+        }
+        let exact = email_lookup_address(address);
+        if self
             .store
-            .delete_user_threepid(user, medium, &address)
-            .await?)
+            .delete_user_threepid(user, medium, &exact)
+            .await?
+        {
+            return Ok(true);
+        }
+        // Classic address management historically stored the whole address in lowercase.
+        // The store permits this alias only for accounts created without verified signup email.
+        if self.oauth_metadata.get().is_none()
+            && let Some(legacy) = normalise_email(address)
+            && legacy != exact
+        {
+            return Ok(self.store.delete_legacy_email_alias(user, &legacy).await?);
+        }
+        Ok(false)
     }
 
     /// The account an address belongs to.
@@ -281,7 +349,17 @@ fn percent(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::normalise_email;
+    use super::{normalise_email, registration_email};
+
+    #[test]
+    fn signup_preserves_the_smtp_localpart() {
+        assert_eq!(
+            registration_email("  Ann.Team+tag@EXAMPLE.Org ").as_deref(),
+            Some("Ann.Team+tag@example.org"),
+        );
+        assert_eq!(registration_email("ann..team@example.org"), None);
+        assert_eq!(registration_email("ann@-example.org"), None);
+    }
 
     #[test]
     fn email_addresses_are_normalised_and_checked() {

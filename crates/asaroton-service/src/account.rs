@@ -1,7 +1,9 @@
 //! Accounts and sessions: registration, password login, devices and tokens.
 
 use asaroton_auth::{Sender, generate_device_id, generate_token, hash_password, verify_password};
-use asaroton_store::{Device, NewDeviceSession, NewUser, RefreshRotation, User, now_ts};
+use asaroton_store::{
+    Device, NewDeviceSession, NewUser, RefreshRotation, RegistrationEmail, User, now_ts,
+};
 use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
 use sha2::{Digest, Sha256};
 
@@ -26,6 +28,14 @@ pub const INVALID_REGISTRATION_TERMS: &str = "Read and accept the current server
 /// Digest of the exact invitation code issued to or presented by the user.
 pub fn registration_invitation_digest(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+fn invalid_registration_email_proof() -> Error {
+    Error::matrix(
+        ruma::api::error::ErrorKind::ThreepidAuthFailed,
+        http::StatusCode::BAD_REQUEST,
+        "Verify your email address to register.",
+    )
 }
 
 const MAX_NUMERIC_USER_ID_ATTEMPTS: usize = 100;
@@ -153,21 +163,23 @@ impl Services {
             .as_deref()
             .map(|localpart| self.validate_localpart(localpart))
             .transpose()?;
-        self.register_account(reg, requested_id, None, None).await
+        self.register_account(reg, requested_id, None, None, None)
+            .await
     }
 
     /// Create an ordinary member and redeem one invitation in the same transaction.
     pub async fn register_with_invitation(&self, reg: Registration, digest: &str) -> Result<User> {
-        self.register_public(reg, Some(digest), None).await
+        self.register_public(reg, Some(digest), None, None).await
     }
 
     /// Create an ordinary member under the current public registration policy. An
-    /// invitation and the accepted version of the terms are committed with the account.
+    /// invitation, terms acceptance and verified email are committed with the account.
     pub async fn register_public(
         &self,
         reg: Registration,
         invitation_digest: Option<&str>,
         accepted_terms: Option<&str>,
+        email: Option<RegistrationEmail<'_>>,
     ) -> Result<User> {
         if !self.config.registration_enabled {
             return Err(Error::forbidden("Registration has been disabled."));
@@ -184,6 +196,9 @@ impl Services {
         if accepted_terms != terms.map(|terms| terms.version.as_str()) {
             return Err(Error::forbidden(INVALID_REGISTRATION_TERMS));
         }
+        if self.config.registration_requires_email != email.is_some() {
+            return Err(invalid_registration_email_proof());
+        }
         if let Some(password) = &reg.password {
             self.validate_registration_password(password)?;
         }
@@ -197,6 +212,7 @@ impl Services {
             requested_id,
             invitation_digest,
             terms.map(|terms| (terms.version.as_str(), terms.url.as_str())),
+            email,
         )
         .await
     }
@@ -207,6 +223,7 @@ impl Services {
         requested_id: Option<OwnedUserId>,
         invitation_digest: Option<&str>,
         terms: Option<(&str, &str)>,
+        email: Option<RegistrationEmail<'_>>,
     ) -> Result<User> {
         let password_hash = match &reg.password {
             Some(pw) => Some(self.hash_new_password(pw).await?),
@@ -239,9 +256,14 @@ impl Services {
                 is_guest: reg.is_guest,
                 appservice_id: reg.appservice_id.clone(),
             };
-            let created = if invitation_digest.is_some() || terms.is_some() {
+            let created = if invitation_digest.is_some() || terms.is_some() || email.is_some() {
                 self.store
-                    .create_user_with_registration_evidence(new_user, invitation_digest, terms)
+                    .create_user_with_registration_evidence(
+                        new_user,
+                        invitation_digest,
+                        terms,
+                        email,
+                    )
                     .await
             } else {
                 self.store.create_user(new_user).await.map(Some)
@@ -249,6 +271,16 @@ impl Services {
             match created {
                 Ok(Some(user)) => return Ok(user),
                 Ok(None) => return Err(Error::forbidden(INVALID_REGISTRATION_INVITATION)),
+                Err(asaroton_store::Error::RegistrationEmailInUse) => {
+                    return Err(Error::matrix(
+                        ruma::api::error::ErrorKind::ThreepidInUse,
+                        http::StatusCode::BAD_REQUEST,
+                        "That email address is already on an account.",
+                    ));
+                }
+                Err(asaroton_store::Error::InvalidRegistrationEmailProof) => {
+                    return Err(invalid_registration_email_proof());
+                }
                 Err(asaroton_store::Error::AlreadyExists(_)) if requested_id.is_none() => {}
                 Err(asaroton_store::Error::AlreadyExists(_)) => return Err(Error::user_in_use()),
                 Err(e) => return Err(e.into()),

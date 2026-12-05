@@ -20,6 +20,20 @@ use ruma::{
 
 const SESSION_TTL: Duration = Duration::from_mins(15);
 
+/// Credentials for a confirmed homeserver registration proof retained across UIA stages.
+#[derive(Clone)]
+pub struct VerifiedEmailSession {
+    pub sid: String,
+    pub client_secret: String,
+}
+
+impl std::fmt::Debug for VerifiedEmailSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedEmailSession")
+            .finish_non_exhaustive()
+    }
+}
+
 /// A pending UIA session.
 #[derive(Clone, Debug)]
 pub struct UiaSession {
@@ -32,6 +46,7 @@ pub struct UiaSession {
     pub params: Option<serde_json::Value>,
     /// Proofs supplied by successful stage validators, never included in the UIA challenge.
     stage_evidence: BTreeMap<AuthType, String>,
+    email_session: Option<VerifiedEmailSession>,
 }
 
 /// In-memory UIA session store.
@@ -49,6 +64,7 @@ pub enum UiaOutcome {
         user_id: Option<OwnedUserId>,
         params: Option<serde_json::Value>,
         stage_evidence: BTreeMap<AuthType, String>,
+        email_session: Option<VerifiedEmailSession>,
     },
     /// More stages are needed: respond 401 with this info.
     Incomplete(Box<UiaaInfo>),
@@ -65,6 +81,8 @@ pub enum StageResult {
     },
     /// A successful stage with private evidence needed when the whole flow is complete.
     PassedWithEvidence(String),
+    /// A locally verified proof whose credentials are needed when the account is created.
+    PassedWithEmail(VerifiedEmailSession),
     /// The stage failed; the client may retry within the same session (401).
     Failed {
         kind: ErrorKind,
@@ -143,6 +161,7 @@ impl UiaSessions {
         let Some(stage_type) = stage_type else {
             session.completed.clear();
             session.stage_evidence.clear();
+            session.email_session = None;
             return UiaOutcome::Incomplete(Box::new(self.reinsert_with_error(
                 session_id,
                 session,
@@ -176,6 +195,7 @@ impl UiaSessions {
             StageResult::PassedWithEvidence(value) => {
                 session.stage_evidence.insert(stage_type.clone(), value);
             }
+            StageResult::PassedWithEmail(proof) => session.email_session = Some(proof),
             StageResult::Failed { kind, message } => {
                 return UiaOutcome::Incomplete(Box::new(
                     self.reinsert_with_error(session_id, session, kind, message),
@@ -200,6 +220,7 @@ impl UiaSessions {
                 user_id: session.user_id,
                 params: session.params,
                 stage_evidence: session.stage_evidence,
+                email_session: session.email_session,
             }
         } else {
             let info = info_for(&session_id, &session, None);
@@ -222,6 +243,7 @@ impl UiaSessions {
             user_id,
             params,
             stage_evidence: BTreeMap::new(),
+            email_session: None,
         };
         let info = info_for(&id, &session, None);
         self.sessions.insert(id, session);

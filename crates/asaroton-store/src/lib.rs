@@ -41,16 +41,17 @@ pub trait UserStore: Send + Sync {
         user: NewUser,
         digest: &str,
     ) -> Result<Option<User>> {
-        self.create_user_with_registration_evidence(user, Some(digest), None)
+        self.create_user_with_registration_evidence(user, Some(digest), None, None)
             .await
     }
-    /// Create an account with its initial terms acceptance (version, URL) and spend the
-    /// optional invitation digest in one transaction. An unredeemable invitation returns None.
+    /// Create an account with its initial terms acceptance (version, URL), verified
+    /// mailbox and invitation redemption together. An unredeemable invitation returns None.
     async fn create_user_with_registration_evidence(
         &self,
         user: NewUser,
         invitation: Option<&str>,
         terms: Option<(&str, &str)>,
+        email: Option<RegistrationEmail<'_>>,
     ) -> Result<Option<User>>;
     async fn get_user(&self, user_id: &UserId) -> Result<Option<User>>;
     async fn user_exists(&self, user_id: &UserId) -> Result<bool>;
@@ -1237,18 +1238,40 @@ pub trait ThreepidStore: Send + Sync {
         address: &str,
     ) -> Result<bool>;
     async fn delete_user_threepids(&self, user_id: &UserId) -> Result<()>;
-    /// The verification session with this client secret for this address, if any.
+    /// Remove a folded mailbox alias only for accounts that retain legacy case handling.
+    async fn delete_legacy_email_alias(&self, user: &UserId, lower_address: &str) -> Result<bool>;
+    /// The add-address session with this client secret for this address, if any.
     async fn threepid_session_for(
         &self,
         client_secret: &str,
         medium: &str,
         address: &str,
+    ) -> Result<Option<ThreepidSession>> {
+        self.threepid_session_for_purpose(client_secret, medium, address, ThreepidPurpose::Add)
+            .await
+    }
+    async fn threepid_session_for_purpose(
+        &self,
+        client_secret: &str,
+        medium: &str,
+        address: &str,
+        purpose: ThreepidPurpose,
     ) -> Result<Option<ThreepidSession>>;
     async fn threepid_session(&self, sid: &str) -> Result<Option<ThreepidSession>>;
-    /// Insert a session, or replace the one with the same client secret and address.
-    async fn put_threepid_session(&self, session: ThreepidSession) -> Result<()>;
-    /// Mark a session validated (`Some`) or count a wrong code (`None`).
-    async fn update_threepid_session(&self, sid: &str, validated_at: Option<Ts>) -> Result<()>;
+    /// Reserve an attempt to deliver a code, or reuse the current live session.
+    async fn put_threepid_session(
+        &self,
+        session: ThreepidSession,
+        min_resend_ms: i64,
+    ) -> Result<ThreepidIssue>;
+    /// Check the submitted digest and record confirmation or failure against that same attempt.
+    async fn confirm_threepid_session(
+        &self,
+        sid: &str,
+        client_secret: &str,
+        token_hash: &str,
+        max_failures: i32,
+    ) -> Result<ThreepidConfirmation>;
     async fn delete_threepid_session(&self, sid: &str) -> Result<()>;
     async fn purge_expired_threepid_sessions(&self, now: Ts) -> Result<()>;
 }

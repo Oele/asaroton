@@ -262,6 +262,9 @@ pub struct RegistrationConfig {
     /// Require a registration token (MSC3231) when `enabled`.
     #[serde(default)]
     pub require_token: bool,
+    /// Require ordinary public signups to verify a mailbox.
+    #[serde(default)]
+    pub require_email: bool,
     /// Published terms ordinary users must accept when creating an account.
     pub terms: Option<asaroton_service::config::RegistrationTerms>,
     /// Minimum length of a newly chosen password, in Unicode scalar values.
@@ -849,6 +852,10 @@ impl Config {
     /// Refuses settings that contradict each other, before anything starts.
     pub fn check(&self) -> anyhow::Result<()> {
         self.http_redirect()?;
+        anyhow::ensure!(
+            !self.registration.require_email || self.email.enabled,
+            "registration.require_email requires email.enabled"
+        );
         if let Some(terms) = &self.registration.terms {
             anyhow::ensure!(
                 !terms.version.trim().is_empty()
@@ -1224,6 +1231,17 @@ mod tests {
             });
             assert_eq!(cfg.check().is_ok(), valid);
         }
+    }
+
+    #[test]
+    fn signup_email_requires_mail_delivery() {
+        let mut cfg: super::Config =
+            toml::from_str(include_str!("../../../deploy/asaroton.example.toml")).unwrap();
+        assert!(!cfg.registration.require_email);
+        cfg.registration.require_email = true;
+        assert!(cfg.check().is_err());
+        cfg.email.enabled = true;
+        assert!(cfg.check().is_ok());
     }
 
     #[test]

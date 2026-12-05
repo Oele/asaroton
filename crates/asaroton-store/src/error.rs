@@ -43,6 +43,14 @@ pub enum Error {
     #[error("password credential is no longer current")]
     StalePasswordCredential,
 
+    /// The verified registration address already belongs to an account.
+    #[error("registration email address already in use")]
+    RegistrationEmailInUse,
+
+    /// The classic signup proof is unavailable, expired, or unconfirmed.
+    #[error("invalid registration email proof")]
+    InvalidRegistrationEmailProof,
+
     /// A uniqueness constraint was violated (user exists, alias taken, ...).
     #[error("already exists: {0}")]
     AlreadyExists(&'static str),
