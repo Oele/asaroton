@@ -153,6 +153,15 @@ pub struct UserThreepid {
     pub added_at: Ts,
 }
 
+/// Outcome of binding a verification session's address to an account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreepidBinding {
+    Bound,
+    UnknownOrExpired,
+    Unconfirmed,
+    InUse,
+}
+
 /// A verification of a third-party identifier in progress.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreepidSession {

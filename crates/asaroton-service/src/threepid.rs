@@ -5,7 +5,7 @@
 
 use std::fmt::Write as _;
 
-use asaroton_store::{ThreepidSession, UserThreepid, now_ts};
+use asaroton_store::{ThreepidBinding, ThreepidSession, UserThreepid, now_ts};
 use ruma::{OwnedUserId, UserId, api::error::ErrorKind};
 use sha2::{Digest, Sha256};
 
@@ -207,49 +207,32 @@ impl Services {
 
     /// Adds the address of a validated session to `user`'s account.
     pub async fn add_threepid(&self, user: &UserId, sid: &str, client_secret: &str) -> Result<()> {
-        let now = now_ts();
-        let session = self
+        match self
             .store
-            .threepid_session(sid)
-            .await?
-            .filter(|s| s.client_secret == client_secret && s.expires_ts > now)
-            .ok_or_else(|| {
-                threepid_error(
-                    ErrorKind::ThreepidAuthFailed,
-                    "Unknown or expired verification. Ask for a new code.",
-                )
-            })?;
-        let Some(validated_at) = session.validated_at else {
-            return Err(threepid_error(
+            .bind_validated_threepid(user, sid, client_secret)
+            .await
+        {
+            Ok(ThreepidBinding::Bound) => Ok(()),
+            Ok(ThreepidBinding::UnknownOrExpired) => Err(threepid_error(
+                ErrorKind::ThreepidAuthFailed,
+                "Unknown or expired verification. Ask for a new code.",
+            )),
+            Ok(ThreepidBinding::Unconfirmed) => Err(threepid_error(
                 ErrorKind::ThreepidAuthFailed,
                 "The address has not been confirmed yet: give the code from the mail first.",
-            ));
-        };
-        let added = self
-            .store
-            .add_user_threepid(UserThreepid {
-                user_id: user.to_owned(),
-                medium: session.medium.clone(),
-                address: session.address.clone(),
-                validated_at,
-                added_at: now,
-            })
-            .await?;
-        if !added
-            && self
-                .store
-                .threepid_owner(&session.medium, &session.address)
-                .await?
-                .as_deref()
-                != Some(user)
-        {
-            return Err(threepid_error(
+            )),
+            Ok(ThreepidBinding::InUse) => Err(threepid_error(
                 ErrorKind::ThreepidInUse,
                 "That email address is already on an account.",
-            ));
+            )),
+            Err(asaroton_store::Error::AccountDeactivated) => {
+                Err(asaroton_auth::AuthError::Deactivated.into())
+            }
+            Err(asaroton_store::Error::AccountLocked) => {
+                Err(asaroton_auth::AuthError::Locked.into())
+            }
+            Err(e) => Err(e.into()),
         }
-        self.store.delete_threepid_session(sid).await?;
-        Ok(())
     }
 
     pub async fn threepids(&self, user: &UserId) -> Result<Vec<UserThreepid>> {

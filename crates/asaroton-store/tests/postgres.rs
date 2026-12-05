@@ -644,6 +644,119 @@ async fn password_session_observes_a_password_change_queued_before_issuance(pool
         .unwrap();
 }
 
+fn email_verification() -> asaroton_store::ThreepidSession {
+    let now = now_ts();
+    asaroton_store::ThreepidSession {
+        sid: "first".into(),
+        client_secret: "client".into(),
+        medium: "email".into(),
+        address: "alice@example.org".into(),
+        token_hash: "00".repeat(32),
+        send_attempt: 1,
+        next_link: None,
+        created_ts: now - 1_000,
+        last_sent_ts: now - 1_000,
+        expires_ts: now + 300_000,
+        validated_at: None,
+        failures: 0,
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn verified_threepid_binding_consumes_confirmation_for_its_owner(pool: PgPool) {
+    use asaroton_store::{ThreepidBinding::*, ThreepidSession, ThreepidStore};
+
+    let store = PostgresStore::from_pool(pool);
+    create_refreshable_session(&store).await;
+    let alice = user_id!("@alice:example.org");
+    let bob = user_id!("@bob:example.org");
+    store
+        .create_user(NewUser {
+            user_id: bob.to_owned(),
+            password_hash: None,
+            display_name: None,
+            is_admin: false,
+            is_guest: false,
+            appservice_id: None,
+        })
+        .await
+        .unwrap();
+    let proof = email_verification();
+    store.put_threepid_session(proof.clone()).await.unwrap();
+    let bind = |user, sid| store.bind_validated_threepid(user, sid, "client");
+    assert_eq!(bind(alice, "first").await.unwrap(), Unconfirmed);
+    let confirmed = now_ts() - 500;
+    store
+        .update_threepid_session("first", Some(confirmed))
+        .await
+        .unwrap();
+    assert_eq!(bind(alice, "first").await.unwrap(), Bound);
+    assert!(store.threepid_session("first").await.unwrap().is_none());
+    let saved = store.user_threepids(alice).await.unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].address, proof.address);
+    assert_eq!(saved[0].medium, proof.medium);
+    assert_eq!(saved[0].validated_at, confirmed);
+    assert!(saved[0].added_at >= confirmed);
+
+    store
+        .put_threepid_session(ThreepidSession {
+            sid: "second".into(),
+            validated_at: Some(now_ts()),
+            ..proof
+        })
+        .await
+        .unwrap();
+    assert_eq!(bind(bob, "second").await.unwrap(), InUse);
+    assert!(store.user_threepids(bob).await.unwrap().is_empty());
+    assert_eq!(bind(alice, "second").await.unwrap(), Bound);
+    assert!(store.threepid_session("second").await.unwrap().is_none());
+    assert_eq!(store.user_threepids(alice).await.unwrap(), saved);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn verified_threepid_binding_requires_active_account_and_unexpired_confirmation(
+    pool: PgPool,
+) {
+    use asaroton_store::{Error, ThreepidBinding, ThreepidSession, ThreepidStore};
+
+    let store = PostgresStore::from_pool(pool);
+    create_refreshable_session(&store).await;
+    let alice = user_id!("@alice:example.org");
+    let bind = |sid| store.bind_validated_threepid(alice, sid, "client");
+    let live = ThreepidSession {
+        validated_at: Some(now_ts() - 500),
+        ..email_verification()
+    };
+    let expired = ThreepidSession {
+        sid: "expired".into(),
+        expires_ts: now_ts(),
+        ..live.clone()
+    };
+    store.put_threepid_session(expired.clone()).await.unwrap();
+    assert_eq!(
+        bind("expired").await.unwrap(),
+        ThreepidBinding::UnknownOrExpired
+    );
+    assert_eq!(
+        store.threepid_session("expired").await.unwrap(),
+        Some(expired)
+    );
+
+    store.put_threepid_session(live.clone()).await.unwrap();
+    store.set_locked(alice, true).await.unwrap();
+    assert!(matches!(bind("first").await, Err(Error::AccountLocked)));
+    assert!(store.user_threepids(alice).await.unwrap().is_empty());
+    store.set_locked(alice, false).await.unwrap();
+    store.deactivate_account(alice).await.unwrap();
+    assert!(matches!(
+        bind("first").await,
+        Err(Error::AccountDeactivated)
+    ));
+    assert_eq!(store.threepid_session("first").await.unwrap(), Some(live));
+    assert!(store.user_threepids(alice).await.unwrap().is_empty());
+}
+
 #[sqlx::test(migrations = "./migrations")]
 async fn users_devices_tokens(pool: PgPool) {
     let store = PostgresStore::from_pool(pool);

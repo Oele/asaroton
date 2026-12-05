@@ -5,7 +5,9 @@ use ruma::{OwnedUserId, UserId};
 use sqlx::Row;
 
 use super::PostgresStore;
-use crate::{Error, Result, ThreepidSession, ThreepidStore, Ts, UserThreepid};
+use crate::{
+    Error, Result, ThreepidBinding, ThreepidSession, ThreepidStore, Ts, UserThreepid, now_ts,
+};
 
 const SESSION_COLUMNS: &str = "sid, client_secret, medium, address, token_hash, send_attempt, \
      next_link, created_ts, last_sent_ts, expires_ts, validated_at, failures";
@@ -77,6 +79,76 @@ impl ThreepidStore for PostgresStore {
         .execute(&self.pool)
         .await?;
         Ok(done.rows_affected() == 1)
+    }
+
+    async fn bind_validated_threepid(
+        &self,
+        user: &UserId,
+        sid: &str,
+        client_secret: &str,
+    ) -> Result<ThreepidBinding> {
+        let mut tx = self.begin().await?;
+        // Deactivation takes the account lock before removing its addresses.
+        let account: Option<(bool, bool)> = sqlx::query_as(
+            "SELECT is_deactivated, is_locked FROM users WHERE user_id = $1 FOR SHARE",
+        )
+        .bind(user.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        match account {
+            None | Some((true, _)) => return Err(Error::AccountDeactivated),
+            Some((false, true)) => return Err(Error::AccountLocked),
+            Some((false, false)) => {}
+        }
+
+        let proof = sqlx::query(
+            "SELECT medium, address, validated_at, expires_ts FROM threepid_sessions
+             WHERE sid = $1 AND client_secret = $2 FOR UPDATE",
+        )
+        .bind(sid)
+        .bind(client_secret)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(proof) = proof else {
+            return Ok(ThreepidBinding::UnknownOrExpired);
+        };
+        let now = now_ts();
+        if proof.get::<Ts, _>("expires_ts") <= now {
+            return Ok(ThreepidBinding::UnknownOrExpired);
+        }
+        let Some(validated_at) = proof.get::<Option<Ts>, _>("validated_at") else {
+            return Ok(ThreepidBinding::Unconfirmed);
+        };
+        // A conflict may be a competing transaction's new row. The same owner is a
+        // successful confirmation; a different owner's row is never modified.
+        let bound = sqlx::query(
+            "INSERT INTO user_threepids (user_id, medium, address, validated_at, added_at)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (medium, address) DO UPDATE SET validated_at = user_threepids.validated_at
+             WHERE user_threepids.user_id = EXCLUDED.user_id",
+        )
+        .bind(user.as_str())
+        .bind(proof.get::<&str, _>("medium"))
+        .bind(proof.get::<&str, _>("address"))
+        .bind(validated_at)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        if bound.rows_affected() == 0 {
+            return Ok(ThreepidBinding::InUse);
+        }
+        // Waiting for the address above may have taken the proof past its deadline.
+        let consumed =
+            sqlx::query("DELETE FROM threepid_sessions WHERE sid = $1 AND expires_ts > $2")
+                .bind(sid)
+                .bind(now_ts())
+                .execute(&mut *tx)
+                .await?;
+        if consumed.rows_affected() == 0 {
+            return Ok(ThreepidBinding::UnknownOrExpired);
+        }
+        tx.commit().await?;
+        Ok(ThreepidBinding::Bound)
     }
 
     async fn delete_user_threepid(

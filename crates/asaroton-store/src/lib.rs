@@ -1186,6 +1186,14 @@ pub trait ThreepidStore: Send + Sync {
     async fn user_threepids(&self, user_id: &UserId) -> Result<Vec<UserThreepid>>;
     /// Add an address to an account; `false` if another account (or this one) has it.
     async fn add_user_threepid(&self, threepid: UserThreepid) -> Result<bool>;
+    /// Bind the confirmed address and consume its proof together. A proof for an address
+    /// already on this account succeeds and leaves its original timestamps in place.
+    async fn bind_validated_threepid(
+        &self,
+        user: &UserId,
+        sid: &str,
+        client_secret: &str,
+    ) -> Result<ThreepidBinding>;
     /// Remove an address from an account; whether it was there.
     async fn delete_user_threepid(
         &self,
