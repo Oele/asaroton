@@ -5,10 +5,17 @@
 FROM rust:1-bookworm AS builder
 WORKDIR /src
 COPY . .
+# Cargo compares source timestamps with artifacts in the shared target cache. A checkout
+# with older timestamps still needs its own workspace crates rebuilt. Hold the cache
+# until the binary has been copied out, as in the Complement build.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/src/target \
-    cargo build --locked --release -p asaroton && cp target/release/asaroton /asaroton \
+    --mount=type=cache,target=/src/target,sharing=locked \
+    find crates -type f -exec touch {} + \
+    && cargo build --locked --release -p asaroton \
+    && sync target/release/asaroton \
+    && cp target/release/asaroton /asaroton \
+    && cmp target/release/asaroton /asaroton \
     && mkdir -p /licenses/musivum \
     && m=$(dirname "$(find /usr/local/cargo/git/checkouts -maxdepth 3 -name NOTICE -path '*musivum*' | head -n 1)") \
     && cp "$m/LICENSE" "$m/NOTICE" /licenses/musivum/

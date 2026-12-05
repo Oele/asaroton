@@ -21,7 +21,7 @@ COPY . .
 # first, so they are always compiled from what was copied; the dependencies stay cached.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/src/target \
+    --mount=type=cache,target=/src/target,sharing=locked \
     find crates -type f -exec touch {} + \
     && cargo build --locked --release -p asaroton \
     && sync target/release/asaroton \
