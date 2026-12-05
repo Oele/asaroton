@@ -28,6 +28,8 @@ use sqlx::{PgPool, Row, postgres::PgPoolOptions};
 
 use crate::config::Config;
 
+mod push_rules;
+
 #[derive(Debug, clap::Args)]
 pub struct ImportArgs {
     /// Synapse's PostgreSQL URL (read only), e.g. `postgres:///synapse?host=/var/run/postgresql`.
@@ -531,132 +533,6 @@ impl Importer {
         )
         .bind(user).bind(room).bind(ty).bind(content)
         .execute(&self.dst).await?.rows_affected() as usize)
-    }
-
-    async fn push_rules(&self) -> anyhow::Result<()> {
-        let rules = sqlx::query("SELECT user_name, rule_id, priority_class, priority, conditions, actions FROM push_rules WHERE user_name = ANY($1) ORDER BY user_name, priority_class, priority DESC")
-            .bind(&self.active_users).fetch_all(&self.src).await?;
-        let enables = sqlx::query(
-            "SELECT user_name, rule_id, enabled FROM push_rules_enable WHERE user_name = ANY($1)",
-        )
-        .bind(&self.active_users)
-        .fetch_all(&self.src)
-        .await?;
-        let mut per_user: HashMap<String, Vec<&sqlx::postgres::PgRow>> = HashMap::new();
-        for r in &rules {
-            per_user.entry(r.get("user_name")).or_default().push(r);
-        }
-        let mut disabled: HashMap<String, HashSet<String>> = HashMap::new();
-        let mut enabled_custom: HashMap<(String, String), bool> = HashMap::new();
-        for r in &enables {
-            let on = r.get::<Option<i16>, _>("enabled").unwrap_or(1) != 0;
-            let user: String = r.get("user_name");
-            let rule: String = r.get("rule_id");
-            if !on {
-                disabled
-                    .entry(user.clone())
-                    .or_default()
-                    .insert(rule.clone());
-            }
-            enabled_custom.insert((user, rule), on);
-        }
-        let mut n = 0usize;
-        for user in &self.active_users {
-            let Ok(uid) = ruma::OwnedUserId::try_from(user.as_str()) else {
-                continue;
-            };
-            let custom = per_user.get(user).map(Vec::as_slice).unwrap_or(&[]);
-            let off = disabled.get(user).cloned().unwrap_or_default();
-            if custom.is_empty() && off.is_empty() {
-                continue;
-            }
-            let mut ruleset = serde_json::to_value(asaroton_service::push::default_ruleset(&uid))?;
-            for kind in ["override", "content", "room", "sender", "underride"] {
-                if let Some(list) = ruleset.get_mut(kind).and_then(Value::as_array_mut) {
-                    for rule in list.iter_mut() {
-                        if let Some(id) = rule.get("rule_id").and_then(Value::as_str)
-                            && off.contains(id)
-                        {
-                            rule["enabled"] = json!(false);
-                        }
-                    }
-                }
-            }
-            for r in custom {
-                let rule_id: String = r.get("rule_id");
-                let class: i16 = r.get("priority_class");
-                let conditions = to_jsonb(&r.get::<String, _>("conditions"));
-                let actions = to_jsonb(&r.get::<String, _>("actions"));
-                let enabled = enabled_custom
-                    .get(&(user.clone(), rule_id.clone()))
-                    .copied()
-                    .unwrap_or(true);
-                let (kind, rule) = match class {
-                    5 => (
-                        "override",
-                        json!({ "rule_id": rule_id, "default": false, "enabled": enabled, "conditions": conditions, "actions": actions }),
-                    ),
-                    4 => {
-                        let pattern = conditions
-                            .as_array()
-                            .and_then(|c| {
-                                c.iter().find(|x| {
-                                    x.get("key").and_then(Value::as_str) == Some("content.body")
-                                })
-                            })
-                            .and_then(|x| x.get("pattern").cloned())
-                            .unwrap_or(Value::String(rule_id.clone()));
-                        (
-                            "content",
-                            json!({ "rule_id": rule_id, "default": false, "enabled": enabled, "pattern": pattern, "actions": actions }),
-                        )
-                    }
-                    3 => (
-                        "room",
-                        json!({ "rule_id": rule_id, "default": false, "enabled": enabled, "actions": actions }),
-                    ),
-                    2 => (
-                        "sender",
-                        json!({ "rule_id": rule_id, "default": false, "enabled": enabled, "actions": actions }),
-                    ),
-                    _ => (
-                        "underride",
-                        json!({ "rule_id": rule_id, "default": false, "enabled": enabled, "conditions": conditions, "actions": actions }),
-                    ),
-                };
-                if let Some(list) = ruleset.get_mut(kind).and_then(Value::as_array_mut) {
-                    // User rules precede the server defaults of their kind, except the master
-                    // switch which always comes first.
-                    let at = if kind == "override"
-                        && list
-                            .first()
-                            .and_then(|f| f.get("rule_id"))
-                            .and_then(Value::as_str)
-                            == Some(".m.rule.master")
-                    {
-                        1
-                    } else {
-                        0
-                    };
-                    let at = at.min(list.len());
-                    list.insert(at, rule);
-                }
-            }
-            // Round-trip through ruma so only a ruleset asaroton can load is stored.
-            let parsed: ruma::push::Ruleset = match serde_json::from_value(ruleset.clone()) {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("push rules of {user} not importable ({e}); defaults kept");
-                    continue;
-                }
-            };
-            sqlx::query("INSERT INTO push_rules (user_id, ruleset, stream_id) VALUES ($1, $2, nextval('account_data_seq')) ON CONFLICT (user_id) DO UPDATE SET ruleset = EXCLUDED.ruleset, stream_id = EXCLUDED.stream_id")
-                .bind(user).bind(serde_json::to_value(parsed)?)
-                .execute(&self.dst).await?;
-            n += 1;
-        }
-        println!("push rulesets: {n}");
-        Ok(())
     }
 
     async fn pushers(&self) -> anyhow::Result<()> {

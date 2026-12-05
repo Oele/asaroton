@@ -67,7 +67,9 @@ client traffic, federation and outbound push traffic isolated during the rehears
 
    Check the key ID and public key from `show-key` against the recorded Synapse key, then start
    Asaroton in isolation. Use the existing session to read the chosen message and
-   download the upload. Check its contents, sign in again and send a message.
+   download the upload. Check its contents, sign in again and send a message. For an
+   account with custom notification rules, compare their order, enabled settings and
+   actions with Synapse. The importer reports any rule setting it could not apply.
 4. **Switch traffic.** Repeat the verified procedure on the final, frozen source.
    Before opening client or federation traffic, restore any account restrictions the
    importer omits and check the settings for any external authentication service,
