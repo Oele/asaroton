@@ -58,8 +58,10 @@ client traffic, federation and outbound push traffic isolated during the rehears
 
    Look for `import finished` and review any skipped events and missing media files in
    the import output. The comparison checks deactivation, administrator privileges and
-   guest status for each Matrix user ID. It also checks that each active account retains
-   the same saved filter IDs and that the JSON definition for each ID matches.
+   guest status for each Matrix user ID. For active accounts it compares the display name,
+   avatar URL and custom profile fields, along with each saved filter ID and its JSON
+   definition. It expects deactivated accounts to have empty profiles. The report
+   identifies profile mismatches by Matrix user ID.
    For each selected room it checks the room version and whether the room is listed
    in the public directory. Each local alias for a selected
    room must point to the same room after the import. The script also checks record counts,

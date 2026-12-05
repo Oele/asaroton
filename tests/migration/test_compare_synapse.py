@@ -1,4 +1,4 @@
-"""Exercise saved-filter verification through the CLI with fixed psql CSV streams."""
+"""Exercise the migration verifier through its CLI with fixed psql CSV streams."""
 import csv
 import os
 import subprocess
@@ -13,7 +13,7 @@ ALICE = "@alice:example.org"
 BOB = "@bob:example.org"
 
 
-class CompareFilters(unittest.TestCase):
+class CompareSynapse(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -26,28 +26,32 @@ for arg do
     case "$arg" in FETCH_COUNT=*) batch=${arg#FETCH_COUNT=} ;; esac
 done
 case "$sql" in
-    *"FROM user_filters"*|*"FROM filters"*)
-        [ "${batch:-0}" -gt 0 ] || { echo 'missing psql fetch batch' >&2; exit 2; } ;;
+    *quote_literal*) printf "%s\n" "'{}'"; exit 0 ;;
+    *"FROM user_filters"*) kind=filters; side=source ;;
+    *"FROM filters"*) kind=filters; side=destination ;;
+    *"JOIN profiles"*) kind=profiles; side=source ;;
+    *jsonb_build_array*profile_fields*) kind=profiles; side=destination ;;
+    *) exit 0 ;;
 esac
-case "$sql" in
-    *quote_literal*) printf "%s\n" "'{}'" ;;
-    *"FROM user_filters"*) cat "$FIXTURE/source"; exit "$SOURCE_STATUS" ;;
-    *"FROM filters"*) cat "$FIXTURE/destination"; exit "$DEST_STATUS" ;;
-esac
+[ "${batch:-0}" -gt 0 ] || { echo 'missing psql fetch batch' >&2; exit 2; }
+[ "$kind" = "$COMPARISON" ] || exit 0
+cat "$FIXTURE/$side"
+if [ "$side" = source ]; then exit "$SOURCE_STATUS"; else exit "$DEST_STATUS"; fi
 """)
         psql.chmod(0o700)
 
-    def compare(self, source, destination, source_status=0, dest_status=0):
+    def compare(self, source, destination, source_status=0, dest_status=0, *, comparison="filters"):
         for name, rows in (("source", source), ("destination", destination)):
             with (self.root / name).open("w", newline="", encoding="utf-8") as handle:
                 csv.writer(handle).writerows(rows)
         result = subprocess.run(
             [sys.executable, "-I", SCRIPT, "source", "destination"], capture_output=True,
             text=True, timeout=10,
-            env={"PATH": f"{self.root}:{os.defpath}", "FIXTURE": str(self.root),
+            env={"PATH": f"{self.root}:{os.defpath}", "FIXTURE": str(self.root), "COMPARISON": comparison,
                  "SOURCE_STATUS": str(source_status), "DEST_STATUS": str(dest_status)},
         )
         self.assertNotIn("private-filter-value", result.stdout + result.stderr)
+        self.assertNotIn("private-profile", result.stdout + result.stderr)
         return result
 
     def test_equal_and_empty(self):
@@ -102,6 +106,31 @@ esac
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(f"{ALICE} filter 10", result.stderr)
         self.assertNotIn("OK", result.stdout.splitlines())
+
+    def test_equivalent_profiles(self):
+        source = [(ALICE, '["private-profile-name",null, {"tag":[true,null], "n":123.000000000000000000001}]')]
+        destination = [(ALICE, '["private-profile-name", null, {"n":123000000000000000000001e-21,"tag":[true,null]}]')]
+        result = self.compare(source, destination, comparison="profiles")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("profiles per account: 1 synapse, 1 asaroton, 0 differences", result.stdout.splitlines())
+        self.assertEqual(result.stdout.splitlines()[-1], "OK")
+
+    def test_changed_and_one_sided_profiles(self):
+        decimal = '[null, "mxc://example.org/private-profile-avatar", {"n":1.0000000000000000001}]'
+        source = [(ALICE, decimal), (BOB, '[null,null,{"private-profile-key":true}]'),
+                  ("@cara:test", '[null,null,{}]'), ("@left:test", '[null,null,{}]')]
+        destination = [(ALICE, decimal.replace("0001}", "0002}")),
+                       (BOB, '[null,null,{"private-profile-key":1}]'),
+                       ("@cara:test", '["",null,{}]'), ("@right:test", '[null,null,{}]')]
+        result = self.compare(source, destination, comparison="profiles")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertIn("profiles per account: 4 synapse, 4 asaroton, 5 differences", lines)
+        for user in (ALICE, BOB, "@cara:test"):
+            self.assertIn(f"   {user}: profile differs", lines)
+        self.assertIn("   @left:test: missing in asaroton", lines)
+        self.assertIn("   @right:test: only in asaroton", lines)
+        self.assertEqual(lines[-1], "5 differences")
 
 
 if __name__ == "__main__":

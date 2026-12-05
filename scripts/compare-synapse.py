@@ -63,7 +63,22 @@ def json_number(value):
     # Decimal compares numbers exactly. The tuple keeps 1 distinct from JSON true.
     return (Decimal(value),)
 
-def saved_filters(side, dsn, sql):
+def parse_definition(text, kind, label):
+    try:
+        return json.loads(text, parse_int=json_number, parse_float=json_number)
+    except ValueError:
+        sys.exit(f"Invalid JSON for {kind} {label!r}")
+
+def saved_filter(row):
+    user, filter_id, definition = row
+    label = f"{user} filter {filter_id}"
+    return (user, int(filter_id)), label, parse_definition(definition, "saved filter", label)
+
+def account_profile(row):
+    user, definition = row
+    return user, user, parse_definition(definition, "profile", user)
+
+def json_rows(side, dsn, sql, parse):
     # FETCH_COUNT bounds libpq's result buffer. A large account list can exceed the
     # command-line size limit, so pass the query on stdin.
     with tempfile.TemporaryFile() as query:
@@ -73,31 +88,25 @@ def saved_filters(side, dsn, sql):
                               stdout=subprocess.PIPE, env=PG_ENV) as proc:
             try:
                 with io.TextIOWrapper(proc.stdout, encoding="utf-8", newline="") as output:
-                    for user, filter_id, definition in csv.reader(output):
-                        try:
-                            value = json.loads(definition, parse_int=json_number, parse_float=json_number)
-                        except ValueError:
-                            label = f"{user} filter {filter_id}"
-                            sys.exit(f"Invalid JSON for saved filter {label!r}")
-                        yield (user, int(filter_id)), side, value
+                    for row in csv.reader(output):
+                        key, label, value = parse(row)
+                        yield key, side, label, value
             except BaseException:
                 proc.kill()
                 raise
             if status := proc.wait():
                 sys.exit(status)
 
-def compare_saved_filters():
-    source_sql = f"""SELECT full_user_id, filter_id, convert_from(filter_json, 'UTF8') FROM user_filters
-                     WHERE full_user_id = ANY({users_arr}) ORDER BY full_user_id COLLATE "C", filter_id"""
-    target_sql = f"""SELECT user_id, filter_id, filter_json FROM filters
-                     WHERE user_id = ANY({users_arr}) ORDER BY user_id COLLATE "C", filter_id"""
+def compare_json_records(title, source_sql, target_sql, parse, changed):
     source_count = target_count = differences = 0
     examples = []
     by_id = itemgetter(0)
-    with closing(saved_filters("synapse", syn, source_sql)) as source, \
-         closing(saved_filters("asaroton", tes, target_sql)) as target:
-        for (user, filter_id), rows in groupby(merge(source, target, key=by_id), key=by_id):
-            values = {side: value for _, side, value in rows}
+    with closing(json_rows("synapse", syn, source_sql, parse)) as source, \
+         closing(json_rows("asaroton", tes, target_sql, parse)) as target:
+        for _, rows in groupby(merge(source, target, key=by_id), key=by_id):
+            values = {}
+            for _, side, label, value in rows:
+                values[side] = value
             source_count += "synapse" in values
             target_count += "asaroton" in values
             if "synapse" not in values:
@@ -105,19 +114,41 @@ def compare_saved_filters():
             elif "asaroton" not in values:
                 detail = "missing in asaroton"
             elif values["synapse"] != values["asaroton"]:
-                detail = "filter definition differs"
+                detail = changed
             else:
                 continue
             differences += 1
             # Keep the first 15 display labels in the original report's lexical order.
-            label = f"{user} filter {filter_id}"
             if len(examples) < 15 or label < examples[-1][0]:
                 insort(examples, (label, detail))
                 del examples[15:]
-    print(f"saved filters for active users: {source_count} synapse, {target_count} asaroton, {differences} differences")
+    print(f"{title}: {source_count} synapse, {target_count} asaroton, {differences} differences")
     for label, detail in examples:
         print(f"   {label if label.isprintable() else repr(label)}: {detail}")
     return differences
+
+def compare_saved_filters():
+    source_sql = f"""SELECT full_user_id, filter_id, convert_from(filter_json, 'UTF8') FROM user_filters
+                     WHERE full_user_id = ANY({users_arr}) ORDER BY full_user_id COLLATE "C", filter_id"""
+    target_sql = f"""SELECT user_id, filter_id, filter_json FROM filters
+                     WHERE user_id = ANY({users_arr}) ORDER BY user_id COLLATE "C", filter_id"""
+    return compare_json_records("saved filters for active users", source_sql, target_sql,
+                                saved_filter, "filter definition differs")
+
+def compare_profiles():
+    # Build one JSON value so SQL NULL remains distinct from an empty name or avatar.
+    # Older Synapse schemas lack fields, and the importer clears deactivated profiles.
+    source_sql = """SELECT u.name, jsonb_build_array(
+                        CASE WHEN u.deactivated = 0 THEN p.displayname END,
+                        CASE WHEN u.deactivated = 0 THEN p.avatar_url END,
+                        CASE WHEN u.deactivated = 0 AND jsonb_typeof(to_jsonb(p)->'fields') = 'object'
+                             THEN to_jsonb(p)->'fields' ELSE '{}'::jsonb END)
+                    FROM users u LEFT JOIN profiles p ON p.full_user_id = u.name
+                    ORDER BY u.name COLLATE "C" """
+    target_sql = """SELECT user_id, jsonb_build_array(display_name, avatar_url, profile_fields)
+                    FROM users ORDER BY user_id COLLATE "C" """
+    return compare_json_records("profiles per account", source_sql, target_sql,
+                                account_profile, "profile differs")
 
 listing = "CASE WHEN is_public THEN 'listed' ELSE 'unlisted' END"
 compare("version and directory listing per room",
@@ -160,6 +191,7 @@ compare("global account data per active user",
         f"SELECT user_id, count(*) FROM account_data WHERE user_id = ANY({users_arr}) GROUP BY 1",
         f"SELECT user_id, count(*) FROM account_data WHERE user_id = ANY({users_arr}) AND room_id = '' GROUP BY 1")
 problems += compare_saved_filters()
+problems += compare_profiles()
 compare("pending and completed media per active user",
         f"""SELECT user_id, count(*) FILTER (WHERE media_length IS NULL), count(media_length)
             FROM local_media_repository WHERE user_id = ANY({users_arr}) GROUP BY user_id""",
