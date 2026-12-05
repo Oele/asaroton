@@ -145,6 +145,55 @@ const REVOKE_REFRESH_PREDECESSOR: &str = "WITH current AS (
      WHERE a.refresh_token = p.token AND a.user_id = p.user_id AND a.device_id = p.device_id
      RETURNING a.token";
 
+impl PostgresStore {
+    async fn issue_device_session(
+        &self,
+        session: NewDeviceSession<'_>,
+        credential_version: Option<i64>,
+    ) -> Result<()> {
+        // FOR SHARE serializes the check and both inserts with a concurrent update to
+        // the password or account status. Return the decision from that same locked row.
+        let status: Option<(bool, bool, bool)> = sqlx::query_as(
+            "WITH account AS (
+                SELECT user_id, is_deactivated,
+                    $8::bigint IS NOT NULL AND (password_hash IS NULL OR credential_version <> $8) AS stale,
+                    $8::bigint IS NOT NULL AND is_locked AS locked
+                FROM users WHERE user_id = $1 FOR SHARE
+             ), device AS (
+                INSERT INTO devices (user_id, device_id, display_name, created_ts)
+                SELECT user_id, $2, $3, $4 FROM account WHERE NOT (is_deactivated OR stale OR locked)
+                ON CONFLICT (user_id, device_id) DO UPDATE
+                SET display_name = COALESCE(EXCLUDED.display_name, devices.display_name)
+                RETURNING user_id, device_id
+             ), refresh AS (
+                INSERT INTO refresh_tokens (token, user_id, device_id, created_ts)
+                SELECT $5, user_id, device_id, $4 FROM device WHERE $5::text IS NOT NULL
+             ), access AS (
+                INSERT INTO access_tokens (token, user_id, device_id, created_ts, expires_ts, refresh_token)
+                SELECT $6, user_id, device_id, $4, $7, $5 FROM device
+             )
+             SELECT is_deactivated, stale, locked FROM account",
+        )
+        .bind(session.user_id.as_str())
+        .bind(session.device_id.as_str())
+        .bind(session.display_name)
+        .bind(now_ts())
+        .bind(session.refresh_token)
+        .bind(session.access_token)
+        .bind(session.access_expires_ts)
+        .bind(credential_version)
+        .fetch_optional(&self.pool)
+        .await?;
+        match status {
+            None if credential_version.is_some() => Err(Error::StalePasswordCredential),
+            None | Some((true, _, _)) => Err(Error::AccountDeactivated),
+            Some((_, true, _)) => Err(Error::StalePasswordCredential),
+            Some((_, _, true)) => Err(Error::AccountLocked),
+            Some((false, false, false)) => Ok(()),
+        }
+    }
+}
+
 #[async_trait]
 impl UserStore for PostgresStore {
     async fn create_user(&self, user: NewUser) -> Result<User> {
@@ -247,20 +296,25 @@ impl UserStore for PostgresStore {
         Ok(row.get::<i64, _>(0))
     }
 
-    async fn get_password_hash(&self, user_id: &UserId) -> Result<Option<String>> {
-        let row = sqlx::query("SELECT password_hash FROM users WHERE user_id = $1")
-            .bind(user_id.as_str())
-            .fetch_optional(&self.pool)
-            .await?;
-        Ok(row.and_then(|r| r.get::<Option<String>, _>(0)))
+    async fn get_password_credential(&self, user_id: &UserId) -> Result<Option<(String, i64)>> {
+        Ok(sqlx::query_as(
+            "SELECT password_hash, credential_version FROM users
+             WHERE user_id = $1 AND password_hash IS NOT NULL",
+        )
+        .bind(user_id.as_str())
+        .fetch_optional(&self.pool)
+        .await?)
     }
 
     async fn set_password_hash(&self, user_id: &UserId, hash: Option<&str>) -> Result<()> {
-        sqlx::query("UPDATE users SET password_hash = $2 WHERE user_id = $1")
-            .bind(user_id.as_str())
-            .bind(hash)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE users SET password_hash = $2, credential_version = credential_version + 1
+             WHERE user_id = $1",
+        )
+        .bind(user_id.as_str())
+        .bind(hash)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -343,13 +397,23 @@ impl UserStore for PostgresStore {
             .collect()
     }
 
-    async fn upgrade_password_hash(&self, user_id: &UserId, old: &str, new: &str) -> Result<()> {
-        sqlx::query("UPDATE users SET password_hash = $3 WHERE user_id = $1 AND password_hash = $2 AND NOT is_deactivated")
-            .bind(user_id.as_str())
-            .bind(old)
-            .bind(new)
-            .execute(&self.pool)
-            .await?;
+    async fn upgrade_password_hash(
+        &self,
+        user_id: &UserId,
+        old: &str,
+        new: &str,
+        credential_version: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE users SET password_hash = $3 WHERE user_id = $1
+             AND password_hash = $2 AND credential_version = $4 AND NOT is_deactivated",
+        )
+        .bind(user_id.as_str())
+        .bind(old)
+        .bind(new)
+        .bind(credential_version)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -381,7 +445,9 @@ impl UserStore for PostgresStore {
         // Taking the account's write lock before deleting credentials also waits for
         // sessions that started issuing or rotating tokens while the account was active.
         sqlx::query(
-            "UPDATE users SET is_deactivated = TRUE, password_hash = NULL WHERE user_id = $1",
+            "UPDATE users SET is_deactivated = TRUE, password_hash = NULL,
+                    credential_version = credential_version + 1
+             WHERE user_id = $1",
         )
         .bind(user_id.as_str())
         .execute(&mut *tx)
@@ -403,11 +469,16 @@ impl UserStore for PostgresStore {
     }
 
     async fn set_deactivated(&self, user_id: &UserId, deactivated: bool) -> Result<()> {
-        sqlx::query("UPDATE users SET is_deactivated = $2 WHERE user_id = $1")
-            .bind(user_id.as_str())
-            .bind(deactivated)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE users SET is_deactivated = $2,
+                credential_version = CASE WHEN $2 AND NOT is_deactivated
+                    THEN credential_version + 1 ELSE credential_version END
+             WHERE user_id = $1",
+        )
+        .bind(user_id.as_str())
+        .bind(deactivated)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -469,35 +540,16 @@ impl UserStore for PostgresStore {
     }
 
     async fn create_device_session(&self, session: NewDeviceSession<'_>) -> Result<()> {
-        let created = sqlx::query(
-            "WITH active AS (
-                SELECT user_id FROM users WHERE user_id = $1 AND NOT is_deactivated FOR SHARE
-             ), device AS (
-                INSERT INTO devices (user_id, device_id, display_name, created_ts)
-                SELECT user_id, $2, $3, $4 FROM active
-                ON CONFLICT (user_id, device_id) DO UPDATE
-                SET display_name = COALESCE(EXCLUDED.display_name, devices.display_name)
-                RETURNING user_id, device_id
-             ), refresh AS (
-                INSERT INTO refresh_tokens (token, user_id, device_id, created_ts)
-                SELECT $5, user_id, device_id, $4 FROM device WHERE $5::text IS NOT NULL
-             )
-             INSERT INTO access_tokens (token, user_id, device_id, created_ts, expires_ts, refresh_token)
-             SELECT $6, user_id, device_id, $4, $7, $5 FROM device",
-        )
-        .bind(session.user_id.as_str())
-        .bind(session.device_id.as_str())
-        .bind(session.display_name)
-        .bind(now_ts())
-        .bind(session.refresh_token)
-        .bind(session.access_token)
-        .bind(session.access_expires_ts)
-        .execute(&self.pool)
-        .await?;
-        if created.rows_affected() == 0 {
-            return Err(Error::AccountDeactivated);
-        }
-        Ok(())
+        self.issue_device_session(session, None).await
+    }
+
+    async fn create_device_session_for_password(
+        &self,
+        session: NewDeviceSession<'_>,
+        credential_version: i64,
+    ) -> Result<()> {
+        self.issue_device_session(session, Some(credential_version))
+            .await
     }
 
     async fn create_device(

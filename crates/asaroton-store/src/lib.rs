@@ -32,10 +32,23 @@ pub trait UserStore: Send + Sync {
     async fn get_user(&self, user_id: &UserId) -> Result<Option<User>>;
     async fn user_exists(&self, user_id: &UserId) -> Result<bool>;
     async fn count_users(&self) -> Result<i64>;
-    async fn get_password_hash(&self, user_id: &UserId) -> Result<Option<String>>;
+    /// The hash and credential version read from the same account row.
+    async fn get_password_credential(&self, user_id: &UserId) -> Result<Option<(String, i64)>>;
+    async fn get_password_hash(&self, user_id: &UserId) -> Result<Option<String>> {
+        Ok(self
+            .get_password_credential(user_id)
+            .await?
+            .map(|(hash, _)| hash))
+    }
     async fn set_password_hash(&self, user_id: &UserId, hash: Option<&str>) -> Result<()>;
-    /// Upgrade a legacy password hash only while it is still the account's current hash.
-    async fn upgrade_password_hash(&self, user_id: &UserId, old: &str, new: &str) -> Result<()>;
+    /// Upgrade the representation of the checked password without changing its version.
+    async fn upgrade_password_hash(
+        &self,
+        user_id: &UserId,
+        old: &str,
+        new: &str,
+        credential_version: i64,
+    ) -> Result<()>;
     async fn set_profile(
         &self,
         user_id: &UserId,
@@ -79,6 +92,13 @@ pub trait UserStore: Send + Sync {
 
     /// Issue a device and its credentials atomically, unless the account is deactivated.
     async fn create_device_session(&self, session: NewDeviceSession<'_>) -> Result<()>;
+    /// Issue a password login's session only while the checked credential is current
+    /// and the account accepts password logins.
+    async fn create_device_session_for_password(
+        &self,
+        session: NewDeviceSession<'_>,
+        credential_version: i64,
+    ) -> Result<()>;
     async fn create_device(
         &self,
         user_id: &UserId,

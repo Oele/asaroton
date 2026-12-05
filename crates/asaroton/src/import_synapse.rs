@@ -246,7 +246,11 @@ impl Importer {
             n += sqlx::query(
                 "INSERT INTO users (user_id, password_hash, display_name, avatar_url, is_admin, is_guest, is_deactivated, appservice_id, created_ts, profile_fields)
                  SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::bool[], $6::bool[], $7::bool[], $8::text[], $9::bigint[], $10::text[]::jsonb[])
-                 ON CONFLICT (user_id) DO UPDATE SET password_hash = EXCLUDED.password_hash, display_name = EXCLUDED.display_name,
+                 ON CONFLICT (user_id) DO UPDATE SET
+                    credential_version = users.credential_version + CASE
+                        WHEN users.password_hash IS DISTINCT FROM EXCLUDED.password_hash
+                          OR users.is_deactivated <> EXCLUDED.is_deactivated THEN 1 ELSE 0 END,
+                    password_hash = EXCLUDED.password_hash, display_name = EXCLUDED.display_name,
                     avatar_url = EXCLUDED.avatar_url, is_admin = EXCLUDED.is_admin, is_deactivated = EXCLUDED.is_deactivated,
                     profile_fields = EXCLUDED.profile_fields",
             )

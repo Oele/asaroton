@@ -43,29 +43,23 @@ pub async fn login(
 ) -> Result<login::v3::Response> {
     reject_if_delegated(&services)?;
     let body = req.body;
-    let user_id = match &body.login_info {
+    let session = match &body.login_info {
         LoginInfo::Password(p) => {
             let ident = match &p.identifier {
-                Some(UserIdentifier::Matrix(m)) => m.user.clone(),
+                Some(UserIdentifier::Matrix(m)) => &m.user,
                 Some(_) => return Err(Error::unknown("Unsupported identifier type.")),
                 None => return Err(Error::bad_json("Missing user identifier.")),
             };
-            let user_id = services.resolve_user_identifier(&ident)?;
-            match services.check_password(&user_id, &p.password).await? {
-                Some(user) if user.is_deactivated => {
-                    return Err(Error::matrix(
-                        ruma::api::error::ErrorKind::UserDeactivated,
-                        http::StatusCode::FORBIDDEN,
-                        "This account has been deactivated.",
-                    ));
-                }
-                // A locked account (v1.12) gets no new session; told only to who knows
-                // the password.
-                Some(user) if user.is_locked => return Err(AuthError::Locked.into()),
-                // A suspended one does (v1.13), suspended as well.
-                Some(user) => user.user_id,
-                None => return Err(Error::forbidden("Invalid username or password.")),
-            }
+            let user_id = services.resolve_user_identifier(ident)?;
+            services
+                .login_with_password(
+                    &user_id,
+                    &p.password,
+                    body.device_id,
+                    body.initial_device_display_name.as_deref(),
+                    body.refresh_token,
+                )
+                .await?
         }
         LoginInfo::ApplicationService(a) => {
             let Some(sender) = req.sender.as_ref().filter(|s| s.appservice_id.is_some()) else {
@@ -89,19 +83,18 @@ pub async fn login(
             if account.is_locked {
                 return Err(AuthError::Locked.into());
             }
-            user_id
+            services
+                .create_session(
+                    &user_id,
+                    body.device_id,
+                    body.initial_device_display_name.as_deref(),
+                    body.refresh_token,
+                )
+                .await?
         }
         _ => return Err(Error::unknown("Unsupported login type.")),
     };
 
-    let session = services
-        .create_session(
-            &user_id,
-            body.device_id.clone(),
-            body.initial_device_display_name.as_deref(),
-            body.refresh_token,
-        )
-        .await?;
     let mut resp =
         login::v3::Response::new(session.user_id, session.access_token, session.device_id);
     resp.refresh_token = session.refresh_token;

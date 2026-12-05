@@ -35,6 +35,14 @@ pub enum Error {
     #[error("account is deactivated")]
     AccountDeactivated,
 
+    /// The account is locked against password login.
+    #[error("account is locked")]
+    AccountLocked,
+
+    /// The password changed or was removed after verification.
+    #[error("password credential is no longer current")]
+    StalePasswordCredential,
+
     /// A uniqueness constraint was violated (user exists, alias taken, ...).
     #[error("already exists: {0}")]
     AlreadyExists(&'static str),

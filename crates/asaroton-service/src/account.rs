@@ -125,8 +125,21 @@ impl Services {
     /// Check a password for a user. Returns the user if it matches. A user ID whose localpart
     /// contains upper-case letters falls back to the lower-cased form, like Synapse.
     pub async fn check_password(&self, user_id: &UserId, password: &str) -> Result<Option<User>> {
+        let Some((user_id, _)) = self.verify_password_credential(user_id, password).await? else {
+            return Ok(None);
+        };
+        Ok(self.store.get_user(&user_id).await?)
+    }
+
+    /// Return the resolved account and the version read alongside the verified hash.
+    async fn verify_password_credential(
+        &self,
+        user_id: &UserId,
+        password: &str,
+    ) -> Result<Option<(OwnedUserId, i64)>> {
         let mut candidate = user_id.to_owned();
-        if self.store.get_password_hash(&candidate).await?.is_none()
+        let mut credential = self.store.get_password_credential(&candidate).await?;
+        if credential.is_none()
             && user_id.localpart().chars().any(char::is_uppercase)
             && let Ok(folded) = OwnedUserId::try_from(format!(
                 "@{}:{}",
@@ -135,11 +148,12 @@ impl Services {
             ))
         {
             candidate = folded;
+            credential = self.store.get_password_credential(&candidate).await?;
         }
-        let user_id = candidate.as_ref();
-        let Some(hash) = self.store.get_password_hash(user_id).await? else {
+        let Some((hash, version)) = credential else {
             return Ok(None);
         };
+        let user_id = candidate.as_ref();
         if let Some(wait) = self.password_failure_wait(user_id) {
             let mut limit = ruma::api::error::LimitExceededErrorData::new();
             limit.retry_after = Some(ruma::api::error::RetryAfter::Delay(wait));
@@ -169,10 +183,10 @@ impl Services {
         self.password_failures.remove(user_id);
         if let Some((old_hash, new_hash)) = rehashed {
             self.store
-                .upgrade_password_hash(user_id, &old_hash, &new_hash)
+                .upgrade_password_hash(user_id, &old_hash, &new_hash, version)
                 .await?;
         }
-        self.store.get_user(user_id).await.map_err(Into::into)
+        Ok(Some((candidate, version)))
     }
 
     /// What is left of an account's allowance of wrong passwords, refilled for the time since.
@@ -228,21 +242,62 @@ impl Services {
         initial_display_name: Option<&str>,
         refreshable: bool,
     ) -> Result<Session> {
+        self.issue_session(user_id, None, device_id, initial_display_name, refreshable)
+            .await
+    }
+
+    /// Sign in with a password that is still current when the session is issued.
+    pub async fn login_with_password(
+        &self,
+        user_id: &UserId,
+        password: &str,
+        device_id: Option<OwnedDeviceId>,
+        initial_display_name: Option<&str>,
+        refreshable: bool,
+    ) -> Result<Session> {
+        let Some((user_id, version)) = self.verify_password_credential(user_id, password).await?
+        else {
+            return Err(Error::forbidden("Invalid username or password."));
+        };
+        self.issue_session(
+            &user_id,
+            Some(version),
+            device_id,
+            initial_display_name,
+            refreshable,
+        )
+        .await
+    }
+
+    async fn issue_session(
+        &self,
+        user_id: &UserId,
+        password_version: Option<i64>,
+        device_id: Option<OwnedDeviceId>,
+        initial_display_name: Option<&str>,
+        refreshable: bool,
+    ) -> Result<Session> {
         let device_id = device_id.unwrap_or_else(generate_device_id);
         let access_token = generate_token("tsa");
         let refresh_token = refreshable.then(|| generate_token("tsr"));
         let expires_ts = refreshable.then(|| now_ts() + REFRESHABLE_TOKEN_LIFETIME_MS);
-        self.store
-            .create_device_session(NewDeviceSession {
-                user_id,
-                device_id: &device_id,
-                display_name: initial_display_name,
-                access_token: &access_token,
-                access_expires_ts: expires_ts,
-                refresh_token: refresh_token.as_deref(),
-            })
-            .await
-            .map_err(session_write_error)?;
+        let session = NewDeviceSession {
+            user_id,
+            device_id: &device_id,
+            display_name: initial_display_name,
+            access_token: &access_token,
+            access_expires_ts: expires_ts,
+            refresh_token: refresh_token.as_deref(),
+        };
+        match password_version {
+            Some(version) => {
+                self.store
+                    .create_device_session_for_password(session, version)
+                    .await
+            }
+            None => self.store.create_device_session(session).await,
+        }
+        .map_err(session_write_error)?;
         Ok(Session {
             user_id: user_id.to_owned(),
             device_id,
@@ -413,6 +468,10 @@ impl Services {
 
 fn session_write_error(error: asaroton_store::Error) -> Error {
     match error {
+        asaroton_store::Error::StalePasswordCredential => {
+            Error::forbidden("Invalid username or password.")
+        }
+        asaroton_store::Error::AccountLocked => asaroton_auth::AuthError::Locked.into(),
         asaroton_store::Error::AccountDeactivated => Error::matrix(
             ruma::api::error::ErrorKind::UserDeactivated,
             http::StatusCode::FORBIDDEN,

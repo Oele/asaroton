@@ -19,7 +19,7 @@ Usage: scripts/passwordlimittest.py [--keep]     (--keep leaves the work directo
 """
 import time
 
-from fedlab import check, run_lab
+from fedlab import check, query, run_lab
 
 
 def main():
@@ -29,6 +29,9 @@ def main():
 def run(hs, peers):
     alice, a = hs.register("alice")
     bob, _ = hs.register("bob")
+    # Synthetic Synapse-style bcrypt hash of the lab password, with a nonzero version.
+    legacy_hash = "$2b$04$vfqZv2Cfibxc1XQyXGX6yemSqwF0oT6g2JmJwhEp/8Rv1Pr2.MWI6"
+    query(f"UPDATE users SET password_hash = '{legacy_hash}', credential_version = 17 WHERE user_id = '{bob}'")
 
     def delete_devices(password):
         st, r = hs.req("POST", "/_matrix/client/v3/delete_devices", {"devices": ["NOSUCHDEVICE"]}, a)
@@ -50,8 +53,11 @@ def run(hs, peers):
     st, r = login(alice, "pwpwpwpw")
     check(st == 429 and r.get("errcode") == "M_LIMIT_EXCEEDED" and r.get("retry_after_ms", 0) > 0,
           f"so is /login for alice ({st} {r.get('errcode')} retry_after_ms={r.get('retry_after_ms')})")
-    st, r = login(bob, "pwpwpwpw")
-    check(st == 200, f"while bob logs in ({st})")
+    st, r = login(bob.replace("@bob:", "@BOB:", 1), "pwpwpwpw")
+    check(st == 200 and r.get("user_id") == bob and "access_token" in r,
+          f"while bob logs in with an imported password and case-folded identifier ({st})")
+    check(query(f"SELECT password_hash LIKE '$argon2id$%', credential_version FROM users WHERE user_id = '{bob}'")
+          == [["t", "17"]], "the bcrypt upgrade preserves the credential version used to issue the session")
 
     time.sleep(6.5)
     st, r = delete_devices("pwpwpwpw")

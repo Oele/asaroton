@@ -15,6 +15,15 @@ async fn profile(
         .await
 }
 
+async fn imported_credential_versions(pool: &PgPool) -> sqlx::Result<Vec<i64>> {
+    sqlx::query_scalar(
+        "SELECT credential_version FROM users
+         WHERE user_id IN ('@alice:test', '@bob:test', '@null:test') ORDER BY user_id",
+    )
+    .fetch_all(pool)
+    .await
+}
+
 #[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
 async fn import_profiles_and_replace_changed_fields(pool: PgPool) -> anyhow::Result<()> {
     sqlx::raw_sql(
@@ -62,6 +71,7 @@ async fn import_profiles_and_replace_changed_fields(pool: PgPool) -> anyhow::Res
     };
 
     importer.users().await?;
+    assert_eq!(imported_credential_versions(&pool).await?, [0, 0, 0]);
     // Compare in PostgreSQL so rounding during import cannot be hidden by decoding the test result.
     let matching: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM users u JOIN synapse.profiles p ON p.full_user_id = u.user_id
@@ -90,7 +100,8 @@ async fn import_profiles_and_replace_changed_fields(pool: PgPool) -> anyhow::Res
 
     sqlx::raw_sql(
         r#"UPDATE synapse.profiles SET fields = '{"m.tz":"UTC"}' WHERE full_user_id = '@alice:test';
-           UPDATE synapse.users SET deactivated = 1 WHERE name = '@bob:test';"#,
+           UPDATE synapse.users SET deactivated = 1 WHERE name = '@bob:test';
+           UPDATE synapse.users SET password_hash = 'changed' WHERE name = '@null:test';"#,
     )
     .execute(&pool)
     .await?;
@@ -101,6 +112,8 @@ async fn import_profiles_and_replace_changed_fields(pool: PgPool) -> anyhow::Res
     );
     assert_eq!(profile(&pool, "@bob:test").await?, (None, None, json!({})));
 
+    assert_eq!(imported_credential_versions(&pool).await?, [0, 1, 1]);
+
     // Synapse databases before schema delta 88 only have the two standard fields.
     sqlx::query("ALTER TABLE synapse.profiles DROP COLUMN fields")
         .execute(&pool)
@@ -110,6 +123,8 @@ async fn import_profiles_and_replace_changed_fields(pool: PgPool) -> anyhow::Res
         profile(&pool, "@alice:test").await?,
         (name, avatar, json!({}))
     );
+    // Re-importing the same credentials and account state preserves their versions.
+    assert_eq!(imported_credential_versions(&pool).await?, [0, 1, 1]);
     importer.src.close().await;
     Ok(())
 }

@@ -398,18 +398,20 @@ async fn deactivation_serializes_device_sessions_and_clears_all_credentials(pool
     );
     assert!(store.get_refresh_token("refresh2").await.unwrap().is_none());
 
+    let (_, initial_version) = store.get_password_credential(alice).await.unwrap().unwrap();
     store
         .set_password_hash(alice, Some("changed"))
         .await
         .unwrap();
     store
-        .upgrade_password_hash(alice, "initial", "stale")
+        .upgrade_password_hash(alice, "initial", "stale", initial_version)
         .await
         .unwrap();
     assert_eq!(
         store.get_password_hash(alice).await.unwrap().as_deref(),
         Some("changed")
     );
+    let (_, changed_version) = store.get_password_credential(alice).await.unwrap().unwrap();
     sqlx::query("UPDATE devices SET hidden=TRUE WHERE user_id=$1")
         .bind(alice.as_str())
         .execute(&pool)
@@ -462,10 +464,184 @@ async fn deactivation_serializes_device_sessions_and_clears_all_credentials(pool
         Err(Error::AccountDeactivated)
     ));
     store
-        .upgrade_password_hash(alice, "changed", "late rehash")
+        .upgrade_password_hash(alice, "changed", "late rehash", changed_version)
         .await
         .unwrap();
     assert!(store.get_password_hash(alice).await.unwrap().is_none());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn password_session_accepts_a_rehashed_credential_only_on_an_active_account(pool: PgPool) {
+    use asaroton_store::{Error, NewDeviceSession};
+
+    let store = PostgresStore::from_pool(pool);
+    create_refreshable_session(&store).await;
+    let alice = user_id!("@alice:example.org");
+    assert!(
+        store
+            .get_password_credential(alice)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    store
+        .set_password_hash(alice, Some("legacy"))
+        .await
+        .unwrap();
+    let (hash, version) = store.get_password_credential(alice).await.unwrap().unwrap();
+    assert_eq!(hash, "legacy");
+    store
+        .upgrade_password_hash(alice, &hash, "rehashed", version)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_password_credential(alice).await.unwrap(),
+        Some(("rehashed".into(), version))
+    );
+
+    let session = || NewDeviceSession {
+        user_id: alice,
+        device_id: device_id!("LAPTOP"),
+        display_name: Some("Laptop"),
+        access_token: "password-access",
+        access_expires_ts: None,
+        refresh_token: Some("password-refresh"),
+    };
+    store.set_locked(alice, true).await.unwrap();
+    assert!(matches!(
+        store
+            .create_device_session_for_password(session(), version)
+            .await,
+        Err(Error::AccountLocked)
+    ));
+    assert!(
+        store
+            .get_device(alice, device_id!("LAPTOP"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    store.set_locked(alice, false).await.unwrap();
+    store
+        .create_device_session_for_password(session(), version)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .get_access_token("password-access")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .get_refresh_token("password-refresh")
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    store.deactivate_account(alice).await.unwrap();
+    assert!(matches!(
+        store
+            .create_device_session_for_password(session(), version)
+            .await,
+        Err(Error::AccountDeactivated)
+    ));
+    assert!(
+        store
+            .get_password_credential(alice)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn password_session_observes_a_password_change_queued_before_issuance(pool: PgPool) {
+    use asaroton_store::{Error, NewDeviceSession};
+
+    let store = PostgresStore::from_pool(pool.clone());
+    create_refreshable_session(&store).await;
+    let alice = user_id!("@alice:example.org");
+    store.set_password_hash(alice, Some("first")).await.unwrap();
+    let (hash, version) = store.get_password_credential(alice).await.unwrap().unwrap();
+    assert_eq!(hash, "first");
+    let session = || NewDeviceSession {
+        user_id: alice,
+        device_id: device_id!("TABLET"),
+        display_name: Some("Tablet"),
+        access_token: "tablet-access",
+        access_expires_ts: None,
+        refresh_token: Some("tablet-refresh"),
+    };
+
+    // Let PostgreSQL queue both ordinary store calls before releasing the account.
+    let mut gate = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM users WHERE user_id = $1 FOR UPDATE")
+        .bind(alice.as_str())
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let mut change = store.set_password_hash(alice, Some("replacement"));
+    tokio::select! {
+        result = &mut change => panic!("password change completed before release: {result:?}"),
+        () = until(&pool, LOCK_WAITERS, 1) => {}
+    }
+    let mut issue = store.create_device_session_for_password(session(), version);
+    tokio::select! {
+        result = &mut issue => panic!("session issuance completed before release: {result:?}"),
+        () = until(&pool, LOCK_WAITERS, 2) => {}
+    }
+    gate.rollback().await.unwrap();
+    let (changed, issued) = tokio::join!(change, issue);
+    changed.unwrap();
+    assert!(matches!(issued, Err(Error::StalePasswordCredential)));
+    assert!(
+        store
+            .get_device(alice, device_id!("TABLET"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .get_access_token("tablet-access")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .get_refresh_token("tablet-refresh")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let (hash, current) = store.get_password_credential(alice).await.unwrap().unwrap();
+    assert_eq!(hash, "replacement");
+    assert_ne!(current, version);
+    store
+        .upgrade_password_hash(alice, &hash, "late rehash", version)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_password_credential(alice).await.unwrap(),
+        Some((hash, current))
+    );
+    store.set_locked(alice, true).await.unwrap();
+    assert!(matches!(
+        store
+            .create_device_session_for_password(session(), version)
+            .await,
+        Err(Error::StalePasswordCredential)
+    ));
+    store.set_locked(alice, false).await.unwrap();
+    store
+        .create_device_session_for_password(session(), current)
+        .await
+        .unwrap();
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -2325,22 +2501,20 @@ async fn refresh_rotation_queued_during_admin_deactivation_and_reactivation(pool
         .execute(&mut *gate)
         .await
         .unwrap();
-    const WAITERS: &str = "SELECT count(*) >= $1 FROM pg_stat_activity
-        WHERE datname=current_database() AND wait_event_type='Lock'";
     let mut deactivate = store.deactivate_account(alice);
     tokio::select! {
         r = &mut deactivate => panic!("deactivation finished before the account was released: {r:?}"),
-        () = until(&pool, WAITERS, 1) => {}
+        () = until(&pool, LOCK_WAITERS, 1) => {}
     }
     let mut reactivate = store.set_deactivated(alice, false);
     tokio::select! {
         r = &mut reactivate => panic!("reactivation finished before the account was released: {r:?}"),
-        () = until(&pool, WAITERS, 2) => {}
+        () = until(&pool, LOCK_WAITERS, 2) => {}
     }
     let mut refresh = store.rotate_refresh_token("refresh0", "access1", "refresh1", 60_000);
     tokio::select! {
         r = &mut refresh => panic!("rotation finished before the account was released: {r:?}"),
-        () = until(&pool, WAITERS, 3) => {}
+        () = until(&pool, LOCK_WAITERS, 3) => {}
     }
     gate.rollback().await.unwrap();
     let ((), (), result) = tokio::try_join!(deactivate, reactivate, refresh).unwrap();
@@ -2483,6 +2657,8 @@ async fn lock_against_writing(
 /// (builds and other suites beside the check, statements taking seconds) needed more than the
 /// five seconds these waits once had (tracker #106).
 const PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
+const LOCK_WAITERS: &str = "SELECT count(*) >= $1 FROM pg_stat_activity
+    WHERE datname=current_database() AND wait_event_type='Lock'";
 
 async fn until(pool: &PgPool, sql: &'static str, n: i64) {
     let deadline = std::time::Instant::now() + PATIENCE;
