@@ -605,24 +605,34 @@ def run_pair(scenario, hs1_config="", hs2_config="", *, hs1_peers=()):
     configuration. HS1 may also federate with the mock servers in `hs1_peers`."""
     if not os.path.exists(BINARY):
         raise SystemExit(f"{BINARY} missing: run cargo build first")
-    works = [tempfile.mkdtemp(prefix=f"fedlab-hs{n}-") for n in (1, 2)]
-    hs1 = Homeserver(works[0], [], server_name=None, database=f"{DATABASE}_hs1", extra_config=hs1_config)
-    hs2 = Homeserver(works[1], [hs1], server_name=None, database=f"{DATABASE}_hs2", extra_config=hs2_config)
-    hs1.peers = [hs2, *hs1_peers]
-    for hs in (hs1, hs2):
-        psql(f"CREATE DATABASE {hs.database}")
+    works = []
+    servers = []
+    created_databases = []
     try:
-        hs1.start()
-        hs2.start()
+        for n, config in enumerate((hs1_config, hs2_config), start=1):
+            work = tempfile.mkdtemp(prefix=f"fedlab-hs{n}-")
+            works.append(work)
+            hs = Homeserver(work, [], server_name=None, database=f"{DATABASE}_hs{n}", extra_config=config)
+            servers.append(hs)
+            psql(f"CREATE DATABASE {hs.database}")
+            created_databases.append(hs.database)
+        hs1, hs2 = servers
+        hs1.peers = [hs2, *hs1_peers]
+        hs2.peers = [hs1]
+        for hs in servers:
+            hs.start()
         scenario(hs1, hs2)
     finally:
-        for hs in (hs1, hs2):
+        for hs in servers:
             hs.stop()
         if KEEP or failures:
-            print(f"kept: {' '.join(works)} and databases {hs1.database} {hs2.database}")
+            if works:
+                print("kept:", *works)
+            if created_databases:
+                print("kept databases:", *created_databases)
         else:
-            for hs in (hs1, hs2):
-                drop_database(hs.database)
+            for database in created_databases:
+                drop_database(database)
             for work in works:
                 shutil.rmtree(work, ignore_errors=True)
     print("\nFAILED" if failures else "\nall passed")
