@@ -1,7 +1,7 @@
 use ruma::{UserId, user_id};
-use sqlx::{Connection, MySqlConnection};
+use sqlx::{Connection, Executor, MySqlConnection, MySqlPool};
 
-use crate::mysql::{MySqlStore, tests::read_only_store};
+use crate::mysql::{MIGRATOR, MySqlStore, migrations::CREATE_HISTORY, tests::read_only_store};
 use crate::{ExternalIdentityStore, NewUser, Result};
 
 const ISSUER: &str = "https://id.example.test/";
@@ -43,6 +43,47 @@ async fn accounts(db: &MySqlStore) -> Result<()> {
         })
         .await?;
     }
+    Ok(())
+}
+
+// Model a process stopping after the v30 table DDL committed. The v30
+// trigger and all later migrations must still be absent when the store opens.
+async fn interrupted_trigger_upgrade(conn: &mut MySqlConnection) -> Result<()> {
+    conn.execute(CREATE_HISTORY).await?;
+    for migration in MIGRATOR.iter().take_while(|m| m.version <= 30) {
+        let complete = migration.version < 30;
+        sqlx::query(
+            "INSERT INTO asaroton_mysql_migrations (version,checksum,description,success)
+             VALUES (?,?,?,?)",
+        )
+        .bind(migration.version)
+        .bind(migration.checksum.as_ref())
+        .bind(migration.description.as_ref())
+        .bind(complete)
+        .execute(&mut *conn)
+        .await?;
+        let mut statements = migration.sql.as_str().split("\n-- standalone trigger\n");
+        conn.execute(statements.next().unwrap()).await?;
+        if complete {
+            for trigger in statements {
+                conn.execute(trigger.trim().trim_end_matches(';')).await?;
+            }
+        }
+    }
+    let (tables, triggers): (i64, i64) = sqlx::query_as(
+        "SELECT
+           (SELECT COUNT(*) FROM information_schema.tables
+            WHERE table_schema=DATABASE() AND table_name='external_oidc_identities'),
+           (SELECT COUNT(*) FROM information_schema.triggers
+            WHERE trigger_schema=DATABASE() AND trigger_name='external_oidc_deactivation')",
+    )
+    .fetch_one(conn)
+    .await?;
+    assert_eq!(
+        (tables, triggers),
+        (1, 0),
+        "v30 must stop after creating the table"
+    );
     Ok(())
 }
 
@@ -234,16 +275,10 @@ async fn external_identities_survive_reopen() -> Result<()> {
                 (name.as_str(), tables),
                 ("asaroton_external_identities_test", 0)
             );
-            let db = MySqlStore::connect(&url, 2).await?;
+            interrupted_trigger_upgrade(&mut conn).await?;
+            let db = MySqlStore::with_pool(MySqlPool::connect(&url).await?);
             accounts(&db).await?;
             db.close().await;
-            // Resume the schema from the boundary between the table and trigger DDL.
-            sqlx::query("UPDATE asaroton_mysql_migrations SET success=FALSE WHERE version=30")
-                .execute(&mut conn)
-                .await?;
-            sqlx::raw_sql("DROP TRIGGER external_oidc_deactivation")
-                .execute(&mut conn)
-                .await?;
             let (db, peer) =
                 tokio::try_join!(MySqlStore::connect(&url, 2), MySqlStore::connect(&url, 2))?;
             competing(&db, &peer).await?;
