@@ -126,16 +126,17 @@ async fn credentials(db: &MySqlStore) {
         .execute(&db.pool)
         .await
         .unwrap();
-        let mut tx = db.pool.begin().await.unwrap();
-        let stream = super::streams::advance(&mut tx, crate::SyncStream::ToDevice)
+        let stream = db
+            .add_to_device_message(
+                user,
+                device_id!("same"),
+                user_id!("@sender:test"),
+                "org.example.message",
+                &json!({}),
+            )
             .await
             .unwrap();
         assert_eq!(stream, pos);
-        sqlx::query("INSERT INTO to_device_messages (stream_id,device_pk,sender,event_type,content,created_ts)
-           SELECT ?,d.id,'@sender:test','org.example.message','{}',1 FROM devices d
-           JOIN users u ON u.id=d.user_pk WHERE u.user_id=? AND d.device_id='same'")
-            .bind(stream).bind(user.as_str().as_bytes()).execute(&mut *tx).await.unwrap();
-        tx.commit().await.unwrap();
     }
     // A failure at the final device deletion must also undo credential and address revocation.
     sqlx::raw_sql("CREATE TRIGGER fail_lifecycle_delete BEFORE DELETE ON devices FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture failure'")
@@ -245,6 +246,29 @@ async fn check(db: &MySqlStore) {
     assert_eq!(ts, 101);
     assert_eq!(counts(db, retired).await, (0, 0, 0, 0, 0));
     assert_eq!(counts(db, &lower).await, (1, 1, 1, 1, 1));
+    let inbox: &dyn crate::E2eeStore = db;
+    let end = db.stream_positions().await.unwrap().to_device;
+    assert_eq!(end, 2);
+    assert_eq!(
+        inbox
+            .to_device_messages(&lower, device_id!("same"), 0, end, 2)
+            .await
+            .unwrap(),
+        [crate::ToDeviceMessage {
+            stream_id: 2,
+            sender: user_id!("@sender:test").to_owned(),
+            event_type: "org.example.message".into(),
+            content: json!({}),
+        }]
+    );
+    assert_eq!(
+        inbox
+            .to_device_messages(retired, device_id!("same"), 0, end, 2)
+            .await
+            .unwrap(),
+        Vec::<crate::ToDeviceMessage>::new()
+    );
+
     assert!(db.get_access_token("retired-A").await.unwrap().is_none());
     assert!(db.get_refresh_token("retired-R").await.unwrap().is_none());
     assert_eq!(

@@ -58,6 +58,14 @@ const TABLE_VERSIONS: &[(&str, i64)] = &[
     ("profile_updates", 18),
     ("erased_users", 18),
     ("to_device_messages", 18),
+    ("device_keys", 19),
+    ("cross_signing_keys", 19),
+    ("key_signatures", 19),
+    ("device_list_changes", 20),
+    ("device_list_reservations", 20),
+    ("federation_received_to_device", 21),
+    ("dehydrated_devices", 22),
+    ("pushers", 22),
 ];
 
 pub(super) const CREATE_HISTORY: &str = "CREATE TABLE IF NOT EXISTS asaroton_mysql_migrations (
