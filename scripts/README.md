@@ -101,6 +101,7 @@ starts a temporary server and exercises room creation.
 | `scripts/registrationemailtest.py` | Browser and classic signup with verified email, exact mailbox delivery, invitations and terms, and classic-only email sign-in and removal |
 | `scripts/oauthregistrationtest.py` | Browser and Matrix signup with open and closed registration, one-use invitations, acceptance of versioned terms, and the minimum length for new passwords |
 | `scripts/oauthgranttest.py` | Compare the Matrix capabilities of classic and OAuth sessions for one administrator. Check explicit consent through the authorization code and device flows, token refresh and withdrawal of client trust |
+| [`scripts/oauthsdktest.py`](#oauth-sdk-lab) | Sign in to Asaroton with the Matrix Rust SDK and an OAuth device client, then refresh and end both sessions |
 | `scripts/oauthexternaltest.py` | Sign in through a linked test provider, verify the Matrix user and device, and disconnect the identity after the last provider is removed |
 | `scripts/oauthemailtest.py` | OAuth email verification, sign-in and password recovery through the browser forms, with directory mail and a local test account |
 | `scripts/emailtest.py` | Email addresses on accounts (`[email]`): a mailed code (into a directory in the lab), idempotent by `send_attempt`, wrong codes refused and running out, the link in the mail, add with password, one account per address, delete, freed by deactivation |
@@ -152,6 +153,26 @@ starts a temporary server and exercises room creation.
 | `scripts/quarantinetest.py` | Quarantined media is served nowhere, cached thumbnails included. |
 | `scripts/forgettest.py` | `/forget` is refused while an invite or knock is pending and works once rejected or withdrawn. |
 | `scripts/appservicedevicetest.py` | An application service registers a user, creates devices for it (201), acts as one, and deletes them without UIA (v1.17, MSC4190/MSC4326); a normal user still needs UIA. |
+
+### OAuth SDK lab
+
+The lab starts Asaroton on loopback HTTPS and creates an ordinary account in a disposable
+PostgreSQL database. The Matrix Rust SDK completes browser consent, checks the account,
+refreshes the session and logs out. The OAuth device client completes the device grant,
+refreshes its session and revokes it.
+
+Use the local lab prerequisites above, a direct loopback PostgreSQL URL, and `openssl` on
+your path. In a separate
+Lithostroton checkout at the revision pinned in Asaroton's root `Cargo.toml`, build the
+checker with `cargo build --locked -p lithostroton-sdk-check`. From the Asaroton root, run
+
+```sh
+LITHOSTROTON_SDK_CHECK=/path/to/lithostroton/target/debug/lithostroton-sdk-check scripts/oauthsdktest.py
+```
+
+Set `ASAROTON_BIN` if your homeserver build is outside `target/debug/asaroton`. The clients
+trust the lab's temporary certificate authority for this run. The lab stops the server
+and removes its database when the checker exits.
 
 ## Tools
 

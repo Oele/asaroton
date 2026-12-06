@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Run Lithostroton's Matrix SDK and OAuth device-grant checks on a disposable HTTPS homeserver.
+
+Set LITHOSTROTON_SDK_CHECK to the executable from the pinned Lithostroton checkout.
+Run scripts/oauthsdktest.py with OpenSSL and the usual scripts/fedlab.py prerequisites.
+"""
+import json
+import os
+from pathlib import Path
+import secrets
+import ssl
+import subprocess
+import sys
+import tempfile
+from urllib.parse import parse_qs, urlsplit
+
+import fedlab
+
+
+def issue_certificate(work):
+    """Issue a client-listener certificate for 127.0.0.1 from a CA private to this run."""
+    ca, cert, key = work / "ca.pem", work / "server.pem", work / "server.key"
+    key_args = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes"]
+
+    def openssl(*args):
+        try:
+            subprocess.run(["openssl", *args], cwd=work, check=True, capture_output=True, text=True, timeout=15)
+        except FileNotFoundError:
+            raise SystemExit("Install openssl to generate the lab TLS certificate.") from None
+        except subprocess.CalledProcessError as e:
+            raise SystemExit(f"openssl {args[0]} failed: {e.stderr.strip()}") from None
+
+    openssl("req", "-x509", *key_args, "-days", "2", "-subj", "/CN=Disposable SDK lab CA",
+            "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-addext", "subjectKeyIdentifier=hash",
+            "-keyout", "ca.key", "-out", ca)
+    openssl("req", "-new", *key_args, "-subj", "/CN=127.0.0.1", "-keyout", key, "-out", "server.csr")
+    extensions = work / "server.ext"
+    extensions.write_text("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+                          "extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n"
+                          "authorityKeyIdentifier=keyid,issuer\n")
+    openssl("x509", "-req", "-in", "server.csr", "-CA", ca, "-CAkey", "ca.key", "-CAcreateserial",
+            "-days", "2", "-sha256", "-extfile", extensions, "-out", cert)
+    return ca, cert, key
+
+
+def check_sdk(hs, sdk, ca):
+    status, metadata = hs.req("GET", "/_matrix/client/v1/auth_metadata")
+    if status != 200 or not isinstance(metadata, dict) or metadata.get("issuer") != hs.url + "/_lithostroton/":
+        raise SystemExit(f"Expected the lab's loopback HTTPS issuer in auth_metadata (HTTP {status}).")
+    for field in ("registration_endpoint", "authorization_endpoint", "token_endpoint",
+                  "device_authorization_endpoint", "revocation_endpoint"):
+        endpoint = metadata.get(field)
+        if not isinstance(endpoint, str) or not endpoint.startswith(hs.url + "/"):
+            raise SystemExit(f"The lab did not advertise a loopback HTTPS {field}.")
+
+    username, password = "sdkcheck", secrets.token_urlsafe(24)
+    status, account = hs.req("POST", "/_matrix/client/v3/register", {
+        "username": username, "password": password, "auth": {"type": "m.login.dummy"}, "inhibit_login": True,
+    })
+    if status != 200 or account.get("user_id") != f"@{username}:{hs.name}":
+        raise SystemExit(f"Disposable account registration failed (HTTP {status}).")
+
+    env = dict(os.environ, SSL_CERT_FILE=str(ca), RUST_LOG="warn")
+    env.pop("SSL_CERT_DIR", None)
+    try:
+        result = subprocess.run([sdk, "--homeserver", hs.url, "--user", username, "--password", password],
+                                env=env, timeout=180)
+    except subprocess.TimeoutExpired:
+        raise SystemExit("SDK smoke test exceeded 180 seconds.") from None
+    if result.returncode:
+        raise SystemExit(f"SDK smoke test exited with status {result.returncode}.")
+
+
+def main():
+    sdk_path = os.environ.get("LITHOSTROTON_SDK_CHECK")
+    if not sdk_path:
+        raise SystemExit("Set LITHOSTROTON_SDK_CHECK to the pinned lithostroton-sdk-check executable.")
+    sdk = Path(sdk_path).expanduser().resolve()
+    for binary in (sdk, Path(fedlab.BINARY)):
+        if not binary.is_file() or not os.access(binary, os.X_OK):
+            raise SystemExit(f"Missing or non-executable lab binary: {binary}")
+
+    db = urlsplit(fedlab.ADMIN_DB)
+    overrides = {"host", "hostaddr", "service", "dbname"}.intersection(parse_qs(db.query, keep_blank_values=True))
+    if db.scheme not in {"postgres", "postgresql"} or db.hostname not in {"localhost", "127.0.0.1", "::1"} or overrides:
+        raise SystemExit("Use a loopback PostgreSQL DATABASE_URL for this lab.")
+    for key in ("PGHOSTADDR", "PGSERVICE"):
+        os.environ.pop(key, None)
+    os.environ["NO_PROXY"] = os.environ["no_proxy"] = "*"
+
+    with tempfile.TemporaryDirectory(prefix="asaroton-sdk-") as directory:
+        ca, cert, key = issue_certificate(Path(directory))
+        hs = fedlab.Homeserver(
+            directory, [], federation_extra="disabled = true",
+            extra_config="[oauth]\nenabled = true\ndevice_authorization = true",
+            client_listener=f"tls_cert = {json.dumps(str(cert))}\ntls_key = {json.dumps(str(key))}",
+            tls_context=ssl.create_default_context(cafile=str(ca)),
+        )
+        # On TLS the homeserver derives its public URL from its Matrix server name.
+        hs.name = urlsplit(hs.url).netloc
+        fedlab.psql(f"CREATE DATABASE {hs.database}")
+        try:
+            hs.start()
+            check_sdk(hs, sdk, ca)
+        finally:
+            try:
+                hs.stop()
+            finally:
+                if not fedlab.drop_database(hs.database) and sys.exc_info()[0] is None:
+                    raise SystemExit(f"Could not remove the disposable database {hs.database}.")
+
+
+if __name__ == "__main__":
+    main()

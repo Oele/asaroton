@@ -357,7 +357,8 @@ class Homeserver:
     such as `[rtc.livekit]`). `client_listener` is added to the `[listeners.client]` table:
     with `tls_cert` or `acme` in it, the server is reached over https."""
 
-    def __init__(self, work, peers, federation_extra="", server_name=SERVER_NAME, database=DATABASE, extra_config="", client_listener=""):
+    def __init__(self, work, peers, federation_extra="", server_name=SERVER_NAME, database=DATABASE,
+                 extra_config="", client_listener="", *, tls_context=UNCHECKED_TLS):
         self.work = work
         # Lines for the [federation] section that every start of this lab gets, unless a
         # start names its own.
@@ -367,6 +368,7 @@ class Homeserver:
         # systemd's socket activation hands its sockets (fd 3, LISTEN_FDS, LISTEN_PID).
         self.client_socket = None
         self.client_listener = client_listener
+        self.tls_context = tls_context
         tls = "tls_cert" in client_listener or "acme" in client_listener
         self.url = f"{'https' if tls else 'http'}://127.0.0.1:{self.client_port}"
         self.fed = f"http://127.0.0.1:{self.fed_port}"
@@ -382,12 +384,11 @@ class Homeserver:
         if federation_extra is None:
             federation_extra = self.federation_extra
         names = ", ".join(f'"{p.name}"' for p in self.peers)
-        base, _, _ = ADMIN_DB.rpartition("/")
         config = os.path.join(self.work, "asaroton.toml")
         with open(config, "w") as f:
             f.write(
                 f"""server_name = "{self.name}"
-database_url = "{base}/{self.database}"
+database_url = {json.dumps(database_url(self.database))}
 data_dir = "{self.work}/data"
 [listeners.client]
 bind = "127.0.0.1:{self.client_port}"
@@ -396,7 +397,7 @@ bind = "127.0.0.1:{self.client_port}"
 bind = "127.0.0.1:{self.fed_port}"
 [federation]
 insecure_http_servers = [{names}]
-trusted_key_servers = ["{self.peers[0].name}"]
+trusted_key_servers = {json.dumps([p.name for p in self.peers[:1]])}
 {federation_extra}
 [registration]
 {registration}
@@ -439,7 +440,7 @@ filter = "info,asaroton=debug,ruma_state_res=warn"
 
     def up(self):
         try:
-            urllib.request.urlopen(self.url + "/_matrix/client/versions", timeout=2, context=UNCHECKED_TLS).read()
+            urllib.request.urlopen(self.url + "/_matrix/client/versions", timeout=2, context=self.tls_context).read()
             return True
         except Exception:
             return False
@@ -451,6 +452,7 @@ filter = "info,asaroton=debug,ruma_state_res=warn"
                 self.proc.wait(10)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
+                self.proc.wait()
             self.proc = None
 
     def log_lines(self, needle):
@@ -466,7 +468,7 @@ filter = "info,asaroton=debug,ruma_state_res=warn"
         if token:
             r.add_header("Authorization", "Bearer " + token)
         try:
-            with urllib.request.urlopen(r, timeout=30, context=UNCHECKED_TLS) as resp:
+            with urllib.request.urlopen(r, timeout=30, context=self.tls_context) as resp:
                 return resp.status, json.loads(resp.read() or b"{}")
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read() or b"{}")
@@ -492,6 +494,15 @@ filter = "info,asaroton=debug,ruma_state_res=warn"
         return time.time()
 
 
+def database_url(name):
+    """Keep the test role's connection options and open the disposable database."""
+    parsed = urllib.parse.urlsplit(ADMIN_DB)
+    options = [opt for opt in parsed.query.split("&")
+               if opt and urllib.parse.unquote(opt.partition("=")[0]) != "dbname"]
+    url = f"{parsed.scheme}://{parsed.netloc}/{urllib.parse.quote(name, safe='')}"
+    return url + "?" + "&".join(options) if options else url
+
+
 def psql(statement):
     subprocess.run(["psql", "-q", ADMIN_DB, "-c", statement], check=True, stdout=subprocess.DEVNULL)
 
@@ -501,20 +512,21 @@ def drop_database(name):
     refused ("permission denied to terminate process") when an autovacuum worker happens to be
     in the database, as it runs under no role of ours; a plain DROP makes autovacuum leave and
     waits a few seconds for it. A database that still cannot be dropped only warns: the test's
-    verdict stands, and nightly/lab-nightly.sh drops what dead lab runs left behind."""
+    verdict stands, and nightly/lab-nightly.sh drops what dead lab runs left behind. Returns
+    whether the database was dropped."""
     for attempt in range(4):
         force = " WITH (FORCE)" if attempt == 0 else ""
         done = subprocess.run(["psql", "-q", ADMIN_DB, "-c", f"DROP DATABASE IF EXISTS {name}{force}"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         if done.returncode == 0:
-            return
+            return True
         time.sleep(1)
     print(f"warning: could not drop database {name}: {done.stderr.strip()}", file=sys.stderr)
+    return False
 
 
 def query(statement):
     """Rows of a query on the homeserver's database, each a list of column texts."""
-    base, _, _ = ADMIN_DB.rpartition("/")
-    out = subprocess.run(["psql", "-q", "-At", "-F", "\t", f"{base}/{DATABASE}", "-c", statement], check=True, capture_output=True, text=True).stdout
+    out = subprocess.run(["psql", "-q", "-At", "-F", "\t", database_url(DATABASE), "-c", statement], check=True, capture_output=True, text=True).stdout
     return [line.split("\t") for line in out.splitlines()]
 
 
