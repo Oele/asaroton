@@ -61,9 +61,8 @@ installed and retains the replaced binary as `.replaced` if a migration was pend
 either list is unavailable. This includes candidates predating `migration-versions`
 and custom `SCHEMA_CMD` settings that return only a numeric version. Check the service's
 health and migration history before another deployment can overwrite `.replaced`.
-Manual rollback selects
-`.previous`, which can refer to an earlier release after such a failure, and leaves the
-database at the newer schema.
+Manual rollback selects `.previous`, which can refer to an earlier release after such
+a failure, and leaves the database at its current schema.
 
 In the 31-to-38 rehearsal, SQLx stopped the schema-31 binary at startup because the
 database contained migrations absent from that binary. The schema-38 binary reopened
