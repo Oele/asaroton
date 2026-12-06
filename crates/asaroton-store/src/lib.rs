@@ -10,6 +10,8 @@ mod error;
 #[cfg(feature = "mysql")]
 pub mod mysql;
 pub mod postgres;
+#[cfg(any(feature = "sqlite", feature = "mysql"))]
+mod room_receipts;
 mod room_rows;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;

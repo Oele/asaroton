@@ -1,11 +1,11 @@
 //! Room and history removal share one writer transaction with their dependent rows.
 
 use super::SqliteStore;
+use crate::room_receipts::{receipt_targets, remove_receipts};
 use crate::{Result, StreamOrdering};
 use ruma::RoomId;
 use serde_json::Value;
 use sqlx::{SqliteConnection, types::Json};
-use std::collections::HashSet;
 
 impl SqliteStore {
     pub(super) async fn purge_room_events(
@@ -157,44 +157,4 @@ async fn prune_queued_receipts(
         }
     }
     Ok(())
-}
-
-fn receipt_targets(receipts: &Value) -> Vec<&str> {
-    let mut ids = Vec::new();
-    if let Some(types) = receipts.as_object() {
-        for users in types.values().filter_map(Value::as_object) {
-            for receipt in users.values() {
-                ids.extend(receipt.pointer("/data/thread_id").and_then(Value::as_str));
-                if let Some(targets) = receipt.get("event_ids").and_then(Value::as_array) {
-                    ids.extend(targets.iter().filter_map(Value::as_str));
-                }
-            }
-        }
-    }
-    ids
-}
-
-fn remove_receipts(receipts: &mut Value, deleted: &HashSet<String>) {
-    if let Some(types) = receipts.as_object_mut() {
-        types.retain(|_, users| {
-            let Some(users) = users.as_object_mut() else {
-                return true;
-            };
-            users.retain(|_, receipt| {
-                if receipt
-                    .pointer("/data/thread_id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| deleted.contains(id))
-                {
-                    return false;
-                }
-                let Some(ids) = receipt.get_mut("event_ids").and_then(Value::as_array_mut) else {
-                    return true;
-                };
-                ids.retain(|v| !v.as_str().is_some_and(|id| deleted.contains(id)));
-                !ids.is_empty()
-            });
-            !users.is_empty()
-        });
-    }
 }

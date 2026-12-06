@@ -3,12 +3,7 @@ use sqlx::MySqlConnection;
 
 use crate::{Error, Membership, Result, mysql::MySqlStore, room_rows::MembershipRow};
 
-const MEMBERSHIPS: &str =
-    "SELECT CONVERT(r.room_id USING utf8mb4) AS room_id, CONVERT(m.user_id USING utf8mb4) AS user_id,
-        m.membership, CONVERT(e.event_id USING utf8mb4) AS event_id, CONVERT(m.sender USING utf8mb4) AS sender,
-        m.display_name, m.avatar_url, m.stream_ordering, m.forgotten
-     FROM room_memberships m JOIN rooms r ON r.id = m.room_pk
-     JOIN events e ON e.id = m.event_pk AND e.room_pk = m.room_pk";
+use crate::mysql::memberships::MEMBERSHIPS;
 
 pub(super) async fn remove(conn: &mut MySqlConnection, room: i64, user: &str) -> Result<()> {
     sqlx::query("DELETE FROM room_memberships WHERE room_pk = ? AND user_hash = UNHEX(SHA2(?,256)) AND user_id = ?")

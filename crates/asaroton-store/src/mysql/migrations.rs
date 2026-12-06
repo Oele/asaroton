@@ -42,6 +42,7 @@ const TABLE_VERSIONS: &[(&str, i64)] = &[
     ("invite_state", 9),
     ("receipts", 10),
     ("event_backfill_position", 11),
+    ("event_txn_ids", 12),
 ];
 
 pub(super) const CREATE_HISTORY: &str = "CREATE TABLE IF NOT EXISTS asaroton_mysql_migrations (

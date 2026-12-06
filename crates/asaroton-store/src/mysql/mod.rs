@@ -9,11 +9,16 @@ use crate::{Error, Result};
 
 mod account_data;
 mod accounts;
+mod event_reads;
 mod events;
 mod federation;
+mod memberships;
 mod migrations;
 mod one_time_keys;
 mod receipts;
+mod room_directory;
+mod room_purge;
+mod room_store;
 mod rooms;
 mod session_refresh;
 mod sessions;
@@ -24,6 +29,7 @@ mod streams;
 mod tests;
 #[cfg(test)]
 mod timeline_tests;
+mod transactions;
 
 pub use migrations::MIGRATOR;
 
