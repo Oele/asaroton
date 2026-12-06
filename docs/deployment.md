@@ -170,7 +170,8 @@ certificate (see "Without a reverse proxy" below) or terminate TLS in a reverse 
 of it. The client listener is plain HTTP by default and is normally proxied with TLS as well.
 
 After a successful outgoing room join, the INFO message `joined a room on another server`
-names the successful server in `via`. `via_attempts` counts all candidates tried, and
+names the successful server in `via`. Asaroton tries each remote server once, in the
+order it first appears in the candidate list. `via_attempts` counts the candidates tried, and
 `total_ms` measures elapsed time from the first attempt through completion. The
 `send_join_ms`, `check_ms` and `store_ms` fields measure the successful attempt's
 `send_join` exchange, verification and storage, respectively.

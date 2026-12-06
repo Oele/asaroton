@@ -71,16 +71,17 @@ impl Federation {
         reason: Option<&str>,
     ) -> Result<()> {
         let services = &self.services;
-        let mut candidates: Vec<OwnedServerName> = via
+        let mut seen = HashSet::new();
+        let mut candidates: Vec<&ServerName> = via
             .iter()
-            .filter(|s| **s != services.config.server_name)
-            .cloned()
+            .map(AsRef::as_ref)
+            .filter(|server| *server != services.config.server_name && seen.insert(*server))
             .collect();
         if candidates.is_empty()
             && let Some(server) = room_id.server_name()
             && server != services.config.server_name
         {
-            candidates.push(server.to_owned());
+            candidates.push(server);
         }
         if candidates.is_empty() {
             return Err(Error::Rejected("no servers to join through".into()));
@@ -88,7 +89,7 @@ impl Federation {
 
         let started = Instant::now();
         let mut last_err = Error::Rejected("join failed".into());
-        for (index, server) in candidates.iter().enumerate() {
+        for (index, server) in candidates.into_iter().enumerate() {
             match self
                 .try_join_via(server, user_id, room_id, reason, started, index + 1)
                 .await

@@ -13,7 +13,7 @@ and pages back:
   * and Carol's join and the rename, now part of his history too.
 
 The joining server also reports the counts and durations of the join as JSON integers. In a
-second room the first candidate is not a member, so the join's total must include its delay.
+second room the first candidate is named twice. It is queried once and its delay counts in the total.
 
 Needs what scripts/fedlab.py needs. Takes about fifteen seconds.
 
@@ -84,10 +84,10 @@ def run(hs1, hs2, nonresident):
         handler.answer(404, {"errcode": "M_NOT_FOUND", "error": "Unknown room"})
 
     nonresident.routes.append((re.compile(r"/_matrix/federation/v1/make_join/([^/]+)/"), unknown_room))
-    via = urllib.parse.urlencode([("via", nonresident.name), ("via", hs2.name)])
+    via = urllib.parse.urlencode([("via", nonresident.name), ("via", nonresident.name), ("via", hs2.name)])
     st, r = hs1.req("POST", f"/_matrix/client/v3/join/{q(second_room)}?{via}", {}, b)
     assert st == 200, r
-    assert queried == [second_room], queried
+    check(queried == [second_room], f"the repeated via server receives one make_join for this room ({len(queried)} received)")
     retry, = joined_via(hs1, second_room, hs2.name)
     check(type(retry.get("via_attempts")) is int and retry["via_attempts"] == 2,
           f"the first server did not know the room and the join took two attempts ({retry})")
