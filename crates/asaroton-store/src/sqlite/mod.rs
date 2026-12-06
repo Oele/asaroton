@@ -7,6 +7,7 @@ mod event_reads;
 mod events;
 mod federation;
 mod keys;
+mod media;
 mod receipts;
 mod relations;
 mod room_directory;

@@ -1,0 +1,194 @@
+//! Media repository metadata. The media service owns the files.
+use async_trait::async_trait;
+use ruma::{OwnedServerName, OwnedUserId, ServerName};
+use sqlx::{Row, sqlite::SqliteRow};
+
+use super::SqliteStore;
+use crate::{Error, MediaInfo, MediaStore, Result, ThumbnailInfo, Ts};
+
+const LEGACY_FROZEN_SINCE: &str = "media_legacy_frozen_since";
+
+fn media_from_row(row: SqliteRow) -> Result<MediaInfo> {
+    let corrupt = |e: ruma::IdParseError| Error::Corrupt(e.to_string());
+    Ok(MediaInfo {
+        server_name: OwnedServerName::try_from(row.try_get::<String, _>("server_name")?)
+            .map_err(corrupt)?,
+        media_id: row.try_get("media_id")?,
+        user_id: row
+            .try_get::<Option<String>, _>("user_id")?
+            .map(OwnedUserId::try_from)
+            .transpose()
+            .map_err(corrupt)?,
+        content_type: row.try_get("content_type")?,
+        size: row.try_get("size")?,
+        upload_name: row.try_get("upload_name")?,
+        sha256: row.try_get("sha256")?,
+        created_ts: row.try_get("created_ts")?,
+        uploaded_ts: row.try_get("uploaded_ts")?,
+        quarantined: row.try_get("quarantined")?,
+    })
+}
+
+#[async_trait]
+impl MediaStore for SqliteStore {
+    async fn create_media(&self, info: &MediaInfo) -> Result<()> {
+        let written = sqlx::query(
+            "INSERT INTO media (server_name, media_id, user_id, content_type, size, upload_name,
+                                sha256, created_ts, uploaded_ts, quarantined)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (server_name, media_id) DO NOTHING",
+        )
+        .bind(info.server_name.as_str())
+        .bind(&info.media_id)
+        .bind(info.user_id.as_ref().map(|user| user.as_str()))
+        .bind(&info.content_type)
+        .bind(info.size)
+        .bind(&info.upload_name)
+        .bind(&info.sha256)
+        .bind(info.created_ts)
+        .bind(info.uploaded_ts)
+        .bind(info.quarantined)
+        .execute(&self.pool)
+        .await?;
+        if written.rows_affected() == 0 {
+            return Err(Error::AlreadyExists("media"));
+        }
+        Ok(())
+    }
+
+    async fn complete_media_upload(&self, info: &MediaInfo) -> Result<()> {
+        sqlx::query(
+            "UPDATE media SET content_type = ?, size = ?, upload_name = ?, sha256 = ?, uploaded_ts = ?
+             WHERE server_name = ? AND media_id = ?",
+        )
+        .bind(&info.content_type)
+        .bind(info.size)
+        .bind(&info.upload_name)
+        .bind(&info.sha256)
+        .bind(info.uploaded_ts)
+        .bind(info.server_name.as_str())
+        .bind(&info.media_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_media(&self, server: &ServerName, media_id: &str) -> Result<Option<MediaInfo>> {
+        sqlx::query("SELECT * FROM media WHERE server_name = ? AND media_id = ?")
+            .bind(server.as_str())
+            .bind(media_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .map(media_from_row)
+            .transpose()
+    }
+
+    async fn add_thumbnail(
+        &self,
+        server: &ServerName,
+        media_id: &str,
+        thumb: &ThumbnailInfo,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO media_thumbnails (server_name, media_id, width, height, method, content_type, size)
+             VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (server_name, media_id, width, height, method) DO NOTHING",
+        )
+        .bind(server.as_str())
+        .bind(media_id)
+        .bind(i32::try_from(thumb.width).unwrap_or(i32::MAX))
+        .bind(i32::try_from(thumb.height).unwrap_or(i32::MAX))
+        .bind(&thumb.method)
+        .bind(&thumb.content_type)
+        .bind(thumb.size)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn thumbnails(&self, server: &ServerName, media_id: &str) -> Result<Vec<ThumbnailInfo>> {
+        let rows = sqlx::query(
+            "SELECT width, height, method, content_type, size FROM media_thumbnails
+             WHERE server_name = ? AND media_id = ? ORDER BY width, height, method",
+        )
+        .bind(server.as_str())
+        .bind(media_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(ThumbnailInfo {
+                    width: u32::try_from(row.try_get::<i32, _>("width")?).unwrap_or(0),
+                    height: u32::try_from(row.try_get::<i32, _>("height")?).unwrap_or(0),
+                    method: row.try_get("method")?,
+                    content_type: row.try_get("content_type")?,
+                    size: row.try_get("size")?,
+                })
+            })
+            .collect()
+    }
+
+    async fn remote_media_bytes(&self, local: &ServerName) -> Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT COALESCE(SUM(size), 0) FROM (
+                 SELECT size FROM media WHERE server_name <> ?1 AND NOT quarantined
+                 UNION ALL
+                 SELECT t.size FROM media_thumbnails t JOIN media m USING (server_name, media_id)
+                 WHERE t.server_name <> ?1 AND NOT m.quarantined
+             )",
+        )
+        .bind(local.as_str())
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    async fn oldest_remote_media(
+        &self,
+        local: &ServerName,
+        limit: usize,
+    ) -> Result<Vec<MediaInfo>> {
+        sqlx::query(
+            "SELECT * FROM media WHERE server_name <> ? AND NOT quarantined AND uploaded_ts IS NOT NULL
+             ORDER BY created_ts, server_name, media_id LIMIT ?",
+        )
+        .bind(local.as_str())
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(media_from_row)
+        .collect()
+    }
+
+    async fn delete_media(&self, server: &ServerName, media_id: &str) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("DELETE FROM media_thumbnails WHERE server_name = ? AND media_id = ?")
+            .bind(server.as_str())
+            .bind(media_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM media WHERE server_name = ? AND media_id = ?")
+            .bind(server.as_str())
+            .bind(media_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn legacy_media_frozen_since(&self, now: Ts) -> Result<Ts> {
+        sqlx::query(
+            "INSERT INTO server_settings (name, value) VALUES (?, ?) ON CONFLICT (name) DO NOTHING",
+        )
+        .bind(LEGACY_FROZEN_SINCE)
+        .bind(now.to_string())
+        .execute(&self.pool)
+        .await?;
+        let value: String = sqlx::query_scalar("SELECT value FROM server_settings WHERE name = ?")
+            .bind(LEGACY_FROZEN_SINCE)
+            .fetch_one(&self.pool)
+            .await?;
+        value
+            .parse()
+            .map_err(|e| Error::Corrupt(format!("server setting {LEGACY_FROZEN_SINCE}: {e}")))
+    }
+}

@@ -152,7 +152,7 @@ pub async fn search_backfill(config: Config) -> anyhow::Result<()> {
 /// the one recorded in the database, or else now, which is recorded and kept: the freeze
 /// begins at the first start that does not leave the endpoints open, and every link to media
 /// stored before it keeps working. Says once, at the start, what the endpoints serve.
-async fn legacy_media(config: &Config, store: &PostgresStore) -> anyhow::Result<LegacyMedia> {
+async fn legacy_media(config: &Config, store: &dyn MediaStore) -> anyhow::Result<LegacyMedia> {
     use crate::config::LegacyUnauthenticated as Mode;
     let configured = config.media.legacy_frozen_since_ms()?;
     let mode = config.media.legacy_unauthenticated;
@@ -473,7 +473,7 @@ pub async fn serve(
     std::fs::create_dir_all(&config.data_dir)
         .with_context(|| format!("creating data dir {}", config.data_dir.display()))?;
     let store = connect_store(&config).await?;
-    let legacy_media = legacy_media(&config, &store).await?;
+    let legacy_media = legacy_media(&config, store.as_ref()).await?;
     let services = Services::new(service_config(&config, legacy_media)?, store).await?;
     tracing::info!(server_name = %config.server_name, key = %services.signing_key.key_id(), "asaroton starting");
 
@@ -1019,6 +1019,31 @@ fn random_secret() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "sqlite-pilot")]
+    #[tokio::test]
+    async fn media_startup_reuses_the_stored_sqlite_cutoff() -> anyhow::Result<()> {
+        use asaroton_store::sqlite::SqliteStore;
+
+        let dir = tempfile::tempdir()?;
+        let url = format!("sqlite://{}", dir.path().join("media.db").display());
+        let mut config: Config = toml::from_str(&format!(
+            "server_name = \"example.test\"\ndatabase_url = \"{url}\""
+        ))?;
+        let db = SqliteStore::connect(&url).await?;
+        config.media.legacy_unauthenticated = crate::config::LegacyUnauthenticated::Open;
+        assert_eq!(legacy_media(&config, &db).await?, LegacyMedia::Open);
+        assert_eq!(db.legacy_media_frozen_since(1234).await?, 1234);
+        db.close().await;
+
+        let db = SqliteStore::connect(&url).await?;
+        config.media.legacy_unauthenticated = crate::config::LegacyUnauthenticated::Frozen;
+        assert_eq!(
+            legacy_media(&config, &db).await?,
+            LegacyMedia::FrozenSince(1234)
+        );
+        Ok(())
+    }
 
     #[test]
     fn sfu_debug_components_cover_their_sub_components() {
