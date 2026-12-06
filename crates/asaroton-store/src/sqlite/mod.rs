@@ -3,6 +3,7 @@
 mod account_data;
 mod accounts;
 mod auth_rechecks;
+mod delayed_events;
 mod device_streams;
 mod event_reads;
 mod event_updates;
