@@ -1,6 +1,7 @@
 //! Joining, leaving and inviting across servers, plus serving those requests to peers.
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use asaroton_core::{Pdu, auth, builder::PduBuilder, room_version, state};
 use asaroton_store::{CurrentStateDelta, EventState, PersistEvent, RoomInfo, now_ts};
@@ -85,9 +86,13 @@ impl Federation {
             return Err(Error::Rejected("no servers to join through".into()));
         }
 
+        let started = Instant::now();
         let mut last_err = Error::Rejected("join failed".into());
-        for server in &candidates {
-            match self.try_join_via(server, user_id, room_id, reason).await {
+        for (index, server) in candidates.iter().enumerate() {
+            match self
+                .try_join_via(server, user_id, room_id, reason, started, index + 1)
+                .await
+            {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     tracing::warn!(%server, %room_id, error = %e, "join attempt failed");
@@ -104,12 +109,10 @@ impl Federation {
         user_id: &UserId,
         room_id: &RoomId,
         reason: Option<&str>,
+        started: Instant,
+        via_attempts: usize,
     ) -> Result<()> {
         let services = &self.services;
-        // How long each part of a join takes, logged when it succeeds: a join of a large room
-        // can take long, and this says whether that is the resident server's answer, our
-        // checking of what it sent, or storing it.
-        let started = std::time::Instant::now();
 
         // make_join
         let mut mj = prepare_join_event::v1::Request::new(room_id.to_owned(), user_id.to_owned());
@@ -157,11 +160,11 @@ impl Federation {
             serde_json::value::to_raw_value(&pdu_json)?,
         );
         sj.omit_members = false;
-        let asked = std::time::Instant::now();
+        let asked = Instant::now();
         let sj_resp = self.client.send_long(server, sj).await?;
         let answered = asked.elapsed();
         let room_state = sj_resp.room_state;
-        let checking = std::time::Instant::now();
+        let checking = Instant::now();
 
         // The resident server may have added its signature (restricted joins); prefer their copy.
         let join = match &room_state.event {
@@ -210,7 +213,7 @@ impl Federation {
         let checked = checking.elapsed();
         let (state_count, chain_count) = (state_events.len(), auth_chain.len());
         let _guard = services.lock_room(room_id).await;
-        let storing = std::time::Instant::now();
+        let storing = Instant::now();
         let join_event_id = join.event_id().to_owned();
         self.persist_joined_room(
             room_id,
@@ -222,20 +225,7 @@ impl Federation {
             server,
         )
         .await?;
-        // The JSON log formatter records u128 fields as strings.
-        let millis =
-            |duration: std::time::Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
-        tracing::info!(
-            %room_id,
-            via = %server,
-            state = state_count,
-            auth_chain = chain_count,
-            send_join_ms = millis(answered),
-            check_ms = millis(checked),
-            store_ms = millis(storing.elapsed()),
-            total_ms = millis(started.elapsed()),
-            "joined a room on another server"
-        );
+        let stored = storing.elapsed();
         // We tell the other servers about our join ourselves (the resident server does not
         // forward events from other servers). In a room with a policy server, only with its
         // signature (Matrix v1.18): we could not ask before the join, not knowing the room.
@@ -253,6 +243,20 @@ impl Federation {
             self.self_arc().queue_pdu(servers, &join_event_id).await;
         }
         services.after_user_joined(user_id, room_id).await;
+        // The JSON log formatter records u128 fields as strings.
+        let millis = |duration: Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        tracing::info!(
+            %room_id,
+            via = %server,
+            via_attempts,
+            state = state_count,
+            auth_chain = chain_count,
+            send_join_ms = millis(answered),
+            check_ms = millis(checked),
+            store_ms = millis(stored),
+            total_ms = millis(started.elapsed()),
+            "joined a room on another server"
+        );
         Ok(())
     }
 

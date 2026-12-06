@@ -598,17 +598,17 @@ def serve_url():
     return hs.url
 
 
-def run_pair(scenario, hs1_config="", hs2_config=""):
+def run_pair(scenario, hs1_config="", hs2_config="", *, hs1_peers=()):
     """Start two homeservers that federate with each other over plain HTTP, each with its own
     database, run `scenario(hs1, hs2)`, clean up and exit with the result. Their server names
     are `127.0.0.1:<federation port>`; `hsN_config` is appended to that server's
-    configuration."""
+    configuration. HS1 may also federate with the mock servers in `hs1_peers`."""
     if not os.path.exists(BINARY):
         raise SystemExit(f"{BINARY} missing: run cargo build first")
     works = [tempfile.mkdtemp(prefix=f"fedlab-hs{n}-") for n in (1, 2)]
     hs1 = Homeserver(works[0], [], server_name=None, database=f"{DATABASE}_hs1", extra_config=hs1_config)
     hs2 = Homeserver(works[1], [hs1], server_name=None, database=f"{DATABASE}_hs2", extra_config=hs2_config)
-    hs1.peers = [hs2]
+    hs1.peers = [hs2, *hs1_peers]
     for hs in (hs1, hs2):
         psql(f"CREATE DATABASE {hs.database}")
     try:

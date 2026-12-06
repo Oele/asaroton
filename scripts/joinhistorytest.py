@@ -12,21 +12,29 @@ and pages back:
   * he gets all 30 of Alice's messages;
   * and Carol's join and the rename, now part of his history too.
 
-The joining server also reports the counts and durations of the join as JSON integers.
+The joining server also reports the counts and durations of the join as JSON integers. In a
+second room the first candidate is not a member, so the join's total must include its delay.
 
 Needs what scripts/fedlab.py needs. Takes about fifteen seconds.
 
 Usage: scripts/joinhistorytest.py [--keep]     (--keep leaves the work directories and databases)
 """
 import json
+import re
+import time
 import urllib.parse
 
-from fedlab import check, run_pair
+from fedlab import Peer, check, run_pair
 
 q = urllib.parse.quote
 
 
-def run(hs1, hs2):
+def joined_via(hs, room, via):
+    joined = [json.loads(line)["fields"] for line in hs.log_lines("joined a room on another server")]
+    return [fields for fields in joined if fields.get("room_id") == room and fields.get("via") == via]
+
+
+def run(hs1, hs2, nonresident):
     alice, a = hs2.register("alice")
     carol, c = hs2.register("carol")
     st, r = hs2.req("POST", "/_matrix/client/v3/createRoom", {"preset": "public_chat", "room_version": "11"}, a)
@@ -43,11 +51,12 @@ def run(hs1, hs2):
     bob, b = hs1.register("bob")
     st, r = hs1.req("POST", f"/_matrix/client/v3/join/{q(room)}?server_name={q(hs2.name)}", {}, b)
     assert st == 200, r
-    joined = [json.loads(line)["fields"] for line in hs1.log_lines("joined a room on another server")]
-    joined = [fields for fields in joined if fields.get("room_id") == room and fields.get("via") == hs2.name]
+    joined = joined_via(hs1, room, hs2.name)
     metrics = ("state", "auth_chain", "send_join_ms", "check_ms", "store_ms", "total_ms")
     check(len(joined) == 1 and all(type(joined[0].get(key)) is int and joined[0][key] >= 0 for key in metrics),
           f"the JSON join record contains integer counts and millisecond timings ({joined})")
+    check(len(joined) == 1 and type(joined[0].get("via_attempts")) is int and joined[0]["via_attempts"] == 1,
+          "the direct join succeeds in one attempt")
 
     events, token = [], None
     for _ in range(6):
@@ -63,6 +72,30 @@ def run(hs1, hs2):
           and any(e.get("type") == "m.room.name" for e in events),
           "and Carol's join and the rename are in his history too")
 
+    st, r = hs2.req("POST", "/_matrix/client/v3/createRoom", {"preset": "public_chat"}, a)
+    assert st == 200, r
+    second_room = r["room_id"]
+    delay_ms = 350
+    queried = []
+
+    def unknown_room(handler, match):
+        queried.append(urllib.parse.unquote(match[1]))
+        time.sleep(delay_ms / 1000)
+        handler.answer(404, {"errcode": "M_NOT_FOUND", "error": "Unknown room"})
+
+    nonresident.routes.append((re.compile(r"/_matrix/federation/v1/make_join/([^/]+)/"), unknown_room))
+    via = urllib.parse.urlencode([("via", nonresident.name), ("via", hs2.name)])
+    st, r = hs1.req("POST", f"/_matrix/client/v3/join/{q(second_room)}?{via}", {}, b)
+    assert st == 200, r
+    assert queried == [second_room], queried
+    retry, = joined_via(hs1, second_room, hs2.name)
+    check(type(retry.get("via_attempts")) is int and retry["via_attempts"] == 2,
+          f"the first server did not know the room and the join took two attempts ({retry})")
+    phases_ms = sum(retry[key] for key in ("send_join_ms", "check_ms", "store_ms"))
+    check(retry["total_ms"] >= delay_ms + phases_ms,
+          f"the total {retry['total_ms']} ms includes the first server's {delay_ms} ms and the successful phases' {phases_ms} ms")
+
 
 if __name__ == "__main__":
-    run_pair(run, hs1_config="json = true")  # fedlab appends this option in [logging].
+    nonresident = Peer("nonresident")
+    run_pair(lambda hs1, hs2: run(hs1, hs2, nonresident), hs1_config="json = true", hs1_peers=[nonresident])
