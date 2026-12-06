@@ -89,11 +89,19 @@ either list is unavailable. This includes candidates predating `migration-versio
 and custom `SCHEMA_CMD` settings that return only a numeric version.
 
 After a deploy or rollback, the receiver verifies two consecutive times that the unit is
-active, its main process runs the installed executable, and the client API answers. If the
-unit starts another binary, check its `ExecStart` against the receiver's `BIN` setting.
-Retrying the installed checksum restarts the unit once only if the receiver identifies a
-different running executable. This lets a slow migration finish when its candidate is
-already running.
+active, its main process runs the installed executable, and the client API answers.
+
+If a deployment stopped after installing the candidate but before starting it, retry
+the same release. When the receiver recognizes the interrupted deployment and the unit
+is `inactive` or `failed`, it starts the installed candidate. If the migration lists
+differ or either is unknown, it first creates and verifies a fresh dump, preserving
+earlier dumps. If the candidate is already starting or running, the retry checks its
+health without interrupting a migration.
+
+If the active unit is running a different executable, a retry restarts it once when
+the complete migration lists match. If a dump is required, the receiver leaves that
+process running. Use the unit's `MainPID` to identify the running executable and
+check `ExecStart` against the receiver's `BIN` setting before retrying.
 
 If the timeout left the candidate installed, you can retry it or deploy a corrective
 build. While recovery is pending, the receiver keeps the pre-upgrade binary in
@@ -104,8 +112,9 @@ the receiver verifies recovery, it moves the pre-upgrade binary to `.previous`.
 A `.replaced` file left by an older receiver can lack a record of the deployment it
 belongs to. A same-checksum retry preserves it. Before a different upload needs that
 slot, the receiver archives any distinct saved binary beside the installed binary with the suffix
-`.recovery-<full SHA256>`. Manual rollback always selects `.previous`, including during
-recovery, and leaves the database at its current schema.
+`.recovery-<full SHA256>`. Manual rollback selects `.previous`, including during
+recovery. Switching binaries does not restore the database. The selected binary can
+apply pending migrations or refuse to start against a newer schema.
 
 In the 31-to-38 rehearsal, SQLx stopped the schema-31 binary at startup because the
 database contained migrations absent from that binary. The schema-38 binary reopened
