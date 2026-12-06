@@ -4,7 +4,8 @@
 
 use asaroton_core::{Pdu, SigningKey, builder::PduBuilder, room_version};
 use asaroton_store::{
-    CurrentStateDelta, EventState, PersistEvent, RoomInfo, StateStore, sqlite::SqliteStore,
+    CurrentStateDelta, EventState, PersistEvent, RoomInfo, StateStore, StoredEvent,
+    sqlite::SqliteStore,
 };
 use ruma::{
     RoomVersionId,
@@ -138,12 +139,12 @@ async fn later_failure_rolls_back_the_batch_and_its_sync_position() {
             .is_err()
     );
     assert_eq!(room.reader.stream_positions().await.unwrap().events, before);
-    assert!(
+    assert_eq!(
         room.reader
             .have_events(&[first.event_id().to_owned(), second.event_id().to_owned()])
             .await
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+        Vec::<ruma::OwnedEventId>::new()
     );
     assert_eq!(
         room.reader
@@ -173,7 +174,10 @@ async fn later_failure_rolls_back_the_batch_and_its_sync_position() {
         .await
         .unwrap();
     assert_eq!(
-        visible.iter().map(|e| e.event_id()).collect::<Vec<_>>(),
+        visible
+            .iter()
+            .map(StoredEvent::event_id)
+            .collect::<Vec<_>>(),
         [first.event_id()]
     );
     assert_eq!(
@@ -271,7 +275,10 @@ async fn accepted_outlier_and_rejected_state_reenter_the_timeline_at_fresh_posit
         .await
         .unwrap();
     assert_eq!(
-        visible.iter().map(|e| e.event_id()).collect::<Vec<_>>(),
+        visible
+            .iter()
+            .map(StoredEvent::event_id)
+            .collect::<Vec<_>>(),
         [first.event_id(), second.event_id()]
     );
     assert!(visible.iter().all(|e| !e.outlier && !e.pdu.rejected()));
