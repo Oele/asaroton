@@ -1,0 +1,129 @@
+//! Rows shared by the PostgreSQL and SQLite account and session queries.
+
+use ruma::{OwnedDeviceId, OwnedUserId};
+
+use crate::{AccessToken, Device, Error, Result, TokenGrant, User};
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct UserRow {
+    user_id: String,
+    display_name: Option<String>,
+    avatar_url: Option<String>,
+    is_admin: bool,
+    is_guest: bool,
+    is_deactivated: bool,
+    is_locked: bool,
+    is_suspended: bool,
+    appservice_id: Option<String>,
+    created_ts: i64,
+    profile_fields: serde_json::Value,
+}
+
+impl TryFrom<UserRow> for User {
+    type Error = Error;
+    fn try_from(r: UserRow) -> Result<Self> {
+        Ok(User {
+            user_id: OwnedUserId::try_from(r.user_id).map_err(|e| Error::Corrupt(e.to_string()))?,
+            display_name: r.display_name,
+            avatar_url: r.avatar_url,
+            is_admin: r.is_admin,
+            is_guest: r.is_guest,
+            is_deactivated: r.is_deactivated,
+            is_locked: r.is_locked,
+            is_suspended: r.is_suspended,
+            appservice_id: r.appservice_id,
+            created_ts: r.created_ts,
+            profile_fields: match r.profile_fields {
+                serde_json::Value::Object(m) => m,
+                _ => serde_json::Map::new(),
+            },
+        })
+    }
+}
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct DeviceRow {
+    user_id: String,
+    device_id: String,
+    display_name: Option<String>,
+    created_ts: i64,
+    last_seen_ts: Option<i64>,
+    last_seen_ip: Option<String>,
+    last_seen_user_agent: Option<String>,
+}
+
+impl TryFrom<DeviceRow> for Device {
+    type Error = Error;
+    fn try_from(r: DeviceRow) -> Result<Self> {
+        Ok(Device {
+            user_id: OwnedUserId::try_from(r.user_id).map_err(|e| Error::Corrupt(e.to_string()))?,
+            device_id: OwnedDeviceId::from(r.device_id),
+            display_name: r.display_name,
+            created_ts: r.created_ts,
+            last_seen_ts: r.last_seen_ts,
+            last_seen_ip: r.last_seen_ip,
+            last_seen_user_agent: r.last_seen_user_agent,
+        })
+    }
+}
+
+impl TokenGrant {
+    pub(crate) fn from_columns(
+        client_id: Option<String>,
+        scope: Option<String>,
+        legacy: bool,
+    ) -> Result<Self> {
+        match (client_id, scope, legacy) {
+            (None, None, false) => Ok(Self::Classic),
+            (None, None, true) => Ok(Self::LegacyOauth),
+            (Some(client_id), Some(scope), false) => Ok(Self::Oauth { client_id, scope }),
+            _ => Err(Error::Corrupt("inconsistent OAuth token grant".into())),
+        }
+    }
+
+    pub(crate) fn columns(&self) -> (Option<&str>, Option<&str>, bool) {
+        match self {
+            Self::Classic => (None, None, false),
+            Self::LegacyOauth => (None, None, true),
+            Self::Oauth { client_id, scope } => (Some(client_id), Some(scope), false),
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct TokenRow {
+    token: String,
+    user_id: String,
+    device_id: Option<String>,
+    created_ts: i64,
+    expires_ts: Option<i64>,
+    refresh_token: Option<String>,
+    puppets_user_id: Option<String>,
+    oauth_client_id: Option<String>,
+    oauth_scope: Option<String>,
+    legacy_oauth: bool,
+}
+
+impl TryFrom<TokenRow> for AccessToken {
+    type Error = Error;
+    fn try_from(r: TokenRow) -> Result<Self> {
+        Ok(AccessToken {
+            grant: TokenGrant::from_columns(r.oauth_client_id, r.oauth_scope, r.legacy_oauth)?,
+            token: r.token,
+            user_id: OwnedUserId::try_from(r.user_id).map_err(|e| Error::Corrupt(e.to_string()))?,
+            device_id: r.device_id.map(OwnedDeviceId::from),
+            created_ts: r.created_ts,
+            expires_ts: r.expires_ts,
+            refresh_token: r.refresh_token,
+            puppets_user_id: r
+                .puppets_user_id
+                .map(OwnedUserId::try_from)
+                .transpose()
+                .map_err(|e| Error::Corrupt(e.to_string()))?,
+        })
+    }
+}
+
+pub(crate) const USER_COLUMNS: &str = "user_id, display_name, avatar_url, is_admin, is_guest, is_deactivated, is_locked, is_suspended, appservice_id, created_ts, profile_fields";
+pub(crate) const DEVICE_COLUMNS: &str = "user_id, device_id, display_name, created_ts, last_seen_ts, last_seen_ip, last_seen_user_agent";
+pub(crate) const TOKEN_COLUMNS: &str = "token, user_id, device_id, created_ts, expires_ts, refresh_token, puppets_user_id, oauth_client_id, oauth_scope, legacy_oauth";

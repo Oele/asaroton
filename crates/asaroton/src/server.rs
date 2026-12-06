@@ -409,6 +409,15 @@ fn federation_config(config: &Config) -> FederationConfig {
 }
 
 pub async fn migrate_only(config: Config) -> anyhow::Result<()> {
+    #[cfg(feature = "sqlite-pilot")]
+    if config.database_url.starts_with("sqlite:") {
+        let store = asaroton_store::sqlite::SqliteStore::connect(&config.database_url)
+            .await
+            .context("opening SQLite and applying migrations")?;
+        store.close().await;
+        tracing::info!("SQLite migrations applied");
+        return Ok(());
+    }
     connect_store(&config).await?;
     tracing::info!("migrations applied");
     Ok(())

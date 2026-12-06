@@ -3,6 +3,20 @@
 Run the commands below from the repository root. `check.sh` is the one to run before every
 commit; the rest are tests that need a running server, tools for an operator, or both.
 
+## SQLite storage pilot
+
+The pilot can migrate a local database file and exercise the storage layer. Point
+`database_url` in a lab config at `sqlite:///absolute/path/to/lab.sqlite`. Run
+`cargo run --locked -p asaroton --features sqlite-pilot -- --config lab.toml migrate`.
+Use `migration-versions --database sqlite` with that binary to inspect its migration history.
+Serving Matrix requests still uses PostgreSQL.
+
+For an upgrade, stop the test writer and run
+`python3 scripts/sqlite-backup.py /path/to/lab.sqlite /path/to/new-snapshot.sqlite` before
+migrating. The command includes committed WAL data, checks the standalone snapshot, and
+preserves earlier snapshots. The restore test runs with
+`cargo test --locked -p asaroton --features sqlite-pilot --test sqlite_upgrade`.
+
 ## Checks
 
 Run `scripts/check.sh` on Linux with Python 3.11 or later and `flock` (util-linux).

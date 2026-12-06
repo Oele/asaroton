@@ -68,7 +68,7 @@ pub enum Error {
 impl Error {
     /// Whether this is a passing failure that trying again later may well get past: the pool
     /// timed out or closed, the connection or the disk failed, a write did not finish, or
-    /// Postgres answered with a transient condition. Data and constraint errors, corrupt rows
+    /// the database reported a lock conflict or other transient condition. Data and constraint errors, corrupt rows
     /// and "not found" are not: they would fail the same way every time.
     #[must_use]
     pub fn is_transient(&self) -> bool {
@@ -79,13 +79,30 @@ impl Error {
                 | sqlx::Error::Io(_)
                 | sqlx::Error::Tls(_)
                 | sqlx::Error::WorkerCrashed => true,
-                sqlx::Error::Database(d) => d.code().is_some_and(|c| transient_sqlstate(&c)),
+                sqlx::Error::Database(d) => {
+                    #[cfg(feature = "sqlite")]
+                    if let Some(sqlite) = d.try_downcast_ref::<sqlx::sqlite::SqliteError>() {
+                        return sqlite_contention(sqlite);
+                    }
+                    d.code().is_some_and(|c| transient_sqlstate(&c))
+                }
                 _ => false,
             },
             Error::Interrupted(_) => true,
             _ => false,
         }
     }
+}
+
+#[cfg(feature = "sqlite")]
+pub(crate) fn sqlite_contention(error: &sqlx::sqlite::SqliteError) -> bool {
+    use sqlx::error::DatabaseError as _;
+    // The low byte of an extended result is its primary code (BUSY or LOCKED),
+    // so conditions such as BUSY_SNAPSHOT are also retried.
+    error
+        .code()
+        .and_then(|code| code.parse::<u32>().ok())
+        .is_some_and(|code| matches!(code & 0xff, 5 | 6))
 }
 
 /// Whether a Postgres SQLSTATE is a passing condition worth a retry: class 08 connection
