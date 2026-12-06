@@ -51,6 +51,18 @@ applied_migrations() {
        FROM _sqlx_migrations HAVING bool_and(success) IS NOT FALSE"
 }
 
+fsync_path() {
+  # Some sync(1) implementations flush the entire host even with a path argument.
+  python3 -I -S -c '
+import os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW)
+try:
+    os.fsync(fd)
+finally:
+    os.close(fd)
+' "$1"
+}
+
 read_line() {
   local line
   # Keep the record terminator through command substitution so extra empty rows are rejected.
@@ -188,6 +200,7 @@ prepare_upgrade() {
      [ "$(stat -c '%u:%a' -- "$BACKUP_DIR")" != "$EUID:700" ]; then
     die "backup directory must be private and owned by the deploy user: $BACKUP_DIR"
   fi
+  command -v python3 >/dev/null || die "python3 is required to flush the pre-upgrade database dump"
   if eval "$ACTIVE_CMD"; then
     # If the unit is running another executable, starting BIN on backup failure
     # could itself start a migration. Leave the existing writer alone in this case.
@@ -212,8 +225,9 @@ prepare_upgrade() {
   published="$BACKUP_DIR/${partial_dump##*/.}.dump"
   # The hard link makes a complete private archive visible in one step and never
   # replaces an earlier recovery point, including during retries of the same upload.
-  sync "$partial_dump" && ln -T -- "$partial_dump" "$published" && sync "$BACKUP_DIR" ||
-    die "could not publish the pre-upgrade database dump"
+  fsync_path "$partial_dump" || die "could not flush the pre-upgrade database dump"
+  ln -T -- "$partial_dump" "$published" || die "could not publish the pre-upgrade database dump"
+  fsync_path "$BACKUP_DIR" || die "could not flush the database backup directory"
   rm -- "$partial_dump" || die "cannot remove the temporary link to the dump"
   partial_dump=''
   say "Saved pre-upgrade database dump at $published (schema $schema_version)"

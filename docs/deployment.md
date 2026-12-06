@@ -70,8 +70,10 @@ creates a PostgreSQL custom-format dump of the database selected by the receiver
 same precaution if either migration list is unavailable. An exact match between the
 database and candidate histories skips the dump. Allow space in `BACKUP_DIR` (default
 `/var/lib/asaroton-deploy/backups` with the standard settings). Use a private directory
-under an administrator-controlled parent on each host. The receiver logs the final path
-and retains earlier dumps.
+under an administrator-controlled parent on each host. Install Python 3 on each receiver
+host. The receiver uses its standard library to flush the verified dump to disk before
+publishing it, then flushes the backup directory before starting the candidate.
+The receiver logs the final path and retains earlier dumps.
 
 The receiver starts the candidate only after the dump succeeds. If the dump fails,
 it removes the partial file and resumes the previously running service. Clients can
