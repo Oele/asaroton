@@ -13,6 +13,7 @@ use sqlx::{
 use crate::{Error, Result};
 
 mod account_data;
+mod account_email;
 mod accounts;
 mod auth_rechecks;
 mod delayed_events;
@@ -50,6 +51,7 @@ mod streams;
 #[cfg(test)]
 mod tests;
 mod thread_subscriptions;
+pub(crate) mod threepids;
 #[cfg(test)]
 mod timeline_tests;
 mod to_device;

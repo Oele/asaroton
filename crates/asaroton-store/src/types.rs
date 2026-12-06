@@ -287,6 +287,8 @@ pub struct ThreepidDelivery {
 #[derive(Debug)]
 pub(crate) enum ThreepidTransaction {
     Postgres(sqlx::Transaction<'static, sqlx::Postgres>),
+    #[cfg(feature = "mysql")]
+    MySql(crate::mysql::threepids::Delivery),
     #[cfg(feature = "sqlite")]
     Sqlite(
         sqlx::Transaction<'static, sqlx::Sqlite>,
@@ -298,6 +300,8 @@ impl ThreepidDelivery {
     pub async fn commit(self) -> crate::Result<()> {
         match self.transaction {
             ThreepidTransaction::Postgres(tx) => tx.commit().await?,
+            #[cfg(feature = "mysql")]
+            ThreepidTransaction::MySql(tx) => tx.commit().await?,
             #[cfg(feature = "sqlite")]
             ThreepidTransaction::Sqlite(tx, _reservation) => tx.commit().await?,
         }
@@ -307,6 +311,8 @@ impl ThreepidDelivery {
     pub async fn rollback(self) -> crate::Result<()> {
         match self.transaction {
             ThreepidTransaction::Postgres(tx) => tx.rollback().await?,
+            #[cfg(feature = "mysql")]
+            ThreepidTransaction::MySql(tx) => tx.rollback().await?,
             #[cfg(feature = "sqlite")]
             ThreepidTransaction::Sqlite(tx, _reservation) => tx.rollback().await?,
         }

@@ -16,6 +16,7 @@ impl MySqlStore {
         // Every session issuer and address binder locks this account before
         // committing. A session either precedes this deletion or sees its verdict.
         if let Some(pk) = lock_account_id(&mut tx, user).await? {
+            super::account_email::lock_owned_mailboxes(&mut tx, pk).await?;
             sqlx::query(
                 "UPDATE users SET is_deactivated=TRUE, password_hash=NULL,
                          credential_version=credential_version+1 WHERE id=?",

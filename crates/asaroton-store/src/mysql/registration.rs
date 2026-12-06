@@ -7,9 +7,9 @@ use sqlx::{MySql, MySqlConnection, Transaction};
 use super::{MySqlStore, accounts::insert_user_with_pk};
 use crate::{Error, NewUser, RegistrationEmail, Result, User};
 
-const NOW_MS: &str = "TIMESTAMPDIFF(MICROSECOND,'1970-01-01',UTC_TIMESTAMP(3)) DIV 1000";
+pub(super) const NOW_MS: &str = "TIMESTAMPDIFF(MICROSECOND,'1970-01-01',UTC_TIMESTAMP(3)) DIV 1000";
 
-async fn database_time(conn: &mut MySqlConnection) -> Result<i64> {
+pub(super) async fn database_time(conn: &mut MySqlConnection) -> Result<i64> {
     Ok(
         sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT {NOW_MS}")))
             .fetch_one(conn)
@@ -199,6 +199,7 @@ async fn attach_email(
             (Cow::Owned(address), Some((id, validated)))
         }
     };
+    super::account_email::lock_email_address(tx, &address).await?;
     let now = database_time(tx).await?;
     let result = sqlx::query(
         "INSERT INTO user_threepids (user_pk,medium,address,validated_at,added_at) VALUES (?,'email',?,?,?)",

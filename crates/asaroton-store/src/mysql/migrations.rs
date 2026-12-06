@@ -75,6 +75,8 @@ const TABLE_VERSIONS: &[(&str, i64)] = &[
     ("key_backup_users", 26),
     ("key_backup_versions", 26),
     ("key_backup_keys", 26),
+    ("email_address_locks", 28),
+    ("account_email_proofs", 28),
 ];
 
 pub(super) const CREATE_HISTORY: &str = "CREATE TABLE IF NOT EXISTS asaroton_mysql_migrations (
@@ -188,7 +190,17 @@ async fn run_locked(conn: &mut MySqlConnection) -> Result<()> {
                     .bind(migration.description.as_ref()).execute(&mut *conn).await?;
             }
         }
-        conn.execute(migration.sql.clone()).await?;
+        // MySQL includes the statement separator in a trigger body when it is
+        // sent in a multi-statement batch. The resulting mysqldump cannot be
+        // restored. Send each marked trigger as its own statement, while
+        // retaining the original SQL file as the journal checksum source.
+        let mut statements = migration.sql.as_str().split("\n-- standalone trigger\n");
+        if let Some(batch) = statements.next() {
+            conn.execute(batch).await?;
+        }
+        for trigger in statements {
+            conn.execute(trigger.trim().trim_end_matches(';')).await?;
+        }
         if migration.version == 14 {
             // Derive relations from the original stored Matrix events. Keep the migration
             // pending until the resumable backfill has covered the existing timeline.
