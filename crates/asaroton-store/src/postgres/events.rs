@@ -1688,11 +1688,13 @@ impl EventStore for PostgresStore {
         let finished = Instant::now();
         drop(connection);
         if finished.duration_since(started) >= Duration::from_secs(1) {
+            let millis =
+                |duration: Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
             tracing::info!(
                 seed_count = event_ids.len(),
                 edge_count = rows.len(),
-                acquire_ms = acquired.duration_since(started).as_millis(),
-                fetch_ms = finished.duration_since(acquired).as_millis(),
+                acquire_ms = millis(acquired.duration_since(started)),
+                fetch_ms = millis(finished.duration_since(acquired)),
                 "slow auth subgraph read"
             );
         }
