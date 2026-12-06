@@ -1,7 +1,10 @@
 use ruma::{OwnedServerName, OwnedServerSigningKeyId};
-use sqlx::{Connection, MySqlConnection};
+use sqlx::{Connection, Executor, MySqlConnection, MySqlPool};
 
-use super::{MySqlStore, migrations::supported_server};
+use super::{
+    MIGRATOR, MySqlStore,
+    migrations::{CREATE_HISTORY, supported_server},
+};
 use crate::{KeyStore, LocalSigningKey, RemoteVerifyKey};
 
 #[test]
@@ -195,32 +198,37 @@ async fn signing_key_store_and_migration_recovery() {
         .execute(&mut sql)
         .await
         .unwrap();
+    let key = interrupted_first_migration(&mut sql, &url).await;
+    // A table that predates its own journal entry cannot be adopted on upgrade.
+    sqlx::query("CREATE TABLE filters (foreign_row INT) ENGINE=InnoDB")
+        .execute(&mut sql)
+        .await
+        .unwrap();
+    let error = MySqlStore::connect(&url, 1).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("filters has no migration history"),
+        "{error}"
+    );
+    sqlx::query("RENAME TABLE filters TO foreign_filters")
+        .execute(&mut sql)
+        .await
+        .unwrap();
+
     let (a, b) = tokio::join!(MySqlStore::connect(&url, 1), MySqlStore::connect(&url, 1));
     let (a, b) = (a.unwrap(), b.unwrap());
-    let key = check_local_keys(&a, &b).await;
+    assert_eq!(a.local_signing_keys().await.unwrap()[0], key);
+    check_remote_cache(&b).await;
     a.close().await;
     b.close().await;
-
-    // Model a crash after the local key table was committed but before the
-    // remote table or completion marker. Recovery must preserve existing keys.
-    sqlx::query("UPDATE asaroton_mysql_migrations SET success=FALSE WHERE version=1")
-        .execute(&mut sql)
-        .await
-        .unwrap();
-    sqlx::query("RENAME TABLE remote_server_keys TO saved_empty_remote_keys")
-        .execute(&mut sql)
-        .await
-        .unwrap();
-    let recovered = MySqlStore::connect(&url, 1).await.unwrap();
-    assert_eq!(recovered.local_signing_keys().await.unwrap()[0], key);
-    check_remote_cache(&recovered).await;
-    recovered.close().await;
     let (versions, complete): (i64, bool) =
         sqlx::query_as("SELECT COUNT(*), MIN(success) FROM asaroton_mysql_migrations")
             .fetch_one(&mut sql)
             .await
             .unwrap();
-    assert_eq!((versions, complete), (1, true));
+    assert_eq!(versions, i64::try_from(MIGRATOR.iter().count()).unwrap());
+    assert!(complete);
     sqlx::query("UPDATE asaroton_mysql_migrations SET checksum=UNHEX(REPEAT('00', 48)), success=FALSE WHERE version=1")
         .execute(&mut sql).await.unwrap();
     let error = MySqlStore::connect(&url, 1).await.unwrap_err();
@@ -230,4 +238,33 @@ async fn signing_key_store_and_migration_recovery() {
             .contains("unexpected MySQL migration history"),
         "{error}"
     );
+}
+
+// Build the actual v1 schema from the historical SQL. Nothing from a later
+// migration has been recorded or executed at the simulated point of interruption.
+async fn interrupted_first_migration(sql: &mut MySqlConnection, url: &str) -> LocalSigningKey {
+    let first = MIGRATOR.iter().next().unwrap();
+    assert_eq!(first.version, 1);
+    sqlx::query(CREATE_HISTORY)
+        .execute(&mut *sql)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO asaroton_mysql_migrations (version, checksum, description, success) VALUES (1, ?, ?, FALSE)")
+        .bind(first.checksum.as_ref()).bind(first.description.as_ref())
+        .execute(&mut *sql).await.unwrap();
+    sql.execute(first.sql.clone()).await.unwrap();
+    sqlx::query("DROP TABLE remote_server_keys")
+        .execute(&mut *sql)
+        .await
+        .unwrap();
+    let a = MySqlStore {
+        pool: MySqlPool::connect(url).await.unwrap(),
+    };
+    let b = MySqlStore {
+        pool: MySqlPool::connect(url).await.unwrap(),
+    };
+    let key = check_local_keys(&a, &b).await;
+    a.close().await;
+    b.close().await;
+    key
 }

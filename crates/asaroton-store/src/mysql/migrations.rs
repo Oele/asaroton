@@ -6,6 +6,27 @@ use crate::{Error, Result};
 /// Apply these with [`super::MySqlStore::connect`], which recovers partially committed DDL.
 pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations-mysql");
 
+// MySQL commits DDL independently of the migration journal. A pre-existing
+// table belongs to a retried migration only if its version was already recorded.
+const TABLE_VERSIONS: &[(&str, i64)] = &[
+    ("asaroton_signing_lock", 1),
+    ("server_signing_keys", 1),
+    ("remote_server_keys", 1),
+    ("sync_stream_positions", 2),
+    ("account_data", 2),
+    ("push_rules", 2),
+    ("filters", 2),
+    ("filter_locks", 2),
+    ("one_time_key_scopes", 3),
+    ("one_time_keys", 3),
+    ("fallback_keys", 3),
+];
+
+pub(super) const CREATE_HISTORY: &str = "CREATE TABLE IF NOT EXISTS asaroton_mysql_migrations (
+        version BIGINT PRIMARY KEY, checksum BINARY(48) NOT NULL,
+        description VARCHAR(255) NOT NULL, success BOOLEAN NOT NULL
+     ) ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4";
+
 pub(super) fn supported_server(version: &str, distribution: &str) -> bool {
     let numeric = |value: &str| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
     let (release, suffix) = version.split_once('-').unwrap_or((version, ""));
@@ -40,11 +61,9 @@ pub(super) async fn run(pool: &MySqlPool) -> Result<()> {
             "requires Oracle MySQL 8.4.x with InnoDB, found {version} ({distribution}), default engine {engine}"
         )));
     }
-    sqlx::query("SET SESSION autocommit=1")
-        .execute(&mut *conn)
-        .await?;
     let locked: Option<i64> = sqlx::query_scalar(
-        "SELECT GET_LOCK(SHA2(CONCAT('asaroton:migrations:', DATABASE()), 256), 30)",
+        "SELECT GET_LOCK(SHA2(CONCAT('asaroton:migrations:',
+         IF(@@lower_case_table_names = 0, DATABASE(), LOWER(DATABASE()))), 256), 30)",
     )
     .fetch_one(&mut *conn)
     .await?;
@@ -59,44 +78,30 @@ pub(super) async fn run(pool: &MySqlPool) -> Result<()> {
 }
 
 async fn run_locked(conn: &mut MySqlConnection) -> Result<()> {
-    // Refuse existing nontransactional tables before publishing any history or key.
-    let incompatible: Option<String> = sqlx::query_scalar(
-        "SELECT TABLE_NAME FROM information_schema.TABLES WHERE CAST(TABLE_SCHEMA AS BINARY) = CAST(DATABASE() AS BINARY)
-         AND TABLE_NAME IN ('asaroton_mysql_migrations','asaroton_signing_lock',
-                            'server_signing_keys','remote_server_keys')
-         AND (ENGINE IS NULL OR ENGINE <> 'InnoDB') LIMIT 1",
-    ).fetch_optional(&mut *conn).await?;
-    if let Some(table) = incompatible {
-        return Err(Error::Refused(format!(
-            "MySQL table {table} requires InnoDB"
-        )));
-    }
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS asaroton_mysql_migrations (
-            version BIGINT PRIMARY KEY, checksum BINARY(48) NOT NULL,
-            description VARCHAR(255) NOT NULL, success BOOLEAN NOT NULL
-         ) ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4",
+    let existing: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT IF(@@lower_case_table_names=0, TABLE_NAME, LOWER(TABLE_NAME)), ENGINE
+         FROM information_schema.TABLES
+         WHERE IF(@@lower_case_table_names=0, BINARY TABLE_SCHEMA = BINARY DATABASE(),
+                                               LOWER(TABLE_SCHEMA) = LOWER(DATABASE()))",
     )
-    .execute(&mut *conn)
+    .fetch_all(&mut *conn)
     .await?;
+    for (name, engine) in &existing {
+        let owned = name == "asaroton_mysql_migrations"
+            || TABLE_VERSIONS.iter().any(|(table, _)| *table == name);
+        if owned && engine.as_deref() != Some("InnoDB") {
+            return Err(Error::Refused(format!(
+                "MySQL table {name} requires InnoDB"
+            )));
+        }
+    }
+    sqlx::query(CREATE_HISTORY).execute(&mut *conn).await?;
 
     let history: Vec<(i64, Vec<u8>, bool)> = sqlx::query_as(
         "SELECT version, checksum, success FROM asaroton_mysql_migrations ORDER BY version",
     )
     .fetch_all(&mut *conn)
     .await?;
-    if history.is_empty() {
-        let existing: Option<String> = sqlx::query_scalar(
-            "SELECT TABLE_NAME FROM information_schema.TABLES
-             WHERE CAST(TABLE_SCHEMA AS BINARY) = CAST(DATABASE() AS BINARY)
-             AND TABLE_NAME IN ('asaroton_signing_lock','server_signing_keys','remote_server_keys') LIMIT 1",
-        ).fetch_optional(&mut *conn).await?;
-        if let Some(table) = existing {
-            return Err(Error::Refused(format!(
-                "MySQL table {table} has no migration history"
-            )));
-        }
-    }
     // The existing history must be an unmodified prefix. Only its last row may
     // be pending after a process died in the middle of an implicit DDL commit.
     for (index, (version, checksum, success)) in history.iter().enumerate() {
@@ -106,6 +111,15 @@ async fn run_locked(conn: &mut MySqlConnection) -> Result<()> {
         {
             return Err(Error::Refused(format!(
                 "unexpected MySQL migration history at version {version}"
+            )));
+        }
+    }
+    for &(table, version) in TABLE_VERSIONS {
+        if existing.iter().any(|(name, _)| name == table)
+            && !history.iter().any(|(recorded, _, _)| *recorded == version)
+        {
+            return Err(Error::Refused(format!(
+                "MySQL table {table} has no migration history for version {version}"
             )));
         }
     }

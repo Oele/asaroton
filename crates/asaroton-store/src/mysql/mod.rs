@@ -7,14 +7,17 @@ use sqlx::{
 
 use crate::{Error, Result};
 
+mod account_data;
 mod migrations;
+mod one_time_keys;
 mod signing_keys;
+mod streams;
 #[cfg(test)]
 mod tests;
 
 pub use migrations::MIGRATOR;
 
-/// Connection pool for the MySQL signing-key store.
+/// Connection pool for the MySQL pilot store.
 #[derive(Clone, Debug)]
 pub struct MySqlStore {
     pool: MySqlPool,
@@ -34,6 +37,17 @@ impl MySqlStore {
         }
         let pool = MySqlPoolOptions::new()
             .max_connections(max_connections)
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    // A published sync cursor must never include a dirty read.
+                    sqlx::query(
+                        "SET SESSION transaction_isolation='REPEATABLE-READ', SESSION autocommit=1",
+                    )
+                    .execute(conn)
+                    .await?;
+                    Ok(())
+                })
+            })
             .connect_with(options)
             .await?;
         migrations::run(&pool).await?;
