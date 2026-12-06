@@ -25,6 +25,44 @@ in isolation with a fresh database, the same `server_name` and the matching file
 `pg_restore`, start the restored server and compare its public signing key and key ID with
 the original. Check that an existing session works and a known upload downloads unchanged.
 
+## Upgrading an existing Asaroton database
+
+Before deploying, compare each host's database schema with the migrations in the candidate
+revision. For systemd installations managed by `scripts/deploy.sh`, its `status` command
+prints `schema=` for the local host and the configured remote host. The `running=` value
+gives the first 12 hexadecimal characters of the installed binary's SHA-256 checksum.
+On other installations the following read-only PostgreSQL query shows
+the recorded migrations and their outcomes.
+
+```sql
+SELECT version, success FROM _sqlx_migrations ORDER BY version;
+```
+
+From a checkout at the candidate Git commit, list its migrations with
+
+```sh
+git ls-tree --name-only HEAD:crates/asaroton-store/migrations
+```
+
+For example, upgrading from schema 31 to a build whose last file is
+`0038_token_oauth_grants.sql` applies migrations 0032 through 0038 on first startup.
+The server applies all seven even when optional OAuth and registration features are
+disabled. The `migrate` command also applies pending migrations. For the effect of
+migration 0038 on existing sessions, see [Administrative sessions](#administrative-sessions).
+
+Keep a consistent pre-upgrade backup and the matching binary. If a deployment fails
+its health check after the schema advances, the systemd deploy tool leaves the upgraded
+database in place and retains the replaced binary as `.replaced`. Manual rollback selects
+`.previous`, which can refer to an earlier release after such a failure, and leaves the
+database at the newer schema.
+
+In the 31-to-38 rehearsal, SQLx stopped the schema-31 binary at startup because the
+database contained migrations absent from that binary. The schema-38 binary reopened
+the upgraded database. Restoring the pre-upgrade dump into a fresh database let the
+schema-31 binary accept the original session and a fresh password login. For a full
+recovery, restore the matching files as well. A restore recovers the state as of the
+backup. See [Backup and restore](#backup-and-restore).
+
 ## Migrating from Synapse
 
 Rehearse the move on an isolated machine or network. A rehearsal uses the same Matrix
