@@ -114,16 +114,48 @@ fn sfu_component_listed(listed: &[String], component: &str) -> bool {
     })
 }
 
-pub async fn connect_postgres_store(config: &Config) -> anyhow::Result<Arc<PostgresStore>> {
-    let store = PostgresStore::connect(&config.database_url, config.database_max_connections)
+async fn connect_postgres(config: &Config, max_connections: u32) -> anyhow::Result<PostgresStore> {
+    let scheme = config
+        .database_url
+        .split_once(':')
+        .map(|(scheme, _)| scheme);
+    anyhow::ensure!(
+        scheme.is_some_and(
+            |s| s.eq_ignore_ascii_case("postgres") || s.eq_ignore_ascii_case("postgresql")
+        ),
+        "this operation requires a PostgreSQL database URL"
+    );
+    PostgresStore::connect(&config.database_url, max_connections)
         .await
-        .context("connecting to PostgreSQL")?;
+        .context("connecting to PostgreSQL")
+}
+
+pub async fn connect_postgres_store(config: &Config) -> anyhow::Result<Arc<PostgresStore>> {
+    let store = connect_postgres(config, config.database_max_connections).await?;
     store.migrate().await.context("running migrations")?;
     store.set_search_plaintext(config.search.mode != crate::config::SearchMode::Word);
     Ok(Arc::new(store))
 }
 
+#[cfg(feature = "mysql-pilot")]
+async fn connect_mysql(
+    config: &Config,
+    max_connections: u32,
+) -> anyhow::Result<asaroton_store::mysql::MySqlStore> {
+    let store = asaroton_store::mysql::MySqlStore::connect(&config.database_url, max_connections)
+        .await
+        .context("opening MySQL and applying migrations")?;
+    store.set_search_plaintext(config.search.mode != crate::config::SearchMode::Word);
+    Ok(store)
+}
+
 async fn connect_store(config: &Config) -> anyhow::Result<DynStore> {
+    #[cfg(feature = "mysql-pilot")]
+    if config.database_url.starts_with("mysql:") {
+        return Ok(Arc::new(
+            connect_mysql(config, config.database_max_connections).await?,
+        ));
+    }
     #[cfg(feature = "sqlite-pilot")]
     if config.database_url.starts_with("sqlite:") {
         let store = asaroton_store::sqlite::SqliteStore::connect(&config.database_url)
@@ -423,9 +455,7 @@ fn federation_config(config: &Config) -> FederationConfig {
 pub async fn migrate_only(config: Config) -> anyhow::Result<()> {
     #[cfg(feature = "mysql-pilot")]
     if config.database_url.starts_with("mysql:") {
-        let store = asaroton_store::mysql::MySqlStore::connect(&config.database_url, 1)
-            .await
-            .context("opening MySQL and applying migrations")?;
+        let store = connect_mysql(&config, 1).await?;
         store.close().await;
         tracing::info!("MySQL migrations applied");
         return Ok(());
@@ -450,9 +480,7 @@ pub async fn registration_token(config: Config, valid_for_seconds: i64) -> anyho
         .context("--valid-for-seconds is too large to express in milliseconds")?;
     #[cfg(feature = "mysql-pilot")]
     if config.database_url.starts_with("mysql:") {
-        let store = asaroton_store::mysql::MySqlStore::connect(&config.database_url, 1)
-            .await
-            .context("opening MySQL and applying migrations")?;
+        let store = connect_mysql(&config, 1).await?;
         let result = issue_registration_token(&store, lifetime_ms).await;
         store.close().await;
         return result;
@@ -464,9 +492,7 @@ pub async fn registration_token(config: Config, valid_for_seconds: i64) -> anyho
             .context("opening SQLite and applying migrations")?;
         return issue_registration_token(&store, lifetime_ms).await;
     }
-    let store = PostgresStore::connect(&config.database_url, 1)
-        .await
-        .context("connecting to PostgreSQL")?;
+    let store = connect_postgres(&config, 1).await?;
     issue_registration_token(&store, lifetime_ms).await
 }
 
@@ -485,9 +511,7 @@ async fn issue_registration_token(store: &dyn UserStore, lifetime_ms: i64) -> an
 pub async fn show_key(config: Config) -> anyhow::Result<()> {
     #[cfg(feature = "mysql-pilot")]
     if config.database_url.starts_with("mysql:") {
-        let store = asaroton_store::mysql::MySqlStore::connect(&config.database_url, 1)
-            .await
-            .context("opening MySQL and applying migrations")?;
+        let store = connect_mysql(&config, 1).await?;
         let key = asaroton_service::signing::load_or_create_signing_key(&store).await?;
         store.close().await;
         print_signing_key(&key);

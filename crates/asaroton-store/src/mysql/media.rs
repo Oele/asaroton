@@ -1,0 +1,304 @@
+//! Media reservations, thumbnails and remote cache accounting.
+
+use std::collections::BTreeMap;
+
+use async_trait::async_trait;
+use futures::TryStreamExt;
+use ruma::{OwnedServerName, OwnedUserId, ServerName};
+use sqlx::{AssertSqlSafe, Row, mysql::MySqlRow};
+
+use super::MySqlStore;
+use crate::{Error, MediaInfo, MediaStore, Result, ThumbnailInfo, Ts};
+
+#[cfg(test)]
+mod tests;
+
+const LEGACY_FROZEN_SINCE: &str = "media_legacy_frozen_since";
+const KEY: &str = "server_hash=UNHEX(SHA2(?,256)) AND media_hash=UNHEX(SHA2(?,256))
+                  AND server_name=? AND media_id=?";
+const COLUMNS: &str = "CONVERT(server_name USING utf8mb4) AS server_name,
+                      CONVERT(media_id USING utf8mb4) AS media_id, user_id,content_type,size,
+                      upload_name,sha256,created_ts,uploaded_ts,quarantined";
+const EVICTABLE: &str = "NOT quarantined AND uploaded_ts IS NOT NULL AND server_name<>?";
+
+fn decode_media(row: &MySqlRow) -> Result<MediaInfo> {
+    let corrupt = |err: ruma::IdParseError| Error::Corrupt(err.to_string());
+    Ok(MediaInfo {
+        server_name: OwnedServerName::try_from(row.try_get::<String, _>("server_name")?)
+            .map_err(corrupt)?,
+        media_id: row.try_get("media_id")?,
+        user_id: row
+            .try_get::<Option<String>, _>("user_id")?
+            .map(OwnedUserId::try_from)
+            .transpose()
+            .map_err(corrupt)?,
+        content_type: row.try_get("content_type")?,
+        size: row.try_get("size")?,
+        upload_name: row.try_get("upload_name")?,
+        sha256: row.try_get("sha256")?,
+        created_ts: row.try_get("created_ts")?,
+        uploaded_ts: row.try_get("uploaded_ts")?,
+        quarantined: row.try_get("quarantined")?,
+    })
+}
+
+#[async_trait]
+impl MediaStore for MySqlStore {
+    async fn create_media(&self, info: &MediaInfo) -> Result<()> {
+        let server = info.server_name.as_str().as_bytes();
+        let media_id = info.media_id.as_bytes();
+        let mut tx = self.pool.begin().await?;
+        let inserted = sqlx::query(
+            "INSERT INTO media (server_name,media_id,user_id,content_type,size,upload_name,sha256,
+                               created_ts,uploaded_ts,quarantined) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        )
+        .bind(server)
+        .bind(media_id)
+        .bind(info.user_id.as_ref().map(|user| user.as_str()))
+        .bind(&info.content_type)
+        .bind(info.size)
+        .bind(&info.upload_name)
+        .bind(&info.sha256)
+        .bind(info.created_ts)
+        .bind(info.uploaded_ts)
+        .bind(info.quarantined)
+        .execute(&mut *tx)
+        .await;
+        match inserted {
+            Ok(_) => tx.commit().await?,
+            Err(sqlx::Error::Database(err)) if err.is_unique_violation() => {
+                let exact: bool = sqlx::query_scalar(
+                    "SELECT server_name=? AND media_id=? FROM media
+                     WHERE server_hash=UNHEX(SHA2(?,256)) AND media_hash=UNHEX(SHA2(?,256)) FOR SHARE",
+                )
+                .bind(server)
+                .bind(media_id)
+                .bind(server)
+                .bind(media_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                return Err(if exact {
+                    Error::AlreadyExists("media")
+                } else {
+                    Error::Refused("media identity digest collision".into())
+                });
+            }
+            Err(err) => return Err(err.into()),
+        }
+        Ok(())
+    }
+
+    async fn complete_media_upload(&self, info: &MediaInfo) -> Result<()> {
+        let server = info.server_name.as_str().as_bytes();
+        let media_id = info.media_id.as_bytes();
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE media SET content_type=?,size=?,upload_name=?,sha256=?,uploaded_ts=? WHERE {KEY}"
+        )))
+        .bind(&info.content_type)
+        .bind(info.size)
+        .bind(&info.upload_name)
+        .bind(&info.sha256)
+        .bind(info.uploaded_ts)
+        .bind(server)
+        .bind(media_id)
+        .bind(server)
+        .bind(media_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_media(&self, server: &ServerName, media_id: &str) -> Result<Option<MediaInfo>> {
+        let server = server.as_str().as_bytes();
+        let media_id = media_id.as_bytes();
+        sqlx::query(AssertSqlSafe(format!(
+            "SELECT {COLUMNS} FROM media WHERE {KEY}"
+        )))
+        .bind(server)
+        .bind(media_id)
+        .bind(server)
+        .bind(media_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .as_ref()
+        .map(decode_media)
+        .transpose()
+    }
+
+    async fn add_thumbnail(
+        &self,
+        server: &ServerName,
+        media_id: &str,
+        thumb: &ThumbnailInfo,
+    ) -> Result<()> {
+        let server = server.as_str().as_bytes();
+        let media_id = media_id.as_bytes();
+        let method = thumb.method.as_bytes();
+        let width = i32::try_from(thumb.width).unwrap_or(i32::MAX);
+        let height = i32::try_from(thumb.height).unwrap_or(i32::MAX);
+        let mut tx = self.pool.begin().await?;
+        let inserted = sqlx::query(
+            "INSERT INTO media_thumbnails (server_name,media_id,width,height,method,content_type,size)
+             VALUES (?,?,?,?,?,?,?)",
+        )
+        .bind(server)
+        .bind(media_id)
+        .bind(width)
+        .bind(height)
+        .bind(method)
+        .bind(&thumb.content_type)
+        .bind(thumb.size)
+        .execute(&mut *tx)
+        .await;
+        match inserted {
+            Ok(_) => {}
+            Err(sqlx::Error::Database(err)) if err.is_unique_violation() => {
+                let exact: bool = sqlx::query_scalar(
+                    "SELECT server_name=? AND media_id=? AND method=? FROM media_thumbnails
+                     WHERE server_hash=UNHEX(SHA2(?,256)) AND media_hash=UNHEX(SHA2(?,256))
+                       AND width=? AND height=? AND method_hash=UNHEX(SHA2(?,256)) FOR SHARE",
+                )
+                .bind(server)
+                .bind(media_id)
+                .bind(method)
+                .bind(server)
+                .bind(media_id)
+                .bind(width)
+                .bind(height)
+                .bind(method)
+                .fetch_one(&mut *tx)
+                .await?;
+                if !exact {
+                    return Err(Error::Refused("thumbnail identity digest collision".into()));
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn thumbnails(&self, server: &ServerName, media_id: &str) -> Result<Vec<ThumbnailInfo>> {
+        let server = server.as_str().as_bytes();
+        let media_id = media_id.as_bytes();
+        let rows = sqlx::query(AssertSqlSafe(format!(
+            "SELECT width,height,CONVERT(method USING utf8mb4) AS method,content_type,size
+             FROM media_thumbnails WHERE {KEY}"
+        )))
+        .bind(server)
+        .bind(media_id)
+        .bind(server)
+        .bind(media_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut thumbs = Vec::with_capacity(rows.len());
+        for row in rows {
+            thumbs.push(ThumbnailInfo {
+                width: u32::try_from(row.try_get::<i32, _>("width")?).unwrap_or(0),
+                height: u32::try_from(row.try_get::<i32, _>("height")?).unwrap_or(0),
+                method: row.try_get("method")?,
+                content_type: row.try_get("content_type")?,
+                size: row.try_get("size")?,
+            });
+        }
+        thumbs.sort_unstable_by(|a, b| {
+            (a.width, a.height, &a.method).cmp(&(b.width, b.height, &b.method))
+        });
+        Ok(thumbs)
+    }
+
+    async fn remote_media_bytes(&self, local: &ServerName) -> Result<i64> {
+        let local = local.as_str().as_bytes();
+        // SUM(BIGINT) is DECIMAL. Parsing the integer catches an out-of-range
+        // total, which a server-side CAST AS SIGNED can truncate with a warning.
+        let total: String = sqlx::query_scalar(
+            "SELECT CAST(
+                COALESCE((SELECT SUM(size) FROM media WHERE server_name<>? AND NOT quarantined),0)
+                + COALESCE((SELECT SUM(t.size) FROM media_thumbnails t JOIN media m
+                    ON m.server_hash=t.server_hash AND m.media_hash=t.media_hash
+                    AND m.server_name=t.server_name AND m.media_id=t.media_id
+                    WHERE m.server_name<>? AND NOT m.quarantined),0)
+             AS CHAR)",
+        )
+        .bind(local)
+        .bind(local)
+        .fetch_one(&self.pool)
+        .await?;
+        total
+            .parse()
+            .map_err(|err| Error::Corrupt(format!("remote media byte total: {err}")))
+    }
+
+    async fn oldest_remote_media(
+        &self,
+        local: &ServerName,
+        limit: usize,
+    ) -> Result<Vec<MediaInfo>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let local = local.as_str().as_bytes();
+        // MySQL's BLOB sort compares only a prefix. Stream every candidate at
+        // the cutoff timestamp, keeping only the requested page by full ID.
+        let mut rows = sqlx::query(AssertSqlSafe(format!(
+            "WITH oldest AS (SELECT created_ts FROM media WHERE {EVICTABLE} ORDER BY created_ts LIMIT ?)
+             SELECT {COLUMNS} FROM media WHERE {EVICTABLE} AND created_ts <= (SELECT MAX(created_ts) FROM oldest)"
+        )))
+        .bind(local)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .bind(local)
+        .fetch(&self.pool);
+        let mut page = BTreeMap::new();
+        while let Some(row) = rows.try_next().await? {
+            let media = decode_media(&row)?;
+            let key = (
+                media.created_ts,
+                media.server_name.clone(),
+                media.media_id.clone(),
+            );
+            page.insert(key, media);
+            if page.len() > limit {
+                page.pop_last();
+            }
+        }
+        Ok(page.into_values().collect())
+    }
+
+    async fn delete_media(&self, server: &ServerName, media_id: &str) -> Result<()> {
+        let server = server.as_str().as_bytes();
+        let media_id = media_id.as_bytes();
+        let mut tx = self.pool.begin().await?;
+        for table in ["media_thumbnails", "media"] {
+            sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE {KEY}")))
+                .bind(server)
+                .bind(media_id)
+                .bind(server)
+                .bind(media_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn legacy_media_frozen_since(&self, now: Ts) -> Result<Ts> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO server_settings (name,value) VALUES (?,?)
+             ON DUPLICATE KEY UPDATE name=server_settings.name",
+        )
+        .bind(LEGACY_FROZEN_SINCE.as_bytes())
+        .bind(now.to_string())
+        .execute(&mut *tx)
+        .await?;
+        let value: String = sqlx::query_scalar("SELECT value FROM server_settings WHERE name=?")
+            .bind(LEGACY_FROZEN_SINCE.as_bytes())
+            .fetch_one(&mut *tx)
+            .await?;
+        let timestamp = value.parse().map_err(|err| {
+            Error::Corrupt(format!("server setting {LEGACY_FROZEN_SINCE}: {err}"))
+        })?;
+        tx.commit().await?;
+        Ok(timestamp)
+    }
+}

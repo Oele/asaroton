@@ -29,6 +29,7 @@ mod events;
 mod external_identities;
 mod federation;
 mod key_backup;
+mod media;
 mod memberships;
 mod migrations;
 mod oauth;
@@ -68,6 +69,12 @@ pub use migrations::MIGRATOR;
 pub struct MySqlStore {
     pool: MySqlPool,
     search_plaintext: Arc<AtomicBool>,
+}
+
+impl crate::Store for MySqlStore {
+    fn migrate(&self) -> futures::future::BoxFuture<'_, Result<()>> {
+        Box::pin(migrations::run(&self.pool))
+    }
 }
 
 impl MySqlStore {
