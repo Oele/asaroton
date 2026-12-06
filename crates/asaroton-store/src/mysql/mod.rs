@@ -11,6 +11,8 @@ mod account_data;
 mod accounts;
 mod migrations;
 mod one_time_keys;
+mod rooms;
+mod session_refresh;
 mod sessions;
 mod signing_keys;
 mod streams;
