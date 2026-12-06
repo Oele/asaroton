@@ -50,8 +50,14 @@ esac""")
         stub(tools / "sudo", """
 [ "$1 $2" = "-n /usr/local/sbin/asaroton-deploy" ]
 case "$3" in
+    backup-protocol)
+        echo local-protocol >> "$WORK/events"
+        echo 1 ;;
+    rollback)
+        [ "$4" = backup-v1 ]
+        echo local-rollback >> "$WORK/events" ;;
     deploy)
-        [ "$4" = "$DIGEST" ]
+        [ "$4 $5" = "$DIGEST backup-v1" ]
         echo local-upload >> "$WORK/events"
         cat > "$WORK/local" ;;
     status)
@@ -63,7 +69,16 @@ esac""")
         stub(tools / "sleep", '[ "$1" = 17 ]; echo soak >> "$WORK/events"')
         stub(tools / "ssh", """
 for arg do last=$arg; done
-[ "$last" = "/usr/local/sbin/asaroton-deploy deploy $DIGEST" ]
+if [ "$last" = "/usr/local/sbin/asaroton-deploy backup-protocol" ]; then
+    echo remote-protocol >> "$WORK/events"
+    echo "${REMOTE_PROTOCOL:-1}"
+    exit "${REMOTE_PROTOCOL_RC:-0}"
+fi
+if [ "$last" = "/usr/local/sbin/asaroton-deploy rollback backup-v1" ]; then
+    echo remote-rollback >> "$WORK/events"
+    exit 0
+fi
+[ "$last" = "/usr/local/sbin/asaroton-deploy deploy $DIGEST backup-v1" ]
 echo remote-upload >> "$WORK/events"
 cat > "$WORK/remote"
 """)
@@ -78,7 +93,8 @@ cat > "$WORK/remote"
         (self.root / "status").write_text(line + "\n")
         result = subprocess.run([self.deploy, "all"], cwd=self.root, text=True, capture_output=True,
                                 env={**self.env, "STATUS_EXIT": str(status_exit)}, timeout=10)
-        expected = ["check", "build", "local-upload", "soak", "local-status"]
+        expected = ["local-protocol", "remote-protocol", "check", "build",
+                    "local-upload", "soak", "local-status"]
         if uploaded:
             expected.append("remote-upload")
         output = result.stdout + result.stderr
@@ -91,6 +107,29 @@ cat > "$WORK/remote"
         else:
             self.assertFalse(remote.exists())
         return output.lower()
+
+    def test_incompatible_or_unreachable_remote_prevents_both_uploads(self):
+        events = self.root / "events"
+        for protocol, rc in (("0", "0"), ("1", "255")):
+            with self.subTest(protocol=protocol, rc=rc):
+                events.unlink(missing_ok=True)
+                result = subprocess.run(
+                    [self.deploy, "all"], cwd=self.root, text=True, capture_output=True,
+                    env={**self.env, "REMOTE_PROTOCOL": protocol, "REMOTE_PROTOCOL_RC": rc},
+                    timeout=10,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("pre-upgrade database dumps unavailable", result.stderr)
+                self.assertEqual(events.read_text().splitlines(), ["local-protocol", "remote-protocol"])
+
+    def test_rollback_uses_the_backup_capable_receiver_on_the_selected_host(self):
+        events = self.root / "events"
+        for host in ("local", "remote"):
+            with self.subTest(host=host):
+                events.unlink(missing_ok=True)
+                subprocess.run([self.deploy, f"rollback-{host}"], cwd=self.root, env=self.env,
+                               check=True, timeout=10)
+                self.assertEqual(events.read_text().splitlines(), [f"{host}-protocol", f"{host}-rollback"])
 
     def test_running_image_matches_after_soak(self):
         self.exercise("image=match", uploaded=True)

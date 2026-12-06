@@ -33,6 +33,12 @@ there() {   # there REQUEST: the binary, if any, is passed on standard input
     ssh -o BatchMode=yes -o ConnectTimeout=20 "$REMOTE" "$TOOL $1"
   fi
 }
+require_backup_receiver() {
+  local host=$1 receiver=$2 protocol
+  if ! protocol=$("$receiver" backup-protocol) || [ "$protocol" != 1 ]; then
+    die "$host: pre-upgrade database dumps unavailable; check the connection and the installed asaroton-deploy helper"
+  fi
+}
 announce() {   # best effort: an executable ~/.config/asaroton-deploy/announce is told what was deployed
   local hook="$HOME/.config/asaroton-deploy/announce"
   if [ -x "$hook" ]; then "$hook" "$1" >/dev/null 2>&1 || true; fi
@@ -70,11 +76,16 @@ case "$MODE" in
     if (( local_result != 0 )); then exit "$local_result"; fi
     exit "$remote_result"
     ;;
-  rollback-local) here rollback; exit ;;
-  rollback-remote) there rollback; exit ;;
+  rollback-local) require_backup_receiver "local host" here; here rollback backup-v1; exit ;;
+  rollback-remote) require_backup_receiver "${REMOTE:-remote host}" there; there "rollback backup-v1"; exit ;;
   all | local | remote) ;;
   *) die "unknown mode '$MODE' (all, local, remote, status, rollback-local, rollback-remote)" ;;
 esac
+
+# Check every selected host before modifying the first one. The upload also names
+# the protocol so a receiver replaced after this check cannot silently skip a dump.
+if [ "$MODE" != remote ]; then require_backup_receiver "local host" here; fi
+if [ "$MODE" != local ]; then require_backup_receiver "${REMOTE:-remote host}" there; fi
 
 git fetch -q origin
 REVISION=$(git rev-parse HEAD)
@@ -142,7 +153,7 @@ echo "binary ${SHA:0:12}"
 DONE=""
 
 if [ "$MODE" != remote ]; then
-  here deploy "$SHA" < "$BINARY"
+  here deploy "$SHA" backup-v1 < "$BINARY"
   DONE="$(hostname)"
 fi
 if [ "$MODE" = all ]; then
@@ -151,7 +162,7 @@ if [ "$MODE" = all ]; then
   check_after_soak
 fi
 if [ "$MODE" != local ]; then
-  there "deploy $SHA" < "$BINARY"
+  there "deploy $SHA backup-v1" < "$BINARY"
   DONE="${DONE:+$DONE and }${REMOTE#*@}"
 fi
 announce "Deployed \`$DESCRIPTION\` to $DONE (binary ${SHA:0:12})."

@@ -58,8 +58,30 @@ The server applies all seven even when optional OAuth and registration features 
 disabled. The `migrate` command also applies pending migrations. For the effect of
 migration 0038 on existing sessions, see [Administrative sessions](#administrative-sessions).
 
-Keep a consistent pre-upgrade backup and the matching binary. A health check can time out
-while PostgreSQL is still applying a migration. The receiver restores the old binary
+For systemd deployments, update the receiver on each target host from the tested checkout.
+An administrator can run `deploy/systemd/install-deploy.sh` as root without arguments to
+update an existing installation. This preserves the existing settings and SSH keys.
+The installed receiver must answer `asaroton-deploy backup-protocol` with `1`. The
+launcher checks every selected host before the first upload.
+
+When a candidate needs migrations, the receiver stops the local Asaroton service,
+creates a PostgreSQL custom-format dump of the database selected by the receiver's
+`DB` setting and decodes the archive with `pg_restore --file=/dev/null`. It takes the
+same precaution if either migration list is unavailable. An exact match between the
+database and candidate histories skips the dump. Allow space in `BACKUP_DIR` (default
+`/var/lib/asaroton-deploy/backups` with the standard settings). Use a private directory
+under an administrator-controlled parent on each host. The receiver logs the final path
+and retains earlier dumps.
+
+The receiver starts the candidate only after the dump succeeds. If the dump fails,
+it removes the partial file and resumes the previously running service. Clients can
+reconnect once the service has restarted. The archive includes committed writes up
+to the stop. Keep the dump with the matching binary. Restoring it later returns the
+database to that point in time. Keep regular backups of media, configuration and the server's other
+files as described under [Backup and restore](#backup-and-restore).
+
+A health check can time out while PostgreSQL is still applying a migration. The
+receiver restores the old binary
 automatically only if the database already recorded every candidate migration before
 startup and the same complete list is present at the deadline. It leaves the candidate
 installed and retains the replaced binary as `.replaced` if a migration was pending or

@@ -29,7 +29,8 @@ class DeployCheckLogs(unittest.TestCase):
                        '  rev-parse|log) echo 123abcd ;;\n'
                        '  *) exit 2 ;;\nesac')
             executable(tools / "date", "echo 20260101-120000")
-            for name in ("cargo", "sudo", "ssh"):
+            executable(tools / "sudo", '[ "$*" = "-n /usr/local/sbin/asaroton-deploy backup-protocol" ] || exit 99\necho 1')
+            for name in ("cargo", "ssh"):
                 executable(tools / name, "exit 99")
             cache = root / "cache with spaces"
             logs = cache / "asaroton-deploy"

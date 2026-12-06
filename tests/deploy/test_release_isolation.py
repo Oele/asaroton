@@ -23,7 +23,9 @@ class DeployReleaseIsolation(unittest.TestCase):
             sudo = tools / "sudo"
             sudo.write_text(
                 '#!/bin/sh\nset -eu\n'
+                'if [ "$1 $2 $3" = "-n /usr/local/sbin/asaroton-deploy backup-protocol" ]; then echo 1; exit 0; fi\n'
                 '[ "$1 $2 $3" = "-n /usr/local/sbin/asaroton-deploy deploy" ]\n'
+                '[ "$5" = backup-v1 ]\n'
                 'cat > "$RECEIVED"\nchmod +x "$RECEIVED"\n'
                 'printf "%s  %s\\n" "$4" "$RECEIVED" | sha256sum --check --status\n'
             )

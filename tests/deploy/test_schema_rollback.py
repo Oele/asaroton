@@ -24,7 +24,7 @@ def candidate_program(history):
 
 class SchemaRollback(unittest.TestCase):
     def exercise(self, before, after, *, restored=False, diagnostic=None, healthy=False,
-                 first_install=False, history=("1,2,38\n", 0)):
+                 first_install=False, history=("1,2,38\n", 0), expect_dump=None):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
             tools = root / "tools"
@@ -76,9 +76,12 @@ INCOMING="$WORK/incoming"
 LOG="$WORK/log"
 HEALTH_TIMEOUT=4
 SCHEMA_CMD='schema-read'
+STOP_CMD=true
+DUMP_CMD="printf 'fixture archive'"
+pg_restore() { [[ "$(cat -- "${!#}")" == "fixture archive" ]]; }
 RESTART_CMD='sha256sum "$BIN" >> "$WORK/restarts"'
 RESET_CMD='true'
-ACTIVE_CMD='true'
+ACTIVE_CMD='[ -f "$BIN" ]'
 IMAGE_CMD='true'
 """)
             env = {"PATH": f"{tools}:{os.defpath}", "ASAROTON_DEPLOY_CONF": str(config),
@@ -103,14 +106,19 @@ IMAGE_CMD='true'
                 self.assertFalse(replaced.exists())
             else:
                 self.assertEqual(replaced.read_text(), OLD)
+            dumps = list((root / "incoming/backups").glob("*.dump"))
+            if expect_dump is not None:
+                self.assertEqual(len(dumps), int(expect_dump))
             if not healthy:
-                self.assertEqual((root / "reads").read_text().splitlines(), ["before", "after"])
+                # A backup reads the schema again after stopping the writer.
+                expected_reads = ["before", "before", "after"] if dumps else ["before", "after"]
+                self.assertEqual((root / "reads").read_text().splitlines(), expected_reads)
             if diagnostic:
                 self.assertIn(diagnostic, result.stdout.lower())
                 self.assertIn(diagnostic, (root / "log").read_text().lower())
 
     def test_exact_verified_history_restores_running_binary(self):
-        self.exercise(("applied=1,2,38", 0), APPLIED, restored=True)
+        self.exercise(("applied=1,2,38", 0), APPLIED, restored=True, expect_dump=False)
 
     def test_pending_migrations_or_different_histories_retain_candidate(self):
         missing_middle = ("applied=1,38", 0)
@@ -162,10 +170,10 @@ IMAGE_CMD='true'
         self.exercise(empty, empty, history=("", 0), diagnostic="migration history")
 
     def test_healthy_candidate_can_deploy_with_unknown_before_version(self):
-        self.exercise(("", 1), APPLIED, healthy=True)
+        self.exercise(("", 1), APPLIED, healthy=True, expect_dump=True)
 
     def test_healthy_legacy_candidate_can_deploy(self):
-        self.exercise(("38", 0), ("38", 0), healthy=True, history=None)
+        self.exercise(("38", 0), ("38", 0), healthy=True, history=None, expect_dump=True)
 
     def test_healthy_first_install(self):
         self.exercise(("", 1), APPLIED, healthy=True, first_install=True)

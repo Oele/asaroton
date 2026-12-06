@@ -8,7 +8,7 @@ from pathlib import Path
 
 
 HELPER = Path(__file__).resolve().parents[2] / "deploy/systemd/asaroton-deploy.sh"
-MIGRATIONS = {"P": "1", "R": "1", "A": "1", "B": "1,2", "C": "1,2"}
+MIGRATIONS = {"P": "1", "R": "1", "A": "1", "B": "1,2", "C": "1,2", "D": "1,2,3"}
 
 
 def binary(name):
@@ -48,9 +48,35 @@ INCOMING="$WORK/incoming"
 LOG="$WORK/log"
 HEALTH_TIMEOUT=3
 SCHEMA_CMD='cat "$WORK/schema"'
-RESTART_CMD='"$BIN" --version >> "$WORK/restarts" && cp "$WORK/next-schema" "$WORK/schema" && echo "${IMAGE_AFTER_RESTART:-0}" > "$WORK/image-code"'
+BACKUP_DIR="$WORK/backups"
+STOP_CMD='echo stop >> "$WORK/stops" && touch "$WORK/stopped"'
+DUMP_CMD=fixture_dump
+fixture_dump() {
+    [[ ! -e $BIN || -f $WORK/stopped ]] || return 1
+    case "${DUMP_FAILURE:-}" in
+      write) printf partial; return 1 ;;
+      corrupt) printf partial ;;
+      *) printf 'complete fixture' ;;
+    esac
+}
+pg_restore() {
+    # Truncation after the archive catalog is invisible to a list-only check.
+    [[ " $* " == *" --list "* || " $* " == *" -l "* ]] ||
+        [[ "$(cat -- "${!#}")" == "complete fixture" ]]
+}
+RESTART_CMD=fixture_start
+fixture_start() {
+    if [[ -n ${DUMP_FAILURE:-} && -n $(find "$BACKUP_DIR" -type f ! -name "*.dump" -print -quit) ]]; then
+        echo 'partial dump still present during service recovery' >&2
+        return 1
+    fi
+    "$BIN" --version >> "$WORK/restarts" &&
+        rm -f "$WORK/stopped" &&
+        echo "applied=$("$BIN" migration-versions)" > "$WORK/schema" &&
+        echo "${IMAGE_AFTER_RESTART:-0}" > "$WORK/image-code"
+}
 RESET_CMD=true
-ACTIVE_CMD=true
+ACTIVE_CMD='[ -f "$BIN" ] && [ ! -e "$WORK/stopped" ]'
 IMAGE_CMD="${FIXTURE_IMAGE_CMD:-true}"
 """)
         self.env = {"PATH": f"{tools}:{os.defpath}", "WORK": work.name,
@@ -66,7 +92,6 @@ IMAGE_CMD="${FIXTURE_IMAGE_CMD:-true}"
     def deploy(self, name, *, healthy, expected, image_code=None, image_after_restart=0):
         data = binary(name)
         checksum = hashlib.sha256(data.encode()).hexdigest()
-        (self.root / "next-schema").write_text(f"applied={MIGRATIONS[name]}\n")
         env = {**self.env, "HEALTHY": "yes" if healthy else "no"}
         if image_code is not None:
             (self.root / "image-code").write_text(str(image_code))
@@ -161,6 +186,92 @@ RESET_CMD='echo reset >> "$WORK/restarts"'
                                 capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assert_state("P", "B", "A", ["B", "P"])
+
+    def test_only_a_schema_upgrade_stops_the_writer_and_creates_a_private_dump(self):
+        self.install("A")
+        self.deploy("R", healthy=True, expected=0)
+        self.assertFalse((self.root / "stops").exists())
+        self.deploy("B", healthy=True, expected=0)
+        backups = self.root / "backups"
+        archive, = backups.glob("*.dump")
+        self.assertEqual(archive.read_text(), "complete fixture")
+        self.assertEqual(archive.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(backups.stat().st_mode & 0o777, 0o700)
+        self.deploy("B", healthy=True, expected=0)
+        self.deploy("C", healthy=True, expected=0)
+        self.assertEqual((self.root / "stops").read_text().splitlines(), ["stop"])
+        self.assertEqual(list(backups.glob("*.dump")), [archive])
+        self.deploy("D", healthy=True, expected=0)
+        self.assertEqual(len(list(backups.glob("*.dump"))), 2)
+        self.assertEqual(archive.read_text(), "complete fixture")
+        self.assertEqual((self.root / "stops").read_text().splitlines(), ["stop", "stop"])
+
+    def test_failed_or_unreadable_dump_restarts_the_old_writer_without_migrating(self):
+        self.install("A")
+        self.install("P", ".previous")
+        backups = self.root / "backups"
+        backups.mkdir(mode=0o700)
+        earlier = backups / "earlier.dump"
+        earlier.write_text("previous archive")
+        for attempt, failure in enumerate(("write", "corrupt"), 1):
+            with self.subTest(failure=failure):
+                self.env["DUMP_FAILURE"] = failure
+                self.deploy("B", healthy=True, expected=1)
+                self.assertEqual(self.bin.read_text(), binary("A"))
+                self.assertEqual(self.bin.with_suffix(".previous").read_text(), binary("P"))
+                self.assertEqual((self.root / "schema").read_text(), "applied=1\n")
+                self.assertFalse((self.root / "stopped").exists())
+                self.assertEqual((self.root / "restarts").read_text().splitlines(), ["asaroton A"] * attempt)
+                self.assertEqual(list(backups.iterdir()), [earlier])
+                self.assertEqual(earlier.read_text(), "previous archive")
+
+    def test_retry_resumes_an_inactive_candidate_without_replacing_the_original_dump(self):
+        self.install("A")
+        (self.root / "no-start").touch()
+        with (self.root / "config").open("a") as out:
+            out.write("""
+RESTART_CMD='[ ! -e "$WORK/no-start" ] && fixture_start'
+systemctl() {
+    [[ $* = 'show -p ActiveState --value asaroton' ]] || return 1
+    if [[ -e $WORK/stopped ]]; then echo inactive; else echo active; fi
+}
+""")
+        self.deploy("B", healthy=True, expected=1)
+        self.assert_state("B", None, "A", [])
+        self.assertTrue((self.root / "stopped").is_file())
+        self.assertEqual((self.root / "schema").read_text(), "applied=1\n")
+        original, = (self.root / "backups").glob("*.dump")
+        original_inode = original.stat().st_ino
+        (self.root / "no-start").unlink()
+        self.deploy("B", healthy=True, expected=0)
+        self.assert_state("B", "A", None, ["B"])
+        self.assertEqual((self.root / "schema").read_text(), "applied=1,2\n")
+        self.assertEqual(original.stat().st_ino, original_inode)
+        self.assertEqual(original.read_text(), "complete fixture")
+
+    def test_retry_leaves_an_activating_candidate_with_a_pending_migration_running(self):
+        self.install("A")
+        state = self.root / "service-state"
+        state.write_text("active")
+        with (self.root / "config").open("a") as out:
+            out.write("""
+ACTIVE_CMD='[ "$(cat "$WORK/service-state")" = active ]'
+RESTART_CMD='echo attempt >> "$WORK/start-attempts" && rm -f "$WORK/stopped" && echo activating > "$WORK/service-state"'
+systemctl() {
+    [[ $* = 'show -p ActiveState --value asaroton' ]] || return 1
+    cat "$WORK/service-state"
+}
+""")
+        self.deploy("B", healthy=False, expected=2)
+        original, = (self.root / "backups").glob("*.dump")
+        self.deploy("B", healthy=False, expected=2)
+        self.assertEqual((self.root / "schema").read_text(), "applied=1\n")
+        # The ongoing migration completes; a later receipt can confirm the candidate.
+        (self.root / "schema").write_text("applied=1,2\n")
+        state.write_text("active")
+        self.deploy("B", healthy=True, expected=0)
+        self.assertEqual((self.root / "start-attempts").read_text().splitlines(), ["attempt"])
+        self.assertEqual(list((self.root / "backups").glob("*.dump")), [original])
 
     def test_identical_retries_follow_health_and_preserve_backups(self):
         self.start_failed_upgrade()
@@ -285,6 +396,9 @@ class InstalledImage(unittest.TestCase):
                 different = root / "different"
                 different.write_bytes(Path("/bin/true").read_bytes())
                 different.chmod(0o700)
+                known = root / "known"
+                known.write_text(binary("A"))
+                known.chmod(0o700)
                 self.assertFalse(copied.samefile(running))
 
                 config = root / "config"
@@ -297,6 +411,7 @@ SCHEMA_CMD='echo applied=1'
 ACTIVE_CMD=true
 RESET_CMD=true
 RESTART_CMD='echo restart >> "$WORK/restarts"'
+id() { [[ $1 = -u ]] && echo 1000; }
 systemctl() { [[ $* = 'show -p MainPID --value asaroton' ]] && echo "$FIXTURE_PID"; }
 curl() { if [[ $1 = -s ]]; then printf 200; fi; }
 date() { if [[ $1 = +%s ]]; then wc -l < "$WORK/ticks"; else command date "$@"; fi; }
@@ -304,7 +419,7 @@ sleep() { echo tick >> "$WORK/ticks"; }
 """)
                 (root / "ticks").touch()
                 for installed, expected, restarts in ((running, 0, []), (copied, 0, []),
-                                                       (different, 2, ["restart"])):
+                                                       (known, 2, ["restart"]), (different, 1, [])):
                     with self.subTest(installed=installed.name):
                         (root / "restarts").write_text("")
                         image = installed.read_bytes()

@@ -3,15 +3,17 @@
 # and puts the previous binary back if it is not.
 #
 #   asaroton-deploy status
-#   asaroton-deploy deploy SHA256 < binary      the binary arrives on standard input
-#   asaroton-deploy rollback
+#   asaroton-deploy backup-protocol
+#   asaroton-deploy deploy SHA256 [backup-v1] < binary
+#   asaroton-deploy rollback [backup-v1]
 #
 # Runs as root: directly (sudo) on the machine that builds, or as the forced command of an ssh
-# key on a remote host. In the second case the key can do nothing but the three commands above:
+# key on a remote host. In the second case the key can do nothing but the commands above:
 #   restrict,command="/usr/local/sbin/asaroton-deploy" ssh-ed25519 AAAA… asaroton-deploy
 #
 # What a deploy does, in order: receive the binary and compare its checksum with the one the
-# caller announced; run `--version` on it as the service user; keep the running binary as
+# caller announced; run `--version` on it as the service user; if migrations may be pending,
+# stop the writer and save a verified PostgreSQL dump on this host; keep the running binary as
 # `.previous`; install; restart; wait for the unit to be active and the client API to answer.
 # If that fails it restores the previous binary only when all of the candidate's migrations
 # were already applied before the restart and the recorded history stayed the same.
@@ -29,12 +31,15 @@ INCOMING=/var/lib/asaroton-deploy
 LOG=/var/log/asaroton-deploy.log
 MAX_BYTES=1073741824
 RESTART_CMD='systemctl restart "$UNIT"'
+STOP_CMD='systemctl stop "$UNIT"'
 RESET_CMD='systemctl reset-failed "$UNIT"'
 ACTIVE_CMD='systemctl is-active --quiet "$UNIT"'
 IMAGE_CMD=installed_image
 SCHEMA_CMD=applied_migrations
+DUMP_CMD='runuser -u postgres -- pg_dump --format=custom --dbname="$DB"'
 # shellcheck disable=SC1090
 [ -r "$CONF" ] && . "$CONF"
+BACKUP_DIR=${BACKUP_DIR:-"$INCOMING/backups"}
 
 say() { echo "$*"; echo "$(date '+%F %T') $*" >> "$LOG" 2>/dev/null; }
 die() { say "FAILED: $*"; exit 1; }
@@ -139,8 +144,84 @@ restart_installed() {
   eval "$RESTART_CMD" 8>&-
 }
 
+# Only restart the known old binary while a previous writer was stopped for a backup.
+# After the binary changes the new service might already have applied migrations.
+resume_binary=''
+partial_dump=''
+tmp=''
+cleanup() {
+  local rc=$?
+  trap - EXIT
+  # A failed dump may have filled the volume. Free its space before recovery.
+  [ -z "$partial_dump" ] || rm -f -- "$partial_dump"
+  [ -z "$tmp" ] || rm -f -- "$tmp"
+  if [ -n "$resume_binary" ]; then
+    if [ "$(sha_of "$BIN")" = "$resume_binary" ] &&
+       { eval "$ACTIVE_CMD" || restart_installed; } && healthy; then
+      say "Resumed the previous release after the interrupted upgrade"
+    else
+      say "FAILED: could not confirm recovery of the previous release. Check $UNIT."
+      rc=2
+    fi
+  fi
+  exit "$rc"
+}
+
+# Called under the deployment lock immediately before preparing a new service start.
+# An exact full history is the fast path. Old binaries, numeric-only schema commands,
+# and inconclusive readings get the same protection as a known pending migration.
+prepare_upgrade() {
+  local candidate=$1 image_differs=${2:-false} embedded stamp published old parent owner mode
+  read_schema
+  if [ "$schema_migrations" != unknown ] &&
+     embedded=$(read_line run_candidate "$candidate" migration-versions 2>/dev/null) &&
+     [ "$embedded" = "$schema_migrations" ]; then
+    return 0
+  fi
+  # A writer with access to the parent could replace even a mode-0700 child.
+  parent=$(dirname -- "$BACKUP_DIR") || die "cannot resolve the backup directory"
+  if ! read -r owner mode < <(stat -Lc '%u %a' -- "$parent") ||
+     [[ "$owner" != 0 && "$owner" != "$EUID" ]] || (( (8#$mode & 0022) != 0 )); then
+    die "the backup directory needs an existing trusted parent: $parent"
+  fi
+  if [ -L "$BACKUP_DIR" ] || ! mkdir -p -m 0700 -- "$BACKUP_DIR" ||
+     [ "$(stat -c '%u:%a' -- "$BACKUP_DIR")" != "$EUID:700" ]; then
+    die "backup directory must be private and owned by the deploy user: $BACKUP_DIR"
+  fi
+  if eval "$ACTIVE_CMD"; then
+    # If the unit is running another executable, starting BIN on backup failure
+    # could itself start a migration. Leave the existing writer alone in this case.
+    if [ ! -f "$BIN" ] || [ "$image_differs" = true ] ||
+       { [ "$IMAGE_CMD" = installed_image ] && ! installed_image; }; then
+      die "cannot safely resume the running image if backup fails; reconcile $UNIT with $BIN before upgrading"
+    fi
+    old=$(sha_of "$BIN")
+    [[ $old =~ ^[0-9a-f]{64}$ ]] || die "cannot identify the binary to resume"
+    resume_binary=$old
+  fi
+  eval "$STOP_CMD" 8>&- || die "could not stop $UNIT before the database backup"
+  # Capture the version actually backed up, after the old server has drained.
+  read_schema
+  stamp=$(date -u +%Y%m%dT%H%M%SZ) || die "cannot timestamp the database backup"
+  partial_dump=$(mktemp -- "$BACKUP_DIR/.schema-$schema_version-$stamp-XXXXXXXX") ||
+    die "cannot create the database backup"
+  if ! (set -o pipefail; eval "$DUMP_CMD") > "$partial_dump" 8>&- ||
+     [ ! -s "$partial_dump" ] || ! pg_restore --file=/dev/null -- "$partial_dump"; then
+    die "could not create and read back the pre-upgrade database dump"
+  fi
+  published="$BACKUP_DIR/${partial_dump##*/.}.dump"
+  # The hard link makes a complete private archive visible in one step and never
+  # replaces an earlier recovery point, including during retries of the same upload.
+  sync "$partial_dump" && ln -T -- "$partial_dump" "$published" && sync "$BACKUP_DIR" ||
+    die "could not publish the pre-upgrade database dump"
+  rm -- "$partial_dump" || die "cannot remove the temporary link to the dump"
+  partial_dump=''
+  say "Saved pre-upgrade database dump at $published (schema $schema_version)"
+}
+
 swap_in() {   # swap_in FILE: install FILE as the binary and restart
   install -m 0755 "$1" "$BIN.new" && mv -f "$BIN.new" "$BIN" || return 1
+  resume_binary=''
   [ "$(id -u)" = 0 ] && chown root:root "$BIN"
   restart_installed
 }
@@ -179,11 +260,22 @@ archive_replaced() {
 }
 
 verify_installed() {
-  local image_status=0
+  local pending=${1:-false} image_status=0 state schema_version schema_migrations
   eval "$IMAGE_CMD" || image_status=$?
   if [ "$image_status" = 2 ]; then
+    prepare_upgrade "$BIN" true
     say "The unit is running a different executable; restarting the installed binary on $(hostname)"
     restart_installed || die "could not restart the installed binary"
+  elif [ "$pending" = true ]; then
+    # A previous deploy may have stopped the writer and installed its candidate
+    # without reaching the restart. Never interrupt a running or activating unit.
+    state=$(systemctl show -p ActiveState --value "$UNIT" 2>/dev/null) || state=unknown
+    if [[ $state = inactive || $state = failed ]]; then
+      # Records left by older receivers do not prove that a dump was made.
+      prepare_upgrade "$BIN"
+      say "Resuming the installed candidate on $(hostname) after an interrupted deployment"
+      restart_installed || die "could not start the installed candidate"
+    fi
   fi
   if ! healthy; then
     say "FAILED: could not confirm that the installed binary is running and healthy on $(hostname). Recovery files retained."
@@ -198,7 +290,6 @@ deploy() {
   mkdir -p "$INCOMING" && chmod 755 "$INCOMING" || die "cannot use $INCOMING"
   rm -f "$INCOMING"/asaroton.??????
   tmp=$(mktemp "$INCOMING/asaroton.XXXXXX") || die "cannot create a file in $INCOMING"
-  trap 'rm -f "$tmp"' EXIT    # `tmp` is global on purpose: the trap runs after this function
   head -c "$MAX_BYTES" > "$tmp" || die "could not read the binary"
   got=$(sha_of "$tmp")
   [ "$got" = "$want" ] || die "checksum mismatch: announced $(short "$want"), received $(short "$got") ($(stat -c %s "$tmp") bytes)"
@@ -217,7 +308,7 @@ deploy() {
     if [[ -n $old && ( $old = "$candidate" || $old = "$prior_pending" ) ]]; then pending=true; fi
   fi
   if [ "$got" = "$old" ]; then
-    verify_installed || return $?
+    verify_installed "$pending" || return $?
     if [ "$pending" = true ]; then
       finish_backup "$got" "$saved"
     fi
@@ -228,9 +319,6 @@ deploy() {
   chmod 755 "$tmp"
   # Never run an uploaded binary as root, not even for --version.
   run_candidate "$tmp" --version 2>/dev/null | grep -q '^asaroton ' || die "the upload does not run as an asaroton binary"
-  read_schema
-  schema_before=$schema_version
-  migrations_before=$schema_migrations
   older_recovery=$pending
   if [ -n "$saved" ] && [ "$saved" != "$old" ]; then
     older_recovery=true
@@ -240,6 +328,9 @@ deploy() {
       saved=''
     fi
   fi
+  prepare_upgrade "$tmp"
+  schema_before=$schema_version
+  migrations_before=$schema_migrations
   if [ -z "$saved" ] && [ -n "$old" ] && [ "$pending" = false ]; then
     cp -pf -- "$BIN" "$BIN.replaced.new" && mv -fT -- "$BIN.replaced.new" "$BIN.replaced" ||
       die "could not save the installed binary at $BIN.replaced"
@@ -297,13 +388,14 @@ deploy() {
 
 rollback() {
   [ -f "$BIN.previous" ] || die "there is no previous binary on $(hostname)"
-  local cur prev
+  local cur prev schema_version schema_migrations
   cur=$(sha_of "$BIN"); prev=$(sha_of "$BIN.previous")
   if [ "$cur" = "$prev" ]; then
     verify_installed || return $?
     say "the previous binary is already installed and healthy"
     return 0
   fi
+  prepare_upgrade "$BIN.previous"
   # A manual switch ends the association between the candidate and its saved binary.
   # Keep the saved executable for recovery.
   rm -f -- "$BIN.replaced-for" || die "cannot clear the pending deployment record"
@@ -327,9 +419,14 @@ lock() {
   exec 8>"$INCOMING/.lock" || die "cannot open the lock in $INCOMING"
   flock -n 8 || die "another deploy is running on $(hostname)"
 }
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 case "${1:-} $#" in
+  "backup-protocol 1") echo 1 ;;
   "status 1") status ;;
   "deploy 2") lock; deploy "$2" ;;
+  "deploy 3") [ "$3" = backup-v1 ] || exit 64; lock; deploy "$2" ;;
   "rollback 1") lock; rollback ;;
-  *) echo "usage: asaroton-deploy status | deploy SHA256 < binary | rollback" >&2; exit 64 ;;
+  "rollback 2") [ "$2" = backup-v1 ] || exit 64; lock; rollback ;;
+  *) echo "usage: asaroton-deploy backup-protocol | status | deploy SHA256 [backup-v1] < binary | rollback [backup-v1]" >&2; exit 64 ;;
 esac
