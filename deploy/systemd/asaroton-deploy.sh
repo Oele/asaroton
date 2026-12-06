@@ -13,9 +13,9 @@
 # What a deploy does, in order: receive the binary and compare its checksum with the one the
 # caller announced; run `--version` on it as the service user; keep the running binary as
 # `.previous`; install; restart; wait for the unit to be active and the client API to answer.
-# If that fails it restores the previous binary and restarts again, unless the new build
-# changed the database schema: an older binary may not start on a newer schema, so then it
-# stops and says so instead of guessing.
+# If that fails it restores the previous binary only when the schema readings before
+# and after the restart confirm the same version. An older binary may not start on a
+# newer schema.
 #
 # Settings: /etc/default/asaroton-deploy (see install-deploy.sh).
 set -u
@@ -40,7 +40,20 @@ say() { echo "$*"; echo "$(date '+%F %T') $*" >> "$LOG" 2>/dev/null; }
 die() { say "FAILED: $*"; exit 1; }
 sha_of() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
 short() { printf '%.12s' "${1:-none}"; }
-schema() { eval "$SCHEMA_CMD" 2>/dev/null | head -n 1; }
+schema() {
+  local version
+  # The marker preserves all rows, including a trailing empty row, through command substitution.
+  if version=$(set -o pipefail; eval "$SCHEMA_CMD" 2>/dev/null && printf '.'); then
+    version=${version%.}
+    version=${version%$'\n'}
+    # Normalize decimal strings without relying on the shell's integer range.
+    if [[ $version =~ ^0*([0-9]+)$ ]]; then
+      printf '%s\n' "${BASH_REMATCH[1]}"
+      return
+    fi
+  fi
+  printf '%s\n' unknown
+}
 
 healthy() {
   # Active and answering, twice in a row, so a process that starts and dies does not pass.
@@ -77,7 +90,7 @@ swap_in() {   # swap_in FILE: install FILE as the binary and restart
 }
 
 deploy() {
-  local want=$1 got old schema_before started
+  local want=$1 got old schema_before schema_after started
   [[ "$want" =~ ^[0-9a-f]{64}$ ]] || die "the checksum must be 64 hex characters"
   mkdir -p "$INCOMING" && chmod 755 "$INCOMING" || die "cannot use $INCOMING"
   rm -f "$INCOMING"/asaroton.??????
@@ -108,12 +121,22 @@ deploy() {
     say "deployed $(short "$got") on $(hostname): healthy after $(( $(date +%s) - started ))s (previous $(short "$old"), schema $(schema))"
     return 0
   fi
-  if [ "$(schema)" != "$schema_before" ]; then
-    say "FAILED: $(short "$got") is not healthy on $(hostname), and it changed the database schema from $schema_before to $(schema)." \
-        "The previous binary may not start on the new schema, so nothing was rolled back; it is kept as $BIN.replaced. Needs a person."
+  schema_after=$(schema)
+  if [ "$schema_before" = unknown ] || [ "$schema_after" = unknown ]; then
+    say "FAILED: $(short "$got") is not healthy on $(hostname). Could not verify the database schema (before=$schema_before, after=$schema_after)." \
+        "Automatic rollback skipped. Check $BIN.replaced for the prior binary. Needs a person."
     exit 2
   fi
-  if [ -f "$BIN.replaced" ] && swap_in "$BIN.replaced" && healthy; then
+  if [ "$schema_after" != "$schema_before" ]; then
+    say "FAILED: $(short "$got") is not healthy on $(hostname), and it changed the database schema from $schema_before to $schema_after." \
+        "Automatic rollback skipped. Check $BIN.replaced for the prior binary. Needs a person."
+    exit 2
+  fi
+  if [ ! -f "$BIN.replaced" ]; then
+    say "FAILED: $(short "$got") is not healthy on $(hostname) and there is no prior binary for automatic rollback. Needs a person."
+    exit 2
+  fi
+  if swap_in "$BIN.replaced" && healthy; then
     rm -f "$BIN.replaced"
     say "FAILED: $(short "$got") did not become healthy on $(hostname) within ${HEALTH_TIMEOUT}s; rolled back to $(short "$old"), which is healthy"
     exit 1
