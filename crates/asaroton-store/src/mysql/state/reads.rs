@@ -1,0 +1,264 @@
+use std::collections::{BTreeMap, HashSet};
+
+use async_trait::async_trait;
+use ruma::{EventId, OwnedEventId, RoomId, events::StateEventType};
+
+use super::{apply_state_delta, create_group, lock_room};
+use crate::mysql::{MySqlStore, events::EVENT_COLUMNS};
+use crate::postgres::EventRow;
+use crate::{
+    CurrentStateDelta, CurrentStateEntry, Error, Result, StateDelta, StateGroupId, StateStore,
+    StoredEvent,
+};
+
+fn event_id(id: String) -> Result<OwnedEventId> {
+    OwnedEventId::try_from(id).map_err(|e| Error::Corrupt(e.to_string()))
+}
+
+fn entry(ty: String, key: String, id: String) -> Result<CurrentStateEntry> {
+    Ok(CurrentStateEntry {
+        event_type: StateEventType::from(ty),
+        state_key: key,
+        event_id: event_id(id)?,
+    })
+}
+
+const KEY_FILTER: &str =
+    "AND EXISTS (SELECT 1 FROM JSON_TABLE(?, '$[*]' COLUMNS (
+        ty LONGTEXT CHARACTER SET utf8mb4 PATH '$[0]', sk LONGTEXT CHARACTER SET utf8mb4 PATH '$[1]'
+     )) AS wanted WHERE s.event_type = CAST(wanted.ty AS BINARY) AND s.state_key = CAST(wanted.sk AS BINARY))";
+
+#[derive(sqlx::FromRow)]
+struct GroupRow {
+    prev_group: Option<StateGroupId>,
+    event_type: Option<String>,
+    state_key: Option<String>,
+    event_id: Option<String>,
+}
+
+async fn read_group(
+    store: &MySqlStore,
+    group: StateGroupId,
+    keys: Option<&[(StateEventType, String)]>,
+) -> Result<Vec<CurrentStateEntry>> {
+    let filter = if keys.is_some() { KEY_FILTER } else { "" };
+    let encoded = keys.map(serde_json::to_string).transpose()?;
+    // Walk at most 128 groups per statement. Even an empty group returns its
+    // parent through the LEFT JOIN, so deep sparse branches do not get truncated.
+    let sql = format!(
+        "WITH RECURSIVE chain (id, room_pk, prev_group, distance) AS (
+           SELECT id, room_pk, prev_group, 0 FROM state_groups WHERE id = ?
+           UNION ALL SELECT g.id, g.room_pk, g.prev_group, c.distance + 1
+           FROM chain c JOIN state_groups g ON g.id = c.prev_group AND g.room_pk = c.room_pk
+           WHERE c.distance < 127
+         )
+         SELECT c.prev_group, CONVERT(s.event_type USING utf8mb4) AS event_type,
+                CONVERT(s.state_key USING utf8mb4) AS state_key, CONVERT(e.event_id USING utf8mb4) AS event_id
+         FROM chain c LEFT JOIN state_groups_state s ON s.state_group = c.id AND s.room_pk = c.room_pk {filter}
+         LEFT JOIN events e ON e.id = s.event_pk AND e.room_pk = c.room_pk ORDER BY c.distance"
+    );
+    let mut tx = store.pool.begin().await?;
+    let mut state = BTreeMap::new();
+    let mut visited = HashSet::new();
+    let mut cursor = Some(group);
+    while let Some(group) = cursor.take() {
+        if !visited.insert(group) {
+            return Err(Error::Corrupt("cyclic state group chain".into()));
+        }
+        let mut query =
+            sqlx::query_as::<_, GroupRow>(sqlx::AssertSqlSafe(sql.as_str())).bind(group);
+        if let Some(keys) = &encoded {
+            query = query.bind(keys);
+        }
+        for row in query.fetch_all(&mut *tx).await? {
+            cursor = row.prev_group;
+            match (row.event_type, row.state_key, row.event_id) {
+                (Some(ty), Some(key), Some(id)) => {
+                    state.entry((ty, key)).or_insert(id);
+                }
+                (None, None, None) => (),
+                _ => return Err(Error::Corrupt("incomplete state group entry".into())),
+            }
+        }
+        if keys.is_some_and(|keys| state.len() == keys.len()) {
+            break;
+        }
+    }
+    tx.commit().await?;
+    state
+        .into_iter()
+        .map(|((ty, key), id)| entry(ty, key, id))
+        .collect()
+}
+
+enum PduFilter<'a> {
+    All,
+    Type(&'a StateEventType),
+    Keys(&'a [(StateEventType, String)]),
+}
+
+async fn read_pdus(
+    store: &MySqlStore,
+    room: &RoomId,
+    filter: PduFilter<'_>,
+) -> Result<Vec<StoredEvent>> {
+    let restriction = match filter {
+        PduFilter::All => "",
+        PduFilter::Type(_) => "AND s.type_hash = UNHEX(SHA2(?,256)) AND s.event_type = ?",
+        PduFilter::Keys(_) => KEY_FILTER,
+    };
+    let room = room.as_str().as_bytes();
+    let mut query = sqlx::query_as::<_, EventRow>(sqlx::AssertSqlSafe(format!(
+        "SELECT {EVENT_COLUMNS} FROM rooms r JOIN current_state_events s ON s.room_pk = r.id
+         JOIN events e ON e.id = s.event_pk AND e.room_pk = r.id
+         WHERE r.room_hash = UNHEX(SHA2(?,256)) AND r.room_id = ? {restriction}"
+    )))
+    .bind(room)
+    .bind(room);
+    match filter {
+        PduFilter::All => (),
+        PduFilter::Type(ty) => {
+            let ty = ty.to_string().into_bytes();
+            query = query.bind(ty.clone()).bind(ty);
+        }
+        PduFilter::Keys(keys) => query = query.bind(serde_json::to_string(keys)?),
+    }
+    let mut events = query
+        .fetch_all(&store.pool)
+        .await?
+        .into_iter()
+        .map(StoredEvent::try_from)
+        .collect::<Result<Vec<_>>>()?;
+    events.sort_by_cached_key(|event| {
+        (
+            event.pdu.event_type().to_string(),
+            event.pdu.state_key().map(str::to_owned),
+        )
+    });
+    Ok(events)
+}
+
+#[async_trait]
+impl StateStore for MySqlStore {
+    async fn create_state_group(
+        &self,
+        room: &RoomId,
+        parent: Option<StateGroupId>,
+        delta: &StateDelta,
+    ) -> Result<StateGroupId> {
+        let mut tx = self.pool.begin().await?;
+        let room = lock_room(&mut tx, room).await?;
+        let group = create_group(&mut tx, room, parent, delta).await?;
+        tx.commit().await?;
+        Ok(group)
+    }
+
+    async fn apply_current_state_delta(
+        &self,
+        room: &RoomId,
+        delta: &CurrentStateDelta,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let room = lock_room(&mut tx, room).await?;
+        apply_state_delta(&mut tx, room, delta).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    async fn state_at_group(&self, group: StateGroupId) -> Result<Vec<CurrentStateEntry>> {
+        read_group(self, group, None).await
+    }
+
+    async fn state_at_group_filtered(
+        &self,
+        group: StateGroupId,
+        keys: &[(StateEventType, String)],
+    ) -> Result<Vec<CurrentStateEntry>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        read_group(self, group, Some(keys)).await
+    }
+
+    async fn state_group_before(&self, id: &EventId) -> Result<Option<StateGroupId>> {
+        let id = id.as_str().as_bytes();
+        let before: Option<Option<i64>> = sqlx::query_scalar(
+            "SELECT IF(e.state_key IS NULL, g.id, g.prev_group)
+             FROM events e LEFT JOIN state_groups g ON g.id = e.state_group AND g.room_pk = e.room_pk
+             WHERE e.event_hash = UNHEX(SHA2(?,256)) AND e.event_id = ?",
+        )
+        .bind(id)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(before.flatten())
+    }
+
+    async fn current_state(&self, room: &RoomId) -> Result<Vec<CurrentStateEntry>> {
+        let room = room.as_str().as_bytes();
+        let mut rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT CONVERT(s.event_type USING utf8mb4), CONVERT(s.state_key USING utf8mb4),
+                    CONVERT(e.event_id USING utf8mb4)
+             FROM rooms r JOIN current_state_events s ON s.room_pk = r.id
+             JOIN events e ON e.id = s.event_pk AND e.room_pk = r.id
+             WHERE r.room_hash = UNHEX(SHA2(?,256)) AND r.room_id = ?",
+        )
+        .bind(room)
+        .bind(room)
+        .fetch_all(&self.pool)
+        .await?;
+        // A SQL filesort on a BLOB only compares its first max_sort_length bytes.
+        rows.sort_unstable();
+        rows.into_iter()
+            .map(|(ty, key, id)| entry(ty, key, id))
+            .collect()
+    }
+
+    async fn current_state_event(
+        &self,
+        room: &RoomId,
+        ty: &StateEventType,
+        key: &str,
+    ) -> Result<Option<OwnedEventId>> {
+        let room = room.as_str().as_bytes();
+        let ty = ty.to_string();
+        let event: Option<String> = sqlx::query_scalar(
+            "SELECT CONVERT(e.event_id USING utf8mb4) FROM rooms r
+             JOIN current_state_events s ON s.room_pk = r.id JOIN events e ON e.id = s.event_pk
+             WHERE r.room_hash = UNHEX(SHA2(?,256)) AND r.room_id = ?
+               AND s.type_hash = UNHEX(SHA2(?,256)) AND s.event_type = ?
+               AND s.key_hash = UNHEX(SHA2(?,256)) AND s.state_key = ?",
+        )
+        .bind(room)
+        .bind(room)
+        .bind(ty.as_bytes())
+        .bind(ty.as_bytes())
+        .bind(key.as_bytes())
+        .bind(key.as_bytes())
+        .fetch_optional(&self.pool)
+        .await?;
+        event.map(event_id).transpose()
+    }
+
+    async fn current_state_pdus(&self, room: &RoomId) -> Result<Vec<StoredEvent>> {
+        read_pdus(self, room, PduFilter::All).await
+    }
+
+    async fn current_state_pdus_of_type(
+        &self,
+        room: &RoomId,
+        ty: &StateEventType,
+    ) -> Result<Vec<StoredEvent>> {
+        read_pdus(self, room, PduFilter::Type(ty)).await
+    }
+
+    async fn current_state_pdus_for(
+        &self,
+        room: &RoomId,
+        keys: &[(StateEventType, String)],
+    ) -> Result<Vec<StoredEvent>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        read_pdus(self, room, PduFilter::Keys(keys)).await
+    }
+}

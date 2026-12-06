@@ -26,6 +26,15 @@ const TABLE_VERSIONS: &[(&str, i64)] = &[
     ("refresh_tokens", 5),
     ("rooms", 6),
     ("room_aliases", 6),
+    ("state_groups", 7),
+    ("events", 7),
+    ("event_edges", 7),
+    ("event_auth", 7),
+    ("missing_events", 7),
+    ("forward_extremities", 7),
+    ("state_groups_state", 8),
+    ("current_state_events", 8),
+    ("room_memberships", 8),
 ];
 
 pub(super) const CREATE_HISTORY: &str = "CREATE TABLE IF NOT EXISTS asaroton_mysql_migrations (
