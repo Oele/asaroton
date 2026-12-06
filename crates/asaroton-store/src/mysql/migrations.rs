@@ -66,6 +66,9 @@ const TABLE_VERSIONS: &[(&str, i64)] = &[
     ("federation_received_to_device", 21),
     ("dehydrated_devices", 22),
     ("pushers", 22),
+    ("delayed_events", 23),
+    ("event_delay_ids", 23),
+    ("thread_subscriptions", 24),
 ];
 
 pub(super) const CREATE_HISTORY: &str = "CREATE TABLE IF NOT EXISTS asaroton_mysql_migrations (

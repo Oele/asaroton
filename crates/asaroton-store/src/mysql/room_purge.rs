@@ -56,6 +56,7 @@ impl MySqlStore {
             streams::lock(&mut tx, SyncStream::AccountData).await?;
         }
         streams::lock(&mut tx, SyncStream::Receipts).await?;
+        streams::lock(&mut tx, SyncStream::ThreadSubscriptions).await?;
         outbox::prune(&mut tx, room, pk, before).await?;
         for statement in [
             "DELETE a FROM events_awaiting_auth a
@@ -74,19 +75,27 @@ impl MySqlStore {
         if before.is_none() {
             delete_room_records(&mut tx, identity, pk).await?;
         } else {
-            let sql = format!(
-                "DELETE r FROM receipts r WHERE r.room_hash=UNHEX(SHA2(?,256))
-                AND r.room_id=? AND EXISTS (SELECT 1 FROM events e WHERE {SELECTED}
-                AND (e.event_id=r.event_id OR e.event_id=r.thread_id))"
-            );
-            sqlx::query(sqlx::AssertSqlSafe(sql))
-                .bind(identity)
-                .bind(identity)
-                .bind(pk)
-                .bind(before)
-                .bind(before)
-                .execute(&mut *tx)
-                .await?;
+            for statement in [
+                format!(
+                    "DELETE r FROM receipts r WHERE r.room_hash=UNHEX(SHA2(?,256))
+                     AND r.room_id=? AND EXISTS (SELECT 1 FROM events e WHERE {SELECTED}
+                     AND (e.event_id=r.event_id OR e.event_id=r.thread_id))"
+                ),
+                format!(
+                    "DELETE t FROM thread_subscriptions t JOIN events e
+                     ON t.root_hash=e.event_hash AND t.thread_root=e.event_id
+                     WHERE t.room_hash=UNHEX(SHA2(?,256)) AND t.room_id=? AND {SELECTED}"
+                ),
+            ] {
+                sqlx::query(sqlx::AssertSqlSafe(statement))
+                    .bind(identity)
+                    .bind(identity)
+                    .bind(pk)
+                    .bind(before)
+                    .bind(before)
+                    .execute(&mut *tx)
+                    .await?;
+            }
         }
         // Outgoing prev/auth edges, missing predecessor records and extremities
         // all reference an event surrogate and cascade on its deletion.
@@ -134,6 +143,7 @@ async fn delete_room_records(
         "DELETE FROM events_awaiting_auth WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?",
         "DELETE FROM invite_state WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?",
         "DELETE FROM room_aliases WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?",
+        "DELETE FROM thread_subscriptions WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?",
         "DELETE FROM receipts WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?",
     ] {
         sqlx::query(stmt)

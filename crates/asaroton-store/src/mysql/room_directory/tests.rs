@@ -11,7 +11,7 @@ use sqlx::{Connection, MySqlConnection};
 use crate as asaroton_store;
 use crate::{
     AccountDataStore, CurrentStateDelta, EventState, FederationStore, OutboxKind, PersistEvent,
-    Receipt, RoomAlias, RoomInfo, StateStore, mysql::MySqlStore,
+    Receipt, RoomAlias, RoomInfo, StateStore, ThreadSubscriptionStore, mysql::MySqlStore,
 };
 include!("../../../tests/fixtures/room_directory.rs");
 
@@ -348,8 +348,16 @@ async fn remote_only(db: &MySqlStore) {
     })
     .await
     .unwrap();
+    let root = event_id!("$foreign");
+    db.subscribe_thread(user, room, root, false).await.unwrap();
     assert!(db.get_room(room).await.unwrap().is_none());
     db.purge_room(room).await.unwrap();
+    assert!(
+        db.get_thread_subscription(user, room, root)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(db.get_alias(alias).await.unwrap().is_none());
     assert!(db.get_invite_state(room, user).await.unwrap().is_none());
     assert!(
@@ -520,9 +528,23 @@ async fn exercise(db: &MySqlStore, f: &Data) {
     let user = user_id!("@a:x");
     let queue = || db.outbox_for(server_name!("remote.test"), 10, 10, &[]);
     let original = queue().await.unwrap();
+    let b = f.other.room_id();
+    let old = f.old.event_id();
+    let tip = f.tip.event_id();
+    db.unsubscribe_thread(user, a, old, 3).await.unwrap();
+    db.subscribe_thread(user, a, tip, false).await.unwrap();
+    db.subscribe_thread(user, b, old, true).await.unwrap();
     let tokens = db.stream_positions().await.unwrap();
     sqlx::raw_sql("CREATE TRIGGER stop_purge BEFORE DELETE ON events FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='rollback'").execute(&db.pool).await.unwrap();
     assert!(db.purge_history(a, 9).await.is_err());
+    assert_eq!(
+        db.get_thread_subscription(user, a, old)
+            .await
+            .unwrap()
+            .unwrap()
+            .unsubscribed_at,
+        Some(3)
+    );
     assert_eq!(queue().await.unwrap(), original);
     assert!(db.get_event(f.old.event_id()).await.unwrap().is_some());
     sqlx::raw_sql("DROP TRIGGER stop_purge")
@@ -531,6 +553,18 @@ async fn exercise(db: &MySqlStore, f: &Data) {
         .unwrap();
     assert_eq!(db.purge_history(a, 9).await.unwrap(), 1);
     assert_eq!(db.purge_history(a, 9).await.unwrap(), 0);
+    assert!(
+        db.get_thread_subscription(user, a, old)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db.get_thread_subscription(user, a, tip)
+            .await
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(
         db.forward_extremities(a).await.unwrap(),
         vec![f.tip.event_id().to_owned()]
@@ -559,6 +593,12 @@ async fn exercise(db: &MySqlStore, f: &Data) {
     verify_survivor(db, f).await;
     sqlx::raw_sql("CREATE TRIGGER stop_purge BEFORE DELETE ON rooms FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='rollback'").execute(&db.pool).await.unwrap();
     assert!(db.purge_room(a).await.is_err());
+    assert!(
+        db.get_thread_subscription(user, a, tip)
+            .await
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(queue().await.unwrap(), partial);
     assert_eq!(db.current_state(a).await.unwrap().len(), 4);
     sqlx::raw_sql("DROP TRIGGER stop_purge")
@@ -567,6 +607,19 @@ async fn exercise(db: &MySqlStore, f: &Data) {
         .unwrap();
     db.purge_room(a).await.unwrap();
     db.purge_room(a).await.unwrap();
+    assert!(
+        db.get_thread_subscription(user, a, tip)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db.get_thread_subscription(user, b, old)
+            .await
+            .unwrap()
+            .unwrap()
+            .automatic
+    );
     assert_eq!(db.stream_positions().await.unwrap(), tokens);
     verify_gone(db, f).await;
 }

@@ -15,6 +15,7 @@ use crate::{Error, Result};
 mod account_data;
 mod accounts;
 mod auth_rechecks;
+mod delayed_events;
 mod device_keys;
 mod device_lists;
 mod device_settings;
@@ -46,6 +47,7 @@ mod sticky;
 mod streams;
 #[cfg(test)]
 mod tests;
+mod thread_subscriptions;
 #[cfg(test)]
 mod timeline_tests;
 mod to_device;
