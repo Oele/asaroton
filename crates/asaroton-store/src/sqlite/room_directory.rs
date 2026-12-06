@@ -1,0 +1,122 @@
+//! Directory cache invalidation and the administrator's room listing.
+
+use super::SqliteStore;
+use crate::{
+    Error, PublicRoomText, Result, RoomInfo,
+    room_rows::{ROOM_COLUMNS, RoomRow},
+};
+use ruma::OwnedRoomId;
+use sqlx::{Row, types::Json};
+
+/// PostgreSQL wraps its admin query in '%' and treats '%' and '_' as ILIKE
+/// wildcards. Escape every literal before handing the result to SQLite REGEXP.
+/// Wrapping first matters: a trailing backslash escapes the final percent.
+fn search_pattern(term: &str) -> String {
+    let source = format!("%{term}%");
+    let mut chars = source.chars();
+    let mut literal = String::new();
+    let mut output = String::from(r"(?is)\A");
+    let mut previous_percent = false;
+    while let Some(c) = chars.next() {
+        if c == '%' || c == '_' {
+            output.push_str(&regex::escape(&literal));
+            literal.clear();
+            if c == '_' {
+                output.push('.');
+            } else if !previous_percent {
+                output.push_str(".*");
+            }
+            previous_percent = c == '%';
+        } else {
+            // The final character of source is always '%', so '\' has a successor.
+            literal.push(if c == '\\' {
+                chars.next().unwrap_or(c)
+            } else {
+                c
+            });
+            previous_percent = false;
+        }
+    }
+    output.push_str(&regex::escape(&literal));
+    output.push_str(r"\z");
+    output
+}
+
+fn directory_field(json: Option<&str>, key: &str) -> Option<String> {
+    let event: serde_json::Value = serde_json::from_str(json?).ok()?;
+    event.get("content")?.get(key)?.as_str().map(str::to_owned)
+}
+
+pub(super) async fn public_rooms_text(
+    store: &SqliteStore,
+    rooms: Option<&[OwnedRoomId]>,
+) -> Result<Vec<PublicRoomText>> {
+    // Keep public rooms without directory metadata. Parse the strings using serde:
+    // names can contain NUL, and invalid or non-string fields are simply absent.
+    let rows = sqlx::query(
+        "SELECT r.room_id,
+                    MAX(CASE WHEN c.event_type = 'm.room.name' THEN e.json END) AS name,
+                    MAX(CASE WHEN c.event_type = 'm.room.topic' THEN e.json END) AS topic,
+                    MAX(CASE WHEN c.event_type = 'm.room.canonical_alias' THEN e.json END) AS alias
+             FROM rooms r LEFT JOIN current_state_events c
+               ON c.room_id = r.room_id AND c.state_key = ''
+              AND c.event_type IN ('m.room.name', 'm.room.topic', 'm.room.canonical_alias')
+             LEFT JOIN events e ON e.event_id = c.event_id AND e.room_id = r.room_id
+             WHERE r.is_public AND (?1 IS NULL OR r.room_id IN (SELECT value FROM json_each(?1)))
+             GROUP BY r.room_id ORDER BY r.created_ts, r.room_id",
+    )
+    .bind(rooms.map(Json))
+    .fetch_all(&store.pool)
+    .await?;
+    rows.into_iter()
+        .map(|r| {
+            Ok(PublicRoomText {
+                room_id: OwnedRoomId::try_from(r.try_get::<String, _>("room_id")?)
+                    .map_err(|e| Error::Corrupt(format!("room id: {e}")))?,
+                name: directory_field(r.try_get("name")?, "name"),
+                topic: directory_field(r.try_get("topic")?, "topic"),
+                alias: directory_field(r.try_get("alias")?, "alias"),
+            })
+        })
+        .collect()
+}
+
+pub(super) async fn list_rooms(
+    store: &SqliteStore,
+    search: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> Result<(Vec<RoomInfo>, i64)> {
+    if limit < 0 || offset < 0 {
+        return Err(Error::Refused("negative room page limit or offset".into()));
+    }
+    let pattern = search.map(search_pattern);
+    // Keep the entire name event searchable to match the PostgreSQL admin API.
+    let filter = "WHERE ?1 IS NULL OR room_id REGEXP ?1
+                 OR EXISTS (SELECT 1 FROM room_aliases a WHERE a.room_id = rooms.room_id AND a.alias REGEXP ?1)
+                 OR EXISTS (SELECT 1 FROM current_state_events c JOIN events e ON e.event_id = c.event_id
+                            WHERE c.room_id = rooms.room_id AND c.event_type = 'm.room.name' AND e.json REGEXP ?1)";
+    let mut tx = store.pool.begin().await?;
+    let sql = format!(
+        "SELECT {ROOM_COLUMNS} FROM rooms {filter} ORDER BY created_ts DESC, room_id LIMIT ?2 OFFSET ?3"
+    );
+    let rows: Vec<RoomRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(&pattern)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&mut *tx)
+        .await?;
+    let total = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM rooms {filter}"
+    )))
+    .bind(pattern)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok((
+        rows.into_iter()
+            .map(RoomInfo::try_from)
+            .collect::<Result<_>>()?,
+        total,
+    ))
+}

@@ -1,0 +1,239 @@
+//! E2EE device-list changes and per-device inboxes used by incremental sync.
+
+use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, ServerName, UserId};
+use serde_json::Value;
+use sqlx::types::Json;
+
+use super::{SqliteStore, streams};
+use crate::{Error, Result, SyncStream, ToDeviceMessage, Ts, now_ts, parse_ids};
+
+impl SqliteStore {
+    pub async fn add_device_list_change(
+        &self,
+        user: &UserId,
+        device: Option<&DeviceId>,
+    ) -> Result<i64> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // Imported devices may already have been assigned numbers for federation
+        // without changing their keys. A real update must follow every such number.
+        let at: i64 = sqlx::query_scalar(
+            "UPDATE sync_stream_positions SET position = MAX(position,
+                (SELECT position FROM sync_stream_positions WHERE name = 'reserved_device_list_ids')) + 1
+             WHERE name = 'device_lists' RETURNING position",
+        ).fetch_one(&mut *tx).await?;
+        sqlx::query(
+            "INSERT INTO device_list_changes (stream_id, user_id, device_id, changed_ts)
+                     VALUES (?, ?, ?, ?)",
+        )
+        .bind(at)
+        .bind(user.as_str())
+        .bind(device.map(DeviceId::as_str))
+        .bind(now_ts())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(at)
+    }
+
+    pub async fn device_list_changes_since(&self, since: i64, to: i64) -> Result<Vec<OwnedUserId>> {
+        let ids = sqlx::query_scalar(
+            "SELECT DISTINCT user_id FROM device_list_changes WHERE stream_id > ? AND stream_id <= ?",
+        ).bind(since).bind(to).fetch_all(&self.pool).await?;
+        Ok(parse_ids(ids))
+    }
+
+    pub async fn max_device_list_stream_id(&self) -> Result<i64> {
+        Ok(
+            sqlx::query_scalar("SELECT COALESCE(MAX(stream_id), 0) FROM device_list_changes")
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    pub async fn previous_device_change(&self, user: &UserId, before: i64) -> Result<Option<i64>> {
+        Ok(sqlx::query_scalar(
+            "SELECT MAX(stream_id) FROM device_list_changes
+             WHERE user_id = ? AND device_id IS NOT NULL AND stream_id < ?",
+        )
+        .bind(user.as_str())
+        .bind(before)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    pub async fn device_stream_ids(&self, user: &UserId) -> Result<Vec<(OwnedDeviceId, i64)>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let devices: Vec<(String, Option<i64>)> = sqlx::query_as(
+            "SELECT d.device_id, (SELECT MAX(c.stream_id) FROM device_list_changes c
+               WHERE c.user_id = d.user_id AND c.device_id = d.device_id)
+             FROM devices d WHERE d.user_id = ? ORDER BY d.device_id",
+        )
+        .bind(user.as_str())
+        .fetch_all(&mut *tx)
+        .await?;
+        let missing = i64::try_from(
+            devices
+                .iter()
+                .filter(|(_, position)| position.is_none())
+                .count(),
+        )
+        .map_err(|e| Error::Corrupt(e.to_string()))?;
+        let mut reserved = 0;
+        if missing > 0 {
+            let last: i64 = sqlx::query_scalar(
+                "UPDATE sync_stream_positions SET position = MAX(position,
+                    (SELECT position FROM sync_stream_positions WHERE name = 'device_lists')) + ?
+                 WHERE name = 'reserved_device_list_ids' RETURNING position",
+            )
+            .bind(missing)
+            .fetch_one(&mut *tx)
+            .await?;
+            reserved = last - missing;
+        }
+        tx.commit().await?;
+        Ok(devices
+            .into_iter()
+            .map(|(device, position)| {
+                let position = position.unwrap_or_else(|| {
+                    reserved += 1;
+                    reserved
+                });
+                (OwnedDeviceId::from(device), position)
+            })
+            .collect())
+    }
+
+    pub async fn add_to_device_message(
+        &self,
+        user: &UserId,
+        device: &DeviceId,
+        sender: &UserId,
+        event_type: &str,
+        content: &Value,
+    ) -> Result<i64> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let at = streams::advance(&mut tx, SyncStream::ToDevice).await?;
+        sqlx::query("INSERT INTO to_device_messages (stream_id, user_id, device_id, sender, event_type, content, created_ts)
+                     VALUES (?, ?, ?, ?, ?, ?, ?)")
+            .bind(at).bind(user.as_str()).bind(device.as_str()).bind(sender.as_str()).bind(event_type)
+            .bind(Json(content)).bind(now_ts()).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(at)
+    }
+
+    /// Claim the origin's EDU ID and publish its entire recipient list in one transaction.
+    /// A new EDU with no local recipients is still acknowledged, at position zero.
+    pub async fn add_remote_to_device_messages(
+        &self,
+        origin: &ServerName,
+        message_id: &str,
+        sender: &UserId,
+        event_type: &str,
+        messages: Vec<(OwnedUserId, OwnedDeviceId, Value)>,
+    ) -> Result<Option<i64>> {
+        let count = i64::try_from(messages.len()).map_err(|e| Error::Corrupt(e.to_string()))?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let now = now_ts();
+        let claimed = sqlx::query(
+            "INSERT INTO federation_received_to_device (origin, message_id, received_ts)
+            VALUES (?, ?, ?) ON CONFLICT (origin, message_id) DO NOTHING",
+        )
+        .bind(origin.as_str())
+        .bind(message_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if claimed == 0 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let mut newest = 0;
+        if count > 0 {
+            newest = sqlx::query_scalar(
+                "UPDATE sync_stream_positions SET position = position + ?
+                WHERE name = 'to_device' RETURNING position",
+            )
+            .bind(count)
+            .fetch_one(&mut *tx)
+            .await?;
+            // json_each.key is the zero-based array index. The -> operator keeps the
+            // message content as JSON even for a scalar (->> would coerce it to SQL).
+            sqlx::query("INSERT INTO to_device_messages (stream_id, user_id, device_id, sender, event_type, content, created_ts)
+                SELECT ? + m.key, m.value ->> '$[0]', m.value ->> '$[1]', ?, ?, m.value -> '$[2]', ?
+                FROM json_each(?) AS m")
+                .bind(newest - count + 1).bind(sender.as_str()).bind(event_type).bind(now)
+                .bind(Json(messages)).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(Some(newest))
+    }
+
+    pub async fn prune_received_to_device(&self, before: Ts) -> Result<u64> {
+        Ok(
+            sqlx::query("DELETE FROM federation_received_to_device WHERE received_ts < ?")
+                .bind(before)
+                .execute(&self.pool)
+                .await?
+                .rows_affected(),
+        )
+    }
+
+    pub async fn to_device_messages(
+        &self,
+        user: &UserId,
+        device: &DeviceId,
+        since: i64,
+        to: i64,
+        limit: usize,
+    ) -> Result<Vec<ToDeviceMessage>> {
+        let rows: Vec<(i64, String, String, Json<Value>)> = sqlx::query_as(
+            "SELECT stream_id, sender, event_type, content FROM to_device_messages
+             WHERE user_id = ? AND device_id = ? AND stream_id > ? AND stream_id <= ?
+             ORDER BY stream_id LIMIT ?",
+        )
+        .bind(user.as_str())
+        .bind(device.as_str())
+        .bind(since)
+        .bind(to)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(stream_id, sender, event_type, Json(content))| {
+                Ok(ToDeviceMessage {
+                    stream_id,
+                    sender: OwnedUserId::try_from(sender)
+                        .map_err(|e| Error::Corrupt(e.to_string()))?,
+                    event_type,
+                    content,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn delete_to_device_messages_up_to(
+        &self,
+        user: &UserId,
+        device: &DeviceId,
+        up_to: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            "DELETE FROM to_device_messages WHERE user_id = ? AND device_id = ? AND stream_id <= ?",
+        )
+        .bind(user.as_str())
+        .bind(device.as_str())
+        .bind(up_to)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn max_to_device_stream_id(&self) -> Result<i64> {
+        Ok(
+            sqlx::query_scalar("SELECT COALESCE(MAX(stream_id), 0) FROM to_device_messages")
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+}

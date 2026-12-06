@@ -12,11 +12,12 @@ authors.workspace = true
 workspace = true
 
 [features]
-sqlite = ["sqlx/sqlite"]
+sqlite = ["sqlx/sqlite", "sqlx/regexp", "dep:regex"]
 
 [dependencies]
 asaroton-core.workspace = true
 ruma.workspace = true
+regex = { workspace = true, optional = true }
 sqlx.workspace = true
 serde.workspace = true
 serde_json.workspace = true

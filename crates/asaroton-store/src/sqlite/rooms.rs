@@ -1,4 +1,5 @@
 //! Room metadata, aliases, memberships and client transaction IDs for the SQLite pilot.
+use async_trait::async_trait;
 use std::collections::{BTreeSet, HashMap};
 
 use ruma::{
@@ -7,12 +8,16 @@ use ruma::{
 };
 use sqlx::Row;
 
-use super::SqliteStore;
+use super::{SqliteStore, room_directory};
 use crate::room_rows::{MEMBERSHIP_COLUMNS, MembershipRow, ROOM_COLUMNS, RoomRow, decode_alias};
-use crate::{Error, Membership, Result, RoomAlias, RoomInfo, StreamOrdering, now_ts, parse_ids};
+use crate::{
+    Error, Membership, PublicRoomText, Receipt, Result, RoomAlias, RoomInfo, RoomStore,
+    StreamOrdering, now_ts, parse_ids,
+};
 
-impl SqliteStore {
-    pub async fn create_alias(&self, alias: RoomAlias) -> Result<()> {
+#[async_trait]
+impl RoomStore for SqliteStore {
+    async fn create_alias(&self, alias: RoomAlias) -> Result<()> {
         let res = sqlx::query(
             "INSERT INTO room_aliases (alias, room_id, creator, created_ts)
              VALUES (?, ?, ?, ?) ON CONFLICT (alias) DO NOTHING",
@@ -29,7 +34,7 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub async fn memberships_changed_in_rooms(
+    async fn memberships_changed_in_rooms(
         &self,
         rooms: &[OwnedRoomId],
         since: StreamOrdering,
@@ -46,7 +51,7 @@ impl SqliteStore {
         rows.into_iter().map(Membership::try_from).collect()
     }
 
-    pub async fn first_member_positions(
+    async fn first_member_positions(
         &self,
         user: &UserId,
         rooms: &[OwnedRoomId],
@@ -73,7 +78,7 @@ impl SqliteStore {
             .collect()
     }
 
-    pub async fn first_server_member_position(
+    async fn first_server_member_position(
         &self,
         room: &RoomId,
         server: &ServerName,
@@ -91,7 +96,7 @@ impl SqliteStore {
         .await?)
     }
 
-    pub async fn set_txn_event(
+    async fn set_txn_event(
         &self,
         user: &UserId,
         device: Option<&DeviceId>,
@@ -136,7 +141,7 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub async fn get_room(&self, room_id: &RoomId) -> Result<Option<RoomInfo>> {
+    async fn get_room(&self, room_id: &RoomId) -> Result<Option<RoomInfo>> {
         let row: Option<RoomRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {ROOM_COLUMNS} FROM rooms WHERE room_id = ?1"
         )))
@@ -146,7 +151,7 @@ impl SqliteStore {
         row.map(RoomInfo::try_from).transpose()
     }
 
-    pub async fn room_exists(&self, room_id: &RoomId) -> Result<bool> {
+    async fn room_exists(&self, room_id: &RoomId) -> Result<bool> {
         Ok(sqlx::query("SELECT 1 FROM rooms WHERE room_id = ?1")
             .bind(room_id.as_str())
             .fetch_optional(&self.pool)
@@ -154,7 +159,7 @@ impl SqliteStore {
             .is_some())
     }
 
-    pub async fn set_room_public(&self, room_id: &RoomId, public: bool) -> Result<()> {
+    async fn set_room_public(&self, room_id: &RoomId, public: bool) -> Result<()> {
         sqlx::query("UPDATE rooms SET is_public = ?2 WHERE room_id = ?1")
             .bind(room_id.as_str())
             .bind(public)
@@ -163,14 +168,14 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub async fn public_room_count(&self) -> Result<i64> {
+    async fn public_room_count(&self) -> Result<i64> {
         let count = sqlx::query_scalar("SELECT count(*) FROM rooms WHERE is_public")
             .fetch_one(&self.pool)
             .await?;
         Ok(count)
     }
 
-    pub async fn list_public_rooms(&self, limit: i64, offset: i64) -> Result<Vec<RoomInfo>> {
+    async fn list_public_rooms(&self, limit: i64, offset: i64) -> Result<Vec<RoomInfo>> {
         let rows: Vec<RoomRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {ROOM_COLUMNS} FROM rooms WHERE is_public ORDER BY created_ts, room_id LIMIT ?1 OFFSET ?2"
         )))
@@ -181,7 +186,7 @@ impl SqliteStore {
         rows.into_iter().map(RoomInfo::try_from).collect()
     }
 
-    pub async fn get_alias(&self, alias: &RoomAliasId) -> Result<Option<RoomAlias>> {
+    async fn get_alias(&self, alias: &RoomAliasId) -> Result<Option<RoomAlias>> {
         let row = sqlx::query("SELECT alias, room_id, creator FROM room_aliases WHERE alias = ?1")
             .bind(alias.as_str())
             .fetch_optional(&self.pool)
@@ -196,7 +201,7 @@ impl SqliteStore {
         .transpose()
     }
 
-    pub async fn delete_alias(&self, alias: &RoomAliasId) -> Result<()> {
+    async fn delete_alias(&self, alias: &RoomAliasId) -> Result<()> {
         sqlx::query("DELETE FROM room_aliases WHERE alias = ?1")
             .bind(alias.as_str())
             .execute(&self.pool)
@@ -204,7 +209,7 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub async fn aliases_for_room(&self, room_id: &RoomId) -> Result<Vec<RoomAlias>> {
+    async fn aliases_for_room(&self, room_id: &RoomId) -> Result<Vec<RoomAlias>> {
         let rows = sqlx::query("SELECT alias, room_id, creator FROM room_aliases WHERE room_id = ?1 ORDER BY created_ts, alias")
             .bind(room_id.as_str())
             .fetch_all(&self.pool)
@@ -220,11 +225,7 @@ impl SqliteStore {
             .collect()
     }
 
-    pub async fn rooms_for_user(
-        &self,
-        user_id: &UserId,
-        membership: &str,
-    ) -> Result<Vec<OwnedRoomId>> {
+    async fn rooms_for_user(&self, user_id: &UserId, membership: &str) -> Result<Vec<OwnedRoomId>> {
         let rows = sqlx::query(
             "SELECT room_id FROM room_memberships WHERE user_id = ?1 AND membership = ?2",
         )
@@ -237,7 +238,7 @@ impl SqliteStore {
         ))
     }
 
-    pub async fn get_membership(
+    async fn get_membership(
         &self,
         room_id: &RoomId,
         user_id: &UserId,
@@ -252,11 +253,7 @@ impl SqliteStore {
         row.map(Membership::try_from).transpose()
     }
 
-    pub async fn members(
-        &self,
-        room_id: &RoomId,
-        membership: Option<&str>,
-    ) -> Result<Vec<Membership>> {
+    async fn members(&self, room_id: &RoomId, membership: Option<&str>) -> Result<Vec<Membership>> {
         let rows: Vec<MembershipRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships
              WHERE room_id = ?1 AND (?2 IS NULL OR membership = ?2) ORDER BY stream_ordering"
@@ -268,7 +265,7 @@ impl SqliteStore {
         rows.into_iter().map(Membership::try_from).collect()
     }
 
-    pub async fn servers_in_room(&self, room_id: &RoomId) -> Result<Vec<OwnedServerName>> {
+    async fn servers_in_room(&self, room_id: &RoomId) -> Result<Vec<OwnedServerName>> {
         // Server names may contain ':' (ports), so derive them from parsed user IDs.
         let mut out = BTreeSet::new();
         let rows = sqlx::query(
@@ -285,7 +282,7 @@ impl SqliteStore {
         Ok(out.into_iter().collect())
     }
 
-    pub async fn memberships_for_user(&self, user_id: &UserId) -> Result<Vec<Membership>> {
+    async fn memberships_for_user(&self, user_id: &UserId) -> Result<Vec<Membership>> {
         let rows: Vec<MembershipRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships WHERE user_id = ?1 ORDER BY stream_ordering"
         )))
@@ -295,7 +292,7 @@ impl SqliteStore {
         rows.into_iter().map(Membership::try_from).collect()
     }
 
-    pub async fn memberships_changed_since(
+    async fn memberships_changed_since(
         &self,
         user_id: &UserId,
         since: i64,
@@ -310,7 +307,7 @@ impl SqliteStore {
         rows.into_iter().map(Membership::try_from).collect()
     }
 
-    pub async fn set_forgotten(
+    async fn set_forgotten(
         &self,
         room_id: &RoomId,
         user_id: &UserId,
@@ -327,7 +324,7 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub async fn get_txn_event(
+    async fn get_txn_event(
         &self,
         user_id: &UserId,
         device_id: Option<&DeviceId>,
@@ -345,7 +342,7 @@ impl SqliteStore {
         .transpose()
     }
 
-    pub async fn get_event_txn_id(
+    async fn get_event_txn_id(
         &self,
         event_id: &EventId,
         user_id: &UserId,
@@ -360,7 +357,7 @@ impl SqliteStore {
         Ok(row.map(|r| r.get::<String, _>(0)))
     }
 
-    pub async fn users_sharing_rooms_with(&self, user_id: &UserId) -> Result<Vec<OwnedUserId>> {
+    async fn users_sharing_rooms_with(&self, user_id: &UserId) -> Result<Vec<OwnedUserId>> {
         let rows = sqlx::query(
             "SELECT DISTINCT m2.user_id FROM room_memberships m1
              JOIN room_memberships m2 ON m2.room_id = m1.room_id AND m2.membership = 'join'
@@ -377,7 +374,7 @@ impl SqliteStore {
             .collect()
     }
 
-    pub async fn joined_member_count(&self, room_id: &RoomId) -> Result<i64> {
+    async fn joined_member_count(&self, room_id: &RoomId) -> Result<i64> {
         let row = sqlx::query(
             "SELECT count(*) FROM room_memberships WHERE room_id = ? AND membership = 'join'",
         )
@@ -385,5 +382,87 @@ impl SqliteStore {
         .fetch_one(&self.pool)
         .await?;
         Ok(row.get::<i64, _>(0))
+    }
+    async fn rooms_with_state_changes(&self, since: i64, upto: i64) -> Result<Vec<OwnedRoomId>> {
+        let ids = sqlx::query_scalar(
+            "SELECT DISTINCT room_id FROM events WHERE stream_ordering > ? AND stream_ordering <= ?
+               AND (state_key IS NOT NULL OR event_type = 'm.room.redaction') ORDER BY room_id",
+        )
+        .bind(since)
+        .bind(upto)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(crate::parse_ids(ids))
+    }
+
+    async fn rooms_with_state_type(&self, event_type: &str) -> Result<Vec<OwnedRoomId>> {
+        let ids = sqlx::query_scalar(
+            "SELECT DISTINCT room_id FROM current_state_events WHERE event_type = ? AND state_key = '' ORDER BY room_id",
+        ).bind(event_type).fetch_all(&self.pool).await?;
+        Ok(crate::parse_ids(ids))
+    }
+
+    async fn create_room(&self, room: RoomInfo) -> Result<bool> {
+        SqliteStore::create_room(self, &room).await
+    }
+
+    async fn public_rooms_text(
+        &self,
+        rooms: Option<&[OwnedRoomId]>,
+    ) -> Result<Vec<PublicRoomText>> {
+        room_directory::public_rooms_text(self, rooms).await
+    }
+
+    async fn list_rooms(
+        &self,
+        search: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<RoomInfo>, i64)> {
+        room_directory::list_rooms(self, search, limit, offset).await
+    }
+
+    async fn purge_room(&self, room: &RoomId) -> Result<()> {
+        self.purge_room_events(room, None).await?;
+        Ok(())
+    }
+
+    async fn purge_history(&self, room: &RoomId, before: StreamOrdering) -> Result<u64> {
+        self.purge_room_events(room, Some(before)).await
+    }
+
+    async fn set_receipt(&self, receipt: Receipt) -> Result<i64> {
+        SqliteStore::set_receipt(self, receipt).await
+    }
+
+    async fn receipts_for_room(&self, room_id: &RoomId, since: i64) -> Result<Vec<Receipt>> {
+        SqliteStore::receipts_for_room(self, room_id, since).await
+    }
+
+    async fn receipts_since(&self, since: i64, limit: usize) -> Result<Vec<Receipt>> {
+        SqliteStore::receipts_since(self, since, limit).await
+    }
+
+    async fn rooms_with_receipts_since(
+        &self,
+        rooms: &[OwnedRoomId],
+        since: i64,
+    ) -> Result<Vec<OwnedRoomId>> {
+        SqliteStore::rooms_with_receipts_since(self, rooms, since).await
+    }
+
+    async fn user_receipts(&self, room_id: &RoomId, user_id: &UserId) -> Result<Vec<Receipt>> {
+        SqliteStore::user_receipts(self, room_id, user_id).await
+    }
+
+    async fn user_read_positions(
+        &self,
+        user_id: &UserId,
+    ) -> Result<Vec<(OwnedRoomId, Option<String>, StreamOrdering)>> {
+        SqliteStore::user_read_positions(self, user_id).await
+    }
+
+    async fn max_receipt_stream_id(&self) -> Result<i64> {
+        SqliteStore::max_receipt_stream_id(self).await
     }
 }

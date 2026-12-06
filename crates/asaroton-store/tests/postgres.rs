@@ -5356,3 +5356,14 @@ async fn erased_accounts_and_first_memberships(pool: PgPool) {
     assert!(store.get_push_rules(bob).await.unwrap().is_some());
     assert!(store.get_filter(bob, 1).await.unwrap().is_some());
 }
+
+include!("fixtures/room_directory.rs");
+
+#[sqlx::test(migrations = "./migrations")]
+async fn directory_filters_state_and_pagination_match_sqlite(pool: PgPool) {
+    sqlx::raw_sql(include_str!("fixtures/room_directory.sql"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    check_directory(&PostgresStore::from_pool(pool)).await;
+}

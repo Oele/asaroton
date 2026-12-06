@@ -2,11 +2,14 @@
 
 mod account_data;
 mod accounts;
+mod device_streams;
 mod event_reads;
 mod events;
 mod federation;
 mod keys;
 mod receipts;
+mod room_directory;
+mod room_purge;
 mod rooms;
 mod signing_keys;
 mod state;
@@ -113,6 +116,7 @@ async fn file_options(database_url: &str) -> Result<SqliteConnectOptions> {
     }
     Ok(options
         .create_if_missing(false)
+        .with_regexp()
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Full)
         .foreign_keys(true)

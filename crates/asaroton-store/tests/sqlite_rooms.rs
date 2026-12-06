@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use asaroton_core::{SigningKey, builder::PduBuilder, room_version};
+use asaroton_store::RoomStore;
 use asaroton_store::{
     CurrentStateDelta, Error, EventState, PersistEvent, PersistedEvent, RoomAlias, RoomInfo,
     sqlite::SqliteStore,
