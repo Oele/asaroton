@@ -12,10 +12,13 @@ and pages back:
   * he gets all 30 of Alice's messages;
   * and Carol's join and the rename, now part of his history too.
 
+The joining server also reports the counts and durations of the join as JSON integers.
+
 Needs what scripts/fedlab.py needs. Takes about fifteen seconds.
 
 Usage: scripts/joinhistorytest.py [--keep]     (--keep leaves the work directories and databases)
 """
+import json
 import urllib.parse
 
 from fedlab import check, run_pair
@@ -40,6 +43,11 @@ def run(hs1, hs2):
     bob, b = hs1.register("bob")
     st, r = hs1.req("POST", f"/_matrix/client/v3/join/{q(room)}?server_name={q(hs2.name)}", {}, b)
     assert st == 200, r
+    joined = [json.loads(line)["fields"] for line in hs1.log_lines("joined a room on another server")]
+    joined = [fields for fields in joined if fields.get("room_id") == room and fields.get("via") == hs2.name]
+    metrics = ("state", "auth_chain", "send_join_ms", "check_ms", "store_ms", "total_ms")
+    check(len(joined) == 1 and all(type(joined[0].get(key)) is int and joined[0][key] >= 0 for key in metrics),
+          f"the JSON join record contains integer counts and millisecond timings ({joined})")
 
     events, token = [], None
     for _ in range(6):
@@ -57,4 +65,4 @@ def run(hs1, hs2):
 
 
 if __name__ == "__main__":
-    run_pair(run)
+    run_pair(run, hs1_config="json = true")  # fedlab appends this option in [logging].

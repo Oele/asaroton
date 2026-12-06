@@ -222,15 +222,18 @@ impl Federation {
             server,
         )
         .await?;
+        // The JSON log formatter records u128 fields as strings.
+        let millis =
+            |duration: std::time::Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
         tracing::info!(
             %room_id,
             via = %server,
             state = state_count,
             auth_chain = chain_count,
-            send_join_ms = answered.as_millis(),
-            check_ms = checked.as_millis(),
-            store_ms = storing.elapsed().as_millis(),
-            total_ms = started.elapsed().as_millis(),
+            send_join_ms = millis(answered),
+            check_ms = millis(checked),
+            store_ms = millis(storing.elapsed()),
+            total_ms = millis(started.elapsed()),
             "joined a room on another server"
         );
         // We tell the other servers about our join ourselves (the resident server does not
