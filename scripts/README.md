@@ -44,9 +44,11 @@ CREATE USER 'asaroton'@'127.0.0.1' IDENTIFIED BY RANDOM PASSWORD;
 GRANT ALL PRIVILEGES ON asarotonpilot.* TO 'asaroton'@'127.0.0.1';
 ```
 
-On an instance with binary logging, MySQL can additionally require administrator
-approval for trigger creation. Have the DBA check that policy before running the
-migrations.
+With binary logging enabled and `log_bin_trust_function_creators=OFF`, MySQL
+8.4.13 rejected trigger creation by this database-scoped account with error 1419.
+Have the DBA arrange trigger creation under the instance's policy before migration
+or restore. The dedicated test instance enabled `log_bin_trust_function_creators`
+for both operations and kept binary logging enabled.
 
 ### First startup
 
