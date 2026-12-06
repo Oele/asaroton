@@ -9,6 +9,7 @@ Used by scripts/fedsendertest.py and scripts/remotemediatest.py. Needs target/de
 """
 import base64, collections, hashlib, json, os, random, re, shutil, socket, ssl, subprocess, sys, tempfile
 import threading, time, urllib.error, urllib.parse, urllib.request, uuid
+from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from nacl.signing import SigningKey
@@ -564,6 +565,27 @@ def signed_event(server, key, key_id, event):
     return "$" + b64(hashlib.sha256(canonical(redacted)).digest(), urlsafe=True), event
 
 
+@contextmanager
+def single_server(peers, *, keep_on_failure=False, **config):
+    """Own one lab server, its work directory and the database this run creates."""
+    work = tempfile.mkdtemp(prefix="fedlab-")
+    created_database = False
+    try:
+        hs = Homeserver(work, peers, database=DATABASE, **config)
+        psql(f"CREATE DATABASE {DATABASE}")
+        created_database = True
+        try:
+            yield hs
+        finally:
+            hs.stop()
+    finally:
+        if KEEP or (keep_on_failure and failures):
+            resources = f"{work} and database {DATABASE}" if created_database else work
+            print(f"kept: {resources}")
+        else:
+            if created_database:
+                drop_database(DATABASE)
+            shutil.rmtree(work, ignore_errors=True)
 
 
 def serve_url():
@@ -580,20 +602,11 @@ def serve_url():
         return args[0].rstrip("/")
     if not os.path.exists(BINARY):
         raise SystemExit(f"{BINARY} missing: run cargo build first")
-    work = tempfile.mkdtemp(prefix="fedlab-")
-    hs = Homeserver(work, [Peer("unused")])
-    psql(f"CREATE DATABASE {DATABASE}")
-
-    def clean_up():
-        hs.stop()
-        if KEEP:
-            print(f"kept: {work} and database {DATABASE}")
-        else:
-            drop_database(DATABASE)
-            shutil.rmtree(work, ignore_errors=True)
-
-    atexit.register(clean_up)
-    hs.start()
+    with ExitStack() as stack:
+        hs = stack.enter_context(single_server([Peer("unused")]))
+        hs.start()
+        # The calling script uses the server after this function returns.
+        atexit.register(stack.pop_all().close)
     sys.argv[1:] = [hs.url] + args
     return hs.url
 
@@ -644,19 +657,10 @@ def run_lab(labels, scenario, federation_extra="", extra_config="", client_liste
     and exit with the result."""
     if not os.path.exists(BINARY):
         raise SystemExit(f"{BINARY} missing: run cargo build first")
-    work = tempfile.mkdtemp(prefix="fedlab-")
     peers = {label: Peer(label) for label in labels}
-    hs = Homeserver(work, list(peers.values()), federation_extra, extra_config=extra_config, client_listener=client_listener)
-    psql(f"CREATE DATABASE {DATABASE}")
-    try:
+    with single_server(list(peers.values()), keep_on_failure=True, federation_extra=federation_extra,
+                       extra_config=extra_config, client_listener=client_listener) as hs:
         hs.start(registration=registration)
         scenario(hs, peers)
-    finally:
-        hs.stop()
-        if KEEP or failures:
-            print(f"kept: {work} and database {DATABASE}")
-        else:
-            drop_database(DATABASE)
-            shutil.rmtree(work, ignore_errors=True)
     print("\nFAILED" if failures else "\nall passed")
     sys.exit(1 if failures else 0)
