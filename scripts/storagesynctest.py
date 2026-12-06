@@ -2,7 +2,8 @@
 """Exercise two Matrix clients during local and federated writes, then restart their homeserver.
 
 Run `python3 scripts/storagesynctest.py` with the disposable PostgreSQL pair from fedlab.
-It restores the primary's offline dump into a fresh database and resumes the original clients.
+It restores the primary's offline dump into a fresh database and resumes the original
+password-login sessions from their last sync cursors.
 Use --backend sqlite with a SQLite-capable server build to test a file-backed primary against
 the same PostgreSQL peer.
 Other storage fixtures can call run() with their own pair and an optional restore callback.
@@ -35,6 +36,27 @@ def request(server, method, path, token, body=None):
     if status != 200:
         raise AssertionError(f"{method} {path}: HTTP {status}, {response}")
     return response
+
+
+def register_and_login(server, name):
+    user, registration_token = server.register(name)
+    device = f"STORAGE_{name.upper()}"
+    login = request(server, "POST", "/login", None, {
+        "type": "m.login.password", "identifier": {"type": "m.id.user", "user": user},
+        "password": "pwpwpwpw", "device_id": device,
+    })
+    if login["user_id"] != user or login["device_id"] != device:
+        raise AssertionError(f"password login did not return the requested account and device for {user}")
+    if login["access_token"] == registration_token:
+        raise AssertionError(f"password login reused the registration token for {user}")
+    return login
+
+
+def verify_sessions(server, sessions):
+    for session in sessions:
+        identity = request(server, "GET", "/account/whoami", session["access_token"])
+        if (identity["user_id"], identity["device_id"]) != (session["user_id"], session["device_id"]):
+            raise AssertionError(f"wrong identity for the password-login device {session['device_id']}")
 
 
 def send(server, token, room, label):
@@ -89,7 +111,9 @@ class Reader:
 
 
 def run(server, peer, *, restore=None):
-    alice, bob = (server.register(name)[1] for name in ("alice", "bob"))
+    sessions = [register_and_login(server, name) for name in ("alice", "bob")]
+    verify_sessions(server, sessions)
+    alice, bob = (session["access_token"] for session in sessions)
     remote = peer.register("remote")[1]
     rooms = []
     for _ in range(2):
@@ -144,12 +168,13 @@ def run(server, peer, *, restore=None):
     if restore is not None:
         restore(server)
     server.start()
+    verify_sessions(server, sessions)
     expected.update([send(server, bob, rooms[0], "after-start"),
                      send(peer, remote, rooms[1], "after-start-remote")])
     for reader in readers:
         reader.read_until(len(expected))
         reader.verify(expected)
-    print(f"Both original sessions resumed from their cursors and saw all {len(expected)} messages "
+    print(f"Both password-login sessions resumed from their cursors and saw all {len(expected)} messages "
           f"exactly once, including the last write before shutdown.")
 
 
