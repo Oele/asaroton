@@ -62,7 +62,14 @@ check_after_soak() {
 }
 
 case "$MODE" in
-  status) here status; if [ -n "$REMOTE" ]; then there status; fi; exit 0 ;;
+  status)
+    local_result=0
+    remote_result=0
+    here status || local_result=$?
+    if [ -n "$REMOTE" ]; then there status || remote_result=$?; fi
+    if (( local_result != 0 )); then exit "$local_result"; fi
+    exit "$remote_result"
+    ;;
   rollback-local) here rollback; exit ;;
   rollback-remote) there rollback; exit ;;
   all | local | remote) ;;

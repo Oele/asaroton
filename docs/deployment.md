@@ -29,7 +29,9 @@ the original. Check that an existing session works and a known upload downloads 
 
 Before deploying, compare each host's database schema with the migrations in the candidate
 revision. For systemd installations managed by `scripts/deploy.sh`, its `status` command
-prints `schema=` for the local host and the configured remote host. The `running=` value
+prints `schema=` for the local host and the configured remote host. It queries both
+hosts even if the local status command fails and exits with the first failed command's
+status. The `running=` value
 gives the first 12 hexadecimal characters of the installed binary's SHA-256 checksum.
 The receiver reports `image=match` when the unit's main process is running those bytes,
 `image=different` when it runs a different executable, and `image=unknown` when it
