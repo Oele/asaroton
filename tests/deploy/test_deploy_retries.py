@@ -1,0 +1,256 @@
+"""Repeat deployments against one disposable receiver and inspect its rollback files."""
+import hashlib
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+
+HELPER = Path(__file__).resolve().parents[2] / "deploy/systemd/asaroton-deploy.sh"
+MIGRATIONS = {"P": "1", "R": "1", "A": "1", "B": "1,2", "C": "1,2"}
+
+
+def binary(name):
+    return ("#!/bin/sh\ncase \"$1\" in\n"
+            f"--version) echo 'asaroton {name}' ;;\n"
+            f"migration-versions) echo '{MIGRATIONS[name]}' ;;\n"
+            "*) exit 2 ;;\nesac\n")
+
+
+class DeployRetries(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.bin = self.root / "asaroton"
+        tools = self.root / "tools"
+        tools.mkdir()
+
+        def command(name, script):
+            path = tools / name
+            path.write_text("#!/bin/sh\nset -eu\n" + script + "\n")
+            path.chmod(0o700)
+
+        # A simulated sleep advances the clock. Health checks and restarts stay local.
+        command("date", 'wc -l < "$WORK/ticks"')
+        command("sleep", 'echo tick >> "$WORK/ticks"')
+        command("curl", '[ "$HEALTHY" = yes ]')
+        command("id", '[ "$1" = -u ]; echo 1000')
+        command("test-image", 'exit "$(cat "$WORK/image-code")"')
+        (self.root / "ticks").touch()
+        (self.root / "restarts").touch()
+        (self.root / "schema").write_text("applied=\n")
+        config = self.root / "config"
+        config.write_text("""
+BIN="$WORK/asaroton"
+INCOMING="$WORK/incoming"
+LOG="$WORK/log"
+HEALTH_TIMEOUT=3
+SCHEMA_CMD='cat "$WORK/schema"'
+RESTART_CMD='"$BIN" --version >> "$WORK/restarts" && cp "$WORK/next-schema" "$WORK/schema" && echo "${IMAGE_AFTER_RESTART:-0}" > "$WORK/image-code"'
+RESET_CMD=true
+ACTIVE_CMD=true
+IMAGE_CMD="${FIXTURE_IMAGE_CMD:-true}"
+""")
+        self.env = {"PATH": f"{tools}:{os.defpath}", "WORK": work.name,
+                    "ASAROTON_DEPLOY_CONF": str(config)}
+
+    def install(self, name, suffix=""):
+        path = self.bin.with_suffix(suffix)
+        path.write_text(binary(name))
+        path.chmod(0o700)
+        if not suffix:
+            (self.root / "schema").write_text(f"applied={MIGRATIONS[name]}\n")
+
+    def deploy(self, name, *, healthy, expected, image_code=None, image_after_restart=0):
+        data = binary(name)
+        checksum = hashlib.sha256(data.encode()).hexdigest()
+        (self.root / "next-schema").write_text(f"applied={MIGRATIONS[name]}\n")
+        env = {**self.env, "HEALTHY": "yes" if healthy else "no"}
+        if image_code is not None:
+            (self.root / "image-code").write_text(str(image_code))
+            env["FIXTURE_IMAGE_CMD"] = "test-image"
+            env["IMAGE_AFTER_RESTART"] = str(image_after_restart)
+        result = subprocess.run(["bash", HELPER, "deploy", checksum], input=data, text=True,
+                                capture_output=True, timeout=5, env=env)
+        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+
+    def assert_state(self, current, previous, replaced, restarts):
+        for suffix, name in (("", current), (".previous", previous), (".replaced", replaced)):
+            path = self.bin.with_suffix(suffix)
+            if name is None:
+                self.assertFalse(path.exists(), path.name)
+            else:
+                self.assertEqual(path.read_text(), binary(name), path.name)
+        actual = (self.root / "restarts").read_text().splitlines()
+        self.assertEqual(actual, [f"asaroton {name}" for name in restarts])
+
+    def start_failed_upgrade(self):
+        self.install("A")
+        self.install("P", ".previous")
+        self.deploy("B", healthy=False, expected=2)
+        self.assert_state("B", "P", "A", ["B"])
+
+    def test_identical_retries_follow_health_and_preserve_backups(self):
+        self.start_failed_upgrade()
+        self.deploy("B", healthy=False, expected=2)
+        self.assert_state("B", "P", "A", ["B"])
+        self.deploy("B", healthy=True, expected=0)
+        self.assert_state("B", "A", None, ["B"])
+        self.deploy("B", healthy=True, expected=0)
+        self.assert_state("B", "A", None, ["B"])
+
+    def test_first_install_stays_unhealthy_on_identical_retry(self):
+        self.deploy("B", healthy=False, expected=2)
+        self.assert_state("B", None, None, ["B"])
+        self.deploy("B", healthy=False, expected=2)
+        self.assert_state("B", None, None, ["B"])
+
+    def test_corrective_first_install_does_not_save_unhealthy_predecessor(self):
+        self.deploy("B", healthy=False, expected=2)
+        self.assert_state("B", None, None, ["B"])
+        self.deploy("C", healthy=False, expected=2)
+        self.assert_state("C", None, None, ["B", "C"])
+        self.deploy("C", healthy=True, expected=0)
+        self.assert_state("C", None, None, ["B", "C"])
+
+    def test_failed_corrective_build_preserves_original_until_recovery(self):
+        self.start_failed_upgrade()
+        # C has exactly the migrations B has already applied.
+        self.deploy("C", healthy=False, expected=2)
+        self.assert_state("C", "P", "A", ["B", "C"])
+        self.deploy("C", healthy=True, expected=0)
+        self.assert_state("C", "A", None, ["B", "C"])
+
+    def test_healthy_corrective_build_promotes_original(self):
+        self.start_failed_upgrade()
+        self.deploy("C", healthy=True, expected=0)
+        self.assert_state("C", "A", None, ["B", "C"])
+
+    def test_corrective_build_waits_for_image_confirmation_before_promoting(self):
+        self.start_failed_upgrade()
+        self.deploy("C", healthy=True, expected=2, image_code=0, image_after_restart=1)
+        self.assert_state("C", "P", "A", ["B", "C"])
+        self.deploy("C", healthy=True, expected=0, image_code=0)
+        self.assert_state("C", "A", None, ["B", "C"])
+
+    def test_interrupted_corrective_install_keeps_original_recovery_for_retry(self):
+        self.start_failed_upgrade()
+        failing_install = self.root / "tools" / "install"
+        failing_install.write_text('#!/bin/sh\necho attempted >> "$WORK/install-attempts"\nexit 1\n')
+        failing_install.chmod(0o700)
+        try:
+            self.deploy("C", healthy=True, expected=1)
+        finally:
+            failing_install.unlink()
+        self.assertEqual((self.root / "install-attempts").read_text(), "attempted\n")
+        self.assert_state("B", "P", "A", ["B"])
+        self.deploy("B", healthy=True, expected=0)
+        self.assert_state("B", "A", None, ["B"])
+
+    def test_identical_replaced_file_preserves_distinct_previous(self):
+        self.install("A")
+        self.install("A", ".replaced")
+        self.install("P", ".previous")
+        self.deploy("A", healthy=True, expected=0)
+        self.assertEqual(self.bin.read_text(), binary("A"))
+        self.assertEqual(self.bin.with_suffix(".previous").read_text(), binary("P"))
+        self.assertEqual((self.root / "restarts").read_text(), "")
+
+    def test_running_image_mismatch_restarts_the_installed_binary_once(self):
+        self.install("A")
+        self.install("P", ".previous")
+        self.deploy("A", healthy=True, expected=0, image_code=2)
+        self.assert_state("A", "P", None, ["A"])
+
+    def test_unknown_running_image_preserves_unresolved_install(self):
+        self.start_failed_upgrade()
+        self.deploy("B", healthy=True, expected=2, image_code=1)
+        self.assert_state("B", "P", "A", ["B"])
+
+    def test_unmarked_legacy_replaced_file_survives_the_next_deploy(self):
+        self.install("A")
+        self.install("P", ".previous")
+        self.install("R", ".replaced")
+        self.deploy("A", healthy=True, expected=0)
+        self.assert_state("A", "P", "R", [])
+        self.deploy("B", healthy=True, expected=0)
+        self.assert_state("B", "A", None, ["B"])
+        digest = hashlib.sha256(binary("R").encode()).hexdigest()
+        self.assertEqual(self.bin.with_suffix(f".recovery-{digest}").read_text(), binary("R"))
+
+    def test_manual_rollback_then_identical_upload_keeps_recovery_files(self):
+        self.start_failed_upgrade()
+        result = subprocess.run(["bash", HELPER, "rollback"], env={**self.env, "HEALTHY": "yes"},
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_state("P", "B", "A", ["B", "P"])
+        self.deploy("P", healthy=True, expected=0)
+        self.assert_state("P", "B", "A", ["B", "P"])
+
+    def test_occupied_archive_path_preserves_binaries_and_skips_restart(self):
+        self.install("A")
+        self.install("P", ".previous")
+        self.install("R", ".replaced")
+        digest = hashlib.sha256(binary("R").encode()).hexdigest()
+        archive = self.bin.with_suffix(f".recovery-{digest}")
+        archive.write_text("existing archive contents")
+        self.deploy("B", healthy=True, expected=1)
+        self.assert_state("A", "P", "R", [])
+        self.assertEqual(archive.read_text(), "existing archive contents")
+
+
+class InstalledImage(unittest.TestCase):
+    def test_same_digest_receipt_checks_the_live_executable(self):
+        executable = Path("/bin/sleep")
+        with tempfile.TemporaryDirectory() as work, subprocess.Popen([executable, "60"]) as child:
+            try:
+                root = Path(work)
+                running = root / "running"
+                running.symlink_to(executable)
+                copied = root / "copied"
+                copied.write_bytes(executable.read_bytes())
+                copied.chmod(0o700)
+                different = root / "different"
+                different.write_bytes(Path("/bin/true").read_bytes())
+                different.chmod(0o700)
+                self.assertFalse(copied.samefile(running))
+
+                config = root / "config"
+                config.write_text("""
+BIN="$FIXTURE_BIN"
+INCOMING="$WORK/incoming"
+LOG="$WORK/log"
+HEALTH_TIMEOUT=3
+SCHEMA_CMD='echo applied=1'
+ACTIVE_CMD=true
+RESET_CMD=true
+RESTART_CMD='echo restart >> "$WORK/restarts"'
+systemctl() { [[ $* = 'show -p MainPID --value asaroton' ]] && echo "$FIXTURE_PID"; }
+curl() { if [[ $1 = -s ]]; then printf 200; fi; }
+date() { if [[ $1 = +%s ]]; then wc -l < "$WORK/ticks"; else command date "$@"; fi; }
+sleep() { echo tick >> "$WORK/ticks"; }
+""")
+                (root / "ticks").touch()
+                for installed, expected, restarts in ((running, 0, []), (copied, 0, []),
+                                                       (different, 2, ["restart"])):
+                    with self.subTest(installed=installed.name):
+                        (root / "restarts").write_text("")
+                        image = installed.read_bytes()
+                        digest = hashlib.sha256(image).hexdigest()
+                        env = {"PATH": os.defpath, "WORK": work, "FIXTURE_PID": str(child.pid),
+                               "FIXTURE_BIN": str(installed), "ASAROTON_DEPLOY_CONF": str(config)}
+                        result = subprocess.run(["bash", HELPER, "deploy", digest], input=image,
+                                                capture_output=True, timeout=5, env=env)
+                        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                        self.assertEqual((root / "restarts").read_text().splitlines(), restarts)
+                        if expected == 0:
+                            self.assertIn(f"{digest[:12]} is already installed and healthy".encode(),
+                                          result.stdout)
+            finally:
+                child.terminate()
+
+
+if __name__ == "__main__":
+    unittest.main()

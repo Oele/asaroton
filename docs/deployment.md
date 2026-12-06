@@ -59,10 +59,24 @@ automatically only if the database already recorded every candidate migration be
 startup and the same complete list is present at the deadline. It leaves the candidate
 installed and retains the replaced binary as `.replaced` if a migration was pending or
 either list is unavailable. This includes candidates predating `migration-versions`
-and custom `SCHEMA_CMD` settings that return only a numeric version. Check the service's
-health and migration history before another deployment can overwrite `.replaced`.
-Manual rollback selects `.previous`, which can refer to an earlier release after such
-a failure, and leaves the database at its current schema.
+and custom `SCHEMA_CMD` settings that return only a numeric version.
+
+Retrying the installed checksum succeeds only when the receiver verifies that the unit
+is running the installed executable and the client API answers two consecutive health
+checks. The receiver restarts the unit once only if it can identify a different running
+executable. This lets a slow migration finish when its candidate is already running.
+
+If the timeout left the candidate installed, you can retry it or deploy a corrective
+build. While recovery is pending, the receiver keeps the pre-upgrade binary in
+`.replaced` and preserves `.previous`. If the corrective build also times out, it stays
+installed because the earlier candidate may already have changed the database. Once
+the receiver verifies recovery, it moves the pre-upgrade binary to `.previous`.
+
+A `.replaced` file left by an older receiver can lack a record of the deployment it
+belongs to. A same-checksum retry preserves it. Before a different upload needs that
+slot, the receiver archives any distinct saved binary beside the installed binary with the suffix
+`.recovery-<full SHA256>`. Manual rollback always selects `.previous`, including during
+recovery, and leaves the database at its current schema.
 
 In the 31-to-38 rehearsal, SQLx stopped the schema-31 binary at startup because the
 database contained migrations absent from that binary. The schema-38 binary reopened

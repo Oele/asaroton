@@ -31,6 +31,7 @@ MAX_BYTES=1073741824
 RESTART_CMD='systemctl restart "$UNIT"'
 RESET_CMD='systemctl reset-failed "$UNIT"'
 ACTIVE_CMD='systemctl is-active --quiet "$UNIT"'
+IMAGE_CMD=installed_image
 SCHEMA_CMD=applied_migrations
 # shellcheck disable=SC1090
 [ -r "$CONF" ] && . "$CONF"
@@ -72,11 +73,27 @@ read_schema() {
   fi
 }
 
+installed_image() {
+  # 0: installed image; 1: unknown; 2: the unit's live executable has different contents.
+  local pid current_pid installed running compared=0
+  pid=$(systemctl show -p MainPID --value "$UNIT" 2>/dev/null) || return 1
+  [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+  installed=$(stat -Lc '%d:%i' -- "$BIN" 2>/dev/null) || return 1
+  running=$(stat -Lc '%d:%i' -- "/proc/$pid/exe" 2>/dev/null) || return 1
+  if [[ $installed != "$running" ]]; then
+    cmp -s -- "$BIN" "/proc/$pid/exe" || compared=$?
+    [[ $compared -le 1 ]] || return 1
+  fi
+  current_pid=$(systemctl show -p MainPID --value "$UNIT" 2>/dev/null) || return 1
+  [[ $pid = "$current_pid" && -e /proc/$pid/exe ]] || return 1
+  [[ $compared = 0 ]] || return 2
+}
+
 healthy() {
   # Active and answering, twice in a row, so a process that starts and dies does not pass.
-  local deadline=$(( $(date +%s) + HEALTH_TIMEOUT )) streak=0
+  local image_cmd=${1:-:} deadline=$(( $(date +%s) + HEALTH_TIMEOUT )) streak=0
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    if eval "$ACTIVE_CMD" && curl -fsS -m 5 -o /dev/null "$HEALTH_URL" 2>/dev/null; then
+    if eval "$ACTIVE_CMD" && curl -fsS -m 5 -o /dev/null "$HEALTH_URL" 2>/dev/null && eval "$image_cmd"; then
       streak=$((streak + 1))
       [ "$streak" -ge 2 ] && return 0
     else
@@ -95,9 +112,7 @@ status() {
        "active=$(eval "$ACTIVE_CMD" && echo yes || echo no) health=${code:-000} schema=$schema_version"
 }
 
-swap_in() {   # swap_in FILE: install FILE as the binary and restart
-  install -m 0755 "$1" "$BIN.new" && mv -f "$BIN.new" "$BIN" || return 1
-  [ "$(id -u)" = 0 ] && chown root:root "$BIN"
+restart_installed() {
   # A unit that ran into its start limit refuses every start until that is cleared, and a
   # binary that fails at once gets there within the time this script waits for it to become
   # healthy. Without this the restart that puts the working binary back would be refused.
@@ -105,6 +120,12 @@ swap_in() {   # swap_in FILE: install FILE as the binary and restart
   # The lock stays with this script: a service started here must not inherit it and block
   # every later deploy for as long as it runs.
   eval "$RESTART_CMD" 8>&-
+}
+
+swap_in() {   # swap_in FILE: install FILE as the binary and restart
+  install -m 0755 "$1" "$BIN.new" && mv -f "$BIN.new" "$BIN" || return 1
+  [ "$(id -u)" = 0 ] && chown root:root "$BIN"
+  restart_installed
 }
 
 run_candidate() {
@@ -115,8 +136,47 @@ run_candidate() {
   fi
 }
 
+# A retained binary can outlive several unsuccessful uploads. The record identifies
+# both ends so an older or manually recovered file is never silently promoted.
+finish_backup() {
+  local installed=$1 saved=$2
+  if [ -n "$saved" ]; then
+    if [ "$installed" = "$saved" ]; then
+      rm -f -- "$BIN.replaced" || die "cannot remove duplicate $BIN.replaced"
+    else
+      mv -fT -- "$BIN.replaced" "$BIN.previous" || die "cannot promote $BIN.replaced to $BIN.previous"
+    fi
+  fi
+  rm -f -- "$BIN.replaced-for" || die "cannot clear the completed deployment record"
+}
+
+archive_replaced() {
+  local archive="$BIN.recovery-$1"
+  if [ -e "$archive" ]; then
+    cmp -s -- "$BIN.replaced" "$archive" || die "different file already exists at $archive"
+    rm -- "$BIN.replaced" || die "cannot release the archived copy of $BIN.replaced"
+  else
+    mv -T -- "$BIN.replaced" "$archive" || die "cannot preserve $BIN.replaced at $archive"
+  fi
+  say "Saved the earlier recovery binary at $archive"
+}
+
+verify_installed() {
+  local image_status=0
+  eval "$IMAGE_CMD" || image_status=$?
+  if [ "$image_status" = 2 ]; then
+    say "The unit is running a different executable; restarting the installed binary on $(hostname)"
+    restart_installed || die "could not restart the installed binary"
+  fi
+  if ! healthy "$IMAGE_CMD"; then
+    say "FAILED: could not confirm that the installed binary is running and healthy on $(hostname). Recovery files retained."
+    return 2
+  fi
+}
+
 deploy() {
   local want=$1 got old schema_before schema_version schema_migrations migrations_before embedded started
+  local saved='' candidate='' anchor='' prior_pending='' pending=false older_recovery health_image_cmd=:
   [[ "$want" =~ ^[0-9a-f]{64}$ ]] || die "the checksum must be 64 hex characters"
   mkdir -p "$INCOMING" && chmod 755 "$INCOMING" || die "cannot use $INCOMING"
   rm -f "$INCOMING"/asaroton.??????
@@ -126,8 +186,27 @@ deploy() {
   got=$(sha_of "$tmp")
   [ "$got" = "$want" ] || die "checksum mismatch: announced $(short "$want"), received $(short "$got") ($(stat -c %s "$tmp") bytes)"
   old=$(sha_of "$BIN")
+  [ ! -f "$BIN" ] || [ -n "$old" ] || die "cannot checksum $BIN"
+  if [ -f "$BIN.replaced" ]; then
+    saved=$(sha_of "$BIN.replaced")
+    [[ $saved =~ ^[0-9a-f]{64}$ ]] || die "cannot checksum $BIN.replaced"
+  fi
+  if [ -f "$BIN.replaced-for" ]; then
+    read -r candidate anchor prior_pending < "$BIN.replaced-for" || die "cannot read $BIN.replaced-for"
+    if [ "$anchor" != "${saved:-none}" ]; then
+      candidate=''
+      prior_pending=''
+    fi
+    if [[ -n $old && ( $old = "$candidate" || $old = "$prior_pending" ) ]]; then pending=true; fi
+  fi
   if [ "$got" = "$old" ]; then
-    say "$(short "$got") is already installed on $(hostname); nothing to do"; status; return 0
+    verify_installed || return $?
+    if [ "$pending" = true ]; then
+      finish_backup "$got" "$saved"
+    fi
+    say "$(short "$got") is already installed and healthy on $(hostname)"
+    status
+    return 0
   fi
   chmod 755 "$tmp"
   # Never run an uploaded binary as root, not even for --version.
@@ -135,15 +214,32 @@ deploy() {
   read_schema
   schema_before=$schema_version
   migrations_before=$schema_migrations
-  # The running binary is kept aside as `.replaced` and only becomes `.previous` once the new
-  # one is healthy, so a failed deploy does not cost the older rollback target.
-  [ -f "$BIN" ] && cp -pf "$BIN" "$BIN.replaced"
+  older_recovery=$pending
+  if [ -n "$saved" ] && [ "$saved" != "$old" ]; then
+    older_recovery=true
+    if [ "$pending" = false ] && [ "$candidate" != "$got" ]; then
+      # Its provenance is unknown. Keep it even if the new deployment succeeds.
+      archive_replaced "$saved"
+      saved=''
+    fi
+  fi
+  if [ -z "$saved" ] && [ -n "$old" ] && [ "$pending" = false ]; then
+    cp -pf -- "$BIN" "$BIN.replaced.new" && mv -fT -- "$BIN.replaced.new" "$BIN.replaced" ||
+      die "could not save the installed binary at $BIN.replaced"
+    saved=$old
+  fi
+  # If interrupted before the rename, the installed candidate may still need the same backup.
+  prior_pending=none
+  if [ "$pending" = true ]; then prior_pending=$old; fi
+  printf '%s %s %s\n' "$got" "${saved:-none}" "$prior_pending" > "$BIN.replaced-for.new" && mv -fT -- "$BIN.replaced-for.new" "$BIN.replaced-for" ||
+    die "could not record the candidate and its recovery binary"
   started=$(date +%s)
-  swap_in "$tmp" || die "could not install or restart; $BIN.replaced holds the old binary"
-  if healthy; then
-    [ -f "$BIN.replaced" ] && mv -f "$BIN.replaced" "$BIN.previous"
+  swap_in "$tmp" || die "could not install or restart $(short "$got")"
+  if [ "$older_recovery" = true ]; then health_image_cmd=$IMAGE_CMD; fi
+  if healthy "$health_image_cmd"; then
+    finish_backup "$got" "$saved"
     read_schema
-    say "deployed $(short "$got") on $(hostname): healthy after $(( $(date +%s) - started ))s (previous $(short "$old"), schema $schema_version)"
+    say "deployed $(short "$got") on $(hostname): healthy after $(( $(date +%s) - started ))s (previous $(short "$(sha_of "$BIN.previous")"), schema $schema_version)"
     return 0
   fi
   read_schema
@@ -161,6 +257,11 @@ deploy() {
     say "FAILED: $(short "$got") is not healthy on $(hostname) and there is no prior binary for automatic rollback. Needs a person."
     exit 2
   fi
+  if [ "$older_recovery" = true ]; then
+    say "FAILED: $(short "$got") is not healthy on $(hostname). The preceding deployment was unresolved." \
+        "Automatic rollback skipped. Recovery binaries retained. Needs a person."
+    exit 2
+  fi
   # A still-running migration may commit after the second reading. Only restore the old
   # binary when the candidate already had nothing to apply at startup.
   if [ "$migrations_before" = unknown ] || [ "$migrations_before" != "$schema_migrations" ] ||
@@ -170,7 +271,7 @@ deploy() {
     exit 2
   fi
   if swap_in "$BIN.replaced" && healthy; then
-    rm -f "$BIN.replaced"
+    finish_backup "$old" "$saved"
     say "FAILED: $(short "$got") did not become healthy on $(hostname) within ${HEALTH_TIMEOUT}s; rolled back to $(short "$old"), which is healthy"
     exit 1
   fi
@@ -182,10 +283,17 @@ rollback() {
   [ -f "$BIN.previous" ] || die "there is no previous binary on $(hostname)"
   local cur prev
   cur=$(sha_of "$BIN"); prev=$(sha_of "$BIN.previous")
-  [ "$cur" = "$prev" ] && { say "the previous binary is the one already installed"; return 0; }
-  cp -pf "$BIN" "$BIN.rolledback"
+  if [ "$cur" = "$prev" ]; then
+    verify_installed || return $?
+    say "the previous binary is already installed and healthy"
+    return 0
+  fi
+  # A manual switch ends the association between the candidate and its saved binary.
+  # Keep the saved executable for recovery.
+  rm -f -- "$BIN.replaced-for" || die "cannot clear the pending deployment record"
+  cp -pf -- "$BIN" "$BIN.rolledback" || die "could not save $BIN for rollback"
   swap_in "$BIN.previous" || die "could not restore the previous binary"
-  mv -f "$BIN.rolledback" "$BIN.previous"
+  mv -fT -- "$BIN.rolledback" "$BIN.previous" || die "could not rotate the manual rollback target"
   healthy && { say "rolled back $(hostname) from $(short "$cur") to $(short "$prev"): healthy"; return 0; }
   say "FAILED: $(hostname) is not healthy after rolling back to $(short "$prev"). Needs a person."
   exit 2
