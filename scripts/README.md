@@ -101,7 +101,7 @@ starts a temporary server and exercises room creation.
 | `scripts/registrationemailtest.py` | Browser and classic signup with verified email, exact mailbox delivery, invitations and terms, and classic-only email sign-in and removal |
 | `scripts/oauthregistrationtest.py` | Browser and Matrix signup with open and closed registration, one-use invitations, acceptance of versioned terms, and the minimum length for new passwords |
 | `scripts/oauthgranttest.py` | Read Matrix capabilities for the same administrative account signed in through classic login and ordinary OAuth, including after token refresh; check scope discovery, consent, refresh and removal of client trust |
-| `scripts/oauthexternaltest.py` | Link a local test provider to an existing account, sign in through it, verify the Matrix user and device, and unlink it |
+| `scripts/oauthexternaltest.py` | Sign in through a linked test provider, verify the Matrix user and device, and disconnect the identity after the last provider is removed |
 | `scripts/oauthemailtest.py` | OAuth email verification, sign-in and password recovery through the browser forms, with directory mail and a local test account |
 | `scripts/emailtest.py` | Email addresses on accounts (`[email]`): a mailed code (into a directory in the lab), idempotent by `send_attempt`, wrong codes refused and running out, the link in the mail, add with password, one account per address, delete, freed by deactivation |
 | `scripts/smtptest.py` | Mail over plain SMTP to a mail server on localhost, as production sends it (defaults: `localhost:25`, no TLS): envelope and headers, the code in subject and body; a refused recipient gives a 500 and a log line |

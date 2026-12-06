@@ -418,7 +418,10 @@ Sign in to the Matrix account page, confirm the Matrix password, and sign in at
 the provider to link the accounts. Subsequent browser sign-ins can use the
 provider. The link identifies the account by the exact issuer and subject, so
 changing a display name or email address at the provider preserves the link.
-The account page also lets the user disconnect it with their Matrix password.
+Removing a provider from the configuration and restarting the homeserver stops
+new sign-ins through that provider. Existing links remain on the account page,
+where users can disconnect them with their Matrix password, even after the last
+provider has been removed.
 
 ### Browser registration
 

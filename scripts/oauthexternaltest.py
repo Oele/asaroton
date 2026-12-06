@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""Link a disposable OIDC identity to a Matrix account, use it for sign-in, and unlink it.
+"""Sign in through a linked OIDC identity and disconnect it after the provider is removed.
 
 Uses the local PostgreSQL lab and PyNaCl from scripts/fedlab.py. All HTTP traffic stays on
 loopback. Run scripts/oauthexternaltest.py [--keep].
 """
 import base64
 import hashlib
+import re
 import secrets
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import parse_qsl, urlencode, urlsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit
 
 from nacl.signing import SigningKey
 
@@ -104,14 +105,28 @@ class ProviderRequest(BaseHTTPRequestHandler):
                    "id_token": payload + "." + b64(signature)})
 
 
+def open_identity_settings(browser, account, user, *, provider_configured):
+    login = browser.open(account)
+    require(login[0] == 200 and 'name="password"' in login[2], "the account page offers local password sign-in")
+    require(("Sign in with " + LABEL in login[2]) == provider_configured,
+            "the login page reflects the configured providers")
+    status, url, page = submit(browser, login, {"username": user, "password": INITIAL_PASSWORD})
+    require(status == 200 and url == account and user in page, "the password signs in to the account overview")
+    nav = re.search(r'<a href="([^"]+)">External sign-in</a>', page)
+    require(nav and urljoin(url, nav[1]) == urljoin(account, "identities"),
+            "the account overview links to external sign-in settings")
+    return browser.open(urljoin(url, nav[1]))
+
+
 def run(hs, provider):
     user, _ = hs.register("alice")
     status, meta = hs.req("GET", "/_matrix/client/v1/auth_metadata")
     require(status == 200 and meta["issuer"].startswith(hs.url + "/"), "the homeserver advertises the local issuer")
     provider.callback = meta["issuer"] + "oidc/lab/callback"
-    identities = meta["issuer"] + "account/identities"
+    account = meta["account_management_uri"]
+    identities = urljoin(account, "identities")
     manager = Browser()
-    settings = submit(manager, manager.open(identities), {"username": user, "password": INITIAL_PASSWORD})
+    settings = open_identity_settings(manager, account, user, provider_configured=True)
     require(settings[0] == 200 and "Link an account at " + LABEL in settings[2],
             "the existing account can choose its configured provider")
     linked = submit(manager, settings, {"current": INITIAL_PASSWORD}, "link")
@@ -149,15 +164,25 @@ def run(hs, provider):
     require(status == 200 and who.get("user_id") == user and who.get("device_id") == DEVICE,
             "the Matrix token belongs to the original account and requested device")
 
-    unlinked = submit(manager, manager.open(identities), {"current": INITIAL_PASSWORD}, "unlink")
-    require(unlinked[0] == 200 and unlinked[1] == identities and "no linked external accounts" in unlinked[2],
-            "the account page confirms disconnection of the identity")
+    configured = hs.extra_config
     hs.stop()
     hs.extra_config = OAUTH
     hs.start()
-    status, _, page = Browser().open(meta["issuer"] + "login")
-    require(status == 200 and LABEL not in page and 'name="password"' in page,
-            "without a configured provider the login page offers the local password")
+    manager = Browser()
+    settings = open_identity_settings(manager, account, user, provider_configured=False)
+    require(settings[0] == 200 and f"{provider.issuer} &middot; {SUBJECT}" in settings[2]
+            and 'value="link"' not in settings[2],
+            "the saved issuer and subject remain listed with no provider to link")
+    unlinked = submit(manager, settings, {"current": INITIAL_PASSWORD}, "unlink")
+    require(unlinked[0] == 200 and unlinked[1] == identities and "no linked external accounts" in unlinked[2],
+            "the account page confirms disconnection while the provider is disabled")
+
+    hs.stop()
+    hs.extra_config = configured
+    hs.start()
+    settings = open_identity_settings(Browser(), account, user, provider_configured=True)
+    require(settings[0] == 200 and "no linked external accounts" in settings[2] and SUBJECT not in settings[2],
+            "the identity stays disconnected when its provider returns")
 
 
 if __name__ == "__main__":

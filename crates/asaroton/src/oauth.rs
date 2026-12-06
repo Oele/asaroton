@@ -75,7 +75,6 @@ pub async fn start(services: &Arc<Services>, config: &Config) -> anyhow::Result<
         Arc::new(AsarotonHost {
             services: services.clone(),
             registration,
-            external_identities: !config.oauth.oidc_providers.is_empty(),
             mail: services.config.email.as_ref().map(|settings| {
                 mail::MailQueue::new(settings.clone(), config.server_name.to_string())
             }),
@@ -119,7 +118,6 @@ async fn secret_key(store: &DynStore) -> anyhow::Result<[u8; 32]> {
 pub struct AsarotonHost {
     services: Arc<Services>,
     registration: bool,
-    external_identities: bool,
     mail: Option<mail::MailQueue>,
 }
 
@@ -472,7 +470,8 @@ impl Host for AsarotonHost {
     }
 
     fn external_identities(&self) -> Option<&dyn ExternalIdentities> {
-        self.external_identities.then_some(self)
+        // Account holders can disconnect stored identities after a provider is removed.
+        Some(self)
     }
 
     fn account_email(&self) -> Option<&dyn AccountEmail> {
@@ -873,7 +872,6 @@ mod tests {
         let host = AsarotonHost {
             services,
             registration: false,
-            external_identities: false,
             mail: None,
         };
         lithostroton::testing::check_host(&host, username, password).await?;
