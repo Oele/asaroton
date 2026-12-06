@@ -4409,6 +4409,74 @@ async fn migration_preserves_ordinary_oauth_grants_and_marks_ambiguous_historica
     assert_eq!(standalone.grant, TokenGrant::LegacyOauth);
 }
 
+#[sqlx::test(migrations = false)]
+async fn migration_preserves_refresh_retries_for_pairs_issued_before_upgrade(pool: PgPool) {
+    use asaroton_store::{RefreshRotation, TokenGrant, postgres::MIGRATOR};
+
+    MIGRATOR.run_to(37, &pool).await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO users (user_id, created_ts) VALUES ('@alice:example.org', 1);
+         INSERT INTO devices (user_id, device_id, created_ts, oauth_client_id, oauth_scope) VALUES
+            ('@alice:example.org', 'PHONE', 1, NULL, NULL),
+            ('@alice:example.org', 'OIDC', 1, 'reader', 'urn:matrix:client:api:* urn:matrix:client:device:OIDC');",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Both clients refreshed early and lost the reply. Each device still has two pairs.
+    let issued = now_ts() - 1_000;
+    sqlx::query(
+        "INSERT INTO refresh_tokens (token, user_id, device_id, created_ts, next_token) VALUES
+            ('phone-r0', '@alice:example.org', 'PHONE', $1::bigint - 60000, 'phone-r1'),
+            ('phone-r1', '@alice:example.org', 'PHONE', $1, NULL),
+            ('oidc-r0', '@alice:example.org', 'OIDC', $1::bigint - 60000, 'oidc-r1'),
+            ('oidc-r1', '@alice:example.org', 'OIDC', $1, NULL)",
+    )
+    .bind(issued)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO access_tokens (token, user_id, device_id, created_ts, expires_ts, refresh_token)
+         SELECT token || '-access', user_id, device_id, created_ts, created_ts + 300000, token
+         FROM refresh_tokens",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let store = PostgresStore::from_pool(pool);
+    store.migrate().await.unwrap();
+    let oauth = TokenGrant::Oauth {
+        client_id: "reader".into(),
+        scope: "urn:matrix:client:api:* urn:matrix:client:device:OIDC".into(),
+    };
+    for (old, next, grant) in [
+        ("phone-r0", "phone-r1", TokenGrant::Classic),
+        ("oidc-r0", "oidc-r1", oauth),
+    ] {
+        let old_access = format!("{old}-access");
+        let next_access = format!("{next}-access");
+        assert_token_pair_grant(&store, &old_access, old, &grant).await;
+        let RefreshRotation::Rotated(retry) = store
+            .rotate_refresh_token(old, "unused-access", "unused-refresh", 60_000)
+            .await
+            .unwrap()
+        else {
+            panic!("the pre-upgrade refresh token {old} must still work");
+        };
+        assert_eq!(retry.refresh_token, next);
+        assert_eq!(retry.access_token, next_access);
+        assert_eq!(retry.access_expires_ts, Some(issued + 300_000));
+        assert!(retry.revoked_access_tokens.is_empty());
+        assert_token_pair_grant(&store, &next_access, next, &grant).await;
+
+        let revoked = store.revoke_refresh_token_predecessor(next).await.unwrap();
+        assert_eq!(revoked, [old_access]);
+        assert!(store.get_refresh_token(old).await.unwrap().is_none());
+    }
+}
+
 #[sqlx::test(migrations = "./migrations")]
 async fn refresh_rotation_retries_return_one_committed_pair(pool: PgPool) {
     use asaroton_store::RefreshRotation;
