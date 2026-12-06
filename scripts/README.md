@@ -100,7 +100,7 @@ starts a temporary server and exercises room creation.
 | `scripts/knocktest.py` | Knocking as the knocker's sliding sync sees it: the knocked room in the lists as stripped state with its name, the answer (let in, refused, withdrawn) at once; invited rooms named too |
 | `scripts/registrationemailtest.py` | Browser and classic signup with verified email, exact mailbox delivery, invitations and terms, and classic-only email sign-in and removal |
 | `scripts/oauthregistrationtest.py` | Browser and Matrix signup with open and closed registration, one-use invitations, acceptance of versioned terms, and the minimum length for new passwords |
-| `scripts/oauthgranttest.py` | Read Matrix capabilities for the same administrative account signed in through classic login and ordinary OAuth, including after token refresh; check scope discovery, consent, refresh and removal of client trust |
+| `scripts/oauthgranttest.py` | Compare the Matrix capabilities of classic and OAuth sessions for one administrator. Check explicit consent through the authorization code and device flows, token refresh and withdrawal of client trust |
 | `scripts/oauthexternaltest.py` | Sign in through a linked test provider, verify the Matrix user and device, and disconnect the identity after the last provider is removed |
 | `scripts/oauthemailtest.py` | OAuth email verification, sign-in and password recovery through the browser forms, with directory mail and a local test account |
 | `scripts/emailtest.py` | Email addresses on accounts (`[email]`): a mailed code (into a directory in the lab), idempotent by `send_attempt`, wrong codes refused and running out, the link in the mail, add with password, one account per address, delete, freed by deactivation |
