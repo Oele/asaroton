@@ -69,6 +69,12 @@ const TABLE_VERSIONS: &[(&str, i64)] = &[
     ("delayed_events", 23),
     ("event_delay_ids", 23),
     ("thread_subscriptions", 24),
+    ("openid_tokens", 25),
+    ("rtc_participants", 25),
+    ("rtc_delegated_leaves", 25),
+    ("key_backup_users", 26),
+    ("key_backup_versions", 26),
+    ("key_backup_keys", 26),
 ];
 
 pub(super) const CREATE_HISTORY: &str = "CREATE TABLE IF NOT EXISTS asaroton_mysql_migrations (
