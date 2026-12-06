@@ -20,6 +20,10 @@ const TABLE_VERSIONS: &[(&str, i64)] = &[
     ("one_time_key_scopes", 3),
     ("one_time_keys", 3),
     ("fallback_keys", 3),
+    ("users", 4),
+    ("devices", 5),
+    ("access_tokens", 5),
+    ("refresh_tokens", 5),
 ];
 
 pub(super) const CREATE_HISTORY: &str = "CREATE TABLE IF NOT EXISTS asaroton_mysql_migrations (

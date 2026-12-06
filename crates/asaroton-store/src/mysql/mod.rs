@@ -8,8 +8,10 @@ use sqlx::{
 use crate::{Error, Result};
 
 mod account_data;
+mod accounts;
 mod migrations;
 mod one_time_keys;
+mod sessions;
 mod signing_keys;
 mod streams;
 #[cfg(test)]
