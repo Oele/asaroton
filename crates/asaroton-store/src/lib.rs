@@ -7,6 +7,8 @@
 
 mod account_rows;
 mod error;
+#[cfg(feature = "mysql")]
+pub mod mysql;
 pub mod postgres;
 mod room_rows;
 #[cfg(feature = "sqlite")]

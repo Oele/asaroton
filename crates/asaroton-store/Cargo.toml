@@ -12,6 +12,7 @@ authors.workspace = true
 workspace = true
 
 [features]
+mysql = ["sqlx/mysql"]
 sqlite = ["sqlx/sqlite", "sqlx/regexp", "dep:regex"]
 
 [dependencies]

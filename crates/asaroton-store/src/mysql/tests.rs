@@ -1,0 +1,233 @@
+use ruma::{OwnedServerName, OwnedServerSigningKeyId};
+use sqlx::{Connection, MySqlConnection};
+
+use super::{MySqlStore, migrations::supported_server};
+use crate::{KeyStore, LocalSigningKey, RemoteVerifyKey};
+
+#[test]
+fn mysql_release_policy() {
+    assert!(supported_server("8.4.13", "MySQL Community Server - GPL"));
+    assert!(supported_server(
+        "8.4.9-commercial",
+        "MySQL Enterprise Server - Commercial"
+    ));
+    assert!(supported_server("8.4.13-0ubuntu0.26.04.2", "(Ubuntu)"));
+    for (release, brand) in [
+        ("8.4.13", "(Ubuntu)"),
+        ("8.4.13-MariaDB", "(Ubuntu)"),
+        ("8.4.13-0ubuntu0.26.04.2", "Percona Server (GPL)"),
+        ("8.4.13-0ubuntu0.26.04.2-MariaDB", "(Ubuntu)"),
+        ("8.4.13-1percona1", "MySQL Community Server - GPL"),
+        ("8.0.40", "MySQL Community Server - GPL"),
+        ("9.0.0", "MySQL Community Server - GPL"),
+        ("8.4.x", "MySQL Community Server - GPL"),
+        ("8.4.", "MySQL Community Server - GPL"),
+        ("8.4.13", "Percona Server (GPL)"),
+        ("10.6.1-MariaDB", "MariaDB Server"),
+    ] {
+        assert!(!supported_server(release, brand));
+    }
+}
+
+fn key_id(version: &str) -> OwnedServerSigningKeyId {
+    format!("ed25519:{version}").try_into().unwrap()
+}
+
+fn remote(server: &str, version: &str, timestamp: i64) -> RemoteVerifyKey {
+    RemoteVerifyKey {
+        server_name: OwnedServerName::try_from(server).unwrap(),
+        key_id: key_id(version),
+        verify_key_b64: format!("public{timestamp}"),
+        valid_until_ts: timestamp,
+        expired_ts: Some(timestamp - 1),
+        fetched_ts: timestamp - 2,
+        fetched_from: OwnedServerName::try_from(format!("source{timestamp}.test")).unwrap(),
+        key_json: format!("{{ \"signed\" : \"雪{timestamp}\" }}\n"),
+    }
+}
+
+async fn check_local_keys(store: &MySqlStore, peer: &MySqlStore) -> LocalSigningKey {
+    let a = key_id("RACE");
+    let b = key_id("race");
+    let (a_won, b_won) = tokio::join!(
+        store.try_initialize_local_signing_key(&a, "seed-A", 11),
+        peer.try_initialize_local_signing_key(&b, "seed-B", 12),
+    );
+    let (a_won, b_won) = (a_won.unwrap(), b_won.unwrap());
+    assert_ne!(a_won, b_won);
+    let mut winner = if a_won {
+        LocalSigningKey {
+            key_id: a.clone(),
+            seed_b64: "seed-A".into(),
+            created_ts: 11,
+            expired_ts: None,
+        }
+    } else {
+        LocalSigningKey {
+            key_id: b.clone(),
+            seed_b64: "seed-B".into(),
+            created_ts: 12,
+            expired_ts: None,
+        }
+    };
+    peer.add_local_signing_key(LocalSigningKey {
+        seed_b64: "replacement".into(),
+        ..winner.clone()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        store.local_signing_keys().await.unwrap(),
+        vec![winner.clone()]
+    );
+    peer.expire_local_signing_key(winner.key_id.as_str(), 15)
+        .await
+        .unwrap();
+    winner.expired_ts = Some(15);
+    assert!(
+        !store
+            .try_initialize_local_signing_key(&winner.key_id, "reuse", 16)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .try_initialize_local_signing_key(if a_won { &b } else { &a }, "new-id", 16)
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.local_signing_keys().await.unwrap()[0], winner);
+    winner
+}
+
+async fn check_remote_cache(store: &MySqlStore) {
+    let k = remote("Example.test", "ALPHA", 10);
+    let other_server = remote("example.test", "ALPHA", 11);
+    let other_id = remote("Example.test", "alpha", 12);
+    store
+        .store_remote_verify_keys(vec![k.clone(), other_server.clone(), other_id.clone()])
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .remote_verify_keys(&other_server.server_name)
+            .await
+            .unwrap(),
+        vec![other_server]
+    );
+    let filter = [k.key_id.to_string(), k.key_id.to_string(), "unknown".into()];
+    assert_eq!(
+        store
+            .remote_verify_keys_for(&k.server_name, &filter)
+            .await
+            .unwrap(),
+        vec![k.clone()]
+    );
+    assert_eq!(
+        store
+            .remote_verify_keys_for(&k.server_name, &[])
+            .await
+            .unwrap(),
+        Vec::<RemoteVerifyKey>::new()
+    );
+    let mut updated = remote("Example.test", "ALPHA", 23);
+    store
+        .store_remote_verify_keys(vec![updated.clone(), k.clone()])
+        .await
+        .unwrap();
+    assert_eq!(
+        store.remote_verify_keys(&k.server_name).await.unwrap(),
+        vec![updated.clone(), other_id]
+    );
+    updated.key_json = "{ \"updated\": true }".into();
+    updated.expired_ts = None;
+    store
+        .store_remote_verify_keys(vec![updated.clone()])
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .remote_verify_keys_for(&k.server_name, &filter)
+            .await
+            .unwrap(),
+        vec![updated.clone()]
+    );
+
+    let new = remote("rollback.test", "valid", 30);
+    let too_long = remote("rollback.test", &"x".repeat(2049), 30);
+    assert!(
+        store
+            .store_remote_verify_keys(vec![new.clone(), too_long])
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store.remote_verify_keys(&new.server_name).await.unwrap(),
+        Vec::<RemoteVerifyKey>::new()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_test"]
+async fn signing_key_store_and_migration_recovery() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    let mut sql = MySqlConnection::connect(&url).await.unwrap();
+    let database: String = sqlx::query_scalar("SELECT DATABASE()")
+        .fetch_one(&mut sql)
+        .await
+        .unwrap();
+    assert_eq!(database, "asaroton_test");
+    let tables: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()",
+    )
+    .fetch_one(&mut sql)
+    .await
+    .unwrap();
+    assert_eq!(tables, 0, "requires a fresh disposable database");
+
+    sqlx::query("CREATE TABLE asaroton_signing_lock (singleton TINYINT PRIMARY KEY) ENGINE=MyISAM")
+        .execute(&mut sql)
+        .await
+        .unwrap();
+    let error = MySqlStore::connect(&url, 1).await.unwrap_err();
+    assert!(error.to_string().contains("requires InnoDB"), "{error}");
+    sqlx::query("RENAME TABLE asaroton_signing_lock TO foreign_table")
+        .execute(&mut sql)
+        .await
+        .unwrap();
+    let (a, b) = tokio::join!(MySqlStore::connect(&url, 1), MySqlStore::connect(&url, 1));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    let key = check_local_keys(&a, &b).await;
+    a.close().await;
+    b.close().await;
+
+    // Model a crash after the local key table was committed but before the
+    // remote table or completion marker. Recovery must preserve existing keys.
+    sqlx::query("UPDATE asaroton_mysql_migrations SET success=FALSE WHERE version=1")
+        .execute(&mut sql)
+        .await
+        .unwrap();
+    sqlx::query("RENAME TABLE remote_server_keys TO saved_empty_remote_keys")
+        .execute(&mut sql)
+        .await
+        .unwrap();
+    let recovered = MySqlStore::connect(&url, 1).await.unwrap();
+    assert_eq!(recovered.local_signing_keys().await.unwrap()[0], key);
+    check_remote_cache(&recovered).await;
+    recovered.close().await;
+    let (versions, complete): (i64, bool) =
+        sqlx::query_as("SELECT COUNT(*), MIN(success) FROM asaroton_mysql_migrations")
+            .fetch_one(&mut sql)
+            .await
+            .unwrap();
+    assert_eq!((versions, complete), (1, true));
+    sqlx::query("UPDATE asaroton_mysql_migrations SET checksum=UNHEX(REPEAT('00', 48)), success=FALSE WHERE version=1")
+        .execute(&mut sql).await.unwrap();
+    let error = MySqlStore::connect(&url, 1).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("unexpected MySQL migration history"),
+        "{error}"
+    );
+}

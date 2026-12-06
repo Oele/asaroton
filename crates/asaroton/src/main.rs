@@ -59,6 +59,8 @@ enum MigrationDatabase {
     Postgres,
     #[cfg(feature = "sqlite-pilot")]
     Sqlite,
+    #[cfg(feature = "mysql-pilot")]
+    Mysql,
 }
 
 fn main() -> std::process::ExitCode {
@@ -68,6 +70,8 @@ fn main() -> std::process::ExitCode {
             MigrationDatabase::Postgres => &asaroton_store::postgres::MIGRATOR,
             #[cfg(feature = "sqlite-pilot")]
             MigrationDatabase::Sqlite => &asaroton_store::sqlite::MIGRATOR,
+            #[cfg(feature = "mysql-pilot")]
+            MigrationDatabase::Mysql => &asaroton_store::mysql::MIGRATOR,
         };
         let versions = migrations
             .iter()

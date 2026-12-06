@@ -421,6 +421,15 @@ fn federation_config(config: &Config) -> FederationConfig {
 }
 
 pub async fn migrate_only(config: Config) -> anyhow::Result<()> {
+    #[cfg(feature = "mysql-pilot")]
+    if config.database_url.starts_with("mysql:") {
+        let store = asaroton_store::mysql::MySqlStore::connect(&config.database_url, 1)
+            .await
+            .context("opening MySQL and applying migrations")?;
+        store.close().await;
+        tracing::info!("MySQL migrations applied");
+        return Ok(());
+    }
     #[cfg(feature = "sqlite-pilot")]
     if config.database_url.starts_with("sqlite:") {
         let store = asaroton_store::sqlite::SqliteStore::connect(&config.database_url)
@@ -465,6 +474,16 @@ async fn issue_registration_token(store: &dyn UserStore, lifetime_ms: i64) -> an
 }
 
 pub async fn show_key(config: Config) -> anyhow::Result<()> {
+    #[cfg(feature = "mysql-pilot")]
+    if config.database_url.starts_with("mysql:") {
+        let store = asaroton_store::mysql::MySqlStore::connect(&config.database_url, 1)
+            .await
+            .context("opening MySQL and applying migrations")?;
+        let key = asaroton_service::signing::load_or_create_signing_key(&store).await?;
+        store.close().await;
+        print_signing_key(&key);
+        return Ok(());
+    }
     #[cfg(feature = "sqlite-pilot")]
     if config.database_url.starts_with("sqlite:") {
         let store = asaroton_store::sqlite::SqliteStore::connect(&config.database_url)
