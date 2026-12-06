@@ -89,11 +89,19 @@ impl MySqlStore {
         }
         let mut tx = self.pool.begin().await?;
         streams::lock(&mut tx, SyncStream::Events).await?;
+        let keys: Vec<i64> = sqlx::query_scalar(
+            "SELECT DISTINCT e.id FROM JSON_TABLE(?, '$[*]' COLUMNS (id LONGTEXT CHARACTER SET utf8mb4 PATH '$')) ids
+               JOIN events e ON e.event_hash=UNHEX(SHA2(CAST(ids.id AS BINARY),256)) AND e.event_id=CAST(ids.id AS BINARY)
+             WHERE e.rejected"
+        ).bind(sqlx::types::Json(event_ids)).fetch_all(&mut *tx).await?;
         let result = sqlx::query(
-            "UPDATE events e JOIN JSON_TABLE(?, '$[*]' COLUMNS (id LONGTEXT CHARACTER SET utf8mb4 PATH '$')) ids
-               ON e.event_hash=UNHEX(SHA2(CAST(ids.id AS BINARY),256)) AND e.event_id=CAST(ids.id AS BINARY)
-             SET e.rejected=FALSE WHERE e.rejected"
-        ).bind(serde_json::to_string(event_ids)?).execute(&mut *tx).await?;
+            "UPDATE events e JOIN JSON_TABLE(?, '$[*]' COLUMNS (pk BIGINT PATH '$')) changed ON e.id=changed.pk
+             SET e.rejected=FALSE"
+        ).bind(sqlx::types::Json(&keys)).execute(&mut *tx).await?;
+        let retain = self.retain_search_plaintext();
+        for key in keys {
+            super::super::search_index::refresh(&mut tx, key, retain).await?;
+        }
         tx.commit().await?;
         Ok(result.rows_affected())
     }

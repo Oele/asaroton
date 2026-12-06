@@ -235,6 +235,16 @@ async fn check_publication(
         .unwrap()
         .unwrap();
     assert_eq!(published.stream_ordering, 4);
+    let events: &dyn crate::EventStore = reader;
+    assert!(
+        events.stream_position_reportable(crate::SyncStream::Events, published.stream_ordering)
+    );
+    timeout(
+        Duration::from_secs(1),
+        events.stream_position_settles(crate::SyncStream::Events, published.stream_ordering),
+    )
+    .await
+    .unwrap();
     assert_eq!(reader.stream_positions().await.unwrap().events, 4);
     // Duplicate writes preserve both original positions and the final current-state projections.
     assert_eq!(

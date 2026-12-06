@@ -12,11 +12,13 @@ authors.workspace = true
 workspace = true
 
 [features]
-mysql = ["sqlx/mysql"]
+mysql = ["sqlx/mysql", "dep:frostem", "dep:regex", "dep:unicode-normalization"]
 sqlite = ["sqlx/sqlite", "sqlx/regexp", "dep:regex"]
 
 [dependencies]
 asaroton-core.workspace = true
+frostem = { version = "=1.20260821.8", default-features = false, features = ["english"], optional = true }
+unicode-normalization = { version = "0.1", optional = true }
 ruma.workspace = true
 regex = { workspace = true, optional = true }
 sqlx.workspace = true

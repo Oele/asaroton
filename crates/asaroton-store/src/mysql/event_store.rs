@@ -1,0 +1,374 @@
+//! MySQL event persistence and reads used by the shared homeserver services.
+
+use super::MySqlStore;
+use crate::{
+    AuthCiter, AwaitingAuth, Direction, EventStore, PersistEvent, PersistedEvent, RelationRow,
+    Result, SearchHit, SearchQuery, StateGroupId, StoredEvent, StreamOrdering, StreamPositions,
+    SyncStream, ThreadSummary, Ts,
+};
+use asaroton_core::Pdu;
+use async_trait::async_trait;
+use ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId, ServerName, UserId};
+
+#[async_trait]
+impl EventStore for MySqlStore {
+    async fn sticky_events(
+        &self,
+        room_id: &RoomId,
+        now: Ts,
+        after: StreamOrdering,
+        upto: StreamOrdering,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>> {
+        Self::sticky_events(self, room_id, now, after, upto, limit).await
+    }
+
+    async fn prune_expired_sticky(&self, now: Ts) -> Result<u64> {
+        Self::prune_expired_sticky(self, now).await
+    }
+
+    async fn soft_failed_sticky_events(
+        &self,
+        room_id: &RoomId,
+        now: Ts,
+    ) -> Result<Vec<StoredEvent>> {
+        Self::soft_failed_sticky_events(self, room_id, now).await
+    }
+
+    async fn accept_soft_failed_sticky(&self, ev: &StoredEvent) -> Result<Option<StreamOrdering>> {
+        Self::accept_soft_failed_sticky(self, ev).await
+    }
+
+    async fn persist_event(&self, event: PersistEvent) -> Result<PersistedEvent> {
+        Self::persist_event(self, event).await
+    }
+
+    async fn persist_events(&self, events: Vec<PersistEvent>) -> Result<Vec<PersistedEvent>> {
+        Self::persist_events(self, events).await
+    }
+
+    async fn event_at_timestamp(
+        &self,
+        room_id: &RoomId,
+        ts: i64,
+        direction: Direction,
+    ) -> Result<Option<StoredEvent>> {
+        Self::event_at_timestamp(self, room_id, ts, direction).await
+    }
+
+    async fn events_after(&self, after: StreamOrdering, limit: usize) -> Result<Vec<StoredEvent>> {
+        Self::events_after(self, after, limit).await
+    }
+
+    async fn latest_stream_orderings(
+        &self,
+        room_ids: &[OwnedRoomId],
+        event_types: Option<&[String]>,
+    ) -> Result<std::collections::HashMap<OwnedRoomId, StreamOrdering>> {
+        Self::latest_stream_orderings(self, room_ids, event_types).await
+    }
+
+    async fn appservice_position(&self, appservice_id: &str) -> Result<StreamOrdering> {
+        Self::appservice_position(self, appservice_id).await
+    }
+
+    async fn set_appservice_position(
+        &self,
+        appservice_id: &str,
+        position: StreamOrdering,
+    ) -> Result<()> {
+        Self::set_appservice_position(self, appservice_id, position).await
+    }
+
+    async fn reserve_backfill_orderings(&self, n: usize) -> Result<Vec<StreamOrdering>> {
+        Self::reserve_backfill_orderings(self, n).await
+    }
+
+    async fn stream_positions(&self) -> Result<StreamPositions> {
+        Self::stream_positions(self).await
+    }
+
+    fn stream_position_reportable(&self, _stream: SyncStream, _position: i64) -> bool {
+        // Writers hold this stream’s counter row until the business transaction commits.
+        true
+    }
+
+    async fn stream_position_settles(&self, _stream: SyncStream, _position: i64) {
+        // Returning from the write already establishes this commit boundary.
+    }
+
+    async fn room_event_count_in_range(&self, room_id: &RoomId, from: i64, to: i64) -> Result<i64> {
+        Self::room_event_count_in_range(self, room_id, from, to).await
+    }
+
+    async fn get_event(&self, event_id: &EventId) -> Result<Option<StoredEvent>> {
+        Self::get_event(self, event_id).await
+    }
+
+    async fn event_at_stream_ordering(&self, stream_ordering: i64) -> Result<Option<StoredEvent>> {
+        Self::event_at_stream_ordering(self, stream_ordering).await
+    }
+
+    async fn get_events(&self, event_ids: &[OwnedEventId]) -> Result<Vec<StoredEvent>> {
+        Self::get_events(self, event_ids).await
+    }
+
+    async fn clear_rejected(&self, event_ids: &[OwnedEventId]) -> Result<u64> {
+        Self::clear_rejected(self, event_ids).await
+    }
+
+    async fn rejected_timeline_events(
+        &self,
+        room_id: &RoomId,
+        received_since: Ts,
+    ) -> Result<Vec<StoredEvent>> {
+        Self::rejected_timeline_events(self, room_id, received_since).await
+    }
+
+    async fn await_auth(
+        &self,
+        event_id: &EventId,
+        room_id: &RoomId,
+        origin: &ServerName,
+        now: Ts,
+        next_try_ts: Ts,
+    ) -> Result<()> {
+        Self::await_auth(self, event_id, room_id, origin, now, next_try_ts).await
+    }
+
+    async fn events_awaiting_auth_due(&self, now: Ts, limit: i64) -> Result<Vec<AwaitingAuth>> {
+        Self::events_awaiting_auth_due(self, now, limit).await
+    }
+
+    async fn reschedule_awaiting_auth(&self, event_id: &EventId, next_try_ts: Ts) -> Result<()> {
+        Self::reschedule_awaiting_auth(self, event_id, next_try_ts).await
+    }
+
+    async fn events_set_aside(&self, room_id: &RoomId) -> Result<Vec<StoredEvent>> {
+        Self::events_set_aside(self, room_id).await
+    }
+
+    async fn hasten_awaiting_auth(&self, room_id: &RoomId, now: Ts) -> Result<()> {
+        Self::hasten_awaiting_auth(self, room_id, now).await
+    }
+
+    async fn forget_awaiting_auth(&self, event_id: &EventId) -> Result<()> {
+        Self::forget_awaiting_auth(self, event_id).await
+    }
+
+    async fn have_events(&self, event_ids: &[OwnedEventId]) -> Result<Vec<OwnedEventId>> {
+        Self::have_events(self, event_ids).await
+    }
+
+    async fn rooms_of_events(
+        &self,
+        event_ids: &[OwnedEventId],
+    ) -> Result<Vec<(OwnedEventId, OwnedRoomId)>> {
+        Self::rooms_of_events(self, event_ids).await
+    }
+
+    async fn has_accepted_child(&self, event_id: &EventId) -> Result<bool> {
+        Self::has_accepted_child(self, event_id).await
+    }
+
+    async fn redact_event(&self, event_id: &EventId, redacted: &Pdu) -> Result<()> {
+        Self::redact_event(self, event_id, redacted).await
+    }
+
+    async fn de_outlier(&self, event_id: &EventId, state_group: StateGroupId) -> Result<()> {
+        Self::de_outlier(self, event_id, state_group).await
+    }
+
+    async fn add_event_signature(
+        &self,
+        event_id: &EventId,
+        server: &str,
+        key_id: &str,
+        signature: &str,
+    ) -> Result<()> {
+        Self::add_event_signature(self, event_id, server, key_id, signature).await
+    }
+
+    async fn forward_extremities(&self, room_id: &RoomId) -> Result<Vec<OwnedEventId>> {
+        Self::forward_extremities(self, room_id).await
+    }
+
+    async fn set_forward_extremities(
+        &self,
+        room_id: &RoomId,
+        event_ids: &[OwnedEventId],
+    ) -> Result<()> {
+        Self::set_forward_extremities(self, room_id, event_ids).await
+    }
+
+    async fn missing_prev_events(&self, room_id: &RoomId) -> Result<Vec<OwnedEventId>> {
+        Self::missing_prev_events(self, room_id).await
+    }
+
+    async fn gap_position_since(
+        &self,
+        room_id: &RoomId,
+        since: StreamOrdering,
+    ) -> Result<Option<StreamOrdering>> {
+        Self::gap_position_since(self, room_id, since).await
+    }
+
+    async fn backward_extremities(&self, room_id: &RoomId) -> Result<Vec<OwnedEventId>> {
+        Self::backward_extremities(self, room_id).await
+    }
+
+    async fn backfill_points(&self, room_id: &RoomId, limit: usize) -> Result<Vec<OwnedEventId>> {
+        Self::backfill_points(self, room_id, limit).await
+    }
+
+    async fn auth_chain(&self, event_ids: &[OwnedEventId]) -> Result<Vec<OwnedEventId>> {
+        Self::auth_chain(self, event_ids).await
+    }
+
+    async fn auth_subgraph(
+        &self,
+        event_ids: &[OwnedEventId],
+    ) -> Result<Vec<(OwnedEventId, OwnedEventId)>> {
+        Self::auth_subgraph(self, event_ids).await
+    }
+
+    async fn auth_events_of(&self, event_ids: &[OwnedEventId]) -> Result<Vec<OwnedEventId>> {
+        Self::auth_events_of(self, event_ids).await
+    }
+
+    async fn auth_citers(
+        &self,
+        event_ids: &[OwnedEventId],
+        scan_limit: usize,
+    ) -> Result<Vec<AuthCiter>> {
+        Self::auth_citers(self, event_ids, scan_limit).await
+    }
+
+    async fn backfill_from(
+        &self,
+        room_id: &RoomId,
+        latest: &[OwnedEventId],
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>> {
+        Self::backfill_from(self, room_id, latest, limit).await
+    }
+
+    async fn relations(
+        &self,
+        room_id: &RoomId,
+        event_id: &EventId,
+        rel_type: Option<&str>,
+        event_type: Option<&str>,
+        recurse: bool,
+        from: Option<StreamOrdering>,
+        to: Option<StreamOrdering>,
+        direction: Direction,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>> {
+        Self::relations(
+            self, room_id, event_id, rel_type, event_type, recurse, from, to, direction, limit,
+        )
+        .await
+    }
+
+    async fn relation_summary(&self, event_id: &EventId) -> Result<Vec<RelationRow>> {
+        Self::relation_summary(self, event_id).await
+    }
+
+    async fn relation_summaries(
+        &self,
+        event_ids: &[OwnedEventId],
+    ) -> Result<std::collections::HashMap<OwnedEventId, Vec<RelationRow>>> {
+        Self::relation_summaries(self, event_ids).await
+    }
+
+    async fn threads(
+        &self,
+        room_id: &RoomId,
+        participant: Option<&UserId>,
+        before: Option<StreamOrdering>,
+        limit: usize,
+    ) -> Result<Vec<ThreadSummary>> {
+        Self::threads(self, room_id, participant, before, limit).await
+    }
+
+    async fn search_events(
+        &self,
+        room_ids: &[OwnedRoomId],
+        query: &SearchQuery<'_>,
+    ) -> Result<(Vec<SearchHit>, usize)> {
+        Self::search_events(self, room_ids, query).await
+    }
+
+    fn set_search_plaintext(&self, enabled: bool) {
+        Self::set_search_plaintext(self, enabled);
+    }
+
+    async fn search_backfill_batch(
+        &self,
+        after: i64,
+        limit: usize,
+    ) -> Result<(usize, Option<i64>)> {
+        Self::search_backfill_batch(self, after, limit).await
+    }
+
+    async fn missing_events_between(
+        &self,
+        room_id: &RoomId,
+        earliest: &[OwnedEventId],
+        latest: &[OwnedEventId],
+        limit: usize,
+        min_depth: i64,
+    ) -> Result<Vec<StoredEvent>> {
+        Self::missing_events_between(self, room_id, earliest, latest, limit, min_depth).await
+    }
+
+    async fn room_events_in_range(
+        &self,
+        room_id: &RoomId,
+        from: StreamOrdering,
+        to: Option<StreamOrdering>,
+        direction: Direction,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>> {
+        Self::room_events_in_range(self, room_id, from, to, direction, limit).await
+    }
+
+    async fn room_events_topological(
+        &self,
+        room_id: &RoomId,
+        upto: StreamOrdering,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>> {
+        Self::room_events_topological(self, room_id, upto, limit).await
+    }
+
+    async fn max_stream_ordering(&self) -> Result<StreamOrdering> {
+        Self::max_stream_ordering(self).await
+    }
+
+    async fn events_for_push(
+        &self,
+        since: StreamOrdering,
+        upto: StreamOrdering,
+        limit: i64,
+    ) -> Result<Vec<StoredEvent>> {
+        Self::events_for_push(self, since, upto, limit).await
+    }
+
+    async fn rooms_with_events_in_range(
+        &self,
+        room_ids: &[OwnedRoomId],
+        from: StreamOrdering,
+        to: StreamOrdering,
+    ) -> Result<Vec<OwnedRoomId>> {
+        Self::rooms_with_events_in_range(self, room_ids, from, to).await
+    }
+
+    async fn stream_to_topological(
+        &self,
+        event_id: &EventId,
+    ) -> Result<Option<(i64, StreamOrdering)>> {
+        Self::stream_to_topological(self, event_id).await
+    }
+}

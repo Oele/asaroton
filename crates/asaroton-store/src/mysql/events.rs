@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use asaroton_core::canonical;
+use ruma::events::TimelineEventType::{RoomMessage, RoomName, RoomTopic};
 use ruma::{EventId, OwnedEventId, RoomId};
 use sqlx::{MySql, Transaction};
 
@@ -51,7 +52,7 @@ impl MySqlStore {
 
     async fn write_one(&self, ev: &PersistEvent, scope: WriteScope) -> Result<PersistedEvent> {
         let mut tx = crate::begin_event_transaction(self.pool.begin()).await?;
-        let stored = write_event(&mut tx, ev, scope).await?;
+        let stored = write_event(&mut tx, ev, scope, self.retain_search_plaintext()).await?;
         tx.commit().await?;
         Ok(stored)
     }
@@ -63,8 +64,9 @@ impl MySqlStore {
     ) -> Result<Vec<PersistedEvent>> {
         let mut tx = crate::begin_event_transaction(self.pool.begin()).await?;
         let mut stored = Vec::with_capacity(events.len());
+        let retain = self.retain_search_plaintext();
         for event in events {
-            stored.push(write_event(&mut tx, event, scope).await?);
+            stored.push(write_event(&mut tx, event, scope, retain).await?);
         }
         tx.commit().await?;
         Ok(stored)
@@ -144,7 +146,7 @@ pub(super) async fn persist_one(
     tx: &mut Transaction<'_, MySql>,
     ev: &PersistEvent,
 ) -> Result<PersistedEvent> {
-    write_event(tx, ev, WriteScope::AcceptedLive).await
+    write_event(tx, ev, WriteScope::AcceptedLive, false).await
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -157,6 +159,7 @@ async fn write_event(
     tx: &mut Transaction<'_, MySql>,
     ev: &PersistEvent,
     scope: WriteScope,
+    retain_plaintext: bool,
 ) -> Result<PersistedEvent> {
     if scope == WriteScope::AcceptedLive {
         require_live_event(ev)?;
@@ -203,6 +206,14 @@ async fn write_event(
             .execute(&mut **tx).await?;
         Some(group)
     };
+    // A promotion uses the stored PDU, whose signed fields take precedence over a retry.
+    if !is_new
+        || (!pdu.rejected()
+            && !ev.soft_failed
+            && matches!(pdu.event_type(), RoomMessage | RoomName | RoomTopic))
+    {
+        super::search_index::refresh(tx, pk, retain_plaintext).await?;
+    }
     if !outlier && !pdu.rejected() && (is_new || !ev.soft_failed) {
         super::sticky::record_sticky(tx, pk, room, is_new.then_some(pdu), ev.soft_failed).await?;
     }

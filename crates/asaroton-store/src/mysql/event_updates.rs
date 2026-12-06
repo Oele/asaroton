@@ -2,14 +2,15 @@
 use asaroton_core::{Pdu, canonical};
 use ruma::EventId;
 
-use super::MySqlStore;
-use crate::{Error, Result, types::with_event_signature};
+use super::{MySqlStore, streams};
+use crate::{Error, Result, SyncStream, types::with_event_signature};
 
 impl MySqlStore {
     /// Replace the client-visible event and remove the redacted relation in the same transaction.
     pub async fn redact_event(&self, event_id: &EventId, redacted: &Pdu) -> Result<()> {
         let id = event_id.as_str().as_bytes();
         let mut tx = self.pool.begin().await?;
+        streams::lock(&mut tx, SyncStream::Events).await?;
         let row: Option<(i64, Vec<u8>, String)> = sqlx::query_as(
             "SELECT e.id,r.room_id,e.json FROM events e JOIN rooms r ON r.id=e.room_pk
              WHERE e.event_hash=UNHEX(SHA2(?,256)) AND e.event_id=? FOR UPDATE",
@@ -37,6 +38,10 @@ impl MySqlStore {
             .bind(pk)
             .execute(&mut *tx)
             .await?;
+            sqlx::query("DELETE FROM event_search WHERE event_pk=?")
+                .bind(pk)
+                .execute(&mut *tx)
+                .await?;
             sqlx::query("DELETE FROM event_relations WHERE event_pk=?")
                 .bind(pk)
                 .execute(&mut *tx)

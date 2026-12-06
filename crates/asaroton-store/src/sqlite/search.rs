@@ -5,31 +5,16 @@ use sqlx::{FromRow, QueryBuilder, Row, Sqlite, types::Json};
 
 use super::SqliteStore;
 use crate::postgres::{EVENT_COLUMNS, EventRow};
-use crate::{Result, SearchHit, SearchMode, SearchQuery, StoredEvent, types::substring_terms};
-
-// Rust's regex syntax does not use a lookbehind; consume the www boundary instead.
-const LINK_PATTERN: &str = concat!(
-    r#"https?://[^\s/?#.,;:!"'()<>\[\]]"#,
-    r#"|(?:^|[^A-Za-z0-9_.@/:-])www\.[^\s<>"'.]+\.[^\s<>"']+"#,
-);
+use crate::{
+    Result, SearchHit, SearchMode, SearchQuery, StoredEvent,
+    types::{SEARCH_LINK_PATTERN, SEARCH_STOP_WORDS, substring_terms},
+};
 
 // Edits show the replacement content for body and msgtype; contains_url
 // tests the top-level content just as the client API requires.
 const SHOWN: &str = r#"CASE WHEN json_extract(e.json,'$.content."m.relates_to".rel_type')='m.replace'
     AND json_type(e.json,'$.content."m.new_content"')='object'
     THEN '$.content."m.new_content"' ELSE '$.content' END"#;
-
-// SQLite's porter tokenizer stems words but does not suppress English stop words.
-// Drop them from unquoted query text, following PostgreSQL's English dictionary.
-const STOP_WORDS: &str = concat!(
-    "a about above after again against all am an and any are as at be because been before being below ",
-    "between both but by can did do does doing don down during each few for from further had has have ",
-    "having he her here hers herself him himself his how i if in into is it its itself just me more ",
-    "most my myself no nor not now of off on once only or other our ours ourselves out over own s same ",
-    "she should so some such t than that the their theirs them themselves then there these they this ",
-    "those through to too under until up very was we were what when where which while who whom why ",
-    "will with you your yours yourself yourselves"
-);
 
 #[derive(Default)]
 struct WordGroup {
@@ -100,7 +85,7 @@ impl WordSearch {
                 .filter(|s| !s.is_empty())
                 .collect();
             let significant = |w: &&str| {
-                !STOP_WORDS
+                !SEARCH_STOP_WORDS
                     .split_ascii_whitespace()
                     .any(|s| w.eq_ignore_ascii_case(s))
             };
@@ -266,7 +251,7 @@ impl SqliteStore {
             sql.push(" AND (COALESCE(CAST(json_extract(e.json, (")
                 .push(SHOWN)
                 .push(") || '.body') AS TEXT), '') REGEXP ")
-                .push_bind(LINK_PATTERN)
+                .push_bind(SEARCH_LINK_PATTERN)
                 .push(") = ")
                 .push_bind(want);
         }

@@ -22,7 +22,7 @@ pub(super) async fn read_only_store(url: &str) -> MySqlStore {
         .connect(url)
         .await
         .unwrap();
-    MySqlStore { pool }
+    MySqlStore::with_pool(pool)
 }
 
 #[test]
@@ -275,12 +275,8 @@ async fn interrupted_first_migration(sql: &mut MySqlConnection, url: &str) -> Lo
         .execute(&mut *sql)
         .await
         .unwrap();
-    let a = MySqlStore {
-        pool: MySqlPool::connect(url).await.unwrap(),
-    };
-    let b = MySqlStore {
-        pool: MySqlPool::connect(url).await.unwrap(),
-    };
+    let a = MySqlStore::with_pool(MySqlPool::connect(url).await.unwrap());
+    let b = MySqlStore::with_pool(MySqlPool::connect(url).await.unwrap());
     let key = check_local_keys(&a, &b).await;
     a.close().await;
     b.close().await;

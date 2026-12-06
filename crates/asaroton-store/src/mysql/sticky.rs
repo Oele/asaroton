@@ -157,6 +157,7 @@ impl MySqlStore {
                 .bind(pk)
                 .execute(&mut *tx)
                 .await?;
+            super::search_index::refresh(&mut tx, pk, self.retain_search_plaintext()).await?;
             record_sticky(&mut tx, pk, room, None, false).await?;
             Some(at)
         } else {

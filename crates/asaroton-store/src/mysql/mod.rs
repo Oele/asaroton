@@ -1,5 +1,10 @@
 //! Oracle MySQL 8.4 / `InnoDB` pilot storage.
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
 use sqlx::{
     MySqlPool,
     mysql::{MySqlConnectOptions, MySqlPoolOptions},
@@ -12,6 +17,7 @@ mod accounts;
 mod auth_rechecks;
 mod event_graph;
 mod event_reads;
+mod event_store;
 mod event_updates;
 mod events;
 mod federation;
@@ -24,6 +30,9 @@ mod room_directory;
 mod room_purge;
 mod room_store;
 mod rooms;
+mod search;
+mod search_index;
+mod search_words;
 mod session_refresh;
 mod sessions;
 mod signing_keys;
@@ -42,6 +51,7 @@ pub use migrations::MIGRATOR;
 #[derive(Clone, Debug)]
 pub struct MySqlStore {
     pool: MySqlPool,
+    search_plaintext: Arc<AtomicBool>,
 }
 
 impl MySqlStore {
@@ -72,7 +82,22 @@ impl MySqlStore {
             .connect_with(options)
             .await?;
         migrations::run(&pool).await?;
-        Ok(Self { pool })
+        Ok(Self::with_pool(pool))
+    }
+
+    fn with_pool(pool: MySqlPool) -> Self {
+        Self {
+            pool,
+            search_plaintext: Arc::default(),
+        }
+    }
+
+    pub fn set_search_plaintext(&self, enabled: bool) {
+        self.search_plaintext.store(enabled, Ordering::Relaxed);
+    }
+
+    fn retain_search_plaintext(&self) -> bool {
+        self.search_plaintext.load(Ordering::Relaxed)
     }
 
     /// Wait for the pool to close.

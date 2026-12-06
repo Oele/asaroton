@@ -801,6 +801,25 @@ pub struct SearchQuery<'a> {
     pub filter: &'a SearchFilter,
 }
 
+// Rust's regex syntax does not use a lookbehind; consume the www boundary instead.
+#[cfg(any(feature = "sqlite", feature = "mysql"))]
+pub(crate) const SEARCH_LINK_PATTERN: &str = concat!(
+    r#"https?://[^\s/?#.,;:!"'()<>\[\]]"#,
+    r#"|(?:^|[^A-Za-z0-9_.@/:-])www\.[^\s<>"'.]+\.[^\s<>"']+"#,
+);
+
+// Unquoted Matrix full-text queries ignore common English words.
+#[cfg(any(feature = "sqlite", feature = "mysql"))]
+pub(crate) const SEARCH_STOP_WORDS: &str = concat!(
+    "a about above after again against all am an and any are as at be because been before being below ",
+    "between both but by can did do does doing don down during each few for from further had has have ",
+    "having he her here hers herself him himself his how i if in into is it its itself just me more ",
+    "most my myself no nor not now of off on once only or other our ours ourselves out over own s same ",
+    "she should so some such t than that the their theirs them themselves then there these they this ",
+    "those through to too under until up very was we were what when where which while who whom why ",
+    "will with you your yours yourself yourselves"
+);
+
 /// Whitespace-separated terms, with double-quoted phrases kept whole and terms shorter than
 /// `min_length` characters dropped (a trigram index needs three characters to be useful).
 pub(crate) fn substring_terms(query: &str, min_length: usize) -> Vec<String> {

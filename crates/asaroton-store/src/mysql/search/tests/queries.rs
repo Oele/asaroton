@@ -1,0 +1,258 @@
+use super::fixture::{alice, bob, id, legacy_pdu, main_room, other_room};
+use crate::mysql::MySqlStore;
+use crate::{EventStore, SearchFilter, SearchMode, SearchQuery};
+use ruma::OwnedRoomId;
+
+pub(super) fn word<'a>(term: &'a str, filter: &'a SearchFilter) -> SearchQuery<'a> {
+    SearchQuery {
+        term,
+        filter,
+        mode: SearchMode::Word,
+        min_length: 3,
+        order_recent: true,
+        offset: 0,
+        limit: 30,
+    }
+}
+
+pub(super) async fn search(
+    events: &dyn EventStore,
+    rooms: &[OwnedRoomId],
+    query: &SearchQuery<'_>,
+) -> (Vec<u64>, usize) {
+    let (hits, count) = events.search_events(rooms, query).await.unwrap();
+    let times = hits
+        .into_iter()
+        .map(|h| u64::from(h.event.pdu.origin_server_ts().0))
+        .collect();
+    (times, count)
+}
+
+async fn check_matches(events: &dyn EventStore) {
+    let room = main_room().to_owned();
+    let rooms = [room.clone(), room];
+    let filter = SearchFilter::default();
+    let base = word("fox", &filter);
+    for (term, expected) in [
+        ("fox", vec![12, 11, 10]),
+        ("\"red fox\" -running OR jumps", vec![12, 11]),
+        ("run", vec![10]),
+        ("the and", vec![]),
+        ("fox OR", vec![12, 11, 10]),
+        ("search", vec![18, 14]),
+        ("unrelatedneedle", vec![]),
+        (
+            "redactedmarker OR softmarker OR rejectedmarker OR purgedmarker OR roompurgedmarker",
+            vec![],
+        ),
+        (
+            "movedmarker OR reacceptedmarker OR unretainedmarker",
+            vec![30, 24, 21],
+        ),
+    ] {
+        let q = SearchQuery { term, ..base };
+        assert_eq!(
+            search(events, &rooms, &q).await,
+            (expected.clone(), expected.len()),
+            "{term}"
+        );
+    }
+    let narrow = SearchFilter {
+        after: Some(10),
+        before: Some(14),
+        ..SearchFilter::default()
+    };
+    assert_eq!(
+        search(events, &rooms, &word("-fox", &narrow)).await,
+        (vec![13], 1)
+    );
+    assert_eq!(
+        search(events, &rooms, &word("-fox OR running", &narrow)).await,
+        (vec![13, 10], 2)
+    );
+    let recent = SearchQuery {
+        offset: 1,
+        limit: 1,
+        ..base
+    };
+    assert_eq!(search(events, &rooms, &recent).await, (vec![11], 3));
+    assert_eq!(
+        search(
+            events,
+            &rooms,
+            &SearchQuery {
+                offset: 99,
+                ..recent
+            }
+        )
+        .await,
+        (vec![], 3)
+    );
+    assert_eq!(
+        search(events, &rooms, &SearchQuery { limit: 0, ..recent }).await,
+        (vec![], 3)
+    );
+    assert_eq!(search(events, &[], &base).await, (vec![], 0));
+    assert_eq!(
+        search(events, &[other_room().to_owned()], &base).await,
+        (vec![17], 1)
+    );
+    for (term, expected) in [
+        ("fo", vec![]),
+        ("aFÉ", vec![13]),
+        ("10%_", vec![13]),
+        ("dwoo", vec![2]),
+        ("retainedmark", vec![]),
+    ] {
+        let q = SearchQuery {
+            term,
+            mode: SearchMode::Substring,
+            ..base
+        };
+        assert_eq!(
+            search(events, &rooms, &q).await,
+            (expected.clone(), expected.len()),
+            "{term}"
+        );
+    }
+    let both = SearchQuery {
+        term: "run",
+        mode: SearchMode::Both,
+        order_recent: false,
+        ..base
+    };
+    let (hits, count) = events.search_events(&rooms, &both).await.unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(
+        hits.iter()
+            .map(|h| h.event.event_id().to_owned())
+            .collect::<Vec<_>>(),
+        [id(10), id(13)]
+    );
+    assert!(hits[0].rank > hits[1].rank);
+    assert!(hits[1].rank.abs() < f64::EPSILON);
+    let (legacy, count) = events
+        .search_events(&rooms, &word("redwood", &filter))
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(legacy[0].event.pdu.raw(), legacy_pdu().raw());
+}
+
+async fn check_filters(events: &dyn EventStore) {
+    let rooms = [main_room().to_owned()];
+    let bounded = SearchFilter {
+        after: Some(10),
+        before: Some(17),
+        ..Default::default()
+    };
+    for (filter, expected) in [
+        (
+            SearchFilter {
+                senders: Some(vec![alice().to_string()]),
+                not_types: vec!["m.room.topic".into()],
+                ..bounded.clone()
+            },
+            vec![16, 15, 12, 10],
+        ),
+        (
+            SearchFilter {
+                senders: Some(vec!["@ALICE:test".into()]),
+                ..bounded.clone()
+            },
+            vec![],
+        ),
+        (
+            SearchFilter {
+                ignored: vec![bob().to_string()],
+                ..bounded.clone()
+            },
+            vec![16, 15, 14, 12, 10],
+        ),
+        (
+            SearchFilter {
+                erased: vec![(main_room().to_string(), bob().to_string())],
+                ..bounded.clone()
+            },
+            vec![16, 15, 12, 10],
+        ),
+        (
+            SearchFilter {
+                erased: vec![(other_room().to_string(), bob().to_string())],
+                ..bounded.clone()
+            },
+            vec![16, 15, 14, 13, 12, 11, 10],
+        ),
+        (
+            SearchFilter {
+                key_types: Some(vec!["m.room.topic".into()]),
+                not_senders: vec![alice().to_string()],
+                ..bounded.clone()
+            },
+            vec![14],
+        ),
+        (
+            SearchFilter {
+                contains_url: Some(true),
+                ..bounded.clone()
+            },
+            vec![16],
+        ),
+        (
+            SearchFilter {
+                contains_url: Some(false),
+                contains_link: Some(true),
+                msgtypes: Some(vec!["m.video".into()]),
+                ..bounded.clone()
+            },
+            vec![15],
+        ),
+        (
+            SearchFilter {
+                types: Some(vec![]),
+                ..bounded.clone()
+            },
+            vec![],
+        ),
+        (
+            SearchFilter {
+                contains_link: Some(false),
+                ..bounded
+            },
+            vec![14, 13, 12, 11, 10],
+        ),
+    ] {
+        assert_eq!(
+            search(events, &rooms, &word("", &filter)).await,
+            (expected.clone(), expected.len()),
+            "{filter:?}"
+        );
+    }
+}
+
+pub(super) async fn check(db: &MySqlStore) {
+    let events: &dyn EventStore = db;
+    check_matches(events).await;
+    check_filters(events).await;
+    let (hits, count) = events
+        .search_events(
+            &[main_room().to_owned()],
+            &word("fox", &SearchFilter::default()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(count, 3);
+    assert_eq!(
+        hits.iter()
+            .map(|h| h.event.event_id().to_owned())
+            .collect::<Vec<_>>(),
+        [id(12), id(11), id(10)]
+    );
+    // Purges must remove the physical documents and their positions too.
+    let orphans:i64=sqlx::query_scalar("SELECT COUNT(*) FROM event_search_terms t LEFT JOIN event_search s ON s.event_pk=t.event_pk WHERE s.event_pk IS NULL")
+        .fetch_one(&db.pool).await.unwrap();
+    assert_eq!(orphans, 0);
+    let hidden:i64=sqlx::query_scalar("SELECT COUNT(*) FROM event_search s JOIN events e ON e.id=s.event_pk WHERE e.rejected OR e.soft_failed OR e.original_json IS NOT NULL")
+        .fetch_one(&db.pool).await.unwrap();
+    assert_eq!(hidden, 0);
+}
