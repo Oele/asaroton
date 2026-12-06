@@ -16,6 +16,8 @@ pub(super) struct KnownEvent {
     pub(super) stream_ordering: i64,
     pub(super) state_group: Option<i64>,
     pub(super) live_accepted: bool,
+    pub(super) outlier: bool,
+    pub(super) rejected: bool,
 }
 
 pub(super) async fn lookup(
@@ -25,7 +27,7 @@ pub(super) async fn lookup(
 ) -> Result<Option<KnownEvent>> {
     let identity = id.as_str().as_bytes();
     let row = sqlx::query_as::<_, KnownEvent>(
-        "SELECT id,room_pk,event_id=? AS exact_id,topo,stream_ordering,state_group,
+        "SELECT id,room_pk,event_id=? AS exact_id,topo,stream_ordering,state_group,outlier,rejected,
          (NOT rejected AND NOT soft_failed AND NOT outlier AND stream_ordering>0
           AND state_group IS NOT NULL) AS live_accepted
          FROM events WHERE event_hash=UNHEX(SHA2(?,256)) FOR SHARE",

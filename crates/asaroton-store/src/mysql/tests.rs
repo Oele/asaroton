@@ -1,11 +1,29 @@
 use ruma::{OwnedServerName, OwnedServerSigningKeyId};
-use sqlx::{Connection, Executor, MySqlConnection, MySqlPool};
+use sqlx::{Connection, Executor, MySqlConnection, MySqlPool, mysql::MySqlPoolOptions};
 
 use super::{
     MIGRATOR, MySqlStore,
     migrations::{CREATE_HISTORY, supported_server},
 };
 use crate::{KeyStore, LocalSigningKey, RemoteVerifyKey};
+
+/// Open a restored fixture without migrating or allowing writes.
+pub(super) async fn read_only_store(url: &str) -> MySqlStore {
+    let pool = MySqlPoolOptions::new()
+        .max_connections(1)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET SESSION transaction_read_only=1, SESSION transaction_isolation='REPEATABLE-READ'")
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(url)
+        .await
+        .unwrap();
+    MySqlStore { pool }
+}
 
 #[test]
 fn mysql_release_policy() {

@@ -8,7 +8,7 @@ use ruma::{
     room_id, server_name, user_id,
 };
 use serde_json::json;
-use sqlx::{Connection, MySqlConnection, mysql::MySqlPoolOptions};
+use sqlx::{Connection, MySqlConnection};
 use tokio::time::timeout;
 
 use super::{MySqlStore, events::persist_one};
@@ -402,15 +402,7 @@ async fn signed_timeline_is_atomic_and_survives_reopen() {
     let (reopened, create_group, join_group) = match restore.as_deref() {
         Ok("1") => {
             assert_eq!(db, "asaroton_timeline_restored_test");
-            // Read back the restored schema directly, without running migrations.
-            let pool = MySqlPoolOptions::new().max_connections(1).after_connect(|conn, _| {
-                Box::pin(async move {
-                    sqlx::query("SET SESSION transaction_read_only=1, SESSION transaction_isolation='REPEATABLE-READ'")
-                        .execute(conn).await?;
-                    Ok(())
-                })
-            }).connect(&url).await.unwrap();
-            let store = MySqlStore { pool };
+            let store = super::tests::read_only_store(&url).await;
             let mut groups = Vec::new();
             for state in [&room.create, &room.join] {
                 groups.push(

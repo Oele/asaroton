@@ -1,0 +1,181 @@
+use ruma::{EventId, OwnedEventId, OwnedServerName, ServerName};
+use serde_json::Value;
+use sqlx::types::Json;
+
+use super::{MySqlStore, lock_server};
+use crate::{Error, OutboxItem, OutboxKind, Result, Ts, now_ts};
+
+/// A typing update supersedes the same room and user. A single-user presence
+/// update can supersede another single-user update, but never a multi-user batch.
+fn replacement_key(edu: &Value) -> Result<Option<Vec<u8>>> {
+    let Some(kind) = edu.get("edu_type").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let subject = match kind {
+        "m.typing" => edu
+            .pointer("/content/room_id")
+            .and_then(Value::as_str)
+            .zip(edu.pointer("/content/user_id").and_then(Value::as_str))
+            .map(|(room, user)| vec![kind, room, user]),
+        "m.presence" => edu
+            .pointer("/content/push")
+            .and_then(Value::as_array)
+            .and_then(|entries| {
+                let [entry] = entries.as_slice() else {
+                    return None;
+                };
+                Some(vec![kind, entry.get("user_id")?.as_str()?])
+            }),
+        _ => None,
+    };
+    Ok(subject
+        .map(|parts| serde_json::to_vec(&parts))
+        .transpose()?)
+}
+
+pub(super) enum Payload<'a> {
+    Pdu(&'a EventId),
+    Edu(&'a Value),
+}
+
+pub(super) async fn enqueue(
+    store: &MySqlStore,
+    destinations: &[OwnedServerName],
+    payload: Payload<'_>,
+) -> Result<()> {
+    if destinations.is_empty() {
+        return Ok(());
+    }
+    let (event, edu, edu_type, subject) = match payload {
+        Payload::Pdu(event) => (Some(event.as_str().as_bytes()), None, None, None),
+        Payload::Edu(edu) => (
+            None,
+            Some(Json(edu)),
+            edu.get("edu_type")
+                .and_then(Value::as_str)
+                .map(str::as_bytes),
+            replacement_key(edu)?,
+        ),
+    };
+    // Lock overlapping fan-outs in the same order. No snapshot read occurs
+    // before acquiring all their locks, so each replacement sees the last commit.
+    let mut names: Vec<_> = destinations.iter().collect();
+    names.sort_unstable();
+    let mut tx = store.pool.begin().await?;
+    let mut ids = Vec::with_capacity(names.len());
+    for name in names {
+        ids.push(lock_server(&mut tx, name).await?);
+    }
+    let now = now_ts();
+    for destination in ids {
+        if let Some(subject) = &subject {
+            let old: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM federation_outbox WHERE destination_pk=?
+                 AND replacement_hash=UNHEX(SHA2(?,256)) AND replacement_key=?",
+            )
+            .bind(destination)
+            .bind(subject)
+            .bind(subject)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(old) = old {
+                sqlx::query("DELETE FROM federation_outbox WHERE id=?")
+                    .bind(old)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        // Give every update a fresh ID. A delayed ACK of an older transaction
+        // cannot delete the replacement that still needs to be delivered.
+        sqlx::query(
+            "INSERT INTO federation_outbox
+            (destination_pk,event_id,edu_json,edu_type,replacement_key,created_ts) VALUES (?,?,?,?,?,?)",
+        )
+        .bind(destination)
+        .bind(event)
+        .bind(edu.as_ref())
+        .bind(edu_type)
+        .bind(subject.as_deref())
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+#[derive(sqlx::FromRow)]
+struct QueueRow {
+    id: i64,
+    event_id: Option<String>,
+    edu_json: Option<Json<Value>>,
+    created_ts: i64,
+}
+
+pub(super) async fn read(
+    store: &MySqlStore,
+    name: &ServerName,
+    max_pdus: usize,
+    max_edus: usize,
+    first_edu_types: &[&str],
+) -> Result<Vec<OutboxItem>> {
+    let name_bytes = name.as_str().as_bytes();
+    let rows = sqlx::query_as::<_, QueueRow>(
+        "WITH dest AS (
+            SELECT id FROM federation_destinations WHERE destination_hash=UNHEX(SHA2(?,256)) AND destination=?
+         ), pdus AS (
+            SELECT o.id, CONVERT(o.event_id USING utf8mb4) AS event_id, o.edu_json, o.created_ts,
+                   0 AS kind_order, 0 AS priority FROM federation_outbox o JOIN dest ON dest.id=o.destination_pk
+            WHERE o.is_edu=0 ORDER BY o.id LIMIT ?
+         ), edus AS (
+            SELECT o.id, CONVERT(o.event_id USING utf8mb4) AS event_id, o.edu_json, o.created_ts,
+                   1 AS kind_order, CASE WHEN JSON_CONTAINS(CONVERT(? USING utf8mb4),
+                       JSON_QUOTE(CONVERT(o.edu_type USING utf8mb4))) THEN 0 ELSE 1 END AS priority
+            FROM federation_outbox o JOIN dest ON dest.id=o.destination_pk
+            WHERE o.is_edu=1 ORDER BY priority,o.id LIMIT ?
+         ) SELECT * FROM pdus UNION ALL SELECT * FROM edus ORDER BY kind_order,priority,id",
+    )
+    .bind(name_bytes)
+    .bind(name_bytes)
+    .bind(i64::try_from(max_pdus).unwrap_or(i64::MAX))
+    .bind(Json(first_edu_types))
+    .bind(i64::try_from(max_edus).unwrap_or(i64::MAX))
+    .fetch_all(&store.pool)
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            let kind = match (row.event_id, row.edu_json) {
+                (Some(id), None) => OutboxKind::Pdu(
+                    OwnedEventId::try_from(id).map_err(|e| Error::Corrupt(e.to_string()))?,
+                ),
+                (None, Some(edu)) => OutboxKind::Edu(edu.0),
+                _ => return Err(Error::Corrupt("invalid federation outbox payload".into())),
+            };
+            Ok(OutboxItem {
+                id: row.id,
+                destination: name.to_owned(),
+                kind,
+                created_ts: row.created_ts,
+            })
+        })
+        .collect()
+}
+
+pub(super) async fn prune(store: &MySqlStore, failing_since: Ts) -> Result<u64> {
+    // The window materializes the candidate IDs before DELETE. An enqueue after
+    // this selection cannot be picked up by a broader destination predicate.
+    Ok(sqlx::query(
+        "DELETE o FROM federation_outbox o JOIN (
+            SELECT q.id, e.room_pk, ROW_NUMBER() OVER (
+                PARTITION BY q.destination_pk, e.room_pk ORDER BY q.id DESC
+            ) AS room_rank
+            FROM federation_outbox q JOIN federation_destinations d ON d.id=q.destination_pk
+            LEFT JOIN events e ON e.event_hash=UNHEX(SHA2(q.event_id,256)) AND e.event_id=q.event_id
+            WHERE d.failure_ts < ?
+         ) ranked ON ranked.id=o.id WHERE ranked.room_pk IS NULL OR ranked.room_rank>1",
+    )
+    .bind(failing_since)
+    .execute(&store.pool)
+    .await?
+    .rows_affected())
+}

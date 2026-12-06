@@ -1,8 +1,8 @@
-//! Atomic persistence of accepted live timeline events, their graph and room state.
+//! Atomic persistence of non-sticky events, their graph and room state.
 
 use std::collections::BTreeSet;
 
-use asaroton_core::{Pdu, canonical};
+use asaroton_core::canonical;
 use ruma::{EventId, OwnedEventId, RoomId};
 use sqlx::{MySql, Transaction};
 
@@ -14,6 +14,9 @@ use crate::{
 };
 
 mod graph;
+mod history;
+#[cfg(test)]
+mod history_tests;
 #[cfg(test)]
 mod tests;
 
@@ -24,10 +27,7 @@ pub(super) const EVENT_COLUMNS: &str =
 impl MySqlStore {
     /// Persist one accepted, non-sticky live event at a store-allocated position.
     pub async fn persist_timeline_event(&self, ev: &PersistEvent) -> Result<PersistedEvent> {
-        let mut tx = crate::begin_event_transaction(self.pool.begin()).await?;
-        let event = persist_one(&mut tx, ev).await?;
-        tx.commit().await?;
-        Ok(event)
+        self.write_one(ev, WriteScope::AcceptedLive).await
     }
 
     /// Persist accepted live events in order. Any failing event rolls back the entire batch.
@@ -35,10 +35,36 @@ impl MySqlStore {
         &self,
         events: &[PersistEvent],
     ) -> Result<Vec<PersistedEvent>> {
+        self.write_batch(events, WriteScope::AcceptedLive).await
+    }
+
+    /// Store a non-sticky event, including an outlier or historical event, and its projections.
+    pub async fn persist_event(&self, ev: PersistEvent) -> Result<PersistedEvent> {
+        self.write_one(&ev, WriteScope::TimelineAndHistory).await
+    }
+
+    /// Store a batch of non-sticky events atomically, in input order.
+    pub async fn persist_events(&self, events: Vec<PersistEvent>) -> Result<Vec<PersistedEvent>> {
+        self.write_batch(&events, WriteScope::TimelineAndHistory)
+            .await
+    }
+
+    async fn write_one(&self, ev: &PersistEvent, scope: WriteScope) -> Result<PersistedEvent> {
+        let mut tx = crate::begin_event_transaction(self.pool.begin()).await?;
+        let stored = write_event(&mut tx, ev, scope).await?;
+        tx.commit().await?;
+        Ok(stored)
+    }
+
+    async fn write_batch(
+        &self,
+        events: &[PersistEvent],
+        scope: WriteScope,
+    ) -> Result<Vec<PersistedEvent>> {
         let mut tx = crate::begin_event_transaction(self.pool.begin()).await?;
         let mut stored = Vec::with_capacity(events.len());
         for event in events {
-            stored.push(persist_one(&mut tx, event).await?);
+            stored.push(write_event(&mut tx, event, scope).await?);
         }
         tx.commit().await?;
         Ok(stored)
@@ -94,7 +120,6 @@ fn require_live_event(ev: &PersistEvent) -> Result<()> {
         || ev.backfilled
         || ev.stream_ordering.is_some()
         || matches!(ev.state, EventState::Outlier)
-        || asaroton_core::sticky::Sticky::of_canonical(ev.pdu.raw()).is_some()
     {
         return Err(Error::Refused(
             "expected an accepted, non-sticky live timeline event with a store-allocated position"
@@ -104,48 +129,74 @@ fn require_live_event(ev: &PersistEvent) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) async fn persist_one(
     tx: &mut Transaction<'_, MySql>,
     ev: &PersistEvent,
 ) -> Result<PersistedEvent> {
-    require_live_event(ev)?;
-    // Lock before the first identity read. The current transaction sees a winner
-    // on another connection and never advances the cursor for a duplicate.
+    write_event(tx, ev, WriteScope::AcceptedLive).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteScope {
+    AcceptedLive,
+    TimelineAndHistory,
+}
+
+async fn write_event(
+    tx: &mut Transaction<'_, MySql>,
+    ev: &PersistEvent,
+    scope: WriteScope,
+) -> Result<PersistedEvent> {
+    if scope == WriteScope::AcceptedLive {
+        require_live_event(ev)?;
+    }
+    if asaroton_core::sticky::Sticky::of_canonical(ev.pdu.raw()).is_some() {
+        return Err(Error::Refused(
+            "MySQL sticky event persistence is unavailable".into(),
+        ));
+    }
+    // Serialize the identity decision with both live and historical writers.
     streams::lock(tx, SyncStream::Events).await?;
     let pdu = &ev.pdu;
     let room = state::lock_room(tx, pdu.room_id()).await?;
-    if let Some(old) = graph::lookup(tx, room, pdu.event_id()).await? {
-        if !old.live_accepted {
+    let existing = graph::lookup(tx, room, pdu.event_id()).await?;
+    let outlier = matches!(ev.state, EventState::Outlier);
+    if let Some(old) = &existing {
+        if scope == WriteScope::AcceptedLive && !old.live_accepted {
             return Err(Error::Refused(
                 "existing event is outside the accepted live timeline".into(),
             ));
         }
-        return Ok(PersistedEvent {
-            event_id: pdu.event_id().to_owned(),
-            stream_ordering: old.stream_ordering,
-            state_group: old.state_group,
-        });
+        // A fresh timeline rejection must not discard an already accepted auth
+        // outlier. Only placing an outlier or accepting a rejection moves it.
+        let place_outlier = old.outlier && (old.rejected || !pdu.rejected());
+        let newly_accepted = old.rejected && !pdu.rejected();
+        if outlier || !(place_outlier || newly_accepted) {
+            return Ok(PersistedEvent {
+                event_id: pdu.event_id().to_owned(),
+                stream_ordering: old.stream_ordering,
+                state_group: old.state_group,
+            });
+        }
     }
-    graph::check_referring_rooms(tx, room, pdu.event_id()).await?;
-    let (prev, auth) = graph::references(tx, room, pdu).await?;
-    let known_topo = prev.values().copied().flatten().max();
-    let topo = match known_topo {
-        Some(n) => n
-            .checked_add(1)
-            .ok_or_else(|| Error::Refused("event topology overflow".into()))?,
-        None => uint_to_i64(pdu.depth()),
+    let position = history::next_position(tx, ev).await?;
+    let pk = if let Some(old) = existing {
+        // Preserve the signed bytes, graph, topology and first receipt timestamp.
+        old.id
+    } else {
+        insert_with_links(tx, room, ev, position).await?
     };
-    let position = streams::advance(tx, SyncStream::Events).await?;
-    let pk = insert_event(tx, room, pdu, position, topo).await?;
-    graph::write_links(tx, room, pk, pdu.event_id(), &prev, &auth).await?;
-    // The state delta can reference the PDU itself. Its event row is already
-    // present in this transaction before validating the group and current state.
-    let group = state::group_for_event(tx, room, &ev.state).await?;
-    sqlx::query("UPDATE events SET state_group=? WHERE id=?")
-        .bind(group)
-        .bind(pk)
-        .execute(&mut **tx)
-        .await?;
+    let group = if outlier {
+        None
+    } else {
+        // A new state group may refer to this PDU, so its row is inserted first.
+        let group = state::group_for_event(tx, room, &ev.state).await?;
+        sqlx::query("UPDATE events SET stream_ordering=?, state_group=?, outlier=FALSE, rejected=?, soft_failed=? WHERE id=?")
+            .bind(position).bind(group).bind(pdu.rejected()).bind(ev.soft_failed).bind(pk)
+            .execute(&mut **tx).await?;
+        Some(group)
+    };
     if let Some(delta) = &ev.current_state_delta {
         state::apply_state_delta(tx, room, delta).await?;
     }
@@ -155,23 +206,32 @@ pub(super) async fn persist_one(
     Ok(PersistedEvent {
         event_id: pdu.event_id().to_owned(),
         stream_ordering: position,
-        state_group: Some(group),
+        state_group: group,
     })
 }
 
-async fn insert_event(
+async fn insert_with_links(
     tx: &mut Transaction<'_, MySql>,
     room: i64,
-    pdu: &Pdu,
+    ev: &PersistEvent,
     position: i64,
-    topo: i64,
 ) -> Result<i64> {
+    let pdu = &ev.pdu;
+    graph::check_referring_rooms(tx, room, pdu.event_id()).await?;
+    let (prev, auth) = graph::references(tx, room, pdu).await?;
+    let known_topo = prev.values().copied().flatten().max();
+    let topo = match known_topo {
+        Some(n) => n
+            .checked_add(1)
+            .ok_or_else(|| Error::Refused("event topology overflow".into()))?,
+        None => uint_to_i64(pdu.depth()),
+    };
     let mut signed = pdu.raw().clone();
     signed.remove("unsigned");
     let result = sqlx::query(
         "INSERT INTO events
-         (stream_ordering,event_id,room_pk,event_type,state_key,sender,origin_server_ts,depth,topo,received_ts,json)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+         (stream_ordering,event_id,room_pk,event_type,state_key,sender,origin_server_ts,depth,topo,received_ts,json,rejected,soft_failed,outlier)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
     )
     .bind(position)
     .bind(pdu.event_id().as_str().as_bytes())
@@ -184,10 +244,15 @@ async fn insert_event(
     .bind(topo)
     .bind(now_ts())
     .bind(canonical::to_string(&signed))
+    .bind(pdu.rejected())
+    .bind(ev.soft_failed)
+    .bind(matches!(ev.state, EventState::Outlier))
     .execute(&mut **tx)
     .await?;
-    i64::try_from(result.last_insert_id())
-        .map_err(|_| Error::Corrupt("event surrogate out of range".into()))
+    let pk = i64::try_from(result.last_insert_id())
+        .map_err(|_| Error::Corrupt("event surrogate out of range".into()))?;
+    graph::write_links(tx, room, pk, pdu.event_id(), &prev, &auth).await?;
+    Ok(pk)
 }
 
 fn parse_ids(ids: Vec<String>) -> Result<Vec<OwnedEventId>> {
