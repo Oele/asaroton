@@ -1,11 +1,16 @@
 //! Experimental file-backed SQLite storage. Only the implemented operations are exposed.
 
+mod account_data;
 mod accounts;
 mod events;
+mod federation;
 mod keys;
+mod receipts;
 mod rooms;
 mod signing_keys;
 mod state;
+mod streams;
+mod thread_subscriptions;
 
 use std::time::Duration;
 

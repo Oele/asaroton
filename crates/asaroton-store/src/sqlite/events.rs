@@ -181,14 +181,17 @@ impl SqliteStore {
 async fn next_position(conn: &mut SqliteConnection, ev: &PersistEvent) -> Result<i64> {
     // A client may already hold every live position through the current high-water
     // mark. Historical positions, on the other hand, can have been pre-reserved.
+    if !ev.backfilled && ev.stream_ordering.is_none() {
+        return super::streams::advance(conn, crate::SyncStream::Events).await;
+    }
     let advance = if ev.backfilled {
         "UPDATE event_stream_positions
             SET backfill = CASE WHEN ?1 IS NULL THEN backfill - 1 ELSE MIN(backfill, ?1) END
           WHERE singleton = 1 AND (?1 IS NULL OR ?1 < 0)
           RETURNING COALESCE(?1, backfill)"
     } else {
-        "UPDATE event_stream_positions SET live = COALESCE(?1, live + 1)
-          WHERE singleton = 1 AND (?1 IS NULL OR ?1 > live)
+        "UPDATE event_stream_positions SET live = ?1
+          WHERE singleton = 1 AND ?1 > live
           RETURNING live"
     };
     sqlx::query_scalar(advance)
