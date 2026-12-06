@@ -4331,13 +4331,22 @@ mod trusted_admin_oauth {
 
 #[sqlx::test(migrations = false)]
 async fn migration_preserves_ordinary_oauth_grants_and_marks_ambiguous_historical_tokens(
-    pool: PgPool,
+    options: sqlx::postgres::PgPoolOptions,
+    database: sqlx::postgres::PgConnectOptions,
 ) {
     use asaroton_store::{RefreshRotation, TokenGrant, postgres::MIGRATOR};
 
-    MIGRATOR.run_to(37, &pool).await.unwrap();
+    let pool = options
+        .max_connections(1)
+        .connect_with(database.options([("enable_nestloop", "on")]))
+        .await
+        .unwrap();
+    MIGRATOR.run_to(36, &pool).await.unwrap();
+    // SQLx inserts its bookkeeping row in the same transaction as the migration.
     sqlx::raw_sql(
-        "INSERT INTO users (user_id, created_ts) VALUES ('@alice:example.org', 1);
+        "ALTER TABLE _sqlx_migrations ADD COLUMN observed_nestloop BOOLEAN
+             DEFAULT current_setting('enable_nestloop')::boolean;
+         INSERT INTO users (user_id, created_ts) VALUES ('@alice:example.org', 1);
          INSERT INTO devices (user_id, device_id, created_ts, oauth_client_id, oauth_scope) VALUES
             ('@alice:example.org', 'MATRIX', 1, NULL, NULL),
             ('@alice:example.org', 'OIDC', 1, 'reader', 'openid urn:matrix:client:api:* urn:synapse:admin:* urn:matrix:client:device:OIDC'),
@@ -4354,9 +4363,22 @@ async fn migration_preserves_ordinary_oauth_grants_and_marks_ambiguous_historica
             ('shared-a2', '@alice:example.org', 'SHARED', 2, 9000000000000, 'shared-r2'),
             ('shared-access-only', '@alice:example.org', 'SHARED', 2, NULL, NULL);"
     ).execute(&pool).await.unwrap();
-    MIGRATOR.run_to(38, &pool).await.unwrap();
-
     let store = PostgresStore::from_pool(pool);
+    store.migrate().await.unwrap();
+    let plans: Vec<(i64, bool)> = sqlx::query_as(
+        "SELECT version, observed_nestloop FROM _sqlx_migrations
+         WHERE version IN (37, 38) ORDER BY version",
+    )
+    .fetch_all(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(plans, [(37, true), (38, false)]);
+    let nestloop: bool = sqlx::query_scalar("SELECT current_setting('enable_nestloop')::boolean")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert!(nestloop, "the pool must retain its normal planner settings");
+
     let grant = TokenGrant::Oauth {
         client_id: "reader".into(),
         scope: "urn:matrix:client:api:* urn:matrix:client:device:OIDC".into(),

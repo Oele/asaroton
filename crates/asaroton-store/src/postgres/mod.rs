@@ -24,7 +24,7 @@ use std::time::Duration;
 use asaroton_core::{Pdu, room_version};
 use futures::future::BoxFuture;
 use ruma::RoomVersionId;
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{PgPool, Postgres, migrate::Migrate, pool::PoolConnection, postgres::PgPoolOptions};
 
 use crate::{Error, Result, StoredEvent};
 
@@ -232,10 +232,58 @@ impl PostgresStore {
     }
 }
 
+/// A cancelled or failed migration can leave a session-level advisory lock or planner setting.
+/// A successful migration releases both before returning the connection to the pool.
+struct MigrationSession {
+    connection: PoolConnection<Postgres>,
+    finished: bool,
+}
+
+impl Drop for MigrationSession {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.connection.close_on_drop();
+        }
+    }
+}
+
 impl crate::Store for PostgresStore {
     fn migrate(&self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
-            MIGRATOR.run(&self.pool).await?;
+            let mut session = MigrationSession {
+                connection: self.pool.acquire().await?,
+                finished: false,
+            };
+            let conn = &mut *session.connection;
+            // Use SQLx's own (reentrant) lock across the pending check and the migration phases.
+            conn.lock().await?;
+            conn.ensure_migrations_table("_sqlx_migrations").await?;
+            let applied: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM _sqlx_migrations WHERE version = 38 AND success)",
+            )
+            .fetch_one(&mut *conn)
+            .await?;
+            if !applied {
+                MIGRATOR.run_direct(Some(37), conn, false).await?;
+                // In 0038 a nested loop can rebuild the OAuth scope aggregate for every device.
+                // Keep the published migration and its checksum intact.
+                let nestloop: String = sqlx::query_scalar("SHOW enable_nestloop")
+                    .fetch_one(&mut *conn)
+                    .await?;
+                sqlx::query("SET enable_nestloop = off")
+                    .execute(&mut *conn)
+                    .await?;
+                MIGRATOR.run_direct(Some(38), conn, false).await?;
+                sqlx::query("SELECT set_config('enable_nestloop', $1, false)")
+                    .bind(nestloop)
+                    .execute(&mut *conn)
+                    .await?;
+            }
+            // Validate every checksum, including on an already-current database. Later migrations
+            // use the original planner setting.
+            MIGRATOR.run_direct(None, conn, false).await?;
+            conn.unlock().await?;
+            session.finished = true;
             Ok(())
         })
     }
