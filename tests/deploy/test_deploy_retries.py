@@ -229,6 +229,56 @@ RESET_CMD='echo reset >> "$WORK/restarts"'
                 self.assertEqual(list(backups.iterdir()), [earlier])
                 self.assertEqual(earlier.read_text(), "previous archive")
 
+    def test_backup_flushes_before_and_after_publication_and_recovers_on_failure(self):
+        self.install("A")
+        self.install("P", ".previous")
+        with (self.root / "config").open("a") as out:
+            out.write("""
+pg_restore() {
+    [[ "$(cat -- "${!#}")" == "complete fixture" ]] && echo verified >> "$WORK/steps"
+}
+ln() { command ln "$@" && echo published >> "$WORK/steps"; }
+sync() { echo "unexpected sync command" >> "$WORK/steps"; return 1; }
+python3() {
+    local stage
+    case "${!#}" in
+        "$BACKUP_DIR"/.schema-*) stage=archive ;;
+        "$BACKUP_DIR") stage=directory ;;
+        *) return 1 ;;
+    esac
+    echo "$stage" >> "$WORK/steps"
+    # /dev/null opens successfully but fsync returns EINVAL on Linux.
+    if [[ $stage = "$FAIL_FLUSH" ]]; then set -- "${@:1:$#-1}" /dev/null; fi
+    command python3 "$@"
+}
+RESTART_CMD='echo restart >> "$WORK/steps" && fixture_start'
+""")
+        backups = self.root / "backups"
+        steps = self.root / "steps"
+        restarts = []
+        for failure, expected_steps, archive_count in (
+            ("archive", ["verified", "archive", "restart"], 0),
+            ("directory", ["verified", "archive", "published", "directory", "restart"], 1),
+            ("none", ["verified", "archive", "published", "directory", "restart"], 2),
+        ):
+            with self.subTest(failure=failure):
+                steps.write_text("")
+                self.env["FAIL_FLUSH"] = failure
+                self.deploy("B", healthy=True, expected=0 if failure == "none" else 1)
+                self.assertEqual(steps.read_text().splitlines(), expected_steps)
+                restarts.append("B" if failure == "none" else "A")
+                if failure == "none":
+                    self.assert_state("B", "A", None, restarts)
+                else:
+                    self.assert_state("A", "P", None, restarts)
+                    self.assertEqual((self.root / "schema").read_text(), "applied=1\n")
+                self.assertFalse((self.root / "stopped").exists())
+                archives = list(backups.iterdir())
+                self.assertEqual(len(archives), archive_count)
+                for archive in archives:
+                    self.assertEqual(archive.suffix, ".dump")
+                    self.assertEqual(archive.read_text(), "complete fixture")
+
     def test_retry_resumes_an_inactive_candidate_without_replacing_the_original_dump(self):
         self.install("A")
         (self.root / "no-start").touch()
