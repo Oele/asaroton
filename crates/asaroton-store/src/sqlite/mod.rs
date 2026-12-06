@@ -2,6 +2,7 @@
 
 mod account_data;
 mod accounts;
+mod event_reads;
 mod events;
 mod federation;
 mod keys;
