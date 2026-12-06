@@ -49,10 +49,11 @@ def unb64(text):
 # every later test of that Complement deployment (2026-12-03/04, "RootlessKit
 # PortManager.AddPort(): listen tcp4 0.0.0.0:34750: bind: address already in use").
 LAB_PORTS = range(20000, 32000)
+_assigned_ports = set()
 
 
 def free_port():
-    """A port in LAB_PORTS that is free now."""
+    """A currently free lab port that this process has not handed out before."""
     for _ in range(500):
         port = random.randrange(LAB_PORTS.start, LAB_PORTS.stop)
         with socket.socket() as s:
@@ -60,6 +61,10 @@ def free_port():
                 s.bind(("127.0.0.1", port))
             except OSError:
                 continue
+            # Keep the socket bound while recording the choice, even for concurrent callers.
+            if port in _assigned_ports:
+                continue
+            _assigned_ports.add(port)
             return port
     raise SystemExit(f"no free port in {LAB_PORTS.start}-{LAB_PORTS.stop - 1}")
 
