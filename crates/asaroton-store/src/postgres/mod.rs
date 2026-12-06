@@ -19,6 +19,9 @@ mod thread_subscriptions;
 mod threepids;
 mod users;
 
+#[cfg(feature = "sqlite")]
+pub(crate) use events::MAX_STICKY_PER_SENDER;
+
 use std::time::Duration;
 
 use asaroton_core::{Pdu, room_version};

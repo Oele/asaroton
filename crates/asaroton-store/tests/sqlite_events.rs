@@ -119,6 +119,26 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn reserved_backfill_positions_survive_reopening_without_advancing_sync() {
+    let room = Fixture::open().await;
+    assert_eq!(
+        room.store.reserve_backfill_orderings(0).await.unwrap(),
+        [] as [i64; 0]
+    );
+    let slots = room.store.reserve_backfill_orderings(3).await.unwrap();
+    assert_eq!(slots, [-1, -2, -3]);
+    room.store.close().await;
+    let db = SqliteStore::connect(&room.url).await.unwrap();
+    let mut history = room.message("oldest");
+    history.backfilled = true;
+    history.stream_ordering = Some(slots[2]);
+    history.forward_extremities = None;
+    assert_eq!(db.persist_event(history).await.unwrap().stream_ordering, -3);
+    assert_eq!(db.reserve_backfill_orderings(2).await.unwrap(), [-4, -5]);
+    assert_eq!(db.stream_positions().await.unwrap().events, 1);
+}
+
+#[tokio::test]
 async fn restart_preserves_signed_events_and_the_incremental_position() {
     let room = Fixture::open().await;
     let message = room.message("quote \" and e\u{301}");

@@ -166,6 +166,23 @@ impl SqliteStore {
             .transpose()
     }
 
+    pub async fn rejected_timeline_events(
+        &self,
+        room: &RoomId,
+        received_since: i64,
+    ) -> Result<Vec<StoredEvent>> {
+        decoded(
+            sqlx::query_as::<_, EventRow>(event_select(
+                "WHERE e.room_id = ? AND e.rejected AND NOT e.outlier AND e.received_ts >= ?
+                 ORDER BY e.stream_ordering LIMIT 10000",
+            ))
+            .bind(room.as_str())
+            .bind(received_since)
+            .fetch_all(&self.pool)
+            .await?,
+        )
+    }
+
     pub async fn events_after(
         &self,
         after: StreamOrdering,

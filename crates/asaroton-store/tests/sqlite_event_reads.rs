@@ -132,6 +132,90 @@ fn positions(rows: Vec<StoredEvent>) -> Vec<i64> {
 }
 
 #[tokio::test]
+async fn clearing_rejections_preserves_positions_and_survives_reopen() {
+    let lab = Fixture::open().await;
+    let room = first_room();
+    let live = lab.message(room, "live", &[], &[]);
+    let auth = lab.message(room, "auth", &[], &[]);
+    let history = lab.message(room, "historical", &[], &[]);
+    let elsewhere = lab.message(second_room(), "other room", &[], &[]);
+    let entry = |pdu: &Pdu, outlier, backfilled| PersistEvent {
+        pdu: pdu.with_rejected(true),
+        state: if outlier {
+            EventState::Outlier
+        } else {
+            EventState::New {
+                prev: None,
+                delta: vec![],
+            }
+        },
+        soft_failed: false,
+        backfilled,
+        stream_ordering: None,
+        current_state_delta: None,
+        forward_extremities: None,
+    };
+    lab.store
+        .persist_events(vec![
+            entry(&live, false, false),
+            entry(&auth, true, false),
+            entry(&history, false, true),
+            entry(&elsewhere, false, false),
+        ])
+        .await
+        .unwrap();
+    let listed = lab.store.rejected_timeline_events(room, 0).await.unwrap();
+    let cutoff = listed.iter().map(|event| event.received_ts).max().unwrap();
+    let recent: Vec<_> = listed
+        .iter()
+        .filter(|event| event.received_ts >= cutoff)
+        .map(|event| event.stream_ordering)
+        .collect();
+    assert_eq!(positions(listed), [-1, 1]);
+    assert_eq!(
+        positions(
+            lab.store
+                .rejected_timeline_events(room, cutoff)
+                .await
+                .unwrap()
+        ),
+        recent
+    );
+    assert!(
+        lab.store
+            .rejected_timeline_events(room, cutoff + 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let batch = ids(&[&live, &auth, &live]);
+    assert_eq!(lab.store.clear_rejected(&batch).await.unwrap(), 2);
+    lab.store.close().await;
+    let store = SqliteStore::connect(&lab.url).await.unwrap();
+    assert_eq!(store.clear_rejected(&batch).await.unwrap(), 0);
+    assert_eq!(store.clear_rejected(&[]).await.unwrap(), 0);
+    assert_eq!(
+        positions(store.rejected_timeline_events(room, 0).await.unwrap()),
+        [-1]
+    );
+    assert_eq!(
+        positions(
+            store
+                .rejected_timeline_events(second_room(), 0)
+                .await
+                .unwrap()
+        ),
+        [3]
+    );
+    let restored = store.get_event(auth.event_id()).await.unwrap().unwrap();
+    assert!(restored.outlier);
+    assert!(!restored.pdu.rejected());
+    assert_eq!(restored.stream_ordering, 2);
+    assert_eq!(store.event_position().await.unwrap(), 3);
+}
+
+#[tokio::test]
 async fn batched_ids_and_signed_positions_survive_reopening_the_database() {
     let lab = Fixture::open().await;
     assert_eq!(lab.store.max_stream_ordering().await.unwrap(), 0);

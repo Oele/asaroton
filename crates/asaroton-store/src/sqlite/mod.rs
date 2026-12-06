@@ -8,11 +8,13 @@ mod events;
 mod federation;
 mod keys;
 mod receipts;
+mod relations;
 mod room_directory;
 mod room_purge;
 mod rooms;
 mod signing_keys;
 mod state;
+mod sticky;
 mod streams;
 mod thread_subscriptions;
 

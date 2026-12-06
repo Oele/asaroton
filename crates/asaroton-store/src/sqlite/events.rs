@@ -1,8 +1,7 @@
-//! Persistence of accepted timeline PDUs in the SQLite pilot. Search, sticky
-//! events, outlier promotion and the other sync streams belong to later slices.
+//! Atomic persistence of timeline events, outliers, and their room state.
 
 use asaroton_core::{Pdu, canonical};
-use ruma::{EventId, RoomId};
+use ruma::{EventId, OwnedEventId, RoomId};
 use sqlx::SqliteConnection;
 
 use super::{
@@ -32,101 +31,80 @@ impl SqliteStore {
         Ok(written.rows_affected() != 0)
     }
 
-    /// Insert an accepted timeline PDU, its edges, room state and extremities
-    /// together. A retried insert returns the event's committed position.
-    pub async fn persist_timeline_event(&self, ev: &PersistEvent) -> Result<PersistedEvent> {
-        let pdu = &ev.pdu;
-        if pdu.rejected()
-            || ev.soft_failed
-            || matches!(ev.state, EventState::Outlier)
-            || asaroton_core::sticky::Sticky::of_canonical(pdu.raw()).is_some()
+    /// Store the event, its graph and its changes to room state in one transaction.
+    pub async fn persist_event(&self, event: PersistEvent) -> Result<PersistedEvent> {
+        self.write_event(&event).await
+    }
+
+    /// Events later in the batch can reference earlier writes, including state groups.
+    pub async fn persist_events(&self, events: Vec<PersistEvent>) -> Result<Vec<PersistedEvent>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut stored = Vec::with_capacity(events.len());
+        for event in &events {
+            stored.push(persist_one(&mut tx, event).await?);
+        }
+        tx.commit().await?;
+        Ok(stored)
+    }
+
+    /// Convenience entry point for callers that supply accepted non-sticky timeline events.
+    pub async fn persist_timeline_event(&self, event: &PersistEvent) -> Result<PersistedEvent> {
+        if event.pdu.rejected()
+            || event.soft_failed
+            || matches!(event.state, EventState::Outlier)
+            || asaroton_core::sticky::Sticky::of_canonical(event.pdu.raw()).is_some()
         {
             return Err(Error::Refused(
                 "expected an accepted non-sticky timeline event".into(),
             ));
         }
-        let room = pdu.room_id().as_str();
-        let id = pdu.event_id().as_str();
+        self.write_event(event).await
+    }
+
+    async fn write_event(&self, event: &PersistEvent) -> Result<PersistedEvent> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if let Some((stream_ordering, state_group)) = sqlx::query_as::<_, (i64, Option<i64>)>(
-            "SELECT stream_ordering, state_group FROM events WHERE event_id = ? AND room_id = ?",
-        )
-        .bind(id)
-        .bind(room)
-        .fetch_optional(&mut *tx)
-        .await?
-        {
-            tx.commit().await?;
-            return Ok(PersistedEvent {
-                event_id: pdu.event_id().to_owned(),
-                stream_ordering,
-                state_group,
-            });
-        }
-        let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM rooms WHERE room_id = ?)")
-                .bind(room)
-                .fetch_one(&mut *tx)
-                .await?;
-        if !exists {
-            return Err(Error::NotFound("room"));
-        }
-        let ordering = next_position(&mut tx, ev).await?;
-        let mut signed = pdu.raw().clone();
-        signed.remove("unsigned");
-        let depth = uint_to_i64(pdu.depth());
-        let topo = record_links(&mut tx, pdu).await?.unwrap_or(depth);
-        sqlx::query(
-            "INSERT INTO events (stream_ordering, event_id, room_id, event_type, state_key, sender,
-                                 origin_server_ts, depth, json, state_group, received_ts, topo)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
-        )
-        .bind(ordering)
-        .bind(id)
-        .bind(room)
-        .bind(pdu.event_type().to_string())
-        .bind(pdu.state_key())
-        .bind(pdu.sender().as_str())
-        .bind(uint_to_i64(pdu.origin_server_ts().0))
-        .bind(depth)
-        .bind(canonical::to_string(&signed))
-        .bind(now_ts())
-        .bind(topo)
-        .execute(&mut *tx)
-        .await?;
-        let state_group = group_for_event(&mut tx, room, &ev.state).await?;
-        sqlx::query("UPDATE events SET state_group = ? WHERE event_id = ?")
-            .bind(state_group)
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM missing_events WHERE event_id = ? AND room_id = ?")
-            .bind(id)
-            .bind(room)
-            .execute(&mut *tx)
-            .await?;
-        if let Some(delta) = &ev.current_state_delta {
-            apply_state_delta(&mut tx, room, delta).await?;
-        }
-        if let Some(extremities) = &ev.forward_extremities {
-            sqlx::query("DELETE FROM forward_extremities WHERE room_id = ?")
-                .bind(room)
-                .execute(&mut *tx)
-                .await?;
-            for extremity in extremities {
-                sqlx::query("INSERT INTO forward_extremities VALUES (?, ?) ON CONFLICT DO NOTHING")
-                    .bind(room)
-                    .bind(extremity.as_str())
-                    .execute(&mut *tx)
-                    .await?;
-            }
-        }
+        let stored = persist_one(&mut tx, event).await?;
         tx.commit().await?;
-        Ok(PersistedEvent {
-            event_id: pdu.event_id().to_owned(),
-            stream_ordering: ordering,
-            state_group: Some(state_group),
-        })
+        Ok(stored)
+    }
+
+    /// Reserve descending negative positions so historical batches can be inserted oldest first.
+    pub async fn reserve_backfill_orderings(&self, n: usize) -> Result<Vec<StreamOrdering>> {
+        let count = i64::try_from(n)
+            .map_err(|_| Error::Refused("too many backfill positions requested".into()))?;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut positions = Vec::new();
+        positions
+            .try_reserve_exact(n)
+            .map_err(|_| Error::Refused("too many backfill positions requested".into()))?;
+        let last: i64 = sqlx::query_scalar(
+            "UPDATE event_stream_positions SET backfill = backfill - ?1
+             WHERE singleton = 1 AND backfill >= ?2 RETURNING backfill",
+        )
+        .bind(count)
+        .bind(i64::MIN + count)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| Error::Refused("backfill position overflow".into()))?;
+        positions.extend((last..last + count).rev());
+        Ok(positions)
+    }
+
+    /// Reconsidering auth alone clears the rejection at the existing position, including outliers.
+    pub async fn clear_rejected(&self, event_ids: &[OwnedEventId]) -> Result<u64> {
+        if event_ids.is_empty() {
+            return Ok(0);
+        }
+        let updated = sqlx::query(
+            "UPDATE events SET rejected = 0
+             WHERE event_id IN (SELECT value FROM json_each(?)) AND rejected",
+        )
+        .bind(sqlx::types::Json(event_ids))
+        .execute(&self.pool)
+        .await?;
+        Ok(updated.rows_affected())
     }
 
     /// Highest committed live event position. It survives room deletion and restart.
@@ -176,6 +154,153 @@ impl SqliteStore {
             .map(StoredEvent::try_from)
             .collect()
     }
+}
+
+#[derive(sqlx::FromRow)]
+struct ExistingEvent {
+    stream_ordering: i64,
+    state_group: Option<i64>,
+    outlier: bool,
+    rejected: bool,
+    received_ts: i64,
+}
+
+async fn persist_one(conn: &mut SqliteConnection, ev: &PersistEvent) -> Result<PersistedEvent> {
+    let pdu = &ev.pdu;
+    let room = pdu.room_id().as_str();
+    let id = pdu.event_id();
+    let outlier = matches!(ev.state, EventState::Outlier);
+    let existing = sqlx::query_as::<_, ExistingEvent>(
+        "SELECT stream_ordering, state_group, outlier, rejected, received_ts
+         FROM events WHERE event_id = ? AND room_id = ?",
+    )
+    .bind(id.as_str())
+    .bind(room)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(old) = &existing {
+        let newly_accepted = old.rejected && !pdu.rejected();
+        // Keep the accepted auth outlier when a later check against timeline state rejects it.
+        if outlier
+            || (!old.outlier && !newly_accepted)
+            || (old.outlier && !old.rejected && pdu.rejected())
+        {
+            return Ok(PersistedEvent {
+                event_id: id.to_owned(),
+                stream_ordering: old.stream_ordering,
+                state_group: old.state_group,
+            });
+        }
+    }
+
+    let ordering = next_position(conn, ev).await?;
+    let received_ts = if let Some(old) = &existing {
+        // Promotion gets a new stream position but keeps the original event, graph and receipt time.
+        old.received_ts
+    } else {
+        let received_ts = now_ts();
+        insert_event(conn, ev, ordering, received_ts).await?;
+        received_ts
+    };
+    // A state group can contain the event being written. Insert the event first so
+    // group_for_event can check that each state tuple actually belongs to this room.
+    let state_group = if outlier {
+        None
+    } else {
+        let group = group_for_event(conn, room, &ev.state).await?;
+        sqlx::query(
+            "UPDATE events SET stream_ordering = ?, state_group = ?, outlier = 0,
+                               rejected = ?, soft_failed = ? WHERE event_id = ?",
+        )
+        .bind(ordering)
+        .bind(group)
+        .bind(pdu.rejected())
+        .bind(ev.soft_failed)
+        .bind(id.as_str())
+        .execute(&mut *conn)
+        .await?;
+        Some(group)
+    };
+
+    if !outlier && !pdu.rejected() && (existing.is_none() || !ev.soft_failed) {
+        super::sticky::record_sticky(conn, pdu, ordering, received_ts, ev.soft_failed).await?;
+    }
+    if let Some(delta) = &ev.current_state_delta {
+        apply_state_delta(conn, room, delta).await?;
+    }
+    if let Some(extremities) = &ev.forward_extremities {
+        let ids = serde_json::to_string(extremities)?;
+        sqlx::query(
+            "DELETE FROM forward_extremities
+             WHERE room_id = ? AND event_id NOT IN (SELECT value FROM json_each(?))",
+        )
+        .bind(room)
+        .bind(&ids)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "INSERT INTO forward_extremities (room_id, event_id)
+             SELECT ?, value FROM json_each(?) WHERE true ON CONFLICT DO NOTHING",
+        )
+        .bind(room)
+        .bind(ids)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(PersistedEvent {
+        event_id: id.to_owned(),
+        stream_ordering: ordering,
+        state_group,
+    })
+}
+
+async fn insert_event(
+    conn: &mut SqliteConnection,
+    ev: &PersistEvent,
+    ordering: i64,
+    received_ts: i64,
+) -> Result<()> {
+    let pdu = &ev.pdu;
+    let room = pdu.room_id().as_str();
+    let id = pdu.event_id().as_str();
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM rooms WHERE room_id = ?)")
+        .bind(room)
+        .fetch_one(&mut *conn)
+        .await?;
+    if !exists {
+        return Err(Error::NotFound("room"));
+    }
+    let mut signed = pdu.raw().clone();
+    signed.remove("unsigned");
+    let depth = uint_to_i64(pdu.depth());
+    let topo = record_links(conn, pdu).await?.unwrap_or(depth);
+    sqlx::query(
+        "INSERT INTO events (stream_ordering, event_id, room_id, event_type, state_key, sender,
+                             origin_server_ts, depth, json, outlier, rejected, soft_failed, received_ts, topo)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(ordering)
+    .bind(id)
+    .bind(room)
+    .bind(pdu.event_type().to_string())
+    .bind(pdu.state_key())
+    .bind(pdu.sender().as_str())
+    .bind(uint_to_i64(pdu.origin_server_ts().0))
+    .bind(depth)
+    .bind(canonical::to_string(&signed))
+    .bind(matches!(ev.state, EventState::Outlier))
+    .bind(pdu.rejected())
+    .bind(ev.soft_failed)
+    .bind(received_ts)
+    .bind(topo)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("DELETE FROM missing_events WHERE event_id = ? AND room_id = ?")
+        .bind(id)
+        .bind(room)
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 async fn next_position(conn: &mut SqliteConnection, ev: &PersistEvent) -> Result<i64> {
@@ -253,4 +378,102 @@ async fn record_links(conn: &mut SqliteConnection, pdu: &Pdu) -> Result<Option<i
                 .ok_or_else(|| Error::Refused("event topology overflow".into()))
         })
         .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use asaroton_core::{SigningKey, builder::PduBuilder, room_version};
+    use ruma::{RoomVersionId, events::TimelineEventType, room_id, server_name, user_id};
+    use sqlx::sqlite::SqlitePoolOptions;
+    use std::{sync::mpsc, time::Duration};
+
+    #[tokio::test]
+    async fn wal_reader_sees_both_events_and_their_position_only_after_batch_commit() -> Result<()>
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("batch.sqlite").display());
+        let reader = SqliteStore::connect(&url).await?;
+        let writer = SqliteStore {
+            pool: SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(reader.pool.connect_options().as_ref().clone())
+                .await?,
+        };
+        let room = room_id!("!batch:example.org");
+        reader
+            .create_room(&RoomInfo {
+                room_id: room.to_owned(),
+                room_version: RoomVersionId::V10,
+                creator: None,
+                is_public: false,
+                created_ts: 0,
+            })
+            .await?;
+        let key = SigningKey::generate("k1").unwrap();
+        let rules = room_version::rules(&RoomVersionId::V10).unwrap();
+        let event = |body: &str| PersistEvent {
+            pdu: PduBuilder::new(
+                user_id!("@alice:example.org").to_owned(),
+                TimelineEventType::RoomMessage,
+            )
+            .room_id(room.to_owned())
+            .content(&serde_json::json!({"msgtype":"m.text","body":body}))
+            .unwrap()
+            .build(&rules, &key, server_name!("example.org"))
+            .unwrap(),
+            state: EventState::New {
+                prev: None,
+                delta: vec![],
+            },
+            soft_failed: false,
+            backfilled: false,
+            stream_ordering: None,
+            current_state_delta: None,
+            forward_extremities: None,
+        };
+
+        // Pause SQLx's writer thread as the second event gets its state group.
+        // The writer has already inserted both events and updated the live counter.
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (resume, paused) = mpsc::channel();
+        let deadline = Duration::from_secs(5);
+        let mut gate = Some((entered, paused));
+        let mut connection = writer.pool.acquire().await?;
+        connection
+            .lock_handle()
+            .await?
+            .set_update_hook(move |update| {
+                if update.table == "state_groups"
+                    && update.rowid == 2
+                    && let Some((entered, paused)) = gate.take()
+                {
+                    let _ = entered.send(());
+                    let _ = paused.recv_timeout(deadline);
+                }
+            });
+        drop(connection);
+
+        let snapshot = || {
+            sqlx::query_as::<_, (i64, i64)>(
+                "SELECT live, (SELECT count(*) FROM events)
+                 FROM event_stream_positions WHERE singleton = 1",
+            )
+            .fetch_one(&reader.pool)
+        };
+        let (written, ()) = tokio::join!(
+            writer.persist_events(vec![event("first"), event("second")]),
+            async {
+                tokio::time::timeout(deadline, waiting)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(snapshot().await.unwrap(), (0, 0));
+                resume.send(()).unwrap();
+            }
+        );
+        assert_eq!(written?.len(), 2);
+        assert_eq!(snapshot().await?, (2, 2));
+        Ok(())
+    }
 }
