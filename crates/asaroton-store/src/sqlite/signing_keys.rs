@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use ruma::{OwnedServerName, OwnedServerSigningKeyId, ServerName};
+use ruma::{OwnedServerName, OwnedServerSigningKeyId, ServerName, ServerSigningKeyId};
 use sqlx::{Row, sqlite::SqliteRow, types::Json};
 
 use super::SqliteStore;
@@ -39,6 +39,25 @@ impl KeyStore for SqliteStore {
                 expired_ts: r.try_get("expired_ts")?,
             }))
             .collect()
+    }
+
+    async fn try_initialize_local_signing_key(
+        &self,
+        key_id: &ServerSigningKeyId,
+        seed_b64: &str,
+        created_ts: Ts,
+    ) -> Result<bool> {
+        let inserted = sqlx::query(
+            "INSERT INTO server_signing_keys (key_id, seed_b64, created_ts)
+             SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM server_signing_keys WHERE expired_ts IS NULL)
+             ON CONFLICT (key_id) DO NOTHING",
+        )
+        .bind(key_id.as_str())
+        .bind(seed_b64)
+        .bind(created_ts)
+        .execute(&self.pool)
+        .await?;
+        Ok(inserted.rows_affected() == 1)
     }
 
     async fn add_local_signing_key(&self, key: LocalSigningKey) -> Result<()> {

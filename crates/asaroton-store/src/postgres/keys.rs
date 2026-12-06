@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use ruma::{OwnedServerName, OwnedServerSigningKeyId, ServerName};
+use ruma::{OwnedServerName, OwnedServerSigningKeyId, ServerName, ServerSigningKeyId};
 use sqlx::Row;
 
 use super::PostgresStore;
@@ -40,6 +40,31 @@ impl KeyStore for PostgresStore {
                 })
             })
             .collect()
+    }
+
+    async fn try_initialize_local_signing_key(
+        &self,
+        key_id: &ServerSigningKeyId,
+        seed_b64: &str,
+        created_ts: Ts,
+    ) -> Result<bool> {
+        let mut tx = self.begin().await?;
+        // The first opener has no key row to lock. Serialize writers while choosing it.
+        sqlx::query("LOCK TABLE server_signing_keys IN SHARE ROW EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await?;
+        let inserted = sqlx::query(
+            "INSERT INTO server_signing_keys (key_id, seed_b64, created_ts)
+             SELECT $1, $2, $3 WHERE NOT EXISTS (SELECT 1 FROM server_signing_keys WHERE expired_ts IS NULL)
+             ON CONFLICT (key_id) DO NOTHING",
+        )
+        .bind(key_id.as_str())
+        .bind(seed_b64)
+        .bind(created_ts)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(inserted.rows_affected() == 1)
     }
 
     async fn add_local_signing_key(&self, key: LocalSigningKey) -> Result<()> {

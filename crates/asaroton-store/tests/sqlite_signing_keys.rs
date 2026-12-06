@@ -7,6 +7,20 @@ use asaroton_store::{KeyStore, LocalSigningKey, RemoteVerifyKey, sqlite::SqliteS
 use ruma::server_name;
 use std::{path::Path, process::Command};
 
+include!("fixtures/signing_keys.rs");
+
+#[tokio::test]
+async fn first_openers_choose_one_local_signing_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::connect(&format!(
+        "sqlite://{}",
+        dir.path().join("keys.db").display()
+    ))
+    .await
+    .unwrap();
+    check_initial_signing_key(&store).await;
+}
+
 #[tokio::test]
 async fn upgrade_snapshot_recovers_signing_keys_and_exact_notary_response() {
     let lab = tempfile::tempdir().unwrap();

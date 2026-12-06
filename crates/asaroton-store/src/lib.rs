@@ -19,7 +19,7 @@ use asaroton_core::Pdu;
 use async_trait::async_trait;
 use ruma::{
     DeviceId, EventId, OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId,
-    RoomAliasId, RoomId, ServerName, UserId, events::StateEventType,
+    RoomAliasId, RoomId, ServerName, ServerSigningKeyId, UserId, events::StateEventType,
 };
 
 pub use error::{Error, Result};
@@ -891,6 +891,14 @@ pub trait RtcStore: Send + Sync {
 #[async_trait]
 pub trait KeyStore: Send + Sync {
     async fn local_signing_keys(&self) -> Result<Vec<LocalSigningKey>>;
+    /// Insert the first active key atomically. Returns false if an active key exists or
+    /// this ID has already been used, including by an expired key.
+    async fn try_initialize_local_signing_key(
+        &self,
+        key_id: &ServerSigningKeyId,
+        seed_b64: &str,
+        created_ts: Ts,
+    ) -> Result<bool>;
     async fn add_local_signing_key(&self, key: LocalSigningKey) -> Result<()>;
     async fn expire_local_signing_key(&self, key_id: &str, expired_ts: Ts) -> Result<()>;
     async fn remote_verify_keys(&self, server_name: &ServerName) -> Result<Vec<RemoteVerifyKey>>;

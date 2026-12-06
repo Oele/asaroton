@@ -442,15 +442,26 @@ pub async fn registration_token(config: Config, valid_for_seconds: i64) -> anyho
 }
 
 pub async fn show_key(config: Config) -> anyhow::Result<()> {
+    #[cfg(feature = "sqlite-pilot")]
+    if config.database_url.starts_with("sqlite:") {
+        let store = asaroton_store::sqlite::SqliteStore::connect(&config.database_url)
+            .await
+            .context("opening SQLite and applying migrations")?;
+        let key = asaroton_service::signing::load_or_create_signing_key(&store).await?;
+        store.close().await;
+        print_signing_key(&key);
+        return Ok(());
+    }
+
     let store = connect_store(&config).await?;
     // Serves nothing, so the media endpoints' freeze is not recorded here.
     let services = Services::new(service_config(&config, LegacyMedia::Off)?, store).await?;
-    println!(
-        "{} {}",
-        services.signing_key.key_id(),
-        services.signing_key.public_key_base64()
-    );
+    print_signing_key(&services.signing_key);
     Ok(())
+}
+
+fn print_signing_key(key: &asaroton_core::SigningKey) {
+    println!("{} {}", key.key_id(), key.public_key_base64());
 }
 
 pub async fn serve(

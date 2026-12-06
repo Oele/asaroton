@@ -9,6 +9,8 @@ The pilot can migrate a local database file and exercise the storage layer. Poin
 `database_url` in a lab config at `sqlite:///absolute/path/to/lab.sqlite`. Run
 `cargo run --locked -p asaroton --features sqlite-pilot -- --config lab.toml migrate`.
 Use `migration-versions --database sqlite` with that binary to inspect its migration history.
+Use `--config lab.toml show-key` to print the public signing key. The first call creates
+a signing identity if needed. Later calls on the same file return the stored identity.
 Serving Matrix requests still uses PostgreSQL.
 
 For an upgrade, stop the test writer and run
