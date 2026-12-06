@@ -418,6 +418,12 @@ lines of their own at DEBUG (`sliding sync answered`, `sliding sync failed`, `sy
 `sync failed`) with the connection and how long the server waited. Requests to the embedded
 authorization server's own pages (`[oauth]`) are not in the request log.
 
+When a successful read of the event authorization graph takes at least one second,
+the store logs `slow auth subgraph read` at INFO. `seed_count` is the number of
+starting events and `edge_count` is the number of links returned. `acquire_ms`
+measures time spent obtaining a database connection. `fetch_ms` covers the query
+and transfer of its results to the server process.
+
 ## Sign-in through OAuth 2.0
 
 With `[oauth] enabled = true` asaroton serves the spec's OAuth 2.0 API itself: the

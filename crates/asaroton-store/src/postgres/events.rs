@@ -2,6 +2,7 @@ use asaroton_core::Pdu;
 use async_trait::async_trait;
 use ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedServerName, RoomId, ServerName, UserId};
 use sqlx::{FromRow, PgConnection, Row};
+use std::time::{Duration, Instant};
 
 use super::{EVENT_COLUMNS, EventRow, PostgresStore, strings};
 use crate::SyncStream as Stream;
@@ -1668,7 +1669,7 @@ impl EventStore for PostgresStore {
         // links found in the one before (`OFFSET 0` keeps the planner from turning that into
         // a hash join over the whole table, which it otherwise does at times: the size of
         // a recursion is a guess to it).
-        let rows = sqlx::query(
+        let query = sqlx::query(
             "WITH RECURSIVE below(event_id, auth_event_id) AS (
                 SELECT event_id, auth_event_id FROM event_auth WHERE event_id = ANY($1)
                 UNION
@@ -1679,9 +1680,22 @@ impl EventStore for PostgresStore {
                 ) ea
              ) SELECT event_id, auth_event_id FROM below",
         )
-        .bind(strings(event_ids))
-        .fetch_all(&self.pool)
-        .await?;
+        .bind(strings(event_ids));
+        let started = Instant::now();
+        let mut connection = self.pool.acquire().await?;
+        let acquired = Instant::now();
+        let rows = query.fetch_all(&mut *connection).await?;
+        let finished = Instant::now();
+        drop(connection);
+        if finished.duration_since(started) >= Duration::from_secs(1) {
+            tracing::info!(
+                seed_count = event_ids.len(),
+                edge_count = rows.len(),
+                acquire_ms = acquired.duration_since(started).as_millis(),
+                fetch_ms = finished.duration_since(acquired).as_millis(),
+                "slow auth subgraph read"
+            );
+        }
         Ok(links_from_rows(rows))
     }
 
