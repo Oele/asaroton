@@ -156,7 +156,10 @@ async fn eviction_orders_completed_remote_uploads_and_deletes_only_the_selected_
 
     store.delete_media(a, "shared").await.unwrap();
     assert_eq!(store.get_media(a, "shared").await.unwrap(), None);
-    assert!(store.thumbnails(a, "shared").await.unwrap().is_empty());
+    assert_eq!(
+        store.thumbnails(a, "shared").await.unwrap(),
+        Vec::<ThumbnailInfo>::new()
+    );
     assert_eq!(store.get_media(b, "shared").await.unwrap(), Some(b_copy));
     assert_eq!(store.thumbnails(b, "shared").await.unwrap(), [thumbnail]);
     assert_eq!(store.remote_media_bytes(local).await.unwrap(), 33);

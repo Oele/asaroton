@@ -8,7 +8,7 @@ use crate::{Error, MediaInfo, MediaStore, Result, ThumbnailInfo, Ts};
 
 const LEGACY_FROZEN_SINCE: &str = "media_legacy_frozen_since";
 
-fn media_from_row(row: SqliteRow) -> Result<MediaInfo> {
+fn media_from_row(row: &SqliteRow) -> Result<MediaInfo> {
     let corrupt = |e: ruma::IdParseError| Error::Corrupt(e.to_string());
     Ok(MediaInfo {
         server_name: OwnedServerName::try_from(row.try_get::<String, _>("server_name")?)
@@ -79,6 +79,7 @@ impl MediaStore for SqliteStore {
             .bind(media_id)
             .fetch_optional(&self.pool)
             .await?
+            .as_ref()
             .map(media_from_row)
             .transpose()
     }
@@ -154,7 +155,7 @@ impl MediaStore for SqliteStore {
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(&self.pool)
         .await?
-        .into_iter()
+        .iter()
         .map(media_from_row)
         .collect()
     }
