@@ -3,7 +3,8 @@
 #![allow(clippy::unwrap_used)]
 
 use asaroton_store::{
-    Direction, RoomStore, StoredEvent, ThreadSummary,
+    Direction::{Backwards, Forwards},
+    RoomStore, StoredEvent, ThreadSummary,
     sqlite::{MIGRATOR, SqliteStore},
 };
 use ruma::{event_id, room_id, user_id};
@@ -125,7 +126,6 @@ async fn relations_page_visible_results_and_bound_each_step_to_the_room() {
     let page = |rel, ty, recurse, from, to, dir, limit| {
         store.relations(room, root, rel, ty, recurse, from, to, dir, limit)
     };
-    use Direction::{Backwards, Forwards};
     assert_eq!(
         positions(
             page(None, None, false, None, None, Forwards, 10)

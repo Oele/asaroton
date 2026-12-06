@@ -31,23 +31,25 @@ impl SqliteStore {
         };
         // Type filters and page bounds apply to results. A matching grandchild
         // can be reached through a different relation type or an earlier page.
-        let target = if recurse {
+        // Drive each hop from the matching IDs into the relation-target index.
+        // SQLite preserves the order of the inputs to CROSS JOIN.
+        let source = if recurse {
             format!(
-                "e.event_id IN (
+                "(
                 WITH RECURSIVE walk(id, depth) AS (
                     VALUES (?2, 0)
                     UNION ALL
-                    SELECT e.event_id, walk.depth + 1 FROM walk
-                    JOIN events e ON e.relation_target = walk.id
+                    SELECT e.event_id, walk.depth + 1 FROM walk CROSS JOIN events e ON e.relation_target = walk.id
                     WHERE walk.depth < 3 AND e.room_id = ?1 AND {VISIBLE_RELATION}
-                ) SELECT id FROM walk WHERE depth > 0)"
+                ) SELECT DISTINCT id FROM walk WHERE depth > 0
+                ) related CROSS JOIN events e ON e.event_id = related.id"
             )
         } else {
-            "e.relation_target = ?2".to_owned()
+            "(SELECT * FROM events WHERE relation_target = ?2) e".to_owned()
         };
         let rows: Vec<EventRow> = sqlx::query_as(AssertSqlSafe(format!(
-            "SELECT {EVENT_COLUMNS} FROM events e JOIN rooms r ON r.room_id = e.room_id
-             WHERE e.room_id = ?1 AND {VISIBLE_RELATION} AND {target}
+            "SELECT {EVENT_COLUMNS} FROM {source} JOIN rooms r ON r.room_id = e.room_id
+             WHERE e.room_id = ?1 AND {VISIBLE_RELATION}
                AND NOT EXISTS (SELECT 1 FROM events root WHERE root.event_id = ?2 AND root.room_id <> ?1)
                AND (?3 IS NULL OR e.relation_type = ?3) AND (?4 IS NULL OR e.event_type = ?4)
                AND (?5 IS NULL OR e.stream_ordering {cmp_from} ?5)
