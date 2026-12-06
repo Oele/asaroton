@@ -37,6 +37,7 @@ impl SqliteStore {
         for stmt in [
             "DELETE FROM event_auth WHERE event_id IN purge_event_ids",
             "DELETE FROM event_edges WHERE event_id IN purge_event_ids",
+            "DELETE FROM events_awaiting_auth WHERE event_id IN purge_event_ids",
             "DELETE FROM federation_outbox WHERE event_id IN purge_event_ids",
             // 'event:<id>' is the reverse mapping; its value is an arbitrary client
             // transaction identifier, and might equal another room's event ID.
@@ -52,6 +53,7 @@ impl SqliteStore {
                      AND json_extract(edu_json,'$.content.room_id') = ?",
                 "DELETE FROM forward_extremities WHERE room_id = ?",
                 "DELETE FROM missing_events WHERE room_id = ?",
+                "DELETE FROM events_awaiting_auth WHERE room_id = ?",
                 "DELETE FROM current_state_events WHERE room_id = ?",
                 "DELETE FROM room_memberships WHERE room_id = ?",
                 "DELETE FROM invite_state WHERE room_id = ?",

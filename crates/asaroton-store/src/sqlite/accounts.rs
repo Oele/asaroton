@@ -9,28 +9,10 @@ use crate::account_rows::{
     DEVICE_COLUMNS, DeviceRow, TOKEN_COLUMNS, TokenRow, USER_COLUMNS, UserRow,
 };
 use crate::{
-    AccessToken, Device, Error, NewDeviceSession, NewUser, RefreshToken, Result, TokenGrant, User,
-    now_ts,
+    AccessToken, Device, Error, NewDeviceSession, RefreshToken, Result, TokenGrant, User, now_ts,
 };
 
 impl SqliteStore {
-    pub async fn create_user(&self, user: NewUser) -> Result<User> {
-        let row: Option<UserRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO users (user_id, password_hash, display_name, is_admin, is_guest, appservice_id, created_ts)
-             VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (user_id) DO NOTHING RETURNING {USER_COLUMNS}"
-        )))
-        .bind(user.user_id.as_str())
-        .bind(user.password_hash)
-        .bind(user.display_name)
-        .bind(user.is_admin)
-        .bind(user.is_guest)
-        .bind(user.appservice_id)
-        .bind(now_ts())
-        .fetch_optional(&self.pool)
-        .await?;
-        row.ok_or(Error::AlreadyExists("user"))?.try_into()
-    }
-
     pub async fn get_user(&self, user: &UserId) -> Result<Option<User>> {
         let row: Option<UserRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {USER_COLUMNS} FROM users WHERE user_id = ?"
@@ -98,7 +80,7 @@ impl SqliteStore {
     }
 
     pub async fn create_device_session(&self, session: NewDeviceSession<'_>) -> Result<()> {
-        self.issue_session(session, None).await
+        self.issue_session(session, None, None).await
     }
 
     pub async fn create_device_session_for_password(
@@ -106,29 +88,46 @@ impl SqliteStore {
         session: NewDeviceSession<'_>,
         credential_version: i64,
     ) -> Result<()> {
-        self.issue_session(session, Some(credential_version)).await
+        self.issue_session(session, Some(credential_version), None)
+            .await
+    }
+
+    pub async fn create_device_session_for_email(
+        &self,
+        session: NewDeviceSession<'_>,
+        address: &str,
+        credential_version: i64,
+    ) -> Result<()> {
+        self.issue_session(session, Some(credential_version), Some(address))
+            .await
     }
 
     async fn issue_session(
         &self,
         session: NewDeviceSession<'_>,
         checked: Option<i64>,
+        address: Option<&str>,
     ) -> Result<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         // A password reset / account lock may have committed since password verification.
         // A writer cannot interleave between this check and the device and token inserts.
         let account: Option<(bool, bool, i64, bool)> = sqlx::query_as(
-            "SELECT is_deactivated, is_locked, credential_version, password_hash IS NOT NULL
-             FROM users WHERE user_id = ?",
+            "SELECT is_deactivated, is_locked, credential_version,
+                    password_hash IS NOT NULL AND (?2 IS NULL OR EXISTS (
+                        SELECT 1 FROM user_threepids
+                        WHERE user_id = ?1 AND medium = 'email' AND address = ?2
+                    ))
+             FROM users WHERE user_id = ?1",
         )
         .bind(session.user_id.as_str())
+        .bind(address)
         .fetch_optional(&mut *tx)
         .await?;
         match account {
             None if checked.is_some() => return Err(Error::StalePasswordCredential),
             None | Some((true, _, _, _)) => return Err(Error::AccountDeactivated),
-            Some((_, _, current, has_password))
-                if checked.is_some_and(|version| !has_password || current != version) =>
+            Some((_, _, current, credential_available))
+                if checked.is_some_and(|version| !credential_available || current != version) =>
             {
                 return Err(Error::StalePasswordCredential);
             }

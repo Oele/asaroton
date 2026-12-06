@@ -2,13 +2,16 @@
 
 mod account_data;
 mod accounts;
+mod auth_rechecks;
 mod device_streams;
 mod event_reads;
+mod event_updates;
 mod events;
 mod federation;
 mod keys;
 mod media;
 mod receipts;
+mod registration;
 mod relations;
 mod room_directory;
 mod room_purge;

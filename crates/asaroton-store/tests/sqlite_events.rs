@@ -119,6 +119,77 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn appservice_cursors_survive_restart_independently() {
+    let room = Fixture::open().await;
+    assert_eq!(room.store.appservice_position("bridge").await.unwrap(), 0);
+    room.store
+        .set_appservice_position("bridge", 21)
+        .await
+        .unwrap();
+    room.store
+        .set_appservice_position("Bridge", 9)
+        .await
+        .unwrap();
+    room.store
+        .set_appservice_position("bridge", 37)
+        .await
+        .unwrap();
+    room.store.close().await;
+    let db = SqliteStore::connect(&room.url).await.unwrap();
+    assert_eq!(db.appservice_position("bridge").await.unwrap(), 37);
+    assert_eq!(db.appservice_position("Bridge").await.unwrap(), 9);
+    assert_eq!(db.event_position().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn replacing_forward_extremities_rolls_back_the_previous_set_on_error() {
+    let room = Fixture::open().await;
+    let initial = room.create.event_id().to_owned();
+    let next = ruma::event_id!("$next").to_owned();
+    let mut conn = SqliteConnection::connect(&room.url).await.unwrap();
+    sqlx::query(
+        "CREATE TRIGGER reject_test_head BEFORE INSERT ON forward_extremities
+                 WHEN NEW.event_id = '$next' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    assert!(
+        room.store
+            .set_forward_extremities(&room.room_id, std::slice::from_ref(&next))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        room.store.forward_extremities(&room.room_id).await.unwrap(),
+        [initial]
+    );
+    sqlx::query("DROP TRIGGER reject_test_head")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    room.store
+        .set_forward_extremities(&room.room_id, &[next.clone(), next.clone()])
+        .await
+        .unwrap();
+    assert_eq!(
+        room.store.forward_extremities(&room.room_id).await.unwrap(),
+        [next]
+    );
+    room.store
+        .set_forward_extremities(&room.room_id, &[])
+        .await
+        .unwrap();
+    assert!(
+        room.store
+            .forward_extremities(&room.room_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn reserved_backfill_positions_survive_reopening_without_advancing_sync() {
     let room = Fixture::open().await;
     assert_eq!(

@@ -15,6 +15,17 @@ use crate::{
 };
 
 impl SqliteStore {
+    pub async fn set_forward_extremities(
+        &self,
+        room_id: &RoomId,
+        event_ids: &[OwnedEventId],
+    ) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        set_forward_extremities(&mut tx, room_id, event_ids).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Record the room version used to decode this room's federation events.
     pub async fn create_room(&self, room: &RoomInfo) -> Result<bool> {
         let written = sqlx::query(
@@ -229,29 +240,38 @@ async fn persist_one(conn: &mut SqliteConnection, ev: &PersistEvent) -> Result<P
         apply_state_delta(conn, room, delta).await?;
     }
     if let Some(extremities) = &ev.forward_extremities {
-        let ids = serde_json::to_string(extremities)?;
-        sqlx::query(
-            "DELETE FROM forward_extremities
-             WHERE room_id = ? AND event_id NOT IN (SELECT value FROM json_each(?))",
-        )
-        .bind(room)
-        .bind(&ids)
-        .execute(&mut *conn)
-        .await?;
-        sqlx::query(
-            "INSERT INTO forward_extremities (room_id, event_id)
-             SELECT ?, value FROM json_each(?) WHERE true ON CONFLICT DO NOTHING",
-        )
-        .bind(room)
-        .bind(ids)
-        .execute(&mut *conn)
-        .await?;
+        set_forward_extremities(conn, pdu.room_id(), extremities).await?;
     }
     Ok(PersistedEvent {
         event_id: id.to_owned(),
         stream_ordering: ordering,
         state_group,
     })
+}
+
+async fn set_forward_extremities(
+    conn: &mut SqliteConnection,
+    room_id: &RoomId,
+    event_ids: &[OwnedEventId],
+) -> Result<()> {
+    let ids = serde_json::to_string(event_ids)?;
+    sqlx::query(
+        "DELETE FROM forward_extremities
+         WHERE room_id = ? AND event_id NOT IN (SELECT value FROM json_each(?))",
+    )
+    .bind(room_id.as_str())
+    .bind(&ids)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "INSERT INTO forward_extremities (room_id, event_id)
+         SELECT ?, value FROM json_each(?) WHERE true ON CONFLICT DO NOTHING",
+    )
+    .bind(room_id.as_str())
+    .bind(ids)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 async fn insert_event(

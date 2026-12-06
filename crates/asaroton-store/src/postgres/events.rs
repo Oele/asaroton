@@ -25,30 +25,6 @@ fn takes_a_place_in_the_stream(ev: &PersistEvent) -> bool {
     !ev.backfilled && (!matches!(ev.state, EventState::Outlier) || ev.current_state_delta.is_some())
 }
 
-/// Put `signature` into an event's `signatures` under `server` and `key_id`.
-fn add_signature(
-    event: &mut ruma::CanonicalJsonObject,
-    server: &str,
-    key_id: &str,
-    signature: &str,
-) {
-    use ruma::{CanonicalJsonObject, CanonicalJsonValue};
-    let by_server = event
-        .entry("signatures".to_owned())
-        .or_insert_with(|| CanonicalJsonValue::Object(CanonicalJsonObject::new()));
-    if let CanonicalJsonValue::Object(by_server) = by_server {
-        let keys = by_server
-            .entry(server.to_owned())
-            .or_insert_with(|| CanonicalJsonValue::Object(CanonicalJsonObject::new()));
-        if let CanonicalJsonValue::Object(keys) = keys {
-            keys.insert(
-                key_id.to_owned(),
-                CanonicalJsonValue::String(signature.to_owned()),
-            );
-        }
-    }
-}
-
 async fn persist_one(
     conn: &mut PgConnection,
     ev: PersistEvent,
@@ -1515,13 +1491,8 @@ impl EventStore for PostgresStore {
         else {
             return Ok(());
         };
-        let signed = |json: &str| -> Result<Option<String>> {
-            let mut obj = asaroton_core::canonical::from_str(json)
-                .map_err(|e| Error::Corrupt(format!("event {event_id}: {e}")))?;
-            let before = asaroton_core::canonical::to_string(&obj);
-            add_signature(&mut obj, server, key_id, signature);
-            let after = asaroton_core::canonical::to_string(&obj);
-            Ok((after != before).then_some(after))
+        let signed = |json: &str| {
+            crate::types::with_event_signature(json, event_id, server, key_id, signature)
         };
         let json = signed(row.get::<&str, _>("json"))?;
         let original = row

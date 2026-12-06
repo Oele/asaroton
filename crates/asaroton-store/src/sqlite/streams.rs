@@ -3,7 +3,7 @@
 //! survive removal of their last row and are rolled back with failed writes.
 
 use super::SqliteStore;
-use crate::{Result, StreamPositions, SyncStream};
+use crate::{Result, StreamOrdering, StreamPositions, SyncStream};
 use sqlx::{Row, SqliteConnection};
 
 /// Called on the writer's transaction. Historical events allocate negative
@@ -33,6 +33,33 @@ pub(super) async fn advance(tx: &mut SqliteConnection, stream: SyncStream) -> Re
 }
 
 impl SqliteStore {
+    /// Last event position delivered to an application service.
+    pub async fn appservice_position(&self, appservice_id: &str) -> Result<StreamOrdering> {
+        Ok(sqlx::query_scalar(
+            "SELECT stream_ordering FROM appservice_positions WHERE appservice_id = ?",
+        )
+        .bind(appservice_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .unwrap_or(0))
+    }
+
+    pub async fn set_appservice_position(
+        &self,
+        appservice_id: &str,
+        position: StreamOrdering,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO appservice_positions (appservice_id, stream_ordering) VALUES (?, ?)
+             ON CONFLICT (appservice_id) DO UPDATE SET stream_ordering = excluded.stream_ordering",
+        )
+        .bind(appservice_id)
+        .bind(position)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// One read snapshot for the complete incremental sync cursor. A missing
     /// counter makes the query fail instead of silently resetting a client's position.
     pub async fn stream_positions(&self) -> Result<StreamPositions> {

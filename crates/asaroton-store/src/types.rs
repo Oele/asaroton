@@ -340,6 +340,42 @@ impl StoredEvent {
     }
 }
 
+/// Canonical stored JSON after adding a signature, if it was changed. A malformed
+/// signature container is left alone so other servers' data is preserved.
+pub(crate) fn with_event_signature(
+    json: &str,
+    event_id: &ruma::EventId,
+    server: &str,
+    key_id: &str,
+    signature: &str,
+) -> crate::Result<Option<String>> {
+    use asaroton_core::canonical;
+    use ruma::{CanonicalJsonObject, CanonicalJsonValue};
+
+    let mut object = canonical::from_str(json)
+        .map_err(|e| crate::Error::Corrupt(format!("event {event_id}: {e}")))?;
+    let CanonicalJsonValue::Object(servers) = object
+        .entry("signatures".to_owned())
+        .or_insert_with(|| CanonicalJsonValue::Object(CanonicalJsonObject::new()))
+    else {
+        return Ok(None);
+    };
+    let CanonicalJsonValue::Object(keys) = servers
+        .entry(server.to_owned())
+        .or_insert_with(|| CanonicalJsonValue::Object(CanonicalJsonObject::new()))
+    else {
+        return Ok(None);
+    };
+    if matches!(keys.get(key_id), Some(CanonicalJsonValue::String(value)) if value == signature) {
+        return Ok(None);
+    }
+    keys.insert(
+        key_id.to_owned(),
+        CanonicalJsonValue::String(signature.to_owned()),
+    );
+    Ok(Some(canonical::to_string(&object)))
+}
+
 /// A `(type, state_key)` to event ID mapping.
 pub type StateDelta = Vec<((StateEventType, String), OwnedEventId)>;
 
