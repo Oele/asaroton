@@ -72,7 +72,8 @@ class DeployReleaseIsolation(unittest.TestCase):
             scripts.mkdir()
             shutil.copy(DEPLOY_SCRIPT, scripts / "deploy.sh")
             check = scripts / "check.sh"
-            check.write_text('#!/bin/sh\nif [ -n "${CHECK_EDIT:-}" ]; then\n'
+            check.write_text('#!/bin/sh\nset -eu\ncargo check --locked --offline\n'
+                             'if [ -n "${CHECK_EDIT:-}" ]; then\n'
                              '  printf "%s\\n" "$CHECK_EDIT" > src/main.rs\nfi\n')
             check.chmod(0o700)
             (origin / "src").mkdir()
@@ -105,6 +106,7 @@ class DeployReleaseIsolation(unittest.TestCase):
             run([later / "scripts/deploy.sh", "local"], cwd=later, succeeds=False)
             self.assertEqual((later / "src/main.rs").read_text().strip(), env["CHECK_EDIT"])
             self.assertFalse(received.exists())
+            assert_shared_caches_untouched()
 
             assert_shared_caches_untouched()
 
