@@ -90,10 +90,10 @@ installed_image() {
 }
 
 healthy() {
-  # Active and answering, twice in a row, so a process that starts and dies does not pass.
-  local image_cmd=${1:-:} deadline=$(( $(date +%s) + HEALTH_TIMEOUT )) streak=0
+  # Another executable can answer the health URL if the unit points at an old binary.
+  local deadline=$(( $(date +%s) + HEALTH_TIMEOUT )) streak=0
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    if eval "$ACTIVE_CMD" && curl -fsS -m 5 -o /dev/null "$HEALTH_URL" 2>/dev/null && eval "$image_cmd"; then
+    if eval "$ACTIVE_CMD" && curl -fsS -m 5 -o /dev/null "$HEALTH_URL" 2>/dev/null && eval "$IMAGE_CMD"; then
       streak=$((streak + 1))
       [ "$streak" -ge 2 ] && return 0
     else
@@ -168,7 +168,7 @@ verify_installed() {
     say "The unit is running a different executable; restarting the installed binary on $(hostname)"
     restart_installed || die "could not restart the installed binary"
   fi
-  if ! healthy "$IMAGE_CMD"; then
+  if ! healthy; then
     say "FAILED: could not confirm that the installed binary is running and healthy on $(hostname). Recovery files retained."
     return 2
   fi
@@ -176,7 +176,7 @@ verify_installed() {
 
 deploy() {
   local want=$1 got old schema_before schema_version schema_migrations migrations_before embedded started
-  local saved='' candidate='' anchor='' prior_pending='' pending=false older_recovery health_image_cmd=:
+  local saved='' candidate='' anchor='' prior_pending='' pending=false older_recovery
   [[ "$want" =~ ^[0-9a-f]{64}$ ]] || die "the checksum must be 64 hex characters"
   mkdir -p "$INCOMING" && chmod 755 "$INCOMING" || die "cannot use $INCOMING"
   rm -f "$INCOMING"/asaroton.??????
@@ -235,8 +235,7 @@ deploy() {
     die "could not record the candidate and its recovery binary"
   started=$(date +%s)
   swap_in "$tmp" || die "could not install or restart $(short "$got")"
-  if [ "$older_recovery" = true ]; then health_image_cmd=$IMAGE_CMD; fi
-  if healthy "$health_image_cmd"; then
+  if healthy; then
     finish_backup "$got" "$saved"
     read_schema
     say "deployed $(short "$got") on $(hostname): healthy after $(( $(date +%s) - started ))s (previous $(short "$(sha_of "$BIN.previous")"), schema $schema_version)"

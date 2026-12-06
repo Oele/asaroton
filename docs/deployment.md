@@ -61,10 +61,12 @@ installed and retains the replaced binary as `.replaced` if a migration was pend
 either list is unavailable. This includes candidates predating `migration-versions`
 and custom `SCHEMA_CMD` settings that return only a numeric version.
 
-Retrying the installed checksum succeeds only when the receiver verifies that the unit
-is running the installed executable and the client API answers two consecutive health
-checks. The receiver restarts the unit once only if it can identify a different running
-executable. This lets a slow migration finish when its candidate is already running.
+After a deploy or rollback, the receiver verifies two consecutive times that the unit is
+active, its main process runs the installed executable, and the client API answers. If the
+unit starts another binary, check its `ExecStart` against the receiver's `BIN` setting.
+Retrying the installed checksum restarts the unit once only if the receiver identifies a
+different running executable. This lets a slow migration finish when its candidate is
+already running.
 
 If the timeout left the candidate installed, you can retry it or deploy a corrective
 build. While recovery is pending, the receiver keeps the pre-upgrade binary in

@@ -79,6 +79,7 @@ SCHEMA_CMD='schema-read'
 RESTART_CMD='sha256sum "$BIN" >> "$WORK/restarts"'
 RESET_CMD='true'
 ACTIVE_CMD='true'
+IMAGE_CMD='true'
 """)
             env = {"PATH": f"{tools}:{os.defpath}", "ASAROTON_DEPLOY_CONF": str(config),
                    "WORK": work, "HEALTHY": "yes" if healthy else "no"}

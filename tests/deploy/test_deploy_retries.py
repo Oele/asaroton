@@ -92,6 +92,38 @@ IMAGE_CMD="${FIXTURE_IMAGE_CMD:-true}"
         self.deploy("B", healthy=False, expected=2)
         self.assert_state("B", "P", "A", ["B"])
 
+    def test_new_release_needs_two_matching_image_samples(self):
+        self.install("A")
+        self.install("P", ".previous")
+        # HTTP keeps succeeding, but the process identity is confirmed only at the first sample.
+        self.env["FIXTURE_IMAGE_CMD"] = (
+            'echo sample >> "$WORK/image-samples"; [ "$(wc -l < "$WORK/image-samples")" -eq 1 ]'
+        )
+        self.deploy("B", healthy=True, expected=2)
+        self.assert_state("B", "P", "A", ["B"])
+        self.assertGreaterEqual(len((self.root / "image-samples").read_text().splitlines()), 2)
+
+    def test_automatic_rollback_confirms_the_restored_image(self):
+        self.install("A")
+        self.install("P", ".previous")
+        # The installed candidate has the same schema; only the restored executable matches.
+        self.env["FIXTURE_IMAGE_CMD"] = (
+            'image=$("$BIN" --version); echo "$image" >> "$WORK/image-samples"; [ "$image" = "asaroton A" ]'
+        )
+        self.deploy("R", healthy=True, expected=1)
+        self.assert_state("A", "P", None, ["R", "A"])
+        samples = (self.root / "image-samples").read_text().splitlines()
+        self.assertIn("asaroton R", samples)
+        self.assertEqual(samples[-2:], ["asaroton A", "asaroton A"])
+
+    def test_manual_rollback_rejects_an_answering_different_image(self):
+        self.start_failed_upgrade()
+        env = {**self.env, "HEALTHY": "yes", "FIXTURE_IMAGE_CMD": "test-image", "IMAGE_AFTER_RESTART": "2"}
+        result = subprocess.run(["bash", HELPER, "rollback"], env=env,
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assert_state("P", "B", "A", ["B", "P"])
+
     def test_identical_retries_follow_health_and_preserve_backups(self):
         self.start_failed_upgrade()
         self.deploy("B", healthy=False, expected=2)
