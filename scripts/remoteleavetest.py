@@ -8,7 +8,7 @@ Events that keep arriving for such a room are refused without a warning for each
 
 The lab: a mock server hosts rooms the homeserver has never heard of. In the first it lists
 the homeserver's user as a member; in the second it does not; a third it no longer has, and a
-fourth bans the homeserver. A second mock has no such rooms, and a third server is not there.
+fourth bans the homeserver. Other mocks have no such rooms.
 
 Needs what scripts/fedlab.py needs. Takes a few seconds.
 
@@ -29,6 +29,7 @@ def run(hs, peers):
     gone_room, banning_room = f"!gone:{mock.name}", f"!banning:{mock.name}"
     unq = urllib.parse.unquote
     templates, leaves = [], []
+    member_attempts = []
 
     def make_leave(handler, m):
         room, user = unq(m.group(1)), unq(m.group(2))
@@ -39,6 +40,7 @@ def run(hs, peers):
             return handler.answer(403, {"errcode": "M_FORBIDDEN", "error": "Server is banned from room"})
         if room != member_room:
             return handler.answer(403, {"errcode": "M_FORBIDDEN", "error": "User is not in the room"})
+        member_attempts.append("resident")
         handler.answer(200, {"room_version": "11", "event": {
             "type": "m.room.member", "room_id": room, "sender": user, "state_key": user, "content": {"membership": "leave"},
             "auth_events": ["$" + "a" * 43, "$" + "b" * 43], "prev_events": ["$" + "c" * 43], "depth": 12,
@@ -48,8 +50,16 @@ def run(hs, peers):
         leaves.append((unq(m.group(1)), unq(m.group(2)), body))
         handler.answer(200, {})
 
-    mock.routes.append((re.compile(r"/_matrix/federation/v1/make_leave/([^/]+)/([^/?]+)"), make_leave))
+    make_leave_path = re.compile(r"/_matrix/federation/v1/make_leave/([^/]+)/([^/?]+)")
+    mock.routes.append((make_leave_path, make_leave))
     mock.put_routes.append((re.compile(r"/_matrix/federation/v2/send_leave/([^/]+)/([^/?]+)"), send_leave))
+
+    for label in ("first", "second"):
+        def unknown_room(handler, match, name=label):
+            member_attempts.append(name)
+            handler.answer(404, {"errcode": "M_NOT_FOUND", "error": "Unknown room"})
+
+        peers[label].routes.append((make_leave_path, unknown_room))
 
     # A big room that both mocks are in. Each takes a while over a leave, and notes how many it
     # was working on at a time.
@@ -105,8 +115,11 @@ def run(hs, peers):
     check(not leaves and not templates, "and none of that reached the other server")
 
     print("-- the leave")
-    st, r = post({**request, **signed(member_room, spam)})
+    via = [peers[label].name for label in ("first", "second", "first", "mock")]
+    st, r = post({**request, "via": via, **signed(member_room, spam)})
     check(st == 200, f"an operator with the shared secret gets the leave done ({st} {r})")
+    check(member_attempts == ["first", "second", "resident"],
+          f"make_leave tries each server once in its supplied order ({member_attempts})")
     check(len(leaves) == 1 and leaves[0][0] == member_room, f"the mock received one leave ({len(leaves)})")
     if leaves:
         _, event_id, event = leaves[0]
@@ -250,4 +263,4 @@ def run(hs, peers):
 if __name__ == "__main__":
     # The server that is not there is on 127.0.0.1 and not a lab peer: exempted, so that it is
     # tried (and found absent) rather than refused as an internal address (tracker #144).
-    run_lab(["mock", "silent"], run, federation_extra='allowed_internal_ranges = ["127.0.0.0/8"]\n')
+    run_lab(["mock", "silent", "first", "second"], run, federation_extra='allowed_internal_ranges = ["127.0.0.0/8"]\n')

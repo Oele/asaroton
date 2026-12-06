@@ -34,6 +34,17 @@ enum JoinAdmission {
     NotInvited,
 }
 
+/// Remote candidates in the order they were first suggested.
+fn remote_via_servers<'a>(
+    via: &'a [OwnedServerName],
+    local: &'a ServerName,
+) -> impl Iterator<Item = &'a ServerName> {
+    let mut seen = HashSet::new();
+    via.iter()
+        .map(AsRef::as_ref)
+        .filter(move |server| *server != local && seen.insert(*server))
+}
+
 impl Federation {
     // ------------------------------------------------------------------ outbound join
 
@@ -71,12 +82,8 @@ impl Federation {
         reason: Option<&str>,
     ) -> Result<()> {
         let services = &self.services;
-        let mut seen = HashSet::new();
-        let mut candidates: Vec<&ServerName> = via
-            .iter()
-            .map(AsRef::as_ref)
-            .filter(|server| *server != services.config.server_name && seen.insert(*server))
-            .collect();
+        let mut candidates: Vec<_> =
+            remote_via_servers(via, &services.config.server_name).collect();
         if candidates.is_empty()
             && let Some(server) = room_id.server_name()
             && server != services.config.server_name
@@ -657,7 +664,7 @@ impl Federation {
     ) -> Result<()> {
         let services = &self.services;
         let mut last_err = Error::Rejected("leave failed".into());
-        for server in via.iter().filter(|s| **s != services.config.server_name) {
+        for server in remote_via_servers(via, &services.config.server_name) {
             let ml = prepare_leave_event::v1::Request::new(room_id.to_owned(), user_id.to_owned());
             let ml_resp = match self.client.send(server, ml).await {
                 Ok(r) => r,
@@ -760,7 +767,7 @@ impl Federation {
         use ruma::api::federation::membership::{create_knock_event, prepare_knock_event};
         let services = &self.services;
         let mut last_err = Error::Rejected("knock failed".into());
-        for server in via.iter().filter(|s| **s != services.config.server_name) {
+        for server in remote_via_servers(via, &services.config.server_name) {
             let mut mk =
                 prepare_knock_event::v1::Request::new(room_id.to_owned(), user_id.to_owned());
             mk.ver = asaroton_core::SUPPORTED_ROOM_VERSIONS.to_vec();

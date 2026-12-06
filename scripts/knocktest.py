@@ -5,19 +5,21 @@ name, and the end of the knock (let in, refused, withdrawn) reaching the knocker
 The lab: Roos runs a room with join rule `knock`, "Glaze course"; Siem and Tijn knock. Roos lets
 Siem in and refuses Tijn; Tijn knocks again and withdraws. The knockers' sliding sync is what
 matrix-rust-sdk asks for: a list over all rooms, with their own membership and the room name.
+Vera knocks from another server and lists a nonresident server twice before Roos's server.
 
 Needs what scripts/fedlab.py needs. Takes a few seconds.
 
 Usage: scripts/knocktest.py [--keep]
 """
+import re
 import urllib.parse
 
-from fedlab import check, run_lab
+from fedlab import Peer, check, run_pair
 
 SLIDING = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"
 
 
-def run(hs, peers):
+def run(knocking, hs, nonresident):
     q = urllib.parse.quote
     roos, r_token = hs.register("roos")
     siem, s_token = hs.register("siem")
@@ -100,6 +102,24 @@ def run(hs, peers):
     check(own_membership(room, lotte) == "invite" and (room or {}).get("name") == "Glaze course",
           f"an invited room is named as well ({(room or {}).get('name')})")
 
+    vera, v_token = knocking.register("vera")
+    requested = []
+
+    def unknown_room(handler, match):
+        requested.append(urllib.parse.unquote(match[1]))
+        handler.answer(404, {"errcode": "M_NOT_FOUND", "error": "Unknown room"})
+
+    nonresident.routes.append((re.compile(r"/_matrix/federation/v1/make_knock/([^/]+)/"), unknown_room))
+    via = urllib.parse.urlencode([("via", nonresident.name), ("via", nonresident.name), ("via", hs.name)])
+    reason = "I'd like to join the next course"
+    st, r = knocking.req("POST", f"/_matrix/client/v3/knock/{q(room_id)}?{via}", {"reason": reason}, v_token)
+    assert st == 200 and r["room_id"] == room_id, (st, r)
+    check(requested == [room_id], f"the repeated via server receives one make_knock ({len(requested)} received)")
+    st, content = hs.req("GET", f"/_matrix/client/v3/rooms/{q(room_id)}/state/m.room.member/{q(vera)}", None, r_token)
+    check(st == 200 and content.get("membership") == "knock" and content.get("reason") == reason,
+          f"Roos sees Vera's federated knock and its reason ({st}, {content})")
+
 
 if __name__ == "__main__":
-    run_lab(["mock"], run)
+    nonresident = Peer("nonresident")
+    run_pair(lambda hs1, hs2: run(hs1, hs2, nonresident), hs1_peers=[nonresident])
