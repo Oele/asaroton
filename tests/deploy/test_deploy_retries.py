@@ -78,6 +78,10 @@ fixture_start() {
 RESET_CMD=true
 ACTIVE_CMD='[ -f "$BIN" ] && [ ! -e "$WORK/stopped" ]'
 IMAGE_CMD="${FIXTURE_IMAGE_CMD:-true}"
+systemctl() {
+    [[ $* = 'show -p ActiveState --value asaroton' ]] || return 1
+    if eval "$ACTIVE_CMD"; then echo active; else echo inactive; fi
+}
 """)
         self.env = {"PATH": f"{tools}:{os.defpath}", "WORK": work.name,
                     "ASAROTON_DEPLOY_CONF": str(config)}
