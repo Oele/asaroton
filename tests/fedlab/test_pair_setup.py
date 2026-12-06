@@ -50,6 +50,21 @@ class PairSetup(unittest.TestCase):
         self.drop.assert_called_once_with("pair_hs1")
         self.assertEqual(list(self.work.iterdir()), [])
 
+    def test_sqlite_primary_owns_its_file_and_only_creates_the_postgres_peer(self):
+        def verify(first, peer):
+            self.assertEqual(first.sqlite_file.parent, Path(first.work))
+            self.assertEqual(first.sqlite_file.stat().st_mode & 0o777, 0o600)
+            self.assertIsNone(peer.sqlite_file)
+            self.assertEqual(first.peers, [peer])
+            self.assertEqual(peer.peers, [first])
+
+        with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as exit_status:
+            fedlab.run_pair(verify, sqlite_primary=True)
+        self.assertEqual(exit_status.exception.code, 0)
+        self.create.assert_called_once_with("CREATE DATABASE pair_hs2")
+        self.drop.assert_called_once_with("pair_hs2")
+        self.assertEqual(list(self.work.iterdir()), [])
+
     def test_keep_reports_only_owned_resources(self):
         with patch.object(fedlab, "KEEP", True):
             output = self.fail_create(2)

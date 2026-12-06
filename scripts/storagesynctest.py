@@ -3,12 +3,18 @@
 
 Run `python3 scripts/storagesynctest.py` with the disposable PostgreSQL pair from fedlab.
 It restores the primary's offline dump into a fresh database and resumes the original clients.
+Use --backend sqlite with a SQLite-capable server build to test a file-backed primary against
+the same PostgreSQL peer.
 Other storage fixtures can call run() with their own pair and an optional restore callback.
 The callback runs while the first homeserver is stopped and must restore its last backup
 to a fresh database before that server starts again. No assertions read the database.
 """
+import argparse
 import json
+import os
+import shutil
 import subprocess
+import sys
 import time
 import urllib.parse
 from collections import Counter
@@ -167,5 +173,26 @@ def run_postgres():
         fedlab.run_pair(lambda server, peer: run(server, peer, restore=restore))
 
 
+def restore_sqlite(server):
+    work = Path(server.work)
+    archive = work / "before-restart.sqlite"
+    restored = work / "restored.sqlite"
+    subprocess.run([sys.executable, "-I", Path(__file__).with_name("sqlite-backup.py"),
+                    server.sqlite_file, archive], check=True)
+    with archive.open("rb") as source, os.fdopen(
+            os.open(restored, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as target:
+        shutil.copyfileobj(source, target)
+    server.sqlite_file = restored
+    print(f"Restored a {archive.stat().st_size}-byte snapshot into a fresh SQLite file.")
+
+
 if __name__ == "__main__":
-    run_postgres()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--backend", choices=("postgres", "sqlite"), default="postgres",
+                        help="primary storage backend (the peer always uses PostgreSQL)")
+    parser.add_argument("--keep", action="store_true", help="keep disposable lab data for inspection")
+    if parser.parse_args().backend == "sqlite":
+        fedlab.run_pair(lambda server, peer: run(server, peer, restore=restore_sqlite),
+                        sqlite_primary=True)
+    else:
+        run_postgres()

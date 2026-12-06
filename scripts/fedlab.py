@@ -11,6 +11,7 @@ import base64, collections, hashlib, json, os, random, re, shutil, socket, ssl, 
 import threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 from nacl.signing import SigningKey
 
@@ -380,6 +381,7 @@ class Homeserver:
         self.fed = f"http://127.0.0.1:{self.fed_port}"
         self.name = server_name or f"127.0.0.1:{self.fed_port}"
         self.database = database
+        self.sqlite_file = None
         self.extra_config = extra_config
         self.peers = peers
         self.log = os.path.join(work, "server.log")
@@ -390,11 +392,13 @@ class Homeserver:
         if federation_extra is None:
             federation_extra = self.federation_extra
         names = ", ".join(f'"{p.name}"' for p in self.peers)
+        url = (f"sqlite://{urllib.parse.quote(str(self.sqlite_file))}?mode=rw"
+               if self.sqlite_file is not None else database_url(self.database))
         config = os.path.join(self.work, "asaroton.toml")
         with open(config, "w") as f:
             f.write(
                 f"""server_name = "{self.name}"
-database_url = {json.dumps(database_url(self.database))}
+database_url = {json.dumps(url)}
 data_dir = "{self.work}/data"
 [listeners.client]
 bind = "127.0.0.1:{self.client_port}"
@@ -616,11 +620,12 @@ def serve_url():
     return hs.url
 
 
-def run_pair(scenario, hs1_config="", hs2_config="", *, hs1_peers=()):
+def run_pair(scenario, hs1_config="", hs2_config="", *, hs1_peers=(), sqlite_primary=False):
     """Start two homeservers that federate with each other over plain HTTP, each with its own
     database, run `scenario(hs1, hs2)`, clean up and exit with the result. Their server names
     are `127.0.0.1:<federation port>`; `hsN_config` is appended to that server's
-    configuration. HS1 may also federate with the mock servers in `hs1_peers`."""
+    configuration. HS1 may also federate with the mock servers in `hs1_peers`.
+    With sqlite_primary, HS1 uses a private SQLite file and HS2 stays on PostgreSQL."""
     if not os.path.exists(BINARY):
         raise SystemExit(f"{BINARY} missing: run cargo build first")
     works = []
@@ -632,8 +637,12 @@ def run_pair(scenario, hs1_config="", hs2_config="", *, hs1_peers=()):
             works.append(work)
             hs = Homeserver(work, [], server_name=None, database=f"{DATABASE}_hs{n}", extra_config=config)
             servers.append(hs)
-            psql(f"CREATE DATABASE {hs.database}")
-            created_databases.append(hs.database)
+            if n == 1 and sqlite_primary:
+                hs.sqlite_file = Path(work) / "homeserver.sqlite"
+                hs.sqlite_file.touch(mode=0o600, exist_ok=False)
+            else:
+                psql(f"CREATE DATABASE {hs.database}")
+                created_databases.append(hs.database)
         hs1, hs2 = servers
         hs1.peers = [hs2, *hs1_peers]
         hs2.peers = [hs1]

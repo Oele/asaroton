@@ -66,6 +66,7 @@ starts a temporary server and exercises room creation.
 | `scripts/backfillordertest.py` | One server in a room cannot end everyone's history: with a mock that has the most members and answers every /backfill with a fresh event of its own, a user on another asaroton still pages back through all of the room's history |
 | `scripts/fedpresencetest.py` | Presence fan-out over federation stays bounded (two throwaway servers, fedlab's `run_pair`) |
 | `python3 scripts/storagesynctest.py` | Two clients sync local and federated messages across two rooms. After an offline PostgreSQL dump is restored into a fresh database, both clients resume from their old cursors and verify every acknowledged event exactly once. Uses fedlab, `pg_dump`, `createdb` and `pg_restore`. |
+| `python3 scripts/storagesynctest.py --backend sqlite` | SQLite pilot acceptance test for a server build that supports serving SQLite. Runs the same workload with a SQLite primary and a PostgreSQL peer, stops the primary, takes a verified snapshot and restarts it against a fresh copy. The pilot currently supports migration and storage-level tests. HTTP acceptance is pending. |
 | `scripts/ssinvitetest.py [URL]` | A pending invite does not stop sliding sync from long-polling |
 | `scripts/syncaccesstest.py [URL]` | Sync shows a user only what they may read: knocks, bans, declined invites, history visibility |
 | `scripts/syncwaketest.py [URL]` | A waiting sync wakes for an invitation or a room created on another device |
