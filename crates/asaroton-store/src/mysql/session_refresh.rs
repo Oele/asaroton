@@ -59,6 +59,40 @@ impl MySqlStore {
         new_refresh: &str,
         access_lifetime_ms: i64,
     ) -> Result<RefreshRotation> {
+        self.rotate_device_tokens(source, new_access, new_refresh, access_lifetime_ms, None)
+            .await
+    }
+
+    pub async fn rotate_admin_refresh_token(
+        &self,
+        source: &str,
+        client_id: &str,
+        new_access: &str,
+        new_refresh: &str,
+        access_lifetime_ms: i64,
+        trusted_clients: &[String],
+    ) -> Result<RefreshRotation> {
+        if !super::sessions::trusted_client(client_id, trusted_clients) {
+            return Ok(RefreshRotation::Unknown);
+        }
+        self.rotate_device_tokens(
+            source,
+            new_access,
+            new_refresh,
+            access_lifetime_ms,
+            Some(client_id),
+        )
+        .await
+    }
+
+    async fn rotate_device_tokens(
+        &self,
+        source: &str,
+        new_access: &str,
+        new_refresh: &str,
+        access_lifetime_ms: i64,
+        admin_client: Option<&str>,
+    ) -> Result<RefreshRotation> {
         let Some((mut tx, owner, user, deactivated)) = self.lock_refresh_account(source).await?
         else {
             return Ok(RefreshRotation::Unknown);
@@ -70,11 +104,20 @@ impl MySqlStore {
              FROM refresh_tokens c LEFT JOIN refresh_tokens p
                  ON p.token_hash = UNHEX(SHA2(c.next_token, 256)) AND p.token = c.next_token
                  AND p.token <> c.token AND {SAME_SESSION}
-             WHERE c.token_hash = UNHEX(SHA2(?, 256)) AND c.token = ? AND c.user_pk = ?"
+             WHERE c.token_hash = UNHEX(SHA2(?, 256)) AND c.token = ? AND c.user_pk = ?
+               AND (? IS NULL OR (CAST(c.oauth_client_id AS BINARY)=? AND NOT c.legacy_oauth
+                    AND (c.next_token IS NULL OR p.token IS NOT NULL)
+                    AND (p.expires_ts IS NULL OR p.expires_ts > ?)
+                    AND EXISTS (SELECT 1 FROM users u JOIN devices d ON d.user_pk=u.id
+                           WHERE u.id=c.user_pk AND d.device_hash=c.device_hash AND d.device_id=c.device_id
+                           AND u.is_admin AND NOT u.is_deactivated AND NOT u.is_locked AND NOT u.is_suspended)))"
         )))
         .bind(source.as_bytes())
         .bind(source.as_bytes())
         .bind(owner)
+        .bind(admin_client.map(str::as_bytes))
+        .bind(admin_client.map(str::as_bytes))
+        .bind(now_ts())
         .fetch_optional(&mut *tx)
         .await?;
         let Some(row) = row else {
@@ -84,6 +127,7 @@ impl MySqlStore {
             .oauth_scope
             .as_deref()
             .is_some_and(has_oauth_admin_scope)
+            != admin_client.is_some()
         {
             return Ok(RefreshRotation::Unknown);
         }

@@ -448,6 +448,15 @@ pub async fn registration_token(config: Config, valid_for_seconds: i64) -> anyho
     let lifetime_ms = valid_for_seconds
         .checked_mul(1000)
         .context("--valid-for-seconds is too large to express in milliseconds")?;
+    #[cfg(feature = "mysql-pilot")]
+    if config.database_url.starts_with("mysql:") {
+        let store = asaroton_store::mysql::MySqlStore::connect(&config.database_url, 1)
+            .await
+            .context("opening MySQL and applying migrations")?;
+        let result = issue_registration_token(&store, lifetime_ms).await;
+        store.close().await;
+        return result;
+    }
     #[cfg(feature = "sqlite-pilot")]
     if config.database_url.starts_with("sqlite:") {
         let store = asaroton_store::sqlite::SqliteStore::connect(&config.database_url)

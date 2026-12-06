@@ -10,13 +10,21 @@ use crate::{Error, NewUser, Result, User, now_ts};
 #[cfg(test)]
 mod tests;
 
-const READ_USER: &str =
-    "SELECT CONVERT(user_id USING utf8mb4) AS user_id, display_name, avatar_url,
-            is_admin, is_guest, is_deactivated, is_locked, is_suspended,
-            appservice_id, created_ts, profile_fields
-     FROM users WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=?";
+pub(super) const USER_COLUMNS: &str =
+    "CONVERT(user_id USING utf8mb4) AS user_id, display_name, avatar_url,
+     is_admin, is_guest, is_deactivated, is_locked, is_suspended,
+     appservice_id, created_ts, profile_fields";
 
-async fn insert_user(tx: &mut Transaction<'_, MySql>, user: NewUser) -> Result<User> {
+fn read_user_sql() -> sqlx::AssertSqlSafe<String> {
+    sqlx::AssertSqlSafe(format!(
+        "SELECT {USER_COLUMNS} FROM users WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=?"
+    ))
+}
+
+pub(super) async fn insert_user_with_pk(
+    tx: &mut Transaction<'_, MySql>,
+    user: NewUser,
+) -> Result<(i64, User)> {
     let identity = user.user_id.as_str().as_bytes();
     let result = sqlx::query(
         "INSERT INTO users (user_id,password_hash,display_name,is_admin,is_guest,appservice_id,created_ts)
@@ -31,32 +39,43 @@ async fn insert_user(tx: &mut Transaction<'_, MySql>, user: NewUser) -> Result<U
     .bind(now_ts())
     .execute(&mut **tx)
     .await;
-    if let Err(error) = result {
-        if error
-            .as_database_error()
-            .is_some_and(sqlx::error::DatabaseError::is_unique_violation)
-        {
-            let exact: Option<bool> = sqlx::query_scalar(
-                "SELECT user_id=? FROM users WHERE user_hash=UNHEX(SHA2(?,256)) FOR SHARE",
-            )
-            .bind(identity)
-            .bind(identity)
-            .fetch_optional(&mut **tx)
-            .await?;
-            match exact {
-                Some(true) => return Err(Error::AlreadyExists("user")),
-                Some(false) => return Err(Error::Refused("user identity digest collision".into())),
-                None => (),
+    let inserted = match result {
+        Ok(result) => result.last_insert_id(),
+        Err(error) => {
+            if error
+                .as_database_error()
+                .is_some_and(sqlx::error::DatabaseError::is_unique_violation)
+            {
+                let exact: Option<bool> = sqlx::query_scalar(
+                    "SELECT user_id=? FROM users WHERE user_hash=UNHEX(SHA2(?,256)) FOR SHARE",
+                )
+                .bind(identity)
+                .bind(identity)
+                .fetch_optional(&mut **tx)
+                .await?;
+                match exact {
+                    Some(true) => return Err(Error::AlreadyExists("user")),
+                    Some(false) => {
+                        return Err(Error::Refused("user identity digest collision".into()));
+                    }
+                    None => (),
+                }
             }
+            return Err(error.into());
         }
-        return Err(error.into());
-    }
-    sqlx::query_as::<_, UserRow>(READ_USER)
+    };
+    let pk = i64::try_from(inserted)
+        .map_err(|_| Error::Corrupt("user primary key out of range".into()))?;
+    let row = sqlx::query_as::<_, UserRow>(read_user_sql())
         .bind(identity)
         .bind(identity)
         .fetch_one(&mut **tx)
-        .await?
-        .try_into()
+        .await?;
+    Ok((pk, row.try_into()?))
+}
+
+async fn insert_user(tx: &mut Transaction<'_, MySql>, user: NewUser) -> Result<User> {
+    Ok(insert_user_with_pk(tx, user).await?.1)
 }
 
 /// Serialize changes to an account's devices and tokens, including revocation
@@ -127,7 +146,7 @@ impl MySqlStore {
     /// Return the account and its profile for this exact Matrix ID.
     pub async fn get_user(&self, user: &UserId) -> Result<Option<User>> {
         let identity = user.as_str().as_bytes();
-        sqlx::query_as::<_, UserRow>(READ_USER)
+        sqlx::query_as::<_, UserRow>(read_user_sql())
             .bind(identity)
             .bind(identity)
             .fetch_optional(&self.pool)

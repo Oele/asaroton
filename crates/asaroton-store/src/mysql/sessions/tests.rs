@@ -223,3 +223,34 @@ async fn classic_sessions_are_atomic_and_survive_reopen() {
     assert!(a.get_device(user, device).await.unwrap().is_some());
     a.close().await;
 }
+
+mod oauth;
+
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_oauth_sessions_test"]
+async fn oauth_sessions_survive_reopen() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    let mut conn = MySqlConnection::connect(&url).await.unwrap();
+    let (name, tables): (String,i64) = sqlx::query_as(
+        "SELECT DATABASE(), (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE())"
+    ).fetch_one(&mut conn).await.unwrap();
+    let reader = match std::env::var("ASAROTON_MYSQL_VERIFY_RESTORED_OAUTH_SESSIONS").as_deref() {
+        Ok("1") => {
+            assert_eq!(name, "asaroton_oauth_sessions_restored_test");
+            crate::mysql::tests::read_only_store(&url).await
+        }
+        Err(std::env::VarError::NotPresent) => {
+            assert_eq!((name.as_str(), tables), ("asaroton_oauth_sessions_test", 0));
+            let store = MySqlStore::connect(&url, 3).await.unwrap();
+            oauth::issue(&store).await;
+            oauth::email_session(&store).await;
+            oauth::rotate(&store, &mut conn).await;
+            store.close().await;
+            MySqlStore::connect(&url, 1).await.unwrap()
+        }
+        _ => panic!("unexpected ASAROTON_MYSQL_VERIFY_RESTORED_OAUTH_SESSIONS value"),
+    };
+    conn.close().await.unwrap();
+    oauth::verify(&reader).await;
+    reader.close().await;
+}

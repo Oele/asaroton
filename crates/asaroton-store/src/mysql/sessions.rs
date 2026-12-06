@@ -1,4 +1,4 @@
-//! Classic device sessions and the credentials issued with them.
+//! Device sessions and the credentials issued with them.
 
 use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
 use sqlx::{MySql, Row, Transaction};
@@ -12,6 +12,10 @@ use crate::{
     account_rows::{DeviceRow, TokenRow},
     now_ts,
 };
+
+mod devices;
+mod oauth;
+pub(super) use oauth::trusted_client;
 
 const DEVICE_SELECT: &str =
     "SELECT CONVERT(u.user_id USING utf8mb4) AS user_id, CONVERT(d.device_id USING utf8mb4) AS device_id,
@@ -30,89 +34,91 @@ const ACCESS_SELECT: &str =
 impl MySqlStore {
     /// Issue classic credentials and create or update the device in the same transaction.
     pub async fn create_device_session(&self, session: NewDeviceSession<'_>) -> Result<()> {
-        self.issue_session(session, None).await
+        self.issue_session(session, None, None, None)
+            .await
+            .map(|_| ())
     }
 
-    /// Issue the session only if the password checked outside the transaction is still current.
     pub async fn create_device_session_for_password(
         &self,
         session: NewDeviceSession<'_>,
         credential_version: i64,
     ) -> Result<()> {
-        self.issue_session(session, Some(credential_version)).await
+        self.issue_session(session, Some(credential_version), None, None)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn create_device_session_for_email(
+        &self,
+        session: NewDeviceSession<'_>,
+        address: &str,
+        credential_version: i64,
+    ) -> Result<()> {
+        self.issue_session(session, Some(credential_version), Some(address), None)
+            .await
+            .map(|_| ())
     }
 
     async fn issue_session(
         &self,
         session: NewDeviceSession<'_>,
         version: Option<i64>,
-    ) -> Result<()> {
+        address: Option<&str>,
+        grant: Option<(&str, &str)>,
+    ) -> Result<Vec<String>> {
         let mut tx = self.pool.begin().await?;
-        let user = lock_login_account(&mut tx, session.user_id, version).await?;
-        let device = session.device_id.as_str().as_bytes();
-        let now = now_ts();
-        // The account row serializes all sessions for this device. A normal login
-        // keeps earlier credentials, creation time, last-seen data and any grant.
-        let existing: Option<(i64, bool)> = sqlx::query_as(
-            "SELECT id, device_id = ? FROM devices
-             WHERE user_pk = ? AND device_hash = UNHEX(SHA2(?, 256)) FOR UPDATE",
-        )
-        .bind(device)
-        .bind(user)
-        .bind(device)
-        .fetch_optional(&mut *tx)
-        .await?;
-        match existing {
-            Some((_, false)) => return Err(Error::Refused("device ID digest collision".into())),
-            Some((id, true)) => {
-                if let Some(name) = session.display_name {
-                    sqlx::query("UPDATE devices SET display_name = ? WHERE id = ?")
-                        .bind(name)
-                        .bind(id)
-                        .execute(&mut *tx)
-                        .await?;
-                }
-            }
-            None => {
-                sqlx::query(
-                    "INSERT INTO devices (user_pk, device_id, display_name, created_ts)
-                     VALUES (?, ?, ?, ?)",
-                )
-                .bind(user)
-                .bind(device)
-                .bind(session.display_name)
-                .bind(now)
-                .execute(&mut *tx)
-                .await?;
-            }
+        let owner = if let Some((_, scope)) = grant {
+            oauth::lock_account(&mut tx, session.user_id, version, scope).await?
+        } else {
+            lock_login_account(&mut tx, session.user_id, version).await?
+        };
+        if let Some(address) = address {
+            super::registration::check_email_binding(&mut tx, owner, address).await?;
         }
+        let device = session.device_id.as_str().as_bytes();
+        let revoked = if grant.is_some() {
+            let tokens = sqlx::query_scalar(
+                "SELECT CONVERT(token USING utf8mb4) FROM access_tokens
+                 WHERE user_pk=? AND device_hash=UNHEX(SHA2(?,256)) AND device_id=? FOR UPDATE",
+            )
+            .bind(owner)
+            .bind(device)
+            .bind(device)
+            .fetch_all(&mut *tx)
+            .await?;
+            revoke_device_tokens(&mut tx, owner, session.device_id).await?;
+            tokens
+        } else {
+            Vec::new()
+        };
+
+        let now = now_ts();
+        devices::upsert(
+            &mut tx,
+            owner,
+            session.device_id,
+            session.display_name,
+            grant,
+            now,
+        )
+        .await?;
+        let (client, scope) = grant.unzip();
         if let Some(refresh) = session.refresh_token {
             sqlx::query(
-                "INSERT INTO refresh_tokens (token, user_pk, device_id, created_ts)
-                 VALUES (?, ?, ?, ?)",
-            )
-            .bind(refresh.as_bytes())
-            .bind(user)
-            .bind(device)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
+                "INSERT INTO refresh_tokens (token,user_pk,device_id,created_ts,oauth_client_id,oauth_scope)
+                 VALUES (?,?,?,?,?,?)",
+            ).bind(refresh.as_bytes()).bind(owner).bind(device).bind(now).bind(client).bind(scope)
+             .execute(&mut *tx).await?;
         }
-        // A duplicate bearer or refresh token aborts the entire login.
         sqlx::query(
-            "INSERT INTO access_tokens (token, user_pk, device_id, created_ts, expires_ts, refresh_token)
-             VALUES (?, ?, ?, ?, ?, ?)",
-        )
-            .bind(session.access_token.as_bytes())
-        .bind(user)
-        .bind(device)
-        .bind(now)
-            .bind(session.access_expires_ts)
-        .bind(session.refresh_token.map(str::as_bytes))
-            .execute(&mut *tx)
-        .await?;
+            "INSERT INTO access_tokens (token,user_pk,device_id,created_ts,expires_ts,refresh_token,oauth_client_id,oauth_scope)
+             VALUES (?,?,?,?,?,?,?,?)",
+        ).bind(session.access_token.as_bytes()).bind(owner).bind(device).bind(now)
+         .bind(session.access_expires_ts).bind(session.refresh_token.map(str::as_bytes)).bind(client).bind(scope)
+         .execute(&mut *tx).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(revoked)
     }
 
     pub async fn get_device(&self, user: &UserId, device: &DeviceId) -> Result<Option<Device>> {

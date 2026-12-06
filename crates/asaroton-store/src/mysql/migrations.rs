@@ -50,6 +50,14 @@ const TABLE_VERSIONS: &[(&str, i64)] = &[
     ("appservice_positions", 15),
     ("event_search", 16),
     ("event_search_terms", 16),
+    ("registration_invitations", 17),
+    ("registration_terms_acceptances", 17),
+    ("user_threepids", 17),
+    ("threepid_sessions", 17),
+    ("registration_email_signups", 17),
+    ("profile_updates", 18),
+    ("erased_users", 18),
+    ("to_device_messages", 18),
 ];
 
 pub(super) const CREATE_HISTORY: &str = "CREATE TABLE IF NOT EXISTS asaroton_mysql_migrations (

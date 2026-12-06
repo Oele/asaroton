@@ -25,6 +25,7 @@ mod memberships;
 mod migrations;
 mod one_time_keys;
 mod receipts;
+mod registration;
 mod relations;
 mod room_directory;
 mod room_purge;
@@ -44,6 +45,8 @@ mod tests;
 #[cfg(test)]
 mod timeline_tests;
 mod transactions;
+mod user_lifecycle;
+mod users;
 
 pub use migrations::MIGRATOR;
 
