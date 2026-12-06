@@ -1,5 +1,5 @@
-# What scripts/check.sh does, on every push to main and every pull request: formatting,
-# clippy with warnings as errors, and all unit and store tests against a PostgreSQL.
+# Check deploy backups with a private PostgreSQL cluster, then run scripts/check.sh
+# for formatting, clippy with warnings as errors, and all unit and store tests.
 #
 # The end-to-end tests (scripts/README.md) and the Complement suite are not run here: they
 # take a built server and, for Complement, Docker images and a quarter of an hour.
@@ -42,6 +42,8 @@ jobs:
       CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@v7
+      - name: Verify pre-upgrade PostgreSQL backups
+        run: python3 -I tests/deploy/test_upgrade_dump_postgres.py -v
       # A fixed version, the one the tree is known to pass with: each new clippy brings
       # lints that would otherwise fail a pull request for code it did not touch. Raise it
       # together with whatever the new version asks for.
