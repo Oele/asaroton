@@ -28,7 +28,7 @@ async fn insert_user(conn: &mut SqliteConnection, user: NewUser) -> Result<User>
 
 impl SqliteStore {
     pub async fn create_user(&self, user: NewUser) -> Result<User> {
-        let mut conn = self.pool.acquire().await?;
+        let mut conn = self.writer.acquire().await?;
         insert_user(&mut conn, user).await
     }
 
@@ -37,7 +37,7 @@ impl SqliteStore {
         digest: &str,
         lifetime_ms: i64,
     ) -> Result<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let now: i64 =
             sqlx::query_scalar("SELECT CAST(round(unixepoch('subsec') * 1000) AS INTEGER)")
                 .fetch_one(&mut *tx)
@@ -65,7 +65,7 @@ impl SqliteStore {
     }
 
     pub async fn registration_invitation_valid(&self, digest: &str) -> Result<bool> {
-        let mut conn = self.pool.acquire().await?;
+        let mut conn = self.readers.acquire().await?;
         invitation_valid(&mut conn, digest).await
     }
 
@@ -88,7 +88,7 @@ impl SqliteStore {
         if invitation.is_none() && terms.is_none() && email.is_none() {
             return self.create_user(user).await.map(Some);
         }
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         if let Some(digest) = invitation
             && !invitation_valid(&mut tx, digest).await?
         {
@@ -137,7 +137,7 @@ impl SqliteStore {
              AND u.password_hash IS NOT NULL",
         )
         .bind(address)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.readers)
         .await?;
         row.map(|(owner, hash, version)| {
             let user = OwnedUserId::try_from(owner).map_err(|e| Error::Corrupt(e.to_string()))?;

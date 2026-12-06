@@ -18,7 +18,7 @@ impl SqliteStore {
         user: &UserId,
         version: i64,
     ) -> Result<(Transaction<'static, Sqlite>, i64)> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let etag = sqlx::query_scalar(
             "UPDATE key_backup_versions SET etag = etag + 1
              WHERE user_id = ? AND version = ? AND NOT deleted RETURNING etag",
@@ -59,7 +59,7 @@ impl KeyBackupStore for SqliteStore {
              VALUES (?1, (SELECT COALESCE(MAX(version), 0) + 1 FROM key_backup_versions WHERE user_id = ?1), ?2)
              RETURNING version",
         )
-        .bind(user.as_str()).bind(Json(algorithm)).fetch_one(&self.pool).await?;
+        .bind(user.as_str()).bind(Json(algorithm)).fetch_one(&self.writer).await?;
         Ok(number.to_string())
     }
 
@@ -83,7 +83,7 @@ impl KeyBackupStore for SqliteStore {
              FROM key_backup_versions v WHERE v.user_id = ?1 AND NOT v.deleted AND (?2 IS NULL OR v.version = ?2)
              ORDER BY v.version DESC LIMIT 1",
         )
-        .bind(user.as_str()).bind(number).fetch_optional(&self.pool).await?;
+        .bind(user.as_str()).bind(number).fetch_optional(&self.readers).await?;
         Ok(
             row.map(|(number, Json(algorithm), etag, count)| BackupVersion {
                 version: number.to_string(),
@@ -106,7 +106,7 @@ impl KeyBackupStore for SqliteStore {
         let result = sqlx::query(
             "UPDATE key_backup_versions SET algorithm = ? WHERE user_id = ? AND version = ? AND NOT deleted",
         )
-        .bind(Json(algorithm)).bind(user.as_str()).bind(n).execute(&self.pool).await?;
+        .bind(Json(algorithm)).bind(user.as_str()).bind(n).execute(&self.writer).await?;
         Ok(result.rows_affected() != 0)
     }
 
@@ -114,7 +114,7 @@ impl KeyBackupStore for SqliteStore {
         let Some(n) = version_number(version) else {
             return Ok(false);
         };
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let result = sqlx::query(
             "UPDATE key_backup_versions SET deleted = 1 WHERE user_id = ? AND version = ? AND NOT deleted",
         )
@@ -177,7 +177,7 @@ impl KeyBackupStore for SqliteStore {
              ORDER BY room_id, session_id",
         )
         .bind(user.as_str()).bind(n).bind(room.map(RoomId::as_str)).bind(session)
-        .fetch_all(&self.pool).await?;
+        .fetch_all(&self.readers).await?;
         rows.iter()
             .map(|row| {
                 Ok(BackupKey {

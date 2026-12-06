@@ -47,7 +47,7 @@ impl FederationStore for SqliteStore {
         .bind(event_id.as_str())
         .bind(now_ts())
         .bind(Json(destinations))
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -64,7 +64,7 @@ impl FederationStore for SqliteStore {
         .bind(replacement_key(edu))
         .bind(now_ts())
         .bind(Json(destinations))
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -96,7 +96,7 @@ impl FederationStore for SqliteStore {
         .bind(limit(max_pdus))
         .bind(limit(max_edus))
         .bind(Json(first_edu_types))
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         rows.into_iter()
             .map(|r| {
@@ -120,7 +120,7 @@ impl FederationStore for SqliteStore {
     async fn delete_outbox_items(&self, ids: &[i64]) -> Result<()> {
         sqlx::query("DELETE FROM federation_outbox WHERE id IN (SELECT value FROM json_each(?))")
             .bind(Json(ids))
-            .execute(&self.pool)
+            .execute(&self.writer)
             .await?;
         Ok(())
     }
@@ -129,7 +129,7 @@ impl FederationStore for SqliteStore {
         let names: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT destination FROM federation_outbox ORDER BY destination",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         names
             .into_iter()
@@ -151,7 +151,7 @@ impl FederationStore for SqliteStore {
                AND id NOT IN (SELECT id FROM keep)",
         )
         .bind(failing_since)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?
         .rows_affected())
     }
@@ -162,7 +162,7 @@ impl FederationStore for SqliteStore {
              FROM federation_destinations WHERE destination = ?",
         )
         .bind(destination.as_str())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.readers)
         .await?;
         let Some(row) = row else {
             return Ok(DestinationState::default());
@@ -195,7 +195,7 @@ impl FederationStore for SqliteStore {
         .bind(state.retry_interval_ms)
         .bind(state.last_successful_ts)
         .bind(state.last_failure.as_deref())
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -211,7 +211,7 @@ impl FederationStore for SqliteStore {
         )
         .bind(origin.as_str())
         .bind(txn_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.readers)
         .await?
         .map(|row| row.0))
     }
@@ -231,7 +231,7 @@ impl FederationStore for SqliteStore {
         .bind(txn_id)
         .bind(Json(response))
         .bind(now_ts())
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -240,7 +240,7 @@ impl FederationStore for SqliteStore {
         Ok(
             sqlx::query("DELETE FROM federation_received_transactions WHERE received_ts < ?")
                 .bind(before)
-                .execute(&self.pool)
+                .execute(&self.writer)
                 .await?
                 .rows_affected(),
         )
@@ -252,7 +252,7 @@ impl FederationStore for SqliteStore {
              FROM federation_server_discovery WHERE server_name = ?",
         )
         .bind(server_name.as_str())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.readers)
         .await?;
         row.map(|r| {
             Ok(DiscoveryEntry {
@@ -280,7 +280,7 @@ impl FederationStore for SqliteStore {
         .bind(&e.host_header)
         .bind(&e.tls_name)
         .bind(e.expires_ts)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -298,7 +298,7 @@ impl FederationStore for SqliteStore {
         .bind(room_id.as_str())
         .bind(user_id.as_str())
         .bind(Json(state))
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -313,7 +313,7 @@ impl FederationStore for SqliteStore {
         )
         .bind(room_id.as_str())
         .bind(user_id.as_str())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.readers)
         .await?
         .map(|row| row.0))
     }
@@ -322,7 +322,7 @@ impl FederationStore for SqliteStore {
         sqlx::query("DELETE FROM invite_state WHERE room_id = ? AND user_id = ?")
             .bind(room_id.as_str())
             .bind(user_id.as_str())
-            .execute(&self.pool)
+            .execute(&self.writer)
             .await?;
         Ok(())
     }

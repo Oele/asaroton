@@ -12,7 +12,7 @@ impl SqliteStore {
         device_id: &DeviceId,
         keys: &[OneTimeKeyRow],
     ) -> Result<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         for key in keys {
             sqlx::query(
                 "INSERT INTO one_time_keys (user_id, device_id, algorithm, key_id, key_json, created_ts)
@@ -44,7 +44,7 @@ impl SqliteStore {
         )
         .bind(user_id.as_str())
         .bind(device_id.as_str())
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?)
     }
 
@@ -59,7 +59,7 @@ impl SqliteStore {
         )
         .bind(user_id.as_str())
         .bind(device_id.as_str())
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?)
     }
 
@@ -70,7 +70,7 @@ impl SqliteStore {
         device_id: &DeviceId,
         keys: &[OneTimeKeyRow],
     ) -> Result<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         for key in keys {
             sqlx::query(
                 "INSERT INTO fallback_keys (user_id, device_id, algorithm, key_id, key_json, used)
@@ -98,7 +98,7 @@ impl SqliteStore {
         device_id: &DeviceId,
         algorithm: &str,
     ) -> Result<Option<OneTimeKeyRow>> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let mut row: Option<(String, Json<serde_json::Value>)> = sqlx::query_as(
             "DELETE FROM one_time_keys WHERE (user_id, device_id, algorithm, key_id) = (
                 SELECT user_id, device_id, algorithm, key_id FROM one_time_keys

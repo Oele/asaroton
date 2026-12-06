@@ -16,7 +16,7 @@ impl SqliteStore {
         )
         .bind(canonical::to_string(redacted.raw()))
         .bind(event_id.as_str())
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -29,7 +29,7 @@ impl SqliteStore {
         signature: &str,
     ) -> Result<()> {
         // Acquire the writer before reading so independent signers keep each other's keys.
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let row: Option<(String, Option<String>)> =
             sqlx::query_as("SELECT json, original_json FROM events WHERE event_id = ?")
                 .bind(event_id.as_str())
@@ -60,7 +60,7 @@ impl SqliteStore {
         sqlx::query("UPDATE events SET outlier = 0, state_group = ? WHERE event_id = ?")
             .bind(state_group)
             .bind(event_id.as_str())
-            .execute(&self.pool)
+            .execute(&self.writer)
             .await?;
         Ok(())
     }

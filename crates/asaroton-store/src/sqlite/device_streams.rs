@@ -13,7 +13,7 @@ impl SqliteStore {
         user: &UserId,
         device: Option<&DeviceId>,
     ) -> Result<i64> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         // Imported devices may already have been assigned numbers for federation
         // without changing their keys. A real update must follow every such number.
         let at: i64 = sqlx::query_scalar(
@@ -38,14 +38,14 @@ impl SqliteStore {
     pub async fn device_list_changes_since(&self, since: i64, to: i64) -> Result<Vec<OwnedUserId>> {
         let ids = sqlx::query_scalar(
             "SELECT DISTINCT user_id FROM device_list_changes WHERE stream_id > ? AND stream_id <= ?",
-        ).bind(since).bind(to).fetch_all(&self.pool).await?;
+        ).bind(since).bind(to).fetch_all(&self.readers).await?;
         Ok(parse_ids(ids))
     }
 
     pub async fn max_device_list_stream_id(&self) -> Result<i64> {
         Ok(
             sqlx::query_scalar("SELECT COALESCE(MAX(stream_id), 0) FROM device_list_changes")
-                .fetch_one(&self.pool)
+                .fetch_one(&self.readers)
                 .await?,
         )
     }
@@ -57,12 +57,12 @@ impl SqliteStore {
         )
         .bind(user.as_str())
         .bind(before)
-        .fetch_one(&self.pool)
+        .fetch_one(&self.readers)
         .await?)
     }
 
     pub async fn device_stream_ids(&self, user: &UserId) -> Result<Vec<(OwnedDeviceId, i64)>> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let devices: Vec<(String, Option<i64>)> = sqlx::query_as(
             "SELECT d.device_id, (SELECT MAX(c.stream_id) FROM device_list_changes c
                WHERE c.user_id = d.user_id AND c.device_id = d.device_id)
@@ -111,7 +111,7 @@ impl SqliteStore {
         event_type: &str,
         content: &Value,
     ) -> Result<i64> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let at = streams::advance(&mut tx, SyncStream::ToDevice).await?;
         sqlx::query("INSERT INTO to_device_messages (stream_id, user_id, device_id, sender, event_type, content, created_ts)
                      VALUES (?, ?, ?, ?, ?, ?, ?)")
@@ -132,7 +132,7 @@ impl SqliteStore {
         messages: Vec<(OwnedUserId, OwnedDeviceId, Value)>,
     ) -> Result<Option<i64>> {
         let count = i64::try_from(messages.len()).map_err(|e| Error::Corrupt(e.to_string()))?;
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let now = now_ts();
         let claimed = sqlx::query(
             "INSERT INTO federation_received_to_device (origin, message_id, received_ts)
@@ -173,7 +173,7 @@ impl SqliteStore {
         Ok(
             sqlx::query("DELETE FROM federation_received_to_device WHERE received_ts < ?")
                 .bind(before)
-                .execute(&self.pool)
+                .execute(&self.writer)
                 .await?
                 .rows_affected(),
         )
@@ -197,7 +197,7 @@ impl SqliteStore {
         .bind(since)
         .bind(to)
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         rows.into_iter()
             .map(|(stream_id, sender, event_type, Json(content))| {
@@ -224,7 +224,7 @@ impl SqliteStore {
         .bind(user.as_str())
         .bind(device.as_str())
         .bind(up_to)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -232,7 +232,7 @@ impl SqliteStore {
     pub async fn max_to_device_stream_id(&self) -> Result<i64> {
         Ok(
             sqlx::query_scalar("SELECT COALESCE(MAX(stream_id), 0) FROM to_device_messages")
-                .fetch_one(&self.pool)
+                .fetch_one(&self.readers)
                 .await?,
         )
     }

@@ -26,7 +26,7 @@ impl OauthStore for SqliteStore {
         )
         .bind(user_id.as_str())
         .bind(device_id.as_str())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.readers)
         .await?)
     }
 
@@ -47,7 +47,7 @@ impl OauthStore for SqliteStore {
         .bind(key)
         .bind(value)
         .bind(expires_at)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(changed.rows_affected() == 1)
     }
@@ -59,7 +59,7 @@ impl OauthStore for SqliteStore {
         )
         .bind(kind)
         .bind(key)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.readers)
         .await?)
     }
 
@@ -82,7 +82,7 @@ impl OauthStore for SqliteStore {
         .bind(kind)
         .bind(key)
         .bind(expected)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(changed.rows_affected() == 1)
     }
@@ -94,7 +94,7 @@ impl OauthStore for SqliteStore {
         )
         .bind(kind)
         .bind(key)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.writer)
         .await?)
     }
 
@@ -102,14 +102,14 @@ impl OauthStore for SqliteStore {
         sqlx::query("DELETE FROM lithostroton_store WHERE kind = ? AND key = ?")
             .bind(kind)
             .bind(key)
-            .execute(&self.pool)
+            .execute(&self.writer)
             .await?;
         Ok(())
     }
 
     async fn oauth_kv_purge_expired(&self) -> Result<()> {
         sqlx::query("DELETE FROM lithostroton_store WHERE expires_at <= unixepoch('subsec')")
-            .execute(&self.pool)
+            .execute(&self.writer)
             .await?;
         Ok(())
     }

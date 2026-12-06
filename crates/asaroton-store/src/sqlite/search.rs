@@ -278,7 +278,7 @@ impl SqliteStore {
               ORDER BY ",
             )
             .push(order);
-        let rows = sql.build().fetch_all(&self.pool).await?;
+        let rows = sql.build().fetch_all(&self.readers).await?;
         let mut hits = Vec::new();
         let mut total = 0;
         for row in rows {

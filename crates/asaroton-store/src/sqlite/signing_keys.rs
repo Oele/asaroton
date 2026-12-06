@@ -29,7 +29,7 @@ fn remote_key(row: &SqliteRow) -> Result<RemoteVerifyKey> {
 impl KeyStore for SqliteStore {
     async fn local_signing_keys(&self) -> Result<Vec<LocalSigningKey>> {
         sqlx::query("SELECT key_id, seed_b64, created_ts, expired_ts FROM server_signing_keys ORDER BY created_ts, key_id")
-            .fetch_all(&self.pool)
+            .fetch_all(&self.readers)
             .await?
             .into_iter()
             .map(|r| Ok(LocalSigningKey {
@@ -55,7 +55,7 @@ impl KeyStore for SqliteStore {
         .bind(key_id.as_str())
         .bind(seed_b64)
         .bind(created_ts)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(inserted.rows_affected() == 1)
     }
@@ -69,7 +69,7 @@ impl KeyStore for SqliteStore {
         .bind(key.seed_b64)
         .bind(key.created_ts)
         .bind(key.expired_ts)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -78,7 +78,7 @@ impl KeyStore for SqliteStore {
         sqlx::query("UPDATE server_signing_keys SET expired_ts = ? WHERE key_id = ?")
             .bind(expired_ts)
             .bind(key_id)
-            .execute(&self.pool)
+            .execute(&self.writer)
             .await?;
         Ok(())
     }
@@ -86,7 +86,7 @@ impl KeyStore for SqliteStore {
     async fn remote_verify_keys(&self, server_name: &ServerName) -> Result<Vec<RemoteVerifyKey>> {
         sqlx::query("SELECT * FROM remote_server_keys WHERE server_name = ?")
             .bind(server_name.as_str())
-            .fetch_all(&self.pool)
+            .fetch_all(&self.readers)
             .await?
             .iter()
             .map(remote_key)
@@ -104,7 +104,7 @@ impl KeyStore for SqliteStore {
         )
         .bind(server_name.as_str())
         .bind(Json(key_ids))
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?
         .iter()
         .map(remote_key)
@@ -112,7 +112,7 @@ impl KeyStore for SqliteStore {
     }
 
     async fn store_remote_verify_keys(&self, keys: Vec<RemoteVerifyKey>) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         for key in keys {
             sqlx::query(
                 "INSERT INTO remote_server_keys

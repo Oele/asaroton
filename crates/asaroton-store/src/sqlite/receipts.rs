@@ -24,7 +24,7 @@ impl SqliteStore {
     /// Replace the current receipt and publish the update at its own stream position.
     /// The latest submission wins for a tuple even if its event or timestamp is older.
     pub async fn set_receipt(&self, receipt: Receipt) -> Result<i64> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let position = streams::advance(&mut tx, SyncStream::Receipts).await?;
         sqlx::query(
             "INSERT INTO receipts (room_id, user_id, receipt_type, thread_id, event_id, data, stream_id)
@@ -51,7 +51,7 @@ impl SqliteStore {
         )
         .bind(room_id.as_str())
         .bind(since)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         rows.iter().map(receipt_from_row).collect()
     }
@@ -61,7 +61,7 @@ impl SqliteStore {
             sqlx::query("SELECT * FROM receipts WHERE stream_id > ? ORDER BY stream_id LIMIT ?")
                 .bind(since)
                 .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-                .fetch_all(&self.pool)
+                .fetch_all(&self.readers)
                 .await?;
         rows.iter().map(receipt_from_row).collect()
     }
@@ -77,7 +77,7 @@ impl SqliteStore {
         )
         .bind(Json(rooms))
         .bind(since)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         Ok(parse_ids(ids))
     }
@@ -88,7 +88,7 @@ impl SqliteStore {
         )
         .bind(room_id.as_str())
         .bind(user_id.as_str())
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         rows.iter().map(receipt_from_row).collect()
     }
@@ -103,7 +103,7 @@ impl SqliteStore {
              WHERE r.user_id = ? AND r.receipt_type IN ('m.read', 'm.read.private')",
         )
         .bind(user_id.as_str())
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         rows.into_iter()
             .map(|(room, thread, position)| {
@@ -118,7 +118,7 @@ impl SqliteStore {
     pub async fn max_receipt_stream_id(&self) -> Result<i64> {
         Ok(
             sqlx::query_scalar("SELECT COALESCE(MAX(stream_id), 0) FROM receipts")
-                .fetch_one(&self.pool)
+                .fetch_one(&self.readers)
                 .await?,
         )
     }

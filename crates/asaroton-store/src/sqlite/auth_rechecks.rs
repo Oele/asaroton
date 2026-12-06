@@ -25,7 +25,7 @@ impl SqliteStore {
         .bind(origin.as_str())
         .bind(now)
         .bind(next_try_ts)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -40,7 +40,7 @@ impl SqliteStore {
         )
         .bind(now)
         .bind(limit)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         rows.into_iter()
             .map(|row| {
@@ -69,7 +69,7 @@ impl SqliteStore {
         )
         .bind(next_try_ts)
         .bind(event_id.as_str())
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -82,7 +82,7 @@ impl SqliteStore {
              WHERE a.room_id = ? ORDER BY a.first_ts, e.depth, e.event_id LIMIT 10000"
         )))
         .bind(room_id.as_str())
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         rows.into_iter().map(StoredEvent::try_from).collect()
     }
@@ -93,7 +93,7 @@ impl SqliteStore {
         )
         .bind(now)
         .bind(room_id.as_str())
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -101,7 +101,7 @@ impl SqliteStore {
     pub async fn forget_awaiting_auth(&self, event_id: &EventId) -> Result<()> {
         sqlx::query("DELETE FROM events_awaiting_auth WHERE event_id = ?")
             .bind(event_id.as_str())
-            .execute(&self.pool)
+            .execute(&self.writer)
             .await?;
         Ok(())
     }

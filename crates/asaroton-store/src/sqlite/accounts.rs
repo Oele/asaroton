@@ -27,7 +27,7 @@ impl SqliteStore {
             "SELECT {USER_COLUMNS} FROM users WHERE user_id = ?"
         )))
         .bind(user.as_str())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.readers)
         .await?;
         row.map(User::try_from).transpose()
     }
@@ -36,7 +36,7 @@ impl SqliteStore {
         Ok(
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE user_id = ?)")
                 .bind(user_id.as_str())
-                .fetch_one(&self.pool)
+                .fetch_one(&self.readers)
                 .await?,
         )
     }
@@ -45,7 +45,7 @@ impl SqliteStore {
         Ok(sqlx::query_scalar(
             "SELECT count(*) FROM users WHERE NOT is_guest AND appservice_id IS NULL",
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&self.readers)
         .await?)
     }
 
@@ -55,7 +55,7 @@ impl SqliteStore {
              WHERE user_id = ? AND password_hash IS NOT NULL",
         )
         .bind(user_id.as_str())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.readers)
         .await?)
     }
 
@@ -63,7 +63,7 @@ impl SqliteStore {
         sqlx::query("UPDATE users SET password_hash = ?, credential_version = credential_version + 1 WHERE user_id = ?")
             .bind(hash)
             .bind(user_id.as_str())
-            .execute(&self.pool)
+            .execute(&self.writer)
             .await?;
         Ok(())
     }
@@ -83,7 +83,7 @@ impl SqliteStore {
         .bind(user_id.as_str())
         .bind(old)
         .bind(version)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -122,7 +122,7 @@ impl SqliteStore {
         address: Option<&str>,
         oauth: Option<(&str, &str)>,
     ) -> Result<Vec<String>> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         // Acquiring the writer before this read orders account changes, device reuse and issuance.
         let account: Option<SessionAccount> = sqlx::query_as(
             "SELECT is_deactivated, is_locked, credential_version,
@@ -228,7 +228,7 @@ impl SqliteStore {
         .bind(device.as_str())
         .bind(display_name)
         .bind(now_ts())
-        .fetch_one(&self.pool)
+        .fetch_one(&self.writer)
         .await?;
         row.try_into()
     }
@@ -244,7 +244,7 @@ impl SqliteStore {
                 .bind(display_name)
                 .bind(user.as_str())
                 .bind(device.as_str())
-                .execute(&self.pool)
+                .execute(&self.writer)
                 .await?;
         if updated.rows_affected() == 0 {
             return Err(Error::NotFound("device"));
@@ -258,7 +258,7 @@ impl SqliteStore {
         )))
         .bind(user.as_str())
         .bind(device.as_str())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.readers)
         .await?;
         row.map(Device::try_from).transpose()
     }
@@ -268,7 +268,7 @@ impl SqliteStore {
             "SELECT {DEVICE_COLUMNS} FROM devices WHERE user_id = ? AND NOT hidden ORDER BY created_ts, device_id"
         )))
         .bind(user.as_str())
-            .fetch_all(&self.pool).await?;
+            .fetch_all(&self.readers).await?;
         rows.into_iter().map(Device::try_from).collect()
     }
 
@@ -286,7 +286,7 @@ impl SqliteStore {
             .bind(agent)
             .bind(user_id.as_str())
             .bind(device_id.as_str())
-            .execute(&self.pool).await?;
+            .execute(&self.writer).await?;
         Ok(())
     }
 
@@ -295,7 +295,7 @@ impl SqliteStore {
             "SELECT {TOKEN_COLUMNS} FROM access_tokens WHERE token = ?"
         )))
         .bind(token)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.readers)
         .await?;
         row.map(AccessToken::try_from).transpose()
     }
@@ -307,7 +307,7 @@ impl SqliteStore {
                                FROM refresh_tokens WHERE token = ?",
         )
         .bind(token)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.readers)
         .await?;
         row.map(|r| {
             Ok(RefreshToken {
@@ -332,7 +332,7 @@ impl SqliteStore {
         &self,
         refresh_token: &str,
     ) -> Result<Vec<String>> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let revoked = revoke_predecessor(&mut tx, refresh_token).await?;
         tx.commit().await?;
         Ok(revoked)
@@ -348,7 +348,7 @@ impl SqliteStore {
         )
         .bind(user.as_str())
         .bind(except_device.map(DeviceId::as_str))
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -356,20 +356,20 @@ impl SqliteStore {
     pub async fn delete_access_token(&self, token: &str) -> Result<()> {
         sqlx::query("DELETE FROM access_tokens WHERE token = ?")
             .bind(token)
-            .execute(&self.pool)
+            .execute(&self.writer)
             .await?;
         Ok(())
     }
 
     pub async fn delete_device_tokens(&self, user: &UserId, device: &DeviceId) -> Result<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         revoke_device_tokens(&mut tx, user, device).await?;
         tx.commit().await?;
         Ok(())
     }
 
     pub async fn delete_device(&self, user: &UserId, device: &DeviceId) -> Result<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         revoke_device_tokens(&mut tx, user, device).await?;
         sqlx::query("DELETE FROM devices WHERE user_id = ? AND device_id = ?")
             .bind(user.as_str())

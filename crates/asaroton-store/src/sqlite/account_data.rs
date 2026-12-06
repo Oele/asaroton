@@ -43,7 +43,7 @@ impl AccountDataStore for SqliteStore {
         data_type: &str,
         content: &Value,
     ) -> Result<i64> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let position = advance(&mut tx, SyncStream::AccountData).await?;
         sqlx::query(
             "INSERT INTO account_data (user_id, room_id, data_type, content, stream_id)
@@ -74,7 +74,7 @@ impl AccountDataStore for SqliteStore {
         .bind(user_id.as_str())
         .bind(room_id.map_or("", RoomId::as_str))
         .bind(data_type)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.readers)
         .await?
         .map(AccountData::try_from)
         .transpose()
@@ -87,7 +87,7 @@ impl AccountDataStore for SqliteStore {
         data_type: &str,
     ) -> Result<Option<i64>> {
         let room = room_id.map_or("", RoomId::as_str);
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM account_data WHERE user_id = ? AND room_id = ?
              AND data_type = ? AND json(content) <> '{}')",
@@ -123,7 +123,7 @@ impl AccountDataStore for SqliteStore {
         )
         .bind(user_id.as_str())
         .bind(since)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         rows.into_iter().map(AccountData::try_from).collect()
     }
@@ -139,7 +139,7 @@ impl AccountDataStore for SqliteStore {
         )
         .bind(user_id.as_str())
         .bind(data_type)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         rows.into_iter().map(AccountData::try_from).collect()
     }
@@ -151,12 +151,12 @@ impl AccountDataStore for SqliteStore {
             "SELECT MAX(COALESCE((SELECT MAX(stream_id) FROM account_data), 0),
                         COALESCE((SELECT MAX(stream_id) FROM push_rules), 0))",
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&self.readers)
         .await?)
     }
 
     async fn erase_account_data(&self, user_id: &UserId) -> Result<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         for statement in [
             "DELETE FROM account_data WHERE user_id = ?",
             "DELETE FROM push_rules WHERE user_id = ?",
@@ -180,7 +180,7 @@ impl AccountDataStore for SqliteStore {
         )
         .bind(user_id.as_str())
         .bind(Json(filter))
-        .fetch_one(&self.pool)
+        .fetch_one(&self.writer)
         .await?)
     }
 
@@ -190,7 +190,7 @@ impl AccountDataStore for SqliteStore {
         )
         .bind(user_id.as_str())
         .bind(id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.readers)
         .await?
         .map(|value| value.0))
     }
@@ -203,14 +203,14 @@ impl SqliteStore {
             "SELECT ruleset, stream_id FROM push_rules WHERE user_id = ?",
         )
         .bind(user_id.as_str())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.readers)
         .await?
         .map(|(value, id)| (value.0, id)))
     }
 
     /// Store the user's push rules in the same stream as other account data.
     pub async fn set_push_rules(&self, user_id: &UserId, ruleset: &Value) -> Result<i64> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let position = advance(&mut tx, SyncStream::AccountData).await?;
         sqlx::query(
             "INSERT INTO push_rules (user_id, ruleset, stream_id) VALUES (?, ?, ?)

@@ -27,7 +27,7 @@ impl SqliteStore {
         automatic: bool,
         unsubscribed_at: Option<i64>,
     ) -> Result<i64> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let next = streams::advance(&mut tx, SyncStream::ThreadSubscriptions).await?;
         sqlx::query(
             "INSERT INTO thread_subscriptions(user_id, room_id, thread_root, subscribed, automatic, stream_id, unsubscribed_at)
@@ -52,7 +52,7 @@ impl ThreadSubscriptionStore for SqliteStore {
         root: &EventId,
     ) -> Result<Option<ThreadSubscription>> {
         sqlx::query("SELECT * FROM thread_subscriptions WHERE user_id = ? AND room_id = ? AND thread_root = ?")
-            .bind(user.as_str()).bind(room.as_str()).bind(root.as_str()).fetch_optional(&self.pool).await?
+            .bind(user.as_str()).bind(room.as_str()).bind(root.as_str()).fetch_optional(&self.readers).await?
             .as_ref().map(subscription).transpose()
     }
 
@@ -92,13 +92,13 @@ impl ThreadSubscriptionStore for SqliteStore {
              ORDER BY stream_id DESC LIMIT ?5",
         )
         .bind(user.as_str()).bind(above).bind(below).bind(subscribed_only).bind(i64::try_from(limit).unwrap_or(i64::MAX))
-        .fetch_all(&self.pool).await?.iter().map(subscription).collect()
+        .fetch_all(&self.readers).await?.iter().map(subscription).collect()
     }
 
     async fn max_thread_subscription_stream_id(&self) -> Result<i64> {
         Ok(
             sqlx::query_scalar("SELECT COALESCE(MAX(stream_id), 0) FROM thread_subscriptions")
-                .fetch_one(&self.pool)
+                .fetch_one(&self.readers)
                 .await?,
         )
     }

@@ -43,7 +43,7 @@ impl RtcStore for SqliteStore {
             .bind(token)
             .bind(user_id.as_str())
             .bind(expires_ts)
-            .execute(&self.pool)
+            .execute(&self.writer)
             .await?;
         Ok(())
     }
@@ -53,7 +53,7 @@ impl RtcStore for SqliteStore {
             sqlx::query("SELECT user_id FROM openid_tokens WHERE token = ?1 AND expires_ts > ?2")
                 .bind(token)
                 .bind(now)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&self.readers)
                 .await?;
         row.map(|r| {
             OwnedUserId::try_from(r.try_get::<String, _>("user_id")?)
@@ -65,7 +65,7 @@ impl RtcStore for SqliteStore {
     async fn purge_expired_openid_tokens(&self, now: i64) -> Result<u64> {
         let res = sqlx::query("DELETE FROM openid_tokens WHERE expires_ts <= ?1")
             .bind(now)
-            .execute(&self.pool)
+            .execute(&self.writer)
             .await?;
         Ok(res.rows_affected())
     }
@@ -83,7 +83,7 @@ impl RtcStore for SqliteStore {
         .bind(p.user_id.as_str())
         .bind(p.room_id.as_str())
         .bind(p.issued_ts)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -99,7 +99,7 @@ impl RtcStore for SqliteStore {
         )
         .bind(lk_room)
         .bind(lk_identity)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.readers)
         .await?;
         row.as_ref().map(participant_from_row).transpose()
     }
@@ -115,7 +115,7 @@ impl RtcStore for SqliteStore {
         )
         .bind(room_id.as_str())
         .bind(user_id.as_str())
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         rows.iter().map(participant_from_row).collect()
     }
@@ -124,7 +124,7 @@ impl RtcStore for SqliteStore {
         sqlx::query("DELETE FROM rtc_participants WHERE lk_room = ?1 AND lk_identity = ?2")
             .bind(lk_room)
             .bind(lk_identity)
-            .execute(&self.pool)
+            .execute(&self.writer)
             .await?;
         Ok(())
     }
@@ -132,13 +132,13 @@ impl RtcStore for SqliteStore {
     async fn purge_rtc_participants_before(&self, issued_before: i64) -> Result<u64> {
         let res = sqlx::query("DELETE FROM rtc_participants WHERE issued_ts < ?1")
             .bind(issued_before)
-            .execute(&self.pool)
+            .execute(&self.writer)
             .await?;
         Ok(res.rows_affected())
     }
 
     async fn add_delegated_leave(&self, leave: &DelegatedLeave) -> Result<bool> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         // One delegation per participant: a newer delay ID replaces the old one.
         sqlx::query(
             "DELETE FROM rtc_delegated_leaves WHERE lk_room = ?1 AND lk_identity = ?2 AND delay_id <> ?3",
@@ -179,7 +179,7 @@ impl RtcStore for SqliteStore {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {LEAVE_COLUMNS} FROM rtc_delegated_leaves ORDER BY created_ts, delay_id"
         )))
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         rows.iter().map(leave_from_row).collect()
     }
@@ -194,7 +194,7 @@ impl RtcStore for SqliteStore {
         )))
         .bind(lk_room)
         .bind(lk_identity)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.readers)
         .await?;
         row.as_ref().map(leave_from_row).transpose()
     }
@@ -203,7 +203,7 @@ impl RtcStore for SqliteStore {
         sqlx::query("UPDATE rtc_delegated_leaves SET connected_ts = ?2 WHERE delay_id = ?1")
             .bind(delay_id)
             .bind(now)
-            .execute(&self.pool)
+            .execute(&self.writer)
             .await?;
         Ok(())
     }
@@ -211,7 +211,7 @@ impl RtcStore for SqliteStore {
     async fn remove_delegated_leave(&self, delay_id: &str) -> Result<bool> {
         let res = sqlx::query("DELETE FROM rtc_delegated_leaves WHERE delay_id = ?1")
             .bind(delay_id)
-            .execute(&self.pool)
+            .execute(&self.writer)
             .await?;
         Ok(res.rows_affected() > 0)
     }

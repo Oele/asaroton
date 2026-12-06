@@ -23,7 +23,7 @@ impl SqliteStore {
         room_id: &RoomId,
         event_ids: &[OwnedEventId],
     ) -> Result<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         set_forward_extremities(&mut tx, room_id, event_ids).await?;
         tx.commit().await?;
         Ok(())
@@ -40,7 +40,7 @@ impl SqliteStore {
         .bind(room.creator.as_ref().map(|u| u.as_str()))
         .bind(room.is_public)
         .bind(room.created_ts)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(written.rows_affected() != 0)
     }
@@ -53,7 +53,7 @@ impl SqliteStore {
     /// Events later in the batch can reference earlier writes, including state groups.
     pub async fn persist_events(&self, events: Vec<PersistEvent>) -> Result<Vec<PersistedEvent>> {
         let mut tx =
-            crate::begin_event_transaction(self.pool.begin_with("BEGIN IMMEDIATE")).await?;
+            crate::begin_event_transaction(self.writer.begin_with("BEGIN IMMEDIATE")).await?;
         let mut stored = Vec::with_capacity(events.len());
         let keep_plaintext = self.search_plaintext.load(Ordering::Relaxed);
         for event in &events {
@@ -79,7 +79,7 @@ impl SqliteStore {
 
     async fn write_event(&self, event: &PersistEvent) -> Result<PersistedEvent> {
         let mut tx =
-            crate::begin_event_transaction(self.pool.begin_with("BEGIN IMMEDIATE")).await?;
+            crate::begin_event_transaction(self.writer.begin_with("BEGIN IMMEDIATE")).await?;
         let stored = persist_one(
             &mut tx,
             event,
@@ -107,7 +107,7 @@ impl SqliteStore {
         )
         .bind(count)
         .bind(i64::MIN + count)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.writer)
         .await?
         .ok_or_else(|| Error::Refused("backfill position overflow".into()))?;
         positions.extend((last..last + count).rev());
@@ -119,7 +119,7 @@ impl SqliteStore {
         if event_ids.is_empty() {
             return Ok(0);
         }
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let updated: Vec<i64> = sqlx::query_scalar(
             "UPDATE events SET rejected = 0
              WHERE event_id IN (SELECT value FROM json_each(?)) AND rejected RETURNING stream_ordering",
@@ -138,7 +138,7 @@ impl SqliteStore {
     pub async fn event_position(&self) -> Result<StreamOrdering> {
         Ok(
             sqlx::query_scalar("SELECT live FROM event_stream_positions WHERE singleton = 1")
-                .fetch_one(&self.pool)
+                .fetch_one(&self.readers)
                 .await?,
         )
     }
@@ -150,7 +150,7 @@ impl SqliteStore {
         );
         sqlx::query_as::<_, EventRow>(sqlx::AssertSqlSafe(sql))
             .bind(id.as_str())
-            .fetch_optional(&self.pool)
+            .fetch_optional(&self.readers)
             .await?
             .map(StoredEvent::try_from)
             .transpose()
@@ -175,7 +175,7 @@ impl SqliteStore {
             .bind(after.max(0))
             .bind(upto)
             .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-            .fetch_all(&self.pool)
+            .fetch_all(&self.readers)
             .await?
             .into_iter()
             .map(StoredEvent::try_from)
@@ -428,7 +428,6 @@ mod tests {
     use super::*;
     use asaroton_core::{SigningKey, builder::PduBuilder, room_version};
     use ruma::{RoomVersionId, events::TimelineEventType, room_id, server_name, user_id};
-    use sqlx::sqlite::SqlitePoolOptions;
     use std::{sync::mpsc, time::Duration};
 
     #[tokio::test]
@@ -437,13 +436,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let url = format!("sqlite://{}", dir.path().join("batch.sqlite").display());
         let reader = SqliteStore::connect(&url).await?;
-        let writer = SqliteStore {
-            pool: SqlitePoolOptions::new()
-                .max_connections(1)
-                .connect_with(reader.pool.connect_options().as_ref().clone())
-                .await?,
-            ..reader.clone()
-        };
+        let writer = reader.clone();
         let room = room_id!("!batch:example.org");
         reader
             .create_room(&RoomInfo {
@@ -483,7 +476,7 @@ mod tests {
         let (resume, paused) = mpsc::channel();
         let deadline = Duration::from_secs(5);
         let mut gate = Some((entered, paused));
-        let mut connection = writer.pool.acquire().await?;
+        let mut connection = writer.writer.acquire().await?;
         connection
             .lock_handle()
             .await?
@@ -503,7 +496,7 @@ mod tests {
                 "SELECT live, (SELECT count(*) FROM events)
                  FROM event_stream_positions WHERE singleton = 1",
             )
-            .fetch_one(&reader.pool)
+            .fetch_one(&reader.readers)
         };
         let (written, ()) = tokio::join!(
             writer.persist_events(vec![event("first"), event("second")]),

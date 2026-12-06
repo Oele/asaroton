@@ -73,7 +73,7 @@ impl SqliteStore {
                 "WHERE e.event_id IN (SELECT value FROM json_each(?))",
             ))
             .bind(Json(ids))
-            .fetch_all(&self.pool)
+            .fetch_all(&self.readers)
             .await?,
         )
     }
@@ -84,7 +84,7 @@ impl SqliteStore {
                 "SELECT event_id FROM events WHERE event_id IN (SELECT value FROM json_each(?))",
             )
             .bind(Json(ids))
-            .fetch_all(&self.pool)
+            .fetch_all(&self.readers)
             .await?,
         ))
     }
@@ -97,7 +97,7 @@ impl SqliteStore {
             "SELECT event_id, room_id FROM events WHERE event_id IN (SELECT value FROM json_each(?))",
         )
             .bind(Json(ids))
-            .fetch_all(&self.pool)
+            .fetch_all(&self.readers)
             .await?;
         rows.into_iter()
             .map(|(id, room)| {
@@ -112,7 +112,7 @@ impl SqliteStore {
     pub async fn event_at_stream_ordering(&self, at: i64) -> Result<Option<StoredEvent>> {
         sqlx::query_as::<_, EventRow>(event_select("WHERE e.stream_ordering = ?"))
             .bind(at)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&self.readers)
             .await?
             .map(StoredEvent::try_from)
             .transpose()
@@ -121,7 +121,7 @@ impl SqliteStore {
     pub async fn max_stream_ordering(&self) -> Result<i64> {
         Ok(
             sqlx::query_scalar("SELECT COALESCE(MAX(stream_ordering), 0) FROM events")
-                .fetch_one(&self.pool)
+                .fetch_one(&self.readers)
                 .await?,
         )
     }
@@ -134,7 +134,7 @@ impl SqliteStore {
         Ok(
             sqlx::query_as("SELECT depth, stream_ordering FROM events WHERE event_id = ?")
                 .bind(id.as_str())
-                .fetch_optional(&self.pool)
+                .fetch_optional(&self.readers)
                 .await?,
         )
     }
@@ -160,7 +160,7 @@ impl SqliteStore {
         sqlx::query_as::<_, EventRow>(event_select(clause))
             .bind(room.as_str())
             .bind(ts)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&self.readers)
             .await?
             .map(StoredEvent::try_from)
             .transpose()
@@ -178,7 +178,7 @@ impl SqliteStore {
             ))
             .bind(room.as_str())
             .bind(received_since)
-            .fetch_all(&self.pool)
+            .fetch_all(&self.readers)
             .await?,
         )
     }
@@ -198,7 +198,7 @@ impl SqliteStore {
             ))
             .bind(after.max(0))
             .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-            .fetch_all(&self.pool)
+            .fetch_all(&self.readers)
             .await?,
         )
     }
@@ -218,7 +218,7 @@ impl SqliteStore {
             .bind(since)
             .bind(upto)
             .bind(limit)
-            .fetch_all(&self.pool)
+            .fetch_all(&self.readers)
             .await?;
         decoded(rows)
     }
@@ -249,7 +249,7 @@ impl SqliteStore {
                 .bind(from)
                 .bind(to)
                 .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-                .fetch_all(&self.pool)
+                .fetch_all(&self.readers)
                 .await?,
         )
     }
@@ -269,7 +269,7 @@ impl SqliteStore {
             .bind(room.as_str())
             .bind(upto)
             .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-            .fetch_all(&self.pool)
+            .fetch_all(&self.readers)
             .await?,
         )
     }
@@ -285,7 +285,7 @@ impl SqliteStore {
             .bind(room.as_str())
             .bind(from)
             .bind(to)
-            .fetch_one(&self.pool)
+            .fetch_one(&self.readers)
             .await?;
         Ok(result)
     }
@@ -301,7 +301,7 @@ impl SqliteStore {
             .bind(Json(rooms))
             .bind(from)
             .bind(to)
-            .fetch_all(&self.pool)
+            .fetch_all(&self.readers)
             .await?;
         Ok(parse_ids(rows))
     }
@@ -322,7 +322,7 @@ impl SqliteStore {
         )
         .bind(Json(rooms))
         .bind(types.map(Json))
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         rows.into_iter()
             .filter_map(|(room, ordering)| ordering.map(|n| (room, n)))
@@ -341,7 +341,7 @@ impl SqliteStore {
              WHERE f.room_id = ? AND (e.room_id = f.room_id OR e.event_id IS NULL)",
         )
             .bind(room.as_str())
-            .fetch_all(&self.pool)
+            .fetch_all(&self.readers)
             .await?;
         Ok(parse_ids(rows))
     }
@@ -352,7 +352,7 @@ impl SqliteStore {
             LEFT JOIN events p ON p.event_id = g.prev_event_id WHERE g.prev_event_id = ?
               AND (p.event_id IS NULL OR c.room_id = p.room_id) AND NOT c.rejected AND NOT c.outlier)")
             .bind(id.as_str())
-            .fetch_one(&self.pool)
+            .fetch_one(&self.readers)
             .await?;
         Ok(result)
     }
@@ -363,7 +363,7 @@ impl SqliteStore {
              WHERE m.room_id = ? AND e.event_id IS NULL",
         )
             .bind(room.as_str())
-            .fetch_all(&self.pool)
+            .fetch_all(&self.readers)
             .await?;
         Ok(parse_ids(rows))
     }
@@ -377,7 +377,7 @@ impl SqliteStore {
              WHERE m.room_id = ? AND NOT e.outlier AND p.event_id IS NULL",
             )
             .bind(room.as_str())
-            .fetch_all(&self.pool)
+            .fetch_all(&self.readers)
             .await?,
         ))
     }
@@ -389,7 +389,7 @@ impl SqliteStore {
               AND NOT e.soft_failed AND (p.event_id IS NULL OR (p.room_id = e.room_id AND p.outlier))")
             .bind(room.as_str())
             .bind(since)
-            .fetch_one(&self.pool)
+            .fetch_one(&self.readers)
             .await?;
         Ok(result)
     }
@@ -410,7 +410,7 @@ impl SqliteStore {
         )
             .bind(room.as_str())
             .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-            .fetch_all(&self.pool)
+            .fetch_all(&self.readers)
             .await?;
         Ok(parse_ids(rows))
     }
@@ -430,7 +430,7 @@ impl SqliteStore {
             .bind(Json(&[] as &[OwnedEventId]))
             .bind(i64::try_from(limit).unwrap_or(i64::MAX))
             .bind(i64::MIN)
-            .fetch_all(&self.pool)
+            .fetch_all(&self.readers)
             .await?;
         decoded(rows)
     }
@@ -450,7 +450,7 @@ impl SqliteStore {
             .bind(Json(earliest))
             .bind(i64::try_from(limit).unwrap_or(i64::MAX))
             .bind(min_depth)
-            .fetch_all(&self.pool)
+            .fetch_all(&self.readers)
             .await?;
         decoded(rows)
     }
@@ -460,7 +460,7 @@ impl SqliteStore {
             "WITH {AUTH_LINKS} SELECT DISTINCT auth_event_id FROM links WHERE event_id IN (SELECT value FROM json_each(?))"
         )))
             .bind(Json(ids))
-            .fetch_all(&self.pool)
+            .fetch_all(&self.readers)
             .await?;
         Ok(parse_ids(rows))
     }
@@ -470,7 +470,7 @@ impl SqliteStore {
             "WITH RECURSIVE {AUTH_LINKS}, {REACHABLE_AUTH} SELECT DISTINCT auth_event_id FROM below"
         )))
         .bind(Json(ids))
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         Ok(parse_ids(rows))
     }
@@ -483,7 +483,7 @@ impl SqliteStore {
             "WITH RECURSIVE {AUTH_LINKS}, {REACHABLE_AUTH} SELECT event_id, auth_event_id FROM below"
         )))
             .bind(Json(ids))
-            .fetch_all(&self.pool)
+            .fetch_all(&self.readers)
             .await?;
         rows.into_iter()
             .map(|(s, t)| Ok((event_id(s)?, event_id(t)?)))
@@ -498,7 +498,7 @@ impl SqliteStore {
         )))
             .bind(Json(ids))
             .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-            .fetch_all(&self.pool)
+            .fetch_all(&self.readers)
             .await?;
         rows.into_iter()
             .map(|(s, t, cited)| {

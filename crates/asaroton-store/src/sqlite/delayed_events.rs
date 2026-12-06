@@ -75,7 +75,7 @@ impl DelayedEventStore for SqliteStore {
         .bind(now_ts())
         .bind(ev.sticky.map(|s| s.marker.key()))
         .bind(ev.sticky.map(|s| s.duration_ms))
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -83,7 +83,7 @@ impl DelayedEventStore for SqliteStore {
     async fn get_delayed_event(&self, delay_id: &str) -> Result<Option<DelayedEvent>> {
         sqlx::query("SELECT * FROM delayed_events WHERE delay_id = ? AND finalised_ts IS NULL")
             .bind(delay_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&self.readers)
             .await?
             .as_ref()
             .map(from_row)
@@ -93,7 +93,7 @@ impl DelayedEventStore for SqliteStore {
     async fn get_delayed_event_any(&self, delay_id: &str) -> Result<Option<DelayedEvent>> {
         sqlx::query("SELECT * FROM delayed_events WHERE delay_id = ?")
             .bind(delay_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&self.readers)
             .await?
             .as_ref()
             .map(from_row)
@@ -112,7 +112,7 @@ impl DelayedEventStore for SqliteStore {
         .bind(user_id.as_str())
         .bind(device_id.map_or("", DeviceId::as_str))
         .bind(txn_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.readers)
         .await?
         .as_ref()
         .map(from_row)
@@ -124,7 +124,7 @@ impl DelayedEventStore for SqliteStore {
             "SELECT * FROM delayed_events WHERE user_id = ? AND finalised_ts IS NULL ORDER BY created_ts, delay_id",
         )
         .bind(user_id.as_str())
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         rows.iter().map(from_row).collect()
     }
@@ -135,7 +135,7 @@ impl DelayedEventStore for SqliteStore {
         )
         .bind(now)
         .bind(delay_id)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(claimed.rows_affected() != 0)
     }
@@ -145,7 +145,7 @@ impl DelayedEventStore for SqliteStore {
             "UPDATE delayed_events SET finalised_ts = NULL, finalised_event_id = NULL, finalised_error = NULL WHERE delay_id = ?",
         )
         .bind(delay_id)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -156,7 +156,7 @@ impl DelayedEventStore for SqliteStore {
         event_id: Option<&EventId>,
         error: Option<&Value>,
     ) -> Result<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let user: Option<String> = sqlx::query_scalar(
             "UPDATE delayed_events SET finalised_event_id = ?, finalised_error = ? WHERE delay_id = ? RETURNING user_id",
         )
@@ -191,7 +191,7 @@ impl DelayedEventStore for SqliteStore {
         )
         .bind(before)
         .bind(keep_per_user)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(removed.rows_affected())
     }
@@ -206,7 +206,7 @@ impl DelayedEventStore for SqliteStore {
         )
         .bind(user_id.as_str())
         .bind(Json(event_ids))
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         Ok(rows
             .into_iter()
@@ -220,7 +220,7 @@ impl DelayedEventStore for SqliteStore {
         )
         .bind(now)
         .bind(delay_id)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(updated.rows_affected() != 0)
     }
@@ -231,7 +231,7 @@ impl DelayedEventStore for SqliteStore {
              ORDER BY running_since + delay_ms, created_ts, delay_id",
         )
         .bind(now)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         rows.iter().map(from_row).collect()
     }
@@ -240,7 +240,7 @@ impl DelayedEventStore for SqliteStore {
         Ok(sqlx::query_scalar(
             "SELECT MIN(running_since + delay_ms) FROM delayed_events WHERE finalised_ts IS NULL",
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&self.readers)
         .await?)
     }
 
@@ -258,7 +258,7 @@ impl DelayedEventStore for SqliteStore {
         .bind(room_id.as_str())
         .bind(event_type)
         .bind(state_key)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(removed.rows_affected())
     }
@@ -267,7 +267,7 @@ impl DelayedEventStore for SqliteStore {
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM delayed_events WHERE state_key IS NOT NULL AND finalised_ts IS NULL",
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&self.readers)
         .await?;
         Ok(count.unsigned_abs())
     }

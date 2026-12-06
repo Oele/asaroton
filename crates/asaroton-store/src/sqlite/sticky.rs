@@ -85,7 +85,7 @@ impl SqliteStore {
             .bind(after)
             .bind(upto)
             .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-            .fetch_all(&self.pool)
+            .fetch_all(&self.readers)
             .await?
             .into_iter()
             .map(StoredEvent::try_from)
@@ -94,7 +94,7 @@ impl SqliteStore {
 
     /// Expire sticky events and pending state checks in one transaction.
     pub async fn prune_expired_sticky(&self, now: Ts) -> Result<u64> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let mut count = 0;
         for query in [
             "DELETE FROM sticky_events WHERE expires_at <= ?",
@@ -124,7 +124,7 @@ impl SqliteStore {
         sqlx::query_as::<_, EventRow>(AssertSqlSafe(query))
             .bind(room_id.as_str())
             .bind(now)
-            .fetch_all(&self.pool)
+            .fetch_all(&self.readers)
             .await?
             .into_iter()
             .map(StoredEvent::try_from)
@@ -137,7 +137,7 @@ impl SqliteStore {
         ev: &StoredEvent,
     ) -> Result<Option<StreamOrdering>> {
         let id = ev.event_id().as_str();
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let received: Option<Ts> = sqlx::query_scalar(
             "SELECT received_ts FROM events WHERE event_id = ? AND soft_failed AND NOT rejected AND NOT outlier",
         )

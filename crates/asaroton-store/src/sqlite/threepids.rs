@@ -87,7 +87,7 @@ impl ThreepidStore for SqliteStore {
         )
         .bind(medium)
         .bind(address)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.readers)
         .await?;
         owner.map(decode_user).transpose()
     }
@@ -98,7 +98,7 @@ impl ThreepidStore for SqliteStore {
                                 WHERE user_id = ? ORDER BY added_at, medium, address",
         )
         .bind(user.as_str())
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         rows.iter()
             .map(|row| {
@@ -123,7 +123,7 @@ impl ThreepidStore for SqliteStore {
         .bind(t.address)
         .bind(t.validated_at)
         .bind(t.added_at)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(written.rows_affected() != 0)
     }
@@ -134,7 +134,7 @@ impl ThreepidStore for SqliteStore {
         sid: &str,
         client_secret: &str,
     ) -> Result<ThreepidBinding> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let account: Option<(bool, bool)> =
             sqlx::query_as("SELECT is_deactivated, is_locked FROM users WHERE user_id = ?")
                 .bind(user.as_str())
@@ -189,7 +189,7 @@ impl ThreepidStore for SqliteStore {
         .bind(user.as_str())
         .bind(medium)
         .bind(address)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(deleted.rows_affected() != 0)
     }
@@ -197,14 +197,14 @@ impl ThreepidStore for SqliteStore {
     async fn delete_legacy_email_alias(&self, user: &UserId, lower_address: &str) -> Result<bool> {
         let deleted = sqlx::query("DELETE FROM user_threepids WHERE user_id = ?1 AND medium = 'email'
              AND address = ?2 AND EXISTS (SELECT 1 FROM users WHERE user_id = ?1 AND NOT email_signup)")
-            .bind(user.as_str()).bind(lower_address).execute(&self.pool).await?;
+            .bind(user.as_str()).bind(lower_address).execute(&self.writer).await?;
         Ok(deleted.rows_affected() != 0)
     }
 
     async fn delete_user_threepids(&self, user: &UserId) -> Result<()> {
         sqlx::query("DELETE FROM user_threepids WHERE user_id = ?")
             .bind(user.as_str())
-            .execute(&self.pool)
+            .execute(&self.writer)
             .await?;
         Ok(())
     }
@@ -224,7 +224,7 @@ impl ThreepidStore for SqliteStore {
         .bind(medium)
         .bind(address)
         .bind(purpose.as_str())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.readers)
         .await?;
         row.as_ref().map(decode_session).transpose()
     }
@@ -232,7 +232,7 @@ impl ThreepidStore for SqliteStore {
     async fn threepid_session(&self, sid: &str) -> Result<Option<ThreepidSession>> {
         let row = sqlx::query("SELECT * FROM threepid_sessions WHERE sid = ?")
             .bind(sid)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&self.readers)
             .await?;
         row.as_ref().map(decode_session).transpose()
     }
@@ -244,12 +244,12 @@ impl ThreepidStore for SqliteStore {
     ) -> Result<ThreepidIssue> {
         let database: String =
             sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
-                .fetch_one(&self.pool)
+                .fetch_one(&self.readers)
                 .await?;
         let Some(reservation) = Reservation::acquire(&database, &session) else {
             return Ok(ThreepidIssue::InFlight);
         };
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let current = sqlx::query(
             "SELECT sid, expires_ts, validated_at, send_attempt, last_sent_ts, created_ts,
              CAST(round(unixepoch('subsec') * 1000) AS INTEGER) AS now_ms FROM threepid_sessions
@@ -308,7 +308,7 @@ impl ThreepidStore for SqliteStore {
         token_hash: &str,
         max_failures: i32,
     ) -> Result<ThreepidConfirmation> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let proof: Option<(bool, Option<String>, Option<Ts>, i32)> = sqlx::query_as(
             "SELECT token_hash = ?, next_link, validated_at, failures FROM threepid_sessions
              WHERE sid = ? AND client_secret = ? AND expires_ts > round(unixepoch('subsec') * 1000)",
@@ -340,7 +340,7 @@ impl ThreepidStore for SqliteStore {
     async fn delete_threepid_session(&self, sid: &str) -> Result<()> {
         sqlx::query("DELETE FROM threepid_sessions WHERE sid = ?")
             .bind(sid)
-            .execute(&self.pool)
+            .execute(&self.writer)
             .await?;
         Ok(())
     }
@@ -348,7 +348,7 @@ impl ThreepidStore for SqliteStore {
     async fn purge_expired_threepid_sessions(&self, now: Ts) -> Result<()> {
         sqlx::query("DELETE FROM threepid_sessions WHERE expires_ts <= ?")
             .bind(now)
-            .execute(&self.pool)
+            .execute(&self.writer)
             .await?;
         Ok(())
     }

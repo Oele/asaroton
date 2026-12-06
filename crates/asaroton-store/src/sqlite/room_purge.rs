@@ -13,7 +13,7 @@ impl SqliteStore {
         room: &RoomId,
         before: Option<StreamOrdering>,
     ) -> Result<u64> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let room = room.as_str();
         // Keep the selected set indexed inside SQLite, independent of deletion order.
         // TEMP tables are per connection. Creation and removal both roll back on failure.

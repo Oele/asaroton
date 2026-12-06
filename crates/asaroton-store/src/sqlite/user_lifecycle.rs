@@ -29,7 +29,7 @@ impl SqliteStore {
         .bind(avatar_url.is_some())
         .bind(avatar_url.flatten())
         .bind(user_id.as_str())
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -42,7 +42,7 @@ impl SqliteStore {
     ) -> Result<()> {
         // A field name is a literal JSON object key, including any quotes, dots or brackets.
         // Keep the read and replacement under the writer lock so independent updates compose.
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let Json(mut fields): Json<Map<String, Value>> =
             sqlx::query_scalar("SELECT profile_fields FROM users WHERE user_id = ?")
                 .bind(user.as_str())
@@ -64,7 +64,7 @@ impl SqliteStore {
     }
 
     pub async fn record_profile_update(&self, user: &UserId, field: &str) -> Result<i64> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let position = advance(&mut tx, SyncStream::ProfileUpdates).await?;
         sqlx::query(
             "INSERT INTO profile_updates (user_id, field_id, stream_id) VALUES (?, ?, ?)
@@ -92,7 +92,7 @@ impl SqliteStore {
         .bind(since)
         .bind(until)
         .bind(fields.map(Json))
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         rows.into_iter()
             .map(|(user, field)| {
@@ -105,7 +105,7 @@ impl SqliteStore {
 
     pub async fn deactivate_account(&self, user: &UserId) -> Result<()> {
         // Serialize deactivation with issuing sessions and binding login addresses.
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         for statement in [
             "UPDATE users SET is_deactivated = 1, password_hash = NULL,
                               credential_version = credential_version + 1 WHERE user_id = ?",
@@ -130,7 +130,7 @@ impl SqliteStore {
         }
         sqlx::query("UPDATE users SET is_deactivated = 0 WHERE user_id = ?")
             .bind(user.as_str())
-            .execute(&self.pool)
+            .execute(&self.writer)
             .await?;
         Ok(())
     }
@@ -143,14 +143,14 @@ impl SqliteStore {
         )
         .bind(user.as_str())
         .bind(erased_ts)
-        .fetch_one(&self.pool)
+        .fetch_one(&self.writer)
         .await?)
     }
 
     pub async fn erased_users(&self) -> Result<Vec<(OwnedUserId, StreamOrdering)>> {
         let rows: Vec<(String, StreamOrdering)> =
             sqlx::query_as("SELECT user_id, erased_at FROM erased_users")
-                .fetch_all(&self.pool)
+                .fetch_all(&self.readers)
                 .await?;
         Ok(rows
             .into_iter()
@@ -168,7 +168,7 @@ impl SqliteStore {
         sqlx::query("UPDATE users SET is_admin = ? WHERE user_id = ?")
             .bind(admin)
             .bind(user.as_str())
-            .execute(&self.pool)
+            .execute(&self.writer)
             .await?;
         Ok(())
     }
@@ -177,7 +177,7 @@ impl SqliteStore {
         sqlx::query("UPDATE users SET is_locked = ? WHERE user_id = ?")
             .bind(locked)
             .bind(user.as_str())
-            .execute(&self.pool)
+            .execute(&self.writer)
             .await?;
         Ok(())
     }
@@ -186,7 +186,7 @@ impl SqliteStore {
         sqlx::query("UPDATE users SET is_suspended = ? WHERE user_id = ?")
             .bind(suspended)
             .bind(user.as_str())
-            .execute(&self.pool)
+            .execute(&self.writer)
             .await?;
         Ok(())
     }
@@ -198,7 +198,7 @@ impl SqliteStore {
         let pattern = query.name.as_deref().map(search_pattern);
         let filter = "WHERE (?1 IS NULL OR user_id REGEXP ?1 OR (display_name IS NOT NULL AND display_name REGEXP ?1))
                         AND (?2 OR NOT is_guest) AND (?3 OR NOT is_deactivated) AND (NOT ?4 OR is_admin)";
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.readers.begin().await?;
         let rows: Vec<UserRow> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT {USER_COLUMNS} FROM users {filter} ORDER BY user_id LIMIT ?5 OFFSET ?6"
         )))

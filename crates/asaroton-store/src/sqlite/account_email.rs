@@ -37,7 +37,7 @@ impl AccountEmailStore for SqliteStore {
     async fn active_credential_version(&self, user: &UserId) -> Result<Option<i64>> {
         Ok(sqlx::query_scalar(
             "SELECT credential_version FROM users WHERE user_id = ? AND NOT is_deactivated AND NOT is_locked"
-        ).bind(user.as_str()).fetch_optional(&self.pool).await?)
+        ).bind(user.as_str()).fetch_optional(&self.readers).await?)
     }
 
     async fn verified_email_addresses(&self, user: &UserId) -> Result<Vec<String>> {
@@ -47,7 +47,7 @@ impl AccountEmailStore for SqliteStore {
              ORDER BY t.address",
         )
         .bind(user.as_str())
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?)
     }
 
@@ -55,7 +55,7 @@ impl AccountEmailStore for SqliteStore {
         sqlx::query_scalar(
             "SELECT u.user_id FROM user_threepids t JOIN users u USING (user_id)
              WHERE t.medium = 'email' AND t.address = ? AND NOT u.is_deactivated AND NOT u.is_locked"
-        ).bind(address).fetch_optional(&self.pool).await?.map(stored_user).transpose()
+        ).bind(address).fetch_optional(&self.readers).await?.map(stored_user).transpose()
     }
 
     async fn put_email_verification(
@@ -65,7 +65,7 @@ impl AccountEmailStore for SqliteStore {
         digest: &str,
         expires_ts: Ts,
     ) -> Result<bool> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         if expires_ts <= now_ts() {
             return Ok(false);
         }
@@ -89,7 +89,7 @@ impl AccountEmailStore for SqliteStore {
         digest: &str,
         now: Ts,
     ) -> Result<bool> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let expiry: Option<Ts> = sqlx::query_scalar(
             "SELECT p.expires_ts FROM account_email_proofs p JOIN users u USING (user_id)
              WHERE p.purpose = 'verify' AND p.user_id = ? AND p.address = ? AND p.digest = ?
@@ -116,7 +116,7 @@ impl AccountEmailStore for SqliteStore {
     }
 
     async fn remove_email_address(&self, user: &UserId, address: &str) -> Result<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let suspended: Option<bool> = sqlx::query_scalar(
             "SELECT is_suspended FROM users WHERE user_id = ? AND NOT is_deactivated AND NOT is_locked",
         ).bind(user.as_str()).fetch_optional(&mut *tx).await?;
@@ -147,7 +147,7 @@ impl AccountEmailStore for SqliteStore {
     }
 
     async fn put_email_reset(&self, address: &str, digest: &str, expires_ts: Ts) -> Result<bool> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         if expires_ts <= now_ts() {
             return Ok(false);
         }
@@ -165,7 +165,7 @@ impl AccountEmailStore for SqliteStore {
     }
 
     async fn claim_email_reset(&self, digest: &str, now: Ts) -> Result<Option<OwnedUserId>> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let Some((user, _)) = live_reset(&mut tx, digest, false, now).await? else {
             return Ok(None);
         };
@@ -184,7 +184,7 @@ impl AccountEmailStore for SqliteStore {
         new_password_hash: &str,
         now: Ts,
     ) -> Result<Option<EmailResetResult>> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let Some((owner, expiry)) = live_reset(&mut tx, digest, true, now).await? else {
             return Ok(None);
         };

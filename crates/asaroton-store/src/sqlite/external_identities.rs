@@ -19,7 +19,7 @@ impl ExternalIdentityStore for SqliteStore {
         )
         .bind(issuer)
         .bind(subject)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.readers)
         .await?;
         row.map(|(id, name)| {
             let user = OwnedUserId::try_from(id).map_err(|e| Error::Corrupt(e.to_string()))?;
@@ -34,7 +34,7 @@ impl ExternalIdentityStore for SqliteStore {
              WHERE i.user_id = ? AND NOT u.is_deactivated AND NOT u.is_locked ORDER BY i.issuer, i.subject",
         )
         .bind(user.as_str())
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?)
     }
 
@@ -56,7 +56,7 @@ impl ExternalIdentityStore for SqliteStore {
         .bind(subject)
         .bind(user.as_str())
         .bind(expected_revision)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(linked.rows_affected() == 1)
     }
@@ -77,7 +77,7 @@ impl ExternalIdentityStore for SqliteStore {
         .bind(subject)
         .bind(user.as_str())
         .bind(expected_revision)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(removed.rows_affected() == 1)
     }

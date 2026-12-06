@@ -257,7 +257,7 @@ async fn read_current_pdus(
 #[async_trait]
 impl StateStore for SqliteStore {
     async fn state_at_group(&self, group: StateGroupId) -> Result<Vec<CurrentStateEntry>> {
-        read_group(&self.pool, group, None).await
+        read_group(&self.readers, group, None).await
     }
 
     async fn state_at_group_filtered(
@@ -265,7 +265,7 @@ impl StateStore for SqliteStore {
         group: StateGroupId,
         keys: &[StateKey],
     ) -> Result<Vec<CurrentStateEntry>> {
-        read_group(&self.pool, group, Some(keys)).await
+        read_group(&self.readers, group, Some(keys)).await
     }
 
     async fn state_group_before(&self, id: &EventId) -> Result<Option<StateGroupId>> {
@@ -275,7 +275,7 @@ impl StateStore for SqliteStore {
              WHERE e.event_id = ?",
         )
         .bind(id.as_str())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.readers)
         .await?;
         Ok(result.flatten())
     }
@@ -286,7 +286,7 @@ impl StateStore for SqliteStore {
         parent: Option<StateGroupId>,
         delta: &StateDelta,
     ) -> Result<StateGroupId> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let group = create_group(&mut tx, room.as_str(), parent, delta).await?;
         tx.commit().await?;
         Ok(group)
@@ -299,7 +299,7 @@ impl StateStore for SqliteStore {
              WHERE room_id = ? ORDER BY event_type, state_key",
             )
             .bind(room.as_str())
-            .fetch_all(&self.pool)
+            .fetch_all(&self.readers)
             .await?,
         )
     }
@@ -317,7 +317,7 @@ impl StateStore for SqliteStore {
         .bind(room.as_str())
         .bind(ty.to_string())
         .bind(key)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.readers)
         .await?;
         result
             .map(|id| OwnedEventId::try_from(id).map_err(|e| Error::Corrupt(e.to_string())))
@@ -325,7 +325,7 @@ impl StateStore for SqliteStore {
     }
 
     async fn current_state_pdus(&self, room: &RoomId) -> Result<Vec<StoredEvent>> {
-        read_current_pdus(&self.pool, room, None).await
+        read_current_pdus(&self.readers, room, None).await
     }
 
     async fn current_state_pdus_of_type(
@@ -334,7 +334,7 @@ impl StateStore for SqliteStore {
         ty: &StateEventType,
     ) -> Result<Vec<StoredEvent>> {
         read_current_pdus(
-            &self.pool,
+            &self.readers,
             room,
             Some(("AND c.event_type = ?2", ty.to_string())),
         )
@@ -349,7 +349,7 @@ impl StateStore for SqliteStore {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        read_current_pdus(&self.pool, room, Some((
+        read_current_pdus(&self.readers, room, Some((
             "AND (c.event_type, c.state_key) IN (SELECT value ->> 0, value ->> 1 FROM json_each(?2))",
             serde_json::to_string(keys)?,
         ))).await
@@ -360,7 +360,7 @@ impl StateStore for SqliteStore {
         room: &RoomId,
         delta: &CurrentStateDelta,
     ) -> Result<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         apply_state_delta(&mut tx, room.as_str(), delta).await?;
         tx.commit().await?;
         Ok(())

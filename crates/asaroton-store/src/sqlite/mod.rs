@@ -54,7 +54,9 @@ pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations-sqlite");
 /// SQLite operations for the storage pilot.
 #[derive(Clone, Debug)]
 pub struct SqliteStore {
-    pool: SqlitePool,
+    // Queue local writes in SQLx before competing for SQLite's file lock.
+    writer: SqlitePool,
+    readers: SqlitePool,
     search_plaintext: Arc<AtomicBool>,
 }
 
@@ -73,9 +75,10 @@ impl SqliteStore {
         // Simultaneous connections can both try to switch a fresh file to WAL.
         // SQLite may report BUSY immediately in that case, before its busy handler.
         let retry_until = tokio::time::Instant::now() + BUSY_TIMEOUT;
-        let pool = loop {
+        let writer = loop {
             let opened = SqlitePoolOptions::new()
-                .max_connections(4)
+                .max_connections(1)
+                .acquire_timeout(BUSY_TIMEOUT)
                 .connect_with(options.clone())
                 .await;
             match opened {
@@ -90,7 +93,10 @@ impl SqliteStore {
             }
         };
         let store = Self {
-            pool,
+            writer,
+            readers: SqlitePoolOptions::new()
+                .max_connections(4)
+                .connect_lazy_with(options.pragma("query_only", "ON")),
             search_plaintext: Arc::default(),
         };
         store.migrate_schema().await?;
@@ -98,7 +104,7 @@ impl SqliteStore {
             let (journal_mode, synchronous): (String, i64) = sqlx::query_as(
                 "SELECT journal_mode, synchronous FROM pragma_journal_mode, pragma_synchronous",
             )
-            .fetch_one(&store.pool)
+            .fetch_one(&store.writer)
             .await?;
             tracing::trace!(target: "asaroton::storage_timing", %journal_mode, synchronous, "SQLite durability settings");
         }
@@ -108,15 +114,15 @@ impl SqliteStore {
     async fn migrate_schema(&self) -> Result<()> {
         // SQLite's SQLx migrator does not take a migration lock. Reserve the writer
         // before reading applied versions, including when two openers race on a new file.
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         MIGRATOR.run_direct(None, &mut *tx, false).await?;
         tx.commit().await?;
         Ok(())
     }
 
-    /// Wait for leased connections and close the pool.
+    /// Wait for leased connections and close both pools.
     pub async fn close(&self) {
-        self.pool.close().await;
+        tokio::join!(self.writer.close(), self.readers.close());
     }
 }
 
@@ -175,6 +181,29 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn mutations_queue_in_order_while_reads_continue() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let db = SqliteStore::connect(&format!(
+            "sqlite://{}",
+            dir.path().join("queue.db").display()
+        ))
+        .await?;
+        // Reserve just the connection. A mutation that bypasses the queue could still
+        // take SQLite's file lock and commit before either of the queued writes.
+        let lease = db.writer.acquire().await?;
+        let first = db.reserve_backfill_orderings(1);
+        let second = db.reserve_backfill_orderings(1);
+        tokio::pin!(first, second);
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        assert_eq!(db.event_position().await?, 0);
+        drop(lease);
+        let (a, b) = tokio::try_join!(first, second)?;
+        assert_eq!((a, b), (vec![-1], vec![-2]));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn pooled_connections_use_the_same_durability_and_lock_settings() {
         let dir = tempfile::tempdir().unwrap();
         let db = SqliteStore::connect(&format!(
@@ -183,10 +212,15 @@ mod tests {
         ))
         .await
         .unwrap();
-        // Keep the first lease open so the second check runs on a different connection.
-        let mut a = db.pool.acquire().await.unwrap();
-        let mut b = db.pool.acquire().await.unwrap();
-        for connection in [&mut *a, &mut *b] {
+        let mut writer = db.writer.acquire().await.unwrap();
+        let mut a = db.readers.acquire().await.unwrap();
+        let mut b = db.readers.acquire().await.unwrap();
+        for (connection, reader) in [(&mut *writer, false), (&mut *a, true), (&mut *b, true)] {
+            let query_only: bool = sqlx::query_scalar("PRAGMA query_only")
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+            assert_eq!(query_only, reader);
             let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
                 .fetch_one(&mut *connection)
                 .await

@@ -66,7 +66,7 @@ pub(super) async fn public_rooms_text(
              GROUP BY r.room_id ORDER BY r.created_ts, r.room_id",
     )
     .bind(rooms.map(Json))
-    .fetch_all(&store.pool)
+    .fetch_all(&store.readers)
     .await?;
     rows.into_iter()
         .map(|r| {
@@ -96,7 +96,7 @@ pub(super) async fn list_rooms(
                  OR EXISTS (SELECT 1 FROM room_aliases a WHERE a.room_id = rooms.room_id AND a.alias REGEXP ?1)
                  OR EXISTS (SELECT 1 FROM current_state_events c JOIN events e ON e.event_id = c.event_id
                             WHERE c.room_id = rooms.room_id AND c.event_type = 'm.room.name' AND e.json REGEXP ?1)";
-    let mut tx = store.pool.begin().await?;
+    let mut tx = store.readers.begin().await?;
     let sql = format!(
         "SELECT {ROOM_COLUMNS} FROM rooms {filter} ORDER BY created_ts DESC, room_id LIMIT ?2 OFFSET ?3"
     );

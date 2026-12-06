@@ -63,7 +63,7 @@ impl SqliteStore {
         .bind(from)
         .bind(to)
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         rows.into_iter().map(StoredEvent::try_from).collect()
     }
@@ -91,7 +91,7 @@ impl SqliteStore {
         .bind(before)
         .bind(participant.map(UserId::as_str))
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         rows.iter()
             .map(|row| {
@@ -129,7 +129,7 @@ impl SqliteStore {
              ORDER BY stream_ordering",
         )
         .bind(Json(event_ids))
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         let bad_id = |err: ruma::IdParseError| Error::Corrupt(err.to_string());
         for row in rows {

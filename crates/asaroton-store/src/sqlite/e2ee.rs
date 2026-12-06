@@ -28,7 +28,7 @@ impl E2eeStore for SqliteStore {
         .bind(device_id.as_str())
         .bind(Json(keys))
         .bind(now_ts())
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -44,7 +44,7 @@ impl E2eeStore for SqliteStore {
         )
         .bind(user_id.as_str())
         .bind(device_id.as_str())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.readers)
         .await?;
         Ok(row.map(|json| json.0))
     }
@@ -54,7 +54,7 @@ impl E2eeStore for SqliteStore {
             "SELECT device_id, key_json FROM device_keys WHERE user_id = ? ORDER BY device_id",
         )
         .bind(user_id.as_str())
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         Ok(rows
             .into_iter()
@@ -63,7 +63,7 @@ impl E2eeStore for SqliteStore {
     }
 
     async fn delete_device_keys(&self, user_id: &UserId, device_id: &DeviceId) -> Result<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         for table in ["device_keys", "one_time_keys", "fallback_keys"] {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {table} WHERE user_id = ?1 AND device_id = ?2"
@@ -134,7 +134,7 @@ impl E2eeStore for SqliteStore {
         .bind(key_type)
         .bind(Json(key))
         .bind(now_ts())
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -150,7 +150,7 @@ impl E2eeStore for SqliteStore {
         )
         .bind(user_id.as_str())
         .bind(key_type)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.readers)
         .await?;
         Ok(row.map(|json| json.0))
     }
@@ -173,7 +173,7 @@ impl E2eeStore for SqliteStore {
         .bind(signing_user.as_str())
         .bind(signing_key)
         .bind(signature)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -189,7 +189,7 @@ impl E2eeStore for SqliteStore {
         )
         .bind(target_user.as_str())
         .bind(target_key)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         rows.into_iter()
             .map(|(user, key, signature)| Ok((decode_user(user)?, key, signature)))
@@ -226,7 +226,7 @@ impl E2eeStore for SqliteStore {
              JOIN device_keys k ON k.user_id = s.target_user_id AND k.device_id = s.target_key_id
              WHERE s.signing_user_id = s.target_user_id ORDER BY 1, 2",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         rows.into_iter()
             .map(|(user, device)| Ok((decode_user(user)?, OwnedDeviceId::from(device))))
@@ -299,7 +299,7 @@ impl E2eeStore for SqliteStore {
         .bind(device_id.as_str())
         .bind(Json(device_data))
         .bind(now_ts())
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -309,7 +309,7 @@ impl E2eeStore for SqliteStore {
             "SELECT device_id, device_data FROM dehydrated_devices WHERE user_id = ?",
         )
         .bind(user_id.as_str())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.readers)
         .await?;
         Ok(row.map(|(device, data)| (OwnedDeviceId::from(device), data.0)))
     }
@@ -345,7 +345,7 @@ impl E2eeStore for SqliteStore {
         .bind(Json(&p.data))
         .bind(now_ts())
         .bind(&p.access_token)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -360,7 +360,7 @@ impl E2eeStore for SqliteStore {
         )
         .bind(user_id.as_str())
         .bind(keep_token)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -370,7 +370,7 @@ impl E2eeStore for SqliteStore {
             .bind(user_id.as_str())
             .bind(app_id)
             .bind(pushkey)
-            .execute(&self.pool)
+            .execute(&self.writer)
             .await?;
         Ok(())
     }
@@ -378,7 +378,7 @@ impl E2eeStore for SqliteStore {
     async fn users_with_pushers(&self) -> Result<Vec<OwnedUserId>> {
         let ids: Vec<String> =
             sqlx::query_scalar("SELECT DISTINCT user_id FROM pushers WHERE kind = 'http'")
-                .fetch_all(&self.pool)
+                .fetch_all(&self.readers)
                 .await?;
         Ok(ids
             .into_iter()
@@ -391,7 +391,7 @@ impl E2eeStore for SqliteStore {
             "SELECT app_id, pushkey, kind, app_display_name, device_display_name, profile_tag, lang, data, access_token FROM pushers WHERE user_id = ?1",
         )
         .bind(user_id.as_str())
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         rows.into_iter()
             .map(|r| {

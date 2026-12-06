@@ -39,7 +39,7 @@ impl SqliteStore {
             "SELECT stream_ordering FROM appservice_positions WHERE appservice_id = ?",
         )
         .bind(appservice_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.readers)
         .await?
         .unwrap_or(0))
     }
@@ -55,7 +55,7 @@ impl SqliteStore {
         )
         .bind(appservice_id)
         .bind(position)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -76,7 +76,7 @@ impl SqliteStore {
              JOIN sync_stream_positions AS p ON p.name = 'profile_updates'
              WHERE e.singleton = 1",
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&self.readers)
         .await?;
         Ok(StreamPositions {
             events: row.try_get("events")?,

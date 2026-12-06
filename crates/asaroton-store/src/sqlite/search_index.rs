@@ -17,7 +17,7 @@ impl SqliteStore {
         after: i64,
         limit: usize,
     ) -> Result<(usize, Option<i64>)> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         // Even a message with a non-string body advances the cursor, so a caller
         // can continue past a batch containing no indexable text.
         let last: Option<i64> = sqlx::query_scalar(

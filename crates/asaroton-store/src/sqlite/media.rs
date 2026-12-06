@@ -48,7 +48,7 @@ impl MediaStore for SqliteStore {
         .bind(info.created_ts)
         .bind(info.uploaded_ts)
         .bind(info.quarantined)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         if written.rows_affected() == 0 {
             return Err(Error::AlreadyExists("media"));
@@ -68,7 +68,7 @@ impl MediaStore for SqliteStore {
         .bind(info.uploaded_ts)
         .bind(info.server_name.as_str())
         .bind(&info.media_id)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -77,7 +77,7 @@ impl MediaStore for SqliteStore {
         sqlx::query("SELECT * FROM media WHERE server_name = ? AND media_id = ?")
             .bind(server.as_str())
             .bind(media_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&self.readers)
             .await?
             .as_ref()
             .map(media_from_row)
@@ -101,7 +101,7 @@ impl MediaStore for SqliteStore {
         .bind(&thumb.method)
         .bind(&thumb.content_type)
         .bind(thumb.size)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -113,7 +113,7 @@ impl MediaStore for SqliteStore {
         )
         .bind(server.as_str())
         .bind(media_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         rows.into_iter()
             .map(|row| {
@@ -138,7 +138,7 @@ impl MediaStore for SqliteStore {
              )",
         )
         .bind(local.as_str())
-        .fetch_one(&self.pool)
+        .fetch_one(&self.readers)
         .await?)
     }
 
@@ -153,7 +153,7 @@ impl MediaStore for SqliteStore {
         )
         .bind(local.as_str())
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?
         .iter()
         .map(media_from_row)
@@ -161,7 +161,7 @@ impl MediaStore for SqliteStore {
     }
 
     async fn delete_media(&self, server: &ServerName, media_id: &str) -> Result<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("DELETE FROM media_thumbnails WHERE server_name = ? AND media_id = ?")
             .bind(server.as_str())
             .bind(media_id)
@@ -182,11 +182,11 @@ impl MediaStore for SqliteStore {
         )
         .bind(LEGACY_FROZEN_SINCE)
         .bind(now.to_string())
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         let value: String = sqlx::query_scalar("SELECT value FROM server_settings WHERE name = ?")
             .bind(LEGACY_FROZEN_SINCE)
-            .fetch_one(&self.pool)
+            .fetch_one(&self.readers)
             .await?;
         value
             .parse()

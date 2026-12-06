@@ -26,7 +26,7 @@ impl RoomStore for SqliteStore {
         .bind(alias.room_id.as_str())
         .bind(alias.creator.as_ref().map(|u| u.as_str()))
         .bind(now_ts())
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         if res.rows_affected() == 0 {
             return Err(Error::AlreadyExists("alias"));
@@ -46,7 +46,7 @@ impl RoomStore for SqliteStore {
         )))
         .bind(serde_json::to_string(rooms)?)
         .bind(since)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         rows.into_iter().map(Membership::try_from).collect()
     }
@@ -65,7 +65,7 @@ impl RoomStore for SqliteStore {
         )
         .bind(serde_json::to_string(rooms)?)
         .bind(user.as_str())
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         rows.into_iter()
             .map(|(room, pos)| {
@@ -92,7 +92,7 @@ impl RoomStore for SqliteStore {
         )
         .bind(room.as_str())
         .bind(server.as_str())
-        .fetch_one(&self.pool)
+        .fetch_one(&self.readers)
         .await?)
     }
 
@@ -104,7 +104,7 @@ impl RoomStore for SqliteStore {
         event: &EventId,
         client_txn_id: Option<&str>,
     ) -> Result<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let device = device.map_or("", DeviceId::as_str);
         let ts = now_ts();
         sqlx::query(
@@ -146,7 +146,7 @@ impl RoomStore for SqliteStore {
             "SELECT {ROOM_COLUMNS} FROM rooms WHERE room_id = ?1"
         )))
         .bind(room_id.as_str())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.readers)
         .await?;
         row.map(RoomInfo::try_from).transpose()
     }
@@ -154,7 +154,7 @@ impl RoomStore for SqliteStore {
     async fn room_exists(&self, room_id: &RoomId) -> Result<bool> {
         Ok(sqlx::query("SELECT 1 FROM rooms WHERE room_id = ?1")
             .bind(room_id.as_str())
-            .fetch_optional(&self.pool)
+            .fetch_optional(&self.readers)
             .await?
             .is_some())
     }
@@ -163,14 +163,14 @@ impl RoomStore for SqliteStore {
         sqlx::query("UPDATE rooms SET is_public = ?2 WHERE room_id = ?1")
             .bind(room_id.as_str())
             .bind(public)
-            .execute(&self.pool)
+            .execute(&self.writer)
             .await?;
         Ok(())
     }
 
     async fn public_room_count(&self) -> Result<i64> {
         let count = sqlx::query_scalar("SELECT count(*) FROM rooms WHERE is_public")
-            .fetch_one(&self.pool)
+            .fetch_one(&self.readers)
             .await?;
         Ok(count)
     }
@@ -181,7 +181,7 @@ impl RoomStore for SqliteStore {
         )))
         .bind(limit)
         .bind(offset)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         rows.into_iter().map(RoomInfo::try_from).collect()
     }
@@ -189,7 +189,7 @@ impl RoomStore for SqliteStore {
     async fn get_alias(&self, alias: &RoomAliasId) -> Result<Option<RoomAlias>> {
         let row = sqlx::query("SELECT alias, room_id, creator FROM room_aliases WHERE alias = ?1")
             .bind(alias.as_str())
-            .fetch_optional(&self.pool)
+            .fetch_optional(&self.readers)
             .await?;
         row.map(|r| {
             decode_alias(
@@ -204,7 +204,7 @@ impl RoomStore for SqliteStore {
     async fn delete_alias(&self, alias: &RoomAliasId) -> Result<()> {
         sqlx::query("DELETE FROM room_aliases WHERE alias = ?1")
             .bind(alias.as_str())
-            .execute(&self.pool)
+            .execute(&self.writer)
             .await?;
         Ok(())
     }
@@ -212,7 +212,7 @@ impl RoomStore for SqliteStore {
     async fn aliases_for_room(&self, room_id: &RoomId) -> Result<Vec<RoomAlias>> {
         let rows = sqlx::query("SELECT alias, room_id, creator FROM room_aliases WHERE room_id = ?1 ORDER BY created_ts, alias")
             .bind(room_id.as_str())
-            .fetch_all(&self.pool)
+            .fetch_all(&self.readers)
             .await?;
         rows.into_iter()
             .map(|r| {
@@ -231,7 +231,7 @@ impl RoomStore for SqliteStore {
         )
         .bind(user_id.as_str())
         .bind(membership)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         Ok(parse_ids(
             rows.into_iter().map(|r| r.get::<String, _>(0)).collect(),
@@ -248,7 +248,7 @@ impl RoomStore for SqliteStore {
         )))
         .bind(room_id.as_str())
         .bind(user_id.as_str())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.readers)
         .await?;
         row.map(Membership::try_from).transpose()
     }
@@ -260,7 +260,7 @@ impl RoomStore for SqliteStore {
         )))
         .bind(room_id.as_str())
         .bind(membership)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         rows.into_iter().map(Membership::try_from).collect()
     }
@@ -272,7 +272,7 @@ impl RoomStore for SqliteStore {
             "SELECT user_id FROM room_memberships WHERE room_id = ?1 AND membership = 'join'",
         )
         .bind(room_id.as_str())
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         for r in rows {
             if let Ok(uid) = OwnedUserId::try_from(r.get::<String, _>(0)) {
@@ -287,7 +287,7 @@ impl RoomStore for SqliteStore {
             "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships WHERE user_id = ?1 ORDER BY stream_ordering"
         )))
         .bind(user_id.as_str())
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         rows.into_iter().map(Membership::try_from).collect()
     }
@@ -302,7 +302,7 @@ impl RoomStore for SqliteStore {
         )))
         .bind(user_id.as_str())
         .bind(since)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         rows.into_iter().map(Membership::try_from).collect()
     }
@@ -319,7 +319,7 @@ impl RoomStore for SqliteStore {
         .bind(room_id.as_str())
         .bind(user_id.as_str())
         .bind(forgotten)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -334,7 +334,7 @@ impl RoomStore for SqliteStore {
             .bind(user_id.as_str())
             .bind(device_id.map_or("", DeviceId::as_str))
             .bind(txn_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&self.readers)
             .await?;
         row.map(|r| {
             OwnedEventId::try_from(r.get::<String, _>(0)).map_err(|e| Error::Corrupt(e.to_string()))
@@ -352,7 +352,7 @@ impl RoomStore for SqliteStore {
             .bind(user_id.as_str())
             .bind(device_id.map_or("", DeviceId::as_str))
             .bind(format!("event:{event_id}"))
-            .fetch_optional(&self.pool)
+            .fetch_optional(&self.readers)
             .await?;
         Ok(row.map(|r| r.get::<String, _>(0)))
     }
@@ -364,7 +364,7 @@ impl RoomStore for SqliteStore {
              WHERE m1.user_id = ? AND m1.membership = 'join'",
         )
         .bind(user_id.as_str())
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         rows.into_iter()
             .map(|r| {
@@ -379,7 +379,7 @@ impl RoomStore for SqliteStore {
             "SELECT count(*) FROM room_memberships WHERE room_id = ? AND membership = 'join'",
         )
         .bind(room_id.as_str())
-        .fetch_one(&self.pool)
+        .fetch_one(&self.readers)
         .await?;
         Ok(row.get::<i64, _>(0))
     }
@@ -390,7 +390,7 @@ impl RoomStore for SqliteStore {
         )
         .bind(since)
         .bind(upto)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.readers)
         .await?;
         Ok(crate::parse_ids(ids))
     }
@@ -398,7 +398,7 @@ impl RoomStore for SqliteStore {
     async fn rooms_with_state_type(&self, event_type: &str) -> Result<Vec<OwnedRoomId>> {
         let ids = sqlx::query_scalar(
             "SELECT DISTINCT room_id FROM current_state_events WHERE event_type = ? AND state_key = '' ORDER BY room_id",
-        ).bind(event_type).fetch_all(&self.pool).await?;
+        ).bind(event_type).fetch_all(&self.readers).await?;
         Ok(crate::parse_ids(ids))
     }
 

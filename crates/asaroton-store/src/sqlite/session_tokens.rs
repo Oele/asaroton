@@ -43,7 +43,7 @@ impl SqliteStore {
              AND NOT is_deactivated AND NOT is_locked AND NOT is_suspended)",
         )
         .bind(user.as_str())
-        .fetch_one(&self.pool)
+        .fetch_one(&self.readers)
         .await?)
     }
 
@@ -95,7 +95,7 @@ impl SqliteStore {
         .bind(client_id)
         .bind(OAUTH_ADMIN_SCOPE)
         .bind(trusted_oauth_client(client_id, trusted_clients))
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.readers)
         .await?)
     }
 
@@ -117,7 +117,7 @@ impl SqliteStore {
         .bind(client)
         .bind(scope)
         .bind(legacy)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         if inserted.rows_affected() == 0 {
             return Err(Error::AccountDeactivated);
@@ -143,7 +143,7 @@ impl SqliteStore {
         .bind(client)
         .bind(scope)
         .bind(legacy)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         if inserted.rows_affected() == 0 {
             return Err(Error::AccountDeactivated);
@@ -188,7 +188,7 @@ impl SqliteStore {
         &self,
         refresh_token: &str,
     ) -> Result<Option<AccessToken>> {
-        let mut conn = self.pool.acquire().await?;
+        let mut conn = self.readers.acquire().await?;
         current_access(&mut conn, refresh_token, now_ts()).await
     }
 
@@ -202,7 +202,7 @@ impl SqliteStore {
     ) -> Result<RefreshRotation> {
         // Reserve the writer before checking account eligibility or the existing pair.
         // Concurrent retries either reuse the committed pair or observe its revocation.
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let now = now_ts();
         let credential: Option<RotationSource> = sqlx::query_as(
             "SELECT r.user_id, u.is_deactivated, r.device_id, r.expires_ts, successor.token AS successor,
