@@ -77,6 +77,8 @@ const TABLE_VERSIONS: &[(&str, i64)] = &[
     ("key_backup_keys", 26),
     ("email_address_locks", 28),
     ("account_email_proofs", 28),
+    ("lithostroton_store", 29),
+    ("external_oidc_identities", 30),
 ];
 
 pub(super) const CREATE_HISTORY: &str = "CREATE TABLE IF NOT EXISTS asaroton_mysql_migrations (
