@@ -5356,3 +5356,61 @@ async fn erased_accounts_and_first_memberships(pool: PgPool) {
     assert!(store.get_push_rules(bob).await.unwrap().is_some());
     assert!(store.get_filter(bob, 1).await.unwrap().is_some());
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn rtc_leave_replacement_preserves_the_delegation_when_the_delay_is_missing(pool: PgPool) {
+    use asaroton_core::ruma::room_id;
+    use asaroton_store::{DelayedEvent, DelayedEventStore, DelegatedLeave, RtcStore};
+
+    let store = PostgresStore::from_pool(pool);
+    let original = DelegatedLeave {
+        delay_id: "original".into(),
+        user_id: user_id!("@alice:example.org").to_owned(),
+        room_id: room_id!("!call:example.org").to_owned(),
+        lk_room: "call".into(),
+        lk_identity: "alice-device".into(),
+        created_ts: 100,
+        connected_ts: Some(110),
+    };
+    let replacement = DelegatedLeave {
+        delay_id: "replacement".into(),
+        created_ts: 200,
+        connected_ts: None,
+        ..original.clone()
+    };
+    let delayed_event = |leave: &DelegatedLeave| DelayedEvent {
+        delay_id: leave.delay_id.clone(),
+        user_id: leave.user_id.clone(),
+        device_id: None,
+        room_id: leave.room_id.clone(),
+        event_type: "org.matrix.msc3401.call.member".into(),
+        state_key: Some(leave.user_id.to_string()),
+        content: json!({}),
+        delay_ms: 30_000,
+        running_since: leave.created_ts,
+        txn_id: None,
+        finalised: None,
+        sticky: None,
+    };
+    store
+        .add_delayed_event(&delayed_event(&original))
+        .await
+        .unwrap();
+    assert!(store.add_delegated_leave(&original).await.unwrap());
+
+    assert!(!store.add_delegated_leave(&replacement).await.unwrap());
+    assert_eq!(
+        store
+            .delegated_leave_for(&original.lk_room, &original.lk_identity)
+            .await
+            .unwrap(),
+        Some(original)
+    );
+
+    store
+        .add_delayed_event(&delayed_event(&replacement))
+        .await
+        .unwrap();
+    assert!(store.add_delegated_leave(&replacement).await.unwrap());
+    assert_eq!(store.delegated_leaves().await.unwrap(), [replacement]);
+}

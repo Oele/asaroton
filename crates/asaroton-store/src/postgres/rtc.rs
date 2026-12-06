@@ -164,8 +164,12 @@ impl RtcStore for PostgresStore {
         .bind(leave.connected_ts)
         .execute(&mut *tx)
         .await?;
+        if res.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
         tx.commit().await?;
-        Ok(res.rows_affected() > 0)
+        Ok(true)
     }
 
     async fn delegated_leaves(&self) -> Result<Vec<DelegatedLeave>> {
