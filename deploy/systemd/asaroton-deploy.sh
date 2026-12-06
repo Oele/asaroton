@@ -75,13 +75,13 @@ read_schema() {
 
 installed_image() {
   # 0: installed image; 1: unknown; 2: the unit's live executable has different contents.
-  local pid current_pid installed running compared=0
+  local expected=${1:-$BIN} pid current_pid installed running compared=0
   pid=$(systemctl show -p MainPID --value "$UNIT" 2>/dev/null) || return 1
   [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
-  installed=$(stat -Lc '%d:%i' -- "$BIN" 2>/dev/null) || return 1
+  installed=$(stat -Lc '%d:%i' -- "$expected" 2>/dev/null) || return 1
   running=$(stat -Lc '%d:%i' -- "/proc/$pid/exe" 2>/dev/null) || return 1
   if [[ $installed != "$running" ]]; then
-    cmp -s -- "$BIN" "/proc/$pid/exe" || compared=$?
+    cmp -s -- "$expected" "/proc/$pid/exe" || compared=$?
     [[ $compared -le 1 ]] || return 1
   fi
   current_pid=$(systemctl show -p MainPID --value "$UNIT" 2>/dev/null) || return 1
@@ -105,11 +105,28 @@ healthy() {
 }
 
 status() {
-  local code schema_version schema_migrations
-  code=$(curl -s -m 5 -o /dev/null -w '%{http_code}' "$HEALTH_URL" 2>/dev/null)
+  local code active digest='' image=unknown fd rc=0 schema_version schema_migrations
   read_schema
-  echo "host=$(hostname) running=$(short "$(sha_of "$BIN")") previous=$(short "$(sha_of "$BIN.previous")")" \
-       "active=$(eval "$ACTIVE_CMD" && echo yes || echo no) health=${code:-000} schema=$schema_version"
+  code=$(curl -s -m 5 -o /dev/null -w '%{http_code}' "$HEALTH_URL" 2>/dev/null)
+  active=$(eval "$ACTIVE_CMD" && echo yes || echo no)
+  # A deploy can replace BIN during this read-only check. Hash and compare the same file.
+  if { exec {fd}<"$BIN"; } 2>/dev/null; then
+    digest=$(sha_of "/proc/self/fd/$fd")
+    if [ "$IMAGE_CMD" = installed_image ]; then
+      installed_image "/proc/self/fd/$fd" || rc=$?
+    else
+      (eval "$IMAGE_CMD") >/dev/null 2>&1 || rc=$?
+    fi
+    if [[ -n $digest && "$BIN" -ef /proc/self/fd/$fd ]]; then
+      case "$rc" in
+        0) image=match ;;
+        2) image=different ;;
+      esac
+    fi
+    exec {fd}<&-
+  fi
+  echo "host=$(hostname) running=$(short "$digest") previous=$(short "$(sha_of "$BIN.previous")")" \
+       "active=$active health=${code:-000} schema=$schema_version image=$image"
 }
 
 restart_installed() {

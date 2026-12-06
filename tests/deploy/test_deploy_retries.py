@@ -35,7 +35,7 @@ class DeployRetries(unittest.TestCase):
         # A simulated sleep advances the clock. Health checks and restarts stay local.
         command("date", 'wc -l < "$WORK/ticks"')
         command("sleep", 'echo tick >> "$WORK/ticks"')
-        command("curl", '[ "$HEALTHY" = yes ]')
+        command("curl", '[ "$HEALTHY" = yes ]; if [ "$1" = -s ]; then printf 200; fi')
         command("id", '[ "$1" = -u ]; echo 1000')
         command("test-image", 'exit "$(cat "$WORK/image-code")"')
         (self.root / "ticks").touch()
@@ -91,6 +91,44 @@ IMAGE_CMD="${FIXTURE_IMAGE_CMD:-true}"
         self.install("P", ".previous")
         self.deploy("B", healthy=False, expected=2)
         self.assert_state("B", "P", "A", ["B"])
+
+    def test_status_reports_image_without_changing_the_service_or_binaries(self):
+        self.install("A")
+        self.install("P", ".previous")
+        self.install("R", ".replaced")
+        with (self.root / "config").open("a") as config:
+            config.write("""ACTIVE_CMD='[ "$HEALTHY" = yes ]'
+RESET_CMD='echo reset >> "$WORK/restarts"'
+""")
+        installed = hashlib.sha256(binary("A").encode()).hexdigest()[:12]
+        previous = hashlib.sha256(binary("P").encode()).hexdigest()[:12]
+        for code, image, active, health in ((0, "match", "yes", "200"), (2, "different", "yes", "200"),
+                                             (1, "unknown", "no", "000"), (17, "unknown", "yes", "200")):
+            with self.subTest(code=code):
+                (self.root / "image-code").write_text(str(code))
+                env = {**self.env, "HEALTHY": active, "FIXTURE_IMAGE_CMD": "test-image"}
+                result = subprocess.run(["bash", HELPER, "status"], env=env, capture_output=True,
+                                        text=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stdout.strip().split(), [
+                    f"host={os.uname().nodename}", f"running={installed}", f"previous={previous}",
+                    f"active={active}", f"health={health}", "schema=1", f"image={image}",
+                ])
+                self.assert_state("A", "P", "R", [])
+                self.assertFalse((self.root / "incoming").exists())
+
+    def test_status_reports_unknown_if_the_binary_is_replaced_during_the_image_check(self):
+        self.install("A")
+        self.install("B", ".next")
+        # The fixture publishes B after status hashes A, then reports a successful image check.
+        env = {**self.env, "HEALTHY": "yes", "FIXTURE_IMAGE_CMD": 'mv -- "$BIN.next" "$BIN"'}
+        result = subprocess.run(["bash", HELPER, "status"], env=env, capture_output=True,
+                                text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        fields = dict(field.split("=", 1) for field in result.stdout.split())
+        self.assertEqual(fields["running"], hashlib.sha256(binary("A").encode()).hexdigest()[:12])
+        self.assertEqual(fields["image"], "unknown")
+        self.assert_state("B", None, None, [])
 
     def test_new_release_needs_two_matching_image_samples(self):
         self.install("A")

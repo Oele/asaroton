@@ -38,6 +38,29 @@ announce() {   # best effort: an executable ~/.config/asaroton-deploy/announce i
   if [ -x "$hook" ]; then "$hook" "$1" >/dev/null 2>&1 || true; fi
 }
 
+check_after_soak() {
+  local report host running previous active health schema extensions field image=''
+  local -a fields
+  report=$(here status) || die "could not read local status after ${SOAK}s"
+  [[ $report != *$'\n'* ]] || die "unexpected multiline status after ${SOAK}s"
+  read -r host running previous active health schema extensions <<< "$report"
+  [[ $host == host=?* && $running == "running=${SHA:0:12}" && $previous == previous=?* &&
+     $active == active=yes && $health == health=200 && $schema == schema=* ]] ||
+    die "this machine is not running the expected healthy release after ${SOAK}s"
+  if [ -z "$extensions" ]; then
+    echo "deploy: legacy local helper reports the installed checksum and HTTP health only; running image unverified" >&2
+    return
+  fi
+  read -ra fields <<< "$extensions"
+  for field in "${fields[@]}"; do
+    if [[ $field == image=* ]]; then
+      [ -z "$image" ] || die "local helper returned conflicting image fields"
+      image=$field
+    fi
+  done
+  [ "$image" = image=match ] || die "local helper could not confirm the running image after ${SOAK}s (${image:-missing image field})"
+}
+
 case "$MODE" in
   status) here status; if [ -n "$REMOTE" ]; then there status; fi; exit 0 ;;
   rollback-local) here rollback; exit ;;
@@ -118,7 +141,7 @@ fi
 if [ "$MODE" = all ]; then
   echo "waiting ${SOAK}s before the remote host"
   sleep "$SOAK"
-  here status | grep -q "running=${SHA:0:12} .*active=yes health=200" || die "this machine is not healthy after ${SOAK}s; not touching $REMOTE"
+  check_after_soak
 fi
 if [ "$MODE" != local ]; then
   there "deploy $SHA" < "$BINARY"

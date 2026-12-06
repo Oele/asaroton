@@ -31,6 +31,9 @@ Before deploying, compare each host's database schema with the migrations in the
 revision. For systemd installations managed by `scripts/deploy.sh`, its `status` command
 prints `schema=` for the local host and the configured remote host. The `running=` value
 gives the first 12 hexadecimal characters of the installed binary's SHA-256 checksum.
+The receiver reports `image=match` when the unit's main process is running those bytes,
+`image=different` when it runs a different executable, and `image=unknown` when it
+cannot verify the process.
 On other installations the following read-only PostgreSQL query shows
 the recorded migrations and their outcomes.
 
@@ -373,8 +376,12 @@ proxy; asaroton answers them with an error when delegation is on. Clients discov
   `install-deploy.sh` sets it up and
   can admit an ssh key that is allowed to run only this tool. `scripts/deploy.sh` drives it:
   it deploys what is on `origin/main` after `scripts/check.sh` passes, the building machine
-  first and the remote host half a minute later. Each release builds in a temporary directory
-  under Cargo’s configured target directory. The launcher removes it after deployment.
+  first, then checks the local status after half a minute. It proceeds to the remote host
+  when the installed checksum matches the release, the unit is active, HTTP returns 200
+  and the receiver reports `image=match`. With a legacy local receiver that omits the
+  image field, the launcher warns and uses the checksum, unit and HTTP checks. Earlier
+  launchers ignore the image field. Each release builds in a temporary directory under
+  Cargo’s configured target directory. The launcher removes it after deployment.
 - `scripts/loadtest.py` is a synthetic client swarm for capacity checks and
   `scripts/fuzz.sh` runs the fuzz targets under `fuzz/` (needs the nightly toolchain).
 
