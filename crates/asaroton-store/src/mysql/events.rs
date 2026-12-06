@@ -1,4 +1,4 @@
-//! Atomic persistence of non-sticky events, their graph and room state.
+//! Atomic persistence of events, their graph and room state.
 
 use std::collections::BTreeSet;
 
@@ -38,12 +38,12 @@ impl MySqlStore {
         self.write_batch(events, WriteScope::AcceptedLive).await
     }
 
-    /// Store a non-sticky event, including an outlier or historical event, and its projections.
+    /// Store an event, including an outlier or historical event, and its projections.
     pub async fn persist_event(&self, ev: PersistEvent) -> Result<PersistedEvent> {
         self.write_one(&ev, WriteScope::TimelineAndHistory).await
     }
 
-    /// Store a batch of non-sticky events atomically, in input order.
+    /// Store a batch of events atomically, in input order.
     pub async fn persist_events(&self, events: Vec<PersistEvent>) -> Result<Vec<PersistedEvent>> {
         self.write_batch(&events, WriteScope::TimelineAndHistory)
             .await
@@ -68,6 +68,15 @@ impl MySqlStore {
         }
         tx.commit().await?;
         Ok(stored)
+    }
+
+    pub async fn set_forward_extremities(&self, room: &RoomId, ids: &[OwnedEventId]) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        streams::lock(&mut tx, SyncStream::Events).await?;
+        let pk = state::lock_room(&mut tx, room).await?;
+        graph::set_extremities(&mut tx, pk, ids).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Read one event using its registered room's version to decode the signed JSON.
@@ -115,7 +124,8 @@ impl MySqlStore {
 }
 
 fn require_live_event(ev: &PersistEvent) -> Result<()> {
-    if ev.pdu.rejected()
+    if asaroton_core::sticky::Sticky::of_canonical(ev.pdu.raw()).is_some()
+        || ev.pdu.rejected()
         || ev.soft_failed
         || ev.backfilled
         || ev.stream_ordering.is_some()
@@ -151,11 +161,6 @@ async fn write_event(
     if scope == WriteScope::AcceptedLive {
         require_live_event(ev)?;
     }
-    if asaroton_core::sticky::Sticky::of_canonical(ev.pdu.raw()).is_some() {
-        return Err(Error::Refused(
-            "MySQL sticky event persistence is unavailable".into(),
-        ));
-    }
     // Serialize the identity decision with both live and historical writers.
     streams::lock(tx, SyncStream::Events).await?;
     let pdu = &ev.pdu;
@@ -181,6 +186,7 @@ async fn write_event(
         }
     }
     let position = history::next_position(tx, ev).await?;
+    let is_new = existing.is_none();
     let pk = if let Some(old) = existing {
         // Preserve the signed bytes, graph, topology and first receipt timestamp.
         old.id
@@ -197,6 +203,9 @@ async fn write_event(
             .execute(&mut **tx).await?;
         Some(group)
     };
+    if !outlier && !pdu.rejected() && (is_new || !ev.soft_failed) {
+        super::sticky::record_sticky(tx, pk, room, is_new.then_some(pdu), ev.soft_failed).await?;
+    }
     if let Some(delta) = &ev.current_state_delta {
         state::apply_state_delta(tx, room, delta).await?;
     }
@@ -252,6 +261,7 @@ async fn insert_with_links(
     let pk = i64::try_from(result.last_insert_id())
         .map_err(|_| Error::Corrupt("event surrogate out of range".into()))?;
     graph::write_links(tx, room, pk, pdu.event_id(), &prev, &auth).await?;
+    super::relations::index_event(tx, pk, pdu).await?;
     Ok(pk)
 }
 

@@ -19,7 +19,7 @@ mod thread_subscriptions;
 mod threepids;
 mod users;
 
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "mysql"))]
 pub(crate) use events::MAX_STICKY_PER_SENDER;
 
 use std::time::Duration;

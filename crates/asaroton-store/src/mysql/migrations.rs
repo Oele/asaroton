@@ -43,6 +43,11 @@ const TABLE_VERSIONS: &[(&str, i64)] = &[
     ("receipts", 10),
     ("event_backfill_position", 11),
     ("event_txn_ids", 12),
+    ("sticky_events", 13),
+    ("soft_failed_sticky", 13),
+    ("event_relations", 14),
+    ("events_awaiting_auth", 15),
+    ("appservice_positions", 15),
 ];
 
 pub(super) const CREATE_HISTORY: &str = "CREATE TABLE IF NOT EXISTS asaroton_mysql_migrations (
@@ -157,6 +162,11 @@ async fn run_locked(conn: &mut MySqlConnection) -> Result<()> {
             }
         }
         conn.execute(migration.sql.clone()).await?;
+        if migration.version == 14 {
+            // Derive relations from the original stored Matrix events. Keep the migration
+            // pending until the resumable backfill has covered the existing timeline.
+            super::relations::backfill(conn).await?;
+        }
         sqlx::query("UPDATE asaroton_mysql_migrations SET success=TRUE WHERE version=?")
             .bind(migration.version)
             .execute(&mut *conn)

@@ -63,4 +63,45 @@ impl MySqlStore {
             profile_updates: row.try_get("profile_updates")?,
         })
     }
+
+    pub async fn appservice_position(&self, appservice_id: &str) -> Result<i64> {
+        let service = appservice_id.as_bytes();
+        Ok(sqlx::query_scalar(
+            "SELECT stream_ordering FROM appservice_positions
+             WHERE service_hash=UNHEX(SHA2(?,256)) AND appservice_id=?",
+        )
+        .bind(service)
+        .bind(service)
+        .fetch_optional(&self.pool)
+        .await?
+        .unwrap_or(0))
+    }
+
+    pub async fn set_appservice_position(&self, appservice_id: &str, position: i64) -> Result<()> {
+        let service = appservice_id.as_bytes();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO appservice_positions (appservice_id,stream_ordering) VALUES (?,?) AS new
+             ON DUPLICATE KEY UPDATE stream_ordering=new.stream_ordering",
+        )
+        .bind(service)
+        .bind(position)
+        .execute(&mut *tx)
+        .await?;
+        let exact: bool = sqlx::query_scalar(
+            "SELECT appservice_id=? FROM appservice_positions
+            WHERE service_hash=UNHEX(SHA2(?,256)) FOR SHARE",
+        )
+        .bind(service)
+        .bind(service)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !exact {
+            return Err(Error::Refused(
+                "application service identity digest collision".into(),
+            ));
+        }
+        tx.commit().await?;
+        Ok(())
+    }
 }

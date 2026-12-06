@@ -9,13 +9,17 @@ use crate::{Error, Result};
 
 mod account_data;
 mod accounts;
+mod auth_rechecks;
+mod event_graph;
 mod event_reads;
+mod event_updates;
 mod events;
 mod federation;
 mod memberships;
 mod migrations;
 mod one_time_keys;
 mod receipts;
+mod relations;
 mod room_directory;
 mod room_purge;
 mod room_store;
@@ -24,6 +28,7 @@ mod session_refresh;
 mod sessions;
 mod signing_keys;
 mod state;
+mod sticky;
 mod streams;
 #[cfg(test)]
 mod tests;

@@ -58,6 +58,9 @@ impl MySqlStore {
         streams::lock(&mut tx, SyncStream::Receipts).await?;
         outbox::prune(&mut tx, room, pk, before).await?;
         for statement in [
+            "DELETE a FROM events_awaiting_auth a
+             JOIN events e ON a.event_hash=e.event_hash AND a.event_id=e.event_id
+             JOIN rooms k ON k.id=e.room_pk AND k.room_hash=a.room_hash AND k.room_id=a.room_id",
             "DELETE q FROM federation_outbox q JOIN events e ON e.event_hash=UNHEX(SHA2(q.event_id,256)) AND e.event_id=q.event_id",
             "DELETE t FROM event_txn_ids t JOIN events e ON t.event_hash=e.event_hash AND t.event_id=e.event_id",
         ] {
@@ -128,6 +131,7 @@ async fn delete_room_records(
     // Remote invites, aliases, receipts and scoped account data can exist before
     // the local server learns the room; these use the complete protocol ID.
     for stmt in [
+        "DELETE FROM events_awaiting_auth WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?",
         "DELETE FROM invite_state WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?",
         "DELETE FROM room_aliases WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?",
         "DELETE FROM receipts WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?",
