@@ -1,29 +1,45 @@
 //! Experimental file-backed SQLite storage. Only the implemented operations are exposed.
 
 mod account_data;
+mod account_email;
 mod accounts;
 mod auth_rechecks;
+mod backup;
 mod delayed_events;
 mod device_streams;
+mod e2ee;
 mod event_reads;
+mod event_store;
 mod event_updates;
 mod events;
+mod external_identities;
 mod federation;
 mod keys;
 mod media;
+mod oauth;
 mod receipts;
 mod registration;
 mod relations;
 mod room_directory;
 mod room_purge;
 mod rooms;
+mod rtc;
+mod search;
+mod search_index;
+mod session_tokens;
 mod signing_keys;
 mod state;
 mod sticky;
 mod streams;
 mod thread_subscriptions;
+pub(crate) mod threepids;
+mod user_lifecycle;
+mod users;
 
-use std::time::Duration;
+use std::{
+    sync::{Arc, atomic::AtomicBool},
+    time::Duration,
+};
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{SqlitePool, migrate::Migrator};
@@ -39,6 +55,13 @@ pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations-sqlite");
 #[derive(Clone, Debug)]
 pub struct SqliteStore {
     pool: SqlitePool,
+    search_plaintext: Arc<AtomicBool>,
+}
+
+impl crate::Store for SqliteStore {
+    fn migrate(&self) -> futures::future::BoxFuture<'_, Result<()>> {
+        Box::pin(self.migrate_schema())
+    }
 }
 
 impl SqliteStore {
@@ -66,12 +89,29 @@ impl SqliteStore {
                 Err(error) => return Err(error.into()),
             }
         };
+        let store = Self {
+            pool,
+            search_plaintext: Arc::default(),
+        };
+        store.migrate_schema().await?;
+        if tracing::enabled!(target: "asaroton::storage_timing", tracing::Level::TRACE) {
+            let (journal_mode, synchronous): (String, i64) = sqlx::query_as(
+                "SELECT journal_mode, synchronous FROM pragma_journal_mode, pragma_synchronous",
+            )
+            .fetch_one(&store.pool)
+            .await?;
+            tracing::trace!(target: "asaroton::storage_timing", %journal_mode, synchronous, "SQLite durability settings");
+        }
+        Ok(store)
+    }
+
+    async fn migrate_schema(&self) -> Result<()> {
         // SQLite's SQLx migrator does not take a migration lock. Reserve the writer
         // before reading applied versions, including when two openers race on a new file.
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         MIGRATOR.run_direct(None, &mut *tx, false).await?;
         tx.commit().await?;
-        Ok(Self { pool })
+        Ok(())
     }
 
     /// Wait for leased connections and close the pool.

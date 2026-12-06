@@ -231,6 +231,15 @@ pub enum ThreepidPurpose {
     Registration,
 }
 
+impl ThreepidPurpose {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Add => "add",
+            Self::Registration => "registration",
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum ThreepidConfirmation {
     Confirmed(Option<String>),
@@ -272,16 +281,36 @@ pub enum ThreepidIssue {
 #[derive(Debug)]
 pub struct ThreepidDelivery {
     pub sid: String,
-    pub(crate) transaction: sqlx::Transaction<'static, sqlx::Postgres>,
+    pub(crate) transaction: ThreepidTransaction,
+}
+
+#[derive(Debug)]
+pub(crate) enum ThreepidTransaction {
+    Postgres(sqlx::Transaction<'static, sqlx::Postgres>),
+    #[cfg(feature = "sqlite")]
+    Sqlite(
+        sqlx::Transaction<'static, sqlx::Sqlite>,
+        crate::sqlite::threepids::Reservation,
+    ),
 }
 
 impl ThreepidDelivery {
     pub async fn commit(self) -> crate::Result<()> {
-        Ok(self.transaction.commit().await?)
+        match self.transaction {
+            ThreepidTransaction::Postgres(tx) => tx.commit().await?,
+            #[cfg(feature = "sqlite")]
+            ThreepidTransaction::Sqlite(tx, _reservation) => tx.commit().await?,
+        }
+        Ok(())
     }
 
     pub async fn rollback(self) -> crate::Result<()> {
-        Ok(self.transaction.rollback().await?)
+        match self.transaction {
+            ThreepidTransaction::Postgres(tx) => tx.rollback().await?,
+            #[cfg(feature = "sqlite")]
+            ThreepidTransaction::Sqlite(tx, _reservation) => tx.rollback().await?,
+        }
+        Ok(())
     }
 }
 
@@ -770,6 +799,36 @@ pub struct SearchQuery<'a> {
     pub limit: usize,
     /// Conditions of the query itself, so the count and the pages describe the filtered set.
     pub filter: &'a SearchFilter,
+}
+
+/// Whitespace-separated terms, with double-quoted phrases kept whole and terms shorter than
+/// `min_length` characters dropped (a trigram index needs three characters to be useful).
+pub(crate) fn substring_terms(query: &str, min_length: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    for c in query.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                if !quoted && !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                }
+            }
+            c if c.is_whitespace() && !quoted => {
+                if !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out.into_iter()
+        .filter(|t| t.chars().count() >= min_length.max(1))
+        .collect()
 }
 
 /// What `/search` results must also satisfy: the spec's `RoomEventFilter` fields and the

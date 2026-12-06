@@ -29,6 +29,20 @@ pub use types::*;
 /// Shared handle to a store.
 pub type DynStore = Arc<dyn Store>;
 
+/// Time the pool checkout and database BEGIN together. SQLite's BEGIN IMMEDIATE
+/// acquires the writer lock here. PostgreSQL may also wait for rows later in the transaction.
+async fn begin_event_transaction<T, E>(
+    begin: impl Future<Output = std::result::Result<T, E>>,
+) -> std::result::Result<T, E> {
+    let start = tracing::enabled!(target: "asaroton::storage_timing", tracing::Level::TRACE)
+        .then(std::time::Instant::now);
+    let transaction = begin.await?;
+    if let Some(start) = start {
+        tracing::trace!(target: "asaroton::storage_timing", wait_us = start.elapsed().as_micros(), "event transaction acquired");
+    }
+    Ok(transaction)
+}
+
 /// Users, devices and tokens.
 #[async_trait]
 pub trait UserStore: Send + Sync {

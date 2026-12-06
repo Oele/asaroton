@@ -71,7 +71,7 @@ struct Importer {
 }
 
 pub async fn run(config: Config, args: ImportArgs) -> anyhow::Result<()> {
-    let store = crate::server::connect_store(&config).await?;
+    let store = crate::server::connect_postgres_store(&config).await?;
     let dst = store.pool().clone();
     let src = PgPoolOptions::new()
         .max_connections(4)

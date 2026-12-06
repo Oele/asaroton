@@ -1,0 +1,413 @@
+//! Device and cross-signing keys, per-device messaging, and notification destinations.
+
+use async_trait::async_trait;
+use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, ServerName, UserId};
+use serde_json::Value;
+use sqlx::{Row, types::Json};
+
+use super::SqliteStore;
+use crate::{E2eeStore, Error, OneTimeKeyRow, Pusher, Result, ToDeviceMessage, Ts, now_ts};
+
+fn decode_user(value: String) -> Result<OwnedUserId> {
+    OwnedUserId::try_from(value).map_err(|e| Error::Corrupt(e.to_string()))
+}
+
+#[async_trait]
+impl E2eeStore for SqliteStore {
+    async fn set_device_keys(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+        keys: &Value,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO device_keys (user_id, device_id, key_json, updated_ts) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (user_id, device_id) DO UPDATE SET key_json = EXCLUDED.key_json, updated_ts = EXCLUDED.updated_ts",
+        )
+        .bind(user_id.as_str())
+        .bind(device_id.as_str())
+        .bind(Json(keys))
+        .bind(now_ts())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_device_keys(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+    ) -> Result<Option<Value>> {
+        let row: Option<Json<Value>> = sqlx::query_scalar(
+            "SELECT key_json FROM device_keys
+            WHERE user_id = ? AND device_id = ?",
+        )
+        .bind(user_id.as_str())
+        .bind(device_id.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|json| json.0))
+    }
+
+    async fn all_device_keys(&self, user_id: &UserId) -> Result<Vec<(OwnedDeviceId, Value)>> {
+        let rows: Vec<(String, Json<Value>)> = sqlx::query_as(
+            "SELECT device_id, key_json FROM device_keys WHERE user_id = ? ORDER BY device_id",
+        )
+        .bind(user_id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(device, keys)| (OwnedDeviceId::from(device), keys.0))
+            .collect())
+    }
+
+    async fn delete_device_keys(&self, user_id: &UserId, device_id: &DeviceId) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        for table in ["device_keys", "one_time_keys", "fallback_keys"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {table} WHERE user_id = ?1 AND device_id = ?2"
+            )))
+            .bind(user_id.as_str())
+            .bind(device_id.as_str())
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn add_one_time_keys(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+        keys: &[OneTimeKeyRow],
+    ) -> Result<()> {
+        SqliteStore::add_one_time_keys(self, user_id, device_id, keys).await
+    }
+
+    async fn count_one_time_keys(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+    ) -> Result<Vec<(String, i64)>> {
+        SqliteStore::count_one_time_keys(self, user_id, device_id).await
+    }
+
+    async fn claim_one_time_key(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+        algorithm: &str,
+    ) -> Result<Option<OneTimeKeyRow>> {
+        SqliteStore::claim_one_time_key(self, user_id, device_id, algorithm).await
+    }
+
+    async fn set_fallback_keys(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+        keys: &[OneTimeKeyRow],
+    ) -> Result<()> {
+        SqliteStore::set_fallback_keys(self, user_id, device_id, keys).await
+    }
+
+    async fn unused_fallback_algorithms(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+    ) -> Result<Vec<String>> {
+        SqliteStore::unused_fallback_algorithms(self, user_id, device_id).await
+    }
+
+    async fn set_cross_signing_key(
+        &self,
+        user_id: &UserId,
+        key_type: &str,
+        key: &Value,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO cross_signing_keys (user_id, key_type, key_json, updated_ts) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (user_id, key_type) DO UPDATE SET key_json = EXCLUDED.key_json, updated_ts = EXCLUDED.updated_ts",
+        )
+        .bind(user_id.as_str())
+        .bind(key_type)
+        .bind(Json(key))
+        .bind(now_ts())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_cross_signing_key(
+        &self,
+        user_id: &UserId,
+        key_type: &str,
+    ) -> Result<Option<Value>> {
+        let row: Option<Json<Value>> = sqlx::query_scalar(
+            "SELECT key_json FROM cross_signing_keys
+            WHERE user_id = ? AND key_type = ?",
+        )
+        .bind(user_id.as_str())
+        .bind(key_type)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|json| json.0))
+    }
+
+    async fn add_key_signature(
+        &self,
+        target_user: &UserId,
+        target_key: &str,
+        signing_user: &UserId,
+        signing_key: &str,
+        signature: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO key_signatures (target_user_id, target_key_id, signing_user_id, signing_key_id, signature)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (target_user_id, target_key_id, signing_user_id, signing_key_id) DO UPDATE SET signature = EXCLUDED.signature",
+        )
+        .bind(target_user.as_str())
+        .bind(target_key)
+        .bind(signing_user.as_str())
+        .bind(signing_key)
+        .bind(signature)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn key_signatures(
+        &self,
+        target_user: &UserId,
+        target_key: &str,
+    ) -> Result<Vec<(OwnedUserId, String, String)>> {
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT signing_user_id, signing_key_id, signature FROM key_signatures
+             WHERE target_user_id = ? AND target_key_id = ?",
+        )
+        .bind(target_user.as_str())
+        .bind(target_key)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(user, key, signature)| Ok((decode_user(user)?, key, signature)))
+            .collect()
+    }
+
+    async fn add_device_list_change(
+        &self,
+        user_id: &UserId,
+        device_id: Option<&DeviceId>,
+    ) -> Result<i64> {
+        SqliteStore::add_device_list_change(self, user_id, device_id).await
+    }
+
+    async fn device_list_changes_since(&self, since: i64, to: i64) -> Result<Vec<OwnedUserId>> {
+        SqliteStore::device_list_changes_since(self, since, to).await
+    }
+
+    async fn max_device_list_stream_id(&self) -> Result<i64> {
+        SqliteStore::max_device_list_stream_id(self).await
+    }
+
+    async fn previous_device_change(&self, user_id: &UserId, before: i64) -> Result<Option<i64>> {
+        SqliteStore::previous_device_change(self, user_id, before).await
+    }
+
+    async fn device_stream_ids(&self, user_id: &UserId) -> Result<Vec<(OwnedDeviceId, i64)>> {
+        SqliteStore::device_stream_ids(self, user_id).await
+    }
+
+    async fn owner_signed_devices(&self) -> Result<Vec<(OwnedUserId, OwnedDeviceId)>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT DISTINCT s.target_user_id, s.target_key_id FROM key_signatures s
+             JOIN device_keys k ON k.user_id = s.target_user_id AND k.device_id = s.target_key_id
+             WHERE s.signing_user_id = s.target_user_id ORDER BY 1, 2",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(user, device)| Ok((decode_user(user)?, OwnedDeviceId::from(device))))
+            .collect()
+    }
+
+    async fn add_to_device_message(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+        sender: &UserId,
+        event_type: &str,
+        content: &Value,
+    ) -> Result<i64> {
+        SqliteStore::add_to_device_message(self, user_id, device_id, sender, event_type, content)
+            .await
+    }
+
+    async fn add_remote_to_device_messages(
+        &self,
+        origin: &ServerName,
+        message_id: &str,
+        sender: &UserId,
+        event_type: &str,
+        messages: Vec<(OwnedUserId, OwnedDeviceId, Value)>,
+    ) -> Result<Option<i64>> {
+        SqliteStore::add_remote_to_device_messages(
+            self, origin, message_id, sender, event_type, messages,
+        )
+        .await
+    }
+
+    async fn prune_received_to_device(&self, before: Ts) -> Result<u64> {
+        SqliteStore::prune_received_to_device(self, before).await
+    }
+
+    async fn to_device_messages(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+        since: i64,
+        to: i64,
+        limit: usize,
+    ) -> Result<Vec<ToDeviceMessage>> {
+        SqliteStore::to_device_messages(self, user_id, device_id, since, to, limit).await
+    }
+
+    async fn delete_to_device_messages_up_to(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+        up_to: i64,
+    ) -> Result<()> {
+        SqliteStore::delete_to_device_messages_up_to(self, user_id, device_id, up_to).await
+    }
+
+    async fn set_dehydrated_device(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+        device_data: &Value,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO dehydrated_devices (user_id, device_id, device_data, created_ts)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (user_id) DO UPDATE SET device_id = EXCLUDED.device_id,
+                device_data = EXCLUDED.device_data, created_ts = EXCLUDED.created_ts",
+        )
+        .bind(user_id.as_str())
+        .bind(device_id.as_str())
+        .bind(Json(device_data))
+        .bind(now_ts())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn dehydrated_device(&self, user_id: &UserId) -> Result<Option<(OwnedDeviceId, Value)>> {
+        let row: Option<(String, Json<Value>)> = sqlx::query_as(
+            "SELECT device_id, device_data FROM dehydrated_devices WHERE user_id = ?",
+        )
+        .bind(user_id.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|(device, data)| (OwnedDeviceId::from(device), data.0)))
+    }
+
+    async fn max_to_device_stream_id(&self) -> Result<i64> {
+        SqliteStore::max_to_device_stream_id(self).await
+    }
+
+    async fn get_push_rules(&self, user_id: &UserId) -> Result<Option<(Value, i64)>> {
+        SqliteStore::get_push_rules(self, user_id).await
+    }
+
+    async fn set_push_rules(&self, user_id: &UserId, ruleset: &Value) -> Result<i64> {
+        SqliteStore::set_push_rules(self, user_id, ruleset).await
+    }
+
+    async fn set_pusher(&self, p: Pusher) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO pushers (user_id, app_id, pushkey, kind, app_display_name, device_display_name, profile_tag, lang, data, created_ts, access_token)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT (user_id, app_id, pushkey) DO UPDATE SET kind = EXCLUDED.kind, app_display_name = EXCLUDED.app_display_name,
+                device_display_name = EXCLUDED.device_display_name, profile_tag = EXCLUDED.profile_tag, lang = EXCLUDED.lang,
+                data = EXCLUDED.data, access_token = EXCLUDED.access_token",
+        )
+        .bind(p.user_id.as_str())
+        .bind(&p.app_id)
+        .bind(&p.pushkey)
+        .bind(&p.kind)
+        .bind(&p.app_display_name)
+        .bind(&p.device_display_name)
+        .bind(&p.profile_tag)
+        .bind(&p.lang)
+        .bind(Json(&p.data))
+        .bind(now_ts())
+        .bind(&p.access_token)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn delete_pushers_except_token(
+        &self,
+        user_id: &UserId,
+        keep_token: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query(
+            "DELETE FROM pushers WHERE user_id = ?1 AND (?2 IS NULL OR access_token IS NOT ?2)",
+        )
+        .bind(user_id.as_str())
+        .bind(keep_token)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn delete_pusher(&self, user_id: &UserId, app_id: &str, pushkey: &str) -> Result<()> {
+        sqlx::query("DELETE FROM pushers WHERE user_id = ?1 AND app_id = ?2 AND pushkey = ?3")
+            .bind(user_id.as_str())
+            .bind(app_id)
+            .bind(pushkey)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn users_with_pushers(&self) -> Result<Vec<OwnedUserId>> {
+        let ids: Vec<String> =
+            sqlx::query_scalar("SELECT DISTINCT user_id FROM pushers WHERE kind = 'http'")
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(ids
+            .into_iter()
+            .filter_map(|id| OwnedUserId::try_from(id).ok())
+            .collect())
+    }
+
+    async fn pushers(&self, user_id: &UserId) -> Result<Vec<Pusher>> {
+        let rows = sqlx::query(
+            "SELECT app_id, pushkey, kind, app_display_name, device_display_name, profile_tag, lang, data, access_token FROM pushers WHERE user_id = ?1",
+        )
+        .bind(user_id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(Pusher {
+                    user_id: user_id.to_owned(),
+                    app_id: r.try_get("app_id")?,
+                    pushkey: r.try_get("pushkey")?,
+                    kind: r.try_get("kind")?,
+                    app_display_name: r.try_get("app_display_name")?,
+                    device_display_name: r.try_get("device_display_name")?,
+                    profile_tag: r.try_get("profile_tag")?,
+                    lang: r.try_get("lang")?,
+                    data: r.try_get::<Json<Value>, _>("data")?.0,
+                    access_token: r.try_get("access_token")?,
+                })
+            })
+            .collect()
+    }
+}

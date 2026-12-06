@@ -1,11 +1,14 @@
 //! Atomic persistence of timeline events, outliers, and their room state.
 
+use std::sync::atomic::Ordering;
+
 use asaroton_core::{Pdu, canonical};
 use ruma::{EventId, OwnedEventId, RoomId};
 use sqlx::SqliteConnection;
 
 use super::{
     SqliteStore,
+    search_index::retain_plaintext,
     state::{apply_state_delta, group_for_event},
 };
 use crate::postgres::{EVENT_COLUMNS, EventRow};
@@ -49,10 +52,12 @@ impl SqliteStore {
 
     /// Events later in the batch can reference earlier writes, including state groups.
     pub async fn persist_events(&self, events: Vec<PersistEvent>) -> Result<Vec<PersistedEvent>> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx =
+            crate::begin_event_transaction(self.pool.begin_with("BEGIN IMMEDIATE")).await?;
         let mut stored = Vec::with_capacity(events.len());
+        let keep_plaintext = self.search_plaintext.load(Ordering::Relaxed);
         for event in &events {
-            stored.push(persist_one(&mut tx, event).await?);
+            stored.push(persist_one(&mut tx, event, keep_plaintext).await?);
         }
         tx.commit().await?;
         Ok(stored)
@@ -73,8 +78,14 @@ impl SqliteStore {
     }
 
     async fn write_event(&self, event: &PersistEvent) -> Result<PersistedEvent> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let stored = persist_one(&mut tx, event).await?;
+        let mut tx =
+            crate::begin_event_transaction(self.pool.begin_with("BEGIN IMMEDIATE")).await?;
+        let stored = persist_one(
+            &mut tx,
+            event,
+            self.search_plaintext.load(Ordering::Relaxed),
+        )
+        .await?;
         tx.commit().await?;
         Ok(stored)
     }
@@ -108,14 +119,19 @@ impl SqliteStore {
         if event_ids.is_empty() {
             return Ok(0);
         }
-        let updated = sqlx::query(
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let updated: Vec<i64> = sqlx::query_scalar(
             "UPDATE events SET rejected = 0
-             WHERE event_id IN (SELECT value FROM json_each(?)) AND rejected",
+             WHERE event_id IN (SELECT value FROM json_each(?)) AND rejected RETURNING stream_ordering",
         )
         .bind(sqlx::types::Json(event_ids))
-        .execute(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
-        Ok(updated.rows_affected())
+        if self.search_plaintext.load(Ordering::Relaxed) && !updated.is_empty() {
+            retain_plaintext(&mut tx, &updated).await?;
+        }
+        tx.commit().await?;
+        Ok(updated.len() as u64)
     }
 
     /// Highest committed live event position. It survives room deletion and restart.
@@ -176,7 +192,11 @@ struct ExistingEvent {
     received_ts: i64,
 }
 
-async fn persist_one(conn: &mut SqliteConnection, ev: &PersistEvent) -> Result<PersistedEvent> {
+async fn persist_one(
+    conn: &mut SqliteConnection,
+    ev: &PersistEvent,
+    keep_plaintext: bool,
+) -> Result<PersistedEvent> {
     let pdu = &ev.pdu;
     let room = pdu.room_id().as_str();
     let id = pdu.event_id();
@@ -233,6 +253,9 @@ async fn persist_one(conn: &mut SqliteConnection, ev: &PersistEvent) -> Result<P
         Some(group)
     };
 
+    if keep_plaintext && !pdu.rejected() && !ev.soft_failed {
+        retain_plaintext(conn, &[ordering]).await?;
+    }
     if !outlier && !pdu.rejected() && (existing.is_none() || !ev.soft_failed) {
         super::sticky::record_sticky(conn, pdu, ordering, received_ts, ev.soft_failed).await?;
     }
@@ -419,6 +442,7 @@ mod tests {
                 .max_connections(1)
                 .connect_with(reader.pool.connect_options().as_ref().clone())
                 .await?,
+            ..reader.clone()
         };
         let room = room_id!("!batch:example.org");
         reader

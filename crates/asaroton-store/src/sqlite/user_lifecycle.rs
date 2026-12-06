@@ -1,0 +1,230 @@
+//! Local profiles, account lifecycle and the administrator's user listing.
+
+use ruma::{OwnedUserId, UserId};
+use serde_json::{Map, Value};
+use sqlx::{AssertSqlSafe, types::Json};
+
+use super::{SqliteStore, room_directory::search_pattern, streams::advance};
+use crate::{
+    Error, Result, StreamOrdering, SyncStream, Ts, User, UserListQuery,
+    account_rows::{USER_COLUMNS, UserRow},
+};
+
+impl SqliteStore {
+    pub async fn set_profile(
+        &self,
+        user_id: &UserId,
+        display_name: Option<Option<&str>>,
+        avatar_url: Option<Option<&str>>,
+    ) -> Result<()> {
+        if display_name.is_none() && avatar_url.is_none() {
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE users SET display_name = CASE WHEN ? THEN ? ELSE display_name END,
+                              avatar_url = CASE WHEN ? THEN ? ELSE avatar_url END WHERE user_id = ?",
+        )
+        .bind(display_name.is_some())
+        .bind(display_name.flatten())
+        .bind(avatar_url.is_some())
+        .bind(avatar_url.flatten())
+        .bind(user_id.as_str())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_profile_field(
+        &self,
+        user: &UserId,
+        key: &str,
+        value: Option<&Value>,
+    ) -> Result<()> {
+        // A field name is a literal JSON object key, including any quotes, dots or brackets.
+        // Keep the read and replacement under the writer lock so independent updates compose.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let Json(mut fields): Json<Map<String, Value>> =
+            sqlx::query_scalar("SELECT profile_fields FROM users WHERE user_id = ?")
+                .bind(user.as_str())
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(Error::NotFound("user"))?;
+        if let Some(value) = value {
+            fields.insert(key.to_owned(), value.clone());
+        } else {
+            fields.remove(key);
+        }
+        sqlx::query("UPDATE users SET profile_fields = ? WHERE user_id = ?")
+            .bind(Json(fields))
+            .bind(user.as_str())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn record_profile_update(&self, user: &UserId, field: &str) -> Result<i64> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let position = advance(&mut tx, SyncStream::ProfileUpdates).await?;
+        sqlx::query(
+            "INSERT INTO profile_updates (user_id, field_id, stream_id) VALUES (?, ?, ?)
+             ON CONFLICT (user_id, field_id) DO UPDATE SET stream_id = excluded.stream_id",
+        )
+        .bind(user.as_str())
+        .bind(field)
+        .bind(position)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(position)
+    }
+
+    pub async fn profile_updates_between(
+        &self,
+        since: i64,
+        until: i64,
+        fields: Option<&[String]>,
+    ) -> Result<Vec<(OwnedUserId, String)>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT user_id, field_id FROM profile_updates WHERE stream_id > ?1 AND stream_id <= ?2
+               AND (?3 IS NULL OR field_id IN (SELECT value FROM json_each(?3))) ORDER BY stream_id",
+        )
+        .bind(since)
+        .bind(until)
+        .bind(fields.map(Json))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(user, field)| {
+                let id = OwnedUserId::try_from(user)
+                    .map_err(|e| Error::Corrupt(format!("profile_updates.user_id: {e}")))?;
+                Ok((id, field))
+            })
+            .collect()
+    }
+
+    pub async fn deactivate_account(&self, user: &UserId) -> Result<()> {
+        // Serialize deactivation with issuing sessions and binding login addresses.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        for statement in [
+            "UPDATE users SET is_deactivated = 1, password_hash = NULL,
+                              credential_version = credential_version + 1 WHERE user_id = ?",
+            "DELETE FROM user_threepids WHERE user_id = ?",
+            "DELETE FROM access_tokens WHERE user_id = ?",
+            "DELETE FROM refresh_tokens WHERE user_id = ?",
+            "DELETE FROM devices WHERE user_id = ?",
+            "DELETE FROM to_device_messages WHERE user_id = ?",
+        ] {
+            sqlx::query(statement)
+                .bind(user.as_str())
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn set_deactivated(&self, user: &UserId, deactivated: bool) -> Result<()> {
+        if deactivated {
+            return self.deactivate_account(user).await;
+        }
+        sqlx::query("UPDATE users SET is_deactivated = 0 WHERE user_id = ?")
+            .bind(user.as_str())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn mark_erased(&self, user: &UserId, erased_ts: Ts) -> Result<StreamOrdering> {
+        Ok(sqlx::query_scalar(
+            "INSERT INTO erased_users (user_id, erased_at, erased_ts)
+             VALUES (?, (SELECT COALESCE(MAX(stream_ordering), 0) FROM events), ?)
+             ON CONFLICT (user_id) DO UPDATE SET user_id = excluded.user_id RETURNING erased_at",
+        )
+        .bind(user.as_str())
+        .bind(erased_ts)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    pub async fn erased_users(&self) -> Result<Vec<(OwnedUserId, StreamOrdering)>> {
+        let rows: Vec<(String, StreamOrdering)> =
+            sqlx::query_as("SELECT user_id, erased_at FROM erased_users")
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, at)| match OwnedUserId::try_from(id) {
+                Ok(user) => Some((user, at)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "skipping corrupt user ID in erased_users");
+                    None
+                }
+            })
+            .collect())
+    }
+
+    pub async fn set_admin(&self, user: &UserId, admin: bool) -> Result<()> {
+        sqlx::query("UPDATE users SET is_admin = ? WHERE user_id = ?")
+            .bind(admin)
+            .bind(user.as_str())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_locked(&self, user: &UserId, locked: bool) -> Result<()> {
+        sqlx::query("UPDATE users SET is_locked = ? WHERE user_id = ?")
+            .bind(locked)
+            .bind(user.as_str())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_suspended(&self, user: &UserId, suspended: bool) -> Result<()> {
+        sqlx::query("UPDATE users SET is_suspended = ? WHERE user_id = ?")
+            .bind(suspended)
+            .bind(user.as_str())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn list_users(&self, query: &UserListQuery) -> Result<(Vec<User>, i64)> {
+        if query.limit < 0 || query.offset < 0 {
+            return Err(Error::Refused("negative user page limit or offset".into()));
+        }
+        let pattern = query.name.as_deref().map(search_pattern);
+        let filter = "WHERE (?1 IS NULL OR user_id REGEXP ?1 OR (display_name IS NOT NULL AND display_name REGEXP ?1))
+                        AND (?2 OR NOT is_guest) AND (?3 OR NOT is_deactivated) AND (NOT ?4 OR is_admin)";
+        let mut tx = self.pool.begin().await?;
+        let rows: Vec<UserRow> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT {USER_COLUMNS} FROM users {filter} ORDER BY user_id LIMIT ?5 OFFSET ?6"
+        )))
+        .bind(&pattern)
+        .bind(query.include_guests)
+        .bind(query.include_deactivated)
+        .bind(query.admins_only)
+        .bind(query.limit)
+        .bind(query.offset)
+        .fetch_all(&mut *tx)
+        .await?;
+        let total = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM users {filter}"
+        )))
+        .bind(pattern)
+        .bind(query.include_guests)
+        .bind(query.include_deactivated)
+        .bind(query.admins_only)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok((
+            rows.into_iter()
+                .map(User::try_from)
+                .collect::<Result<_>>()?,
+            total,
+        ))
+    }
+}

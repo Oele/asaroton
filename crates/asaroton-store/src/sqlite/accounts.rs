@@ -12,6 +12,15 @@ use crate::{
     AccessToken, Device, Error, NewDeviceSession, RefreshToken, Result, TokenGrant, User, now_ts,
 };
 
+#[derive(sqlx::FromRow)]
+struct SessionAccount {
+    is_deactivated: bool,
+    is_locked: bool,
+    credential_version: i64,
+    password_available: bool,
+    admin_eligible: bool,
+}
+
 impl SqliteStore {
     pub async fn get_user(&self, user: &UserId) -> Result<Option<User>> {
         let row: Option<UserRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -80,7 +89,9 @@ impl SqliteStore {
     }
 
     pub async fn create_device_session(&self, session: NewDeviceSession<'_>) -> Result<()> {
-        self.issue_session(session, None, None).await
+        self.issue_session(session, None, None, None)
+            .await
+            .map(|_| ())
     }
 
     pub async fn create_device_session_for_password(
@@ -88,8 +99,9 @@ impl SqliteStore {
         session: NewDeviceSession<'_>,
         credential_version: i64,
     ) -> Result<()> {
-        self.issue_session(session, Some(credential_version), None)
+        self.issue_session(session, Some(credential_version), None, None)
             .await
+            .map(|_| ())
     }
 
     pub async fn create_device_session_for_email(
@@ -98,72 +110,145 @@ impl SqliteStore {
         address: &str,
         credential_version: i64,
     ) -> Result<()> {
-        self.issue_session(session, Some(credential_version), Some(address))
+        self.issue_session(session, Some(credential_version), Some(address), None)
             .await
+            .map(|_| ())
     }
 
-    async fn issue_session(
+    pub(super) async fn issue_session(
         &self,
         session: NewDeviceSession<'_>,
         checked: Option<i64>,
         address: Option<&str>,
-    ) -> Result<()> {
+        oauth: Option<(&str, &str)>,
+    ) -> Result<Vec<String>> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        // A password reset / account lock may have committed since password verification.
-        // A writer cannot interleave between this check and the device and token inserts.
-        let account: Option<(bool, bool, i64, bool)> = sqlx::query_as(
+        // Acquiring the writer before this read orders account changes, device reuse and issuance.
+        let account: Option<SessionAccount> = sqlx::query_as(
             "SELECT is_deactivated, is_locked, credential_version,
                     password_hash IS NOT NULL AND (?2 IS NULL OR EXISTS (
                         SELECT 1 FROM user_threepids
                         WHERE user_id = ?1 AND medium = 'email' AND address = ?2
-                    ))
+                    )) AS password_available,
+                    is_admin AND NOT is_deactivated AND NOT is_locked AND NOT is_suspended AS admin_eligible
              FROM users WHERE user_id = ?1",
         )
         .bind(session.user_id.as_str())
         .bind(address)
         .fetch_optional(&mut *tx)
         .await?;
-        match account {
-            None if checked.is_some() => return Err(Error::StalePasswordCredential),
-            None | Some((true, _, _, _)) => return Err(Error::AccountDeactivated),
-            Some((_, _, current, credential_available))
-                if checked.is_some_and(|version| !credential_available || current != version) =>
-            {
-                return Err(Error::StalePasswordCredential);
-            }
-            Some((_, true, _, _)) if checked.is_some() => return Err(Error::AccountLocked),
-            _ => {}
+        let (client, scope) = oauth.unzip();
+        let account = account.ok_or(if checked.is_some() {
+            Error::StalePasswordCredential
+        } else {
+            Error::AccountDeactivated
+        })?;
+        if scope.is_some_and(crate::has_oauth_admin_scope) && !account.admin_eligible {
+            return Err(Error::AdminGrantDenied);
         }
+        if account.is_deactivated {
+            return Err(Error::AccountDeactivated);
+        }
+        if checked.is_some_and(|version| {
+            account.credential_version != version
+                || (oauth.is_none() && !account.password_available)
+        }) {
+            return Err(Error::StalePasswordCredential);
+        }
+        if account.is_locked && (checked.is_some() || oauth.is_some()) {
+            return Err(Error::AccountLocked);
+        }
+        let revoked = if oauth.is_some() {
+            revoke_device_tokens(&mut tx, session.user_id, session.device_id).await?
+        } else {
+            Vec::new()
+        };
+
         let created_ts = now_ts();
         sqlx::query(
-            "INSERT INTO devices (user_id, device_id, display_name, created_ts)
-             VALUES (?, ?, ?, ?) ON CONFLICT (user_id, device_id) DO UPDATE
-             SET display_name = COALESCE(excluded.display_name, devices.display_name)",
+            "INSERT INTO devices (user_id, device_id, display_name, created_ts, oauth_client_id, oauth_scope)
+             VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (user_id, device_id) DO UPDATE
+             SET display_name = COALESCE(excluded.display_name, devices.display_name),
+                 oauth_client_id = COALESCE(excluded.oauth_client_id, devices.oauth_client_id),
+                 oauth_scope = COALESCE(excluded.oauth_scope, devices.oauth_scope)",
         )
         .bind(session.user_id.as_str())
         .bind(session.device_id.as_str())
         .bind(session.display_name)
         .bind(created_ts)
+        .bind(client)
+        .bind(scope)
         .execute(&mut *tx)
         .await?;
         if let Some(refresh) = session.refresh_token {
-            sqlx::query("INSERT INTO refresh_tokens (token, user_id, device_id, created_ts) VALUES (?, ?, ?, ?)")
-                .bind(refresh)
-            .bind(session.user_id.as_str())
-            .bind(session.device_id.as_str())
-                .bind(created_ts)
-            .execute(&mut *tx).await?;
-        }
-        sqlx::query("INSERT INTO access_tokens (token, user_id, device_id, created_ts, expires_ts, refresh_token)
-                     VALUES (?, ?, ?, ?, ?, ?)")
-            .bind(session.access_token)
+            sqlx::query(
+                "INSERT INTO refresh_tokens (token, user_id, device_id, created_ts, oauth_client_id, oauth_scope)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(refresh)
             .bind(session.user_id.as_str())
             .bind(session.device_id.as_str())
             .bind(created_ts)
-            .bind(session.access_expires_ts)
-            .bind(session.refresh_token)
-            .execute(&mut *tx).await?;
+            .bind(client)
+            .bind(scope)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query(
+            "INSERT INTO access_tokens (token, user_id, device_id, created_ts, expires_ts,
+                 refresh_token, oauth_client_id, oauth_scope) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(session.access_token)
+        .bind(session.user_id.as_str())
+        .bind(session.device_id.as_str())
+        .bind(created_ts)
+        .bind(session.access_expires_ts)
+        .bind(session.refresh_token)
+        .bind(client)
+        .bind(scope)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
+        Ok(revoked)
+    }
+
+    pub async fn create_device(
+        &self,
+        user: &UserId,
+        device: &DeviceId,
+        display_name: Option<&str>,
+    ) -> Result<Device> {
+        let row: DeviceRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO devices (user_id, device_id, display_name, created_ts)
+             VALUES (?, ?, ?, ?) ON CONFLICT (user_id, device_id) DO UPDATE
+             SET display_name = COALESCE(excluded.display_name, devices.display_name)
+             RETURNING {DEVICE_COLUMNS}"
+        )))
+        .bind(user.as_str())
+        .bind(device.as_str())
+        .bind(display_name)
+        .bind(now_ts())
+        .fetch_one(&self.pool)
+        .await?;
+        row.try_into()
+    }
+
+    pub async fn update_device(
+        &self,
+        user: &UserId,
+        device: &DeviceId,
+        display_name: Option<&str>,
+    ) -> Result<()> {
+        let updated =
+            sqlx::query("UPDATE devices SET display_name = ? WHERE user_id = ? AND device_id = ?")
+                .bind(display_name)
+                .bind(user.as_str())
+                .bind(device.as_str())
+                .execute(&self.pool)
+                .await?;
+        if updated.rows_affected() == 0 {
+            return Err(Error::NotFound("device"));
+        }
         Ok(())
     }
 
@@ -248,35 +333,7 @@ impl SqliteStore {
         refresh_token: &str,
     ) -> Result<Vec<String>> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        // Removing the predecessors and their access tokens acknowledges receipt of the
-        // successor. Match the authority as well as both principals on every credential.
-        let replaced = sqlx::query("DELETE FROM refresh_tokens
-            WHERE next_token = ?1 AND token <> ?1 AND EXISTS (
-                SELECT 1 FROM refresh_tokens AS current WHERE current.token = ?1
-                AND current.user_id = refresh_tokens.user_id AND current.device_id = refresh_tokens.device_id
-                AND current.oauth_client_id IS refresh_tokens.oauth_client_id
-                AND current.oauth_scope IS refresh_tokens.oauth_scope
-                AND current.legacy_oauth = refresh_tokens.legacy_oauth)
-            RETURNING token, user_id, device_id, oauth_client_id, oauth_scope, legacy_oauth")
-            .bind(refresh_token)
-            .fetch_all(&mut *tx).await?;
-        let mut revoked = Vec::new();
-        for row in replaced {
-            let tokens: Vec<String> = sqlx::query_scalar(
-                "DELETE FROM access_tokens WHERE refresh_token = ?
-                AND user_id = ? AND device_id = ? AND oauth_client_id IS ? AND oauth_scope IS ?
-                AND legacy_oauth = ? RETURNING token",
-            )
-            .bind(row.try_get::<String, _>("token")?)
-            .bind(row.try_get::<String, _>("user_id")?)
-            .bind(row.try_get::<String, _>("device_id")?)
-            .bind(row.try_get::<Option<String>, _>("oauth_client_id")?)
-            .bind(row.try_get::<Option<String>, _>("oauth_scope")?)
-            .bind(row.try_get::<bool, _>("legacy_oauth")?)
-            .fetch_all(&mut *tx)
-            .await?;
-            revoked.extend(tokens);
-        }
+        let revoked = revoke_predecessor(&mut tx, refresh_token).await?;
         tx.commit().await?;
         Ok(revoked)
     }
@@ -328,16 +385,54 @@ async fn revoke_device_tokens(
     conn: &mut sqlx::SqliteConnection,
     user: &UserId,
     device: &DeviceId,
-) -> Result<()> {
-    sqlx::query("DELETE FROM access_tokens WHERE user_id = ? AND device_id = ?")
-        .bind(user.as_str())
-        .bind(device.as_str())
-        .execute(&mut *conn)
-        .await?;
+) -> Result<Vec<String>> {
+    let revoked = sqlx::query_scalar(
+        "DELETE FROM access_tokens WHERE user_id = ? AND device_id = ? RETURNING token",
+    )
+    .bind(user.as_str())
+    .bind(device.as_str())
+    .fetch_all(&mut *conn)
+    .await?;
     sqlx::query("DELETE FROM refresh_tokens WHERE user_id = ? AND device_id = ?")
         .bind(user.as_str())
         .bind(device.as_str())
         .execute(conn)
         .await?;
-    Ok(())
+    Ok(revoked)
+}
+
+pub(super) async fn revoke_predecessor(
+    conn: &mut sqlx::SqliteConnection,
+    refresh_token: &str,
+) -> Result<Vec<String>> {
+    // Removing the predecessors and their access tokens acknowledges receipt of the
+    // successor. Match the authority as well as both principals on every credential.
+    let replaced = sqlx::query("DELETE FROM refresh_tokens
+            WHERE next_token = ?1 AND token <> ?1 AND EXISTS (
+                SELECT 1 FROM refresh_tokens AS current WHERE current.token = ?1
+                AND current.user_id = refresh_tokens.user_id AND current.device_id = refresh_tokens.device_id
+                AND current.oauth_client_id IS refresh_tokens.oauth_client_id
+                AND current.oauth_scope IS refresh_tokens.oauth_scope
+                AND current.legacy_oauth = refresh_tokens.legacy_oauth)
+            RETURNING token, user_id, device_id, oauth_client_id, oauth_scope, legacy_oauth")
+            .bind(refresh_token)
+            .fetch_all(&mut *conn).await?;
+    let mut revoked = Vec::new();
+    for row in replaced {
+        let tokens: Vec<String> = sqlx::query_scalar(
+            "DELETE FROM access_tokens WHERE refresh_token = ?
+                AND user_id = ? AND device_id = ? AND oauth_client_id IS ? AND oauth_scope IS ?
+                AND legacy_oauth = ? RETURNING token",
+        )
+        .bind(row.try_get::<String, _>("token")?)
+        .bind(row.try_get::<String, _>("user_id")?)
+        .bind(row.try_get::<String, _>("device_id")?)
+        .bind(row.try_get::<Option<String>, _>("oauth_client_id")?)
+        .bind(row.try_get::<Option<String>, _>("oauth_scope")?)
+        .bind(row.try_get::<bool, _>("legacy_oauth")?)
+        .fetch_all(&mut *conn)
+        .await?;
+        revoked.extend(tokens);
+    }
+    Ok(revoked)
 }

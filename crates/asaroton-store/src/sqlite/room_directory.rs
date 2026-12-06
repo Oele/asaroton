@@ -11,7 +11,7 @@ use sqlx::{Row, types::Json};
 /// PostgreSQL wraps its admin query in '%' and treats '%' and '_' as ILIKE
 /// wildcards. Escape every literal before handing the result to SQLite REGEXP.
 /// Wrapping first matters: a trailing backslash escapes the final percent.
-fn search_pattern(term: &str) -> String {
+pub(super) fn search_pattern(term: &str) -> String {
     let source = format!("%{term}%");
     let mut chars = source.chars();
     let mut literal = String::new();

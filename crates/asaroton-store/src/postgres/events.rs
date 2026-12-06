@@ -5,12 +5,12 @@ use sqlx::{FromRow, PgConnection, Row};
 use std::time::{Duration, Instant};
 
 use super::{EVENT_COLUMNS, EventRow, PostgresStore, strings};
-use crate::SyncStream as Stream;
 use crate::{
     AuthCiter, AwaitingAuth, Direction, Error, EventState, EventStore, PersistEvent,
     PersistedEvent, RelationRow, Result, SearchHit, SearchMode, SearchQuery, StoredEvent,
     StreamOrdering, ThreadSummary, now_ts, parse_ids, uint_to_i64,
 };
+use crate::{SyncStream as Stream, types::substring_terms};
 
 /// Whether writing this event puts something at the next live position that a sync goes by:
 /// a row in a timeline, or a membership, which carries its event's number too (an invitation
@@ -446,36 +446,6 @@ impl SearchArgs {
     }
 }
 
-/// Whitespace-separated terms, with double-quoted phrases kept whole and terms shorter than
-/// `min_length` characters dropped (a trigram index needs three characters to be useful).
-fn substring_terms(query: &str, min_length: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut quoted = false;
-    for c in query.chars() {
-        match c {
-            '"' => {
-                quoted = !quoted;
-                if !quoted && !current.is_empty() {
-                    out.push(std::mem::take(&mut current));
-                }
-            }
-            c if c.is_whitespace() && !quoted => {
-                if !current.is_empty() {
-                    out.push(std::mem::take(&mut current));
-                }
-            }
-            c => current.push(c),
-        }
-    }
-    if !current.is_empty() {
-        out.push(current);
-    }
-    out.into_iter()
-        .filter(|t| t.chars().count() >= min_length.max(1))
-        .collect()
-}
-
 /// Escapes `LIKE` metacharacters (the pattern uses `ESCAPE '\\'`).
 fn like_escape(s: &str) -> String {
     s.replace('\\', "\\\\")
@@ -666,7 +636,7 @@ impl EventStore for PostgresStore {
         // The streams before the connection: setting them up needs the pool itself.
         let streams = self.streams().await?;
         // The connection before the registration: waiting for one is no part of the write.
-        let mut tx = self.begin().await?;
+        let mut tx = crate::begin_event_transaction(self.begin()).await?;
         let mut writing = events
             .iter()
             .any(takes_a_place_in_the_stream)

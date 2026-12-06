@@ -18,15 +18,6 @@ use crate::{
 const SESSION_COLUMNS: &str = "sid, client_secret, medium, address, token_hash, send_attempt, \
      next_link, created_ts, last_sent_ts, expires_ts, validated_at, failures, purpose";
 
-impl ThreepidPurpose {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Add => "add",
-            Self::Registration => "registration",
-        }
-    }
-}
-
 fn session_from(r: &sqlx::postgres::PgRow) -> Result<ThreepidSession> {
     Ok(ThreepidSession {
         purpose: match r.try_get::<&str, _>("purpose")? {
@@ -430,7 +421,7 @@ impl ThreepidStore for PostgresStore {
         .await?;
         Ok(ThreepidIssue::Send(ThreepidDelivery {
             sid: session.sid,
-            transaction: tx,
+            transaction: crate::ThreepidTransaction::Postgres(tx),
         }))
     }
 

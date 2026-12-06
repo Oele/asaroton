@@ -6,7 +6,7 @@ use anyhow::Context;
 use asaroton_api::App;
 use asaroton_federation::{Federation, FederationConfig, hooks::Hooks};
 use asaroton_service::{Services, config::LegacyMedia};
-use asaroton_store::{EventStore, MediaStore, PostgresStore, Store, UserStore};
+use asaroton_store::{DynStore, EventStore, MediaStore, PostgresStore, Store, UserStore};
 use tracing_subscriber::{EnvFilter, Layer as _, layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::config::Config;
@@ -114,13 +114,25 @@ fn sfu_component_listed(listed: &[String], component: &str) -> bool {
     })
 }
 
-pub async fn connect_store(config: &Config) -> anyhow::Result<Arc<PostgresStore>> {
+pub async fn connect_postgres_store(config: &Config) -> anyhow::Result<Arc<PostgresStore>> {
     let store = PostgresStore::connect(&config.database_url, config.database_max_connections)
         .await
         .context("connecting to PostgreSQL")?;
     store.migrate().await.context("running migrations")?;
     store.set_search_plaintext(config.search.mode != crate::config::SearchMode::Word);
     Ok(Arc::new(store))
+}
+
+async fn connect_store(config: &Config) -> anyhow::Result<DynStore> {
+    #[cfg(feature = "sqlite-pilot")]
+    if config.database_url.starts_with("sqlite:") {
+        let store = asaroton_store::sqlite::SqliteStore::connect(&config.database_url)
+            .await
+            .context("opening SQLite and applying migrations")?;
+        store.set_search_plaintext(config.search.mode != crate::config::SearchMode::Word);
+        return Ok(Arc::new(store));
+    }
+    Ok(connect_postgres_store(config).await?)
 }
 
 /// `asaroton search-backfill`: store the plain text of every searchable event that lacks it, in
@@ -424,14 +436,25 @@ pub async fn migrate_only(config: Config) -> anyhow::Result<()> {
 }
 
 pub async fn registration_token(config: Config, valid_for_seconds: i64) -> anyhow::Result<()> {
-    use std::io::Write as _;
-
     let lifetime_ms = valid_for_seconds
         .checked_mul(1000)
         .context("--valid-for-seconds is too large to express in milliseconds")?;
+    #[cfg(feature = "sqlite-pilot")]
+    if config.database_url.starts_with("sqlite:") {
+        let store = asaroton_store::sqlite::SqliteStore::connect(&config.database_url)
+            .await
+            .context("opening SQLite and applying migrations")?;
+        return issue_registration_token(&store, lifetime_ms).await;
+    }
     let store = PostgresStore::connect(&config.database_url, 1)
         .await
         .context("connecting to PostgreSQL")?;
+    issue_registration_token(&store, lifetime_ms).await
+}
+
+async fn issue_registration_token(store: &dyn UserStore, lifetime_ms: i64) -> anyhow::Result<()> {
+    use std::io::Write as _;
+
     let token = asaroton_auth::generate_token("reg");
     let digest = asaroton_service::account::registration_invitation_digest(&token);
     store

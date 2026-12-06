@@ -2,7 +2,10 @@
 #![cfg(feature = "sqlite-pilot")]
 #![allow(clippy::unwrap_used)]
 
-use asaroton_store::sqlite::MIGRATOR;
+use asaroton_store::{
+    NewUser, UserStore,
+    sqlite::{MIGRATOR, SqliteStore},
+};
 use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 use std::{path::Path, process::Command};
 
@@ -21,6 +24,50 @@ async fn history(db: &mut SqliteConnection) -> Vec<i64> {
         .fetch_all(db)
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn registration_token_command_issues_a_single_use_sqlite_invitation() {
+    let directory = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}",
+        directory.path().join("accounts.sqlite").display()
+    );
+    let config = directory.path().join("server.toml");
+    std::fs::write(
+        &config,
+        format!("server_name = \"example.test\"\ndatabase_url = \"{url}\"\n"),
+    )
+    .unwrap();
+    let output = checked(
+        Command::new(env!("CARGO_BIN_EXE_asaroton"))
+            .env("RUST_LOG", "off")
+            .arg("--config")
+            .arg(config)
+            .args(["registration-token", "--valid-for-seconds", "900"]),
+    );
+    let token = output.trim();
+    assert!(token.starts_with("reg_"));
+    let digest = asaroton_service::account::registration_invitation_digest(token);
+    let db = SqliteStore::connect(&url).await.unwrap();
+    let users: &dyn UserStore = &db;
+    assert!(users.registration_invitation_valid(&digest).await.unwrap());
+    let account = NewUser {
+        user_id: ruma::user_id!("@invitee:example.test").to_owned(),
+        password_hash: None,
+        display_name: None,
+        is_admin: false,
+        is_guest: false,
+        appservice_id: None,
+    };
+    assert!(
+        users
+            .create_user_with_invitation(account, &digest)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(!users.registration_invitation_valid(&digest).await.unwrap());
 }
 
 #[tokio::test]
