@@ -13,9 +13,8 @@
 # What a deploy does, in order: receive the binary and compare its checksum with the one the
 # caller announced; run `--version` on it as the service user; keep the running binary as
 # `.previous`; install; restart; wait for the unit to be active and the client API to answer.
-# If that fails it restores the previous binary only when the schema readings before
-# and after the restart confirm the same version. An older binary may not start on a
-# newer schema.
+# If that fails it restores the previous binary only when all of the candidate's migrations
+# were already applied before the restart and the recorded history stayed the same.
 #
 # Settings: /etc/default/asaroton-deploy (see install-deploy.sh).
 set -u
@@ -32,7 +31,7 @@ MAX_BYTES=1073741824
 RESTART_CMD='systemctl restart "$UNIT"'
 RESET_CMD='systemctl reset-failed "$UNIT"'
 ACTIVE_CMD='systemctl is-active --quiet "$UNIT"'
-SCHEMA_CMD='runuser -u postgres -- psql -AtX "$DB" -c "select coalesce(max(version),0) from _sqlx_migrations"'
+SCHEMA_CMD=applied_migrations
 # shellcheck disable=SC1090
 [ -r "$CONF" ] && . "$CONF"
 
@@ -40,19 +39,37 @@ say() { echo "$*"; echo "$(date '+%F %T') $*" >> "$LOG" 2>/dev/null; }
 die() { say "FAILED: $*"; exit 1; }
 sha_of() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
 short() { printf '%.12s' "${1:-none}"; }
-schema() {
-  local version
-  # The marker preserves all rows, including a trailing empty row, through command substitution.
-  if version=$(set -o pipefail; eval "$SCHEMA_CMD" 2>/dev/null && printf '.'); then
-    version=${version%.}
-    version=${version%$'\n'}
-    # Normalize decimal strings without relying on the shell's integer range.
-    if [[ $version =~ ^0*([0-9]+)$ ]]; then
-      printf '%s\n' "${BASH_REMATCH[1]}"
-      return
-    fi
+applied_migrations() {
+  runuser -u postgres -- psql -AtX "$DB" -c \
+    "SELECT 'applied=' || coalesce(string_agg(version::text, ',' ORDER BY version), '')
+       FROM _sqlx_migrations HAVING bool_and(success) IS NOT FALSE"
+}
+
+read_line() {
+  local line
+  # Keep the record terminator through command substitution so extra empty rows are rejected.
+  line=$(set -o pipefail; "$@" && printf '.') || return 1
+  line=${line%.}
+  [[ -n $line ]] || return 1
+  line=${line%$'\n'}
+  [[ $line != *$'\n'* ]] || return 1
+  printf '%s' "$line"
+}
+
+read_schema() {
+  local record
+  schema_version=unknown
+  schema_migrations=unknown
+  record=$(read_line eval "$SCHEMA_CMD" 2>/dev/null) || return 0
+  if [[ $record =~ ^applied=([0-9]+(,[0-9]+)*)?$ ]]; then
+    schema_migrations=${record#applied=}
+    record=${schema_migrations##*,}
+    record=${record:-0}
   fi
-  printf '%s\n' unknown
+  # Older SCHEMA_CMD overrides report only the highest version. Keep it available for status.
+  if [[ $record =~ ^0*([0-9]+)$ ]]; then
+    schema_version=${BASH_REMATCH[1]}
+  fi
 }
 
 healthy() {
@@ -71,10 +88,11 @@ healthy() {
 }
 
 status() {
-  local code
+  local code schema_version schema_migrations
   code=$(curl -s -m 5 -o /dev/null -w '%{http_code}' "$HEALTH_URL" 2>/dev/null)
+  read_schema
   echo "host=$(hostname) running=$(short "$(sha_of "$BIN")") previous=$(short "$(sha_of "$BIN.previous")")" \
-       "active=$(eval "$ACTIVE_CMD" && echo yes || echo no) health=${code:-000} schema=$(schema)"
+       "active=$(eval "$ACTIVE_CMD" && echo yes || echo no) health=${code:-000} schema=$schema_version"
 }
 
 swap_in() {   # swap_in FILE: install FILE as the binary and restart
@@ -89,8 +107,16 @@ swap_in() {   # swap_in FILE: install FILE as the binary and restart
   eval "$RESTART_CMD" 8>&-
 }
 
+run_candidate() {
+  if [ "$(id -u)" = 0 ]; then
+    timeout 20 runuser -u "$SERVICE_USER" -- "$@" 8>&-
+  else
+    timeout 20 "$@" 8>&-
+  fi
+}
+
 deploy() {
-  local want=$1 got old schema_before schema_after started
+  local want=$1 got old schema_before schema_version schema_migrations migrations_before embedded started
   [[ "$want" =~ ^[0-9a-f]{64}$ ]] || die "the checksum must be 64 hex characters"
   mkdir -p "$INCOMING" && chmod 755 "$INCOMING" || die "cannot use $INCOMING"
   rm -f "$INCOMING"/asaroton.??????
@@ -105,12 +131,10 @@ deploy() {
   fi
   chmod 755 "$tmp"
   # Never run an uploaded binary as root, not even for --version.
-  if [ "$(id -u)" = 0 ]; then
-    timeout 20 runuser -u "$SERVICE_USER" -- "$tmp" --version 2>/dev/null | grep -q '^asaroton ' || die "the upload does not run as an asaroton binary"
-  else
-    timeout 20 "$tmp" --version 2>/dev/null | grep -q '^asaroton ' || die "the upload does not run as an asaroton binary"
-  fi
-  schema_before=$(schema)
+  run_candidate "$tmp" --version 2>/dev/null | grep -q '^asaroton ' || die "the upload does not run as an asaroton binary"
+  read_schema
+  schema_before=$schema_version
+  migrations_before=$schema_migrations
   # The running binary is kept aside as `.replaced` and only becomes `.previous` once the new
   # one is healthy, so a failed deploy does not cost the older rollback target.
   [ -f "$BIN" ] && cp -pf "$BIN" "$BIN.replaced"
@@ -118,22 +142,31 @@ deploy() {
   swap_in "$tmp" || die "could not install or restart; $BIN.replaced holds the old binary"
   if healthy; then
     [ -f "$BIN.replaced" ] && mv -f "$BIN.replaced" "$BIN.previous"
-    say "deployed $(short "$got") on $(hostname): healthy after $(( $(date +%s) - started ))s (previous $(short "$old"), schema $(schema))"
+    read_schema
+    say "deployed $(short "$got") on $(hostname): healthy after $(( $(date +%s) - started ))s (previous $(short "$old"), schema $schema_version)"
     return 0
   fi
-  schema_after=$(schema)
-  if [ "$schema_before" = unknown ] || [ "$schema_after" = unknown ]; then
-    say "FAILED: $(short "$got") is not healthy on $(hostname). Could not verify the database schema (before=$schema_before, after=$schema_after)." \
+  read_schema
+  if [ "$schema_before" = unknown ] || [ "$schema_version" = unknown ]; then
+    say "FAILED: $(short "$got") is not healthy on $(hostname). Could not verify the database schema (before=$schema_before, after=$schema_version)." \
         "Automatic rollback skipped. Check $BIN.replaced for the prior binary. Needs a person."
     exit 2
   fi
-  if [ "$schema_after" != "$schema_before" ]; then
-    say "FAILED: $(short "$got") is not healthy on $(hostname), and it changed the database schema from $schema_before to $schema_after." \
+  if [ "$schema_version" != "$schema_before" ]; then
+    say "FAILED: $(short "$got") is not healthy on $(hostname), and it changed the database schema from $schema_before to $schema_version." \
         "Automatic rollback skipped. Check $BIN.replaced for the prior binary. Needs a person."
     exit 2
   fi
   if [ ! -f "$BIN.replaced" ]; then
     say "FAILED: $(short "$got") is not healthy on $(hostname) and there is no prior binary for automatic rollback. Needs a person."
+    exit 2
+  fi
+  # A still-running migration may commit after the second reading. Only restore the old
+  # binary when the candidate already had nothing to apply at startup.
+  if [ "$migrations_before" = unknown ] || [ "$migrations_before" != "$schema_migrations" ] ||
+     ! embedded=$(read_line run_candidate "$tmp" migration-versions 2>/dev/null) || [ "$embedded" != "$migrations_before" ]; then
+    say "FAILED: $(short "$got") is not healthy on $(hostname). Cannot confirm that the candidate's migration history was fully applied before startup." \
+        "Automatic rollback skipped. The candidate stays installed and the prior binary is at $BIN.replaced. Needs a person."
     exit 2
   fi
   if swap_in "$BIN.replaced" && healthy; then

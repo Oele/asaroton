@@ -32,6 +32,8 @@ enum Command {
     Serve,
     /// Run database migrations and exit.
     Migrate,
+    /// Print the embedded forward migration versions in order, separated by commas.
+    MigrationVersions,
     /// Issue a single-use registration invitation and print its token.
     RegistrationToken {
         /// How long the invitation is valid, in seconds.
@@ -50,6 +52,15 @@ enum Command {
 
 fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
+    if matches!(cli.command, Some(Command::MigrationVersions)) {
+        let versions = asaroton_store::postgres::MIGRATOR
+            .iter()
+            .filter(|migration| !migration.migration_type.is_down_migration())
+            .map(|migration| migration.version.to_string())
+            .collect::<Vec<_>>();
+        println!("{}", versions.join(","));
+        return std::process::ExitCode::SUCCESS;
+    }
     let config = match config::Config::load(&cli.config) {
         Ok(config) => config,
         Err(e) => return failed_before_logging(&e),
@@ -88,7 +99,9 @@ fn main() -> std::process::ExitCode {
                     Command::ShowKey => server::show_key(config).await,
                     Command::SearchBackfill => server::search_backfill(config).await,
                     Command::ImportSynapse(args) => import_synapse::run(config, args).await,
-                    Command::LivekitConfig => unreachable!("handled before the runtime starts"),
+                    Command::MigrationVersions | Command::LivekitConfig => {
+                        unreachable!("handled before the runtime starts")
+                    }
                 }
             });
             // What had to be finished is finished by now (a server that stops waits for its

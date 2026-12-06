@@ -44,15 +44,24 @@ From a checkout at the candidate Git commit, list its migrations with
 git ls-tree --name-only HEAD:crates/asaroton-store/migrations
 ```
 
+The candidate binary's `asaroton migration-versions` command prints its embedded forward
+migration versions in order. It reads no configuration and needs no database connection.
+
 For example, upgrading from schema 31 to a build whose last file is
 `0038_token_oauth_grants.sql` applies migrations 0032 through 0038 on first startup.
 The server applies all seven even when optional OAuth and registration features are
 disabled. The `migrate` command also applies pending migrations. For the effect of
 migration 0038 on existing sessions, see [Administrative sessions](#administrative-sessions).
 
-Keep a consistent pre-upgrade backup and the matching binary. If a deployment fails
-its health check after the schema advances, the systemd deploy tool leaves the upgraded
-database in place and retains the replaced binary as `.replaced`. Manual rollback selects
+Keep a consistent pre-upgrade backup and the matching binary. A health check can time out
+while PostgreSQL is still applying a migration. The receiver restores the old binary
+automatically only if the database already recorded every candidate migration before
+startup and the same complete list is present at the deadline. It leaves the candidate
+installed and retains the replaced binary as `.replaced` if a migration was pending or
+either list is unavailable. This includes candidates predating `migration-versions`
+and custom `SCHEMA_CMD` settings that return only a numeric version. Check the service's
+health and migration history before another deployment can overwrite `.replaced`.
+Manual rollback selects
 `.previous`, which can refer to an earlier release after such a failure, and leaves the
 database at the newer schema.
 
@@ -342,8 +351,8 @@ proxy; asaroton answers them with an error when delegation is on. Clients discov
   `/etc/default/asaroton-watchdog`.
 - `deploy/systemd/asaroton-deploy.sh` installs a new binary on a host: it compares the
   checksum with the one announced, runs `--version` as the service user, restarts, waits for
-  the client API to answer and puts the previous binary back when it does not (unless the new
-  build changed the database schema, which needs a person). It clears the unit's failed state
+  the client API to answer and checks the [migration history](#upgrading-an-existing-asaroton-database)
+  before automatically restoring the previous binary on a timeout. It clears the unit's failed state
   before each restart: a binary that fails at once runs into the unit's start limit within the
   minute the tool waits, and the restart with the old binary would otherwise be refused.
   `install-deploy.sh` sets it up and
