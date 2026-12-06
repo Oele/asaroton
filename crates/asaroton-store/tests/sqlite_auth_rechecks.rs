@@ -4,7 +4,7 @@
 
 use asaroton_core::{SigningKey, builder::PduBuilder, room_version};
 use asaroton_store::{
-    AwaitingAuth, EventState, PersistEvent, RoomInfo, RoomStore, sqlite::SqliteStore,
+    AwaitingAuth, EventState, PersistEvent, RoomInfo, RoomStore, StoredEvent, sqlite::SqliteStore,
 };
 use ruma::{
     OwnedEventId, RoomId, RoomVersionId, event_id, events::TimelineEventType, room_id, server_name,
@@ -34,13 +34,7 @@ async fn deliveries_keep_the_first_schedule_and_retries_survive_reopen() {
         .await
         .unwrap();
 
-    assert!(
-        store
-            .events_awaiting_auth_due(1, 10)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert_eq!(store.events_awaiting_auth_due(1, 10).await.unwrap(), []);
     assert_eq!(
         store.events_awaiting_auth_due(5, 10).await.unwrap()[0].event_id,
         second
@@ -54,15 +48,9 @@ async fn deliveries_keep_the_first_schedule_and_retries_survive_reopen() {
     };
     assert_eq!(
         store.events_awaiting_auth_due(20, 1).await.unwrap(),
-        [oldest.clone()]
+        std::slice::from_ref(&oldest)
     );
-    assert!(
-        store
-            .events_awaiting_auth_due(20, 0)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert_eq!(store.events_awaiting_auth_due(20, 0).await.unwrap(), []);
     assert!(store.events_awaiting_auth_due(20, -1).await.is_err());
 
     let peer = SqliteStore::connect(&url).await.unwrap();
@@ -169,7 +157,7 @@ async fn reads_stored_outliers_in_order_and_purges_room_and_history_entries() {
         .unwrap();
     let listed = store.events_set_aside(room).await.unwrap();
     assert_eq!(
-        listed.iter().map(|e| e.event_id()).collect::<Vec<_>>(),
+        listed.iter().map(StoredEvent::event_id).collect::<Vec<_>>(),
         [&*lower, &*higher]
     );
     assert!(listed.iter().all(|e| e.outlier && e.pdu.rejected()));

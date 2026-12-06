@@ -180,12 +180,9 @@ async fn replacing_forward_extremities_rolls_back_the_previous_set_on_error() {
         .set_forward_extremities(&room.room_id, &[])
         .await
         .unwrap();
-    assert!(
-        room.store
-            .forward_extremities(&room.room_id)
-            .await
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        room.store.forward_extremities(&room.room_id).await.unwrap(),
+        [] as [ruma::OwnedEventId; 0]
     );
 }
 
