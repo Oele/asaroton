@@ -227,11 +227,9 @@ async fn acknowledging_a_refresh_retires_only_the_matching_predecessor_and_its_a
         db.revoke_refresh_token_predecessor("r1").await.unwrap(),
         vec!["a0"]
     );
-    assert!(
-        db.revoke_refresh_token_predecessor("r1")
-            .await
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        db.revoke_refresh_token_predecessor("r1").await.unwrap(),
+        Vec::<String>::new()
     );
     assert!(db.get_refresh_token("r0").await.unwrap().is_none());
     for (access, refresh) in [("a1", "r1"), ("b0", "s0"), ("oauth", "oauth-ref")] {

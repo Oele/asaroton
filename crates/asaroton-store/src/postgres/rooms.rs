@@ -1,8 +1,5 @@
 use async_trait::async_trait;
-use ruma::{
-    OwnedEventId, OwnedRoomAliasId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId,
-    RoomVersionId, UserId, events::room::member::MembershipState,
-};
+use ruma::{OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId, UserId};
 use sqlx::Row;
 
 use super::PostgresStore;
@@ -12,74 +9,13 @@ use crate::{
     now_ts, parse_ids,
 };
 
-#[derive(sqlx::FromRow)]
-struct RoomRow {
-    room_id: String,
-    room_version: String,
-    creator: Option<String>,
-    is_public: bool,
-    created_ts: i64,
-}
-
-impl TryFrom<RoomRow> for RoomInfo {
-    type Error = Error;
-    fn try_from(r: RoomRow) -> Result<Self> {
-        Ok(RoomInfo {
-            room_id: OwnedRoomId::try_from(r.room_id)
-                .map_err(|e| Error::Corrupt(format!("rooms.room_id: {e}")))?,
-            room_version: RoomVersionId::try_from(r.room_version.as_str())
-                .map_err(|e| Error::Corrupt(format!("rooms.room_version: {e}")))?,
-            // Informational, and not always known: Synapse stores an empty string for a room
-            // it first heard of through an invite, and the importer used to copy that. A
-            // creator that cannot be read must not make the room unloadable.
-            creator: r.creator.and_then(|c| OwnedUserId::try_from(c).ok()),
-            is_public: r.is_public,
-            created_ts: r.created_ts,
-        })
-    }
-}
-
-#[derive(sqlx::FromRow)]
-pub(crate) struct MembershipRow {
-    room_id: String,
-    user_id: String,
-    membership: String,
-    event_id: String,
-    sender: String,
-    display_name: Option<String>,
-    avatar_url: Option<String>,
-    stream_ordering: i64,
-    forgotten: bool,
-}
-
-impl TryFrom<MembershipRow> for Membership {
-    type Error = Error;
-    fn try_from(r: MembershipRow) -> Result<Self> {
-        let corrupt = |field: &'static str| {
-            move |e: ruma::IdParseError| Error::Corrupt(format!("room_memberships.{field}: {e}"))
-        };
-        Ok(Membership {
-            room_id: OwnedRoomId::try_from(r.room_id).map_err(corrupt("room_id"))?,
-            user_id: OwnedUserId::try_from(r.user_id).map_err(corrupt("user_id"))?,
-            membership: MembershipState::from(r.membership),
-            event_id: OwnedEventId::try_from(r.event_id).map_err(corrupt("event_id"))?,
-            sender: OwnedUserId::try_from(r.sender).map_err(corrupt("sender"))?,
-            display_name: r.display_name,
-            avatar_url: r.avatar_url,
-            stream_ordering: r.stream_ordering,
-            forgotten: r.forgotten,
-        })
-    }
-}
-
-const ROOM_COLUMNS: &str = "room_id, room_version, creator, is_public, created_ts";
+use crate::room_rows::{MEMBERSHIP_COLUMNS, MembershipRow, ROOM_COLUMNS, RoomRow, decode_alias};
 
 /// An accepted membership event (`e`) that makes its subject joined or invited. jsonb refuses
 /// the escape `\u0000`, which a remote member event may carry in a display name (tracker issue
 /// 67); `�` takes its place.
 const MEMBER_OR_INVITED: &str = "NOT e.rejected AND NOT e.soft_failed
     AND (replace(e.json, '\\u0000', '\\ufffd')::jsonb -> 'content' ->> 'membership') IN ('join', 'invite')";
-pub(crate) const MEMBERSHIP_COLUMNS: &str = "room_id, user_id, membership, event_id, sender, display_name, avatar_url, stream_ordering, forgotten";
 
 #[async_trait]
 impl RoomStore for PostgresStore {
@@ -753,16 +689,7 @@ impl RoomStore for PostgresStore {
 }
 
 fn alias_from_row(r: &sqlx::postgres::PgRow) -> Result<RoomAlias> {
-    let corrupt = |e: ruma::IdParseError| Error::Corrupt(e.to_string());
-    Ok(RoomAlias {
-        alias: OwnedRoomAliasId::try_from(r.get::<String, _>("alias")).map_err(corrupt)?,
-        room_id: OwnedRoomId::try_from(r.get::<String, _>("room_id")).map_err(corrupt)?,
-        creator: r
-            .get::<Option<String>, _>("creator")
-            .map(OwnedUserId::try_from)
-            .transpose()
-            .map_err(corrupt)?,
-    })
+    decode_alias(r.get("alias"), r.get("room_id"), r.get("creator"))
 }
 
 fn receipt_from_row(r: &sqlx::postgres::PgRow) -> Result<crate::Receipt> {

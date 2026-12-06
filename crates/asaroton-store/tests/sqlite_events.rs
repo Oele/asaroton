@@ -5,7 +5,8 @@
 
 use asaroton_core::{Pdu, SigningKey, builder::PduBuilder, room_version, signing};
 use asaroton_store::{
-    CurrentStateDelta, EventState, PersistEvent, RoomInfo, StateStore, sqlite::SqliteStore,
+    CurrentStateDelta, CurrentStateEntry, EventState, PersistEvent, RoomInfo, StateStore,
+    sqlite::SqliteStore,
 };
 use ruma::{
     OwnedRoomId, RoomVersionId,
@@ -16,7 +17,7 @@ use serde_json::json;
 use sqlx::{Connection, SqliteConnection};
 use tempfile::{TempDir, tempdir};
 
-struct Room {
+struct Fixture {
     _dir: TempDir,
     url: String,
     store: SqliteStore,
@@ -26,7 +27,7 @@ struct Room {
     group: i64,
 }
 
-impl Room {
+impl Fixture {
     async fn open() -> Self {
         let dir = tempdir().unwrap();
         let url = format!("sqlite://{}", dir.path().join("store.db").display());
@@ -119,7 +120,7 @@ impl Room {
 
 #[tokio::test]
 async fn restart_preserves_signed_events_and_the_incremental_position() {
-    let room = Room::open().await;
+    let room = Fixture::open().await;
     let message = room.message("quote \" and e\u{301}");
     let stored = room.store.persist_timeline_event(&message).await.unwrap();
     let mut backfill = room.message("older");
@@ -200,7 +201,7 @@ async fn restart_preserves_signed_events_and_the_incremental_position() {
 
 #[tokio::test]
 async fn late_failure_rolls_back_event_state_graph_and_position() {
-    let room = Room::open().await;
+    let room = Fixture::open().await;
     let mut raw = SqliteConnection::connect(&room.url).await.unwrap();
     // Fail at the last step, after replacing the room's extremities.
     sqlx::query("CREATE TRIGGER fail_tip BEFORE INSERT ON forward_extremities BEGIN SELECT RAISE(ABORT, 'test fault'); END")
@@ -286,7 +287,7 @@ async fn late_failure_rolls_back_event_state_graph_and_position() {
 
 #[tokio::test]
 async fn independent_writers_never_share_a_position_or_publish_a_partial_write() {
-    let room = Room::open().await;
+    let room = Fixture::open().await;
     let second = SqliteStore::connect(&room.url).await.unwrap();
     let message = room.message("one event from two writers");
     let (a, b) = tokio::join!(
@@ -316,7 +317,7 @@ async fn independent_writers_never_share_a_position_or_publish_a_partial_write()
 
 #[tokio::test]
 async fn deleted_events_and_an_uncommitted_writer_do_not_move_a_clients_checkpoint() {
-    let room = Room::open().await;
+    let room = Fixture::open().await;
     let original = room.message("purged later");
     room.store.persist_timeline_event(&original).await.unwrap();
     let mut raw = SqliteConnection::connect(&room.url).await.unwrap();
@@ -354,7 +355,7 @@ async fn deleted_events_and_an_uncommitted_writer_do_not_move_a_clients_checkpoi
     assert_eq!(found[0].event_id(), next.pdu.event_id());
 }
 
-impl Room {
+impl Fixture {
     async fn set_topic(&self, parent: i64, old: &Pdu, topic: &str) -> (Pdu, i64) {
         let pdu = PduBuilder::new(
             user_id!("@alice:example.org").to_owned(),
@@ -401,7 +402,7 @@ impl Room {
 
 #[tokio::test]
 async fn state_store_reads_inherited_and_current_state_at_each_revision() {
-    let room = Room::open().await;
+    let room = Fixture::open().await;
     let (a, first) = room.set_topic(room.group, &room.create, "first").await;
     let (b, second) = room.set_topic(first, &a, "second").await;
     let name = (StateEventType::RoomTopic, String::new());
@@ -493,12 +494,12 @@ async fn state_store_reads_inherited_and_current_state_at_each_revision() {
             .unwrap()
             .is_empty()
     );
-    assert!(
+    assert_eq!(
         room.store
             .state_at_group_filtered(first, &[])
             .await
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+        Vec::<CurrentStateEntry>::new()
     );
 
     let duplicates = vec![
@@ -544,7 +545,7 @@ async fn state_store_reads_inherited_and_current_state_at_each_revision() {
 
 #[tokio::test]
 async fn state_store_requires_the_same_room_and_exact_state_tuple() {
-    let room = Room::open().await;
+    let room = Fixture::open().await;
     let other = room_id!("!other:example.org");
     room.store
         .create_room(&RoomInfo {
@@ -584,7 +585,10 @@ async fn state_store_requires_the_same_room_and_exact_state_tuple() {
             .await
             .is_err()
     );
-    assert!(room.store.current_state(other).await.unwrap().is_empty());
+    assert_eq!(
+        room.store.current_state(other).await.unwrap(),
+        Vec::<CurrentStateEntry>::new()
+    );
 
     let mismatch = vec![(
         (StateEventType::RoomTopic, String::new()),

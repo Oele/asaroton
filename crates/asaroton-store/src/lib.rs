@@ -8,6 +8,7 @@
 mod account_rows;
 mod error;
 pub mod postgres;
+mod room_rows;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 pub mod types;

@@ -3,6 +3,7 @@
 mod accounts;
 mod events;
 mod keys;
+mod rooms;
 mod signing_keys;
 mod state;
 

@@ -55,3 +55,17 @@ jobs:
         with:
           tool: cargo-nextest
       - run: scripts/check.sh
+
+  sqlite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check SQLite storage and the migration CLI
+        run: |
+          cargo clippy --locked -p asaroton-store -p asaroton --features asaroton/sqlite-pilot --all-targets -- -D warnings
+          cargo test --locked -p asaroton-store -p asaroton --features asaroton/sqlite-pilot --test 'sqlite_*'
