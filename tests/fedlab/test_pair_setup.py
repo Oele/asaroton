@@ -65,6 +65,19 @@ class PairSetup(unittest.TestCase):
         self.drop.assert_called_once_with("pair_hs2")
         self.assertEqual(list(self.work.iterdir()), [])
 
+    def test_caller_supplied_primary_only_manages_postgres_for_the_peer(self):
+        def verify(first, peer):
+            self.assertEqual(first.storage_url, "mysql://localhost/sync_primary")
+            self.assertIsNone(first.sqlite_file)
+            self.assertIsNone(peer.storage_url)
+
+        with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as exit_status:
+            fedlab.run_pair(verify, primary_storage_url="mysql://localhost/sync_primary")
+        self.assertEqual(exit_status.exception.code, 0)
+        self.create.assert_called_once_with("CREATE DATABASE pair_hs2")
+        self.drop.assert_called_once_with("pair_hs2")
+        self.assertEqual(list(self.work.iterdir()), [])
+
     def test_keep_reports_only_owned_resources(self):
         with patch.object(fedlab, "KEEP", True):
             output = self.fail_create(2)

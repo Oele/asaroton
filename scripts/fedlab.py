@@ -382,6 +382,7 @@ class Homeserver:
         self.name = server_name or f"127.0.0.1:{self.fed_port}"
         self.database = database
         self.sqlite_file = None
+        self.storage_url = None
         self.extra_config = extra_config
         self.peers = peers
         self.log = os.path.join(work, "server.log")
@@ -392,8 +393,11 @@ class Homeserver:
         if federation_extra is None:
             federation_extra = self.federation_extra
         names = ", ".join(f'"{p.name}"' for p in self.peers)
-        url = (f"sqlite://{urllib.parse.quote(str(self.sqlite_file))}?mode=rw"
-               if self.sqlite_file is not None else database_url(self.database))
+        url = self.storage_url
+        if self.sqlite_file is not None:
+            url = f"sqlite://{urllib.parse.quote(str(self.sqlite_file))}?mode=rw"
+        if url is None:
+            url = database_url(self.database)
         config = os.path.join(self.work, "asaroton.toml")
         with open(config, "w") as f:
             f.write(
@@ -620,12 +624,16 @@ def serve_url():
     return hs.url
 
 
-def run_pair(scenario, hs1_config="", hs2_config="", *, hs1_peers=(), sqlite_primary=False):
+def run_pair(scenario, hs1_config="", hs2_config="", *, hs1_peers=(), sqlite_primary=False,
+             primary_storage_url=None):
     """Start two homeservers that federate with each other over plain HTTP, each with its own
     database, run `scenario(hs1, hs2)`, clean up and exit with the result. Their server names
     are `127.0.0.1:<federation port>`; `hsN_config` is appended to that server's
     configuration. HS1 may also federate with the mock servers in `hs1_peers`.
-    With sqlite_primary, HS1 uses a private SQLite file and HS2 stays on PostgreSQL."""
+    With sqlite_primary, HS1 uses a private SQLite file. With primary_storage_url, the
+    caller owns HS1's database and its cleanup. HS2 always uses PostgreSQL."""
+    if sqlite_primary and primary_storage_url is not None:
+        raise ValueError("specify only one primary database")
     if not os.path.exists(BINARY):
         raise SystemExit(f"{BINARY} missing: run cargo build first")
     works = []
@@ -640,6 +648,8 @@ def run_pair(scenario, hs1_config="", hs2_config="", *, hs1_peers=(), sqlite_pri
             if n == 1 and sqlite_primary:
                 hs.sqlite_file = Path(work) / "homeserver.sqlite"
                 hs.sqlite_file.touch(mode=0o600, exist_ok=False)
+            elif n == 1 and primary_storage_url is not None:
+                hs.storage_url = primary_storage_url
             else:
                 psql(f"CREATE DATABASE {hs.database}")
                 created_databases.append(hs.database)
