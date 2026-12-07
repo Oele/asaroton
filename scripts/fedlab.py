@@ -388,7 +388,7 @@ class Homeserver:
         self.log = os.path.join(work, "server.log")
         self.proc = None
 
-    def start(self, federation_extra=None, *, registration="enabled = true"):
+    def start(self, federation_extra=None, *, registration="enabled = true", binary=None):
         """Start the disposable server with the given lines in its registration table."""
         if federation_extra is None:
             federation_extra = self.federation_extra
@@ -424,7 +424,7 @@ filter = "info,asaroton=debug,ruma_state_res=warn"
 """
             )
         out = open(self.log, "ab")
-        command, keep = [BINARY, "--config", config], ()
+        command, keep = [binary or BINARY, "--config", config], ()
         if self.client_socket is not None:
             fd = self.client_socket.fileno()
             # The shell puts the socket at fd 3 and execs the server under its own PID.

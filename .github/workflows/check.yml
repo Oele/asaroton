@@ -89,17 +89,23 @@ jobs:
 
   storage-sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: Swatinem/rust-cache@v2
       - name: Install federation lab dependencies
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y postgresql libpq-dev python3-nacl
+      - name: Build the previous homeserver for its supported databases
+        env:
+          PREVIOUS_REVISION: ${{ github.event.pull_request.base.sha || github.event.before || 'HEAD^1' }}
+        run: /usr/bin/python3 -I scripts/build-storage-baseline.py "$PREVIOUS_REVISION" "$RUNNER_TEMP/storage-previous"
       - name: Build the homeserver with both storage pilots
         run: cargo build --locked -p asaroton --features sqlite-pilot,mysql-pilot
       - name: Resume both clients after native database recovery
@@ -113,3 +119,8 @@ jobs:
           for backend in postgres sqlite mysql; do
             /usr/bin/python3 scripts/storagesynctest.py --backend "$backend"
           done
+          previous="$RUNNER_TEMP/storage-previous"
+          while read -r backend versions; do
+            /usr/bin/python3 scripts/storageupgradetest.py --backend "$backend" \
+              --old-bin "$previous/asaroton" --old-migrations "$versions" --new-bin target/debug/asaroton
+          done < "$previous/schemas"

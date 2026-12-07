@@ -132,6 +132,12 @@ the restored copy. Compare the original key ID and public key, fetch the last
 acknowledged message with an existing session, and download a known upload to verify
 its bytes.
 
+The `storage-sync` CI job builds the prior homeserver from the pull request's base
+commit or the commit before a push. Manual runs use the first parent. It exercises
+PostgreSQL and each pilot supported by that build. The test checks the restored
+migration history before opening the database and after each binary starts. A
+second file message written after the backup must be absent from both restores.
+
 ## Checks
 
 Run `scripts/check.sh` on Linux with Python 3.11 or later and `flock` (util-linux).
@@ -183,6 +189,7 @@ starts a temporary server and exercises room creation.
 | `python3 scripts/storagesynctest.py` | Two clients sync local and federated messages across two rooms. After an offline PostgreSQL dump is restored into a fresh database, both clients resume from their old cursors and verify every acknowledged event exactly once. Uses fedlab, `pg_dump`, `createdb` and `pg_restore`. |
 | `python3 scripts/storagesynctest.py --backend sqlite` | Runs the same HTTP workload with a SQLite primary and a PostgreSQL peer, stops the primary, takes a verified SQLite snapshot and resumes the original sessions on a fresh copy. Build with the `sqlite-pilot` feature. |
 | `python3 scripts/storagesynctest.py --backend mysql` | Runs the same two-client federation and sync checks with a MySQL primary and PostgreSQL peer. Docker starts a private Oracle MySQL 8.4 container. The primary restarts against a new database restored with the container’s native dump tools. Build with the `mysql-pilot` feature. |
+| `python3 scripts/storageupgradetest.py --backend sqlite --old-bin /path/to/old/asaroton --new-bin /path/to/new/asaroton` | The old server acknowledges a file message before shutdown. The new server upgrades in place. Both versions must then recover the original session, signing key, last message and exact file bytes from independent copies of one offline backup. Use `--backend mysql` for the private Docker fixture or `--backend postgres` with `DATABASE_URL` set to a disposable PostgreSQL cluster on which you can create databases. |
 | `scripts/ssinvitetest.py [URL]` | A pending invite does not stop sliding sync from long-polling |
 | `scripts/syncaccesstest.py [URL]` | Sync shows a user only what they may read: knocks, bans, declined invites, history visibility |
 | `scripts/syncwaketest.py [URL]` | A waiting sync wakes for an invitation or a room created on another device |
