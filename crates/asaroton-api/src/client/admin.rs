@@ -713,6 +713,43 @@ pub async fn purge_status(
     )
 }
 
+/// Grant room power on behalf of a joined local member allowed to grant it.
+pub async fn make_room_admin(
+    State(services): State<AppState>,
+    headers: HeaderMap,
+    Path(room): Path<String>,
+    JsonBody(body): JsonBody,
+) -> axum::response::Response {
+    respond(
+        async {
+            let admin = require_admin(&services, &headers).await?;
+            let options = body
+                .as_object()
+                .ok_or_else(|| Error::bad_json("Expected a JSON object."))?;
+            let target: &ruma::UserId = match options.get("user_id") {
+                None => &admin.user_id,
+                Some(value) => value
+                    .as_str()
+                    .and_then(|id| <&ruma::UserId>::try_from(id).ok())
+                    .ok_or_else(|| Error::invalid_param("Invalid user ID."))?,
+            };
+            let room_id = match OwnedRoomId::try_from(room.as_str()) {
+                Ok(id) => id,
+                Err(_) => {
+                    let alias = <&ruma::RoomAliasId>::try_from(room.as_str())
+                        .map_err(|_| Error::invalid_param("Invalid room ID or alias."))?;
+                    super::rooms::lookup_alias(&services, alias).await?.room_id
+                }
+            };
+            services
+                .make_room_admin(&admin.user_id, &room_id, target)
+                .await?;
+            Ok((StatusCode::OK, json!({})))
+        }
+        .await,
+    )
+}
+
 /// `POST /_synapse/admin/v1/join/{room_id_or_alias}`: make a local user join a room.
 pub async fn force_join(
     State(services): State<AppState>,

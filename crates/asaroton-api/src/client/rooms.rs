@@ -943,20 +943,20 @@ pub async fn get_alias(
     services: AppState,
     req: Ruma<alias::get_alias::v3::Request>,
 ) -> Result<alias::get_alias::v3::Response> {
-    if req.body.room_alias.server_name() != services.server_name() {
-        let (room_id, servers) = services
-            .federation()
-            .resolve_alias(&req.body.room_alias)
-            .await?;
+    lookup_alias(&services, &req.body.room_alias).await
+}
+
+pub(super) async fn lookup_alias(
+    services: &AppState,
+    alias: &ruma::RoomAliasId,
+) -> Result<alias::get_alias::v3::Response> {
+    if alias.server_name() != services.server_name() {
+        let (room_id, servers) = services.federation().resolve_alias(alias).await?;
         return Ok(alias::get_alias::v3::Response::new(room_id, servers));
     }
-    let mut found = services.store.get_alias(&req.body.room_alias).await?;
-    if found.is_none()
-        && services
-            .query_appservice_alias(&req.body.room_alias)
-            .await?
-    {
-        found = services.store.get_alias(&req.body.room_alias).await?;
+    let mut found = services.store.get_alias(alias).await?;
+    if found.is_none() && services.query_appservice_alias(alias).await? {
+        found = services.store.get_alias(alias).await?;
     }
     let a = found.ok_or_else(|| Error::not_found("Room alias not found."))?;
     let mut servers = services.store.servers_in_room(&a.room_id).await?;

@@ -3,10 +3,16 @@
 use std::time::Duration;
 
 use asaroton_store::{Direction, StreamOrdering};
-use ruma::{OwnedRoomId, OwnedUserId, RoomId, events::StateEventType};
-use serde_json::Value;
+use ruma::{
+    OwnedRoomId, OwnedUserId, RoomId, UserId,
+    events::{StateEventType, TimelineEventType, room::member::MembershipState},
+};
+use serde_json::{Value, json};
 
-use crate::{Result, Services};
+use crate::{
+    Error, Result, Services,
+    rooms::{LocalEvent, membership::join_rule, pipeline::RoomContext, power},
+};
 
 /// What deleting a room did.
 #[derive(Clone, Debug, Default)]
@@ -17,6 +23,156 @@ pub struct RoomDeletion {
 }
 
 impl Services {
+    /// Grant the target the power of the highest-ranked joined local room administrator.
+    /// Reading, editing and sending the levels use the same lock as ordinary room events.
+    pub async fn make_room_admin(
+        &self,
+        operator: &UserId,
+        room_id: &RoomId,
+        target: &UserId,
+    ) -> Result<()> {
+        let _guard = self.lock_room(room_id).await;
+        let mut ctx = self.room_context(room_id).await.map_err(|e| match e {
+            Error::Matrix {
+                kind: ruma::api::error::ErrorKind::NotFound,
+                ..
+            } => Error::unknown("Server not in room."),
+            other => other,
+        })?;
+        let previous = ctx.get(StateEventType::RoomPowerLevels, "");
+        let has_levels = previous.is_some();
+        let mut content = match previous {
+            Some(pdu) => serde_json::from_str::<Value>(pdu.content().get())?,
+            None => json!({}),
+        };
+        let (actor, actor_power) = self
+            .room_admin_sender(&ctx, &content, has_levels)
+            .ok_or_else(|| Error::unknown("No local admin user in room."))?;
+        if actor_power < power::event_level(&ctx.state, &TimelineEventType::RoomPowerLevels, true) {
+            return Err(Error::unknown(
+                "No local admin user in room with power to update power levels.",
+            ));
+        }
+        let invite = match ctx.membership(target) {
+            Some(MembershipState::Ban) => {
+                return Err(Error::forbidden("User is banned from the room."));
+            }
+            Some(MembershipState::Join | MembershipState::Invite) => false,
+            _ => join_rule(&ctx) != "public",
+        };
+        if invite && !power::can(&ctx.state, &actor, "invite", &ctx.rules) {
+            return Err(Error::forbidden(
+                "The room administrator cannot invite this user.",
+            ));
+        }
+        if self.is_local(target)
+            && self.store.get_user(target).await?.is_none()
+            && !self.query_appservice_user(target).await?
+        {
+            return Err(Error::not_found("Target user does not exist."));
+        }
+
+        // The privilege of v12 creators is inherent. They can grant level 100 here.
+        let grant = if actor_power == i64::MAX {
+            100
+        } else {
+            actor_power
+        };
+        let grant_event = if power::user_power_level(&ctx.state, target, &ctx.rules) < grant {
+            let users = content
+                .as_object_mut()
+                .ok_or_else(|| Error::bad_json("Invalid room power levels."))?
+                .entry("users")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or_else(|| Error::bad_json("Invalid room user power levels."))?;
+            // Before the first power-level event a legacy creator has implicit PL100.
+            if !has_levels && !ctx.rules.authorization.explicitly_privilege_room_creators {
+                users.insert(actor.to_string(), json!(actor_power));
+            }
+            users.insert(target.to_string(), json!(grant));
+            let event = LocalEvent::new(
+                room_id.to_owned(),
+                actor.clone(),
+                TimelineEventType::RoomPowerLevels,
+            )
+            .state_key("")
+            .content(&content)?;
+            Some(event)
+        } else {
+            None
+        };
+        let build_grant = |ctx: &RoomContext, event| {
+            self.build_local_event_locked(ctx, event)
+                .map_err(|e| match e {
+                    Error::Matrix {
+                        kind: ruma::api::error::ErrorKind::Forbidden,
+                        ..
+                    } => Error::unknown(
+                        "No local admin user in room with power to update power levels.",
+                    ),
+                    other => other,
+                })
+        };
+        // Check the grant before inviting anyone. A successful invite changes the room's
+        // predecessors, so the final event must then be built against the updated context.
+        if invite && let Some(event) = &grant_event {
+            build_grant(&ctx, event.clone())?;
+        }
+        let may_grant = if invite {
+            match self
+                .invite_locked(&mut ctx, &actor, target, None, false)
+                .await
+            {
+                Ok(_) => true,
+                Err(Error::InviteIgnored) => false,
+                Err(e) => return Err(e),
+            }
+        } else {
+            true
+        };
+        if may_grant && let Some(event) = grant_event {
+            let pdu = build_grant(&ctx, event)?;
+            self.persist_built_event_locked(&mut ctx, pdu).await?;
+        }
+        tracing::info!(
+            target: "asaroton::admin",
+            %operator, %room_id, target_user = %target, acting_user = %actor,
+            "make_room_admin request handled"
+        );
+        Ok(())
+    }
+
+    fn room_admin_sender(
+        &self,
+        ctx: &RoomContext,
+        levels: &Value,
+        has_levels: bool,
+    ) -> Option<(OwnedUserId, i64)> {
+        let joined_here =
+            |id: &UserId| self.is_local(id) && ctx.membership(id) == Some(MembershipState::Join);
+        let privileged = ctx.rules.authorization.explicitly_privilege_room_creators;
+        if (privileged || !has_levels)
+            && let Some(id) = power::creators(&ctx.state, &ctx.rules)
+                .into_iter()
+                .find(|id| joined_here(id))
+        {
+            return Some((id, if privileged { i64::MAX } else { 100 }));
+        }
+        levels
+            .get("users")?
+            .as_object()?
+            .iter()
+            .filter_map(|(id, level)| {
+                let id = <&UserId>::try_from(id.as_str()).ok()?;
+                // Older room versions permitted integer strings in power levels.
+                let value = level.as_i64().or_else(|| level.as_str()?.parse().ok())?;
+                joined_here(id).then_some((id, value))
+            })
+            .max_by_key(|(_, value)| *value)
+            .map(|(id, value)| (id.to_owned(), value))
+    }
+
     /// Make every local member leave, drop the room's aliases and directory listing, and
     /// (with `purge`) remove it from the database entirely.
     pub async fn delete_room(&self, room_id: &RoomId, purge: bool) -> Result<RoomDeletion> {

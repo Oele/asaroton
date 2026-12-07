@@ -484,7 +484,7 @@ impl Services {
     }
 }
 
-fn join_rule(ctx: &RoomContext) -> String {
+pub(crate) fn join_rule(ctx: &RoomContext) -> String {
     ctx.get(StateEventType::RoomJoinRules, "")
         .and_then(|p| serde_json::from_str::<Value>(p.content().get()).ok())
         .and_then(|v| {

@@ -402,6 +402,10 @@ pub fn routes(router: Router<AppState>) -> Router<AppState> {
             axum::routing::get(admin::get_room).delete(admin::delete_room),
         )
         .route(
+            "/_synapse/admin/v1/rooms/{room_id}/make_room_admin",
+            axum::routing::post(admin::make_room_admin),
+        )
+        .route(
             "/_synapse/admin/v1/rooms/{room_id}/members",
             axum::routing::get(admin::room_members),
         )

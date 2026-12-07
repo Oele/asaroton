@@ -234,6 +234,30 @@ full Matrix user ID to the top-level `admins` list and restart Asaroton. An exis
 can also grant the role through the Synapse-compatible API under `/_synapse/admin/`, which
 supports managing users and rooms, deletion, history purge and server notices.
 
+### Appoint a room administrator
+
+When a room needs a new administrator, a homeserver administrator can use
+`POST /_synapse/admin/v1/rooms/{room_id_or_alias}/make_room_admin` with an
+[administrative session](#administrative-sessions). Supply an empty JSON object
+to select your own account, or a full Matrix user ID such as
+`{"user_id":"@alex:example.org"}` to select someone else. Percent-encode the
+room ID or alias when using it in a URL.
+
+In [Ketesa](https://github.com/etkecc/ketesa), sign in to the homeserver as a
+server administrator. Under **Rooms**, search for the room by alias, open its
+name and select **Members → Assign admin**. Enter the target user's Matrix ID
+and confirm with **Make admin**. This flow works with Ketesa 1.5.2. Its general
+user directory and room block status require additional Synapse APIs.
+
+The homeserver sends a normal power-level event on behalf of a joined local
+member who can grant the role. Like Synapse, it considers members listed in
+the room's power levels and creators with implicit authority. The target
+receives the highest eligible local member's level,
+or level 100 when acting through a creator of a version 12 room. The original
+creators keep their special role. If all eligible members belong to another
+homeserver, ask one of them or their homeserver administrator for help. In a
+private room, a new invitee must accept the invitation to use the role.
+
 ## Registration by invitation
 
 For local Matrix accounts, set `enabled = true` and `require_token = true` in

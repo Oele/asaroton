@@ -108,7 +108,7 @@ jobs:
         run: /usr/bin/python3 -I scripts/build-storage-baseline.py "$PREVIOUS_REVISION" "$RUNNER_TEMP/storage-previous"
       - name: Build the homeserver with both storage pilots
         run: cargo build --locked -p asaroton --features sqlite-pilot,mysql-pilot
-      - name: Resume both clients after native database recovery
+      - name: Verify federated room administration and native database recovery
         run: |
           export PATH="$(pg_config --bindir):$PATH"
           cluster=$(mktemp -d)
@@ -116,6 +116,7 @@ jobs:
           pg_ctl -D "$cluster/data" -l "$cluster/postgres.log" -o "-k $cluster -c listen_addresses=''" -w start
           trap 'pg_ctl -D "$cluster/data" -m fast -w stop' EXIT
           export DATABASE_URL="postgresql://postgres@localhost/postgres?host=$cluster"
+          /usr/bin/python3 scripts/roomadminfedtest.py
           for backend in postgres sqlite mysql; do
             /usr/bin/python3 scripts/storagesynctest.py --backend "$backend"
           done

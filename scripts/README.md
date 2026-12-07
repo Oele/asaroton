@@ -258,6 +258,7 @@ starts a temporary server and exercises room creation.
 
 | Script | What it checks |
 |---|---|
+| `python3 scripts/roomadminfedtest.py` | A homeserver administrator can appoint a room administrator through a sufficiently privileged local member. Two homeservers check the resulting room state and refusal cases in room versions 11 and 12. |
 | `scripts/emulab/` | Element X calls in an Android emulator with headless Element Web. See the [emulator lab guide](emulab/README.md). |
 | `scripts/authsettest.py` | An event's auth events must be exactly the right set: one named twice, or one of a type the event does not need (also on an outlier it rests on), gets it rejected |
 | `scripts/backfillordertest.py` | One server in a room cannot end everyone's history: with a mock that has the most members and answers every /backfill with a fresh event of its own, a user on another asaroton still pages back through all of the room's history |
