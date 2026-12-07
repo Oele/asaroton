@@ -1,0 +1,130 @@
+//! Oracle MySQL 8.4 / `InnoDB` pilot storage.
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+use sqlx::{
+    MySqlPool,
+    mysql::{MySqlConnectOptions, MySqlPoolOptions},
+};
+
+use crate::{Error, Result};
+
+mod account_data;
+mod account_email;
+mod accounts;
+mod auth_rechecks;
+mod delayed_events;
+mod device_keys;
+mod device_lists;
+mod device_settings;
+mod e2ee;
+mod event_graph;
+mod event_reads;
+mod event_store;
+mod event_updates;
+mod events;
+mod external_identities;
+mod federation;
+mod key_backup;
+mod media;
+mod memberships;
+mod migrations;
+mod oauth;
+mod one_time_keys;
+mod receipts;
+mod registration;
+mod relations;
+mod room_directory;
+mod room_purge;
+mod room_store;
+mod rooms;
+mod rtc;
+mod search;
+mod search_index;
+mod search_words;
+mod session_refresh;
+mod sessions;
+mod signing_keys;
+mod state;
+mod sticky;
+mod streams;
+#[cfg(test)]
+mod tests;
+mod thread_subscriptions;
+pub(crate) mod threepids;
+#[cfg(test)]
+mod timeline_tests;
+mod to_device;
+mod transactions;
+mod user_lifecycle;
+mod users;
+
+pub use migrations::MIGRATOR;
+
+/// Connection pool for the MySQL pilot store.
+#[derive(Clone, Debug)]
+pub struct MySqlStore {
+    pool: MySqlPool,
+    search_plaintext: Arc<AtomicBool>,
+}
+
+impl crate::Store for MySqlStore {
+    fn migrate(&self) -> futures::future::BoxFuture<'_, Result<()>> {
+        Box::pin(migrations::run(&self.pool))
+    }
+}
+
+impl MySqlStore {
+    /// Connect to a selected database, validate the engine and apply pending migrations.
+    pub async fn connect(url: &str, max_connections: u32) -> Result<Self> {
+        if !url.starts_with("mysql://") || max_connections == 0 {
+            return Err(Error::Refused(
+                "expected a mysql:// URL and a positive pool size".into(),
+            ));
+        }
+        let options: MySqlConnectOptions = url.parse()?;
+        if options.get_database().is_none() {
+            return Err(Error::Refused("MySQL requires a selected database".into()));
+        }
+        let pool = MySqlPoolOptions::new()
+            .max_connections(max_connections)
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    // A published sync cursor must never include a dirty read.
+                    sqlx::query(
+                        "SET SESSION transaction_isolation='REPEATABLE-READ', SESSION autocommit=1",
+                    )
+                    .execute(conn)
+                    .await?;
+                    Ok(())
+                })
+            })
+            .connect_with(options)
+            .await?;
+        migrations::run(&pool).await?;
+        Ok(Self::with_pool(pool))
+    }
+
+    fn with_pool(pool: MySqlPool) -> Self {
+        Self {
+            pool,
+            search_plaintext: Arc::default(),
+        }
+    }
+
+    pub fn set_search_plaintext(&self, enabled: bool) {
+        self.search_plaintext.store(enabled, Ordering::Relaxed);
+    }
+
+    fn retain_search_plaintext(&self) -> bool {
+        self.search_plaintext.load(Ordering::Relaxed)
+    }
+
+    /// Wait for the pool to close.
+    pub async fn close(&self) {
+        self.pool.close().await;
+    }
+}

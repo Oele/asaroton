@@ -5,12 +5,12 @@ use sqlx::{FromRow, PgConnection, Row};
 use std::time::{Duration, Instant};
 
 use super::{EVENT_COLUMNS, EventRow, PostgresStore, strings};
-use crate::SyncStream as Stream;
 use crate::{
     AuthCiter, AwaitingAuth, Direction, Error, EventState, EventStore, PersistEvent,
     PersistedEvent, RelationRow, Result, SearchHit, SearchMode, SearchQuery, StoredEvent,
     StreamOrdering, ThreadSummary, now_ts, parse_ids, uint_to_i64,
 };
+use crate::{SyncStream as Stream, types::substring_terms};
 
 /// Whether writing this event puts something at the next live position that a sync goes by:
 /// a row in a timeline, or a membership, which carries its event's number too (an invitation
@@ -23,30 +23,6 @@ use crate::{
 /// server until it was through.
 fn takes_a_place_in_the_stream(ev: &PersistEvent) -> bool {
     !ev.backfilled && (!matches!(ev.state, EventState::Outlier) || ev.current_state_delta.is_some())
-}
-
-/// Put `signature` into an event's `signatures` under `server` and `key_id`.
-fn add_signature(
-    event: &mut ruma::CanonicalJsonObject,
-    server: &str,
-    key_id: &str,
-    signature: &str,
-) {
-    use ruma::{CanonicalJsonObject, CanonicalJsonValue};
-    let by_server = event
-        .entry("signatures".to_owned())
-        .or_insert_with(|| CanonicalJsonValue::Object(CanonicalJsonObject::new()));
-    if let CanonicalJsonValue::Object(by_server) = by_server {
-        let keys = by_server
-            .entry(server.to_owned())
-            .or_insert_with(|| CanonicalJsonValue::Object(CanonicalJsonObject::new()));
-        if let CanonicalJsonValue::Object(keys) = keys {
-            keys.insert(
-                key_id.to_owned(),
-                CanonicalJsonValue::String(signature.to_owned()),
-            );
-        }
-    }
 }
 
 async fn persist_one(
@@ -470,36 +446,6 @@ impl SearchArgs {
     }
 }
 
-/// Whitespace-separated terms, with double-quoted phrases kept whole and terms shorter than
-/// `min_length` characters dropped (a trigram index needs three characters to be useful).
-fn substring_terms(query: &str, min_length: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut quoted = false;
-    for c in query.chars() {
-        match c {
-            '"' => {
-                quoted = !quoted;
-                if !quoted && !current.is_empty() {
-                    out.push(std::mem::take(&mut current));
-                }
-            }
-            c if c.is_whitespace() && !quoted => {
-                if !current.is_empty() {
-                    out.push(std::mem::take(&mut current));
-                }
-            }
-            c => current.push(c),
-        }
-    }
-    if !current.is_empty() {
-        out.push(current);
-    }
-    out.into_iter()
-        .filter(|t| t.chars().count() >= min_length.max(1))
-        .collect()
-}
-
 /// Escapes `LIKE` metacharacters (the pattern uses `ESCAPE '\\'`).
 fn like_escape(s: &str) -> String {
     s.replace('\\', "\\\\")
@@ -690,7 +636,7 @@ impl EventStore for PostgresStore {
         // The streams before the connection: setting them up needs the pool itself.
         let streams = self.streams().await?;
         // The connection before the registration: waiting for one is no part of the write.
-        let mut tx = self.begin().await?;
+        let mut tx = crate::begin_event_transaction(self.begin()).await?;
         let mut writing = events
             .iter()
             .any(takes_a_place_in_the_stream)
@@ -1515,13 +1461,8 @@ impl EventStore for PostgresStore {
         else {
             return Ok(());
         };
-        let signed = |json: &str| -> Result<Option<String>> {
-            let mut obj = asaroton_core::canonical::from_str(json)
-                .map_err(|e| Error::Corrupt(format!("event {event_id}: {e}")))?;
-            let before = asaroton_core::canonical::to_string(&obj);
-            add_signature(&mut obj, server, key_id, signature);
-            let after = asaroton_core::canonical::to_string(&obj);
-            Ok((after != before).then_some(after))
+        let signed = |json: &str| {
+            crate::types::with_event_signature(json, event_id, server, key_id, signature)
         };
         let json = signed(row.get::<&str, _>("json"))?;
         let original = row

@@ -231,6 +231,15 @@ pub enum ThreepidPurpose {
     Registration,
 }
 
+impl ThreepidPurpose {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Add => "add",
+            Self::Registration => "registration",
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum ThreepidConfirmation {
     Confirmed(Option<String>),
@@ -272,16 +281,42 @@ pub enum ThreepidIssue {
 #[derive(Debug)]
 pub struct ThreepidDelivery {
     pub sid: String,
-    pub(crate) transaction: sqlx::Transaction<'static, sqlx::Postgres>,
+    pub(crate) transaction: ThreepidTransaction,
+}
+
+#[derive(Debug)]
+pub(crate) enum ThreepidTransaction {
+    Postgres(sqlx::Transaction<'static, sqlx::Postgres>),
+    #[cfg(feature = "mysql")]
+    MySql(crate::mysql::threepids::Delivery),
+    #[cfg(feature = "sqlite")]
+    Sqlite(
+        sqlx::Transaction<'static, sqlx::Sqlite>,
+        crate::sqlite::threepids::Reservation,
+    ),
 }
 
 impl ThreepidDelivery {
     pub async fn commit(self) -> crate::Result<()> {
-        Ok(self.transaction.commit().await?)
+        match self.transaction {
+            ThreepidTransaction::Postgres(tx) => tx.commit().await?,
+            #[cfg(feature = "mysql")]
+            ThreepidTransaction::MySql(tx) => tx.commit().await?,
+            #[cfg(feature = "sqlite")]
+            ThreepidTransaction::Sqlite(tx, _reservation) => tx.commit().await?,
+        }
+        Ok(())
     }
 
     pub async fn rollback(self) -> crate::Result<()> {
-        Ok(self.transaction.rollback().await?)
+        match self.transaction {
+            ThreepidTransaction::Postgres(tx) => tx.rollback().await?,
+            #[cfg(feature = "mysql")]
+            ThreepidTransaction::MySql(tx) => tx.rollback().await?,
+            #[cfg(feature = "sqlite")]
+            ThreepidTransaction::Sqlite(tx, _reservation) => tx.rollback().await?,
+        }
+        Ok(())
     }
 }
 
@@ -338,6 +373,42 @@ impl StoredEvent {
     pub fn event_id(&self) -> &ruma::EventId {
         self.pdu.event_id()
     }
+}
+
+/// Canonical stored JSON after adding a signature, if it was changed. A malformed
+/// signature container is left alone so other servers' data is preserved.
+pub(crate) fn with_event_signature(
+    json: &str,
+    event_id: &ruma::EventId,
+    server: &str,
+    key_id: &str,
+    signature: &str,
+) -> crate::Result<Option<String>> {
+    use asaroton_core::canonical;
+    use ruma::{CanonicalJsonObject, CanonicalJsonValue};
+
+    let mut object = canonical::from_str(json)
+        .map_err(|e| crate::Error::Corrupt(format!("event {event_id}: {e}")))?;
+    let CanonicalJsonValue::Object(servers) = object
+        .entry("signatures".to_owned())
+        .or_insert_with(|| CanonicalJsonValue::Object(CanonicalJsonObject::new()))
+    else {
+        return Ok(None);
+    };
+    let CanonicalJsonValue::Object(keys) = servers
+        .entry(server.to_owned())
+        .or_insert_with(|| CanonicalJsonValue::Object(CanonicalJsonObject::new()))
+    else {
+        return Ok(None);
+    };
+    if matches!(keys.get(key_id), Some(CanonicalJsonValue::String(value)) if value == signature) {
+        return Ok(None);
+    }
+    keys.insert(
+        key_id.to_owned(),
+        CanonicalJsonValue::String(signature.to_owned()),
+    );
+    Ok(Some(canonical::to_string(&object)))
 }
 
 /// A `(type, state_key)` to event ID mapping.
@@ -734,6 +805,55 @@ pub struct SearchQuery<'a> {
     pub limit: usize,
     /// Conditions of the query itself, so the count and the pages describe the filtered set.
     pub filter: &'a SearchFilter,
+}
+
+// Rust's regex syntax does not use a lookbehind; consume the www boundary instead.
+#[cfg(any(feature = "sqlite", feature = "mysql"))]
+pub(crate) const SEARCH_LINK_PATTERN: &str = concat!(
+    r#"https?://[^\s/?#.,;:!"'()<>\[\]]"#,
+    r#"|(?:^|[^A-Za-z0-9_.@/:-])www\.[^\s<>"'.]+\.[^\s<>"']+"#,
+);
+
+// Unquoted Matrix full-text queries ignore common English words.
+#[cfg(any(feature = "sqlite", feature = "mysql"))]
+pub(crate) const SEARCH_STOP_WORDS: &str = concat!(
+    "a about above after again against all am an and any are as at be because been before being below ",
+    "between both but by can did do does doing don down during each few for from further had has have ",
+    "having he her here hers herself him himself his how i if in into is it its itself just me more ",
+    "most my myself no nor not now of off on once only or other our ours ourselves out over own s same ",
+    "she should so some such t than that the their theirs them themselves then there these they this ",
+    "those through to too under until up very was we were what when where which while who whom why ",
+    "will with you your yours yourself yourselves"
+);
+
+/// Whitespace-separated terms, with double-quoted phrases kept whole and terms shorter than
+/// `min_length` characters dropped (a trigram index needs three characters to be useful).
+pub(crate) fn substring_terms(query: &str, min_length: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    for c in query.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                if !quoted && !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                }
+            }
+            c if c.is_whitespace() && !quoted => {
+                if !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out.into_iter()
+        .filter(|t| t.chars().count() >= min_length.max(1))
+        .collect()
 }
 
 /// What `/search` results must also satisfy: the spec's `RoomEventFilter` fields and the

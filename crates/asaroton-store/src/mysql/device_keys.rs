@@ -1,0 +1,266 @@
+//! Signed local and federated device keys. Identifiers need no local account row.
+use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
+use serde_json::Value;
+use sqlx::{AssertSqlSafe, types::Json};
+
+use super::MySqlStore;
+use crate::{Error, Result, now_ts};
+
+#[derive(Clone, Copy)]
+enum SignedKeys {
+    Device,
+    CrossSigning,
+}
+
+impl SignedKeys {
+    // All interpolated identifiers are constants. Bind the Matrix IDs and the signed JSON.
+    fn columns(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Device => ("device_keys", "device_id", "device_hash"),
+            Self::CrossSigning => ("cross_signing_keys", "key_type", "type_hash"),
+        }
+    }
+
+    async fn get(self, store: &MySqlStore, user: &UserId, key: &str) -> Result<Option<Value>> {
+        let (table, name, hash) = self.columns();
+        let sql = format!(
+            "SELECT key_json FROM {table}
+             WHERE user_hash=UNHEX(SHA2(?,256)) AND {hash}=UNHEX(SHA2(?,256))
+               AND user_id=? AND {name}=?"
+        );
+        let user = user.as_str().as_bytes();
+        let key = key.as_bytes();
+        let json: Option<Json<Value>> = sqlx::query_scalar(AssertSqlSafe(sql))
+            .bind(user)
+            .bind(key)
+            .bind(user)
+            .bind(key)
+            .fetch_optional(&store.pool)
+            .await?;
+        Ok(json.map(|value| value.0))
+    }
+
+    async fn set(self, store: &MySqlStore, user: &UserId, key: &str, value: &Value) -> Result<()> {
+        let (table, name, hash) = self.columns();
+        let user = user.as_str().as_bytes();
+        let key = key.as_bytes();
+        let mut tx = store.pool.begin().await?;
+        // A duplicate digest locks the existing row. Update it only when the
+        // complete identity matches; report any collision before committing.
+        let same_identity =
+            format!("{table}.user_id=incoming.user_id AND {table}.{name}=incoming.{name}");
+        let insert = format!(
+            "INSERT INTO {table} (user_id,{name},key_json,updated_ts) VALUES (?,?,?,?) AS incoming
+             ON DUPLICATE KEY UPDATE key_json=IF({same_identity},incoming.key_json,{table}.key_json),
+             updated_ts=IF({same_identity},incoming.updated_ts,{table}.updated_ts)"
+        );
+        sqlx::query(AssertSqlSafe(insert))
+            .bind(user)
+            .bind(key)
+            .bind(Json(value))
+            .bind(now_ts())
+            .execute(&mut *tx)
+            .await?;
+        let exact = format!(
+            "SELECT user_id=? AND {name}=? FROM {table}
+             WHERE user_hash=UNHEX(SHA2(?,256)) AND {hash}=UNHEX(SHA2(?,256)) FOR SHARE"
+        );
+        let same: bool = sqlx::query_scalar(AssertSqlSafe(exact))
+            .bind(user)
+            .bind(key)
+            .bind(user)
+            .bind(key)
+            .fetch_one(&mut *tx)
+            .await?;
+        if !same {
+            return Err(Error::Refused(
+                "signed key identity digest collision".into(),
+            ));
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+impl MySqlStore {
+    pub async fn set_device_keys(
+        &self,
+        user: &UserId,
+        device: &DeviceId,
+        keys: &Value,
+    ) -> Result<()> {
+        SignedKeys::Device
+            .set(self, user, device.as_str(), keys)
+            .await
+    }
+
+    pub async fn get_device_keys(&self, user: &UserId, device: &DeviceId) -> Result<Option<Value>> {
+        SignedKeys::Device.get(self, user, device.as_str()).await
+    }
+
+    pub async fn all_device_keys(&self, user: &UserId) -> Result<Vec<(OwnedDeviceId, Value)>> {
+        let user = user.as_str().as_bytes();
+        let rows: Vec<(String, Json<Value>)> = sqlx::query_as(
+            "SELECT CONVERT(device_id USING utf8mb4),key_json FROM device_keys
+             WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=?",
+        )
+        .bind(user)
+        .bind(user)
+        .fetch_all(&self.pool)
+        .await?;
+        // MySQL filesort can compare just max_sort_length bytes of a BLOB.
+        let mut devices: Vec<_> = rows
+            .into_iter()
+            .map(|(device, keys)| (OwnedDeviceId::from(device), keys.0))
+            .collect();
+        devices.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Ok(devices)
+    }
+
+    pub async fn delete_device_keys(&self, user: &UserId, device: &DeviceId) -> Result<()> {
+        let user = user.as_str().as_bytes();
+        let device = device.as_str().as_bytes();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "DELETE FROM device_keys WHERE user_hash=UNHEX(SHA2(?,256)) AND device_hash=UNHEX(SHA2(?,256))
+             AND user_id=? AND device_id=?",
+        )
+        .bind(user)
+        .bind(device)
+        .bind(user)
+        .bind(device)
+        .execute(&mut *tx)
+        .await?;
+        // The scopes serialize uploads/claims. Their foreign keys cascade to both
+        // the one-time and fallback rows, including devices with no signed key.
+        sqlx::query(
+            "DELETE FROM one_time_key_scopes WHERE user_hash=UNHEX(SHA2(?,256)) AND device_hash=UNHEX(SHA2(?,256))
+             AND user_id=? AND device_id=?",
+        )
+        .bind(user)
+        .bind(device)
+        .bind(user)
+        .bind(device)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn set_cross_signing_key(
+        &self,
+        user: &UserId,
+        key_type: &str,
+        key: &Value,
+    ) -> Result<()> {
+        SignedKeys::CrossSigning
+            .set(self, user, key_type, key)
+            .await
+    }
+
+    pub async fn get_cross_signing_key(
+        &self,
+        user: &UserId,
+        key_type: &str,
+    ) -> Result<Option<Value>> {
+        SignedKeys::CrossSigning.get(self, user, key_type).await
+    }
+
+    pub async fn add_key_signature(
+        &self,
+        target_user: &UserId,
+        target_key: &str,
+        signing_user: &UserId,
+        signing_key: &str,
+        signature: &str,
+    ) -> Result<()> {
+        let target_user = target_user.as_str().as_bytes();
+        let target_key = target_key.as_bytes();
+        let signing_user = signing_user.as_str().as_bytes();
+        let signing_key = signing_key.as_bytes();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO key_signatures (target_user_id,target_key_id,signing_user_id,signing_key_id,signature)
+             VALUES (?,?,?,?,?) AS incoming ON DUPLICATE KEY UPDATE signature=IF(
+               key_signatures.target_user_id=incoming.target_user_id AND key_signatures.target_key_id=incoming.target_key_id
+               AND key_signatures.signing_user_id=incoming.signing_user_id AND key_signatures.signing_key_id=incoming.signing_key_id,
+               incoming.signature,key_signatures.signature)",
+        )
+        .bind(target_user)
+        .bind(target_key)
+        .bind(signing_user)
+        .bind(signing_key)
+        .bind(signature)
+        .execute(&mut *tx)
+        .await?;
+        let exact: bool = sqlx::query_scalar(
+            "SELECT target_user_id=? AND target_key_id=? AND signing_user_id=? AND signing_key_id=?
+             FROM key_signatures WHERE target_user_hash=UNHEX(SHA2(?,256)) AND target_key_hash=UNHEX(SHA2(?,256))
+             AND signing_user_hash=UNHEX(SHA2(?,256)) AND signing_key_hash=UNHEX(SHA2(?,256)) FOR SHARE",
+        )
+        .bind(target_user)
+        .bind(target_key)
+        .bind(signing_user)
+        .bind(signing_key)
+        .bind(target_user)
+        .bind(target_key)
+        .bind(signing_user)
+        .bind(signing_key)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !exact {
+            return Err(Error::Refused("signature identity digest collision".into()));
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn key_signatures(
+        &self,
+        target_user: &UserId,
+        target_key: &str,
+    ) -> Result<Vec<(OwnedUserId, String, String)>> {
+        let target_user = target_user.as_str().as_bytes();
+        let target_key = target_key.as_bytes();
+        let rows: Vec<(String,String,String)> = sqlx::query_as(
+            "SELECT CONVERT(signing_user_id USING utf8mb4),CONVERT(signing_key_id USING utf8mb4),signature
+             FROM key_signatures WHERE target_user_hash=UNHEX(SHA2(?,256)) AND target_key_hash=UNHEX(SHA2(?,256))
+               AND target_user_id=? AND target_key_id=?",
+        )
+        .bind(target_user)
+        .bind(target_key)
+        .bind(target_user)
+        .bind(target_key)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(user, key, signature)| Ok((decode_user(user)?, key, signature)))
+            .collect()
+    }
+
+    /// Return a device once, even when its owner signed it with several keys.
+    pub async fn owner_signed_devices(&self) -> Result<Vec<(OwnedUserId, OwnedDeviceId)>> {
+        let rows: Vec<(String,String)> = sqlx::query_as(
+            "SELECT CONVERT(d.user_id USING utf8mb4),CONVERT(d.device_id USING utf8mb4) FROM device_keys d
+             WHERE EXISTS (
+               SELECT 1 FROM key_signatures s WHERE s.target_user_hash=d.user_hash AND s.target_key_hash=d.device_hash
+               AND s.signing_user_hash=d.user_hash AND s.target_user_id=d.user_id AND s.target_key_id=d.device_id
+               AND s.signing_user_id=d.user_id)",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut devices = Vec::with_capacity(rows.len());
+        for (user, device) in rows {
+            devices.push((decode_user(user)?, OwnedDeviceId::from(device)));
+        }
+        devices.sort_unstable();
+        Ok(devices)
+    }
+}
+
+fn decode_user(value: String) -> Result<OwnedUserId> {
+    OwnedUserId::try_from(value).map_err(|error| Error::Corrupt(error.to_string()))
+}
+
+#[cfg(test)]
+mod tests;

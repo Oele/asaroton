@@ -11,6 +11,10 @@ authors.workspace = true
 [lints]
 workspace = true
 
+[features]
+sqlite-pilot = ["asaroton-store/sqlite"]
+mysql-pilot = ["asaroton-store/mysql"]
+
 [dependencies]
 serde-saphyr.workspace = true
 asaroton-core.workspace = true
@@ -48,6 +52,7 @@ async-trait.workspace = true
 futures.workspace = true
 
 [dev-dependencies]
+tempfile = "3"
 lithostroton = { workspace = true, features = ["testing"] }
 # Certificates for the TLS tests; the version and backend rustls-acme builds already.
 rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs"] }

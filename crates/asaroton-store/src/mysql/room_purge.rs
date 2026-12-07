@@ -1,0 +1,160 @@
+//! Atomic deletion of room history and all records owned by a purged room.
+
+use ruma::RoomId;
+use sqlx::{MySql, Transaction};
+
+use super::{MySqlStore, streams};
+use crate::{Result, StreamOrdering, SyncStream};
+
+mod outbox;
+
+// The caller holds the event stream and the room row until commit. This set
+// stays fixed across statements without a connection-scoped temporary table.
+const SELECTED: &str = "e.room_pk=? AND (? IS NULL OR
+    (e.stream_ordering < ? AND e.state_key IS NULL AND NOT EXISTS (
+        SELECT 1 FROM forward_extremities f WHERE f.room_pk=e.room_pk AND f.event_pk=e.id)))";
+
+impl MySqlStore {
+    pub async fn purge_room(&self, room: &RoomId) -> Result<()> {
+        self.purge_room_events(room, None).await?;
+        Ok(())
+    }
+
+    pub async fn purge_history(&self, room: &RoomId, before: StreamOrdering) -> Result<u64> {
+        self.purge_room_events(room, Some(before)).await
+    }
+
+    async fn purge_room_events(
+        &self,
+        room: &RoomId,
+        before: Option<StreamOrdering>,
+    ) -> Result<u64> {
+        let mut tx = self.pool.begin().await?;
+        let identity = room.as_str().as_bytes();
+        streams::lock(&mut tx, SyncStream::Events).await?;
+        let pk: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM rooms WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=? FOR UPDATE",
+        )
+        .bind(identity)
+        .bind(identity)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if before.is_some() {
+            let exists: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT EXISTS(SELECT 1 FROM events e WHERE {SELECTED})"
+            )))
+            .bind(pk)
+            .bind(before)
+            .bind(before)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !exists {
+                tx.commit().await?;
+                return Ok(0);
+            }
+        } else {
+            streams::lock(&mut tx, SyncStream::AccountData).await?;
+        }
+        streams::lock(&mut tx, SyncStream::Receipts).await?;
+        streams::lock(&mut tx, SyncStream::ThreadSubscriptions).await?;
+        outbox::prune(&mut tx, room, pk, before).await?;
+        for statement in [
+            "DELETE a FROM events_awaiting_auth a
+             JOIN events e ON a.event_hash=e.event_hash AND a.event_id=e.event_id
+             JOIN rooms k ON k.id=e.room_pk AND k.room_hash=a.room_hash AND k.room_id=a.room_id",
+            "DELETE q FROM federation_outbox q JOIN events e ON e.event_hash=UNHEX(SHA2(q.event_id,256)) AND e.event_id=q.event_id",
+            "DELETE t FROM event_txn_ids t JOIN events e ON t.event_hash=e.event_hash AND t.event_id=e.event_id",
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(format!("{statement} WHERE {SELECTED}")))
+                .bind(pk)
+                .bind(before)
+                .bind(before)
+                .execute(&mut *tx)
+                .await?;
+        }
+        if before.is_none() {
+            delete_room_records(&mut tx, identity, pk).await?;
+        } else {
+            for statement in [
+                format!(
+                    "DELETE r FROM receipts r WHERE r.room_hash=UNHEX(SHA2(?,256))
+                     AND r.room_id=? AND EXISTS (SELECT 1 FROM events e WHERE {SELECTED}
+                     AND (e.event_id=r.event_id OR e.event_id=r.thread_id))"
+                ),
+                format!(
+                    "DELETE t FROM thread_subscriptions t JOIN events e
+                     ON t.root_hash=e.event_hash AND t.thread_root=e.event_id
+                     WHERE t.room_hash=UNHEX(SHA2(?,256)) AND t.room_id=? AND {SELECTED}"
+                ),
+            ] {
+                sqlx::query(sqlx::AssertSqlSafe(statement))
+                    .bind(identity)
+                    .bind(identity)
+                    .bind(pk)
+                    .bind(before)
+                    .bind(before)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        // Outgoing prev/auth edges, missing predecessor records and extremities
+        // all reference an event surrogate and cascade on its deletion.
+        let count = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE e FROM events e WHERE {SELECTED}"
+        )))
+        .bind(pk)
+        .bind(before)
+        .bind(before)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if before.is_none()
+            && let Some(pk) = pk
+        {
+            // InnoDB enforces the self-reference immediately on each row.
+            for stmt in [
+                "UPDATE state_groups SET prev_group=NULL WHERE room_pk=?",
+                "DELETE FROM state_groups WHERE room_pk=?",
+                "DELETE FROM rooms WHERE id=?",
+            ] {
+                sqlx::query(stmt).bind(pk).execute(&mut *tx).await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(count)
+    }
+}
+
+async fn delete_room_records(
+    tx: &mut Transaction<'_, MySql>,
+    identity: &[u8],
+    pk: Option<i64>,
+) -> Result<()> {
+    for stmt in [
+        "DELETE FROM room_memberships WHERE room_pk=?",
+        "DELETE FROM current_state_events WHERE room_pk=?",
+        "DELETE FROM state_groups_state WHERE room_pk=?",
+    ] {
+        sqlx::query(stmt).bind(pk).execute(&mut **tx).await?;
+    }
+    // Remote invites, aliases, receipts and scoped account data can exist before
+    // the local server learns the room; these use the complete protocol ID.
+    for stmt in [
+        "DELETE FROM events_awaiting_auth WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?",
+        "DELETE FROM invite_state WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?",
+        "DELETE FROM room_aliases WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?",
+        "DELETE FROM thread_subscriptions WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?",
+        "DELETE FROM receipts WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?",
+    ] {
+        sqlx::query(stmt)
+            .bind(identity)
+            .bind(identity)
+            .execute(&mut **tx)
+            .await?;
+    }
+    sqlx::query("DELETE FROM account_data WHERE room_id=?")
+        .bind(identity)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}

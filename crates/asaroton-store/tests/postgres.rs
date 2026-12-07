@@ -2681,6 +2681,13 @@ async fn concurrent_filter_creations_preserve_each_filter(pool: PgPool) {
     assert_eq!(store.get_filter(alice, 150).await.unwrap(), Some(json!({})));
 }
 
+include!("fixtures/signing_keys.rs");
+
+#[sqlx::test(migrations = "./migrations")]
+async fn first_openers_choose_one_local_signing_key(pool: PgPool) {
+    check_initial_signing_key(&PostgresStore::from_pool(pool)).await;
+}
+
 #[sqlx::test(migrations = "./migrations")]
 async fn signing_keys(pool: PgPool) {
     let store = PostgresStore::from_pool(pool);
@@ -5355,6 +5362,17 @@ async fn erased_accounts_and_first_memberships(pool: PgPool) {
     assert_eq!(store.account_data_since(bob, 0).await.unwrap().len(), 2);
     assert!(store.get_push_rules(bob).await.unwrap().is_some());
     assert!(store.get_filter(bob, 1).await.unwrap().is_some());
+}
+
+include!("fixtures/room_directory.rs");
+
+#[sqlx::test(migrations = "./migrations")]
+async fn directory_filters_state_and_pagination_match_sqlite(pool: PgPool) {
+    sqlx::raw_sql(include_str!("fixtures/room_directory.sql"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    check_directory(&PostgresStore::from_pool(pool)).await;
 }
 
 #[sqlx::test(migrations = "./migrations")]

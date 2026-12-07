@@ -1,0 +1,246 @@
+//! Experimental file-backed SQLite storage. Only the implemented operations are exposed.
+
+mod account_data;
+mod account_email;
+mod accounts;
+mod auth_rechecks;
+mod backup;
+mod delayed_events;
+mod device_streams;
+mod e2ee;
+mod event_reads;
+mod event_store;
+mod event_updates;
+mod events;
+mod external_identities;
+mod federation;
+mod keys;
+mod media;
+mod oauth;
+mod receipts;
+mod registration;
+mod relations;
+mod room_directory;
+mod room_purge;
+mod rooms;
+mod rtc;
+mod search;
+mod search_index;
+mod session_tokens;
+mod signing_keys;
+mod state;
+mod sticky;
+mod streams;
+mod thread_subscriptions;
+pub(crate) mod threepids;
+mod user_lifecycle;
+mod users;
+
+use std::{
+    sync::{Arc, atomic::AtomicBool},
+    time::Duration,
+};
+
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::{SqlitePool, migrate::Migrator};
+
+use crate::{Result, error::sqlite_contention};
+
+const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Immutable SQLite schema revisions, also exposed for the CLI migration manifest.
+pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations-sqlite");
+
+/// SQLite operations for the storage pilot.
+#[derive(Clone, Debug)]
+pub struct SqliteStore {
+    // Queue local writes in SQLx before competing for SQLite's file lock.
+    writer: SqlitePool,
+    readers: SqlitePool,
+    search_plaintext: Arc<AtomicBool>,
+}
+
+impl crate::Store for SqliteStore {
+    fn migrate(&self) -> futures::future::BoxFuture<'_, Result<()>> {
+        Box::pin(self.migrate_schema())
+    }
+}
+
+impl SqliteStore {
+    /// Open a local database file and apply the SQLite migrations. An explicit
+    /// `sqlite:<path>` or `sqlite://<path>` is required. The default opens or creates
+    /// the file, while `?mode=rw` requires it to exist.
+    pub async fn connect(database_url: &str) -> Result<Self> {
+        let options = file_options(database_url).await?;
+        // Simultaneous connections can both try to switch a fresh file to WAL.
+        // SQLite may report BUSY immediately in that case, before its busy handler.
+        let retry_until = tokio::time::Instant::now() + BUSY_TIMEOUT;
+        let writer = loop {
+            let opened = SqlitePoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(BUSY_TIMEOUT)
+                .connect_with(options.clone())
+                .await;
+            match opened {
+                Ok(pool) => break pool,
+                Err(sqlx::Error::Database(error))
+                    if error.try_downcast_ref().is_some_and(sqlite_contention)
+                        && tokio::time::Instant::now() < retry_until =>
+                {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+        let store = Self {
+            writer,
+            readers: SqlitePoolOptions::new()
+                .max_connections(4)
+                .connect_lazy_with(options.pragma("query_only", "ON")),
+            search_plaintext: Arc::default(),
+        };
+        store.migrate_schema().await?;
+        if tracing::enabled!(target: "asaroton::storage_timing", tracing::Level::TRACE) {
+            let (journal_mode, synchronous): (String, i64) = sqlx::query_as(
+                "SELECT journal_mode, synchronous FROM pragma_journal_mode, pragma_synchronous",
+            )
+            .fetch_one(&store.writer)
+            .await?;
+            tracing::trace!(target: "asaroton::storage_timing", %journal_mode, synchronous, "SQLite durability settings");
+        }
+        Ok(store)
+    }
+
+    async fn migrate_schema(&self) -> Result<()> {
+        // SQLite's SQLx migrator does not take a migration lock. Reserve the writer
+        // before reading applied versions, including when two openers race on a new file.
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
+        MIGRATOR.run_direct(None, &mut *tx, false).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Wait for leased connections and close both pools.
+    pub async fn close(&self) {
+        tokio::join!(self.writer.close(), self.readers.close());
+    }
+}
+
+async fn file_options(database_url: &str) -> Result<SqliteConnectOptions> {
+    let path = database_url
+        .strip_prefix("sqlite://")
+        .or_else(|| database_url.strip_prefix("sqlite:"))
+        .ok_or_else(|| sqlx::Error::Configuration("expected a sqlite: database URL".into()))?;
+    let (path, mode) = path
+        .split_once('?')
+        .map_or((path, None), |(path, mode)| (path, Some(mode)));
+    let create = match mode {
+        None | Some("mode=rwc") => true,
+        Some("mode=rw") => false,
+        Some(_) => {
+            return Err(sqlx::Error::Configuration(
+                "expected a local SQLite file with mode=rw or mode=rwc".into(),
+            )
+            .into());
+        }
+    };
+    let options: SqliteConnectOptions = database_url.parse()?;
+    // SQLx percent-decodes the filename. SQLite treats an empty name, :memory:
+    // and a nested file: URI specially, including after percent decoding.
+    let name = options.get_filename().as_os_str().as_encoded_bytes();
+    if path.is_empty() || name == b":memory:" || name.starts_with(b"file:") {
+        return Err(
+            sqlx::Error::Configuration("expected a local SQLite database file".into()).into(),
+        );
+    }
+
+    if create {
+        // SQLite inherits the database mode for its WAL and shared-memory files.
+        // Use O_EXCL so opening an existing installation preserves its permissions.
+        let mut file = tokio::fs::OpenOptions::new();
+        file.write(true).create_new(true);
+        #[cfg(unix)]
+        file.mode(0o600);
+        match file.open(options.get_filename()).await {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(sqlx::Error::Io(error).into()),
+        }
+    }
+    Ok(options
+        .create_if_missing(false)
+        .with_regexp()
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Full)
+        .foreign_keys(true)
+        .busy_timeout(BUSY_TIMEOUT))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn mutations_queue_in_order_while_reads_continue() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let db = SqliteStore::connect(&format!(
+            "sqlite://{}",
+            dir.path().join("queue.db").display()
+        ))
+        .await?;
+        // Reserve just the connection. A mutation that bypasses the queue could still
+        // take SQLite's file lock and commit before either of the queued writes.
+        let lease = db.writer.acquire().await?;
+        let first = db.reserve_backfill_orderings(1);
+        let second = db.reserve_backfill_orderings(1);
+        tokio::pin!(first, second);
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        assert_eq!(db.event_position().await?, 0);
+        drop(lease);
+        let (a, b) = tokio::try_join!(first, second)?;
+        assert_eq!((a, b), (vec![-1], vec![-2]));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pooled_connections_use_the_same_durability_and_lock_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = SqliteStore::connect(&format!(
+            "sqlite://{}",
+            dir.path().join("test.db").display()
+        ))
+        .await
+        .unwrap();
+        let mut writer = db.writer.acquire().await.unwrap();
+        let mut a = db.readers.acquire().await.unwrap();
+        let mut b = db.readers.acquire().await.unwrap();
+        for (connection, reader) in [(&mut *writer, false), (&mut *a, true), (&mut *b, true)] {
+            let query_only: bool = sqlx::query_scalar("PRAGMA query_only")
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+            assert_eq!(query_only, reader);
+            let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+            let foreign_keys: bool = sqlx::query_scalar("PRAGMA foreign_keys")
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+            let wait_ms: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+            let durability: i64 = sqlx::query_scalar("PRAGMA synchronous")
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+            assert_eq!(mode, "wal");
+            assert!(foreign_keys);
+            assert_eq!(wait_ms, 2000);
+            assert_eq!(durability, 2); // FULL
+        }
+    }
+}

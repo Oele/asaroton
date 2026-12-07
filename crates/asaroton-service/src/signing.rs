@@ -1,33 +1,32 @@
 //! Server signing key management.
 
 use asaroton_core::SigningKey;
-use asaroton_store::{LocalSigningKey, Store, now_ts};
+use asaroton_store::{KeyStore, now_ts};
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use rand::RngCore;
 
 use crate::Result;
 
 /// Load the active signing key, creating one on first start.
-pub async fn load_or_create_signing_key(store: &dyn Store) -> Result<SigningKey> {
-    let keys = store.local_signing_keys().await?;
-    if let Some(active) = keys.iter().find(|k| k.expired_ts.is_none()) {
-        let version = active.key_id.as_str().trim_start_matches("ed25519:");
-        return Ok(SigningKey::from_base64_seed(&active.seed_b64, version)?);
+pub async fn load_or_create_signing_key(store: &dyn KeyStore) -> Result<SigningKey> {
+    loop {
+        let keys = store.local_signing_keys().await?;
+        if let Some(active) = keys.iter().find(|k| k.expired_ts.is_none()) {
+            let version = active.key_id.as_str().trim_start_matches("ed25519:");
+            return Ok(SigningKey::from_base64_seed(&active.seed_b64, version)?);
+        }
+        let mut seed = [0u8; 32];
+        rand::rng().fill_bytes(&mut seed);
+        let key = SigningKey::from_seed(&seed, &random_version())?;
+        if store
+            .try_initialize_local_signing_key(key.key_id(), &STANDARD_NO_PAD.encode(seed), now_ts())
+            .await?
+        {
+            tracing::info!(key_id = %key.key_id(), "generated new server signing key");
+            return Ok(key);
+        }
+        // Another opener won, or the generated version belongs to an expired key.
     }
-    let mut seed = [0u8; 32];
-    rand::rng().fill_bytes(&mut seed);
-    let version = random_version();
-    let key = SigningKey::from_seed(&seed, &version)?;
-    store
-        .add_local_signing_key(LocalSigningKey {
-            key_id: key.key_id().clone(),
-            seed_b64: STANDARD_NO_PAD.encode(seed),
-            created_ts: now_ts(),
-            expired_ts: None,
-        })
-        .await?;
-    tracing::info!(key_id = %key.key_id(), "generated new server signing key");
-    Ok(key)
 }
 
 fn random_version() -> String {

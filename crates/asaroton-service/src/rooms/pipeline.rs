@@ -155,7 +155,13 @@ impl Services {
             .entry(room_id.to_owned())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone();
-        lock.lock_owned().await
+        let start = tracing::enabled!(target: "asaroton::storage_timing", tracing::Level::TRACE)
+            .then(std::time::Instant::now);
+        let guard = lock.lock_owned().await;
+        if let Some(start) = start {
+            tracing::trace!(target: "asaroton::storage_timing", wait_us = start.elapsed().as_micros(), "room writer acquired");
+        }
+        guard
     }
 
     /// Load the room's version, rules and current state as PDUs.

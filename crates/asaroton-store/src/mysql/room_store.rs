@@ -1,0 +1,224 @@
+//! Room metadata, memberships, client transactions and receipts exposed to the server.
+
+use async_trait::async_trait;
+use ruma::{
+    DeviceId, EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomAliasId, RoomId, ServerName,
+    UserId,
+};
+
+use super::MySqlStore;
+use crate::{
+    Membership, PublicRoomText, Receipt, Result, RoomAlias, RoomInfo, RoomStore, StreamOrdering,
+};
+
+#[async_trait]
+impl RoomStore for MySqlStore {
+    async fn create_room(&self, room: RoomInfo) -> Result<bool> {
+        Self::create_room(self, room).await
+    }
+
+    async fn get_room(&self, room_id: &RoomId) -> Result<Option<RoomInfo>> {
+        Self::get_room(self, room_id).await
+    }
+
+    async fn room_exists(&self, room_id: &RoomId) -> Result<bool> {
+        Self::room_exists(self, room_id).await
+    }
+
+    async fn set_room_public(&self, room_id: &RoomId, public: bool) -> Result<()> {
+        Self::set_room_public(self, room_id, public).await
+    }
+
+    async fn public_room_count(&self) -> Result<i64> {
+        Self::public_room_count(self).await
+    }
+
+    async fn list_public_rooms(&self, limit: i64, offset: i64) -> Result<Vec<RoomInfo>> {
+        Self::list_public_rooms(self, limit, offset).await
+    }
+
+    async fn public_rooms_text(
+        &self,
+        rooms: Option<&[OwnedRoomId]>,
+    ) -> Result<Vec<PublicRoomText>> {
+        Self::public_rooms_text(self, rooms).await
+    }
+
+    async fn rooms_with_state_changes(&self, since: i64, upto: i64) -> Result<Vec<OwnedRoomId>> {
+        Self::rooms_with_state_changes(self, since, upto).await
+    }
+
+    async fn list_rooms(
+        &self,
+        search: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<RoomInfo>, i64)> {
+        Self::list_rooms(self, search, limit, offset).await
+    }
+
+    async fn rooms_with_state_type(&self, event_type: &str) -> Result<Vec<OwnedRoomId>> {
+        Self::rooms_with_state_type(self, event_type).await
+    }
+
+    async fn purge_room(&self, room_id: &RoomId) -> Result<()> {
+        Self::purge_room(self, room_id).await
+    }
+
+    async fn purge_history(&self, room_id: &RoomId, before: StreamOrdering) -> Result<u64> {
+        Self::purge_history(self, room_id, before).await
+    }
+
+    async fn create_alias(&self, alias: RoomAlias) -> Result<()> {
+        Self::create_alias(self, alias).await
+    }
+
+    async fn get_alias(&self, alias: &RoomAliasId) -> Result<Option<RoomAlias>> {
+        Self::get_alias(self, alias).await
+    }
+
+    async fn delete_alias(&self, alias: &RoomAliasId) -> Result<()> {
+        Self::delete_alias(self, alias).await
+    }
+
+    async fn aliases_for_room(&self, room_id: &RoomId) -> Result<Vec<RoomAlias>> {
+        Self::aliases_for_room(self, room_id).await
+    }
+
+    async fn rooms_for_user(&self, user_id: &UserId, membership: &str) -> Result<Vec<OwnedRoomId>> {
+        Self::rooms_for_user(self, user_id, membership).await
+    }
+
+    async fn get_membership(
+        &self,
+        room_id: &RoomId,
+        user_id: &UserId,
+    ) -> Result<Option<Membership>> {
+        Self::get_membership(self, room_id, user_id).await
+    }
+
+    async fn members(&self, room_id: &RoomId, membership: Option<&str>) -> Result<Vec<Membership>> {
+        Self::members(self, room_id, membership).await
+    }
+
+    async fn servers_in_room(&self, room_id: &RoomId) -> Result<Vec<ruma::OwnedServerName>> {
+        Self::servers_in_room(self, room_id).await
+    }
+
+    async fn joined_member_count(&self, room_id: &RoomId) -> Result<i64> {
+        Self::joined_member_count(self, room_id).await
+    }
+
+    async fn users_sharing_rooms_with(&self, user_id: &UserId) -> Result<Vec<OwnedUserId>> {
+        Self::users_sharing_rooms_with(self, user_id).await
+    }
+
+    async fn memberships_for_user(&self, user_id: &UserId) -> Result<Vec<Membership>> {
+        Self::memberships_for_user(self, user_id).await
+    }
+
+    async fn first_member_positions(
+        &self,
+        user_id: &UserId,
+        room_ids: &[OwnedRoomId],
+    ) -> Result<std::collections::HashMap<OwnedRoomId, StreamOrdering>> {
+        Self::first_member_positions(self, user_id, room_ids).await
+    }
+
+    async fn first_server_member_position(
+        &self,
+        room_id: &RoomId,
+        server: &ServerName,
+    ) -> Result<Option<StreamOrdering>> {
+        Self::first_server_member_position(self, room_id, server).await
+    }
+
+    async fn memberships_changed_since(
+        &self,
+        user_id: &UserId,
+        since: StreamOrdering,
+    ) -> Result<Vec<Membership>> {
+        Self::memberships_changed_since(self, user_id, since).await
+    }
+
+    async fn memberships_changed_in_rooms(
+        &self,
+        room_ids: &[OwnedRoomId],
+        since: StreamOrdering,
+    ) -> Result<Vec<Membership>> {
+        Self::memberships_changed_in_rooms(self, room_ids, since).await
+    }
+
+    async fn set_forgotten(
+        &self,
+        room_id: &RoomId,
+        user_id: &UserId,
+        forgotten: bool,
+    ) -> Result<()> {
+        Self::set_forgotten(self, room_id, user_id, forgotten).await
+    }
+
+    async fn get_txn_event(
+        &self,
+        user_id: &UserId,
+        device_id: Option<&DeviceId>,
+        txn_id: &str,
+    ) -> Result<Option<OwnedEventId>> {
+        Self::get_txn_event(self, user_id, device_id, txn_id).await
+    }
+
+    async fn set_txn_event(
+        &self,
+        user_id: &UserId,
+        device_id: Option<&DeviceId>,
+        txn_key: &str,
+        event_id: &EventId,
+        client_txn_id: Option<&str>,
+    ) -> Result<()> {
+        Self::set_txn_event(self, user_id, device_id, txn_key, event_id, client_txn_id).await
+    }
+
+    async fn get_event_txn_id(
+        &self,
+        event_id: &EventId,
+        user_id: &UserId,
+        device_id: Option<&DeviceId>,
+    ) -> Result<Option<String>> {
+        Self::get_event_txn_id(self, event_id, user_id, device_id).await
+    }
+
+    async fn set_receipt(&self, receipt: Receipt) -> Result<i64> {
+        Self::set_receipt(self, receipt).await
+    }
+
+    async fn receipts_for_room(&self, room_id: &RoomId, since: i64) -> Result<Vec<Receipt>> {
+        Self::receipts_for_room(self, room_id, since).await
+    }
+
+    async fn receipts_since(&self, since: i64, limit: usize) -> Result<Vec<Receipt>> {
+        Self::receipts_since(self, since, limit).await
+    }
+
+    async fn rooms_with_receipts_since(
+        &self,
+        room_ids: &[OwnedRoomId],
+        since: i64,
+    ) -> Result<Vec<OwnedRoomId>> {
+        Self::rooms_with_receipts_since(self, room_ids, since).await
+    }
+
+    async fn user_receipts(&self, room_id: &RoomId, user_id: &UserId) -> Result<Vec<Receipt>> {
+        Self::user_receipts(self, room_id, user_id).await
+    }
+
+    async fn user_read_positions(
+        &self,
+        user_id: &UserId,
+    ) -> Result<Vec<(OwnedRoomId, Option<String>, StreamOrdering)>> {
+        Self::user_read_positions(self, user_id).await
+    }
+
+    async fn max_receipt_stream_id(&self) -> Result<i64> {
+        Self::max_receipt_stream_id(self).await
+    }
+}

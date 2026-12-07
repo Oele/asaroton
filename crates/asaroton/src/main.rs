@@ -33,7 +33,11 @@ enum Command {
     /// Run database migrations and exit.
     Migrate,
     /// Print the embedded forward migration versions in order, separated by commas.
-    MigrationVersions,
+    MigrationVersions {
+        /// Select the migration history without opening a database.
+        #[arg(long, value_enum, default_value = "postgres")]
+        database: MigrationDatabase,
+    },
     /// Issue a single-use registration invitation and print its token.
     RegistrationToken {
         /// How long the invitation is valid, in seconds.
@@ -50,10 +54,26 @@ enum Command {
     LivekitConfig,
 }
 
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum MigrationDatabase {
+    Postgres,
+    #[cfg(feature = "sqlite-pilot")]
+    Sqlite,
+    #[cfg(feature = "mysql-pilot")]
+    Mysql,
+}
+
 fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
-    if matches!(cli.command, Some(Command::MigrationVersions)) {
-        let versions = asaroton_store::postgres::MIGRATOR
+    if let Some(Command::MigrationVersions { database }) = cli.command {
+        let migrations = match database {
+            MigrationDatabase::Postgres => &asaroton_store::postgres::MIGRATOR,
+            #[cfg(feature = "sqlite-pilot")]
+            MigrationDatabase::Sqlite => &asaroton_store::sqlite::MIGRATOR,
+            #[cfg(feature = "mysql-pilot")]
+            MigrationDatabase::Mysql => &asaroton_store::mysql::MIGRATOR,
+        };
+        let versions = migrations
             .iter()
             .filter(|migration| !migration.migration_type.is_down_migration())
             .map(|migration| migration.version.to_string())
@@ -99,7 +119,7 @@ fn main() -> std::process::ExitCode {
                     Command::ShowKey => server::show_key(config).await,
                     Command::SearchBackfill => server::search_backfill(config).await,
                     Command::ImportSynapse(args) => import_synapse::run(config, args).await,
-                    Command::MigrationVersions | Command::LivekitConfig => {
+                    Command::MigrationVersions { .. } | Command::LivekitConfig => {
                         unreachable!("handled before the runtime starts")
                     }
                 }

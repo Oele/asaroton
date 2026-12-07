@@ -1,0 +1,468 @@
+//! Room metadata, aliases, memberships and client transaction IDs for the SQLite pilot.
+use async_trait::async_trait;
+use std::collections::{BTreeSet, HashMap};
+
+use ruma::{
+    DeviceId, EventId, OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId,
+    RoomId, ServerName, UserId,
+};
+use sqlx::Row;
+
+use super::{SqliteStore, room_directory};
+use crate::room_rows::{MEMBERSHIP_COLUMNS, MembershipRow, ROOM_COLUMNS, RoomRow, decode_alias};
+use crate::{
+    Error, Membership, PublicRoomText, Receipt, Result, RoomAlias, RoomInfo, RoomStore,
+    StreamOrdering, now_ts, parse_ids,
+};
+
+#[async_trait]
+impl RoomStore for SqliteStore {
+    async fn create_alias(&self, alias: RoomAlias) -> Result<()> {
+        let res = sqlx::query(
+            "INSERT INTO room_aliases (alias, room_id, creator, created_ts)
+             VALUES (?, ?, ?, ?) ON CONFLICT (alias) DO NOTHING",
+        )
+        .bind(alias.alias.as_str())
+        .bind(alias.room_id.as_str())
+        .bind(alias.creator.as_ref().map(|u| u.as_str()))
+        .bind(now_ts())
+        .execute(&self.writer)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(Error::AlreadyExists("alias"));
+        }
+        Ok(())
+    }
+
+    async fn memberships_changed_in_rooms(
+        &self,
+        rooms: &[OwnedRoomId],
+        since: StreamOrdering,
+    ) -> Result<Vec<Membership>> {
+        let rows: Vec<MembershipRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships
+             WHERE room_id IN (SELECT value FROM json_each(?)) AND stream_ordering > ?
+             ORDER BY stream_ordering"
+        )))
+        .bind(serde_json::to_string(rooms)?)
+        .bind(since)
+        .fetch_all(&self.readers)
+        .await?;
+        rows.into_iter().map(Membership::try_from).collect()
+    }
+
+    async fn first_member_positions(
+        &self,
+        user: &UserId,
+        rooms: &[OwnedRoomId],
+    ) -> Result<HashMap<OwnedRoomId, StreamOrdering>> {
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT room_id, MIN(stream_ordering) FROM events
+             WHERE room_id IN (SELECT value FROM json_each(?)) AND event_type = 'm.room.member'
+               AND state_key = ? AND NOT rejected AND NOT soft_failed
+               AND json_extract(json, '$.content.membership') IN ('join', 'invite')
+             GROUP BY room_id",
+        )
+        .bind(serde_json::to_string(rooms)?)
+        .bind(user.as_str())
+        .fetch_all(&self.readers)
+        .await?;
+        rows.into_iter()
+            .map(|(room, pos)| {
+                Ok((
+                    OwnedRoomId::try_from(room)
+                        .map_err(|e| Error::Corrupt(format!("events.room_id: {e}")))?,
+                    pos,
+                ))
+            })
+            .collect()
+    }
+
+    async fn first_server_member_position(
+        &self,
+        room: &RoomId,
+        server: &ServerName,
+    ) -> Result<Option<StreamOrdering>> {
+        // The server component can have a port or IPv6 colons. Split off the localpart once.
+        Ok(sqlx::query_scalar(
+            "SELECT MIN(stream_ordering) FROM events WHERE room_id = ? AND event_type = 'm.room.member'
+               AND instr(state_key, ':') > 0 AND substr(state_key, instr(state_key, ':') + 1) = ?
+               AND NOT rejected AND NOT soft_failed
+               AND json_extract(json, '$.content.membership') IN ('join', 'invite')",
+        )
+        .bind(room.as_str())
+        .bind(server.as_str())
+        .fetch_one(&self.readers)
+        .await?)
+    }
+
+    async fn set_txn_event(
+        &self,
+        user: &UserId,
+        device: Option<&DeviceId>,
+        txn_key: &str,
+        event: &EventId,
+        client_txn_id: Option<&str>,
+    ) -> Result<()> {
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
+        let device = device.map_or("", DeviceId::as_str);
+        let ts = now_ts();
+        sqlx::query(
+            "INSERT INTO event_txn_ids (user_id, device_id, txn_id, event_id, created_ts)
+                     VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+        )
+        .bind(user.as_str())
+        .bind(device)
+        .bind(txn_key)
+        .bind(event.as_str())
+        .bind(ts)
+        .execute(&mut *tx)
+        .await?;
+        if let Some(client_txn) = client_txn_id {
+            // Only the accepted event gets the unsigned echo. A retry or racing different
+            // event cannot change the forward association or manufacture a reverse one.
+            sqlx::query(
+                "INSERT INTO event_txn_ids (user_id, device_id, txn_id, event_id, created_ts)
+                SELECT user_id, device_id, ?, ?, ? FROM event_txn_ids
+                WHERE user_id = ? AND device_id = ? AND txn_id = ? AND event_id = ?
+                ON CONFLICT DO NOTHING",
+            )
+            .bind(format!("event:{event}"))
+            .bind(client_txn)
+            .bind(ts)
+            .bind(user.as_str())
+            .bind(device)
+            .bind(txn_key)
+            .bind(event.as_str())
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn get_room(&self, room_id: &RoomId) -> Result<Option<RoomInfo>> {
+        let row: Option<RoomRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {ROOM_COLUMNS} FROM rooms WHERE room_id = ?1"
+        )))
+        .bind(room_id.as_str())
+        .fetch_optional(&self.readers)
+        .await?;
+        row.map(RoomInfo::try_from).transpose()
+    }
+
+    async fn room_exists(&self, room_id: &RoomId) -> Result<bool> {
+        Ok(sqlx::query("SELECT 1 FROM rooms WHERE room_id = ?1")
+            .bind(room_id.as_str())
+            .fetch_optional(&self.readers)
+            .await?
+            .is_some())
+    }
+
+    async fn set_room_public(&self, room_id: &RoomId, public: bool) -> Result<()> {
+        sqlx::query("UPDATE rooms SET is_public = ?2 WHERE room_id = ?1")
+            .bind(room_id.as_str())
+            .bind(public)
+            .execute(&self.writer)
+            .await?;
+        Ok(())
+    }
+
+    async fn public_room_count(&self) -> Result<i64> {
+        let count = sqlx::query_scalar("SELECT count(*) FROM rooms WHERE is_public")
+            .fetch_one(&self.readers)
+            .await?;
+        Ok(count)
+    }
+
+    async fn list_public_rooms(&self, limit: i64, offset: i64) -> Result<Vec<RoomInfo>> {
+        let rows: Vec<RoomRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {ROOM_COLUMNS} FROM rooms WHERE is_public ORDER BY created_ts, room_id LIMIT ?1 OFFSET ?2"
+        )))
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.readers)
+        .await?;
+        rows.into_iter().map(RoomInfo::try_from).collect()
+    }
+
+    async fn get_alias(&self, alias: &RoomAliasId) -> Result<Option<RoomAlias>> {
+        let row = sqlx::query("SELECT alias, room_id, creator FROM room_aliases WHERE alias = ?1")
+            .bind(alias.as_str())
+            .fetch_optional(&self.readers)
+            .await?;
+        row.map(|r| {
+            decode_alias(
+                r.try_get("alias")?,
+                r.try_get("room_id")?,
+                r.try_get("creator")?,
+            )
+        })
+        .transpose()
+    }
+
+    async fn delete_alias(&self, alias: &RoomAliasId) -> Result<()> {
+        sqlx::query("DELETE FROM room_aliases WHERE alias = ?1")
+            .bind(alias.as_str())
+            .execute(&self.writer)
+            .await?;
+        Ok(())
+    }
+
+    async fn aliases_for_room(&self, room_id: &RoomId) -> Result<Vec<RoomAlias>> {
+        let rows = sqlx::query("SELECT alias, room_id, creator FROM room_aliases WHERE room_id = ?1 ORDER BY created_ts, alias")
+            .bind(room_id.as_str())
+            .fetch_all(&self.readers)
+            .await?;
+        rows.into_iter()
+            .map(|r| {
+                decode_alias(
+                    r.try_get("alias")?,
+                    r.try_get("room_id")?,
+                    r.try_get("creator")?,
+                )
+            })
+            .collect()
+    }
+
+    async fn rooms_for_user(&self, user_id: &UserId, membership: &str) -> Result<Vec<OwnedRoomId>> {
+        let rows = sqlx::query(
+            "SELECT room_id FROM room_memberships WHERE user_id = ?1 AND membership = ?2",
+        )
+        .bind(user_id.as_str())
+        .bind(membership)
+        .fetch_all(&self.readers)
+        .await?;
+        Ok(parse_ids(
+            rows.into_iter().map(|r| r.get::<String, _>(0)).collect(),
+        ))
+    }
+
+    async fn get_membership(
+        &self,
+        room_id: &RoomId,
+        user_id: &UserId,
+    ) -> Result<Option<Membership>> {
+        let row: Option<MembershipRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships WHERE room_id = ?1 AND user_id = ?2"
+        )))
+        .bind(room_id.as_str())
+        .bind(user_id.as_str())
+        .fetch_optional(&self.readers)
+        .await?;
+        row.map(Membership::try_from).transpose()
+    }
+
+    async fn members(&self, room_id: &RoomId, membership: Option<&str>) -> Result<Vec<Membership>> {
+        let rows: Vec<MembershipRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships
+             WHERE room_id = ?1 AND (?2 IS NULL OR membership = ?2) ORDER BY stream_ordering"
+        )))
+        .bind(room_id.as_str())
+        .bind(membership)
+        .fetch_all(&self.readers)
+        .await?;
+        rows.into_iter().map(Membership::try_from).collect()
+    }
+
+    async fn servers_in_room(&self, room_id: &RoomId) -> Result<Vec<OwnedServerName>> {
+        // Server names may contain ':' (ports), so derive them from parsed user IDs.
+        let mut out = BTreeSet::new();
+        let rows = sqlx::query(
+            "SELECT user_id FROM room_memberships WHERE room_id = ?1 AND membership = 'join'",
+        )
+        .bind(room_id.as_str())
+        .fetch_all(&self.readers)
+        .await?;
+        for r in rows {
+            if let Ok(uid) = OwnedUserId::try_from(r.get::<String, _>(0)) {
+                out.insert(uid.server_name().to_owned());
+            }
+        }
+        Ok(out.into_iter().collect())
+    }
+
+    async fn memberships_for_user(&self, user_id: &UserId) -> Result<Vec<Membership>> {
+        let rows: Vec<MembershipRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships WHERE user_id = ?1 ORDER BY stream_ordering"
+        )))
+        .bind(user_id.as_str())
+        .fetch_all(&self.readers)
+        .await?;
+        rows.into_iter().map(Membership::try_from).collect()
+    }
+
+    async fn memberships_changed_since(
+        &self,
+        user_id: &UserId,
+        since: i64,
+    ) -> Result<Vec<Membership>> {
+        let rows: Vec<MembershipRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships WHERE user_id = ?1 AND stream_ordering > ?2 ORDER BY stream_ordering"
+        )))
+        .bind(user_id.as_str())
+        .bind(since)
+        .fetch_all(&self.readers)
+        .await?;
+        rows.into_iter().map(Membership::try_from).collect()
+    }
+
+    async fn set_forgotten(
+        &self,
+        room_id: &RoomId,
+        user_id: &UserId,
+        forgotten: bool,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE room_memberships SET forgotten = ?3 WHERE room_id = ?1 AND user_id = ?2",
+        )
+        .bind(room_id.as_str())
+        .bind(user_id.as_str())
+        .bind(forgotten)
+        .execute(&self.writer)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_txn_event(
+        &self,
+        user_id: &UserId,
+        device_id: Option<&DeviceId>,
+        txn_id: &str,
+    ) -> Result<Option<OwnedEventId>> {
+        let row = sqlx::query("SELECT event_id FROM event_txn_ids WHERE user_id = ?1 AND device_id = ?2 AND txn_id = ?3")
+            .bind(user_id.as_str())
+            .bind(device_id.map_or("", DeviceId::as_str))
+            .bind(txn_id)
+            .fetch_optional(&self.readers)
+            .await?;
+        row.map(|r| {
+            OwnedEventId::try_from(r.get::<String, _>(0)).map_err(|e| Error::Corrupt(e.to_string()))
+        })
+        .transpose()
+    }
+
+    async fn get_event_txn_id(
+        &self,
+        event_id: &EventId,
+        user_id: &UserId,
+        device_id: Option<&DeviceId>,
+    ) -> Result<Option<String>> {
+        let row = sqlx::query("SELECT event_id FROM event_txn_ids WHERE user_id = ?1 AND device_id = ?2 AND txn_id = ?3")
+            .bind(user_id.as_str())
+            .bind(device_id.map_or("", DeviceId::as_str))
+            .bind(format!("event:{event_id}"))
+            .fetch_optional(&self.readers)
+            .await?;
+        Ok(row.map(|r| r.get::<String, _>(0)))
+    }
+
+    async fn users_sharing_rooms_with(&self, user_id: &UserId) -> Result<Vec<OwnedUserId>> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT m2.user_id FROM room_memberships m1
+             JOIN room_memberships m2 ON m2.room_id = m1.room_id AND m2.membership = 'join'
+             WHERE m1.user_id = ? AND m1.membership = 'join'",
+        )
+        .bind(user_id.as_str())
+        .fetch_all(&self.readers)
+        .await?;
+        rows.into_iter()
+            .map(|r| {
+                OwnedUserId::try_from(r.get::<String, _>(0))
+                    .map_err(|e| Error::Corrupt(e.to_string()))
+            })
+            .collect()
+    }
+
+    async fn joined_member_count(&self, room_id: &RoomId) -> Result<i64> {
+        let row = sqlx::query(
+            "SELECT count(*) FROM room_memberships WHERE room_id = ? AND membership = 'join'",
+        )
+        .bind(room_id.as_str())
+        .fetch_one(&self.readers)
+        .await?;
+        Ok(row.get::<i64, _>(0))
+    }
+    async fn rooms_with_state_changes(&self, since: i64, upto: i64) -> Result<Vec<OwnedRoomId>> {
+        let ids = sqlx::query_scalar(
+            "SELECT DISTINCT room_id FROM events WHERE stream_ordering > ? AND stream_ordering <= ?
+               AND (state_key IS NOT NULL OR event_type = 'm.room.redaction') ORDER BY room_id",
+        )
+        .bind(since)
+        .bind(upto)
+        .fetch_all(&self.readers)
+        .await?;
+        Ok(crate::parse_ids(ids))
+    }
+
+    async fn rooms_with_state_type(&self, event_type: &str) -> Result<Vec<OwnedRoomId>> {
+        let ids = sqlx::query_scalar(
+            "SELECT DISTINCT room_id FROM current_state_events WHERE event_type = ? AND state_key = '' ORDER BY room_id",
+        ).bind(event_type).fetch_all(&self.readers).await?;
+        Ok(crate::parse_ids(ids))
+    }
+
+    async fn create_room(&self, room: RoomInfo) -> Result<bool> {
+        SqliteStore::create_room(self, &room).await
+    }
+
+    async fn public_rooms_text(
+        &self,
+        rooms: Option<&[OwnedRoomId]>,
+    ) -> Result<Vec<PublicRoomText>> {
+        room_directory::public_rooms_text(self, rooms).await
+    }
+
+    async fn list_rooms(
+        &self,
+        search: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<RoomInfo>, i64)> {
+        room_directory::list_rooms(self, search, limit, offset).await
+    }
+
+    async fn purge_room(&self, room: &RoomId) -> Result<()> {
+        self.purge_room_events(room, None).await?;
+        Ok(())
+    }
+
+    async fn purge_history(&self, room: &RoomId, before: StreamOrdering) -> Result<u64> {
+        self.purge_room_events(room, Some(before)).await
+    }
+
+    async fn set_receipt(&self, receipt: Receipt) -> Result<i64> {
+        SqliteStore::set_receipt(self, receipt).await
+    }
+
+    async fn receipts_for_room(&self, room_id: &RoomId, since: i64) -> Result<Vec<Receipt>> {
+        SqliteStore::receipts_for_room(self, room_id, since).await
+    }
+
+    async fn receipts_since(&self, since: i64, limit: usize) -> Result<Vec<Receipt>> {
+        SqliteStore::receipts_since(self, since, limit).await
+    }
+
+    async fn rooms_with_receipts_since(
+        &self,
+        rooms: &[OwnedRoomId],
+        since: i64,
+    ) -> Result<Vec<OwnedRoomId>> {
+        SqliteStore::rooms_with_receipts_since(self, rooms, since).await
+    }
+
+    async fn user_receipts(&self, room_id: &RoomId, user_id: &UserId) -> Result<Vec<Receipt>> {
+        SqliteStore::user_receipts(self, room_id, user_id).await
+    }
+
+    async fn user_read_positions(
+        &self,
+        user_id: &UserId,
+    ) -> Result<Vec<(OwnedRoomId, Option<String>, StreamOrdering)>> {
+        SqliteStore::user_read_positions(self, user_id).await
+    }
+
+    async fn max_receipt_stream_id(&self) -> Result<i64> {
+        SqliteStore::max_receipt_stream_id(self).await
+    }
+}

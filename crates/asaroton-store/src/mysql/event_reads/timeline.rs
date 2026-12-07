@@ -1,0 +1,197 @@
+use std::collections::{BTreeSet, HashMap};
+
+use ruma::{OwnedRoomId, RoomId};
+use sqlx::{AssertSqlSafe, types::Json};
+
+use super::{EVENTS, MySqlStore, ROOM, VISIBLE, decoded, event_query, room_id};
+use crate::{Direction, Result, StoredEvent, StreamOrdering, postgres::EventRow};
+
+const REQUESTED_ROOMS: &str =
+    "FROM JSON_TABLE(?, '$[*]' COLUMNS (id LONGTEXT CHARACTER SET utf8mb4 PATH '$')) ids
+     JOIN rooms r ON r.room_hash = UNHEX(SHA2(CAST(ids.id AS BINARY),256)) AND r.room_id = CAST(ids.id AS BINARY)";
+
+impl MySqlStore {
+    pub async fn room_events_in_range(
+        &self,
+        room: &RoomId,
+        from: i64,
+        to: Option<i64>,
+        direction: Direction,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>> {
+        let (range, upper_or_lower) = match direction {
+            Direction::Forwards => (
+                "e.stream_ordering > ? AND e.stream_ordering <= ? ORDER BY e.stream_ordering",
+                to.unwrap_or(i64::MAX),
+            ),
+            Direction::Backwards => (
+                "e.stream_ordering < ? AND e.stream_ordering >= ? ORDER BY e.stream_ordering DESC",
+                to.unwrap_or(i64::MIN),
+            ),
+        };
+        let room = room.as_str().as_bytes();
+        let rows = sqlx::query_as::<_, EventRow>(event_query(&format!(
+            "WHERE {ROOM} AND {VISIBLE} AND {range} LIMIT ?"
+        )))
+        .bind(room)
+        .bind(room)
+        .bind(from)
+        .bind(upper_or_lower)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await?;
+        decoded(rows)
+    }
+
+    pub async fn room_events_topological(
+        &self,
+        room: &RoomId,
+        upto: i64,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>> {
+        let room = room.as_str().as_bytes();
+        let rows = sqlx::query_as::<_, EventRow>(event_query(&format!(
+            "WHERE {ROOM} AND {VISIBLE} AND e.stream_ordering <= ?
+             ORDER BY e.topo DESC, e.stream_ordering DESC LIMIT ?"
+        )))
+        .bind(room)
+        .bind(room)
+        .bind(upto)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await?;
+        decoded(rows)
+    }
+
+    /// Both endpoints are included in this count.
+    pub async fn room_event_count_in_range(
+        &self,
+        room: &RoomId,
+        from: i64,
+        to: i64,
+    ) -> Result<i64> {
+        let room = room.as_str().as_bytes();
+        Ok(sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT COUNT(*) {EVENTS} WHERE {ROOM} AND {VISIBLE} AND e.stream_ordering BETWEEN ? AND ?"
+        ))).bind(room).bind(room).bind(from).bind(to).fetch_one(&self.pool).await?)
+    }
+
+    pub async fn event_at_timestamp(
+        &self,
+        room: &RoomId,
+        ts: i64,
+        direction: Direction,
+    ) -> Result<Option<StoredEvent>> {
+        let order = match direction {
+            Direction::Forwards => {
+                "e.origin_server_ts >= ? ORDER BY e.origin_server_ts, e.stream_ordering"
+            }
+            Direction::Backwards => {
+                "e.origin_server_ts <= ? ORDER BY e.origin_server_ts DESC, e.stream_ordering DESC"
+            }
+        };
+        let room = room.as_str().as_bytes();
+        sqlx::query_as::<_, EventRow>(event_query(&format!(
+            "WHERE {ROOM} AND {VISIBLE} AND {order} LIMIT 1"
+        )))
+        .bind(room)
+        .bind(room)
+        .bind(ts)
+        .fetch_optional(&self.pool)
+        .await?
+        .map(StoredEvent::try_from)
+        .transpose()
+    }
+
+    pub async fn rejected_timeline_events(
+        &self,
+        room: &RoomId,
+        received_since: i64,
+    ) -> Result<Vec<StoredEvent>> {
+        let room = room.as_str().as_bytes();
+        let rows = sqlx::query_as::<_, EventRow>(event_query(&format!(
+            "WHERE {ROOM} AND e.rejected AND NOT e.outlier AND e.received_ts >= ?
+             ORDER BY e.stream_ordering LIMIT 10000"
+        )))
+        .bind(room)
+        .bind(room)
+        .bind(received_since)
+        .fetch_all(&self.pool)
+        .await?;
+        decoded(rows)
+    }
+
+    pub async fn gap_position_since(
+        &self,
+        room: &RoomId,
+        since: i64,
+    ) -> Result<Option<StreamOrdering>> {
+        let room = room.as_str().as_bytes();
+        Ok(sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT MIN(e.stream_ordering) {EVENTS} JOIN event_edges g ON g.event_pk = e.id
+             LEFT JOIN events p ON p.event_hash = g.prev_hash AND p.event_id = g.prev_event_id
+             WHERE {ROOM} AND e.stream_ordering > ? AND {VISIBLE}
+               AND (p.id IS NULL OR (p.room_pk = e.room_pk AND p.outlier))"
+        )))
+        .bind(room)
+        .bind(room)
+        .bind(since)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    pub async fn rooms_with_events_in_range(
+        &self,
+        rooms: &[OwnedRoomId],
+        from: i64,
+        to: i64,
+    ) -> Result<Vec<OwnedRoomId>> {
+        // This is a room-change index. Any stored event can make a room a candidate;
+        // the subsequent timeline query applies visibility.
+        sqlx::query_scalar::<_, String>(AssertSqlSafe(format!(
+            "SELECT CONVERT(r.room_id USING utf8mb4) {REQUESTED_ROOMS}
+             WHERE EXISTS (SELECT 1 FROM events e WHERE e.room_pk = r.id
+               AND e.stream_ordering > ? AND e.stream_ordering <= ?)"
+        )))
+        .bind(Json(rooms.iter().collect::<BTreeSet<_>>()))
+        .bind(from)
+        .bind(to)
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(room_id)
+        .collect()
+    }
+
+    pub async fn latest_stream_orderings(
+        &self,
+        rooms: &[OwnedRoomId],
+        types: Option<&[String]>,
+    ) -> Result<HashMap<OwnedRoomId, StreamOrdering>> {
+        if rooms.is_empty() || types.is_some_and(<[String]>::is_empty) {
+            return Ok(HashMap::new());
+        }
+        let filter = if types.is_some() {
+            "AND EXISTS (SELECT 1 FROM JSON_TABLE(?, '$[*]' COLUMNS (ty LONGTEXT CHARACTER SET utf8mb4 PATH '$')) wanted
+              WHERE e.event_type = CAST(wanted.ty AS BINARY))"
+        } else {
+            ""
+        };
+        // One backwards probe of the (room_pk, stream_ordering) index per known room.
+        let mut query = sqlx::query_as::<_, (String, i64)>(AssertSqlSafe(format!(
+            "SELECT CONVERT(r.room_id USING utf8mb4), newest.stream_ordering {REQUESTED_ROOMS}
+             JOIN LATERAL (SELECT e.stream_ordering FROM events e WHERE e.room_pk = r.id
+                    AND {VISIBLE} {filter} ORDER BY e.stream_ordering DESC LIMIT 1) newest ON TRUE"
+        )))
+        .bind(Json(rooms.iter().collect::<BTreeSet<_>>()));
+        if let Some(types) = types {
+            query = query.bind(Json(types));
+        }
+        query
+            .fetch_all(&self.pool)
+            .await?
+            .into_iter()
+            .map(|(r, n)| Ok((room_id(r)?, n)))
+            .collect()
+    }
+}

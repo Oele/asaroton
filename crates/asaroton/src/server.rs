@@ -6,7 +6,7 @@ use anyhow::Context;
 use asaroton_api::App;
 use asaroton_federation::{Federation, FederationConfig, hooks::Hooks};
 use asaroton_service::{Services, config::LegacyMedia};
-use asaroton_store::{EventStore, MediaStore, PostgresStore, Store, UserStore};
+use asaroton_store::{DynStore, EventStore, MediaStore, PostgresStore, Store, UserStore};
 use tracing_subscriber::{EnvFilter, Layer as _, layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::config::Config;
@@ -114,13 +114,57 @@ fn sfu_component_listed(listed: &[String], component: &str) -> bool {
     })
 }
 
-pub async fn connect_store(config: &Config) -> anyhow::Result<Arc<PostgresStore>> {
-    let store = PostgresStore::connect(&config.database_url, config.database_max_connections)
+async fn connect_postgres(config: &Config, max_connections: u32) -> anyhow::Result<PostgresStore> {
+    let scheme = config
+        .database_url
+        .split_once(':')
+        .map(|(scheme, _)| scheme);
+    anyhow::ensure!(
+        scheme.is_some_and(
+            |s| s.eq_ignore_ascii_case("postgres") || s.eq_ignore_ascii_case("postgresql")
+        ),
+        "this operation requires a PostgreSQL database URL"
+    );
+    PostgresStore::connect(&config.database_url, max_connections)
         .await
-        .context("connecting to PostgreSQL")?;
+        .context("connecting to PostgreSQL")
+}
+
+pub async fn connect_postgres_store(config: &Config) -> anyhow::Result<Arc<PostgresStore>> {
+    let store = connect_postgres(config, config.database_max_connections).await?;
     store.migrate().await.context("running migrations")?;
     store.set_search_plaintext(config.search.mode != crate::config::SearchMode::Word);
     Ok(Arc::new(store))
+}
+
+#[cfg(feature = "mysql-pilot")]
+async fn connect_mysql(
+    config: &Config,
+    max_connections: u32,
+) -> anyhow::Result<asaroton_store::mysql::MySqlStore> {
+    let store = asaroton_store::mysql::MySqlStore::connect(&config.database_url, max_connections)
+        .await
+        .context("opening MySQL and applying migrations")?;
+    store.set_search_plaintext(config.search.mode != crate::config::SearchMode::Word);
+    Ok(store)
+}
+
+async fn connect_store(config: &Config) -> anyhow::Result<DynStore> {
+    #[cfg(feature = "mysql-pilot")]
+    if config.database_url.starts_with("mysql:") {
+        return Ok(Arc::new(
+            connect_mysql(config, config.database_max_connections).await?,
+        ));
+    }
+    #[cfg(feature = "sqlite-pilot")]
+    if config.database_url.starts_with("sqlite:") {
+        let store = asaroton_store::sqlite::SqliteStore::connect(&config.database_url)
+            .await
+            .context("opening SQLite and applying migrations")?;
+        store.set_search_plaintext(config.search.mode != crate::config::SearchMode::Word);
+        return Ok(Arc::new(store));
+    }
+    Ok(connect_postgres_store(config).await?)
 }
 
 /// `asaroton search-backfill`: store the plain text of every searchable event that lacks it, in
@@ -152,7 +196,7 @@ pub async fn search_backfill(config: Config) -> anyhow::Result<()> {
 /// the one recorded in the database, or else now, which is recorded and kept: the freeze
 /// begins at the first start that does not leave the endpoints open, and every link to media
 /// stored before it keeps working. Says once, at the start, what the endpoints serve.
-async fn legacy_media(config: &Config, store: &PostgresStore) -> anyhow::Result<LegacyMedia> {
+async fn legacy_media(config: &Config, store: &dyn MediaStore) -> anyhow::Result<LegacyMedia> {
     use crate::config::LegacyUnauthenticated as Mode;
     let configured = config.media.legacy_frozen_since_ms()?;
     let mode = config.media.legacy_unauthenticated;
@@ -409,20 +453,52 @@ fn federation_config(config: &Config) -> FederationConfig {
 }
 
 pub async fn migrate_only(config: Config) -> anyhow::Result<()> {
+    #[cfg(feature = "mysql-pilot")]
+    if config.database_url.starts_with("mysql:") {
+        let store = connect_mysql(&config, 1).await?;
+        store.close().await;
+        tracing::info!("MySQL migrations applied");
+        return Ok(());
+    }
+    #[cfg(feature = "sqlite-pilot")]
+    if config.database_url.starts_with("sqlite:") {
+        let store = asaroton_store::sqlite::SqliteStore::connect(&config.database_url)
+            .await
+            .context("opening SQLite and applying migrations")?;
+        store.close().await;
+        tracing::info!("SQLite migrations applied");
+        return Ok(());
+    }
     connect_store(&config).await?;
     tracing::info!("migrations applied");
     Ok(())
 }
 
 pub async fn registration_token(config: Config, valid_for_seconds: i64) -> anyhow::Result<()> {
-    use std::io::Write as _;
-
     let lifetime_ms = valid_for_seconds
         .checked_mul(1000)
         .context("--valid-for-seconds is too large to express in milliseconds")?;
-    let store = PostgresStore::connect(&config.database_url, 1)
-        .await
-        .context("connecting to PostgreSQL")?;
+    #[cfg(feature = "mysql-pilot")]
+    if config.database_url.starts_with("mysql:") {
+        let store = connect_mysql(&config, 1).await?;
+        let result = issue_registration_token(&store, lifetime_ms).await;
+        store.close().await;
+        return result;
+    }
+    #[cfg(feature = "sqlite-pilot")]
+    if config.database_url.starts_with("sqlite:") {
+        let store = asaroton_store::sqlite::SqliteStore::connect(&config.database_url)
+            .await
+            .context("opening SQLite and applying migrations")?;
+        return issue_registration_token(&store, lifetime_ms).await;
+    }
+    let store = connect_postgres(&config, 1).await?;
+    issue_registration_token(&store, lifetime_ms).await
+}
+
+async fn issue_registration_token(store: &dyn UserStore, lifetime_ms: i64) -> anyhow::Result<()> {
+    use std::io::Write as _;
+
     let token = asaroton_auth::generate_token("reg");
     let digest = asaroton_service::account::registration_invitation_digest(&token);
     store
@@ -433,15 +509,34 @@ pub async fn registration_token(config: Config, valid_for_seconds: i64) -> anyho
 }
 
 pub async fn show_key(config: Config) -> anyhow::Result<()> {
+    #[cfg(feature = "mysql-pilot")]
+    if config.database_url.starts_with("mysql:") {
+        let store = connect_mysql(&config, 1).await?;
+        let key = asaroton_service::signing::load_or_create_signing_key(&store).await?;
+        store.close().await;
+        print_signing_key(&key);
+        return Ok(());
+    }
+    #[cfg(feature = "sqlite-pilot")]
+    if config.database_url.starts_with("sqlite:") {
+        let store = asaroton_store::sqlite::SqliteStore::connect(&config.database_url)
+            .await
+            .context("opening SQLite and applying migrations")?;
+        let key = asaroton_service::signing::load_or_create_signing_key(&store).await?;
+        store.close().await;
+        print_signing_key(&key);
+        return Ok(());
+    }
+
     let store = connect_store(&config).await?;
     // Serves nothing, so the media endpoints' freeze is not recorded here.
     let services = Services::new(service_config(&config, LegacyMedia::Off)?, store).await?;
-    println!(
-        "{} {}",
-        services.signing_key.key_id(),
-        services.signing_key.public_key_base64()
-    );
+    print_signing_key(&services.signing_key);
     Ok(())
+}
+
+fn print_signing_key(key: &asaroton_core::SigningKey) {
+    println!("{} {}", key.key_id(), key.public_key_base64());
 }
 
 pub async fn serve(
@@ -453,7 +548,7 @@ pub async fn serve(
     std::fs::create_dir_all(&config.data_dir)
         .with_context(|| format!("creating data dir {}", config.data_dir.display()))?;
     let store = connect_store(&config).await?;
-    let legacy_media = legacy_media(&config, &store).await?;
+    let legacy_media = legacy_media(&config, store.as_ref()).await?;
     let services = Services::new(service_config(&config, legacy_media)?, store).await?;
     tracing::info!(server_name = %config.server_name, key = %services.signing_key.key_id(), "asaroton starting");
 
@@ -999,6 +1094,31 @@ fn random_secret() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "sqlite-pilot")]
+    #[tokio::test]
+    async fn media_startup_reuses_the_stored_sqlite_cutoff() -> anyhow::Result<()> {
+        use asaroton_store::sqlite::SqliteStore;
+
+        let dir = tempfile::tempdir()?;
+        let url = format!("sqlite://{}", dir.path().join("media.db").display());
+        let mut config: Config = toml::from_str(&format!(
+            "server_name = \"example.test\"\ndatabase_url = \"{url}\""
+        ))?;
+        let db = SqliteStore::connect(&url).await?;
+        config.media.legacy_unauthenticated = crate::config::LegacyUnauthenticated::Open;
+        assert_eq!(legacy_media(&config, &db).await?, LegacyMedia::Open);
+        assert_eq!(db.legacy_media_frozen_since(1234).await?, 1234);
+        db.close().await;
+
+        let db = SqliteStore::connect(&url).await?;
+        config.media.legacy_unauthenticated = crate::config::LegacyUnauthenticated::Frozen;
+        assert_eq!(
+            legacy_media(&config, &db).await?,
+            LegacyMedia::FrozenSince(1234)
+        );
+        Ok(())
+    }
 
     #[test]
     fn sfu_debug_components_cover_their_sub_components() {
