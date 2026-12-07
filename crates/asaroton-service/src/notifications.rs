@@ -326,7 +326,7 @@ impl Services {
             .store
             .get_room(room_id)
             .await?
-            .ok_or_else(|| crate::Error::not_found("Room not found."))?;
+            .ok_or_else(|| crate::Error::not_found("This room is not known to this server."))?;
         let rules = asaroton_core::room_version::rules(&info.room_version)?;
         let keys = [
             (StateEventType::RoomCreate, String::new()),

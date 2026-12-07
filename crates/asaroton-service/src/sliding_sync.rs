@@ -1175,8 +1175,7 @@ impl Services {
         if base.is_some() && result.quiet && !req.timeout.is_zero() {
             let user_id = req.user_id.clone();
             let rooms: Vec<OwnedRoomId> = self
-                .store
-                .memberships_for_user(&user_id)
+                .memberships_with_announcements(&user_id)
                 .await?
                 .into_iter()
                 .map(|m| m.room_id)
@@ -1279,8 +1278,7 @@ impl Services {
         // Invites are hidden while the user refuses all invites.
         let invites_blocked = self.invites_blocked(user).await?;
         let mut memberships: Vec<Membership> = self
-            .store
-            .memberships_for_user(user)
+            .memberships_with_announcements(user)
             .await?
             .into_iter()
             // A forgotten room is not shown, except once to a connection that showed it before

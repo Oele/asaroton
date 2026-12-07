@@ -230,6 +230,16 @@ pub(super) fn service_config(
     legacy_media: LegacyMedia,
 ) -> anyhow::Result<asaroton_service::Config> {
     let public_base_url = config.public_base_url();
+    if let Some(policy) = &config.account_validity {
+        anyhow::ensure!(
+            policy.valid(),
+            "account_validity requires positive durations and a renewal window shorter than the period"
+        );
+        anyhow::ensure!(
+            policy.renew_before_ms.is_none() || config.email.enabled,
+            "account_validity.renew_before_ms requires configured email delivery"
+        );
+    }
     let mut trusted = config.federation.trusted_key_servers.clone();
     if trusted.is_empty()
         && let Ok(m) = ruma::OwnedServerName::try_from("matrix.org")
@@ -263,6 +273,7 @@ pub(super) fn service_config(
         registration_requires_token: config.registration.require_token,
         registration_requires_email: config.registration.require_email,
         registration_terms: config.registration.terms.clone(),
+        account_validity: config.account_validity.clone(),
         minimum_password_length: config.registration.minimum_password_length,
         allow_guests: config.registration.allow_guests,
         federation_disabled: config.federation.disabled,
@@ -334,6 +345,7 @@ pub(super) fn service_config(
             .then(|| config.media.remote_cache_max_mib.saturating_mul(1024 * 1024)),
         legacy_media,
         appservices: load_appservices(config)?,
+        server_announcements: config.server_announcements.clone(),
         server_notices: config.server_notices.enabled.then(|| {
             asaroton_service::config::ServerNotices {
                 user_localpart: config.server_notices.user_localpart.clone(),
@@ -550,6 +562,8 @@ pub async fn serve(
     let store = connect_store(&config).await?;
     let legacy_media = legacy_media(&config, store.as_ref()).await?;
     let services = Services::new(service_config(&config, legacy_media)?, store).await?;
+    services.recover_admin_tasks().await?;
+    services.prepare_announcements().await?;
     tracing::info!(server_name = %config.server_name, key = %services.signing_key.key_id(), "asaroton starting");
 
     // The SFU in the process, when `[rtc.livekit] in_process` asks for it: it takes the room
@@ -580,6 +594,8 @@ pub async fn serve(
         services.set_federation(Arc::new(Hooks(Arc::clone(&fed))));
         Some(fed)
     };
+    asaroton_service::renewal::start_worker(Arc::clone(&services));
+    asaroton_service::background::start_worker(Arc::clone(&services));
     asaroton_service::delayed_events::start_worker(Arc::clone(&services));
     asaroton_service::media::start_worker(Arc::clone(&services));
     asaroton_service::presence::start_worker(Arc::clone(&services));

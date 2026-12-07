@@ -13,7 +13,7 @@ mod mail;
 use std::{
     net::IpAddr,
     sync::{Arc, OnceLock},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use asaroton_service::{
@@ -134,6 +134,9 @@ fn host_error(e: asaroton_service::Error) -> HostError {
         asaroton_service::Error::Matrix {
             status, message, ..
         } if status.is_client_error() => HostError::Refused(message),
+        asaroton_service::Error::Auth(asaroton_auth::AuthError::AccountExpired) => {
+            HostError::Refused("The account validity period has ended.".into())
+        }
         asaroton_service::Error::Auth(asaroton_auth::AuthError::Locked) => {
             HostError::Refused("This account has been locked.".into())
         }
@@ -195,7 +198,7 @@ impl AsarotonHost {
             .services
             .check_password_versioned(&user_id, password)
             .await
-            .map_err(failed)?;
+            .map_err(host_error)?;
         Ok(checked
             .filter(|(u, _)| !u.is_deactivated && !u.is_locked)
             .map(|(u, version)| {
@@ -257,12 +260,23 @@ impl AsarotonHost {
     }
 
     /// Describe the presented token's grant while its device still exists.
+    async fn account_active(&self, user_id: &UserId) -> Result<bool, HostError> {
+        match self.services.auth.remaining_account_validity(user_id).await {
+            Ok(_) => Ok(true),
+            Err(asaroton_auth::AuthError::AccountExpired) => Ok(false),
+            Err(e) => Err(failed(e)),
+        }
+    }
+
     async fn session(
         &self,
         user_id: &UserId,
         device_id: &DeviceId,
         grant: TokenGrant,
     ) -> Result<Option<Session>, HostError> {
+        if !self.account_active(user_id).await? {
+            return Ok(None);
+        }
         if self
             .services
             .store
@@ -577,6 +591,9 @@ impl Host for AsarotonHost {
         let Some(user_id) = parse_user(user_id) else {
             return Ok(None);
         };
+        if !self.account_active(&user_id).await? {
+            return Ok(None);
+        }
         let user = self
             .services
             .store
@@ -712,8 +729,12 @@ impl Host for AsarotonHost {
     async fn allow_cross_signing_reset(&self, user_id: &str) -> Result<(), HostError> {
         let user_id = parse_user(user_id).ok_or_else(|| failed("not a user ID"))?;
         self.services
-            .cross_signing_reset_allowed
-            .insert(user_id, Instant::now());
+            .approve_cross_signing_reset(
+                &user_id,
+                asaroton_service::cross_signing_reset::ResetAuthority::EmbeddedOauth,
+            )
+            .await
+            .map_err(failed)?;
         Ok(())
     }
 
@@ -737,6 +758,9 @@ impl Host for AsarotonHost {
                 | asaroton_auth::AuthError::Deactivated,
             ) => Err(HostError::Refused(
                 "The access token is unknown or has expired.".into(),
+            )),
+            Err(asaroton_auth::AuthError::AccountExpired) => Err(HostError::Refused(
+                "The account validity period has ended.".into(),
             )),
             Err(asaroton_auth::AuthError::Locked) => {
                 Err(HostError::Refused("This account has been locked.".into()))

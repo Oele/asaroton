@@ -19,6 +19,78 @@ const MEMBER_OR_INVITED: &str = "NOT e.rejected AND NOT e.soft_failed
 
 #[async_trait]
 impl RoomStore for PostgresStore {
+    async fn admin_room_counts(
+        &self,
+        room: &RoomId,
+        server: &str,
+    ) -> Result<crate::AdminRoomCounts> {
+        crate::admin_room_list::pg_counts(&self.pool, room, server).await
+    }
+
+    async fn admin_rooms(
+        &self,
+        server: &str,
+        query: &crate::AdminRoomQuery,
+    ) -> Result<(Vec<RoomInfo>, i64)> {
+        crate::admin_room_list::postgres(&self.pool, server, query).await
+    }
+
+    async fn room_task(&self, id: &str) -> Result<Option<crate::AdminRoomTask>> {
+        Ok(sqlx::query_as("SELECT task_id, room_id, action, status, updated_ms, outcome, failure FROM admin_room_tasks WHERE task_id=$1").bind(id).fetch_optional(&self.pool).await?)
+    }
+
+    async fn room_tasks_since(
+        &self,
+        room: &RoomId,
+        action: &str,
+        after: i64,
+    ) -> Result<Vec<crate::AdminRoomTask>> {
+        Ok(sqlx::query_as("SELECT task_id, room_id, action, status, updated_ms, outcome, failure FROM admin_room_tasks WHERE room_id=$1 AND action=$2 AND (updated_ms>=$3 OR status='active') ORDER BY updated_ms DESC,task_id")
+            .bind(room.as_str()).bind(action).bind(after).fetch_all(&self.pool).await?)
+    }
+
+    async fn move_room_aliases(&self, old: &RoomId, new: &RoomId) -> Result<()> {
+        sqlx::query("UPDATE room_aliases SET room_id=$1 WHERE room_id=$2")
+            .bind(new.as_str())
+            .bind(old.as_str())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn room_admission_closed(&self, room: &RoomId) -> Result<bool> {
+        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_room_blocks WHERE room_id=$1) OR EXISTS(SELECT 1 FROM admin_room_tasks WHERE active_room=$1 AND action='shutdown')")
+            .bind(room.as_str()).fetch_one(&self.pool).await?)
+    }
+
+    async fn room_blocked_by(&self, room: &RoomId) -> Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT operator_id FROM admin_room_blocks WHERE room_id=$1")
+                .bind(room.as_str())
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    async fn set_room_block(&self, room: &RoomId, operator: Option<&ruma::UserId>) -> Result<()> {
+        if let Some(operator) = operator {
+            sqlx::query(
+                "INSERT INTO admin_room_blocks(room_id, operator_id) VALUES($1, $2)
+                         ON CONFLICT (room_id) DO NOTHING",
+            )
+            .bind(room.as_str())
+            .bind(operator.as_str())
+            .execute(&self.pool)
+            .await?;
+        } else {
+            sqlx::query("DELETE FROM admin_room_blocks WHERE room_id=$1")
+                .bind(room.as_str())
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn create_room(&self, room: RoomInfo) -> Result<bool> {
         let done = sqlx::query(
             "INSERT INTO rooms (room_id, room_version, creator, is_public, created_ts) VALUES ($1, $2, $3, $4, $5)
@@ -233,11 +305,17 @@ impl RoomStore for PostgresStore {
         Ok(())
     }
 
-    async fn purge_history(&self, room_id: &RoomId, before: StreamOrdering) -> Result<u64> {
+    async fn purge_history_filtered(
+        &self,
+        room_id: &RoomId,
+        before: StreamOrdering,
+        preserve_server: Option<&str>,
+    ) -> Result<u64> {
         let mut tx = self.begin().await?;
         let r = room_id.as_str();
         // Non-state events only: state events are needed to authorise what remains.
         let selector = "SELECT event_id FROM events WHERE room_id = $1 AND stream_ordering < $2
+             AND ($3::text IS NULL OR substr(sender, strpos(sender,':')+1) <> $3)
              AND state_key IS NULL
              AND event_id NOT IN (SELECT event_id FROM forward_extremities WHERE room_id = $1)";
         for table in [
@@ -254,6 +332,7 @@ impl RoomStore for PostgresStore {
             )))
             .bind(r)
             .bind(before)
+            .bind(preserve_server)
             .execute(&mut *tx)
             .await?;
         }
@@ -262,6 +341,7 @@ impl RoomStore for PostgresStore {
         )))
         .bind(r)
         .bind(before)
+        .bind(preserve_server)
         .execute(&mut *tx)
         .await?
         .rows_affected();

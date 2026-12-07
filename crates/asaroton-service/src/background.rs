@@ -1,0 +1,33 @@
+//! Operator-requested maintenance. The database checkpoint advances with each completed batch.
+use std::{sync::Arc, time::Duration};
+
+use crate::Services;
+
+pub fn start_worker(services: Arc<Services>) {
+    tokio::spawn(async move {
+        loop {
+            let worked = async {
+                if services.store.background_step().await? {
+                    return Ok(true);
+                }
+                services
+                    .store
+                    .event_resign_step(&services.config.server_name, &services.signing_key)
+                    .await
+            }
+            .await;
+            let pause = match worked {
+                Ok(true) => Duration::from_millis(30),
+                Ok(false) => Duration::from_secs(30),
+                Err(error) => {
+                    tracing::warn!(%error, "background maintenance will retry");
+                    Duration::from_secs(5)
+                }
+            };
+            tokio::select! {
+                () = services.background_wake.notified() => {}
+                () = tokio::time::sleep(pause) => {}
+            }
+        }
+    });
+}

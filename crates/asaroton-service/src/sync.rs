@@ -214,8 +214,7 @@ pub struct SyncRequest {
     pub full_state: bool,
     pub filter: SyncFilter,
     pub set_presence: PresenceState,
-    /// `use_state_after`: report the state at the end of the timeline (`state_after`) instead
-    /// of the state at its start.
+    /// Request `state_after`, the room state following the last timeline event.
     pub use_state_after: bool,
 }
 
@@ -340,8 +339,7 @@ impl Services {
         if req.since.is_some() && result.is_empty() && !req.timeout.is_zero() {
             let user_id = req.user_id.clone();
             let rooms: Vec<OwnedRoomId> = self
-                .store
-                .memberships_for_user(&user_id)
+                .memberships_with_announcements(&user_id)
                 .await?
                 .into_iter()
                 .map(|m| m.room_id)
@@ -474,6 +472,9 @@ impl Services {
             }
             None => Vec::new(),
         };
+        // Virtual readers do not start sharing device lists or presence with channel speakers.
+        self.add_announcement_memberships(user, &mut all_memberships)
+            .await?;
         // Forgotten rooms are hidden, except that a leave inside the window is still reported.
         // Invites are hidden while the user refuses all invites.
         let invites_blocked = self.invites_blocked(user).await?;

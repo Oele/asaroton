@@ -6,7 +6,28 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 mod account_rows;
+mod event_resign;
+pub use event_resign::{EventResignStore, ResignSelection};
+mod background;
+pub use background::{BackgroundJob, BackgroundStore};
+mod admin_maintenance;
+pub use admin_maintenance::*;
+mod admin_federation;
+pub use admin_federation::*;
+mod admin_media;
+pub use admin_media::*;
+mod admin_registration;
+pub use admin_registration::{AdminRegistrationStore, RegistrationToken};
+mod admin_room_list;
+mod admin_users;
+pub use admin_room_list::{AdminRoomCounts, AdminRoomQuery, RoomOrder};
 mod error;
+mod experimental;
+pub use experimental::ExperimentalStore;
+mod renewal;
+pub use renewal::{RenewalMail, RenewalStore};
+mod support;
+pub use support::{SupportRead, SupportRequest, SupportStore, SupportUpdate};
 #[cfg(feature = "mysql")]
 pub mod mysql;
 pub mod postgres;
@@ -49,8 +70,22 @@ async fn begin_event_transaction<T, E>(
 
 /// Users, devices and tokens.
 #[async_trait]
-pub trait UserStore: Send + Sync {
+pub trait UserStore:
+    AdminRegistrationStore
+    + ExperimentalStore
+    + SupportStore
+    + RenewalStore
+    + BackgroundStore
+    + EventResignStore
+    + Send
+    + Sync
+{
+    async fn account_rates(&self) -> Result<Vec<(String, i64, i64)>>;
+    async fn set_account_rate(&self, user: &UserId, rate: Option<(u32, u32)>) -> Result<()>;
+
     async fn create_user(&self, user: NewUser) -> Result<User>;
+    async fn create_typed_user(&self, user: NewUser, kind: AccountKind) -> Result<User>;
+    async fn set_user_type(&self, user: &UserId, kind: Option<AccountKind>) -> Result<()>;
     /// Store the SHA-256 digest of a single-use invitation for a positive lifetime in
     /// milliseconds, measured from the database clock.
     async fn issue_registration_invitation(&self, digest: &str, lifetime_ms: i64) -> Result<()>;
@@ -140,6 +175,16 @@ pub trait UserStore: Send + Sync {
     async fn set_suspended(&self, user_id: &UserId, suspended: bool) -> Result<()>;
     /// A page of users (admin listing) and the total matching count.
     async fn list_users(&self, query: &UserListQuery) -> Result<(Vec<User>, i64)>;
+    /// Read a consistent page including metadata maintained outside the account row.
+    /// Optional, operator-specified Unix millisecond expiry for local authentication.
+    async fn is_shadow_banned(&self, user: &UserId) -> Result<bool>;
+    async fn set_shadow_ban(&self, user: &UserId, enabled: bool) -> Result<()>;
+    /// The version and timestamp of terms this account accepted during registration.
+    async fn registered_terms(&self, user: &UserId) -> Result<Option<(String, Ts)>>;
+    async fn account_deadline(&self, user: &UserId) -> Result<Option<Ts>>;
+    /// Count invitations sent, or distinct rooms joined, using stored membership events received since this instant.
+    async fn admin_membership_count(&self, user: &UserId, since: Ts, invites: bool) -> Result<i64>;
+    async fn admin_users(&self, query: &AdminUserQuery) -> Result<(Vec<AdminUser>, i64)>;
 
     /// Issue a device and its credentials atomically, unless the account is deactivated.
     async fn create_device_session(&self, session: NewDeviceSession<'_>) -> Result<()>;
@@ -287,13 +332,41 @@ pub trait RoomStore: Send + Sync {
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<RoomInfo>, i64)>;
+    /// Room membership, visible devices and state totals without loading member PDUs.
+    async fn admin_room_counts(&self, room: &RoomId, server: &str) -> Result<AdminRoomCounts>;
+    /// A filtered page of rooms sorted by the selected column.
+    async fn admin_rooms(
+        &self,
+        server: &str,
+        query: &AdminRoomQuery,
+    ) -> Result<(Vec<RoomInfo>, i64)>;
+    async fn room_task(&self, id: &str) -> Result<Option<AdminRoomTask>>;
+    async fn room_tasks_since(
+        &self,
+        room: &RoomId,
+        action: &str,
+        after: i64,
+    ) -> Result<Vec<AdminRoomTask>>;
+    async fn move_room_aliases(&self, old: &RoomId, new: &RoomId) -> Result<()>;
+    async fn room_admission_closed(&self, room: &RoomId) -> Result<bool>;
+    async fn room_blocked_by(&self, room: &RoomId) -> Result<Option<String>>;
+    async fn set_room_block(&self, room: &RoomId, operator: Option<&UserId>) -> Result<()>;
     /// Rooms whose current state has an event of this type.
     async fn rooms_with_state_type(&self, event_type: &str) -> Result<Vec<OwnedRoomId>>;
     /// Remove every trace of a room: events, state, memberships, aliases, receipts...
     async fn purge_room(&self, room_id: &RoomId) -> Result<()>;
     /// Delete non-state events of a room with a stream position below `before` (keeping
     /// forward extremities); returns how many were deleted.
-    async fn purge_history(&self, room_id: &RoomId, before: StreamOrdering) -> Result<u64>;
+    async fn purge_history(&self, room_id: &RoomId, before: StreamOrdering) -> Result<u64> {
+        self.purge_history_filtered(room_id, before, None).await
+    }
+    /// Keep events sent by users of this server when `preserve_server` is set.
+    async fn purge_history_filtered(
+        &self,
+        room_id: &RoomId,
+        before: StreamOrdering,
+        preserve_server: Option<&str>,
+    ) -> Result<u64>;
 
     async fn create_alias(&self, alias: RoomAlias) -> Result<()>;
     async fn get_alias(&self, alias: &RoomAliasId) -> Result<Option<RoomAlias>>;
@@ -1142,7 +1215,7 @@ pub trait E2eeStore: Send + Sync {
 
 /// Federation queues and caches.
 #[async_trait]
-pub trait FederationStore: Send + Sync {
+pub trait FederationStore: FederationDiagnostics + Send + Sync {
     /// Queue a PDU for every destination; returns the first new row id.
     async fn enqueue_pdu(&self, destinations: &[OwnedServerName], event_id: &EventId)
     -> Result<()>;
@@ -1210,7 +1283,7 @@ pub trait FederationStore: Send + Sync {
 
 /// Media metadata.
 #[async_trait]
-pub trait MediaStore: Send + Sync {
+pub trait MediaStore: AdminMediaStore + Send + Sync {
     async fn create_media(&self, info: &MediaInfo) -> Result<()>;
     /// Record file metadata and upload time for a reservation. Its stored owner, creation
     /// time and quarantine status remain authoritative.
@@ -1239,7 +1312,12 @@ pub trait MediaStore: Send + Sync {
     async fn oldest_remote_media(&self, local: &ServerName, limit: usize)
     -> Result<Vec<MediaInfo>>;
     /// Remove the record of media and of its thumbnails.
-    async fn delete_media(&self, server_name: &ServerName, media_id: &str) -> Result<()>;
+    async fn delete_media(&self, server_name: &ServerName, media_id: &str) -> Result<()> {
+        self.delete_media_record(server_name, media_id).await?;
+        Ok(())
+    }
+    /// Return whether an original record was removed in the same transaction as its thumbnails.
+    async fn delete_media_record(&self, server_name: &ServerName, media_id: &str) -> Result<bool>;
     /// When the deprecated unauthenticated download and thumbnail endpoints were frozen (ms
     /// since the epoch): the time recorded before, or else `now`, which is recorded and kept.
     async fn legacy_media_frozen_since(&self, now: Ts) -> Result<Ts>;
@@ -1385,8 +1463,24 @@ pub trait ExternalIdentityStore: Send + Sync {
         &self,
         issuer: &str,
         subject: &str,
+    ) -> Result<Option<(OwnedUserId, Option<String>)>> {
+        self.external_identity_owner(issuer, subject, true).await
+    }
+    /// Operator inspection includes retained bindings of locked accounts.
+    async fn external_identity_owner(
+        &self,
+        issuer: &str,
+        subject: &str,
+        active_only: bool,
     ) -> Result<Option<(OwnedUserId, Option<String>)>>;
-    async fn linked_external_identities(&self, user: &UserId) -> Result<Vec<(String, String)>>;
+    async fn linked_external_identities(&self, user: &UserId) -> Result<Vec<(String, String)>> {
+        self.external_identities_for(user, true).await
+    }
+    async fn external_identities_for(
+        &self,
+        user: &UserId,
+        active_only: bool,
+    ) -> Result<Vec<(String, String)>>;
     /// The same verified tuple may be linked repeatedly by its current owner.
     async fn link_external_identity(
         &self,
@@ -1407,7 +1501,8 @@ pub trait ExternalIdentityStore: Send + Sync {
 
 /// The full store.
 pub trait Store:
-    UserStore
+    MaintenanceStore
+    + UserStore
     + RoomStore
     + EventStore
     + StateStore

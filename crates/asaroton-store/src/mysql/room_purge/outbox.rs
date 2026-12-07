@@ -15,6 +15,7 @@ pub(super) async fn prune(
     room: &RoomId,
     pk: Option<i64>,
     before: Option<i64>,
+    preserve_server: Option<&str>,
 ) -> Result<()> {
     let high: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id),0) FROM federation_outbox")
         .fetch_one(&mut **tx)
@@ -82,6 +83,8 @@ pub(super) async fn prune(
                             .bind(pk)
                             .bind(cutoff)
                             .bind(cutoff)
+                            .bind(preserve_server)
+                            .bind(preserve_server)
                             .fetch_all(&mut **tx)
                             .await?;
                         if deleted.is_empty() {

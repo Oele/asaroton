@@ -10,6 +10,45 @@ mod external_identities;
 mod federation;
 mod keys;
 mod media;
+crate::event_resign::resign_store!(
+    PostgresStore,
+    Postgres,
+    pool,
+    pool,
+    CANDIDATES,
+    "key_id",
+    " FOR UPDATE"
+);
+crate::background::background_store!(
+    PostgresStore,
+    Postgres,
+    pool,
+    pool,
+    directory_sql,
+    analyze_postgres,
+    8_i64,
+    LOCK_CURRENT,
+    CHECK_EVENT,
+    " FOR UPDATE"
+);
+crate::support::support_store!(PostgresStore, Postgres, pool, pool);
+crate::experimental::experimental_store!(
+    PostgresStore,
+    Postgres,
+    pool,
+    pool,
+    " ON CONFLICT (user_id) DO UPDATE SET msc3881=EXCLUDED.msc3881"
+);
+crate::admin_media::impl_admin_media!(
+    PostgresStore,
+    Postgres,
+    pool,
+    pool,
+    "server_name",
+    "media_id",
+    "BIGINT",
+    "user_id="
+);
 mod oauth;
 mod rooms;
 mod rtc;
@@ -40,7 +79,7 @@ pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 /// The PostgreSQL implementation of [`crate::Store`].
 #[derive(Clone, Debug)]
 pub struct PostgresStore {
-    pool: PgPool,
+    pub(super) pool: PgPool,
     /// Keep the plain text of searchable events (substring search).
     search_plaintext: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Which stream positions can be handed out (see [`streams`]); set up at first use.
@@ -508,6 +547,66 @@ mod tests {
             (
                 38,
                 "b174e692ea6a9a0f2332e7dc22720839a002f4fd945b02fc05b809e4f0a0c51ddccd0a0707cf5cf67650280e345801d7",
+            ),
+            (
+                39,
+                "9ca58098a7fd5af6b1ae964a96519983375aedff429b7d9379f369b871a995aa32ac4167e86044c1fc4801deadd436d9",
+            ),
+            (
+                40,
+                "95bc2c160e975207e9c27b2e7e2676bb93a4128139f9bc72c7cb7a9d5a38873555eeb5ef4907e8e1fb07df69a05a056b",
+            ),
+            (
+                41,
+                "64661c70d1474d4d6c77cf4d0301f734e06368344cb1f55af51227bc45c1756a171590de6e0439e24f41dfca81948e4f",
+            ),
+            (
+                42,
+                "50191d012185a0d0032597142e19358987760946bd93163e4e353aa714b70491f823ee9c1b76b1293f17040f6fd7a1c1",
+            ),
+            (
+                43,
+                "ec324e8b0c3a0844067e793bbe896330936219830c513d403d5435384784d4488ed048281ba104f0b78b894908885f48",
+            ),
+            (
+                44,
+                "0db764ddaef4d902a99143e39c2c5ecb6a4d9ce4dbaef8a99f30e1df686ffa9b77b72ab359875bc0758b2d4ed38a334f",
+            ),
+            (
+                45,
+                "b3de1d8dcf61fa6c507fa5c7aeaf586424bac37f9cf642ca64c0d73c28c59f57f563cb2e1a571a95815c95c12f52a849",
+            ),
+            (
+                46,
+                "a04d7c142a7b7d99af195dd4fc6f61f77bdb4518c35875c1129d0f83b610002a2f69c1b6d87f40243bd2ae3fa7743be2",
+            ),
+            (
+                47,
+                "c1609262f487777b2160c921efc9cf98d4c3de94879922b69f7a8f6ef9e754c11def6df6cf0f1ebb13cc2446716aa7ca",
+            ),
+            (
+                48,
+                "dd2666cec6113fdb09581dd1cbbcba43640b3aafd01655801cea8df02d3b3bb080aba20cfffd46c2936d6c8e21aff0d4",
+            ),
+            (
+                49,
+                "2c6e9e500b40c3c85c49f520dd5bb25cfacebd0ad98ed1c4e08e452f5ef5b45f0d7e5e0e1998700a86818935e5ab0d02",
+            ),
+            (
+                50,
+                "70cc35f7d3d9305e4390dcc51bb5cc63ad223fc39b16c8402b5941211df55a6d82853c97ac0efd51a0394268aa3bcb7b",
+            ),
+            (
+                51,
+                "c8c9fa34522980a6a4eaa876dbee4a287328a4b400e15b7250b8f7b1d320444f9b9e7a3aacbf6061ea313ffe45f2036e",
+            ),
+            (
+                52,
+                "ef445625949eb4339bde4b8a7b47eda1c6e9b678a614d0e20f44d0820660e7876ec02dd08d529663799658f198612f96",
+            ),
+            (
+                53,
+                "09419c35ae19ec366a8b3a41e12b6f6191c88503e0e6686b8846f14e3d791c3f5c922104b75277d9c60126f25c9b84c3",
             ),
         ];
         let actual: Vec<(i64, String)> = MIGRATOR

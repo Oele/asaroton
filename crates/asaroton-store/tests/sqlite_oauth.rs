@@ -150,6 +150,19 @@ async fn identity_links_follow_the_exact_owner_account_and_credential_revision()
     );
     users.set_locked(owner, true).await.unwrap();
     assert_eq!(
+        store.external_identities_for(owner, false).await.unwrap(),
+        [("Issuer".into(), "subject".into())]
+    );
+    assert_eq!(
+        store
+            .external_identity_owner("Issuer", "subject", false)
+            .await
+            .unwrap()
+            .unwrap()
+            .0,
+        owner
+    );
+    assert_eq!(
         store
             .lookup_external_identity("Issuer", "subject")
             .await

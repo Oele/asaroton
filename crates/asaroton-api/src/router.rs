@@ -143,7 +143,7 @@ fn log_unrecognized(method: &axum::http::Method, uri: &axum::http::Uri) {
 
 async fn unrecognized(method: axum::http::Method, uri: axum::http::Uri) -> Response {
     log_unrecognized(&method, &uri);
-    Error::unrecognized("Unrecognized request").into_response()
+    Error::unrecognized("No Matrix operation matches this request.").into_response()
 }
 
 async fn method_not_allowed(method: axum::http::Method, uri: axum::http::Uri) -> Response {
@@ -151,13 +151,13 @@ async fn method_not_allowed(method: axum::http::Method, uri: axum::http::Uri) ->
     Error::matrix(
         ruma::api::error::ErrorKind::Unrecognized,
         StatusCode::METHOD_NOT_ALLOWED,
-        "Unrecognized request",
+        "No Matrix operation matches this request.",
     )
     .into_response()
 }
 
 async fn not_found() -> Response {
-    (StatusCode::NOT_FOUND, "Not found").into_response()
+    (StatusCode::NOT_FOUND, "No resource matches this address.").into_response()
 }
 
 /// A request that writes is seen through to the end, also when the client hangs up halfway.
@@ -226,6 +226,18 @@ async fn cors_and_options(req: axum::extract::Request, next: axum::middleware::N
     if req.method() == http::Method::OPTIONS {
         let mut resp = StatusCode::NO_CONTENT.into_response();
         add_cors(resp.headers_mut());
+        if req
+            .uri()
+            .path()
+            .starts_with("/_asaroton/admin/v1/support/requests/")
+        {
+            resp.headers_mut().insert(
+                http::header::ACCESS_CONTROL_ALLOW_HEADERS,
+                http::HeaderValue::from_static(
+                    "X-Requested-With, Content-Type, Authorization, X-Asaroton-Support-Ticket",
+                ),
+            );
+        }
         return resp;
     }
     let mut resp = next.run(req).await;

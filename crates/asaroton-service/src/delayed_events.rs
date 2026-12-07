@@ -169,7 +169,15 @@ impl Services {
             delay_ms,
             running_since: now_ts(),
             txn_id: txn_id.map(ToOwned::to_owned),
-            finalised: None,
+            finalised: if self.store.is_shadow_banned(user_id).await? {
+                Some(asaroton_store::DelayedEventFinalised {
+                    ts: now_ts(),
+                    event_id: Some(Self::unpublished_event_id()?.to_string()),
+                    error: None,
+                })
+            } else {
+                None
+            },
             sticky,
         };
         self.store.add_delayed_event(&ev).await?;
@@ -349,6 +357,9 @@ impl Services {
     }
 
     async fn fire_delayed(&self, ev: DelayedEvent) -> Result<OwnedEventId> {
+        if self.store.is_shadow_banned(&ev.user_id).await? {
+            return Self::unpublished_event_id();
+        }
         // An account locked (v1.12) or suspended (v1.13) after it scheduled this sends only
         // what ends something: its call membership emptied, or its own leave. Anything else
         // would reach the room as if the lock or suspension were not there.

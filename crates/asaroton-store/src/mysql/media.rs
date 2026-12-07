@@ -264,21 +264,25 @@ impl MediaStore for MySqlStore {
         Ok(page.into_values().collect())
     }
 
-    async fn delete_media(&self, server: &ServerName, media_id: &str) -> Result<()> {
+    async fn delete_media_record(&self, server: &ServerName, media_id: &str) -> Result<bool> {
         let server = server.as_str().as_bytes();
         let media_id = media_id.as_bytes();
         let mut tx = self.pool.begin().await?;
+        let mut removed = false;
         for table in ["media_thumbnails", "media"] {
-            sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE {KEY}")))
+            let result = sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE {KEY}")))
                 .bind(server)
                 .bind(media_id)
                 .bind(server)
                 .bind(media_id)
                 .execute(&mut *tx)
                 .await?;
+            if table == "media" {
+                removed = result.rows_affected() != 0;
+            }
         }
         tx.commit().await?;
-        Ok(())
+        Ok(removed)
     }
 
     async fn legacy_media_frozen_since(&self, now: Ts) -> Result<Ts> {

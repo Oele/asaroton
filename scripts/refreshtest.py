@@ -1,12 +1,9 @@
 #!/usr/bin/env python3
 """A refresh whose answer is lost does not end the session.
 
-A client with a refreshable session trades its refresh token for a new access token and a new
-refresh token. If the answer does not arrive, the client still has the old pair and asks
-again. The old refresh token therefore has to stay good until the client has used what it
-got for it, the new access token or the new refresh token; only then is it revoked (that is
-what the spec says). A client that asks again gets the same pair again, so that an answer
-that did arrive stays good as well.
+A refresh issues replacement credentials. A client that loses the response can retry
+with its original refresh token and recover the same pair. Using either replacement
+credential confirms delivery and retires the previous pair.
 
 The server used to revoke the old refresh token and the old access token at once: the second
 attempt was answered M_UNKNOWN_TOKEN, which tells a client that its session is over.

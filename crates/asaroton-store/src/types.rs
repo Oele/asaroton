@@ -675,6 +675,8 @@ pub struct ToDeviceMessage {
 /// A pusher.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pusher {
+    pub enabled: bool,
+    pub device_id: Option<String>,
     pub user_id: OwnedUserId,
     pub app_id: String,
     pub pushkey: String,
@@ -954,4 +956,76 @@ pub struct UserListQuery {
     pub admins_only: bool,
     pub limit: i64,
     pub offset: i64,
+}
+
+/// Which part of the account summary determines the order of an administrative listing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AdminUserOrder {
+    #[default]
+    Name,
+    DisplayName,
+    Guest,
+    Admin,
+    Disabled,
+    Locked,
+    Creation,
+    LastSeen,
+    Avatar,
+    UserType,
+    ShadowBanned,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccountKind {
+    Support,
+    Bot,
+}
+impl AccountKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Support => "support",
+            Self::Bot => "bot",
+        }
+    }
+}
+
+/// Criteria for account browsing. An absent status filter includes either value.
+#[derive(Debug, Default)]
+pub struct AdminUserQuery {
+    pub name: Option<String>,
+    pub user_id: Option<String>,
+    pub exact_id: Option<OwnedUserId>,
+    pub guests: bool,
+    pub locked: bool,
+    pub deactivated: Option<bool>,
+    pub admins: Option<bool>,
+    pub exclude_untyped: bool,
+    pub exclude_support: bool,
+    pub exclude_bot: bool,
+    pub order: AdminUserOrder,
+    pub reverse: bool,
+    pub offset: i64,
+    pub limit: i64,
+}
+
+#[derive(Debug)]
+pub struct AdminUser {
+    pub user_type: Option<String>,
+    pub shadow_banned: bool,
+    pub user: User,
+    pub last_seen_ts: Option<Ts>,
+    pub erased: bool,
+}
+
+/// Durable outcome of an operator request. Completed records survive a restart and a room purge.
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct AdminRoomTask {
+    pub task_id: String,
+    pub room_id: String,
+    pub action: String,
+    pub status: String,
+    pub updated_ms: i64,
+    pub outcome: Option<String>,
+    pub failure: Option<String>,
 }

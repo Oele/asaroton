@@ -7,6 +7,8 @@ use crate::{E2eeStore, NewUser, Pusher};
 
 fn destination(user: &UserId, key: &str, token: Option<&str>) -> Pusher {
     Pusher {
+        enabled: true,
+        device_id: None,
         user_id: user.to_owned(),
         app_id: "org.example".into(),
         pushkey: key.into(),

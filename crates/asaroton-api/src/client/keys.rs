@@ -260,6 +260,9 @@ pub async fn upload_signing(
     req: Ruma<upload_signing_keys::v3::Request>,
 ) -> Result<upload_signing_keys::v3::Response> {
     let sender = req.sender()?;
+    let _turn = services
+        .txn_turn(&sender.user_id, None, "cross-signing-write")
+        .await;
     // Replacing existing cross-signing keys requires UIA; the first upload does not.
     let has_existing = services
         .store
@@ -289,10 +292,7 @@ pub async fn upload_signing(
     } else if has_existing && services.mas.is_some() {
         // The authentication service re-authenticates the user and tells us when a reset is
         // allowed; the permission is good for a few minutes.
-        let allowed = services
-            .cross_signing_reset_allowed
-            .remove(&sender.user_id)
-            .is_some_and(|(_, at)| at.elapsed() < std::time::Duration::from_secs(600));
+        let allowed = services.consume_cross_signing_reset(&sender.user_id);
         if !allowed {
             return Err(Error::forbidden(
                 "Cross-signing key reset must be approved through the account management page.",
@@ -323,15 +323,11 @@ pub async fn upload_signing(
                 req.body.auth.as_ref(),
                 Some(sender.user_id.clone()),
                 params,
-                async |stage, data, user| {
+                async |stage, data, user, _| {
                     if stage == AuthType::OAuth {
                         // Approved on the account page within the last ten minutes.
                         let approved =
-                            user.is_some_and(|u| {
-                                services.cross_signing_reset_allowed.remove(u).is_some_and(
-                                    |(_, at)| at.elapsed() < std::time::Duration::from_secs(600),
-                                )
-                            });
+                            user.is_some_and(|u| services.consume_cross_signing_reset(u));
                         return if approved {
                             asaroton_auth::StageResult::Passed { user_id: None }
                         } else {

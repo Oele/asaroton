@@ -128,7 +128,7 @@ pub async fn get_version(
         .store
         .get_backup_version(&sender.user_id, Some(&req.body.version))
         .await?
-        .ok_or_else(|| Error::not_found("Unknown backup version."))?;
+        .ok_or_else(|| Error::not_found("No key backup exists with that version."))?;
     info_response(v)
 }
 
@@ -148,7 +148,7 @@ pub async fn update_version(
         .update_backup_version(&sender.user_id, &req.body.version, &algorithm)
         .await?
     {
-        return Err(Error::not_found("Unknown backup version."));
+        return Err(Error::not_found("No key backup exists with that version."));
     }
     Ok(update_backup_version::v3::Response::new())
 }
@@ -163,7 +163,7 @@ pub async fn delete_version(
         .delete_backup_version(&sender.user_id, &req.body.version)
         .await?
     {
-        return Err(Error::not_found("Unknown backup version."));
+        return Err(Error::not_found("No key backup exists with that version."));
     }
     Ok(delete_backup_version::v3::Response::new())
 }
@@ -240,7 +240,7 @@ async fn require_version(app: &AppState, user: &ruma::UserId, version: &str) -> 
         .get_backup_version(user, Some(version))
         .await?
         .map(|_| ())
-        .ok_or_else(|| Error::not_found("Unknown backup version."))
+        .ok_or_else(|| Error::not_found("No key backup exists with that version."))
 }
 
 pub async fn get_keys(

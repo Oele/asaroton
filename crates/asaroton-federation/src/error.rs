@@ -253,7 +253,9 @@ mod tests {
         }
         let refused = [
             Error::Rejected("event failed authorization: no".into()),
-            Error::Rejected("Your server isn't divulging details about prev_events".into()),
+            Error::Rejected(
+                "The received event still has missing predecessors after backfill.".into(),
+            ),
             Error::Unauthorized("bad signature".into()),
             Error::Protocol("wrong event".into()),
             Error::NoKeys(server_name!("remote.example").to_owned()),

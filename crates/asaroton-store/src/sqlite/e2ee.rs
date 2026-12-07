@@ -328,11 +328,11 @@ impl E2eeStore for SqliteStore {
 
     async fn set_pusher(&self, p: Pusher) -> Result<()> {
         sqlx::query(
-            "INSERT INTO pushers (user_id, app_id, pushkey, kind, app_display_name, device_display_name, profile_tag, lang, data, created_ts, access_token)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            "INSERT INTO pushers (user_id, app_id, pushkey, kind, app_display_name, device_display_name, profile_tag, lang, data, created_ts, access_token, pusher_enabled, pusher_device_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT (user_id, app_id, pushkey) DO UPDATE SET kind = EXCLUDED.kind, app_display_name = EXCLUDED.app_display_name,
                 device_display_name = EXCLUDED.device_display_name, profile_tag = EXCLUDED.profile_tag, lang = EXCLUDED.lang,
-                data = EXCLUDED.data, access_token = EXCLUDED.access_token",
+                data = EXCLUDED.data, access_token = EXCLUDED.access_token, pusher_enabled = EXCLUDED.pusher_enabled, pusher_device_id = EXCLUDED.pusher_device_id",
         )
         .bind(p.user_id.as_str())
         .bind(&p.app_id)
@@ -345,6 +345,8 @@ impl E2eeStore for SqliteStore {
         .bind(Json(&p.data))
         .bind(now_ts())
         .bind(&p.access_token)
+        .bind(p.enabled)
+        .bind(&p.device_id)
         .execute(&self.writer)
         .await?;
         Ok(())
@@ -376,10 +378,11 @@ impl E2eeStore for SqliteStore {
     }
 
     async fn users_with_pushers(&self) -> Result<Vec<OwnedUserId>> {
-        let ids: Vec<String> =
-            sqlx::query_scalar("SELECT DISTINCT user_id FROM pushers WHERE kind = 'http'")
-                .fetch_all(&self.readers)
-                .await?;
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT user_id FROM pushers WHERE kind = 'http' AND pusher_enabled",
+        )
+        .fetch_all(&self.readers)
+        .await?;
         Ok(ids
             .into_iter()
             .filter_map(|id| OwnedUserId::try_from(id).ok())
@@ -388,7 +391,7 @@ impl E2eeStore for SqliteStore {
 
     async fn pushers(&self, user_id: &UserId) -> Result<Vec<Pusher>> {
         let rows = sqlx::query(
-            "SELECT app_id, pushkey, kind, app_display_name, device_display_name, profile_tag, lang, data, access_token FROM pushers WHERE user_id = ?1",
+            "SELECT app_id, pushkey, kind, app_display_name, device_display_name, profile_tag, lang, data, access_token, pusher_enabled, pusher_device_id FROM pushers WHERE user_id = ?1",
         )
         .bind(user_id.as_str())
         .fetch_all(&self.readers)
@@ -396,6 +399,8 @@ impl E2eeStore for SqliteStore {
         rows.into_iter()
             .map(|r| {
                 Ok(Pusher {
+                    enabled: r.try_get("pusher_enabled")?,
+                    device_id: r.try_get("pusher_device_id")?,
                     user_id: user_id.to_owned(),
                     app_id: r.try_get("app_id")?,
                     pushkey: r.try_get("pushkey")?,

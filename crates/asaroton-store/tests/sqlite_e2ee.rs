@@ -16,6 +16,8 @@ async fn database() -> (tempfile::TempDir, String, SqliteStore) {
 
 fn pusher(owner: &UserId, key: &str, token: Option<&str>) -> Pusher {
     Pusher {
+        enabled: true,
+        device_id: None,
         user_id: owner.to_owned(),
         app_id: "org.example".into(),
         pushkey: key.into(),

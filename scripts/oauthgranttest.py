@@ -65,6 +65,17 @@ def session_capabilities(hs, user, device, token, label, *, can_moderate):
     else:
         require("m.account_moderation" not in caps, f"{label} omits account moderation")
 
+    # Administrative data follows the consented credential, including after refresh or loss of trust.
+    status, directory = hs.req("GET", "/_synapse/admin/v2/users?limit=10", None, token)
+    if can_moderate:
+        require(status == 200 and any(entry.get("name") == user for entry in directory["users"]),
+                f"{label} can read the administrative account list")
+        require(all({"password_hash", "access_token", "refresh_token"}.isdisjoint(entry)
+                    for entry in directory["users"]), "account list omits private credentials")
+    else:
+        require(status == 403 and "users" not in directory,
+                f"{label} receives no administrative account data")
+
 
 def check_admin_device_consent(hs, meta, user, client_id):
     device = "ADMINDEVICE"

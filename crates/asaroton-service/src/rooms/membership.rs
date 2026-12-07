@@ -17,6 +17,25 @@ use crate::{
 };
 
 impl Services {
+    pub async fn check_room_admission(&self, room_id: &RoomId) -> Result<()> {
+        if self.store.room_admission_closed(room_id).await? {
+            return Err(Error::forbidden(
+                "This homeserver has closed admission to this room.",
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn set_room_admission_block(
+        &self,
+        room_id: &RoomId,
+        operator: Option<&UserId>,
+    ) -> Result<()> {
+        let _admission = self.lock_room_admission(room_id).await;
+        let _writer = self.lock_room(room_id).await;
+        Ok(self.store.set_room_block(room_id, operator).await?)
+    }
+
     /// Join a room this server already participates in.
     pub async fn join_local_room(
         &self,
@@ -55,6 +74,7 @@ impl Services {
             }
         }
 
+        self.check_room_admission(room_id).await?;
         let mut content = self.member_content_for(user, "join", reason).await?;
         if let Some(extra) = extra {
             for (k, v) in extra {
@@ -410,7 +430,9 @@ impl Services {
                 Some(MembershipState::Join | MembershipState::Invite | MembershipState::Knock)
             )
         {
-            return Err(Error::forbidden("The target user is not in the room."));
+            return Err(Error::forbidden(
+                "The selected account has no membership in this room.",
+            ));
         }
         let mut content = json!({ "membership": membership });
         if let Some(r) = reason {

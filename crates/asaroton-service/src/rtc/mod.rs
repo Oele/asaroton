@@ -320,6 +320,9 @@ impl Services {
     }
 
     async fn require_user_joined(&self, room_id: &RoomId, user_id: &UserId) -> Result<()> {
+        if self.is_local(user_id) && self.store.is_shadow_banned(user_id).await? {
+            return Err(Error::forbidden("Calling is unavailable."));
+        }
         if self.is_joined(room_id, user_id).await? {
             Ok(())
         } else {
@@ -741,6 +744,9 @@ impl Services {
     async fn barred_from_call(&self, p: &RtcParticipant) -> Result<Option<&'static str>> {
         if !self.is_joined(&p.room_id, &p.user_id).await? {
             return Ok(Some("no longer in the room"));
+        }
+        if self.is_local(&p.user_id) && self.store.is_shadow_banned(&p.user_id).await? {
+            return Ok(Some("outgoing account restriction"));
         }
         Ok(match self.store.get_user(&p.user_id).await? {
             Some(u) if u.is_locked => Some("account locked"),

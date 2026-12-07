@@ -195,6 +195,81 @@ where
     }
 }
 
+/// Outbound content that would reach other people is acknowledged without publication.
+/// Room sends and delayed requests keep their transaction IDs in the service layer.
+pub(crate) fn shadow_request<T: IncomingRequest + 'static>(
+    request: &mut T,
+) -> Result<Option<Value>> {
+    use ruma::{api::client as c, presence::PresenceState};
+    let ty = TypeId::of::<T>();
+    let req = request as &mut dyn Any;
+    if let Some(sync) = req.downcast_mut::<c::sync::sync_events::v3::Request>() {
+        sync.set_presence = PresenceState::Offline;
+    }
+    if let Some(sync) = req.downcast_mut::<c::sync::sync_events::msc4186::Request>() {
+        sync.set_presence = PresenceState::Offline;
+    }
+    if let Some(sync) = req.downcast_mut::<c::sync::sync_events::v4::Request>() {
+        sync.set_presence = PresenceState::Offline;
+    }
+    if T::METHOD == http::Method::GET {
+        return Ok(None);
+    }
+    if let Some(leave) = req.downcast_mut::<c::membership::leave_room::v3::Request>() {
+        leave.reason = None;
+        return Ok(None);
+    }
+    if [
+        TypeId::of::<c::message::send_message_event::v3::Request>(),
+        TypeId::of::<c::state::send_state_event::v3::Request>(),
+        TypeId::of::<c::redact::redact_event::v3::Request>(),
+    ]
+    .contains(&ty)
+    {
+        return Ok(None);
+    }
+    if [
+        TypeId::of::<c::membership::invite_user::v3::Request>(),
+        TypeId::of::<c::membership::kick_user::v3::Request>(),
+        TypeId::of::<c::membership::ban_user::v3::Request>(),
+        TypeId::of::<c::membership::unban_user::v3::Request>(),
+        TypeId::of::<c::typing::create_typing_event::v3::Request>(),
+        TypeId::of::<c::presence::set_presence::v3::Request>(),
+        TypeId::of::<c::profile::set_display_name::v3::Request>(),
+        TypeId::of::<c::profile::set_avatar_url::v3::Request>(),
+        TypeId::of::<c::profile::delete_profile_field::v3::Request>(),
+        TypeId::of::<c::device::update_device::v3::Request>(),
+        TypeId::of::<c::keys::upload_signatures::v3::Request>(),
+        TypeId::of::<c::keys::upload_signing_keys::v3::Request>(),
+        TypeId::of::<c::room::report_room::v3::Request>(),
+        TypeId::of::<c::room::report_content::v3::Request>(),
+        TypeId::of::<c::reporting::report_user::v3::Request>(),
+        TypeId::of::<c::receipt::create_receipt::v3::Request>(),
+        TypeId::of::<c::read_marker::set_read_marker::v3::Request>(),
+        TypeId::of::<c::push::set_pusher::v3::Request>(),
+    ]
+    .contains(&ty)
+    {
+        return Ok(Some(serde_json::json!({})));
+    }
+    if ty == TypeId::of::<c::keys::upload_keys::v3::Request>() {
+        return Ok(Some(serde_json::json!({"one_time_key_counts":{}})));
+    }
+    if rule::<T>() == Rule::Allow
+        && ![
+            TypeId::of::<c::admin::lock_user::v1::Request>(),
+            TypeId::of::<c::admin::suspend_user::v1::Request>(),
+            TypeId::of::<c::account::request_3pid_management_token_via_email::v3::Request>(),
+            TypeId::of::<c::appservice::request_ping::v1::Request>(),
+            TypeId::of::<c::dehydrated_device::put_dehydrated_device::msc3814::Request>(),
+        ]
+        .contains(&ty)
+    {
+        return Ok(None);
+    }
+    Err(Error::forbidden("This action is unavailable."))
+}
+
 /// The rule for a request type: reading is allowed, a write as [`RULES`] says.
 fn rule<T: IncomingRequest + 'static>() -> Rule {
     if T::METHOD == http::Method::GET {

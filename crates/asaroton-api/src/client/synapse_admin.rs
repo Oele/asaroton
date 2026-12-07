@@ -30,7 +30,8 @@ pub struct SharedSecretBody {
 
 pub async fn get_nonce(State(services): State<AppState>) -> axum::response::Response {
     if services.config.registration_shared_secret.is_none() {
-        return Error::not_found("Shared secret registration is not enabled.").into_response();
+        return Error::not_found("This homeserver has no registration secret configured.")
+            .into_response();
     }
     let nonce = services.new_admin_nonce();
     Json(json!({ "nonce": nonce })).into_response()
@@ -52,7 +53,7 @@ async fn register_inner(
 ) -> Result<serde_json::Value, Error> {
     let Some(secret) = services.config.registration_shared_secret.clone() else {
         return Err(Error::not_found(
-            "Shared secret registration is not enabled.",
+            "This homeserver has no registration secret configured.",
         ));
     };
     let Some(Json(body)) = body else {
@@ -62,7 +63,7 @@ async fn register_inner(
         return Err(Error::matrix(
             ruma::api::error::ErrorKind::Unknown,
             StatusCode::BAD_REQUEST,
-            "unrecognised nonce",
+            "Request a fresh registration challenge before retrying.",
         ));
     }
 
@@ -84,20 +85,28 @@ async fn register_inner(
         return Err(Error::matrix(
             ruma::api::error::ErrorKind::Forbidden,
             StatusCode::FORBIDDEN,
-            "HMAC incorrect",
+            "The request signature could not be verified.",
         ));
     }
 
+    let kind = body
+        .user_type
+        .as_ref()
+        .map(|value| super::admin_accounts::parse_kind(value))
+        .transpose()?;
     let localpart = body.username.to_lowercase();
     let user = services
-        .register(Registration {
-            localpart: Some(localpart),
-            password: Some(body.password.clone()),
-            display_name: body.displayname.clone(),
-            is_guest: false,
-            is_admin: body.admin,
-            appservice_id: None,
-        })
+        .register_typed(
+            Registration {
+                localpart: Some(localpart),
+                password: Some(body.password.clone()),
+                display_name: body.displayname.clone(),
+                is_guest: false,
+                is_admin: body.admin,
+                appservice_id: None,
+            },
+            kind,
+        )
         .await?;
     let session = services
         .create_session(&user.user_id, None, None, false)
@@ -155,7 +164,9 @@ async fn send_server_notice_inner(
             _ => crate::Error::forbidden("Invalid access token."),
         })?;
     if !sender.can_use_account_admin_role(&services.store).await? {
-        return Err(crate::Error::forbidden("You are not a server admin."));
+        return Err(crate::Error::forbidden(
+            "This operation requires a homeserver administration session.",
+        ));
     }
     let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
         .await
@@ -172,12 +183,29 @@ async fn send_server_notice_inner(
         .cloned()
         .filter(serde_json::Value::is_object)
         .ok_or_else(|| crate::Error::invalid_param("Missing content."))?;
-    let event_type = body
-        .get("type")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("m.room.message");
+    let event_type = match body.get("type") {
+        None => "m.room.message",
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| crate::Error::invalid_param("Notice event type must be a string."))?,
+    };
+    let state_key = body
+        .get("state_key")
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            v.as_str()
+                .ok_or_else(|| crate::Error::invalid_param("Notice state key must be a string."))
+        })
+        .transpose()?;
     services
-        .send_server_notice(&user_id, event_type, content, txn_id.as_deref())
+        .send_server_notice(
+            &sender,
+            &user_id,
+            event_type,
+            state_key,
+            content,
+            txn_id.as_deref(),
+        )
         .await
         .map_err(Into::into)
 }

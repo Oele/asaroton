@@ -480,7 +480,7 @@ async fn pushes_for_event(
             .pushers(&user_id)
             .await?
             .into_iter()
-            .filter(|p| p.kind == "http")
+            .filter(|p| p.kind == "http" && p.enabled)
             .collect();
         if pushers.is_empty() {
             continue;

@@ -1044,6 +1044,8 @@ mod account_email {
             .await
             .unwrap();
         let pusher = |user: &UserId, token: &str| Pusher {
+            enabled: true,
+            device_id: None,
             user_id: user.to_owned(),
             app_id: "org.example.chat".into(),
             pushkey: format!("{}-phone", user.localpart()),
@@ -1293,6 +1295,23 @@ mod external_identities {
         );
 
         store.set_locked(alice, true).await.unwrap();
+        assert_eq!(
+            store
+                .external_identities_for(alice, false)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            store
+                .external_identity_owner(ISSUER, SUBJECT, false)
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            alice
+        );
         assert!(lookup().await.unwrap().is_none());
         assert!(
             store

@@ -388,7 +388,7 @@ class Homeserver:
         self.log = os.path.join(work, "server.log")
         self.proc = None
 
-    def start(self, federation_extra=None, *, registration="enabled = true", binary=None):
+    def start(self, federation_extra=None, *, registration="enabled = true", binary=None, rate_limits="enabled = false"):
         """Start the disposable server with the given lines in its registration table."""
         if federation_extra is None:
             federation_extra = self.federation_extra
@@ -417,7 +417,7 @@ trusted_key_servers = {json.dumps([p.name for p in self.peers[:1]])}
 {registration}
 shared_secret = "{SHARED_SECRET}"
 [rate_limiting]
-enabled = false
+{rate_limits}
 [logging]
 filter = "info,asaroton=debug,ruma_state_res=warn"
 {self.extra_config}
@@ -674,6 +674,26 @@ def run_pair(scenario, hs1_config="", hs2_config="", *, hs1_peers=(), sqlite_pri
                 shutil.rmtree(work, ignore_errors=True)
     print("\nFAILED" if failures else "\nall passed")
     sys.exit(1 if failures else 0)
+
+
+def run_pair_for_backend(scenario):
+    """Select the primary's throwaway database. The federating peer uses PostgreSQL."""
+    import argparse
+    from mysql_lab import disposable_mysql
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--keep', action='store_true', help='retain the work directories after the run')
+    backends = parser.add_mutually_exclusive_group()
+    backends.add_argument('--sqlite', action='store_true')
+    backends.add_argument('--mysql', action='store_true')
+    args = parser.parse_args()
+    if args.mysql:
+        with tempfile.TemporaryDirectory(prefix='asaroton-federation-mysql-') as directory:
+            with disposable_mysql(Path(directory)) as db:
+                db.sql('CREATE DATABASE primary_homeserver')
+                run_pair(scenario, primary_storage_url=db.url('primary_homeserver'))
+    else:
+        run_pair(scenario, sqlite_primary=args.sqlite)
 
 
 def run_lab(labels, scenario, federation_extra="", extra_config="", client_listener="", *, registration="enabled = true"):

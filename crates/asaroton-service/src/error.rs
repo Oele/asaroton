@@ -20,6 +20,8 @@ pub enum Error {
     Auth(#[from] asaroton_auth::AuthError),
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("accessing an operator task lock: {0}")]
+    AdminTaskLock(#[source] std::io::Error),
     #[error("internal error: {0}")]
     Internal(String),
     /// A Matrix error whose errcode is outside ruma's set (unstable MSCs).
@@ -108,7 +110,7 @@ impl Error {
         Self::matrix(
             ErrorKind::UserInUse,
             http::StatusCode::BAD_REQUEST,
-            "User ID already taken.",
+            "That Matrix user ID is already registered.",
         )
     }
     pub fn invalid_username(message: impl Into<String>) -> Self {

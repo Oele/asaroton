@@ -229,7 +229,7 @@ async fn rules_for(app: &AppState, room_id: &ruma::RoomId) -> Result<RoomVersion
         .store
         .get_room(room_id)
         .await?
-        .ok_or_else(|| Error::not_found("Unknown room."))?;
+        .ok_or_else(|| Error::not_found("This room is not known to this server."))?;
     Ok(asaroton_core::room_version::rules(&room.room_version)?)
 }
 
@@ -541,7 +541,7 @@ pub async fn event(
         .store
         .get_event(&req.body.event_id)
         .await?
-        .ok_or_else(|| Error::not_found("Event not found."))?;
+        .ok_or_else(|| Error::not_found("This server has no record of that event."))?;
     let room_id = ev.pdu.room_id().to_owned();
     require_in_room(&app, &origin, &room_id).await?;
     let rules = rules_for(&app, &room_id).await?;
@@ -550,7 +550,7 @@ pub async fn event(
     let pdu = filter_visible_to_server(&app, &origin, vec![ev], &rules)
         .await?
         .pop()
-        .ok_or_else(|| Error::not_found("Event not found."))?;
+        .ok_or_else(|| Error::not_found("This server has no record of that event."))?;
     Ok(get_event::v1::Response::new(
         app.config.server_name.clone(),
         ruma::MilliSecondsSinceUnixEpoch::now(),
@@ -567,7 +567,7 @@ async fn state_and_auth_at(
         .store
         .get_event(event_id)
         .await?
-        .ok_or_else(|| Error::not_found("Event not found."))?;
+        .ok_or_else(|| Error::not_found("This server has no record of that event."))?;
     if ev.pdu.room_id() != room_id {
         return Err(Error::not_found("Event not in room."));
     }
@@ -713,7 +713,7 @@ pub async fn event_auth(
         .store
         .get_event(&req.body.event_id)
         .await?
-        .ok_or_else(|| Error::not_found("Event not found."))?;
+        .ok_or_else(|| Error::not_found("This server has no record of that event."))?;
     if ev.pdu.room_id() != req.body.room_id {
         return Err(Error::not_found("Event not in room."));
     }
@@ -759,7 +759,7 @@ pub async fn query_profile(
         .store
         .get_user(&req.body.user_id)
         .await?
-        .ok_or_else(|| Error::not_found("User not found."))?;
+        .ok_or_else(|| Error::not_found("This server has no profile for that account."))?;
     let wanted = req.body.field.as_ref().map(ToString::to_string);
     let include = |f: &str| wanted.as_deref().is_none_or(|w| w == f);
     let mut data = ruma::profile::UserProfile::new();

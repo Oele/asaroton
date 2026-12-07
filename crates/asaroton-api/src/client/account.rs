@@ -46,7 +46,7 @@ async fn uia_for_sender(
             auth,
             Some(sender.user_id.clone()),
             None,
-            async |stage, data, user| check_stage(services, stage, data, user).await,
+            async |stage, data, user, _| check_stage(services, stage, data, user).await,
         )
         .await;
     match outcome {
@@ -90,7 +90,7 @@ pub(super) async fn check_stage(
             let Ok(user_id) = services.resolve_user_identifier(&ident.user) else {
                 return StageResult::Failed {
                     kind: ErrorKind::Forbidden,
-                    message: "Invalid username or password.".into(),
+                    message: "Sign-in failed. Check the account name and password.".into(),
                 };
             };
             if let Some(expected) = expected_user
@@ -112,7 +112,7 @@ pub(super) async fn check_stage(
                 }) => StageResult::Failed { kind, message },
                 _ => StageResult::Failed {
                     kind: ErrorKind::Forbidden,
-                    message: "Invalid username or password.".into(),
+                    message: "Sign-in failed. Check the account name and password.".into(),
                 },
             }
         }
@@ -193,7 +193,7 @@ pub async fn register(
         return Err(Error::matrix(
             ErrorKind::UserInUse,
             http::StatusCode::BAD_REQUEST,
-            "User ID already taken.",
+            "That Matrix account name is already in use.",
         ));
     }
 
@@ -219,12 +219,6 @@ pub async fn register(
             }}}
         })
     });
-    let invitation = match &body.auth {
-        Some(AuthData::RegistrationToken(data)) if services.config.registration_requires_token => {
-            valid_invitation_digest(&services, &data.token).await?
-        }
-        _ => None,
-    };
     let email_evidence = match &body.auth {
         Some(AuthData::EmailIdentity(data)) if services.config.registration_requires_email => {
             let creds = &data.thirdparty_id_creds;
@@ -240,6 +234,7 @@ pub async fn register(
         }
         _ => None,
     };
+    let mut storage_error = None;
     let outcome = services
         .uia
         .step(
@@ -247,13 +242,27 @@ pub async fn register(
             body.auth.as_ref(),
             None,
             params,
-            async |stage, _, _| {
+            async |stage, auth, _, (session, remaining)| {
                 match stage {
                     AuthType::Dummy => Some(StageResult::Passed { user_id: None }),
                     AuthType::Terms => {
                         terms.map(|policy| StageResult::PassedWithEvidence(policy.version.clone()))
                     }
-                    AuthType::RegistrationToken => invitation.map(StageResult::PassedWithEvidence),
+                    AuthType::RegistrationToken => {
+                        let AuthData::RegistrationToken(data) = auth else {
+                            return StageResult::Failed {
+                                kind: ErrorKind::Forbidden,
+                                message: "An invitation is required.".into(),
+                            };
+                        };
+                        match registration_claim(&services, &data.token, session, remaining).await {
+                            Ok(evidence) => evidence.map(StageResult::PassedWithEvidence),
+                            Err(err) => {
+                                storage_error = Some(err);
+                                None
+                            }
+                        }
+                    }
                     AuthType::EmailIdentity => email_evidence.map(StageResult::PassedWithEmail),
                     _ => None,
                 }
@@ -264,6 +273,9 @@ pub async fn register(
             },
         )
         .await;
+    if let Some(err) = storage_error {
+        return Err(err);
+    }
     let (evidence, email) = match outcome {
         UiaOutcome::Complete {
             stage_evidence,
@@ -328,17 +340,49 @@ async fn finish_registration(
     Ok(resp)
 }
 
+async fn registration_claim(
+    services: &Services,
+    token: &str,
+    session: &str,
+    remaining: std::time::Duration,
+) -> Result<Option<String>> {
+    if token.is_empty() || token.len() > 64 {
+        return Ok(None);
+    }
+    let digest = registration_invitation_digest(token);
+    let session = registration_invitation_digest(session);
+    let deadline = asaroton_store::now_ts()
+        .saturating_add(i64::try_from(remaining.as_millis()).unwrap_or(i64::MAX));
+    match services
+        .store
+        .reserve_registration_token(&digest, &session, deadline)
+        .await?
+    {
+        Some(accepted) => Ok(accepted.then(|| format!("{digest}:{session}"))),
+        None => Ok(services
+            .store
+            .registration_invitation_valid(&digest)
+            .await?
+            .then_some(digest)),
+    }
+}
+
 /// A point-in-time check. Account creation rechecks and consumes the invitation in one transaction.
 async fn valid_invitation_digest(services: &Services, token: &str) -> Result<Option<String>> {
     if token.is_empty() || token.len() > 64 {
         return Ok(None);
     }
     let digest = registration_invitation_digest(token);
-    Ok(services
+    let valid = services
         .store
         .registration_invitation_valid(&digest)
         .await?
-        .then_some(digest))
+        || !services
+            .store
+            .admin_registration_tokens(Some(&digest), Some(true))
+            .await?
+            .is_empty();
+    Ok(valid.then_some(digest))
 }
 
 pub async fn registration_token_validity(
@@ -831,6 +875,9 @@ async fn set_profile_field_inner(
     body: &[u8],
 ) -> Result<()> {
     let sender = authenticate_headers(services, headers).await?;
+    if sender.shadow_banned {
+        return Ok(());
+    }
     // Not through the extractor, so not through its suspension check: a suspended account
     // changes no profile field (v1.13).
     if sender.suspended {
@@ -867,13 +914,13 @@ async fn set_profile_field_inner(
         "displayname" => {
             let name = value
                 .as_str()
-                .ok_or_else(|| Error::bad_json("displayname must be a string."))?;
+                .ok_or_else(|| Error::bad_json("Provide the display name as text."))?;
             services.set_display_name(&user, Some(name)).await?;
         }
         "avatar_url" => {
             let url = value
                 .as_str()
-                .ok_or_else(|| Error::bad_json("avatar_url must be a string."))?;
+                .ok_or_else(|| Error::bad_json("Provide the avatar address as text."))?;
             services.set_avatar_url(&user, Some(url)).await?;
         }
         _ => {

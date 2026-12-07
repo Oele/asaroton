@@ -17,6 +17,78 @@ use crate::{
 
 #[async_trait]
 impl RoomStore for SqliteStore {
+    async fn admin_room_counts(
+        &self,
+        room: &RoomId,
+        server: &str,
+    ) -> Result<crate::AdminRoomCounts> {
+        crate::admin_room_list::sqlite_counts(&self.readers, room, server).await
+    }
+
+    async fn admin_rooms(
+        &self,
+        server: &str,
+        query: &crate::AdminRoomQuery,
+    ) -> Result<(Vec<RoomInfo>, i64)> {
+        crate::admin_room_list::sqlite(&self.readers, server, query).await
+    }
+
+    async fn room_task(&self, id: &str) -> Result<Option<crate::AdminRoomTask>> {
+        Ok(sqlx::query_as("SELECT task_id, room_id, action, status, updated_ms, outcome, failure FROM admin_room_tasks WHERE task_id=?").bind(id).fetch_optional(&self.readers).await?)
+    }
+
+    async fn room_tasks_since(
+        &self,
+        room: &RoomId,
+        action: &str,
+        after: i64,
+    ) -> Result<Vec<crate::AdminRoomTask>> {
+        Ok(sqlx::query_as("SELECT task_id, room_id, action, status, updated_ms, outcome, failure FROM admin_room_tasks WHERE room_id=? AND action=? AND (updated_ms>=? OR status='active') ORDER BY updated_ms DESC,task_id")
+            .bind(room.as_str()).bind(action).bind(after).fetch_all(&self.readers).await?)
+    }
+
+    async fn move_room_aliases(&self, old: &RoomId, new: &RoomId) -> Result<()> {
+        sqlx::query("UPDATE room_aliases SET room_id=? WHERE room_id=?")
+            .bind(new.as_str())
+            .bind(old.as_str())
+            .execute(&self.writer)
+            .await?;
+        Ok(())
+    }
+
+    async fn room_admission_closed(&self, room: &RoomId) -> Result<bool> {
+        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_room_blocks WHERE room_id=?1) OR EXISTS(SELECT 1 FROM admin_room_tasks WHERE active_room=?1 AND action='shutdown')")
+            .bind(room.as_str()).fetch_one(&self.readers).await?)
+    }
+
+    async fn room_blocked_by(&self, room: &RoomId) -> Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT operator_id FROM admin_room_blocks WHERE room_id=?")
+                .bind(room.as_str())
+                .fetch_optional(&self.readers)
+                .await?,
+        )
+    }
+
+    async fn set_room_block(&self, room: &RoomId, operator: Option<&ruma::UserId>) -> Result<()> {
+        if let Some(operator) = operator {
+            sqlx::query(
+                "INSERT INTO admin_room_blocks(room_id, operator_id) VALUES(?, ?)
+                         ON CONFLICT (room_id) DO NOTHING",
+            )
+            .bind(room.as_str())
+            .bind(operator.as_str())
+            .execute(&self.writer)
+            .await?;
+        } else {
+            sqlx::query("DELETE FROM admin_room_blocks WHERE room_id=?")
+                .bind(room.as_str())
+                .execute(&self.writer)
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn create_alias(&self, alias: RoomAlias) -> Result<()> {
         let res = sqlx::query(
             "INSERT INTO room_aliases (alias, room_id, creator, created_ts)
@@ -423,12 +495,18 @@ impl RoomStore for SqliteStore {
     }
 
     async fn purge_room(&self, room: &RoomId) -> Result<()> {
-        self.purge_room_events(room, None).await?;
+        self.purge_room_events(room, None, None).await?;
         Ok(())
     }
 
-    async fn purge_history(&self, room: &RoomId, before: StreamOrdering) -> Result<u64> {
-        self.purge_room_events(room, Some(before)).await
+    async fn purge_history_filtered(
+        &self,
+        room: &RoomId,
+        before: StreamOrdering,
+        preserve_server: Option<&str>,
+    ) -> Result<u64> {
+        self.purge_room_events(room, Some(before), preserve_server)
+            .await
     }
 
     async fn set_receipt(&self, receipt: Receipt) -> Result<i64> {

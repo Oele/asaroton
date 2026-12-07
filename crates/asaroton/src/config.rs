@@ -30,11 +30,15 @@ pub struct Config {
     pub federation: FederationConfig,
     #[serde(default)]
     pub registration: RegistrationConfig,
+    /// Optional period and reminder window for administrator-enrolled accounts.
+    pub account_validity: Option<asaroton_service::renewal::RenewalPolicy>,
     #[serde(default)]
     pub rate_limiting: RateLimitingConfig,
     /// Server notices (admin messages delivered in a dedicated room).
     #[serde(default)]
     pub server_notices: ServerNoticesConfig,
+    #[serde(default)]
+    pub server_announcements: asaroton_service::announcements::AnnouncementConfig,
     /// Application services.
     #[serde(default)]
     pub appservices: AppservicesConfig,

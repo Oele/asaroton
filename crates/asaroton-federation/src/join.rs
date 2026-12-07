@@ -82,6 +82,8 @@ impl Federation {
         reason: Option<&str>,
     ) -> Result<()> {
         let services = &self.services;
+        let _admission = services.lock_room_admission(room_id).await;
+        services.check_room_admission(room_id).await?;
         let mut candidates: Vec<_> =
             remote_via_servers(via, &services.config.server_name).collect();
         if candidates.is_empty()
@@ -875,16 +877,14 @@ impl Federation {
                 "user is not on the requesting server".into(),
             ));
         }
-        let room = services
-            .store
-            .get_room(room_id)
-            .await?
-            .ok_or_else(|| Error::Rejected("unknown room".into()))?;
+        let room = services.store.get_room(room_id).await?.ok_or_else(|| {
+            Error::Rejected("This homeserver has no local record of the room.".into())
+        })?;
         if !versions.is_empty() && !versions.contains(&room.room_version) {
             return Err(Error::RemoteError {
                 server: origin.to_owned(),
                 status: http::StatusCode::BAD_REQUEST,
-                body: json!({ "errcode": "M_INCOMPATIBLE_ROOM_VERSION", "error": "Your homeserver does not support this room version", "room_version": room.room_version }).to_string(),
+                body: json!({ "errcode": "M_INCOMPATIBLE_ROOM_VERSION", "error": "The joining homeserver cannot use this room version.", "room_version": room.room_version }).to_string(),
             });
         }
         if !self.we_are_in_room_pub(room_id).await? {
@@ -935,11 +935,9 @@ impl Federation {
         raw: CanonicalJsonObject,
     ) -> Result<Vec<Value>> {
         let services = &self.services;
-        let room = services
-            .store
-            .get_room(room_id)
-            .await?
-            .ok_or_else(|| Error::Rejected("unknown room".into()))?;
+        let room = services.store.get_room(room_id).await?.ok_or_else(|| {
+            Error::Rejected("This homeserver has no local record of the room.".into())
+        })?;
         let rules = room_version::rules(&room.room_version)?;
         let pdu = self.parse_and_verify(origin, raw, &rules).await?;
         let membership = serde_json::from_str::<Value>(pdu.content().get())
@@ -1038,16 +1036,14 @@ impl Federation {
                 "user is not on the requesting server".into(),
             ));
         }
-        let room = services
-            .store
-            .get_room(room_id)
-            .await?
-            .ok_or_else(|| Error::Rejected("unknown room".into()))?;
+        let room = services.store.get_room(room_id).await?.ok_or_else(|| {
+            Error::Rejected("This homeserver has no local record of the room.".into())
+        })?;
         if !versions.is_empty() && !versions.contains(&room.room_version) {
             return Err(Error::RemoteError {
                 server: origin.to_owned(),
                 status: http::StatusCode::BAD_REQUEST,
-                body: json!({ "errcode": "M_INCOMPATIBLE_ROOM_VERSION", "error": "Your homeserver does not support this room version", "room_version": room.room_version }).to_string(),
+                body: json!({ "errcode": "M_INCOMPATIBLE_ROOM_VERSION", "error": "The joining homeserver cannot use this room version.", "room_version": room.room_version }).to_string(),
             });
         }
         if !self.we_are_in_room_pub(room_id).await? {
@@ -1097,11 +1093,9 @@ impl Federation {
         omit_members: bool,
     ) -> Result<create_join_event::v2::RoomState> {
         let services = &self.services;
-        let room = services
-            .store
-            .get_room(room_id)
-            .await?
-            .ok_or_else(|| Error::Rejected("unknown room".into()))?;
+        let room = services.store.get_room(room_id).await?.ok_or_else(|| {
+            Error::Rejected("This homeserver has no local record of the room.".into())
+        })?;
         let rules = room_version::rules(&room.room_version)?;
         // Restricted joins: a join we authorised must carry our signature too, so add it
         // before the signature check that requires it. Only where make_join would have
@@ -1244,11 +1238,9 @@ impl Federation {
                 "user is not on the requesting server".into(),
             ));
         }
-        let room = services
-            .store
-            .get_room(room_id)
-            .await?
-            .ok_or_else(|| Error::Rejected("unknown room".into()))?;
+        let room = services.store.get_room(room_id).await?.ok_or_else(|| {
+            Error::Rejected("This homeserver has no local record of the room.".into())
+        })?;
         let ctx = services.room_context(room_id).await?;
         let template = self
             .event_template(
@@ -1274,7 +1266,9 @@ impl Federation {
             .store
             .get_room(room_id)
             .await?
-            .ok_or_else(|| Error::Rejected("unknown room".into()))?;
+            .ok_or_else(|| {
+                Error::Rejected("This homeserver has no local record of the room.".into())
+            })?;
         let rules = room_version::rules(&room.room_version)?;
         let pdu = self.parse_and_verify(origin, raw, &rules).await?;
         // Everything that needs no one else before the room's policy server is asked (tracker
@@ -1364,7 +1358,9 @@ impl Federation {
             .await?
             .is_none_or(|u| u.is_deactivated)
         {
-            return Err(Error::Rejected("unknown user".into()));
+            return Err(Error::Rejected(
+                "This homeserver has no local record of that account.".into(),
+            ));
         }
 
         // Sign and store as an outlier that sets the invitee's membership.

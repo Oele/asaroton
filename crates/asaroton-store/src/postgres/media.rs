@@ -171,20 +171,21 @@ impl MediaStore for PostgresStore {
         rows.iter().map(media_from_row).collect()
     }
 
-    async fn delete_media(&self, server_name: &ServerName, media_id: &str) -> Result<()> {
+    async fn delete_media_record(&self, server_name: &ServerName, media_id: &str) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("DELETE FROM media_thumbnails WHERE server_name = $1 AND media_id = $2")
             .bind(server_name.as_str())
             .bind(media_id)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("DELETE FROM media WHERE server_name = $1 AND media_id = $2")
+        let result = sqlx::query("DELETE FROM media WHERE server_name = $1 AND media_id = $2")
             .bind(server_name.as_str())
             .bind(media_id)
             .execute(&mut *tx)
             .await?;
+        let removed = result.rows_affected() != 0;
         tx.commit().await?;
-        Ok(())
+        Ok(removed)
     }
 
     async fn legacy_media_frozen_since(&self, now: Ts) -> Result<Ts> {

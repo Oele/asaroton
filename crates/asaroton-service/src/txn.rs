@@ -88,6 +88,13 @@ impl Services {
             .await
     }
 
+    /// Serialize a new outbound join with an operator changing admission to the same room.
+    pub async fn lock_room_admission(&self, room_id: &ruma::RoomId) -> TxnTurn<'_> {
+        self.txn_turns
+            .take(format!("\nroom-admission\n{room_id}"))
+            .await
+    }
+
     /// Waits for the turn of a transaction that another server sends (`PUT /send/{txnId}`).
     /// A server that got no answer sends the transaction again under the same ID, and what
     /// is in it (a to-device message, say) must not be taken in twice.

@@ -118,7 +118,7 @@ impl Services {
             return Err(Error::matrix(
                 ruma::api::error::ErrorKind::Exclusive,
                 http::StatusCode::BAD_REQUEST,
-                "User ID is reserved by an application service.",
+                "An application service controls this Matrix user ID.",
             ));
         }
         Ok(id)
@@ -158,12 +158,20 @@ impl Services {
 
     /// Create an account. Does not create a device or token; see [`Services::create_session`].
     pub async fn register(&self, reg: Registration) -> Result<User> {
+        self.register_typed(reg, None).await
+    }
+
+    pub async fn register_typed(
+        &self,
+        reg: Registration,
+        kind: Option<asaroton_store::AccountKind>,
+    ) -> Result<User> {
         let requested_id = reg
             .localpart
             .as_deref()
             .map(|localpart| self.validate_localpart(localpart))
             .transpose()?;
-        self.register_account(reg, requested_id, None, None, None)
+        self.register_account(reg, requested_id, None, None, None, kind)
             .await
     }
 
@@ -213,6 +221,7 @@ impl Services {
             invitation_digest,
             terms.map(|terms| (terms.version.as_str(), terms.url.as_str())),
             email,
+            None,
         )
         .await
     }
@@ -224,6 +233,7 @@ impl Services {
         invitation_digest: Option<&str>,
         terms: Option<(&str, &str)>,
         email: Option<RegistrationEmail<'_>>,
+        kind: Option<asaroton_store::AccountKind>,
     ) -> Result<User> {
         let password_hash = match &reg.password {
             Some(pw) => Some(self.hash_new_password(pw).await?),
@@ -265,6 +275,8 @@ impl Services {
                         email,
                     )
                     .await
+            } else if let Some(kind) = kind {
+                self.store.create_typed_user(new_user, kind).await.map(Some)
             } else {
                 self.store.create_user(new_user).await.map(Some)
             };
@@ -310,6 +322,7 @@ impl Services {
         else {
             return Ok(None);
         };
+        self.auth.remaining_account_validity(&user_id).await?;
         Ok(self
             .store
             .get_user(&user_id)
@@ -422,7 +435,9 @@ impl Services {
             let uid =
                 OwnedUserId::try_from(ident).map_err(|e| Error::invalid_param(e.to_string()))?;
             if uid.server_name() != self.config.server_name {
-                return Err(Error::forbidden("Invalid username or password."));
+                return Err(Error::forbidden(
+                    "Sign-in failed. Check the account name and password.",
+                ));
             }
             Ok(uid)
         } else {
@@ -455,7 +470,9 @@ impl Services {
     ) -> Result<Session> {
         let Some((user_id, version)) = self.verify_password_credential(user_id, password).await?
         else {
-            return Err(Error::forbidden("Invalid username or password."));
+            return Err(Error::forbidden(
+                "Sign-in failed. Check the account name and password.",
+            ));
         };
         self.issue_session(
             &user_id,
@@ -486,14 +503,19 @@ impl Services {
         else {
             // Spend one password hash whether or not a verified account has a password.
             drop(hash_password_async(password).await?);
-            return Err(Error::forbidden("Invalid username or password."));
+            return Err(Error::forbidden(
+                "Sign-in failed. Check the account name and password.",
+            ));
         };
         if !self
             .check_stored_password(&user, password, hash, version)
             .await?
         {
-            return Err(Error::forbidden("Invalid username or password."));
+            return Err(Error::forbidden(
+                "Sign-in failed. Check the account name and password.",
+            ));
         }
+        self.auth.remaining_account_validity(&user).await?;
         let session = Session::mint(
             &user,
             device_id.unwrap_or_else(generate_device_id),
@@ -518,6 +540,7 @@ impl Services {
         initial_display_name: Option<&str>,
         refreshable: bool,
     ) -> Result<Session> {
+        self.auth.remaining_account_validity(user_id).await?;
         let session = Session::mint(
             user_id,
             device_id.unwrap_or_else(generate_device_id),
@@ -547,6 +570,7 @@ impl Services {
         scope: &str,
         credential_version: Option<i64>,
     ) -> Result<Session> {
+        self.auth.remaining_account_validity(user_id).await?;
         let session = Session::mint(user_id, device_id, true);
         let revoked = self
             .store
@@ -571,6 +595,7 @@ impl Services {
         scope: &str,
         credential_version: Option<i64>,
     ) -> Result<Session> {
+        self.auth.remaining_account_validity(user_id).await?;
         let session = Session::mint(user_id, device_id, true);
         let revoked = self
             .store
@@ -598,12 +623,15 @@ impl Services {
 
     /// Exchange a refresh token for a new access + refresh token pair.
     ///
-    /// The refresh token stays good until the client has used what it got for it, the new
-    /// access token or the new refresh token (the spec asks for that): a client that lost
-    /// the answer asks again with the token it still has. It then gets the same pair again
-    /// and not a second one, so that an answer that did arrive stays good as well. The access
-    /// token from before the refresh lives until then too, or until it expires.
+    /// If a client retries a refresh after losing the response, return the previously
+    /// issued pair. Using either credential from that pair retires the previous one.
+    /// The original access token retains its usual expiry until then.
     pub async fn refresh_session(&self, refresh_token: &str) -> Result<Session> {
+        if let Some(record) = self.store.get_refresh_token(refresh_token).await? {
+            self.auth
+                .remaining_account_validity(&record.user_id)
+                .await?;
+        }
         let rotation = self
             .store
             .rotate_refresh_token(
@@ -624,6 +652,11 @@ impl Services {
         refresh_token: &str,
         client_id: &str,
     ) -> Result<Session> {
+        if let Some(record) = self.store.get_refresh_token(refresh_token).await? {
+            self.auth
+                .remaining_account_validity(&record.user_id)
+                .await?;
+        }
         let rotation = self
             .store
             .rotate_admin_refresh_token(
@@ -731,7 +764,7 @@ impl Services {
         };
         self.pushers_generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.cross_signing_reset_allowed.remove(user_id);
+        self.cross_signing_reset_allowed.revoke(user_id);
         for token in reset.revoked_access_tokens {
             self.auth.forget_token(&token);
         }
@@ -815,7 +848,7 @@ fn session_write_error(error: asaroton_store::Error) -> Error {
             Error::forbidden("Administrator access is not available for this grant.")
         }
         asaroton_store::Error::StalePasswordCredential => {
-            Error::forbidden("Invalid username or password.")
+            Error::forbidden("Sign-in failed. Check the account name and password.")
         }
         asaroton_store::Error::AccountLocked => asaroton_auth::AuthError::Locked.into(),
         asaroton_store::Error::AccountDeactivated => Error::matrix(
@@ -845,8 +878,8 @@ impl Services {
     /// Delete a device, its tokens and keys, and announce the device-list change.
     pub async fn delete_device_fully(&self, user_id: &UserId, device_id: &DeviceId) -> Result<()> {
         self.store.delete_device(user_id, device_id).await?;
-        self.store.delete_device_keys(user_id, device_id).await?;
         self.auth.forget_user(user_id);
+        self.store.delete_device_keys(user_id, device_id).await?;
         self.device_was_deleted(user_id, device_id).await
     }
 

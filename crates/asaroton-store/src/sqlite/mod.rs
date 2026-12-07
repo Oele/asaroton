@@ -16,6 +16,45 @@ mod external_identities;
 mod federation;
 mod keys;
 mod media;
+crate::event_resign::resign_store!(
+    SqliteStore,
+    Sqlite,
+    readers,
+    writer,
+    CANDIDATES,
+    "key_id",
+    ""
+);
+crate::background::background_store!(
+    SqliteStore,
+    Sqlite,
+    readers,
+    writer,
+    directory_sql,
+    analyze_sqlite,
+    4_i64,
+    LOCK_CURRENT,
+    CHECK_EVENT,
+    ""
+);
+crate::support::support_store!(SqliteStore, Sqlite, readers, writer);
+crate::experimental::experimental_store!(
+    SqliteStore,
+    Sqlite,
+    readers,
+    writer,
+    " ON CONFLICT (user_id) DO UPDATE SET msc3881=EXCLUDED.msc3881"
+);
+crate::admin_media::impl_admin_media!(
+    SqliteStore,
+    Sqlite,
+    readers,
+    writer,
+    "server_name",
+    "media_id",
+    "BIGINT",
+    "user_id="
+);
 mod oauth;
 mod receipts;
 mod registration;
@@ -55,8 +94,8 @@ pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations-sqlite");
 #[derive(Clone, Debug)]
 pub struct SqliteStore {
     // Queue local writes in SQLx before competing for SQLite's file lock.
-    writer: SqlitePool,
-    readers: SqlitePool,
+    pub(super) writer: SqlitePool,
+    pub(super) readers: SqlitePool,
     search_plaintext: Arc<AtomicBool>,
 }
 

@@ -78,12 +78,13 @@ pub struct Sender {
     /// The account is suspended (Matrix v1.13): what it may still do is decided per request
     /// (asaroton-api's `suspension` module).
     pub suspended: bool,
+    pub shadow_banned: bool,
 }
 
 impl Sender {
     /// General administrative APIs and their discovery capability.
     pub fn can_administer_server(&self) -> bool {
-        self.admin_access == AdminAccess::ServerAdmin
+        !self.shadow_banned && self.admin_access == AdminAccess::ServerAdmin
     }
 
     /// Server notices and the alias override historically require the current acting user's
@@ -92,7 +93,7 @@ impl Sender {
         &self,
         store: &DynStore,
     ) -> asaroton_store::Result<bool> {
-        if self.admin_access == AdminAccess::None {
+        if self.shadow_banned || self.admin_access == AdminAccess::None {
             return Ok(false);
         }
         Ok(store
@@ -109,6 +110,8 @@ pub enum AuthError {
     UnknownToken { soft_logout: bool },
     #[error("access token expired")]
     Expired,
+    #[error("account validity period ended")]
+    AccountExpired,
     #[error("user is deactivated")]
     Deactivated,
     /// The account is locked by a server admin (`M_USER_LOCKED`, a soft logout: the token
@@ -120,6 +123,13 @@ pub enum AuthError {
     /// The authentication service could not be reached.
     #[error("authentication service unavailable: {0}")]
     Unavailable(String),
+}
+
+fn require_personal_session(record: &AccessToken) -> Result<(), AuthError> {
+    if record.puppets_user_id.is_some() {
+        return Err(AuthError::UnknownToken { soft_logout: false });
+    }
+    Ok(())
 }
 
 fn live_oauth_admin_session(
@@ -238,6 +248,23 @@ impl Authenticator {
         self
     }
 
+    /// The external authentication authority owns its account lifetimes.
+    pub async fn remaining_account_validity(
+        &self,
+        user: &ruma::UserId,
+    ) -> Result<Option<Duration>, AuthError> {
+        if self.mas.is_some() {
+            return Ok(None);
+        }
+        let Some(deadline) = self.store.account_deadline(user).await? else {
+            return Ok(None);
+        };
+        let left = deadline.saturating_sub(asaroton_store::now_ts());
+        if left <= 0 {
+            return Err(AuthError::AccountExpired);
+        }
+        Ok(Some(Duration::from_millis(left.unsigned_abs())))
+    }
     /// Look up a bearer token. A locked account's token is refused with
     /// [`AuthError::Locked`] (Matrix v1.12: every request but a logout).
     pub async fn authenticate(&self, token: &str) -> Result<Sender, AuthError> {
@@ -262,6 +289,7 @@ impl Authenticator {
                 admin_access: AdminAccess::AccountRoleOnly,
                 locked: false,
                 suspended: false,
+                shadow_banned: self.store.is_shadow_banned(&a.user_id).await?,
             });
         }
         let now = Instant::now();
@@ -276,10 +304,15 @@ impl Authenticator {
             return Ok(sender);
         }
         let generation = self.generation.load(Ordering::SeqCst);
-        let (sender, cache_until) = self.authenticate_uncached(token).await?;
-        let Some(valid_until) = cache_until else {
+        let (mut sender, cache_until) = self.authenticate_uncached(token).await?;
+        sender.shadow_banned = self.store.is_shadow_banned(&sender.user_id).await?;
+        let remaining = self.remaining_account_validity(&sender.user_id).await?;
+        let Some(mut valid_until) = cache_until else {
             return Ok(sender);
         };
+        if let Some(left) = remaining {
+            valid_until = valid_until.min(now + left.min(CACHE_TTL));
+        }
         if self.cache.len() > 100_000 {
             self.cache.retain(|_, (_, until)| *until > now);
         }
@@ -292,6 +325,25 @@ impl Authenticator {
             self.cache.remove(token);
         }
         Ok(sender)
+    }
+
+    /// Identify the owner of a still-valid local token when requesting their own renewal mail.
+    /// The account deadline may have passed. Account locks and token expiry still apply.
+    pub async fn renewal_account(&self, token: &str) -> Result<ruma::OwnedUserId, AuthError> {
+        if self.mas.is_some() {
+            return Err(AuthError::UnknownToken { soft_logout: false });
+        }
+        let record = self
+            .store
+            .get_access_token(token)
+            .await?
+            .ok_or(AuthError::UnknownToken { soft_logout: false })?;
+        require_personal_session(&record)?;
+        let (sender, _) = self.authenticate_local_token(record).await?;
+        if sender.locked {
+            return Err(AuthError::Locked);
+        }
+        Ok(sender.user_id)
     }
 
     /// Validates a token against the store (or the authentication service); returns the sender
@@ -332,6 +384,7 @@ impl Authenticator {
                     admin_access: AdminAccess::from_admin_flag(id.admin || user.is_admin),
                     locked: user.is_locked,
                     suspended: user.is_suspended,
+                    shadow_banned: false,
                 },
                 Some(far),
             ));
@@ -339,6 +392,14 @@ impl Authenticator {
         let Some(t) = self.store.get_access_token(token).await? else {
             return Err(AuthError::UnknownToken { soft_logout: false });
         };
+        self.authenticate_local_token(t).await
+    }
+
+    async fn authenticate_local_token(
+        &self,
+        t: AccessToken,
+    ) -> Result<(Sender, Option<Instant>), AuthError> {
+        let far = Instant::now() + Duration::from_hours(24);
         if let TokenGrant::Oauth { client_id, scope } = &t.grant
             && has_oauth_admin_scope(scope)
         {
@@ -390,10 +451,12 @@ impl Authenticator {
                 device_id: t.device_id,
                 is_guest,
                 appservice_id: None,
-                token: token.to_owned(),
+                token: t.token,
                 admin_access: AdminAccess::for_ordinary_local_token(&t.grant, is_admin),
                 locked,
                 suspended,
+
+                shadow_banned: false,
             },
             Some(valid_until),
         ))
@@ -444,6 +507,7 @@ impl Authenticator {
             },
             locked: state.is_locked,
             suspended: state.is_suspended,
+            shadow_banned: false,
         })
     }
 
@@ -481,6 +545,26 @@ mod tests {
     use super::{
         AdminAccess, AuthError, Authenticator, OauthAdminAccessState, live_oauth_admin_session,
     };
+
+    #[test]
+    fn renewal_requires_a_personal_session() {
+        let mut record = AccessToken {
+            grant: TokenGrant::Classic,
+            token: String::new(),
+            user_id: user_id!("@owner:test").to_owned(),
+            device_id: None,
+            created_ts: 0,
+            expires_ts: None,
+            refresh_token: None,
+            puppets_user_id: None,
+        };
+        assert!(super::require_personal_session(&record).is_ok());
+        record.puppets_user_id = Some(user_id!("@other:test").to_owned());
+        assert!(matches!(
+            super::require_personal_session(&record),
+            Err(AuthError::UnknownToken { soft_logout: false })
+        ));
+    }
 
     #[test]
     fn scoped_session_rejection_uses_the_current_store_state() {

@@ -118,7 +118,7 @@ impl UiaSessions {
         check_stage: F,
     ) -> UiaOutcome
     where
-        F: AsyncFnOnce(AuthType, &AuthData, Option<&OwnedUserId>) -> StageResult,
+        F: AsyncFnOnce(AuthType, &AuthData, Option<&OwnedUserId>, (&str, Duration)) -> StageResult,
     {
         self.evict_expired();
 
@@ -184,6 +184,10 @@ impl UiaSessions {
             stage_type.clone(),
             auth,
             session.user_id.as_ref().or(user_id.as_ref()),
+            (
+                &session_id,
+                SESSION_TTL.saturating_sub(session.created.elapsed()),
+            ),
         )
         .await
         {

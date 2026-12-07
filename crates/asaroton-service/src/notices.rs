@@ -1,6 +1,7 @@
 //! Server notices: messages from the server to a user, delivered in a dedicated room the
 //! user cannot decline (Synapse-compatible `send_server_notice`).
 
+use asaroton_auth::Sender;
 use asaroton_store::NewUser;
 use ruma::{OwnedRoomId, OwnedUserId, RoomId, UserId, events::room::member::MembershipState};
 use serde_json::{Value, json};
@@ -25,6 +26,7 @@ impl Services {
         let user = self
             .server_notices_user()
             .ok_or_else(|| Error::forbidden("Server notices are not enabled."))?;
+        let _turn = self.txn_turn(&user, None, "ensure-notices-user").await;
         if self.store.get_user(&user).await?.is_none() {
             let name = self
                 .config
@@ -86,13 +88,40 @@ impl Services {
     /// Send a notice to `target`, creating or re-inviting to their notices room as needed.
     pub async fn send_server_notice(
         &self,
+        operator: &Sender,
         target: &UserId,
         event_type: &str,
+        state_key: Option<&str>,
         content: Value,
         txn_id: Option<&str>,
     ) -> Result<ruma::OwnedEventId> {
+        if self.config.server_notices.is_none() {
+            return Err(Error::invalid_param(
+                "Enable server notices before sending one.",
+            ));
+        }
+        if !self.is_local(target) {
+            return Err(Error::invalid_param(
+                "A server notice needs a local recipient.",
+            ));
+        }
+        let device = operator.device_id.as_deref();
+        let key = txn_id.map(|t| format!("admin-notice:{t}"));
+        let _request = if let Some(key) = key.as_deref() {
+            let turn = self.txn_turn(&operator.user_id, device, key).await;
+            if let Some(sent) = self
+                .store
+                .get_txn_event(&operator.user_id, device, key)
+                .await?
+            {
+                return Ok(sent);
+            }
+            Some(turn)
+        } else {
+            None
+        };
         let notices_user = self.ensure_notices_user().await?;
-        if !self.is_local(target) || self.store.get_user(target).await?.is_none() {
+        if self.store.get_user(target).await?.is_none() {
             return Err(Error::not_found("Unknown local user."));
         }
         // One notice at a time for a user: two that find no room for notices would each
@@ -143,20 +172,39 @@ impl Services {
                 room
             }
         };
-        let txn = txn_id.map_or_else(
-            || format!("notice-{}", asaroton_store::now_ts()),
-            |t| format!("notice-{target}-{t}"),
-        );
-        self.send_message(
-            &room_id,
-            &notices_user,
-            None,
-            &txn,
-            event_type,
-            content,
-            None,
-            None,
-        )
-        .await
+        let event = if let Some(state_key) = state_key {
+            self.send_state(
+                &room_id,
+                &notices_user,
+                event_type,
+                state_key,
+                content,
+                None,
+            )
+            .await?
+        } else {
+            // Different POSTs must remain independent even if their millisecond timestamps coincide.
+            let txn = match key.as_deref() {
+                Some(key) => json!(["admin-notice", operator.user_id, device, key]).to_string(),
+                None => format!("admin-notice-{:032x}", rand::random::<u128>()),
+            };
+            self.send_message(
+                &room_id,
+                &notices_user,
+                None,
+                &txn,
+                event_type,
+                content,
+                None,
+                None,
+            )
+            .await?
+        };
+        if let Some(key) = key.as_deref() {
+            self.store
+                .set_txn_event(&operator.user_id, device, key, &event, None)
+                .await?;
+        }
+        Ok(event)
     }
 }

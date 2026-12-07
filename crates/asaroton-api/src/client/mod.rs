@@ -2,6 +2,18 @@
 
 pub mod account;
 pub mod admin;
+mod admin_accounts;
+mod admin_announcements;
+mod admin_experimental;
+mod admin_federation;
+mod admin_maintenance;
+mod admin_media;
+mod admin_rates;
+mod admin_redaction;
+mod admin_registration;
+mod admin_room_reads;
+mod admin_rooms;
+mod admin_support;
 pub mod backup;
 pub mod dehydrated;
 pub mod delayed_events;
@@ -360,6 +372,18 @@ pub fn routes(router: Router<AppState>) -> Router<AppState> {
     let r = route::<c::room::aliases::v3::Request, _, _>(r, rooms::room_aliases);
     let r = route::<c::directory::get_room_visibility::v3::Request, _, _>(r, rooms::get_visibility);
     let r = route::<c::directory::set_room_visibility::v3::Request, _, _>(r, rooms::set_visibility);
+    let r = admin_accounts::routes(r);
+    let r = admin_registration::routes(r);
+    let r = admin_rates::routes(r);
+    let r = admin_rooms::routes(r);
+    let r = admin_room_reads::routes(r);
+    let r = admin_media::routes(r);
+    let r = admin_announcements::routes(r);
+    let r = admin_experimental::routes(r);
+    let r = admin_support::routes(r);
+    let r = admin_federation::routes(r);
+    let r = admin_maintenance::routes(r);
+    let r = admin_redaction::routes(r);
     // sync & misc
     let r = r
         .route(
@@ -379,16 +403,8 @@ pub fn routes(router: Router<AppState>) -> Router<AppState> {
             axum::routing::get(admin::server_version),
         )
         .route(
-            "/_synapse/admin/v2/users",
-            axum::routing::get(admin::list_users),
-        )
-        .route(
             "/_synapse/admin/v2/users/{user_id}",
             axum::routing::get(admin::get_user).put(admin::put_user),
-        )
-        .route(
-            "/_synapse/admin/v2/users/{user_id}/devices",
-            axum::routing::get(admin::list_devices),
         )
         .route(
             "/_synapse/admin/v1/users/{user_id}/admin",
@@ -412,7 +428,7 @@ pub fn routes(router: Router<AppState>) -> Router<AppState> {
         )
         .route(
             "/_synapse/admin/v1/rooms/{room_id}",
-            axum::routing::get(admin::get_room).delete(admin::delete_room),
+            axum::routing::get(admin::get_room).delete(admin_rooms::delete_room),
         )
         .route(
             "/_synapse/admin/v1/rooms/{room_id}/make_room_admin",
@@ -428,15 +444,15 @@ pub fn routes(router: Router<AppState>) -> Router<AppState> {
         )
         .route(
             "/_synapse/admin/v1/purge_history/{room_id}",
-            axum::routing::post(admin::purge_history),
+            axum::routing::post(admin_rooms::purge_history),
         )
         .route(
             "/_synapse/admin/v1/purge_history/{room_id}/{event_id}",
-            axum::routing::post(admin::purge_history_at),
+            axum::routing::post(admin_rooms::purge_history_at),
         )
         .route(
             "/_synapse/admin/v1/purge_history_status/{purge_id}",
-            axum::routing::get(admin::purge_status),
+            axum::routing::get(admin_rooms::purge_status),
         )
         .route(
             "/_synapse/admin/v1/join/{room}",
@@ -575,6 +591,10 @@ pub fn routes(router: Router<AppState>) -> Router<AppState> {
             axum::routing::post(mas::unset_displayname),
         )
         .route(
+            "/_synapse/admin/v1/users/{user_id}/_allow_cross_signing_replacement_without_uia",
+            axum::routing::post(mas::allow_cross_signing_replacement),
+        )
+        .route(
             "/_synapse/mas/allow_cross_signing_reset",
             axum::routing::post(mas::allow_cross_signing_reset),
         )
@@ -693,7 +713,11 @@ pub fn routes(router: Router<AppState>) -> Router<AppState> {
     let r = route::<c::push::set_pushrule_enabled::v3::Request, _, _>(r, push::set_enabled);
     let r = route::<c::push::get_pushrule_actions::v3::Request, _, _>(r, push::get_actions);
     let r = route::<c::push::set_pushrule_actions::v3::Request, _, _>(r, push::set_actions);
-    let r = route::<c::push::get_pushers::v3::Request, _, _>(r, push::get_pushers);
+    let r = crate::router::route_raw::<c::push::get_pushers::v3::Request, _, _>(
+        r,
+        &[],
+        push::get_pushers,
+    );
     route::<c::push::set_pusher::v3::Request, _, _>(r, push::set_pusher)
 }
 

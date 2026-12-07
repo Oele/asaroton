@@ -170,19 +170,27 @@ pub async fn set_actions(
 pub async fn get_pushers(
     services: AppState,
     req: Ruma<get_pushers::v3::Request>,
-) -> Result<get_pushers::v3::Response> {
-    let pushers = services.pushers(&req.sender()?.user_id).await?;
+) -> Result<axum::response::Response> {
+    use axum::response::IntoResponse;
+    let user = &req.sender()?.user_id;
+    let experimental = services.store.push_feature_enabled(user).await?;
+    let pushers = services.pushers(user).await?;
     let mut out = Vec::new();
     for p in pushers {
-        let v = serde_json::json!({
+        let mut v = serde_json::json!({
             "app_id": p.app_id, "pushkey": p.pushkey, "kind": p.kind, "app_display_name": p.app_display_name,
-            "device_display_name": p.device_display_name, "profile_tag": p.profile_tag, "lang": p.lang, "data": p.data,
+            "device_display_name": p.device_display_name, "lang": p.lang, "data": p.data,
         });
-        if let Ok(pusher) = serde_json::from_value::<ruma::api::client::push::Pusher>(v) {
-            out.push(pusher);
+        if let Some(tag) = p.profile_tag {
+            v["profile_tag"] = tag.into();
         }
+        if experimental {
+            v["org.matrix.msc3881.enabled"] = p.enabled.into();
+            v["org.matrix.msc3881.device_id"] = p.device_id.into();
+        }
+        out.push(v);
     }
-    Ok(get_pushers::v3::Response::new(out))
+    Ok(axum::Json(serde_json::json!({"pushers":out})).into_response())
 }
 
 pub async fn set_pusher(
@@ -195,8 +203,23 @@ pub async fn set_pusher(
             let v: Value =
                 serde_json::to_value(&post.pusher).map_err(|e| Error::bad_json(e.to_string()))?;
             let get = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_owned);
+            let enabled = if services.store.push_feature_enabled(user_id).await? {
+                req.json()?
+                    .and_then(|v| v.get("org.matrix.msc3881.enabled").cloned())
+                    .map(|v| {
+                        v.as_bool().ok_or_else(|| {
+                            Error::invalid_param("Pusher enabled must be a boolean.")
+                        })
+                    })
+                    .transpose()?
+                    .unwrap_or(true)
+            } else {
+                true
+            };
             services
                 .set_pusher(Pusher {
+                    enabled,
+                    device_id: req.sender()?.device_id.as_ref().map(ToString::to_string),
                     user_id: user_id.clone(),
                     app_id: get("app_id").unwrap_or_default(),
                     pushkey: get("pushkey").unwrap_or_default(),

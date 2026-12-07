@@ -192,6 +192,50 @@ async fn insert_user(conn: &mut PgConnection, user: NewUser) -> Result<User> {
 
 #[async_trait]
 impl UserStore for PostgresStore {
+    async fn account_rates(&self) -> Result<Vec<(String, i64, i64)>> {
+        Ok(sqlx::query_as(
+            "SELECT user_id,messages_per_second,burst_count FROM admin_account_rates",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    async fn set_account_rate(&self, user: &UserId, rate: Option<(u32, u32)>) -> Result<()> {
+        if let Some((rate, burst)) = rate {
+            sqlx::query("INSERT INTO admin_account_rates(user_id,messages_per_second,burst_count) VALUES($1,$2,$3) ON CONFLICT(user_id) DO UPDATE SET messages_per_second=excluded.messages_per_second,burst_count=excluded.burst_count")
+                .bind(user.as_str()).bind(i64::from(rate)).bind(i64::from(burst)).execute(&self.pool).await?;
+        } else {
+            sqlx::query("DELETE FROM admin_account_rates WHERE user_id=$1")
+                .bind(user.as_str())
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn create_typed_user(&self, user: NewUser, kind: crate::AccountKind) -> Result<User> {
+        let mut tx = self.pool.begin().await?;
+        let user = insert_user(&mut tx, user).await?;
+        sqlx::query("INSERT INTO admin_account_types (user_id,kind) VALUES ($1,$2)")
+            .bind(user.user_id.as_str())
+            .bind(kind.as_str())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(user)
+    }
+
+    async fn set_user_type(&self, user: &UserId, kind: Option<crate::AccountKind>) -> Result<()> {
+        if let Some(kind) = kind {
+            sqlx::query("INSERT INTO admin_account_types (user_id,kind) VALUES ($1,$2) ON CONFLICT(user_id) DO UPDATE SET kind=excluded.kind").bind(user.as_str()).bind(kind.as_str()).execute(&self.pool).await?;
+        } else {
+            sqlx::query("DELETE FROM admin_account_types WHERE user_id=$1")
+                .bind(user.as_str())
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
+    }
     async fn create_user(&self, user: NewUser) -> Result<User> {
         let mut conn = self.pool.acquire().await?;
         insert_user(&mut conn, user).await
@@ -243,7 +287,21 @@ impl UserStore for PostgresStore {
         }
 
         let mut tx = self.begin().await?;
-        if let Some(digest) = invitation {
+        let mut managed = None;
+        let mut legacy = None;
+        if let Some(evidence) = invitation {
+            let (digest, claim) = evidence
+                .split_once(':')
+                .map_or((evidence, None), |(digest, claim)| (digest, Some(claim)));
+            if crate::admin_registration::pg::locked(&mut tx, digest).await? {
+                managed = Some((digest, claim));
+            } else if claim.is_some() {
+                return Ok(None);
+            } else {
+                legacy = Some(digest);
+            }
+        }
+        if let Some(digest) = legacy {
             let valid = sqlx::query_scalar::<_, bool>(
                 "WITH invitation AS MATERIALIZED (
                     SELECT expires_ts FROM registration_invitations WHERE digest = $1 FOR UPDATE
@@ -275,7 +333,7 @@ impl UserStore for PostgresStore {
         }
         // Account creation can also wait on another transaction. Check the database clock
         // after those writes, rolling back the account and acceptance if the invitation expired.
-        if let Some(digest) = invitation {
+        if let Some(digest) = legacy {
             let consumed = sqlx::query(
                 "DELETE FROM registration_invitations WHERE digest = $1
                  AND expires_ts > EXTRACT(EPOCH FROM clock_timestamp()) * 1000",
@@ -287,6 +345,12 @@ impl UserStore for PostgresStore {
                 tx.rollback().await?;
                 return Ok(None);
             }
+        }
+        if let Some((digest, claim)) = managed
+            && !crate::admin_registration::pg::spend(&mut tx, digest, claim).await?
+        {
+            tx.rollback().await?;
+            return Ok(None);
         }
         tx.commit().await?;
         Ok(Some(user))
@@ -300,6 +364,67 @@ impl UserStore for PostgresStore {
         .fetch_optional(&self.pool)
         .await?;
         row.map(User::try_from).transpose()
+    }
+
+    async fn is_shadow_banned(&self, user: &UserId) -> Result<bool> {
+        Ok(
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM admin_shadow_bans WHERE user_id=$1)")
+                .bind(user.as_str())
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+    async fn set_shadow_ban(&self, user: &UserId, enabled: bool) -> Result<()> {
+        let sql = if enabled {
+            "INSERT INTO admin_shadow_bans (user_id) VALUES ($1) ON CONFLICT DO NOTHING"
+        } else {
+            "DELETE FROM admin_shadow_bans WHERE user_id=$1"
+        };
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(user.as_str())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+    async fn registered_terms(&self, user: &UserId) -> Result<Option<(String, crate::Ts)>> {
+        Ok(sqlx::query_as(
+            "SELECT version, accepted_ts FROM registration_terms_acceptances WHERE user_id = $1",
+        )
+        .bind(user.as_str())
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+    async fn account_deadline(&self, user: &UserId) -> Result<Option<crate::Ts>> {
+        Ok(
+            sqlx::query_scalar("SELECT deadline FROM admin_account_validity WHERE user_id=$1")
+                .bind(user.as_str())
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+    async fn admin_membership_count(
+        &self,
+        user: &UserId,
+        since: crate::Ts,
+        invites: bool,
+    ) -> Result<i64> {
+        let sql = if invites {
+            "SELECT COUNT(*) FROM events WHERE event_type='m.room.member' AND sender=$1 AND received_ts>=$2 AND NOT rejected AND NOT soft_failed AND (COALESCE(original_json,json)::json -> 'content' ->> 'membership')='invite'"
+        } else {
+            "SELECT COUNT(DISTINCT room_id) FROM events WHERE event_type='m.room.member' AND state_key=$1 AND received_ts>=$2 AND NOT rejected AND NOT soft_failed AND (COALESCE(original_json,json)::json -> 'content' ->> 'membership')='join'"
+        };
+        Ok(sqlx::query_scalar(sql)
+            .bind(user.as_str())
+            .bind(since)
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
+    async fn admin_users(
+        &self,
+        query: &crate::AdminUserQuery,
+    ) -> Result<(Vec<crate::AdminUser>, i64)> {
+        crate::admin_users::postgres(&self.pool, query).await
     }
 
     async fn list_users(&self, q: &UserListQuery) -> Result<(Vec<User>, i64)> {

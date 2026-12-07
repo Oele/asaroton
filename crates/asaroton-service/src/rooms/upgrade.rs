@@ -47,7 +47,7 @@ impl Services {
             )
             .state_key("")
             .content(&json!({
-                "body": "This room has been replaced",
+                "body": "Continue the conversation in the new room.",
                 "replacement_room": "!pending",
             }))?,
         )?;
@@ -149,7 +149,7 @@ impl Services {
             )
             .state_key("")
             .content(&json!({
-                "body": "This room has been replaced",
+                "body": "Continue the conversation in the new room.",
                 "replacement_room": new_room,
             }))?,
         )?;
@@ -322,6 +322,6 @@ impl Services {
 impl Error {
     /// Convenience for handlers: the error for an unknown room.
     pub fn room_not_found() -> Self {
-        Self::not_found("Room not found.")
+        Self::not_found("This room is not known to this server.")
     }
 }

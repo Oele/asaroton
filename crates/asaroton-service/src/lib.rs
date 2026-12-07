@@ -8,9 +8,13 @@
 
 pub mod account;
 pub mod admin;
+pub mod admin_tasks;
+pub mod announcements;
 pub mod appservice;
+pub mod background;
 pub mod closing;
 pub mod config;
+pub mod cross_signing_reset;
 pub mod dehydrated;
 pub mod delayed_events;
 pub mod directory;
@@ -28,6 +32,7 @@ pub mod openid;
 pub mod presence;
 pub mod profile;
 pub mod push;
+pub mod renewal;
 pub mod rooms;
 pub mod rtc;
 pub mod signing;
@@ -71,12 +76,15 @@ pub fn glob_match(pattern: &str, value: &str) -> bool {
 
 /// Everything the server's handlers need, behind one `Arc`.
 pub struct Services {
+    account_rates: tokio::sync::RwLock<std::collections::BTreeMap<String, (u32, u32)>>,
     pub config: Arc<Config>,
     pub store: DynStore,
     pub signing_key: Arc<SigningKey>,
     pub auth: Authenticator,
     pub uia: UiaSessions,
     pub notifier: Notifier,
+    pub background_wake: tokio::sync::Notify,
+    pub renewal_wake: tokio::sync::Notify,
     /// What a stop of the server asks of the requests under way.
     pub closing: closing::Closing,
     pub typing: typing::TypingState,
@@ -89,7 +97,7 @@ pub struct Services {
     pub oauth_metadata: std::sync::OnceLock<serde_json::Value>,
     /// Users the authentication service allowed to replace their cross-signing keys without
     /// further interactive auth, and when.
-    pub cross_signing_reset_allowed: dashmap::DashMap<ruma::OwnedUserId, std::time::Instant>,
+    pub(crate) cross_signing_reset_allowed: cross_signing_reset::ResetApprovals,
     /// Failed password checks per account: what is left of the allowance, and when it was last
     /// counted (`account::check_password`).
     pub password_failures: dashmap::DashMap<ruma::OwnedUserId, (f64, std::time::Instant)>,
@@ -133,6 +141,8 @@ pub struct Services {
     pub(crate) rooms_in_the_making: rooms::making::RoomsInTheMaking,
     /// Transaction IDs that requests are answering right now (see [`txn`]).
     pub(crate) txn_turns: txn::Turns,
+    pub(crate) announcements:
+        std::sync::OnceLock<std::collections::BTreeMap<String, ruma::OwnedRoomId>>,
     /// What a room directory search matches on, kept up to date (see [`directory`]).
     pub(crate) directory_text: directory::DirectoryText,
     /// The erased accounts (see [`erasure`]).
@@ -175,11 +185,20 @@ impl Services {
                     .collect(),
             )
             .with_mas(mas.clone());
+        let mut account_rates = std::collections::BTreeMap::new();
+        for (user, rate, burst) in store.account_rates().await? {
+            let rate = u32::try_from(rate)
+                .map_err(|_| Error::internal("Stored message rate is out of range."))?;
+            let burst = u32::try_from(burst)
+                .map_err(|_| Error::internal("Stored message burst is out of range."))?;
+            account_rates.insert(user, (rate, burst));
+        }
         Ok(Arc::new(Self {
+            account_rates: tokio::sync::RwLock::new(account_rates),
             auth,
             mas,
             oauth_metadata: std::sync::OnceLock::new(),
-            cross_signing_reset_allowed: dashmap::DashMap::new(),
+            cross_signing_reset_allowed: cross_signing_reset::ResetApprovals::default(),
             password_failures: dashmap::DashMap::new(),
             remote_media_fetches: dashmap::DashMap::new(),
             remote_media_permits: tokio::sync::Semaphore::new(media::REMOTE_FETCHES_AT_ONCE),
@@ -188,6 +207,8 @@ impl Services {
             appservices,
             uia: UiaSessions::default(),
             notifier: Notifier::new(),
+            background_wake: tokio::sync::Notify::new(),
+            renewal_wake: tokio::sync::Notify::new(),
             closing: closing::Closing::new(),
             typing: typing::TypingState::default(),
             presence: presence::PresenceMap::default(),
@@ -209,6 +230,7 @@ impl Services {
             room_locks: dashmap::DashMap::new(),
             rooms_in_the_making: rooms::making::RoomsInTheMaking::default(),
             txn_turns: txn::Turns::default(),
+            announcements: std::sync::OnceLock::new(),
             directory_text: directory::DirectoryText::default(),
             erased: erasure::ErasedCache::default(),
         }))

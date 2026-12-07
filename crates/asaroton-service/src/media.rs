@@ -427,6 +427,28 @@ impl Services {
         }
     }
 
+    /// Remove an original and its recorded thumbnails. A retry tolerates already removed
+    /// files while retaining the database record until file cleanup has succeeded.
+    pub async fn delete_managed_media(&self, server: &ServerName, id: &str) -> Result<bool> {
+        if self.store.get_media(server, id).await?.is_none() {
+            return Ok(false);
+        }
+        let thumbs = self.store.thumbnails(server, id).await?;
+        let mut paths: Vec<_> = thumbs
+            .iter()
+            .map(|t| self.thumbnail_path(server, id, t))
+            .collect();
+        paths.push(self.media_path(server, id));
+        for path in paths {
+            match tokio::fs::remove_file(path).await {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(Error::internal(format!("Cannot remove stored media: {e}"))),
+            }
+        }
+        Ok(self.store.delete_media_record(server, id).await?)
+    }
+
     /// The record of media the frozen unauthenticated endpoints may serve (see
     /// [`stored_before_freeze`]). Anything else is not found, whether it exists or not.
     async fn media_stored_before(
@@ -452,6 +474,9 @@ impl Services {
             .await
             .map_err(|_| Error::not_found("Media not found."))?
             .len();
+        self.store
+            .mark_media_accessed(info.server_name.as_str(), &info.media_id, now_ts())
+            .await?;
         Ok(ServedMedia {
             body: MediaBody::File { file, len },
             content_type: info
@@ -482,6 +507,9 @@ impl Services {
         let bytes = tokio::fs::read(self.media_path(&info.server_name, &info.media_id))
             .await
             .map_err(|_| Error::not_found("Media not found."))?;
+        self.store
+            .mark_media_accessed(info.server_name.as_str(), &info.media_id, now_ts())
+            .await?;
         Ok(MediaFile {
             bytes,
             content_type: info
@@ -609,6 +637,9 @@ impl Services {
             .find(|t| t.width == width && t.height == height && t.method == method)
             && let Ok(bytes) = tokio::fs::read(self.thumbnail_path(server_name, media_id, t)).await
         {
+            self.store
+                .mark_media_accessed(server_name.as_str(), media_id, now_ts())
+                .await?;
             return Ok(MediaFile {
                 bytes,
                 content_type: t.content_type.clone(),

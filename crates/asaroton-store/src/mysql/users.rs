@@ -11,6 +11,47 @@ use crate::{
 
 #[async_trait]
 impl UserStore for MySqlStore {
+    async fn account_rates(&self) -> Result<Vec<(String, i64, i64)>> {
+        Ok(sqlx::query_as(
+            "SELECT user_id,messages_per_second,burst_count FROM admin_account_rates",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    async fn set_account_rate(&self, user: &UserId, rate: Option<(u32, u32)>) -> Result<()> {
+        if let Some((rate, burst)) = rate {
+            sqlx::query("INSERT INTO admin_account_rates(user_id,messages_per_second,burst_count) VALUES(?,?,?) AS incoming ON DUPLICATE KEY UPDATE messages_per_second=incoming.messages_per_second,burst_count=incoming.burst_count")
+                .bind(user.as_str()).bind(i64::from(rate)).bind(i64::from(burst)).execute(&self.pool).await?;
+        } else {
+            sqlx::query("DELETE FROM admin_account_rates WHERE user_id=?")
+                .bind(user.as_str())
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn create_typed_user(&self, user: NewUser, kind: crate::AccountKind) -> Result<User> {
+        let mut tx = self.pool.begin().await?;
+        let (pk, user) = super::accounts::insert_user_with_pk(&mut tx, user).await?;
+        sqlx::query("INSERT INTO admin_account_types (user_pk,kind) VALUES (?,?)")
+            .bind(pk)
+            .bind(kind.as_str())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(user)
+    }
+
+    async fn set_user_type(&self, user: &UserId, kind: Option<crate::AccountKind>) -> Result<()> {
+        if let Some(kind) = kind {
+            sqlx::query("INSERT INTO admin_account_types (user_pk,kind) SELECT id,? FROM users WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=? ON DUPLICATE KEY UPDATE kind=?").bind(kind.as_str()).bind(user.as_str()).bind(user.as_str()).bind(kind.as_str()).execute(&self.pool).await?;
+        } else {
+            sqlx::query("DELETE FROM admin_account_types WHERE user_pk=(SELECT id FROM users WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=?)").bind(user.as_str()).bind(user.as_str()).execute(&self.pool).await?;
+        }
+        Ok(())
+    }
     async fn create_user(&self, user: NewUser) -> Result<User> {
         Self::create_user(self, user).await
     }
@@ -127,6 +168,58 @@ impl UserStore for MySqlStore {
 
     async fn set_suspended(&self, user_id: &UserId, suspended: bool) -> Result<()> {
         Self::set_suspended(self, user_id, suspended).await
+    }
+
+    async fn is_shadow_banned(&self, user: &UserId) -> Result<bool> {
+        Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM admin_shadow_bans WHERE user_pk=(SELECT id FROM users WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=?))").bind(user.as_str()).bind(user.as_str()).fetch_one(&self.pool).await?)
+    }
+    async fn set_shadow_ban(&self, user: &UserId, enabled: bool) -> Result<()> {
+        let sql = if enabled {
+            "INSERT INTO admin_shadow_bans (user_pk) SELECT id FROM users WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=? ON DUPLICATE KEY UPDATE user_pk=admin_shadow_bans.user_pk"
+        } else {
+            "DELETE FROM admin_shadow_bans WHERE user_pk=(SELECT id FROM users WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=?)"
+        };
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(user.as_str())
+            .bind(user.as_str())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+    async fn registered_terms(&self, user: &UserId) -> Result<Option<(String, crate::Ts)>> {
+        Ok(sqlx::query_as("SELECT a.version, a.accepted_ts FROM registration_terms_acceptances a
+             JOIN users u ON u.id = a.user_pk WHERE u.user_hash = UNHEX(SHA2(?, 256)) AND u.user_id = ?")
+            .bind(user.as_str())
+            .bind(user.as_str())
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+    async fn account_deadline(&self, user: &UserId) -> Result<Option<crate::Ts>> {
+        Ok(sqlx::query_scalar("SELECT deadline FROM admin_account_validity WHERE user_pk=(SELECT id FROM users WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=?)").bind(user.as_str()).bind(user.as_str()).fetch_optional(&self.pool).await?)
+    }
+    async fn admin_membership_count(
+        &self,
+        user: &UserId,
+        since: crate::Ts,
+        invites: bool,
+    ) -> Result<i64> {
+        let sql = if invites {
+            "SELECT COUNT(*) FROM events WHERE event_type='m.room.member' AND sender=? AND received_ts>=? AND NOT rejected AND NOT soft_failed AND JSON_UNQUOTE(JSON_EXTRACT(COALESCE(original_json,json),'$.content.membership'))='invite'"
+        } else {
+            "SELECT COUNT(DISTINCT room_pk) FROM events WHERE event_type='m.room.member' AND state_key=? AND received_ts>=? AND NOT rejected AND NOT soft_failed AND JSON_UNQUOTE(JSON_EXTRACT(COALESCE(original_json,json),'$.content.membership'))='join'"
+        };
+        Ok(sqlx::query_scalar(sql)
+            .bind(user.as_str())
+            .bind(since)
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
+    async fn admin_users(
+        &self,
+        query: &crate::AdminUserQuery,
+    ) -> Result<(Vec<crate::AdminUser>, i64)> {
+        crate::admin_users::mysql(&self.pool, query).await
     }
 
     async fn list_users(&self, query: &UserListQuery) -> Result<(Vec<User>, i64)> {

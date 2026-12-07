@@ -53,8 +53,8 @@ impl DelayedEventStore for PostgresStore {
         sqlx::query(
             "INSERT INTO delayed_events (delay_id, user_id, device_id, room_id, event_type, state_key,
                 content, delay_ms, running_since, txn_id, created_ts, sticky_marker,
-                sticky_duration_ms)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+                sticky_duration_ms, finalised_ts, finalised_event_id, finalised_error)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
         )
         .bind(&ev.delay_id)
         .bind(ev.user_id.as_str())
@@ -69,6 +69,9 @@ impl DelayedEventStore for PostgresStore {
         .bind(now_ts())
         .bind(ev.sticky.map(|s| s.marker.key()))
         .bind(ev.sticky.map(|s| s.duration_ms))
+        .bind(ev.finalised.as_ref().map(|f| f.ts))
+        .bind(ev.finalised.as_ref().and_then(|f| f.event_id.as_deref()))
+        .bind(ev.finalised.as_ref().and_then(|f| f.error.as_ref()).map(sqlx::types::Json))
         .execute(&self.pool)
         .await?;
         Ok(())

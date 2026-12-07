@@ -11,23 +11,24 @@ mod outbox;
 // The caller holds the event stream and the room row until commit. This set
 // stays fixed across statements without a connection-scoped temporary table.
 const SELECTED: &str = "e.room_pk=? AND (? IS NULL OR
-    (e.stream_ordering < ? AND e.state_key IS NULL AND NOT EXISTS (
+    (e.stream_ordering < ? AND (? IS NULL OR SUBSTRING(e.sender, LOCATE(':', e.sender)+1) <> CAST(? AS BINARY)) AND e.state_key IS NULL AND NOT EXISTS (
         SELECT 1 FROM forward_extremities f WHERE f.room_pk=e.room_pk AND f.event_pk=e.id)))";
 
 impl MySqlStore {
     pub async fn purge_room(&self, room: &RoomId) -> Result<()> {
-        self.purge_room_events(room, None).await?;
+        self.purge_room_events(room, None, None).await?;
         Ok(())
     }
 
     pub async fn purge_history(&self, room: &RoomId, before: StreamOrdering) -> Result<u64> {
-        self.purge_room_events(room, Some(before)).await
+        self.purge_room_events(room, Some(before), None).await
     }
 
-    async fn purge_room_events(
+    pub(super) async fn purge_room_events(
         &self,
         room: &RoomId,
         before: Option<StreamOrdering>,
+        preserve_server: Option<&str>,
     ) -> Result<u64> {
         let mut tx = self.pool.begin().await?;
         let identity = room.as_str().as_bytes();
@@ -46,6 +47,8 @@ impl MySqlStore {
             .bind(pk)
             .bind(before)
             .bind(before)
+            .bind(preserve_server)
+            .bind(preserve_server)
             .fetch_one(&mut *tx)
             .await?;
             if !exists {
@@ -57,7 +60,7 @@ impl MySqlStore {
         }
         streams::lock(&mut tx, SyncStream::Receipts).await?;
         streams::lock(&mut tx, SyncStream::ThreadSubscriptions).await?;
-        outbox::prune(&mut tx, room, pk, before).await?;
+        outbox::prune(&mut tx, room, pk, before, preserve_server).await?;
         for statement in [
             "DELETE a FROM events_awaiting_auth a
              JOIN events e ON a.event_hash=e.event_hash AND a.event_id=e.event_id
@@ -69,6 +72,8 @@ impl MySqlStore {
                 .bind(pk)
                 .bind(before)
                 .bind(before)
+                .bind(preserve_server)
+                .bind(preserve_server)
                 .execute(&mut *tx)
                 .await?;
         }
@@ -93,6 +98,8 @@ impl MySqlStore {
                     .bind(pk)
                     .bind(before)
                     .bind(before)
+                    .bind(preserve_server)
+                    .bind(preserve_server)
                     .execute(&mut *tx)
                     .await?;
             }
@@ -105,6 +112,8 @@ impl MySqlStore {
         .bind(pk)
         .bind(before)
         .bind(before)
+        .bind(preserve_server)
+        .bind(preserve_server)
         .execute(&mut *tx)
         .await?
         .rows_affected();

@@ -42,9 +42,10 @@ give the tested revisions, the pass and skip counts, and the reasons for the pro
   built in, and with the media server built in too if you like
   ([musivum](https://github.com/Oele/musivum), a port of LiveKit's SFU to Rust): one process for
   chat and calls. A separate LiveKit server works as well.
-- **For the operator:** a subset of Synapse's admin API, rate limiting, message retention, an
-  [importer for an existing Synapse PostgreSQL database](docs/deployment.md#migrating-from-synapse),
-  a container image.
+- Operators can manage accounts, devices, rooms, registration tokens, reports, media and
+  federation in Ketesa. The [administration API](docs/admin-api.md) also exposes maintenance
+  and support workflows. Asaroton includes rate limiting, message retention and a
+  [Synapse database importer](docs/deployment.md#migrating-from-synapse).
 
 What is implemented, what is not and where it deviates on purpose is in
 [docs/spec-coverage.md](docs/spec-coverage.md).

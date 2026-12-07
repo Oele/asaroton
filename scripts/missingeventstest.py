@@ -4,7 +4,7 @@
 The spec defines the walk as breadth-first from `latest_events`, stopping at `limit`. asaroton
 used to keep the *oldest* `limit` events within reach, so with a fork in range the direct prev
 events of the event the caller is trying to accept were the first to be cut, and the caller
-refused that event ("isn't divulging details about prev_events").
+refused the event because some of its predecessors were missing.
 
 Here Bob, a member on a mock server, writes a side branch of twelve messages from his join on,
 while Alice, the local user, writes three on the main line; Alice's next message merges both.

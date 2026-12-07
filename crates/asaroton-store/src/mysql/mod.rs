@@ -30,6 +30,45 @@ mod external_identities;
 mod federation;
 mod key_backup;
 mod media;
+crate::event_resign::resign_store!(
+    MySqlStore,
+    MySql,
+    pool,
+    pool,
+    MYSQL_CANDIDATES,
+    "CONVERT(key_id USING utf8mb4)",
+    " FOR UPDATE"
+);
+crate::background::background_store!(
+    MySqlStore,
+    MySql,
+    pool,
+    pool,
+    mysql_directory_sql,
+    analyze_mysql,
+    4_i64,
+    MYSQL_LOCK_CURRENT,
+    MYSQL_CHECK_EVENT,
+    " FOR UPDATE"
+);
+crate::support::support_store!(MySqlStore, MySql, pool, pool);
+crate::experimental::experimental_store!(
+    MySqlStore,
+    MySql,
+    pool,
+    pool,
+    " AS new ON DUPLICATE KEY UPDATE msc3881=new.msc3881"
+);
+crate::admin_media::impl_admin_media!(
+    MySqlStore,
+    MySql,
+    pool,
+    pool,
+    "CONVERT(server_name USING utf8mb4)",
+    "CONVERT(media_id USING utf8mb4)",
+    "SIGNED",
+    "BINARY user_id="
+);
 mod memberships;
 mod migrations;
 mod oauth;
@@ -67,7 +106,7 @@ pub use migrations::MIGRATOR;
 /// Connection pool for the MySQL pilot store.
 #[derive(Clone, Debug)]
 pub struct MySqlStore {
-    pool: MySqlPool,
+    pub(super) pool: MySqlPool,
     search_plaintext: Arc<AtomicBool>,
 }
 

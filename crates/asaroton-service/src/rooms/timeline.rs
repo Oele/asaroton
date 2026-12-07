@@ -43,6 +43,26 @@ pub struct TimelinePage {
 }
 
 impl Services {
+    pub(crate) fn unpublished_event_id() -> Result<OwnedEventId> {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let opaque = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+        OwnedEventId::try_from(format!("${opaque}"))
+            .map_err(|e| Error::internal(format!("Generated an invalid event identifier: {e}")))
+    }
+
+    async fn acknowledge_without_delivery(
+        &self,
+        user: &UserId,
+        device: Option<&DeviceId>,
+        txn: &str,
+    ) -> Result<OwnedEventId> {
+        let id = Self::unpublished_event_id()?;
+        self.store
+            .set_txn_event(user, device, txn, &id, None)
+            .await?;
+        Ok(id)
+    }
+
     /// Send a message-like event, de-duplicated by transaction ID.
     #[allow(clippy::too_many_arguments)]
     pub async fn send_message(
@@ -69,6 +89,11 @@ impl Services {
             return Ok(existing);
         }
         self.require_joined(room_id, sender).await?;
+        if self.store.is_shadow_banned(sender).await? {
+            return self
+                .acknowledge_without_delivery(sender, device_id, &txn_key)
+                .await;
+        }
         // A redaction sent through the generic endpoint (v1.18) is a redaction.
         if event_type == "m.room.redaction" {
             let target = content
@@ -114,6 +139,9 @@ impl Services {
         }
         // Membership changes via /state go through the membership logic so profile fields
         // and invite handling stay consistent.
+        if self.store.is_shadow_banned(sender).await? {
+            return Self::unpublished_event_id();
+        }
         if event_type == "m.room.member" {
             let target = ruma::OwnedUserId::try_from(state_key)
                 .map_err(|e| Error::invalid_param(e.to_string()))?;
@@ -124,10 +152,13 @@ impl Services {
             let reason = content.get("reason").and_then(|r| r.as_str());
             let ev = match (membership, target == sender) {
                 ("join", true) => self.join_local_room(room_id, sender, reason).await?,
-                ("leave", true) => self
-                    .leave_room(room_id, sender, reason)
-                    .await?
-                    .ok_or_else(|| Error::forbidden("Not in room."))?,
+                ("leave", true) => {
+                    self.leave_room(room_id, sender, reason)
+                        .await?
+                        .ok_or_else(|| {
+                            Error::forbidden("The requesting account has not joined this room.")
+                        })?
+                }
                 ("invite", false) => {
                     self.invite_user(room_id, sender, &target, reason, false)
                         .await?
@@ -209,6 +240,11 @@ impl Services {
         }
         self.require_joined(room_id, sender).await?;
         let ctx = self.room_context(room_id).await?;
+        if self.store.is_shadow_banned(sender).await? {
+            return self
+                .acknowledge_without_delivery(sender, device_id, &txn_key)
+                .await;
+        }
         let target_ev = self.store.get_event(target).await?;
         let own = target_ev.as_ref().is_some_and(|t| t.pdu.sender() == sender);
         if !own && !power::can(&ctx.state, sender, "redact", &ctx.rules) {
@@ -246,7 +282,7 @@ impl Services {
             return Ok(());
         }
         if !self.store.room_exists(room_id).await? {
-            return Err(Error::not_found("Room not found."));
+            return Err(Error::not_found("This room is unavailable."));
         }
         Err(Error::forbidden("You are not joined to this room."))
     }
@@ -436,7 +472,7 @@ impl Services {
             .get_event(event_id)
             .await?
             .filter(|e| e.pdu.room_id() == room_id && !e.outlier && !e.soft_failed)
-            .ok_or_else(|| Error::not_found("Event not found."))?;
+            .ok_or_else(|| Error::not_found("This event is unavailable."))?;
         let half = limit.max(1).div_ceil(2);
         let before = self
             .store
@@ -481,7 +517,7 @@ impl Services {
             .await?
             // A soft-failed event is not for clients (see `RoomStore::room_events_in_range`).
             .filter(|e| e.pdu.room_id() == room_id && !e.pdu.rejected() && !e.soft_failed)
-            .ok_or_else(|| Error::not_found("Event not found."))
+            .ok_or_else(|| Error::not_found("This event is unavailable."))
     }
 
     /// Current state of a room as stored events (visibility checked).

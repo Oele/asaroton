@@ -79,7 +79,7 @@ impl Services {
                     return Err(Error::matrix(
                         ruma::api::error::ErrorKind::RoomInUse,
                         http::StatusCode::BAD_REQUEST,
-                        "Room alias already taken.",
+                        "Another room already uses that alias.",
                     ));
                 }
                 Some(alias)
@@ -272,7 +272,7 @@ impl Services {
                         asaroton_store::Error::AlreadyExists(_) => Error::matrix(
                             ruma::api::error::ErrorKind::RoomInUse,
                             http::StatusCode::BAD_REQUEST,
-                            "Room alias already taken.",
+                            "Another room already uses that alias.",
                         ),
                         other => other.into(),
                     })?;

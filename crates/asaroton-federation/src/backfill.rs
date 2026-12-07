@@ -46,11 +46,9 @@ impl Federation {
             wanted.remove(stored.pdu.event_id());
             wanted.extend(stored.pdu.prev_events().iter().cloned());
         }
-        let room = services
-            .store
-            .get_room(room_id)
-            .await?
-            .ok_or_else(|| crate::Error::Protocol("unknown room".into()))?;
+        let room = services.store.get_room(room_id).await?.ok_or_else(|| {
+            crate::Error::Protocol("This room is not known to this server.".into())
+        })?;
         let rules = asaroton_core::room_version::rules(&room.room_version)?;
         let limit = limit.clamp(1, 100);
         for server in servers {

@@ -1,0 +1,3 @@
+CREATE TABLE IF NOT EXISTS admin_shadow_bans (
+    user_pk BIGINT PRIMARY KEY, FOREIGN KEY (user_pk) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB;

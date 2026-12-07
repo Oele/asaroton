@@ -8,17 +8,19 @@ use crate::{Error, ExternalIdentityStore, Result};
 
 #[async_trait]
 impl ExternalIdentityStore for SqliteStore {
-    async fn lookup_external_identity(
+    async fn external_identity_owner(
         &self,
         issuer: &str,
         subject: &str,
+        active_only: bool,
     ) -> Result<Option<(OwnedUserId, Option<String>)>> {
         let row: Option<(String, Option<String>)> = sqlx::query_as(
             "SELECT u.user_id, u.display_name FROM external_oidc_identities i JOIN users u USING (user_id)
-             WHERE i.issuer = ? AND i.subject = ? AND NOT u.is_deactivated AND NOT u.is_locked",
+             WHERE i.issuer = ? AND i.subject = ? AND (NOT ? OR (NOT u.is_deactivated AND NOT u.is_locked))",
         )
         .bind(issuer)
         .bind(subject)
+        .bind(active_only)
         .fetch_optional(&self.readers)
         .await?;
         row.map(|(id, name)| {
@@ -28,12 +30,17 @@ impl ExternalIdentityStore for SqliteStore {
         .transpose()
     }
 
-    async fn linked_external_identities(&self, user: &UserId) -> Result<Vec<(String, String)>> {
+    async fn external_identities_for(
+        &self,
+        user: &UserId,
+        active_only: bool,
+    ) -> Result<Vec<(String, String)>> {
         Ok(sqlx::query_as(
             "SELECT i.issuer, i.subject FROM external_oidc_identities i JOIN users u USING (user_id)
-             WHERE i.user_id = ? AND NOT u.is_deactivated AND NOT u.is_locked ORDER BY i.issuer, i.subject",
+             WHERE i.user_id = ? AND (NOT ? OR (NOT u.is_deactivated AND NOT u.is_locked)) ORDER BY i.issuer, i.subject",
         )
         .bind(user.as_str())
+        .bind(active_only)
         .fetch_all(&self.readers)
         .await?)
     }

@@ -59,8 +59,8 @@ impl DelayedEventStore for SqliteStore {
         sqlx::query(
             "INSERT INTO delayed_events
                (delay_id, user_id, device_id, room_id, event_type, state_key, content, delay_ms,
-                running_since, txn_id, created_ts, sticky_marker, sticky_duration_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                running_since, txn_id, created_ts, sticky_marker, sticky_duration_ms, finalised_ts, finalised_event_id, finalised_error)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&ev.delay_id)
         .bind(ev.user_id.as_str())
@@ -75,6 +75,9 @@ impl DelayedEventStore for SqliteStore {
         .bind(now_ts())
         .bind(ev.sticky.map(|s| s.marker.key()))
         .bind(ev.sticky.map(|s| s.duration_ms))
+        .bind(ev.finalised.as_ref().map(|f| f.ts))
+        .bind(ev.finalised.as_ref().and_then(|f| f.event_id.as_deref()))
+        .bind(ev.finalised.as_ref().and_then(|f| f.error.as_ref()).map(sqlx::types::Json))
         .execute(&self.writer)
         .await?;
         Ok(())

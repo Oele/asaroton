@@ -106,7 +106,21 @@ impl MySqlStore {
             return self.create_user(user).await.map(Some);
         }
         let mut tx = self.pool.begin().await?;
-        if let Some(digest) = invitation {
+        let mut managed = None;
+        let mut legacy = None;
+        if let Some(evidence) = invitation {
+            let (digest, claim) = evidence
+                .split_once(':')
+                .map_or((evidence, None), |(digest, claim)| (digest, Some(claim)));
+            if crate::admin_registration::my::locked(&mut tx, digest).await? {
+                managed = Some((digest, claim));
+            } else if claim.is_some() {
+                return Ok(None);
+            } else {
+                legacy = Some(digest);
+            }
+        }
+        if let Some(digest) = legacy {
             let deadline: Option<i64> = sqlx::query_scalar(
                 "SELECT expires_ts FROM registration_invitations WHERE digest=? FOR UPDATE",
             )
@@ -134,7 +148,7 @@ impl MySqlStore {
         if let Some(email) = email {
             attach_email(&mut tx, pk, email).await?;
         }
-        if let Some(digest) = invitation {
+        if let Some(digest) = legacy {
             let sql = format!(
                 "DELETE FROM registration_invitations WHERE digest=? AND expires_ts>({NOW_MS})"
             );
@@ -146,6 +160,12 @@ impl MySqlStore {
                 tx.rollback().await?;
                 return Ok(None);
             }
+        }
+        if let Some((digest, claim)) = managed
+            && !crate::admin_registration::my::spend(&mut tx, digest, claim).await?
+        {
+            tx.rollback().await?;
+            return Ok(None);
         }
         tx.commit().await?;
         Ok(Some(user))

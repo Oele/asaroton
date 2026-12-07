@@ -220,7 +220,7 @@ impl Services {
             .store
             .get_room(room_id)
             .await?
-            .ok_or_else(|| Error::not_found("Room not found."))?;
+            .ok_or_else(|| Error::not_found("This room is not known to this server."))?;
         let rules = room_version::rules(&info.room_version)?;
         let pdus = self.store.current_state_pdus(room_id).await?;
         let mut state: StatePdus = HashMap::new();

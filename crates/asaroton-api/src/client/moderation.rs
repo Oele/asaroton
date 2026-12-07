@@ -34,7 +34,7 @@ async fn target(services: &AppState, sender: &Sender, user_id: &UserId) -> Resul
         .get_user(user_id)
         .await?
         .filter(|u| !u.is_deactivated)
-        .ok_or_else(|| Error::not_found("User not found."))?;
+        .ok_or_else(|| Error::not_found("This homeserver has no record of that account."))?;
     if user.is_admin && user.user_id != sender.user_id {
         return Err(Error::forbidden(
             "The target user is another server administrator.",

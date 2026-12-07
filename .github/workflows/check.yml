@@ -117,7 +117,23 @@ jobs:
           trap 'pg_ctl -D "$cluster/data" -m fast -w stop' EXIT
           export DATABASE_URL="postgresql://postgres@localhost/postgres?host=$cluster"
           /usr/bin/python3 scripts/roomadminfedtest.py
+          /usr/bin/python3 scripts/federationadmintest.py
+          /usr/bin/python3 scripts/adminroutestest.py target/debug/asaroton
+          /usr/bin/python3 scripts/adminnoticetest.py target/debug/asaroton
           for backend in postgres sqlite mysql; do
+            account_backend=()
+            if [[ "$backend" != postgres ]]; then account_backend+=("--$backend"); fi
+            for suite in adminaccountstest adminregistrationtest adminshadowtest adminroomstest adminredactiontest; do
+              /usr/bin/python3 "scripts/$suite.py" "${account_backend[@]}"
+            done
+            /usr/bin/python3 scripts/adminmediatest.py "$backend" target/debug/asaroton
+            /usr/bin/python3 scripts/adminrenewaltest.py "$backend" target/debug/asaroton
+            /usr/bin/python3 scripts/adminexperimentaltest.py "$backend" target/debug/asaroton
+            /usr/bin/python3 scripts/admintaskownertest.py "$backend" target/debug/asaroton
+            /usr/bin/python3 scripts/adminbackgroundtest.py "$backend" target/debug/asaroton
+            /usr/bin/python3 scripts/adminresigntest.py "$backend" target/debug/asaroton
+            /usr/bin/python3 scripts/adminsupporttest.py "$backend" target/debug/asaroton
+            /usr/bin/python3 scripts/crosssigningadmintest.py "$backend" target/debug/asaroton
             /usr/bin/python3 scripts/storagesynctest.py --backend "$backend"
           done
           previous="$RUNNER_TEMP/storage-previous"

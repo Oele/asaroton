@@ -246,8 +246,9 @@ room ID or alias when using it in a URL.
 In [Ketesa](https://github.com/etkecc/ketesa), sign in to the homeserver as a
 server administrator. Under **Rooms**, search for the room by alias, open its
 name and select **Members → Assign admin**. Enter the target user's Matrix ID
-and confirm with **Make admin**. This flow works with Ketesa 1.5.2. Its general
-user directory and room block status require additional Synapse APIs.
+and confirm with **Make admin**. Ketesa 1.5.2 also provides account and device management, room blocking, moderation
+reports, media inspection, registration tokens and federation diagnostics. See the
+[operator route catalogue](admin-api.md) for availability and storage-specific details.
 
 The homeserver sends a normal power-level event on behalf of a joined local
 member who can grant the role. Like Synapse, it considers members listed in

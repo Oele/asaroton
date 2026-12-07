@@ -306,7 +306,7 @@ impl Services {
                 queue[0].via.push(server.to_owned());
             } else {
                 // A room we know nothing about and whose ID names no server: nowhere to ask.
-                return Err(Error::not_found("Unknown room."));
+                return Err(Error::not_found("This room is not known to this server."));
             }
         }
 
@@ -463,7 +463,7 @@ impl Services {
         suggested_only: bool,
     ) -> Result<Value> {
         if !self.room_is_local(room_id).await? {
-            return Err(Error::not_found("Unknown room."));
+            return Err(Error::not_found("This room is not known to this server."));
         }
         if !self.room_accessible_to_server(room_id, origin).await? {
             return Err(Error::not_found("Room is not accessible."));

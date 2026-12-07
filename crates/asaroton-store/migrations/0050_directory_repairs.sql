@@ -1,0 +1,1 @@
+ALTER TABLE background_jobs ADD COLUMN repaired BIGINT NOT NULL DEFAULT 0;

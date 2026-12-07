@@ -31,10 +31,11 @@ async fn lock_at_revision(
 
 #[async_trait]
 impl ExternalIdentityStore for MySqlStore {
-    async fn lookup_external_identity(
+    async fn external_identity_owner(
         &self,
         issuer: &str,
         subject: &str,
+        active_only: bool,
     ) -> Result<Option<(OwnedUserId, Option<String>)>> {
         let issuer = issuer.as_bytes();
         let subject = subject.as_bytes();
@@ -43,12 +44,13 @@ impl ExternalIdentityStore for MySqlStore {
              FROM external_oidc_identities i JOIN users u ON u.id=i.user_pk
              WHERE i.issuer_hash=UNHEX(SHA2(?,256)) AND i.issuer=?
                AND i.subject_hash=UNHEX(SHA2(?,256)) AND i.subject=?
-               AND NOT u.is_deactivated AND NOT u.is_locked",
+               AND (NOT ? OR (NOT u.is_deactivated AND NOT u.is_locked))",
         )
         .bind(issuer)
         .bind(issuer)
         .bind(subject)
         .bind(subject)
+        .bind(active_only)
         .fetch_optional(&self.pool)
         .await?;
         row.map(|(user, display_name)| {
@@ -58,16 +60,21 @@ impl ExternalIdentityStore for MySqlStore {
         .transpose()
     }
 
-    async fn linked_external_identities(&self, user: &UserId) -> Result<Vec<(String, String)>> {
+    async fn external_identities_for(
+        &self,
+        user: &UserId,
+        active_only: bool,
+    ) -> Result<Vec<(String, String)>> {
         let identity = user.as_str().as_bytes();
         let mut rows = sqlx::query_as(
             "SELECT CONVERT(i.issuer USING utf8mb4),CONVERT(i.subject USING utf8mb4)
              FROM external_oidc_identities i JOIN users u ON u.id=i.user_pk
              WHERE u.user_hash=UNHEX(SHA2(?,256)) AND u.user_id=?
-               AND NOT u.is_deactivated AND NOT u.is_locked",
+               AND (NOT ? OR (NOT u.is_deactivated AND NOT u.is_locked))",
         )
         .bind(identity)
         .bind(identity)
+        .bind(active_only)
         .fetch_all(&self.pool)
         .await?;
         // MySQL's BLOB sort compares at most max_sort_length bytes.

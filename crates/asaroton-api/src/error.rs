@@ -62,14 +62,14 @@ impl Error {
         Self::matrix(
             ErrorKind::MissingToken,
             StatusCode::UNAUTHORIZED,
-            "Missing access token.",
+            "An access token is required for this request.",
         )
     }
     pub fn unknown_token(soft_logout: bool) -> Self {
         Self::matrix(
             ErrorKind::UnknownToken(unknown_token_data(soft_logout)),
             StatusCode::UNAUTHORIZED,
-            "Unrecognised access token.",
+            "This session token is no longer valid.",
         )
     }
     /// 403 `M_USER_SUSPENDED`: the account is suspended (Matrix v1.13) and this request is
@@ -112,7 +112,9 @@ fn service_status(e: &asaroton_service::Error) -> StatusCode {
             | asaroton_auth::AuthError::Expired
             | asaroton_auth::AuthError::Locked,
         ) => StatusCode::UNAUTHORIZED,
-        S::Auth(asaroton_auth::AuthError::Deactivated) => StatusCode::FORBIDDEN,
+        S::Auth(
+            asaroton_auth::AuthError::AccountExpired | asaroton_auth::AuthError::Deactivated,
+        ) => StatusCode::FORBIDDEN,
         S::Auth(asaroton_auth::AuthError::Unavailable(_)) => StatusCode::SERVICE_UNAVAILABLE,
         S::Store(asaroton_store::Error::NotFound(_)) => StatusCode::NOT_FOUND,
         S::Core(
@@ -180,7 +182,7 @@ impl Error {
             ),
             Self::Service(S::Auth(asaroton_auth::AuthError::UnknownToken { soft_logout })) => (
                 ErrorKind::UnknownToken(unknown_token_data(soft_logout)),
-                "Unrecognised access token.".to_owned(),
+                "This session token is no longer valid.".to_owned(),
                 StatusCode::UNAUTHORIZED,
             ),
             Self::Service(S::Auth(asaroton_auth::AuthError::Expired)) => (
@@ -188,6 +190,14 @@ impl Error {
                 "Access token expired.".to_owned(),
                 StatusCode::UNAUTHORIZED,
             ),
+            Self::Service(S::Auth(asaroton_auth::AuthError::AccountExpired)) => {
+                return Ok(MatrixError::new(
+                    StatusCode::FORBIDDEN,
+                    ErrorBody::Json(
+                        serde_json::json!({"errcode":"ORG_MATRIX_EXPIRED_ACCOUNT","error":"The account validity period has ended."}),
+                    ),
+                ));
+            }
             Self::Service(S::Auth(asaroton_auth::AuthError::Deactivated)) => (
                 ErrorKind::UserDeactivated,
                 "This account has been deactivated.".to_owned(),
@@ -225,7 +235,7 @@ impl Error {
                 tracing::error!(error = %e, "internal error");
                 (
                     ErrorKind::Unknown,
-                    "Internal server error".to_owned(),
+                    "The homeserver could not complete this request.".to_owned(),
                     StatusCode::INTERNAL_SERVER_ERROR,
                 )
             }
@@ -233,7 +243,7 @@ impl Error {
                 tracing::error!(error = %msg, "internal error");
                 (
                     ErrorKind::Unknown,
-                    "Internal server error".to_owned(),
+                    "The homeserver could not complete this request.".to_owned(),
                     StatusCode::INTERNAL_SERVER_ERROR,
                 )
             }
@@ -257,7 +267,7 @@ impl IntoResponse for Error {
                 tracing::error!(error = %e, "failed to serialise error response");
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    r#"{"errcode":"M_UNKNOWN","error":"Internal server error"}"#,
+                    r#"{"errcode":"M_UNKNOWN","error":"The homeserver could not complete this request."}"#,
                 )
                     .into_response()
             }

@@ -139,6 +139,14 @@ async fn lifecycle(db: &MySqlStore, peer: &MySqlStore) -> Result<()> {
     db.set_locked(retired(), true).await?;
     assert_eq!(peer.lookup_external_identity(ISSUER, "old").await?, None);
     assert_eq!(peer.linked_external_identities(retired()).await?, []);
+    assert_eq!(
+        peer.external_identities_for(retired(), false).await?,
+        [(ISSUER.to_owned(), "old".to_owned())]
+    );
+    assert_eq!(
+        peer.external_identity_owner(ISSUER, "old", false).await?,
+        Some((retired().to_owned(), None))
+    );
     assert!(
         !peer
             .unlink_external_identity(retired(), ISSUER, "old", 1)

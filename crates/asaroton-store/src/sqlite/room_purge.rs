@@ -12,6 +12,7 @@ impl SqliteStore {
         &self,
         room: &RoomId,
         before: Option<StreamOrdering>,
+        preserve_server: Option<&str>,
     ) -> Result<u64> {
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let room = room.as_str();
@@ -22,11 +23,12 @@ impl SqliteStore {
             .await?;
         let selected = sqlx::query(
             "INSERT INTO purge_event_ids SELECT event_id FROM events WHERE room_id = ?1
-               AND (?2 IS NULL OR (stream_ordering < ?2 AND state_key IS NULL AND event_id NOT IN
+               AND (?2 IS NULL OR (stream_ordering < ?2 AND (?3 IS NULL OR substr(sender, instr(sender,':')+1) <> ?3) AND state_key IS NULL AND event_id NOT IN
                     (SELECT event_id FROM forward_extremities WHERE room_id = ?1)))",
         )
         .bind(room)
         .bind(before)
+        .bind(preserve_server)
         .execute(&mut *tx)
         .await?;
 

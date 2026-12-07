@@ -22,6 +22,7 @@ pub struct Config {
     pub registration_requires_token: bool,
     pub registration_requires_email: bool,
     pub registration_terms: Option<RegistrationTerms>,
+    pub account_validity: Option<crate::renewal::RenewalPolicy>,
     pub minimum_password_length: usize,
     pub allow_guests: bool,
     pub federation_disabled: bool,
@@ -48,6 +49,7 @@ pub struct Config {
     pub legacy_media: LegacyMedia,
     /// Server notices, when enabled.
     pub server_notices: Option<ServerNotices>,
+    pub server_announcements: crate::announcements::AnnouncementConfig,
     /// Application service registrations.
     pub appservices: Vec<crate::appservice::Registration>,
     /// Delegated authentication (Matrix Authentication Service), when enabled.

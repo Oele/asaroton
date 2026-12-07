@@ -15,14 +15,58 @@ use crate::{
 };
 
 /// What deleting a room did.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct RoomDeletion {
     pub kicked_users: Vec<OwnedUserId>,
     pub failed_to_kick_users: Vec<OwnedUserId>,
     pub local_aliases: Vec<String>,
+    pub new_room_id: Option<OwnedRoomId>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(default)]
+pub struct ShutdownRoom {
+    pub block: bool,
+    pub purge: bool,
+    pub force_purge: bool,
+    pub new_room_user_id: Option<OwnedUserId>,
+    pub room_name: Option<String>,
+    pub message: Option<String>,
+}
+
+impl Default for ShutdownRoom {
+    fn default() -> Self {
+        Self {
+            block: false,
+            purge: true,
+            force_purge: false,
+            new_room_user_id: None,
+            room_name: None,
+            message: None,
+        }
+    }
 }
 
 impl Services {
+    pub async fn has_account_rates(&self) -> bool {
+        !self.account_rates.read().await.is_empty()
+    }
+
+    pub async fn account_rate(&self, user: &UserId) -> Option<(u32, u32)> {
+        self.account_rates.read().await.get(user.as_str()).copied()
+    }
+
+    pub async fn set_account_rate(&self, user: &UserId, rate: Option<(u32, u32)>) -> Result<()> {
+        let mut rates = self.account_rates.write().await;
+        self.store.set_account_rate(user, rate).await?;
+        if let Some(rate) = rate {
+            rates.insert(user.to_string(), rate);
+        } else {
+            rates.remove(user.as_str());
+        }
+        Ok(())
+    }
+
     /// Grant the target the power of the highest-ranked joined local room administrator.
     /// Reading, editing and sending the levels use the same lock as ordinary room events.
     pub async fn make_room_admin(
@@ -36,7 +80,7 @@ impl Services {
             Error::Matrix {
                 kind: ruma::api::error::ErrorKind::NotFound,
                 ..
-            } => Error::unknown("Server not in room."),
+            } => Error::unknown("This homeserver has no state for the requested room."),
             other => other,
         })?;
         let previous = ctx.get(StateEventType::RoomPowerLevels, "");
@@ -47,10 +91,12 @@ impl Services {
         };
         let (actor, actor_power) = self
             .room_admin_sender(&ctx, &content, has_levels)
-            .ok_or_else(|| Error::unknown("No local admin user in room."))?;
+            .ok_or_else(|| {
+                Error::unknown("No eligible member from this homeserver is joined to the room.")
+            })?;
         if actor_power < power::event_level(&ctx.state, &TimelineEventType::RoomPowerLevels, true) {
             return Err(Error::unknown(
-                "No local admin user in room with power to update power levels.",
+                "The joined local members lack permission to change room roles.",
             ));
         }
         let invite = match ctx.membership(target) {
@@ -109,7 +155,7 @@ impl Services {
                         kind: ruma::api::error::ErrorKind::Forbidden,
                         ..
                     } => Error::unknown(
-                        "No local admin user in room with power to update power levels.",
+                        "The joined local members lack permission to change room roles.",
                     ),
                     other => other,
                 })
@@ -173,44 +219,100 @@ impl Services {
             .map(|(id, value)| (id.to_owned(), value))
     }
 
-    /// Make every local member leave, drop the room's aliases and directory listing, and
-    /// (with `purge`) remove it from the database entirely.
-    pub async fn delete_room(&self, room_id: &RoomId, purge: bool) -> Result<RoomDeletion> {
+    pub async fn shutdown_room(
+        &self,
+        room_id: &RoomId,
+        request: &ShutdownRoom,
+        operator: &UserId,
+    ) -> Result<RoomDeletion> {
+        // Wait for outbound joins that began before the shutdown task was registered.
+        let _admission = self.lock_room_admission(room_id).await;
+        {
+            let _guard = self.lock_room(room_id).await;
+            if request.block {
+                self.store.set_room_block(room_id, Some(operator)).await?;
+            }
+            if !self.store.room_exists(room_id).await? {
+                if request.block {
+                    return Ok(RoomDeletion::default());
+                }
+                return Err(Error::not_found("There is no local room record to remove."));
+            }
+        }
         let mut out = RoomDeletion::default();
+        if let Some(owner) = &request.new_room_user_id {
+            let room = self
+                .create_room(crate::rooms::create::CreateRoomRequest {
+                    creator: owner.clone(),
+                    room_version: None,
+                    visibility: None,
+                    preset: None,
+                    name: Some(
+                        request
+                            .room_name
+                            .clone()
+                            .unwrap_or_else(|| "Room update".into()),
+                    ),
+                    topic: None,
+                    room_alias_name: None,
+                    invite: vec![],
+                    is_direct: false,
+                    creation_content: None,
+                    power_level_content_override: None,
+                    initial_state: vec![],
+                })
+                .await?;
+            self.send_message(&room, owner, None, "shutdown-notice", "m.room.message",
+                json!({"msgtype":"m.notice","body":request.message.as_deref().unwrap_or("A server administrator has closed the previous room.")}), None, None).await?;
+            out.new_room_id = Some(room);
+        }
         for m in self.store.members(room_id, None).await? {
             if !self.is_local(&m.user_id)
                 || !matches!(
                     m.membership,
-                    ruma::events::room::member::MembershipState::Join
-                        | ruma::events::room::member::MembershipState::Invite
-                        | ruma::events::room::member::MembershipState::Knock
+                    MembershipState::Join | MembershipState::Invite | MembershipState::Knock
                 )
             {
                 continue;
             }
-            match self
-                .leave_room(
+            let moved = async {
+                if let (Some(new_room), Some(owner)) = (&out.new_room_id, &request.new_room_user_id)
+                    && &m.user_id != owner
+                {
+                    self.invite_user(new_room, owner, &m.user_id, None, false)
+                        .await?;
+                    if m.membership == MembershipState::Join {
+                        self.join_local_room(new_room, &m.user_id, None).await?;
+                    }
+                }
+                self.leave_room(
                     room_id,
                     &m.user_id,
-                    Some("room deleted by an administrator"),
+                    Some("Closed by a homeserver administrator"),
                 )
                 .await
-            {
+            }
+            .await;
+            match moved {
                 Ok(_) => out.kicked_users.push(m.user_id),
                 Err(e) => {
-                    tracing::warn!(user = %m.user_id, error = %e, "could not remove user from deleted room");
+                    tracing::warn!(user=%m.user_id, error=%e, "room shutdown could not move a local member");
                     out.failed_to_kick_users.push(m.user_id);
                 }
             }
         }
-        for a in self.store.aliases_for_room(room_id).await? {
-            out.local_aliases.push(a.alias.to_string());
-            self.store.delete_alias(&a.alias).await?;
+        let _guard = self.lock_room(room_id).await;
+        for alias in self.store.aliases_for_room(room_id).await? {
+            out.local_aliases.push(alias.alias.to_string());
+            if out.new_room_id.is_none() {
+                self.store.delete_alias(&alias.alias).await?;
+            }
         }
-        if self.store.room_exists(room_id).await? {
-            self.store.set_room_public(room_id, false).await?;
+        if let Some(new_room) = &out.new_room_id {
+            self.store.move_room_aliases(room_id, new_room).await?;
         }
-        if purge {
+        self.store.set_room_public(room_id, false).await?;
+        if request.purge && (out.failed_to_kick_users.is_empty() || request.force_purge) {
             self.store.purge_room(room_id).await?;
             self.forget_room_context(room_id);
         }

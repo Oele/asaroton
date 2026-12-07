@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use asaroton_auth::Sender;
 use asaroton_service::account::Registration;
-use asaroton_store::UserListQuery;
+use asaroton_store::RoomOrder;
 use axum::{
     Json,
     extract::{Path, Query, State},
@@ -47,9 +47,9 @@ impl axum::extract::FromRequest<AppState> for JsonBody {
     }
 }
 
-type Reply = Result<(StatusCode, Value)>;
+pub(super) type Reply = Result<(StatusCode, Value)>;
 
-fn respond(r: Reply) -> axum::response::Response {
+pub(super) fn respond(r: Reply) -> axum::response::Response {
     match r {
         Ok((status, v)) => {
             let mut resp = (status, Json(v)).into_response();
@@ -60,7 +60,7 @@ fn respond(r: Reply) -> axum::response::Response {
     }
 }
 
-async fn require_admin(services: &AppState, headers: &HeaderMap) -> Result<Sender> {
+pub(super) async fn require_admin(services: &AppState, headers: &HeaderMap) -> Result<Sender> {
     let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -69,24 +69,32 @@ async fn require_admin(services: &AppState, headers: &HeaderMap) -> Result<Sende
         .ok_or_else(Error::missing_token)?;
     let sender = services.auth.authenticate(token).await?;
     if !sender.can_administer_server() {
-        return Err(Error::forbidden("You are not a server admin."));
+        return Err(Error::forbidden(
+            "This operation requires a homeserver administration session.",
+        ));
     }
     Ok(sender)
 }
 
-fn parse_user(services: &AppState, id: &str) -> Result<OwnedUserId> {
+pub(super) fn parse_user(services: &AppState, id: &str) -> Result<OwnedUserId> {
     let user = OwnedUserId::try_from(id).map_err(|_| Error::invalid_param("Invalid user ID."))?;
     if user.server_name() != services.config.server_name {
-        return Err(Error::invalid_param("Can only look up local users."));
+        return Err(Error::invalid_param(
+            "The account must belong to this homeserver.",
+        ));
     }
     Ok(user)
 }
 
-fn parse_room(id: &str) -> Result<OwnedRoomId> {
+pub(super) fn parse_room(id: &str) -> Result<OwnedRoomId> {
     OwnedRoomId::try_from(id).map_err(|_| Error::invalid_param("Invalid room ID."))
 }
 
-fn user_json(u: &asaroton_store::User) -> Value {
+pub(super) fn user_json(
+    u: &asaroton_store::User,
+    shadow_banned: bool,
+    kind: Option<&str>,
+) -> Value {
     json!({
         "name": u.user_id,
         "displayname": u.display_name,
@@ -94,11 +102,11 @@ fn user_json(u: &asaroton_store::User) -> Value {
         "admin": u.is_admin,
         "deactivated": u.is_deactivated,
         "is_guest": u.is_guest,
-        "user_type": if u.appservice_id.is_some() { Some("support") } else { None },
+        "user_type": kind,
         "creation_ts": u.created_ts,
         "locked": u.is_locked,
         "suspended": u.is_suspended,
-        "shadow_banned": false,
+        "shadow_banned": shadow_banned,
         "erased": false,
     })
 }
@@ -111,44 +119,6 @@ pub async fn server_version(State(services): State<AppState>) -> axum::response:
     )))
 }
 
-/// `GET /_synapse/admin/v2/users`
-pub async fn list_users(
-    State(services): State<AppState>,
-    headers: HeaderMap,
-    Query(q): Query<BTreeMap<String, String>>,
-) -> axum::response::Response {
-    respond(
-        async {
-            require_admin(&services, &headers).await?;
-            let flag =
-                |k: &str, default: bool| q.get(k).map_or(default, |v| v == "true" || v == "1");
-            let limit: i64 = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(100);
-            let from: i64 = q.get("from").and_then(|v| v.parse().ok()).unwrap_or(0);
-            let (users, total) = services
-                .store
-                .list_users(&UserListQuery {
-                    name: q.get("name").cloned().or_else(|| q.get("user_id").cloned()),
-                    include_guests: flag("guests", true),
-                    include_deactivated: flag("deactivated", false),
-                    admins_only: flag("admins", false),
-                    limit: limit.clamp(1, 1000),
-                    offset: from.max(0),
-                })
-                .await?;
-            let mut body = json!({
-                "users": users.iter().map(user_json).collect::<Vec<_>>(),
-                "total": total,
-            });
-            let next = from + i64::try_from(users.len()).unwrap_or(0);
-            if next < total {
-                body["next_token"] = json!(next.to_string());
-            }
-            Ok((StatusCode::OK, body))
-        }
-        .await,
-    )
-}
-
 /// `GET /_synapse/admin/v2/users/{user_id}`
 pub async fn get_user(
     State(services): State<AppState>,
@@ -159,27 +129,7 @@ pub async fn get_user(
         async {
             require_admin(&services, &headers).await?;
             let id = parse_user(&services, &user_id)?;
-            let u = services
-                .store
-                .get_user(&id)
-                .await?
-                .ok_or_else(|| Error::not_found("User not found"))?;
-            let mut v = user_json(&u);
-            v["threepids"] = services
-                .threepids(&id)
-                .await?
-                .into_iter()
-                .map(|t| {
-                    json!({
-                        "medium": t.medium,
-                        "address": t.address,
-                        "validated_at": t.validated_at,
-                        "added_at": t.added_at,
-                    })
-                })
-                .collect();
-            v["external_ids"] = json!([]);
-            v["consent_version"] = Value::Null;
+            let v = super::admin_accounts::detail(&services, id).await?;
             Ok((StatusCode::OK, v))
         }
         .await,
@@ -197,6 +147,25 @@ pub async fn put_user(
         async {
             let admin = require_admin(&services, &headers).await?;
             let id = parse_user(&services, &user_id)?;
+            let fields = body
+                .as_object()
+                .ok_or_else(|| Error::bad_json("Expected account settings."))?;
+            for key in [
+                "admin",
+                "locked",
+                "suspended",
+                "deactivated",
+                "logout_devices",
+            ] {
+                if fields.get(key).is_some_and(|v| !v.is_boolean()) {
+                    return Err(Error::invalid_param(format!("Supply {key} as a boolean.")));
+                }
+            }
+            if id == admin.user_id && body.get("admin").and_then(Value::as_bool) == Some(false) {
+                return Err(Error::forbidden(
+                    "Ask another administrator to revoke your server role.",
+                ));
+            }
             // Not on one's own account, either way (as the spec's endpoints).
             for key in ["locked", "suspended"] {
                 if id == admin.user_id && body.get(key).is_some_and(Value::is_boolean) {
@@ -205,29 +174,62 @@ pub async fn put_user(
                     )));
                 }
             }
+            let kind = match fields.get("user_type") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(value)) => Some(super::admin_accounts::parse_kind(value)?),
+                _ => {
+                    return Err(Error::invalid_param(
+                        "Account type must be bot, support or null.",
+                    ));
+                }
+            };
+            let _guard = services.txn_turn(&id, None, "admin-account-settings").await;
             let existing = services.store.get_user(&id).await?;
             let created = existing.is_none();
+            if services.mas.is_some() && (created || fields.contains_key("password")) {
+                return Err(Error::forbidden(
+                    "Manage these account credentials in the delegated authentication service.",
+                ));
+            }
+            if let Some(value) = fields.get("password") {
+                let password = value
+                    .as_str()
+                    .ok_or_else(|| Error::invalid_param("Supply password as text."))?;
+                services.validate_new_password(password)?;
+            }
+            let removals =
+                super::admin_accounts::IdentityRemovals::check(&services, &id, &body).await?;
+            removals.apply(&services, &id).await?;
             let user_id = match existing {
                 Some(u) => u.user_id,
                 None => {
                     let password = body.get("password").and_then(Value::as_str);
                     services
-                        .register(Registration {
-                            localpart: Some(id.localpart().to_owned()),
-                            password: password.map(str::to_owned),
-                            display_name: body
-                                .get("displayname")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
-                            is_guest: false,
-                            is_admin: body.get("admin").and_then(Value::as_bool).unwrap_or(false),
-                            appservice_id: None,
-                        })
+                        .register_typed(
+                            Registration {
+                                localpart: Some(id.localpart().to_owned()),
+                                password: password.map(str::to_owned),
+                                display_name: body
+                                    .get("displayname")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned),
+                                is_guest: false,
+                                is_admin: body
+                                    .get("admin")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                                appservice_id: None,
+                            },
+                            kind,
+                        )
                         .await?
                         .user_id
                 }
             };
             if !created {
+                if fields.contains_key("user_type") {
+                    services.store.set_user_type(&user_id, kind).await?;
+                }
                 if let Some(pw) = body.get("password").and_then(Value::as_str) {
                     let logout = body
                         .get("logout_devices")
@@ -238,9 +240,6 @@ pub async fn put_user(
                         .await?;
                 }
                 if let Some(a) = body.get("admin").and_then(Value::as_bool) {
-                    if user_id == admin.user_id && !a {
-                        return Err(Error::forbidden("You may not demote yourself."));
-                    }
                     services.store.set_admin(&user_id, a).await?;
                     services.auth.forget_user(&user_id);
                 }
@@ -278,18 +277,14 @@ pub async fn put_user(
                 }
                 _ => {}
             }
-            let u = services
-                .store
-                .get_user(&user_id)
-                .await?
-                .ok_or_else(|| Error::not_found("User not found"))?;
+            let account = super::admin_accounts::detail(&services, user_id).await?;
             Ok((
                 if created {
                     StatusCode::CREATED
                 } else {
                     StatusCode::OK
                 },
-                user_json(&u),
+                account,
             ))
         }
         .await,
@@ -308,7 +303,9 @@ pub async fn deactivate(
             require_admin(&services, &headers).await?;
             let id = parse_user(&services, &user_id)?;
             if services.store.get_user(&id).await?.is_none() {
-                return Err(Error::not_found("User not found"));
+                return Err(Error::not_found(
+                    "This homeserver has no record of that account.",
+                ));
             }
             services.deactivate(&id).await?;
             let erase = body.get("erase").and_then(Value::as_bool).unwrap_or(false);
@@ -334,6 +331,11 @@ pub async fn reset_password(
     respond(
         async {
             require_admin(&services, &headers).await?;
+            if services.mas.is_some() {
+                return Err(Error::forbidden(
+                    "Change this password in the delegated authentication service.",
+                ));
+            }
             let id = parse_user(&services, &user_id)?;
             let pw = body
                 .get("new_password")
@@ -362,11 +364,9 @@ pub async fn get_admin(
         async {
             require_admin(&services, &headers).await?;
             let id = parse_user(&services, &user_id)?;
-            let u = services
-                .store
-                .get_user(&id)
-                .await?
-                .ok_or_else(|| Error::not_found("User not found"))?;
+            let u = services.store.get_user(&id).await?.ok_or_else(|| {
+                Error::not_found("This homeserver has no record of that account.")
+            })?;
             Ok((StatusCode::OK, json!({ "admin": u.is_admin })))
         }
         .await,
@@ -389,50 +389,18 @@ pub async fn set_admin(
                 .and_then(Value::as_bool)
                 .ok_or_else(|| Error::bad_json("Missing `admin`."))?;
             if id == admin.user_id && !flag {
-                return Err(Error::forbidden("You may not demote yourself."));
+                return Err(Error::forbidden(
+                    "Ask another administrator to revoke your server role.",
+                ));
             }
             if services.store.get_user(&id).await?.is_none() {
-                return Err(Error::not_found("User not found"));
+                return Err(Error::not_found(
+                    "This homeserver has no record of that account.",
+                ));
             }
             services.store.set_admin(&id, flag).await?;
             services.auth.forget_user(&id);
             Ok((StatusCode::OK, json!({})))
-        }
-        .await,
-    )
-}
-
-/// `GET /_synapse/admin/v2/users/{user_id}/devices`
-pub async fn list_devices(
-    State(services): State<AppState>,
-    headers: HeaderMap,
-    Path(user_id): Path<String>,
-) -> axum::response::Response {
-    respond(
-        async {
-            require_admin(&services, &headers).await?;
-            let id = parse_user(&services, &user_id)?;
-            let devices: Vec<Value> = services
-                .store
-                .list_devices(&id)
-                .await?
-                .iter()
-                .map(|d| {
-                    json!({
-                        "device_id": d.device_id,
-                        "display_name": d.display_name,
-                        "last_seen_ip": d.last_seen_ip,
-                        "last_seen_ts": d.last_seen_ts,
-                        "last_seen_user_agent": d.last_seen_user_agent,
-                        "user_id": d.user_id,
-                    })
-                })
-                .collect();
-            let total = devices.len();
-            Ok((
-                StatusCode::OK,
-                json!({ "devices": devices, "total": total }),
-            ))
         }
         .await,
     )
@@ -458,43 +426,63 @@ pub async fn joined_rooms(
     )
 }
 
-async fn state_field(services: &AppState, room_id: &RoomId, ty: &str, key: &str) -> Result<Value> {
-    let ty = StateEventType::from(ty);
-    Ok(services
-        .state_content(room_id, &ty, "")
-        .await?
-        .and_then(|c| c.get(key).cloned())
-        .unwrap_or(Value::Null))
-}
-
 async fn room_json(services: &AppState, room: &asaroton_store::RoomInfo) -> Result<Value> {
     let room_id = &room.room_id;
-    let content = |ty: &'static str, key: &'static str| state_field(services, room_id, ty, key);
-    let members = services.store.members(room_id, Some("join")).await?;
-    let local = members
-        .iter()
-        .filter(|m| services.is_local(&m.user_id))
-        .count();
-    let state_events = services.store.current_state_pdus(room_id).await?.len();
-    let aliases = services.store.aliases_for_room(room_id).await?;
+    let keys = [
+        "m.room.name",
+        "m.room.topic",
+        "m.room.avatar",
+        "m.room.canonical_alias",
+        "m.room.encryption",
+        "m.room.create",
+        "m.room.join_rules",
+        "m.room.guest_access",
+        "m.room.history_visibility",
+        "m.room.tombstone",
+    ]
+    .map(|ty| (StateEventType::from(ty), String::new()));
+    let (pdus, counts, aliases) = tokio::try_join!(
+        services.store.current_state_pdus_for(room_id, &keys),
+        services
+            .store
+            .admin_room_counts(room_id, services.server_name().as_str()),
+        services.store.aliases_for_room(room_id),
+    )?;
+    let mut state = BTreeMap::new();
+    for row in pdus {
+        let data: Value = serde_json::from_str(row.pdu.content().get())
+            .map_err(|_| Error::internal("Room metadata contains unreadable state."))?;
+        state.insert(row.pdu.event_type().to_string(), data);
+    }
+    let content = |ty: &str, key: &str| {
+        state
+            .get(ty)
+            .and_then(|v| v.get(key))
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
     Ok(json!({
         "room_id": room_id,
-        "name": content("m.room.name", "name").await?,
-        "topic": content("m.room.topic", "topic").await?,
-        "avatar": content("m.room.avatar", "url").await?,
-        "canonical_alias": content("m.room.canonical_alias", "alias").await?,
-        "joined_members": members.len(),
-        "joined_local_members": local,
+        "name": content("m.room.name", "name"),
+        "topic": content("m.room.topic", "topic"),
+        "avatar": content("m.room.avatar", "url"),
+        "canonical_alias": content("m.room.canonical_alias", "alias"),
+        "joined_members": counts.joined,
+        "joined_local_members": counts.local,
+        "joined_local_devices": counts.devices,
+        "forgotten": counts.forgotten,
+        "tombstoned": state.contains_key("m.room.tombstone"),
+        "replacement_room": content("m.room.tombstone", "replacement_room"),
         "version": room.room_version,
         "creator": room.creator,
-        "encryption": content("m.room.encryption", "algorithm").await?,
-        "federatable": content("m.room.create", "m.federate").await?.as_bool().unwrap_or(true),
+        "encryption": content("m.room.encryption", "algorithm"),
+        "federatable": content("m.room.create", "m.federate").as_bool().unwrap_or(true),
         "public": room.is_public,
-        "join_rules": content("m.room.join_rules", "join_rule").await?,
-        "guest_access": content("m.room.guest_access", "guest_access").await?,
-        "history_visibility": content("m.room.history_visibility", "history_visibility").await?,
-        "state_events": state_events,
-        "room_type": content("m.room.create", "type").await?,
+        "join_rules": content("m.room.join_rules", "join_rule"),
+        "guest_access": content("m.room.guest_access", "guest_access"),
+        "history_visibility": content("m.room.history_visibility", "history_visibility"),
+        "state_events": counts.state_events,
+        "room_type": content("m.room.create", "type"),
         "aliases": aliases.iter().map(|a| a.alias.to_string()).collect::<Vec<_>>(),
     }))
 }
@@ -508,14 +496,61 @@ pub async fn list_rooms(
     respond(
         async {
             require_admin(&services, &headers).await?;
-            let limit: i64 = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(100);
-            let from: i64 = q.get("from").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let number = |key: &str, fallback: i64| -> Result<i64> {
+                q.get(key)
+                    .map(|v| {
+                        v.parse::<i64>().ok().filter(|n| *n >= 0).ok_or_else(|| {
+                            Error::invalid_param(format!("Supply a nonnegative integer for {key}."))
+                        })
+                    })
+                    .transpose()
+                    .map(|n| n.unwrap_or(fallback))
+            };
+            let flag = |key: &str| -> Result<Option<bool>> {
+                q.get(key)
+                    .map(|v| {
+                        v.parse::<bool>().map_err(|_| {
+                            Error::invalid_param(format!("Supply true or false for {key}."))
+                        })
+                    })
+                    .transpose()
+            };
+            let limit = number("limit", 100)?.clamp(1, 1000);
+            let from = number("from", 0)?;
+            let order = match q.get("order_by").map_or("name", String::as_str) {
+                "alphabetical" | "name" => RoomOrder::Name,
+                "canonical_alias" => RoomOrder::Alias,
+                "size" | "joined_members" => RoomOrder::Members,
+                "joined_local_members" => RoomOrder::LocalMembers,
+                "version" => RoomOrder::Version,
+                "creator" => RoomOrder::Creator,
+                "encryption" => RoomOrder::Encryption,
+                "federatable" => RoomOrder::Federatable,
+                "public" => RoomOrder::Public,
+                "join_rules" => RoomOrder::Join,
+                "guest_access" => RoomOrder::Guest,
+                "history_visibility" => RoomOrder::History,
+                "state_events" => RoomOrder::State,
+                _ => return Err(Error::invalid_param("Select a supported room sort column.")),
+            };
+            let reverse = match q.get("dir").map_or("f", String::as_str) {
+                "f" => false,
+                "b" => true,
+                _ => return Err(Error::invalid_param("Choose f or b for room ordering.")),
+            };
             let (rooms, total) = services
                 .store
-                .list_rooms(
-                    q.get("search_term").map(String::as_str),
-                    limit.clamp(1, 1000),
-                    from.max(0),
+                .admin_rooms(
+                    services.server_name().as_str(),
+                    &asaroton_store::AdminRoomQuery {
+                        term: q.get("search_term").cloned(),
+                        public: flag("public_rooms")?,
+                        empty: flag("empty_rooms")?,
+                        order,
+                        reverse,
+                        limit,
+                        offset: from,
+                    },
                 )
                 .await?;
             let mut out = Vec::with_capacity(rooms.len());
@@ -523,7 +558,7 @@ pub async fn list_rooms(
                 out.push(room_json(&services, r).await?);
             }
             let mut body = json!({ "rooms": out, "offset": from, "total_rooms": total });
-            let next = from + i64::try_from(rooms.len()).unwrap_or(0);
+            let next = from.saturating_add(i64::try_from(rooms.len()).unwrap_or(0));
             if next < total {
                 body["next_batch"] = json!(next);
             }
@@ -536,12 +571,15 @@ pub async fn list_rooms(
     )
 }
 
-async fn room_info(services: &AppState, room_id: &RoomId) -> Result<asaroton_store::RoomInfo> {
+pub(super) async fn room_info(
+    services: &AppState,
+    room_id: &RoomId,
+) -> Result<asaroton_store::RoomInfo> {
     services
         .store
         .get_room(room_id)
         .await?
-        .ok_or_else(|| Error::not_found("Room not found"))
+        .ok_or_else(|| Error::not_found("This homeserver has no record of that room."))
 }
 
 /// `GET /_synapse/admin/v1/rooms/{room_id}`
@@ -592,6 +630,7 @@ pub async fn room_members(
 pub async fn room_state(
     State(services): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<BTreeMap<String, String>>,
     Path(room_id): Path<String>,
 ) -> axum::response::Response {
     respond(
@@ -604,110 +643,14 @@ pub async fn room_state(
                 .current_state_pdus(&id)
                 .await?
                 .iter()
+                .filter(|ev| {
+                    query
+                        .get("type")
+                        .is_none_or(|ty| ev.pdu.event_type().to_string() == *ty)
+                })
                 .map(super::rooms::client_event)
                 .collect();
             Ok((StatusCode::OK, json!({ "state": state })))
-        }
-        .await,
-    )
-}
-
-/// `DELETE /_synapse/admin/v1/rooms/{room_id}` (synchronous variant).
-pub async fn delete_room(
-    State(services): State<AppState>,
-    headers: HeaderMap,
-    Path(room_id): Path<String>,
-    JsonBody(body): JsonBody,
-) -> axum::response::Response {
-    respond(
-        async {
-            require_admin(&services, &headers).await?;
-            let id = parse_room(&room_id)?;
-            room_info(&services, &id).await?;
-            let purge = body.get("purge").and_then(Value::as_bool).unwrap_or(true);
-            let r = services.delete_room(&id, purge).await?;
-            Ok((
-                StatusCode::OK,
-                json!({
-                    "kicked_users": r.kicked_users,
-                    "failed_to_kick_users": r.failed_to_kick_users,
-                    "local_aliases": r.local_aliases,
-                    "new_room_id": Value::Null,
-                }),
-            ))
-        }
-        .await,
-    )
-}
-
-/// `POST /_synapse/admin/v1/purge_history/{room_id}/{event_id}` (and without an event ID:
-/// `purge_up_to_ts` in the body). Runs synchronously; the returned purge is complete.
-pub async fn purge_history_at(
-    state: State<AppState>,
-    headers: HeaderMap,
-    Path((room_id, event_id)): Path<(String, String)>,
-    JsonBody(body): JsonBody,
-) -> axum::response::Response {
-    purge_history_inner(state, headers, room_id, Some(event_id), body).await
-}
-
-pub async fn purge_history(
-    state: State<AppState>,
-    headers: HeaderMap,
-    Path(room_id): Path<String>,
-    JsonBody(body): JsonBody,
-) -> axum::response::Response {
-    purge_history_inner(state, headers, room_id, None, body).await
-}
-
-async fn purge_history_inner(
-    State(services): State<AppState>,
-    headers: HeaderMap,
-    room_id: String,
-    event_id: Option<String>,
-    body: Value,
-) -> axum::response::Response {
-    respond(async {
-        require_admin(&services, &headers).await?;
-        let room_id = parse_room(&room_id)?;
-        room_info(&services, &room_id).await?;
-        let deleted = if let Some(event_id) = event_id {
-            let eid = ruma::OwnedEventId::try_from(event_id.as_str())
-                .map_err(|_| Error::invalid_param("Invalid event ID."))?;
-            let ev = services
-                .store
-                .get_event(&eid)
-                .await?
-                .filter(|e| e.pdu.room_id() == room_id)
-                .ok_or_else(|| Error::not_found("Event not found"))?;
-            services
-                .purge_history_before(&room_id, ev.stream_ordering)
-                .await?
-        } else {
-            let ts = body
-                .get("purge_up_to_ts")
-                .and_then(Value::as_i64)
-                .ok_or_else(|| Error::bad_json("Missing `purge_up_to_ts` or event ID."))?;
-            services.purge_history_older_than(&room_id, ts).await?
-        };
-        Ok((
-            StatusCode::OK,
-            json!({ "purge_id": format!("{}-{deleted}", asaroton_store::now_ts()), "status": "complete", "deleted_events": deleted }),
-        ))
-    }
-    .await)
-}
-
-/// `GET /_synapse/admin/v1/purge_history_status/{purge_id}`: purges run synchronously.
-pub async fn purge_status(
-    State(services): State<AppState>,
-    headers: HeaderMap,
-    Path(_purge_id): Path<String>,
-) -> axum::response::Response {
-    respond(
-        async {
-            require_admin(&services, &headers).await?;
-            Ok((StatusCode::OK, json!({ "status": "complete" })))
         }
         .await,
     )
@@ -788,6 +731,7 @@ pub async fn force_join(
                 admin_access: asaroton_auth::AdminAccess::None,
                 locked: false,
                 suspended: false,
+                shadow_banned: false,
             };
             super::rooms::join_room(&services, &sender, &room_id, &[], None, None).await?;
             Ok((StatusCode::OK, json!({ "room_id": room_id })))
@@ -825,7 +769,7 @@ pub async fn remote_leave(
                         &["remote_leave", room, user],
                         mac,
                     ) {
-                        return Err(Error::forbidden("HMAC incorrect"));
+                        return Err(Error::forbidden("The request signature could not be verified."));
                     }
                 }
                 _ => {

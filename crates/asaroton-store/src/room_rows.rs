@@ -9,11 +9,11 @@ use crate::{Error, Membership, Result, RoomAlias, RoomInfo};
 
 #[derive(sqlx::FromRow)]
 pub(crate) struct RoomRow {
-    room_id: String,
-    room_version: String,
-    creator: Option<String>,
-    is_public: bool,
-    created_ts: i64,
+    pub(crate) room_id: String,
+    pub(crate) room_version: String,
+    pub(crate) creator: Option<String>,
+    pub(crate) is_public: bool,
+    pub(crate) created_ts: i64,
 }
 
 impl TryFrom<RoomRow> for RoomInfo {

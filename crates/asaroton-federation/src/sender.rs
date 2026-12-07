@@ -17,6 +17,7 @@
 //! source from flooding the federation, which has happened.
 
 use std::{
+    collections::BTreeMap,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -28,7 +29,8 @@ use asaroton_store::{DestinationState, OutboxItem, OutboxKind, Ts, now_ts};
 use dashmap::DashMap;
 use parking_lot::Mutex;
 use ruma::{
-    MilliSecondsSinceUnixEpoch, OwnedServerName, OwnedTransactionId, ServerName,
+    MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedServerName, OwnedTransactionId,
+    ServerName,
     api::federation::transactions::{edu::Edu, send_transaction_message},
     serde::Raw,
 };
@@ -197,6 +199,11 @@ pub fn start(fed: Arc<Federation>) {
 }
 
 impl Federation {
+    /// Wake the ordinary sender after an administrator clears a destination's retry timer.
+    pub fn resume_destination(self: &Arc<Self>, destination: &ServerName) {
+        self.sender.notify(self, destination, false);
+    }
+
     /// Queue a PDU for the given destinations and wake their workers.
     pub async fn queue_pdu(
         self: &Arc<Self>,
@@ -338,6 +345,7 @@ struct Batch {
     /// The outbox rows this transaction settles.
     ids: Vec<i64>,
     pdus: Vec<Box<RawValue>>,
+    positions: Vec<(OwnedEventId, OwnedRoomId, i64)>,
     edus: Vec<Raw<Edu>>,
     edu_types: Vec<String>,
     /// Carries something that must not wait.
@@ -400,6 +408,7 @@ async fn next_items(
 /// Turn queued items into a transaction.
 async fn build_batch(fed: &Federation, items: Vec<OutboxItem>) -> Batch {
     let mut pdus = Vec::new();
+    let mut positions = Vec::new();
     let mut edus = Vec::new();
     let mut edu_types: Vec<String> = Vec::new();
     let mut rows = Vec::new();
@@ -413,6 +422,11 @@ async fn build_batch(fed: &Federation, items: Vec<OutboxItem>) -> Batch {
                         let json =
                             asaroton_core::canonical::to_json_value(ev.pdu.to_federation_json());
                         if let Ok(raw) = serde_json::value::to_raw_value(&json) {
+                            positions.push((
+                                event_id,
+                                ev.pdu.room_id().to_owned(),
+                                ev.stream_ordering,
+                            ));
                             pdus.push(raw);
                         }
                     }
@@ -437,6 +451,7 @@ async fn build_batch(fed: &Federation, items: Vec<OutboxItem>) -> Batch {
         origin_server_ts: MilliSecondsSinceUnixEpoch::now(),
         ids: rows.into_iter().map(|(id, _)| id).collect(),
         pdus,
+        positions,
         edus,
         edu_types,
         urgent,
@@ -623,6 +638,24 @@ fn rejected_pdus(body: &[u8]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// A room's progress advances only with PDUs that this transaction actually delivered.
+fn acknowledged_rooms(
+    positions: &[(OwnedEventId, OwnedRoomId, i64)],
+    rejected: &[(String, String)],
+) -> BTreeMap<OwnedRoomId, i64> {
+    let mut rooms = BTreeMap::<OwnedRoomId, i64>::new();
+    for (event, room, position) in positions {
+        if rejected.iter().any(|(id, _)| id == event.as_str()) {
+            continue;
+        }
+        rooms
+            .entry(room.clone())
+            .and_modify(|previous| *previous = (*previous).max(*position))
+            .or_insert(*position);
+    }
+    rooms
+}
+
 /// A response body for the log: on one line and not too long.
 fn one_line(body: &[u8]) -> String {
     const LIMIT: usize = 300;
@@ -765,10 +798,22 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
 
         match verdict {
             Verdict::Delivered => {
-                if let Ok(reply) = &reply {
-                    for (event_id, reason) in rejected_pdus(&reply.body) {
-                        tracing::warn!(%destination, %event_id, %reason, "remote rejected PDU");
-                    }
+                let rejected = reply
+                    .as_ref()
+                    .map(|r| rejected_pdus(&r.body))
+                    .unwrap_or_default();
+                for (event_id, reason) in &rejected {
+                    tracing::warn!(%destination, %event_id, %reason, "remote rejected PDU");
+                }
+                let rooms = acknowledged_rooms(&batch.positions, &rejected);
+                if let Err(error) = store
+                    .acknowledge_transaction(&destination, &batch.ids, &rooms, now_ts())
+                    .await
+                {
+                    tracing::error!(%destination, %txn_id, %error, "saving transaction receipt");
+                    pending = Some(batch);
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue;
                 }
                 tracing::debug!(%destination, pdu_count, edu_count, edu_types = %batch.edu_types.join(","), %txn_id, "transaction sent");
                 if let Some(since) = state.failure_ts {
@@ -777,20 +822,7 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                     );
                     tracing::info!(%destination, down_for = ?Duration::from_secs(down_for.as_secs()), "the destination answers again");
                 }
-                let _ = store.delete_outbox_items(&batch.ids).await;
                 asked_until = None;
-                let _ = store
-                    .set_destination_state(
-                        &destination,
-                        &DestinationState {
-                            failure_ts: None,
-                            retry_last_ts: None,
-                            retry_interval_ms: 0,
-                            last_successful_ts: Some(now_ts()),
-                            last_failure: None,
-                        },
-                    )
-                    .await;
                 cap = cap.saturating_mul(2).min(MAX_ITEMS);
             }
             Verdict::Split if batch.ids.len() > 1 => {

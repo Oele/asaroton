@@ -15,7 +15,7 @@ pub const SUPPORTED_VERSIONS: &[&str] = &[
 
 pub async fn versions(
     services: AppState,
-    _req: Ruma<get_supported_versions::Request>,
+    req: Ruma<get_supported_versions::Request>,
 ) -> Result<get_supported_versions::Response> {
     let mut resp = get_supported_versions::Response::new(
         SUPPORTED_VERSIONS.iter().map(|v| (*v).to_owned()).collect(),
@@ -75,6 +75,12 @@ pub async fn versions(
             services.oauth_metadata.get().is_some(),
         ),
     ]);
+    if let Some(sender) = &req.sender {
+        resp.unstable_features.insert(
+            "org.matrix.msc3881".to_owned(),
+            services.store.push_feature_enabled(&sender.user_id).await?,
+        );
+    }
     Ok(resp)
 }
 

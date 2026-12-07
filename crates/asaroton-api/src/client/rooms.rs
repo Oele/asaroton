@@ -300,7 +300,7 @@ pub async fn leave(
         return Err(Error::matrix(
             ruma::api::error::ErrorKind::CannotLeaveServerNoticeRoom,
             http::StatusCode::FORBIDDEN,
-            "You cannot reject this invite.",
+            "Your account cannot decline this invitation.",
         ));
     }
     let in_room = services
@@ -712,6 +712,59 @@ impl RelTypeFilter {
     }
 }
 
+pub(super) fn matches_message_filter(
+    e: &StoredEvent,
+    f: &ruma::api::client::filter::RoomEventFilter,
+    rel_filter: &RelTypeFilter,
+) -> bool {
+    let ty = e.pdu.event_type().to_string();
+    if f.types
+        .as_ref()
+        .is_some_and(|t| !t.iter().any(|p| glob_match(p, &ty)))
+    {
+        return false;
+    }
+    if f.not_types.iter().any(|p| glob_match(p, &ty)) {
+        return false;
+    }
+    if f.senders
+        .as_ref()
+        .is_some_and(|s| !s.iter().any(|u| u == e.pdu.sender()))
+    {
+        return false;
+    }
+    if f.not_senders.iter().any(|u| u == e.pdu.sender()) {
+        return false;
+    }
+    if let Some(want) = f.url_filter {
+        let has_url = serde_json::from_str::<Value>(e.pdu.content().get())
+            .is_ok_and(|c| c.get("url").is_some());
+        let want = matches!(want, ruma::api::client::filter::UrlFilter::EventsWithUrl);
+        if has_url != want {
+            return false;
+        }
+    }
+    if !rel_filter.is_empty() {
+        let rel_type = serde_json::from_str::<Value>(e.pdu.content().get())
+            .ok()
+            .and_then(|c| {
+                c.get("m.relates_to")?
+                    .get("rel_type")?
+                    .as_str()
+                    .map(str::to_owned)
+            });
+        if let Some(want) = &rel_filter.rel_types
+            && !rel_type.as_ref().is_some_and(|r| want.contains(r))
+        {
+            return false;
+        }
+        if rel_type.is_some_and(|r| rel_filter.not_rel_types.contains(&r)) {
+            return false;
+        }
+    }
+    true
+}
+
 pub async fn messages(
     services: AppState,
     req: Ruma<get_message_events::v3::Request>,
@@ -736,54 +789,7 @@ pub async fn messages(
         .transpose()?;
     let limit = usize::try_from(u64::from(req.body.limit)).unwrap_or(10);
     let f = &req.body.filter;
-    let keep = |e: &StoredEvent| -> bool {
-        let ty = e.pdu.event_type().to_string();
-        if f.types
-            .as_ref()
-            .is_some_and(|t| !t.iter().any(|p| glob_match(p, &ty)))
-        {
-            return false;
-        }
-        if f.not_types.iter().any(|p| glob_match(p, &ty)) {
-            return false;
-        }
-        if f.senders
-            .as_ref()
-            .is_some_and(|s| !s.iter().any(|u| u == e.pdu.sender()))
-        {
-            return false;
-        }
-        if f.not_senders.iter().any(|u| u == e.pdu.sender()) {
-            return false;
-        }
-        if let Some(want) = f.url_filter {
-            let has_url = serde_json::from_str::<Value>(e.pdu.content().get())
-                .is_ok_and(|c| c.get("url").is_some());
-            let want = matches!(want, ruma::api::client::filter::UrlFilter::EventsWithUrl);
-            if has_url != want {
-                return false;
-            }
-        }
-        if !rel_filter.is_empty() {
-            let rel_type = serde_json::from_str::<Value>(e.pdu.content().get())
-                .ok()
-                .and_then(|c| {
-                    c.get("m.relates_to")?
-                        .get("rel_type")?
-                        .as_str()
-                        .map(str::to_owned)
-                });
-            if let Some(want) = &rel_filter.rel_types
-                && !rel_type.as_ref().is_some_and(|r| want.contains(r))
-            {
-                return false;
-            }
-            if rel_type.is_some_and(|r| rel_filter.not_rel_types.contains(&r)) {
-                return false;
-            }
-        }
-        true
-    };
+    let keep = |e: &StoredEvent| matches_message_filter(e, f, &rel_filter);
     let page = services
         .messages(
             &req.body.room_id,
@@ -835,9 +841,9 @@ pub async fn context(
     let ev = services
         .get_room_event(&req.body.room_id, &sender.user_id, &req.body.event_id)
         .await
-        .map_err(|_| Error::not_found("Event not found."))?;
+        .map_err(|_| Error::not_found("This event is unavailable."))?;
     if !services.event_visible_to(&ev, &sender.user_id).await? {
-        return Err(Error::not_found("Event not found."));
+        return Err(Error::not_found("This event is unavailable."));
     }
     let mut v = services.client_event(&ev, Some(&sender.user_id)).await?;
     add_txn_ids(
@@ -866,7 +872,7 @@ pub async fn event_context(
         )
         .await?;
     if !services.event_visible_to(&ev, &sender.user_id).await? {
-        return Err(Error::not_found("Event not found."));
+        return Err(Error::not_found("This event is unavailable."));
     }
     let before = services
         .filter_visible(&req.body.room_id, &sender.user_id, before)
@@ -1061,7 +1067,7 @@ pub async fn get_visibility(
         .store
         .get_room(&req.body.room_id)
         .await?
-        .ok_or_else(|| Error::not_found("Room not found."))?;
+        .ok_or_else(|| Error::not_found("This room is unavailable."))?;
     Ok(get_room_visibility::v3::Response::new(if room.is_public {
         Visibility::Public
     } else {
@@ -1462,15 +1468,32 @@ pub async fn report_event(
     let sender = req.sender()?;
     // The event must be visible to the reporter; otherwise 404 (after a short delay, so the
     // endpoint cannot be used to probe for events).
-    if services
+    let Ok(event) = services
         .get_room_event(&req.body.room_id, &sender.user_id, &req.body.event_id)
         .await
-        .is_err()
-    {
+    else {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        return Err(Error::not_found("Event not found."));
+        return Err(Error::not_found("This event is unavailable."));
+    };
+    let score = req.json()?.and_then(|v| v.get("score").cloned());
+    if let Some(value) = score.as_ref()
+        && !value.is_null()
+        && !value.as_i64().is_some_and(|s| (-100..=0).contains(&s))
+    {
+        return Err(Error::invalid_param(
+            "Report score must be an integer from -100 through 0.",
+        ));
     }
-    tracing::info!(reporter = %sender.user_id, room = %req.body.room_id, event = %req.body.event_id, reason = ?req.body.reason, "event reported");
+    let report = serde_json::json!({"event_id":req.body.event_id, "sender":event.pdu.sender(), "reason":req.body.reason, "score":score});
+    persist_report(
+        &services,
+        "event",
+        &sender.user_id,
+        Some(&req.body.room_id),
+        None,
+        report,
+    )
+    .await?;
     Ok(room::report_content::v3::Response::new())
 }
 
@@ -1485,19 +1508,66 @@ pub async fn report_room(
             .await?
     {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        return Err(Error::not_found("Room not found."));
+        return Err(Error::not_found("This room is unavailable."));
     }
-    tracing::info!(reporter = %sender.user_id, room = %req.body.room_id, reason = %req.body.reason, "room reported");
+    persist_report(
+        &services,
+        "room",
+        &sender.user_id,
+        Some(&req.body.room_id),
+        None,
+        serde_json::json!({"reason":req.body.reason}),
+    )
+    .await?;
     Ok(room::report_room::v3::Response::new())
 }
 
 pub async fn report_user(
-    _services: AppState,
+    services: AppState,
     req: Ruma<ruma::api::client::reporting::report_user::v3::Request>,
 ) -> Result<ruma::api::client::reporting::report_user::v3::Response> {
     let sender = req.sender()?;
-    tracing::info!(reporter = %sender.user_id, user = %req.body.user_id, reason = %req.body.reason, "user reported");
+    persist_report(
+        &services,
+        "user",
+        &sender.user_id,
+        None,
+        Some(&req.body.user_id),
+        serde_json::json!({"reason":req.body.reason}),
+    )
+    .await?;
     Ok(ruma::api::client::reporting::report_user::v3::Response::new())
+}
+
+async fn persist_report(
+    services: &AppState,
+    kind: &'static str,
+    reporter: &ruma::UserId,
+    room: Option<&ruma::RoomId>,
+    target: Option<&ruma::UserId>,
+    mut payload: serde_json::Value,
+) -> Result<()> {
+    let received_ts = asaroton_store::now_ts();
+    payload["received_ts"] = received_ts.into();
+    payload["user_id"] = reporter.as_str().into();
+    if let Some(id) = room {
+        payload["room_id"] = id.as_str().into();
+    }
+    if let Some(id) = target {
+        payload["target_user_id"] = id.as_str().into();
+    }
+    services
+        .store
+        .save_report(&asaroton_store::ModerationReport {
+            kind,
+            received_ts,
+            reporter: reporter.to_string(),
+            room_id: room.map(ToString::to_string),
+            target_user_id: target.map(ToString::to_string),
+            payload,
+        })
+        .await?;
+    Ok(())
 }
 
 pub fn search_request(

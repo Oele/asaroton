@@ -2,7 +2,7 @@
 //! service calls (authenticated with the shared secret), and the client-facing discovery of
 //! the service (`/auth_metadata`).
 
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
 
 use asaroton_auth::mas::MasClient;
 use asaroton_service::account::Registration;
@@ -55,7 +55,7 @@ async fn existing_user(services: &AppState, localpart: &str) -> Result<asaroton_
         .store
         .get_user(&id)
         .await?
-        .ok_or_else(|| Error::not_found("User not found"))
+        .ok_or_else(|| Error::not_found("This homeserver has no such account."))
 }
 
 fn body_str<'a>(body: &'a Value, key: &str) -> Result<&'a str> {
@@ -108,7 +108,7 @@ pub async fn is_localpart_available(
                 return Err(Error::matrix(
                     ruma::api::error::ErrorKind::UserInUse,
                     StatusCode::BAD_REQUEST,
-                    "User ID already taken.",
+                    "That Matrix account name is already in use.",
                 ));
             }
             Ok((StatusCode::OK, json!({})))
@@ -276,9 +276,39 @@ pub async fn allow_cross_signing_reset(
             require_mas(&services, &headers)?;
             let u = existing_user(&services, body_str(&body, "localpart")?).await?;
             services
-                .cross_signing_reset_allowed
-                .insert(u.user_id, Instant::now());
+                .approve_cross_signing_reset(
+                    &u.user_id,
+                    asaroton_service::cross_signing_reset::ResetAuthority::ExternalMas,
+                )
+                .await?;
             Ok((StatusCode::OK, json!({})))
+        }
+        .await,
+    )
+}
+
+/// MAS attests that its account page reauthenticated this user. An ordinary homeserver
+/// administration token is never proof of reauthentication by the account owner.
+pub(super) async fn allow_cross_signing_replacement(
+    State(services): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(raw): axum::extract::Path<String>,
+) -> axum::response::Response {
+    respond(
+        async {
+            require_mas(&services, &headers)?;
+            let user = OwnedUserId::try_from(raw)
+                .map_err(|_| Error::invalid_param("Malformed local account ID."))?;
+            let expiry = services
+                .approve_cross_signing_reset(
+                    &user,
+                    asaroton_service::cross_signing_reset::ResetAuthority::ExternalMas,
+                )
+                .await?;
+            Ok((
+                StatusCode::OK,
+                json!({"updatable_without_uia_before_ms":expiry}),
+            ))
         }
         .await,
     )

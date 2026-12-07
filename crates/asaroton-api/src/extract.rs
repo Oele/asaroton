@@ -143,7 +143,7 @@ fn extract_token(req: &Request) -> Option<String> {
     token_from(req.headers(), req.uri().query())
 }
 
-fn token_from(headers: &http::HeaderMap, query: Option<&str>) -> Option<String> {
+pub(crate) fn token_from(headers: &http::HeaderMap, query: Option<&str>) -> Option<String> {
     if let Some(v) = headers.get(header::AUTHORIZATION)
         && let Ok(s) = v.to_str()
         && let Some(tok) = s.strip_prefix("Bearer ")
@@ -206,9 +206,29 @@ where
     T: IncomingRequest + Send + 'static,
     T::Authentication: 'static,
 {
-    type Rejection = Error;
+    type Rejection = Response;
 
     async fn from_request(req: Request, services: &AppState) -> Result<Self, Self::Rejection> {
+        let mut r = Self::parse_request(req, services)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        if let Some(s) = &r.sender
+            && s.shadow_banned
+            && let Some(reply) = crate::suspension::shadow_request(&mut r.body)
+                .map_err(IntoResponse::into_response)?
+        {
+            return Err(axum::Json(reply).into_response());
+        }
+        Ok(r)
+    }
+}
+
+impl<T> Ruma<T>
+where
+    T: IncomingRequest + Send + 'static,
+    T::Authentication: 'static,
+{
+    async fn parse_request(req: Request, services: &AppState) -> Result<Self, Error> {
         // --- authentication -------------------------------------------------------------
         let auth = auth_kind::<T>();
         let token = extract_token(&req);
@@ -229,15 +249,20 @@ where
             // client and media APIs: elsewhere (federation `openid/userinfo`) the token is no
             // access token at all.
             (Auth::None, Some(token)) if is_client_path(req.uri().path()) => {
-                if services
+                let authenticated = services
                     .auth
                     .authenticate_allowing_locked(&token)
                     .await
-                    .is_ok_and(|s| s.locked)
-                {
+                    .ok();
+                if authenticated.as_ref().is_some_and(|s| s.locked) {
                     return Err(AuthError::Locked.into());
                 }
-                None
+                // /versions can negotiate features enabled for this particular account.
+                if req.uri().path() == "/_matrix/client/versions" {
+                    authenticated
+                } else {
+                    None
+                }
             }
             (Auth::None | Auth::Server, _) => None,
             (Auth::Required | Auth::Appservice, None) => return Err(Error::missing_token()),
@@ -280,6 +305,7 @@ where
             // The account acted as may be locked or suspended itself.
             s.locked = account.is_locked;
             s.suspended = account.is_suspended;
+            s.shadow_banned |= services.store.is_shadow_banned(&user).await?;
             s.user_id = user;
         }
         // A locked account may only log out; everything else is a soft logout with
@@ -512,7 +538,7 @@ fn map_request_error(e: FromHttpRequestError) -> Error {
         FromHttpRequestError::MethodMismatch { .. } => Error::matrix(
             ErrorKind::Unrecognized,
             StatusCode::METHOD_NOT_ALLOWED,
-            "Unrecognized request",
+            "No Matrix operation matches this request.",
         ),
         other => Error::bad_json(other.to_string()),
     }

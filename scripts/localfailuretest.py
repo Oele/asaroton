@@ -5,8 +5,7 @@ Another server's transaction (`PUT /send/{txnId}`) used to be answered with 200 
 happened to it here. An event that met a local error, typically a database pool that timed out,
 was reported to its sender as refused, and an EDU that met one was dropped. Neither was sent
 again: to-device messages (room keys) were lost for good. And a local error while the server
-fetched an event's missing prev events had the event refused with "Your server isn't divulging
-details about prev_events", blaming the other server.
+fetched an event's missing predecessors was incorrectly reported as a refusal by the remote server.
 
 Now a local error fails the whole transaction: 500, nothing noted as received, and the sender
 sends it again under the same ID. On that attempt, what was taken in the first time is not taken
@@ -154,7 +153,7 @@ def run(hs, peers):
     txn = f"gap-{uuid.uuid4().hex}"
     st, r = send(txn, [pushed_ev])
     check(asked and st == 500, f"the missing event is fetched, fails, and the transaction with it ({len(asked)} asked, {st}, {r})")
-    check("divulging" not in str(r) and not noted(txn), "rather than the pushed event being refused for want of it")
+    check("missing predecessors after backfill" not in str(r) and not noted(txn), "rather than the pushed event being refused for want of it")
     st, r = send(txn, [pushed_ev])
     check(st == 200 and r.get("pdus") == {pushed: {}}, f"sent again, the pushed event is taken in ({st}, {r})")
     check((stored(gap), stored(pushed)) == (("f", "f"), ("f", "f")), f"both are stored, in the timeline ({stored(gap)}, {stored(pushed)})")
@@ -197,7 +196,7 @@ def run(hs, peers):
     expected = 3 + answers.count(500)
     check(len(failed) == expected, f"one warning per failed attempt ({len(failed)} of {expected})")
     check(all(mock.name in l and "txn_id=" in l and "error=" in l for l in failed), "each with the sender, the transaction and the error")
-    check(not hs.log_lines("divulging"), "no event refused for want of its prev events")
+    check(not hs.log_lines("missing predecessors after backfill"), "no event refused for want of its prev events")
 
 
 if __name__ == "__main__":

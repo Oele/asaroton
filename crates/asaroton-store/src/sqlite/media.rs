@@ -160,20 +160,21 @@ impl MediaStore for SqliteStore {
         .collect()
     }
 
-    async fn delete_media(&self, server: &ServerName, media_id: &str) -> Result<()> {
+    async fn delete_media_record(&self, server: &ServerName, media_id: &str) -> Result<bool> {
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("DELETE FROM media_thumbnails WHERE server_name = ? AND media_id = ?")
             .bind(server.as_str())
             .bind(media_id)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("DELETE FROM media WHERE server_name = ? AND media_id = ?")
+        let result = sqlx::query("DELETE FROM media WHERE server_name = ? AND media_id = ?")
             .bind(server.as_str())
             .bind(media_id)
             .execute(&mut *tx)
             .await?;
+        let removed = result.rows_affected() != 0;
         tx.commit().await?;
-        Ok(())
+        Ok(removed)
     }
 
     async fn legacy_media_frozen_since(&self, now: Ts) -> Result<Ts> {

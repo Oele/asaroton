@@ -65,10 +65,11 @@ impl MySqlStore {
         let key = pusher.pushkey.as_bytes();
         sqlx::query(
             "INSERT INTO pushers (user_id,app_id,pushkey,kind,app_display_name,device_display_name,
-                                  profile_tag,lang,data,created_ts,access_token)
-             VALUES (?,?,?,?,?,?,?,?,?,?,?) AS new ON DUPLICATE KEY UPDATE kind=new.kind,
+                                  profile_tag,lang,data,created_ts,access_token,pusher_enabled,pusher_device_id)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) AS new ON DUPLICATE KEY UPDATE kind=new.kind,
              app_display_name=new.app_display_name,device_display_name=new.device_display_name,
-             profile_tag=new.profile_tag,lang=new.lang,data=new.data,access_token=new.access_token",
+             profile_tag=new.profile_tag,lang=new.lang,data=new.data,access_token=new.access_token,
+             pusher_enabled=new.pusher_enabled,pusher_device_id=new.pusher_device_id",
         )
         .bind(owner)
         .bind(app)
@@ -81,6 +82,8 @@ impl MySqlStore {
         .bind(Json(pusher.data))
         .bind(now_ts())
         .bind(pusher.access_token.as_deref().map(str::as_bytes))
+        .bind(pusher.enabled)
+        .bind(pusher.device_id)
         .execute(&mut *tx)
         .await?;
         let exact: bool = sqlx::query_scalar(
@@ -146,7 +149,7 @@ impl MySqlStore {
         let rows = sqlx::query(
             "SELECT CONVERT(app_id USING utf8mb4) AS app_id, CONVERT(pushkey USING utf8mb4) AS pushkey,
              CONVERT(kind USING utf8mb4) AS kind,app_display_name,device_display_name,profile_tag,lang,data,
-             CONVERT(access_token USING utf8mb4) AS access_token FROM pushers
+             CONVERT(access_token USING utf8mb4) AS access_token,pusher_enabled,pusher_device_id FROM pushers
              WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=?",
         )
         .bind(owner)
@@ -156,6 +159,8 @@ impl MySqlStore {
         rows.into_iter()
             .map(|r| {
                 Ok(Pusher {
+                    enabled: r.try_get("pusher_enabled")?,
+                    device_id: r.try_get("pusher_device_id")?,
                     user_id: user.to_owned(),
                     app_id: r.try_get("app_id")?,
                     pushkey: r.try_get("pushkey")?,
@@ -173,7 +178,7 @@ impl MySqlStore {
 
     pub async fn users_with_pushers(&self) -> Result<Vec<OwnedUserId>> {
         let users: Vec<String> = sqlx::query_scalar(
-            "SELECT CONVERT(user_id USING utf8mb4) FROM pushers WHERE kind=_binary'http'",
+            "SELECT CONVERT(user_id USING utf8mb4) FROM pushers WHERE kind=_binary'http' AND pusher_enabled",
         )
         .fetch_all(&self.pool)
         .await?;

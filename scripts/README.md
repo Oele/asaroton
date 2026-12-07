@@ -259,6 +259,14 @@ starts a temporary server and exercises room creation.
 | Script | What it checks |
 |---|---|
 | `python3 scripts/roomadminfedtest.py` | A homeserver administrator can appoint a room administrator through a sufficiently privileged local member. Two homeservers check the resulting room state and refusal cases in room versions 11 and 12. |
+| `scripts/adminroutestest.py BINARY` | Requests every documented admin method as an ordinary account and without a session. Exercises the public version and shared-secret registration operations separately. |
+| `scripts/admintaskownertest.py BACKEND BINARY` | Tests two live homeservers with shared and copied data directories, a worker crash, retained legacy reservations, and recovery without repeating a room shutdown. |
+| `scripts/adminbackgroundtest.py BACKEND BINARY` | Tests maintenance pause, restart, duplicate submissions and actual changes to the database's planner statistics and directory. `BACKEND` is `postgres`, `sqlite` or `mysql`. |
+| `scripts/adminresigntest.py BACKEND BINARY` | Rotates a local signing key between two disposable homeservers, checks the added and original signatures and the saved checkpoint, and confirms that the remote message stays intact. |
+| `scripts/adminroomstest.py`, `scripts/adminredactiontest.py`, `scripts/federationadmintest.py` | On disposable homeservers, check local admission, room shutdown, filtered history, actor-authorized redaction, and retransmission after a federation retry reset. |
+| `scripts/adminaccountstest.py`, `scripts/adminregistrationtest.py` | Exercise account search and expiry, device revocation and invitation quotas through real client sessions. |
+| `scripts/adminmediatest.py BACKEND BINARY`, `scripts/adminexperimentaltest.py BACKEND BINARY` | Verify media moderation, report storage, and per-device notification delivery. Both accept `--base-binary PREVIOUS` to populate the previous schema before the upgrade. |
+| `scripts/adminnoticetest.py BINARY` | Check notice transaction replay protection and the audience of configured announcements. |
 | `scripts/emulab/` | Element X calls in an Android emulator with headless Element Web. See the [emulator lab guide](emulab/README.md). |
 | `scripts/authsettest.py` | An event's auth events must be exactly the right set: one named twice, or one of a type the event does not need (also on an outlier it rests on), gets it rejected |
 | `scripts/backfillordertest.py` | One server in a room cannot end everyone's history: with a mock that has the most members and answers every /backfill with a fresh event of its own, a user on another asaroton still pages back through all of the room's history |

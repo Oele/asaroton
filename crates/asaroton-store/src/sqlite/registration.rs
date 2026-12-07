@@ -9,7 +9,7 @@ use super::SqliteStore;
 use crate::account_rows::{USER_COLUMNS, UserRow};
 use crate::{Error, NewUser, RegistrationEmail, Result, User, now_ts};
 
-async fn insert_user(conn: &mut SqliteConnection, user: NewUser) -> Result<User> {
+pub(super) async fn insert_user(conn: &mut SqliteConnection, user: NewUser) -> Result<User> {
     let row: Option<UserRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO users (user_id, password_hash, display_name, is_admin, is_guest, appservice_id, created_ts)
          VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (user_id) DO NOTHING RETURNING {USER_COLUMNS}"
@@ -89,7 +89,21 @@ impl SqliteStore {
             return self.create_user(user).await.map(Some);
         }
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
-        if let Some(digest) = invitation
+        let mut managed = None;
+        let mut legacy = None;
+        if let Some(evidence) = invitation {
+            let (digest, claim) = evidence
+                .split_once(':')
+                .map_or((evidence, None), |(digest, claim)| (digest, Some(claim)));
+            if crate::admin_registration::lite::locked(&mut tx, digest).await? {
+                managed = Some((digest, claim));
+            } else if claim.is_some() {
+                return Ok(None);
+            } else {
+                legacy = Some(digest);
+            }
+        }
+        if let Some(digest) = legacy
             && !invitation_valid(&mut tx, digest).await?
         {
             return Ok(None);
@@ -110,7 +124,7 @@ impl SqliteStore {
             attach_registration_email(&mut tx, &user.user_id, email).await?;
         }
         // Repeat the deadline check after writing the account and its registration evidence.
-        if let Some(digest) = invitation {
+        if let Some(digest) = legacy {
             let removed = sqlx::query(
                 "DELETE FROM registration_invitations WHERE digest = ?
                  AND expires_ts > round(unixepoch('subsec') * 1000)",
@@ -122,6 +136,12 @@ impl SqliteStore {
                 tx.rollback().await?;
                 return Ok(None);
             }
+        }
+        if let Some((digest, claim)) = managed
+            && !crate::admin_registration::lite::spend(&mut tx, digest, claim).await?
+        {
+            tx.rollback().await?;
+            return Ok(None);
         }
         tx.commit().await?;
         Ok(Some(user))

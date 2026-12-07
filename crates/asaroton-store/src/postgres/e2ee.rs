@@ -621,11 +621,11 @@ impl E2eeStore for PostgresStore {
 
     async fn set_pusher(&self, p: Pusher) -> Result<()> {
         sqlx::query(
-            "INSERT INTO pushers (user_id, app_id, pushkey, kind, app_display_name, device_display_name, profile_tag, lang, data, created_ts, access_token)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            "INSERT INTO pushers (user_id, app_id, pushkey, kind, app_display_name, device_display_name, profile_tag, lang, data, created_ts, access_token, pusher_enabled, pusher_device_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
              ON CONFLICT (user_id, app_id, pushkey) DO UPDATE SET kind = EXCLUDED.kind, app_display_name = EXCLUDED.app_display_name,
                 device_display_name = EXCLUDED.device_display_name, profile_tag = EXCLUDED.profile_tag, lang = EXCLUDED.lang,
-                data = EXCLUDED.data, access_token = EXCLUDED.access_token",
+                data = EXCLUDED.data, access_token = EXCLUDED.access_token, pusher_enabled = EXCLUDED.pusher_enabled, pusher_device_id = EXCLUDED.pusher_device_id",
         )
         .bind(p.user_id.as_str())
         .bind(&p.app_id)
@@ -638,6 +638,8 @@ impl E2eeStore for PostgresStore {
         .bind(&p.data)
         .bind(now_ts())
         .bind(&p.access_token)
+        .bind(p.enabled)
+        .bind(&p.device_id)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -667,9 +669,11 @@ impl E2eeStore for PostgresStore {
     }
 
     async fn users_with_pushers(&self) -> Result<Vec<OwnedUserId>> {
-        let rows = sqlx::query("SELECT DISTINCT user_id FROM pushers WHERE kind = 'http'")
-            .fetch_all(&self.pool)
-            .await?;
+        let rows = sqlx::query(
+            "SELECT DISTINCT user_id FROM pushers WHERE kind = 'http' AND pusher_enabled",
+        )
+        .fetch_all(&self.pool)
+        .await?;
         Ok(rows
             .into_iter()
             .filter_map(|r| OwnedUserId::try_from(r.get::<String, _>(0)).ok())
@@ -678,7 +682,7 @@ impl E2eeStore for PostgresStore {
 
     async fn pushers(&self, user_id: &UserId) -> Result<Vec<Pusher>> {
         let rows = sqlx::query(
-            "SELECT user_id, app_id, pushkey, kind, app_display_name, device_display_name, profile_tag, lang, data, access_token FROM pushers WHERE user_id = $1",
+            "SELECT user_id, app_id, pushkey, kind, app_display_name, device_display_name, profile_tag, lang, data, access_token, pusher_enabled, pusher_device_id FROM pushers WHERE user_id = $1",
         )
         .bind(user_id.as_str())
         .fetch_all(&self.pool)
@@ -686,6 +690,8 @@ impl E2eeStore for PostgresStore {
         rows.into_iter()
             .map(|r| {
                 Ok(Pusher {
+                    enabled: r.try_get("pusher_enabled")?,
+                    device_id: r.try_get("pusher_device_id")?,
                     user_id: OwnedUserId::try_from(r.get::<String, _>("user_id"))
                         .map_err(|e| Error::Corrupt(e.to_string()))?,
                     app_id: r.get("app_id"),

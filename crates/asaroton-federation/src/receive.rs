@@ -46,7 +46,7 @@ pub(crate) const AUTH_UNAVAILABLE: &str = "auth events unavailable";
 /// Why an event is refused when it is for a room this server holds nothing of, or is no
 /// longer in. The sender's picture is out of date (it still lists an account of ours as a
 /// member, or has not processed our leave yet); nothing is wrong with the event.
-const UNKNOWN_ROOM: &str = "unknown room";
+const UNKNOWN_ROOM: &str = "This room is not known to this server.";
 const NOT_IN_ROOM: &str = "this server is not in the room";
 /// How long a server is not asked again for an auth event it could not give us, when it is
 /// an incoming event that needs it.
@@ -734,7 +734,7 @@ impl Federation {
                 .collect();
             if pdu.prev_events().iter().any(|p| !have.contains(p)) {
                 return Err(Error::Rejected(
-                    "Your server isn't divulging details about prev_events referenced in this event.".into(),
+                    "The received event still has missing predecessors after backfill.".into(),
                 ));
             }
         } else if !pdu.is_create() {

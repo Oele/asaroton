@@ -394,6 +394,7 @@ mod tests {
             admin_access: asaroton_auth::AdminAccess::None,
             locked: false,
             suspended: false,
+            shadow_banned: false,
         }
     }
 

@@ -109,6 +109,8 @@ async fn seed(db: &MySqlStore) -> Result<()> {
         db.set_dehydrated_device(user, device, &json!({"algorithm":"org.example.fixture"}))
             .await?;
         db.set_pusher(Pusher {
+            enabled: true,
+            device_id: None,
             user_id: user.to_owned(),
             app_id: "fixture.app".into(),
             pushkey: "fixture-destination".into(),

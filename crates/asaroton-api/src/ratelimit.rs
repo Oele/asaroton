@@ -169,7 +169,7 @@ pub async fn middleware(
     {
         return next.run(req).await;
     }
-    let (rate, key) = match class {
+    let (mut rate, mut key) = match class {
         Class::Login => (
             limits.logins,
             format!(
@@ -200,12 +200,28 @@ pub async fn middleware(
             (rate, key)
         }
     };
+    if matches!(class, Class::Message | Class::Join | Class::Invite)
+        && app.has_account_rates().await
+        && let Some(token) = token
+        && let Ok(sender) = app.auth.authenticate(&token).await
+        && let Some((per_second, burst)) = app.account_rate(&sender.user_id).await
+    {
+        if per_second == 0 {
+            return next.run(req).await;
+        }
+        rate = Rate {
+            per_second: f64::from(per_second),
+            burst,
+        };
+        // Additional devices for an overridden account share its allowance.
+        key = format!("user:{}", sender.user_id);
+    }
     match app.limiter.check(class, &key, rate) {
         Ok(()) => next.run(req).await,
         Err(retry_after_ms) => {
             let body = serde_json::json!({
                 "errcode": "M_LIMIT_EXCEEDED",
-                "error": "Too Many Requests",
+                "error": "The request rate exceeds the current limit.",
                 "retry_after_ms": retry_after_ms,
             });
             let mut resp = (StatusCode::TOO_MANY_REQUESTS, axum::Json(body)).into_response();

@@ -578,6 +578,10 @@ impl Services {
         event_type: &str,
         messages: &BTreeMap<OwnedUserId, BTreeMap<String, Value>>,
     ) -> Result<()> {
+        // The API records the transaction even when the recipient gets nothing.
+        if self.store.is_shadow_banned(sender).await? {
+            return Ok(());
+        }
         // Remote recipients get one m.direct_to_device EDU per server.
         let mut by_server: BTreeMap<OwnedServerName, serde_json::Map<String, Value>> =
             BTreeMap::new();

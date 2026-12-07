@@ -11,6 +11,50 @@ use crate::{
 
 #[async_trait]
 impl UserStore for SqliteStore {
+    async fn account_rates(&self) -> Result<Vec<(String, i64, i64)>> {
+        Ok(sqlx::query_as(
+            "SELECT user_id,messages_per_second,burst_count FROM admin_account_rates",
+        )
+        .fetch_all(&self.readers)
+        .await?)
+    }
+
+    async fn set_account_rate(&self, user: &UserId, rate: Option<(u32, u32)>) -> Result<()> {
+        if let Some((rate, burst)) = rate {
+            sqlx::query("INSERT INTO admin_account_rates(user_id,messages_per_second,burst_count) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET messages_per_second=excluded.messages_per_second,burst_count=excluded.burst_count")
+                .bind(user.as_str()).bind(i64::from(rate)).bind(i64::from(burst)).execute(&self.writer).await?;
+        } else {
+            sqlx::query("DELETE FROM admin_account_rates WHERE user_id=?")
+                .bind(user.as_str())
+                .execute(&self.writer)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn create_typed_user(&self, user: NewUser, kind: crate::AccountKind) -> Result<User> {
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
+        let user = super::registration::insert_user(&mut tx, user).await?;
+        sqlx::query("INSERT INTO admin_account_types (user_id,kind) VALUES (?,?)")
+            .bind(user.user_id.as_str())
+            .bind(kind.as_str())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(user)
+    }
+
+    async fn set_user_type(&self, user: &UserId, kind: Option<crate::AccountKind>) -> Result<()> {
+        if let Some(kind) = kind {
+            sqlx::query("INSERT INTO admin_account_types (user_id,kind) VALUES (?,?) ON CONFLICT(user_id) DO UPDATE SET kind=excluded.kind").bind(user.as_str()).bind(kind.as_str()).execute(&self.writer).await?;
+        } else {
+            sqlx::query("DELETE FROM admin_account_types WHERE user_id=?")
+                .bind(user.as_str())
+                .execute(&self.writer)
+                .await?;
+        }
+        Ok(())
+    }
     async fn create_user(&self, user: NewUser) -> Result<User> {
         Self::create_user(self, user).await
     }
@@ -127,6 +171,67 @@ impl UserStore for SqliteStore {
 
     async fn set_suspended(&self, user_id: &UserId, suspended: bool) -> Result<()> {
         Self::set_suspended(self, user_id, suspended).await
+    }
+
+    async fn is_shadow_banned(&self, user: &UserId) -> Result<bool> {
+        Ok(
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM admin_shadow_bans WHERE user_id=?)")
+                .bind(user.as_str())
+                .fetch_one(&self.readers)
+                .await?,
+        )
+    }
+    async fn set_shadow_ban(&self, user: &UserId, enabled: bool) -> Result<()> {
+        let sql = if enabled {
+            "INSERT INTO admin_shadow_bans (user_id) VALUES (?) ON CONFLICT DO NOTHING"
+        } else {
+            "DELETE FROM admin_shadow_bans WHERE user_id=?"
+        };
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(user.as_str())
+            .execute(&self.writer)
+            .await?;
+        Ok(())
+    }
+    async fn registered_terms(&self, user: &UserId) -> Result<Option<(String, crate::Ts)>> {
+        Ok(sqlx::query_as(
+            "SELECT version, accepted_ts FROM registration_terms_acceptances WHERE user_id = ?",
+        )
+        .bind(user.as_str())
+        .fetch_optional(&self.readers)
+        .await?)
+    }
+    async fn account_deadline(&self, user: &UserId) -> Result<Option<crate::Ts>> {
+        Ok(
+            sqlx::query_scalar("SELECT deadline FROM admin_account_validity WHERE user_id=?")
+                .bind(user.as_str())
+                .fetch_optional(&self.readers)
+                .await?,
+        )
+    }
+    async fn admin_membership_count(
+        &self,
+        user: &UserId,
+        since: crate::Ts,
+        invites: bool,
+    ) -> Result<i64> {
+        let sql = if invites {
+            "SELECT COUNT(*) FROM events WHERE event_type='m.room.member' AND sender=? AND received_ts>=? AND NOT rejected AND NOT soft_failed AND json_extract(COALESCE(original_json,json),'$.content.membership')='invite'"
+        } else {
+            "SELECT COUNT(DISTINCT room_id) FROM events WHERE event_type='m.room.member' AND state_key=? AND received_ts>=? AND NOT rejected AND NOT soft_failed AND json_extract(COALESCE(original_json,json),'$.content.membership')='join'"
+        };
+        Ok(sqlx::query_scalar(sql)
+            .bind(user.as_str())
+            .bind(since)
+            .fetch_one(&self.readers)
+            .await?)
+    }
+
+    async fn admin_users(
+        &self,
+        query: &crate::AdminUserQuery,
+    ) -> Result<(Vec<crate::AdminUser>, i64)> {
+        crate::admin_users::sqlite(&self.readers, query).await
     }
 
     async fn list_users(&self, query: &UserListQuery) -> Result<(Vec<User>, i64)> {
