@@ -10,7 +10,8 @@
 //! was sent: a sync that waits for news counts its wait), `bytes` (the body's announced
 //! length), `user` and `device` of a signed-in client or `server` of a signed federation
 //! request, `errcode` of an error answer, `agent` (the client's user agent, shortened), and
-//! `client` (its address) only when `logging.request_client_address` is on. The format is
+//! `client` (its address) only when `logging.request_client_address` is on. For browser
+//! requests, `origin` identifies the web app by scheme, host and port. The format is
 //! documented in docs/deployment.md, "The request log"; the watch job reads it.
 
 use std::{
@@ -25,6 +26,7 @@ use axum::{
     middleware::Next,
     response::Response,
 };
+use http::{HeaderMap, header};
 use ruma::{DeviceId, OwnedDeviceId, OwnedServerName, OwnedUserId, ServerName, UserId};
 
 use crate::AppState;
@@ -79,24 +81,85 @@ impl RequestWho {
 }
 
 /// Logs each request when its answer is ready; see the module's documentation.
-pub(crate) async fn middleware(
-    State(app): State<AppState>,
-    mut req: Request,
-    next: Next,
-) -> Response {
-    let began = Instant::now();
-    let who = RequestWho::default();
-    req.extensions_mut().insert(who.clone());
-    let method = req.method().clone();
+pub(crate) async fn middleware(State(app): State<AppState>, req: Request, next: Next) -> Response {
     let route = match req.extensions().get::<MatchedPath>() {
         Some(matched) => matched.as_str().to_owned(),
         // Not an endpoint of this server: its path as asked (without the query), shortened.
         None => shortened(req.uri().path()),
     };
+    log_request(&app, req, next, route).await
+}
+
+/// The embedded authorization server dispatches through an opaque service, so Axum
+/// cannot supply its inner `MatchedPath` here. Only public route templates enter the log.
+pub(crate) async fn oauth_middleware(
+    State((app, prefix)): State<(AppState, Arc<str>)>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path();
+    let suffix = match path {
+        "/"
+        | "/.well-known/oauth-authorization-server"
+        | "/.well-known/openid-configuration"
+        | "/oauth2/registration"
+        | "/oauth2/token"
+        | "/oauth2/revoke"
+        | "/oauth2/device"
+        | "/oauth2/authorize"
+        | "/login"
+        | "/logout"
+        | "/register/captcha"
+        | "/recover"
+        | "/account/email"
+        | "/register"
+        | "/register/email"
+        | "/consent"
+        | "/link"
+        | "/assets/style.css"
+        | "/account"
+        | "/account/"
+        | "/account/profile"
+        | "/account/identities"
+        | "/account/sessions"
+        | "/account/session"
+        | "/account/sign-out"
+        | "/account/password"
+        | "/account/deactivate"
+        | "/account/cross-signing" => path,
+        _ => {
+            let mut segments = path.split('/').skip(1);
+            match (
+                segments.next(),
+                segments.next(),
+                segments.next(),
+                segments.next(),
+            ) {
+                (Some("rendezvous"), Some(id), None, None) if !id.is_empty() => "/rendezvous/{id}",
+                (Some("oidc"), Some(provider), Some("start"), None) if !provider.is_empty() => {
+                    "/oidc/{provider}/start"
+                }
+                (Some("oidc"), Some(provider), Some("callback"), None) if !provider.is_empty() => {
+                    "/oidc/{provider}/callback"
+                }
+                _ => "/{*rest}",
+            }
+        }
+    };
+    let route = format!("{prefix}{suffix}");
+    log_request(&app, req, next, route).await
+}
+
+async fn log_request(app: &AppState, mut req: Request, next: Next, route: String) -> Response {
+    let began = Instant::now();
+    let who = RequestWho::default();
+    req.extensions_mut().insert(who.clone());
+    let method = req.method().clone();
     let agent = req
         .headers()
         .get(http::header::USER_AGENT)
         .map(|v| shortened(&String::from_utf8_lossy(v.as_bytes())));
+    let origin = web_origin(req.headers());
     let client = app.config.request_log_client_address.then(|| {
         let peer = req
             .extensions()
@@ -136,9 +199,44 @@ pub(crate) async fn middleware(
         errcode = errcode.as_deref().map(tracing::field::display),
         agent = agent.as_deref(),
         client = client.as_deref().map(tracing::field::display),
+        origin = origin.as_deref(),
         "request"
     );
     response
+}
+
+/// Keep only a web origin. A Referer can include room names, query tokens or fragments.
+/// An explicit opaque or malformed Origin must not be attributed using another header.
+fn web_origin(headers: &HeaderMap) -> Option<String> {
+    let is_origin = headers.contains_key(header::ORIGIN);
+    let name = if is_origin {
+        header::ORIGIN
+    } else {
+        header::REFERER
+    };
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
+
+    let (scheme, rest) = value.split_once("://")?;
+    if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")) {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty()
+        || (is_origin && authority != rest)
+        || authority.contains(['@', '\\'])
+        || authority.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return None;
+    }
+
+    let url = reqwest::Url::parse(&format!("{scheme}://{authority}")).ok()?;
+    let origin = url.origin().ascii_serialization();
+    // A DNS name can occupy 254 bytes, plus the scheme and an optional port.
+    (origin.len() <= 268).then_some(origin)
 }
 
 /// The Matrix error code of an error answer, read from its JSON body; the answer itself goes
@@ -206,5 +304,38 @@ mod tests {
     fn long_text_is_shortened() {
         assert_eq!(shortened("short"), "short");
         assert_eq!(shortened(&"é".repeat(500)).chars().count(), MAX_TEXT);
+    }
+
+    #[test]
+    fn browser_origin_is_canonical_and_takes_precedence() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::REFERER,
+            "https://CHAT.example:443/rooms/private?token=secret#reply"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(
+            web_origin(&headers).as_deref(),
+            Some("https://chat.example")
+        );
+        headers.insert(header::ORIGIN, "http://[::1]:8080".parse().unwrap());
+        assert_eq!(web_origin(&headers).as_deref(), Some("http://[::1]:8080"));
+        for invalid in [
+            "null",
+            "/relative",
+            "https:///secret",
+            "file://chat.example",
+            "https://chat.example/path",
+            "https://chat.example?token=secret",
+            "https://name:password@chat.example",
+            "https://a.example https://b.example",
+        ] {
+            headers.insert(header::ORIGIN, invalid.parse().unwrap());
+            assert_eq!(web_origin(&headers), None, "{invalid}");
+        }
+        headers.insert(header::ORIGIN, "https://one.example".parse().unwrap());
+        headers.append(header::ORIGIN, "https://two.example".parse().unwrap());
+        assert_eq!(web_origin(&headers), None);
     }
 }

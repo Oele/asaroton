@@ -344,6 +344,27 @@ def run(hs, peers):
         except urllib.error.HTTPError as e:
             return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
 
+    # The issuer's own routes are mounted outside the Matrix API's CORS and rate limits.
+    # Static endpoints, dynamic routes and unknown paths are still recorded exactly once.
+    marker = "oauth-requestlog-test"
+    private = "private-oauth-journal-fixture"
+    prefix = urllib.parse.urlsplit(meta["issuer"]).path.rstrip("/")
+    cases = [
+        ("POST", "oauth2/token", "oauth2/token", f"grant_type=refresh_token&refresh_token={private}".encode()),
+        ("GET", f"rendezvous/{private}", "rendezvous/{id}", None),
+        ("GET", f"oidc/{private}/callback", "oidc/{provider}/callback", None),
+        ("GET", f"unknown/{private}", "{*rest}", None),
+    ]
+    for method, suffix, template, body in cases:
+        status, _, _ = raw(method, meta["issuer"] + suffix + "?code=" + private, body,
+                           {"User-Agent": marker, "Content-Type": "application/x-www-form-urlencoded"})
+        expected = f"method={method} route={prefix}/{template} status={status} "
+        matches = [line for line in hs.log_lines("asaroton::request") if marker in line and expected in line]
+        check(len(matches) == 1, f"one OAuth request record for {method} {template} ({status})")
+    marked = [line for line in hs.log_lines("asaroton::request") if marker in line]
+    check(len(marked) == len(cases) and all(private not in line for line in marked),
+          "the OAuth journal omits form secrets, query strings and opaque path components")
+
     st, h, created = raw("POST", hs.url + "/_matrix/client/unstable/org.matrix.msc4108/rendezvous", b"hello from the new device",
                          {"Content-Type": "text/plain", "Origin": "https://app.example.org"})
     session = json.loads(created or b"{}").get("url")

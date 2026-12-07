@@ -614,20 +614,20 @@ pub async fn serve(
     // they keep their own CORS headers and rate limits (the pages get no CORS at all); its QR
     // rendezvous sits among the client API's routes, under their layers.
     let oauth = crate::oauth::start(&services, &config).await?;
-    let app = asaroton_api::build_router(Arc::new(App {
+    let app = Arc::new(App {
         limiter: asaroton_api::ratelimit::Limiter::default(),
         services: Arc::clone(&services),
         federation,
         sfu_router,
         oauth_client_router: oauth.as_ref().map(lithostroton::Embedded::client_router),
-    }));
+    });
     let app = match &oauth {
         Some(embedded) => {
             let path = crate::oauth::oauth_path(&config)?;
             tracing::info!(path, "OAuth 2.0 sign-in served here");
-            app.nest(path, embedded.router())
+            asaroton_api::build_router_with_oauth(app, path, embedded.router())
         }
-        None => app,
+        None => asaroton_api::build_router(app),
     };
 
     // One certificate from the ACME certificate authority for every listener with

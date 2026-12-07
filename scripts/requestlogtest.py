@@ -11,6 +11,7 @@ may be no proxy at all. On a throwaway server with a mock server `remote`, each 
   * for a federation request signed by `remote`: the server;
   * for a path that is no endpoint: the path as asked, shortened, never its query;
   * no access token anywhere, also not one given in the query string;
+  * the browser origin for web requests, including preflights, without the referring page;
   * no client address by default; with `logging.request_client_address` on, `client=127.0.0.1`;
   * the answers themselves unchanged (an error's body still reaches the client whole).
 
@@ -38,8 +39,8 @@ def run(hs, peers):
     room_id = room.get("room_id", "")
     check(st == 200 and device and room_id, f"Alice has a device and a room ({device}, {st})")
 
-    def call(path, tok=None, query=""):
-        r = urllib.request.Request(hs.url + path + query)
+    def call(path, tok=None, query="", headers=None):
+        r = urllib.request.Request(hs.url + path + query, headers=headers or {})
         r.add_header("User-Agent", AGENT)
         if tok:
             r.add_header("Authorization", "Bearer " + tok)
@@ -54,8 +55,18 @@ def run(hs, peers):
                 return e.code, {"text": body[:200].decode(errors="replace")}
 
     q = urllib.parse.quote
-    st, _ = call(f"/_matrix/client/v3/rooms/{q(room_id)}/messages", token, "?dir=b&limit=5")
+    web_origin = "https://chat.example.org"
+    referer = "https://other.example.org:8443/private-page?access_token=secret-in-referer"
+    st, _ = call(f"/_matrix/client/v3/rooms/{q(room_id)}/messages", token, "?dir=b&limit=5",
+                 headers={"Origin": web_origin, "Referer": referer})
     check(st == 200, f"Alice reads her room's messages ({st})")
+    st, _ = call("/_matrix/client/v3/account/whoami", token, headers={"Referer": referer})
+    check(st == 200, f"Alice loads her account from a referring page ({st})")
+    preflight = urllib.request.Request(hs.url + "/_matrix/client/v3/sync", method="OPTIONS",
+                                       headers={"Origin": web_origin, "Access-Control-Request-Method": "GET"})
+    with urllib.request.urlopen(preflight, timeout=30) as resp:
+        check(resp.status == 204 and resp.headers.get("Access-Control-Allow-Origin") in ("*", web_origin),
+              "the browser receives its CORS preflight response")
     st, r = call("/_matrix/client/v3/rooms/%21nothere%3Aexample.org/state", token)
     check(st in (403, 404) and r.get("errcode") in ("M_FORBIDDEN", "M_NOT_FOUND"), f"and asks for a room that is not there ({st}, {r})")
     st, r = call("/_matrix/client/v3/account/whoami", None, "?access_token=not_a_known_token")
@@ -82,15 +93,22 @@ def run(hs, peers):
 
     one("a client's request: route without IDs, status, time, user, device, app",
         "method=GET", "route=/_matrix/client/v3/rooms/{room_id}/messages", "status=200", " ms=",
-        f"user={alice}", f"device={device}", AGENT, absent=(room_id, "dir=b"))
+        f"user={alice}", f"device={device}", AGENT, f'origin="{web_origin}"', absent=(room_id, "dir=b"))
+    one("when Origin is absent the log uses only the origin of the referring page",
+        "route=/_matrix/client/v3/account/whoami", f"user={alice}", 'origin="https://other.example.org:8443"')
+    one("the OPTIONS preflight is visible before a client has authenticated",
+        "method=OPTIONS", "route=/_matrix/client/v3/sync", "status=204", f'origin="{web_origin}"',
+        absent=("user=", "device="))
     one("an error answer has its error code", "route=/_matrix/client/v3/rooms/{room_id}/state", f"user={alice}",
         "errcode=M_", absent=("nothere",))
     one("an unknown token: 401 with M_UNKNOWN_TOKEN, nobody named", "route=/_matrix/client/v3/account/whoami", "status=401",
-        "errcode=M_UNKNOWN_TOKEN", absent=("user=", "not_a_known_token"))
+        "errcode=M_UNKNOWN_TOKEN", absent=("user=", "origin=", "not_a_known_token"))
     one("a path that is no endpoint: as asked, without its query", "route=/wp-login.php", "status=404", absent=("secret",))
     one("a signed federation request names the server", "route=/_matrix/federation/v1/query/profile", "status=200",
         f"server={remote.name}", absent=("user=",))
     log = open(hs.log, errors="replace").read()
+    check("private-page" not in log and "secret-in-referer" not in log,
+          "the referring page and its query are absent from the log")
     check(token not in log and "not_a_known_token" not in log, "no access token is in the log, not from the query either")
     check(not any(" client=" in line for line in request_lines()), "no client address by default")
 

@@ -115,12 +115,23 @@ pub fn build_router(state: AppState) -> Router {
             state.clone(),
             crate::ratelimit::middleware,
         ))
+        .layer(axum::middleware::from_fn(cors_and_options))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::request_log::middleware,
         ))
-        .layer(axum::middleware::from_fn(cors_and_options))
         .with_state(state)
+}
+
+/// Keep the authorization server's own CORS and rate limits while including its
+/// requests in the homeserver journal under the configured mount path.
+pub fn build_router_with_oauth(state: AppState, path: &str, oauth: Router) -> Router {
+    let app = build_router(state.clone());
+    let logged = oauth.layer(axum::middleware::from_fn_with_state(
+        (state, std::sync::Arc::<str>::from(path)),
+        crate::request_log::oauth_middleware,
+    ));
+    app.nest(path, logged)
 }
 
 /// Logs a request for an endpoint this server does not implement. The watch job counts these

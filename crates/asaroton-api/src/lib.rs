@@ -22,7 +22,7 @@ use asaroton_service::Services;
 
 pub use error::{Error, Result};
 pub use extract::{Ruma, RumaResponse};
-pub use router::{build_router, route, route_with_extra_paths};
+pub use router::{build_router, build_router_with_oauth, route, route_with_extra_paths};
 
 /// Everything handlers can reach. Derefs to [`Services`] so client handlers use it directly.
 pub struct App {

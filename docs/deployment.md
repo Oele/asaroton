@@ -446,6 +446,7 @@ proxy's access log it says who asked and which Matrix error came back. A line ha
 | `errcode` | the Matrix error code of an error answer |
 | `agent` | the client's `User-Agent`, at most 120 characters |
 | `client` | the client's address, only with `request_client_address = true` under `[logging]`; behind a reverse proxy it is the proxy's own address unless `rate_limiting.trust_x_forwarded_for` is on (then the last `X-Forwarded-For` entry, the one the proxy added) |
+| `origin` | the HTTP(S) origin supplied by the client, for example `https://chat.example.org`. If the `Origin` header is absent, Asaroton extracts the origin from `Referer`. Only the scheme, host and optional port are recorded. Use this field to recognize a web app whose user agent names the browser. |
 
 For example:
 
@@ -454,10 +455,16 @@ INFO asaroton::request: request method=GET route=/_matrix/client/v3/rooms/{room_
 INFO asaroton::request: request method=POST route=/_matrix/client/unstable/org.matrix.simplified_msc3575/sync status=400 ms=3 bytes=82 user=@alice:example.org device=XROYZYYEQG errcode=M_UNKNOWN_POS agent="Element X/1.0"
 ```
 
+The log includes CORS preflight responses. A proxy can also answer before a request reaches
+Asaroton, for example if the server is down. Such requests have no Asaroton log entry.
+A missing entry cannot establish which status a proxy returned or whether the client
+received the response body.
+
 `asaroton::request=off` in `logging.filter` switches it off. Sync answers and failures have
 lines of their own at DEBUG (`sliding sync answered`, `sliding sync failed`, `sync answered`,
-`sync failed`) with the connection and how long the server waited. Requests to the embedded
-authorization server's own pages (`[oauth]`) are not in the request log.
+`sync failed`) with the connection and how long the server waited. With the embedded
+authorization server enabled, its requests are recorded under the configured OAuth mount.
+The logged route omits dynamic identifiers and query parameters.
 
 When a successful read of the event authorization graph takes at least one second,
 the store logs `slow auth subgraph read` at INFO. `seed_count` is the number of
