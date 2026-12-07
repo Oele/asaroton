@@ -155,8 +155,21 @@ pub fn routes(router: Router<AppState>) -> Router<AppState> {
     let r = route::<c::profile::set_display_name::v3::Request, _, _>(r, account::set_display_name);
     let r = route::<c::profile::get_avatar_url::v3::Request, _, _>(r, account::get_avatar_url);
     let r = route::<c::profile::set_avatar_url::v3::Request, _, _>(r, account::set_avatar_url);
-    // Custom profile fields (v1.16). Static `displayname`/`avatar_url` routes above win.
+    // Axum selects the literal GET/PUT paths before the generic profile-field path.
+    // Register DELETE there too, supplying the field Ruma expects as its second path argument.
+    let delete_profile_field = |field| {
+        axum::routing::delete(profile_field_delete_handler)
+            .route_layer(axum::Extension(crate::extract::StaticPathArg(field)))
+    };
     let r = r
+        .route(
+            "/_matrix/client/v3/profile/{user_id}/displayname",
+            delete_profile_field("displayname"),
+        )
+        .route(
+            "/_matrix/client/v3/profile/{user_id}/avatar_url",
+            delete_profile_field("avatar_url"),
+        )
         .route(
             "/_matrix/client/v3/profile/{user_id}/{key}",
             axum::routing::get(profile_field_get_handler)

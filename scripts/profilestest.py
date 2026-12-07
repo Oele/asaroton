@@ -107,6 +107,28 @@ def run(hs, peers):
     _, users = sync("plain")
     check(users is None, "a connection without the extension gets nothing of it")
 
+    profile = f"/_matrix/client/v3/profile/{q(bob)}"
+    fields = {"displayname": "Bob", "avatar_url": "mxc://example.org/bob"}
+    for key, value in fields.items():
+        st, r = hs.req("PUT", f"{profile}/{key}", {key: value}, b_token)
+        assert st == 200, r
+    for key, value in fields.items():
+        path = f"{profile}/{key}"
+        other = "avatar_url" if key == "displayname" else "displayname"
+        st, field = hs.req("GET", path, None, b_token)
+        check(st == 200 and field.get(key) == value, f"Bob reads his {key} after setting it")
+        for attempt in (1, 2):
+            st, r = hs.req("DELETE", path, None, b_token)
+            check(st == 200 and r == {}, f"DELETE {key}, attempt {attempt} ({st}, {r})")
+            st, current = hs.req("GET", profile, None, b_token)
+            check(st == 200 and key not in current and current.get(other) == fields[other],
+                  f"only {key} is absent after DELETE attempt {attempt}")
+        legacy_path = f"/_matrix/client/r0/profile/{q(bob)}/{key}"
+        st, r = hs.req("PUT", legacy_path, {key: value}, b_token)
+        assert st == 200, r
+        st, field = hs.req("GET", legacy_path, None, b_token)
+        check(st == 200 and field.get(key) == value, f"legacy clients can still set and read {key}")
+
 
 if __name__ == "__main__":
     run_lab(["mock"], run)

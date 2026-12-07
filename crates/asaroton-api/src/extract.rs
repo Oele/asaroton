@@ -39,6 +39,10 @@ const MAX_FEDERATION_BODY_BYTES: usize = 20 * 1024 * 1024;
 /// takes up to ~40 times the size of its text (a 64 MiB array of zeros took 2.4 GB).
 const MAX_JSON_VALUE_BYTES: usize = 1024 * 1024;
 
+/// A literal final path segment used as a parameter by the Ruma endpoint.
+#[derive(Clone, Copy)]
+pub(crate) struct StaticPathArg(pub &'static str);
+
 /// A parsed, authenticated request.
 #[derive(Debug)]
 pub struct Ruma<T> {
@@ -319,7 +323,10 @@ where
                 Ok(params) => params.iter().map(|(_, v)| v.to_owned()).collect(),
                 Err(_) => Vec::new(),
             };
-        let path_args: Vec<&str> = path_args.iter().map(String::as_str).collect();
+        let mut path_args: Vec<&str> = path_args.iter().map(String::as_str).collect();
+        if let Some(arg) = parts.extensions.get::<StaticPathArg>() {
+            path_args.push(arg.0);
+        }
         // No Matrix identifier, type or key holds a NUL character, and the database cannot
         // store one (tracker issue 67): refused here, before it fails deeper down.
         if path_args
