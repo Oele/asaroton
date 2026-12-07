@@ -127,13 +127,22 @@ an application account for connections from that network. The Compose example pr
 
 ### Backup and restore
 
-Before an upgrade, stop the homeserver, keep MySQL running if used, and save the
-database, configuration and data directory at the same point in time. Keep this
-backup private. From the instance directory, create a new destination.
+Before an upgrade, stop the homeserver and leave MySQL running if used. Save the
+database, configuration and data directory together. Include any certificates or
+secret files the configuration references elsewhere. Choose a private backup
+directory outside the instance directory or container bind mount. In the examples,
+`source_dir` is the absolute path to the source checkout.
 
 ```sh
 umask 077
-backup=$(mktemp -d "$pilot_dir/backup-XXXXXXXX")
+install -d -m 700 "$HOME/asaroton-backups"
+backup=$(mktemp -d "$HOME/asaroton-backups/backup-XXXXXXXX")
+```
+
+**Source installation.** From the instance directory, save the configuration and
+the entire data directory, including uploaded media and optional state.
+
+```sh
 cp -p asaroton.toml "$backup/"
 cp -a data "$backup/"
 ```
@@ -145,27 +154,56 @@ the standalone database and refuses to replace an earlier snapshot.
 python3 "$source_dir/scripts/sqlite-backup.py" db/asaroton.sqlite "$backup/database.sqlite"
 ```
 
-For MySQL, use the Oracle 8.4 client tools and the credentials for this instance.
-The password prompts here use the original password.
+**Container installation.** From the host directory mounted at `/data`, save
+everything in the mount, including `asaroton.toml`, `media/`, saved sync state
+and any `acme/` directory. Use a backup account that can traverse the mount and
+read its private files. With rootless Docker, some files are readable only by the
+host user ID mapped to the container user. For SQLite, snapshot the database separately.
 
 ```sh
-mysqldump --host=127.0.0.1 --user=asaroton --password --single-transaction \
+tar --exclude='./asaroton.sqlite' --exclude='./asaroton.sqlite-wal' \
+  --exclude='./asaroton.sqlite-shm' --exclude='./asaroton.sqlite-journal' \
+  -cf "$backup/mount.tar" .
+python3 "$source_dir/scripts/sqlite-backup.py" asaroton.sqlite "$backup/database.sqlite"
+```
+
+For a MySQL container, archive the whole mount with `tar -cf "$backup/mount.tar" .`.
+For either MySQL installation, use the Oracle 8.4 client tools to dump the configured
+database. Substitute its host, port and database name in the local example below.
+Use a client on the database's Docker network if needed.
+
+```sh
+mysqldump --host=127.0.0.1 --port=3306 --user=asaroton --password --single-transaction \
   --no-tablespaces --set-gtid-purged=OFF --hex-blob --triggers asarotonpilot > "$backup/database.sql"
 ```
 
-Check the dump command's exit status before accepting the backup. Restore into a
-fresh instance directory with a copy of the binary, the saved configuration and
-`data/`. For SQLite, copy `database.sqlite` to the new `db/asaroton.sqlite`.
+Check every command's exit status before accepting the backup. For a source
+installation, restore the binary, saved configuration and `data/` to a fresh
+instance directory. For SQLite, create `db/` there and copy `database.sqlite` to
+`db/asaroton.sqlite`.
+
+For a container, restore the archive into a new empty host directory.
+
+```sh
+restore=$(mktemp -d "$HOME/asaroton-restored-XXXXXXXX")
+tar -xf "$backup/mount.tar" -C "$restore"
+```
+
+For SQLite, also run `cp -p "$backup/database.sqlite" "$restore/asaroton.sqlite"`.
+Mount the restored directory at `/data`. Give the container's mapped non-root user
+permission to read the configuration, write to the directory and update the
+restored SQLite database, media and other writable files.
+
 For MySQL, provision an empty database with the application's grants, such as
 `asarotonrestored`, then import it.
 
 ```sh
-mysql --host=127.0.0.1 --user=asaroton --password asarotonrestored < "$backup/database.sql"
+mysql --host=127.0.0.1 --port=3306 --user=asaroton --password asarotonrestored < "$backup/database.sql"
 ```
 
-Set the restored configuration's database URL to the new file or database and keep
-the original server name. Restore any external certificate or secret files referenced
-by the configuration. In isolation, run `migrate`, `show-key` and `serve` against
+Keep the original server name and set the restored configuration's database URL to
+the restored file or database. Restore the external files referenced by the
+configuration. In isolation, run `migrate`, `show-key` and `serve` against
 the restored copy. Compare the original key ID and public key, fetch the last
 acknowledged message with an existing session, and download a known upload to verify
 its bytes.
