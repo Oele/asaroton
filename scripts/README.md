@@ -101,6 +101,30 @@ instance's client listener and registration secret. It prompts for the new userâ
 python3 scripts/adduser.py alice --config "$HOME/asaroton-pilot/asaroton.toml"
 ```
 
+### Container build
+
+From the source checkout, select the pilot Cargo features when building the release image.
+Use `sqlite-pilot`, `mysql-pilot` or both. The default build supports PostgreSQL.
+
+```sh
+docker build --build-arg ASAROTON_FEATURES=sqlite-pilot,mysql-pilot -t asaroton:storage-pilot .
+docker run --rm --network none asaroton:storage-pilot migration-versions --database sqlite
+```
+
+For a local SQLite instance, put `asaroton.toml` in a dedicated directory and mount it at
+`/data`. Set `database_url = "sqlite:///data/asaroton.sqlite"`, `data_dir = "/data"` and
+the client listener to `0.0.0.0:8008`. Give the container's non-root user read access to
+the configuration and write access to the data directory. Run this command from that directory.
+
+```sh
+docker run --rm --mount "type=bind,source=$PWD,target=/data" \
+  -p 127.0.0.1:8008:8008 asaroton:storage-pilot
+```
+
+For MySQL, mount the configuration and media directory in the same way. Join the database's
+Docker network with `--network`, use the database hostname in `database_url` and provision
+an application account for connections from that network. The Compose example provisions PostgreSQL.
+
 ### Backup and restore
 
 Before an upgrade, stop the homeserver, keep MySQL running if used, and save the
