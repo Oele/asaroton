@@ -27,8 +27,25 @@ the original. Check that an existing session works and a known upload downloads 
 
 ## Upgrading an existing Asaroton database
 
-Before deploying, compare each host's database schema with the migrations in the candidate
-revision. For systemd installations managed by `scripts/deploy.sh`, its `status` command
+Before deploying, compare the database's recorded versions with the candidate binary's
+forward migrations for the same backend. The command reads no configuration and opens no
+database connection. SQLite and MySQL require builds with the corresponding pilot feature.
+
+| Database | Candidate command | Directory under `crates/asaroton-store/` | Query on the installed database |
+| --- | --- | --- | --- |
+| PostgreSQL | `asaroton migration-versions` | `migrations` | `SELECT version, success FROM _sqlx_migrations ORDER BY version;` |
+| SQLite | `asaroton migration-versions --database sqlite` | `migrations-sqlite` | `SELECT version, success FROM _sqlx_migrations ORDER BY version;` |
+| MySQL | `asaroton migration-versions --database mysql` | `migrations-mysql` | `SELECT version, success FROM asaroton_mysql_migrations ORDER BY version;` |
+
+Omitting `--database` selects PostgreSQL. From a checkout at the candidate commit,
+`git ls-tree --name-only HEAD:crates/asaroton-store/migrations` lists the PostgreSQL
+files. For SQLite or MySQL, substitute the directory listed for that backend. After
+migration, every row should report success and the ordered versions should match the
+binary's list.
+
+### PostgreSQL systemd deployments
+
+For PostgreSQL installations managed by `scripts/deploy.sh`, its `status` command
 prints `schema=` for the local host and the configured remote host. It queries both
 hosts even if the local status command fails and exits with the first failed command's
 status. The `running=` value
@@ -36,21 +53,6 @@ gives the first 12 hexadecimal characters of the installed binary's SHA-256 chec
 The receiver reports `image=match` when the unit's main process is running those bytes,
 `image=different` when it runs a different executable, and `image=unknown` when it
 cannot verify the process.
-On other installations the following read-only PostgreSQL query shows
-the recorded migrations and their outcomes.
-
-```sql
-SELECT version, success FROM _sqlx_migrations ORDER BY version;
-```
-
-From a checkout at the candidate Git commit, list its migrations with
-
-```sh
-git ls-tree --name-only HEAD:crates/asaroton-store/migrations
-```
-
-The candidate binary's `asaroton migration-versions` command prints its embedded forward
-migration versions in order. It reads no configuration and needs no database connection.
 
 For example, upgrading from schema 31 to a build whose last file is
 `0038_token_oauth_grants.sql` applies migrations 0032 through 0038 on first startup.

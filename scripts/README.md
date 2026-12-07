@@ -89,9 +89,10 @@ backend=sqlite             # use mysql for a MySQL instance
 ```
 
 In another terminal, `curl --fail http://127.0.0.1:8008/_matrix/client/versions`
-checks readiness. In this pilot revision SQLite lists migrations 1–24 and MySQL
-lists 1–31. Applied versions and checksums are stored in `_sqlx_migrations` on
-SQLite and `asaroton_mysql_migrations` on MySQL.
+checks readiness. After `migrate`, compare the recorded versions in ascending order with
+the list printed above. Every row should report success. The history table also stores each
+migration's checksum. For the read-only queries, see the
+[upgrade guide](../docs/deployment.md#upgrading-an-existing-asaroton-database).
 
 To create the first account, run the following from the source checkout in another
 terminal. Pass the same configuration file used by `serve` so the helper uses this
