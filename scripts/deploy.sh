@@ -96,6 +96,14 @@ check_revision() {
 }
 check_revision
 DESCRIPTION=$(git log -1 --format='%h %s' "$REVISION")
+# Keep the check and release on the configured build volume. Each gets its own
+# artifacts and Cargo fingerprints, including when a shared build directory is configured.
+TARGET_DIR=$(cargo metadata --locked --no-deps --format-version 1 |
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+mkdir -p -- "$TARGET_DIR"
+RELEASE_DIR=$(mktemp -d -- "$TARGET_DIR/asaroton-release-XXXXXXXX")
+trap 'rm -rf -- "$RELEASE_DIR"' EXIT
+
 echo "checking $DESCRIPTION"
 # Keep ten completed check logs. An overlapping check keeps its log locked while it writes.
 CHECK_LOGS="${XDG_CACHE_HOME:-$HOME/.cache}/asaroton-deploy"
@@ -109,7 +117,8 @@ mkdir -p "$CHECK_LOGS"
   flock -u 8
 
   status=0
-  scripts/check.sh >&9 2>&1 8<&- || status=$?
+  CARGO_TARGET_DIR="$RELEASE_DIR/check" CARGO_BUILD_BUILD_DIR="$RELEASE_DIR/check" \
+    scripts/check.sh >&9 2>&1 8<&- || status=$?
 
   flock 8
   touch -- "$CHECK_LOG"
@@ -130,13 +139,6 @@ mkdir -p "$CHECK_LOGS"
     die "scripts/check.sh fails; not deploying (full log: $CHECK_LOG)"
   fi
 ) 8<"$CHECK_LOGS"
-# Keep the release on the configured build volume. Another worktree can share the
-# normal target and intermediate directories, including Cargo's freshness fingerprints.
-TARGET_DIR=$(cargo metadata --locked --no-deps --format-version 1 |
-  python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
-mkdir -p -- "$TARGET_DIR"
-RELEASE_DIR=$(mktemp -d -- "$TARGET_DIR/asaroton-release-XXXXXXXX")
-trap 'rm -rf -- "$RELEASE_DIR"' EXIT
 # Cargo reports the executable under the selected target triple when one is configured.
 BINARY=$(CARGO_BUILD_BUILD_DIR="$RELEASE_DIR" cargo build --target-dir "$RELEASE_DIR" \
   --locked --release -p asaroton --bin asaroton --message-format=json-render-diagnostics |

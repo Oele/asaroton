@@ -30,8 +30,9 @@ class DeployCheckLogs(unittest.TestCase):
                        '  *) exit 2 ;;\nesac')
             executable(tools / "date", "echo 20260101-120000")
             executable(tools / "sudo", '[ "$*" = "-n /usr/local/sbin/asaroton-deploy backup-protocol" ] || exit 99\necho 1')
-            for name in ("cargo", "ssh"):
-                executable(tools / name, "exit 99")
+            executable(tools / "cargo", '[ "$1" = metadata ] || exit 99\n'
+                       'printf \'{"target_directory":"%s/target"}\\n\' "$HOME"')
+            executable(tools / "ssh", "exit 99")
             cache = root / "cache with spaces"
             logs = cache / "asaroton-deploy"
             logs.mkdir(parents=True)
