@@ -8,6 +8,7 @@ commit; the rest are tests that need a running server, tools for an operator, or
 From a checkout containing the storage pilots, build the homeserver with the feature for
 your database. These commands install a release binary in a user-owned directory on Linux.
 The workspace pins dependencies in `Cargo.lock`. The pilot checks used Rust 1.99.1.
+The standard Compose installation, systemd deployment scripts and Synapse import use PostgreSQL.
 
 ```sh
 umask 077
@@ -53,7 +54,8 @@ for both operations and kept binary logging enabled.
 ### First startup
 
 Create `asaroton.toml` in the instance directory. This example serves a local test
-instance over loopback. Keep the chosen `server_name` for the lifetime of the instance.
+instance over loopback. Choose unused listener ports if another instance runs on the same
+host. Keep the chosen `server_name` for the lifetime of the instance.
 Run all commands from this directory so the relative paths resolve consistently.
 
 ```toml
@@ -73,6 +75,10 @@ Percent-encode special characters in the password in the URL. Keep the configura
 readable only to the account running Asaroton. Inspect the binary's embedded migration
 versions, apply them and record the public signing key before startup.
 
+To create local accounts with `adduser.py`, set `shared_secret` in the `[registration]`
+section of this instance's configuration before startup. Use a random secret unique to
+the instance. Public registration can stay closed.
+
 ```sh
 bin=./bin/asaroton
 backend=sqlite             # use mysql for a MySQL instance
@@ -86,6 +92,14 @@ In another terminal, `curl --fail http://127.0.0.1:8008/_matrix/client/versions`
 checks readiness. In this pilot revision SQLite lists migrations 1–24 and MySQL
 lists 1–31. Applied versions and checksums are stored in `_sqlx_migrations` on
 SQLite and `asaroton_mysql_migrations` on MySQL.
+
+To create the first account, run the following from the source checkout in another
+terminal. Pass the same configuration file used by `serve` so the helper uses this
+instance's client listener and registration secret. It prompts for the new user’s password.
+
+```sh
+python3 scripts/adduser.py alice --config "$HOME/asaroton-pilot/asaroton.toml"
+```
 
 ### Backup and restore
 
@@ -317,7 +331,7 @@ and removes its database when the checker exits.
 
 | Script | What it does |
 |---|---|
-| `scripts/adduser.py NAME [--admin]` | Registers a user through the shared-secret endpoint (see `docs/deployment.md`) |
+| `scripts/adduser.py NAME [--admin] [--config FILE]` | Registers a user on the client listener from the selected configuration. The default is `/etc/asaroton/asaroton.toml`. |
 | `scripts/deploy.sh [status]` | Checks, builds and deploys: this machine first, then the remote host named in `ASAROTON_DEPLOY_REMOTE` (see `docs/deployment.md`) |
 | `scripts/loadtest.py --users 50` | A synthetic client swarm against a running server |
 | `scripts/compare-synapse.py SYNAPSE_DSN ASAROTON_DSN` | After `asaroton import-synapse`: checks deactivation, administrator privileges and guest status by Matrix ID, and reports differences in the selected room and user data |
