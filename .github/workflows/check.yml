@@ -1,8 +1,8 @@
 # Check deploy backups with a private PostgreSQL cluster, then run scripts/check.sh
 # for formatting, clippy with warnings as errors, and all unit and store tests.
 #
-# The end-to-end tests (scripts/README.md) and the Complement suite are not run here: they
-# take a built server and, for Complement, Docker images and a quarter of an hour.
+# The storage sync job runs two homeservers across backup and restore on each backend.
+# The remaining end-to-end tests and Complement run separately (scripts/README.md).
 name: check
 
 on:
@@ -86,3 +86,30 @@ jobs:
         run: cargo clippy --locked -p asaroton-store -p asaroton --features asaroton/mysql-pilot --all-targets -- -D warnings
       - name: Exercise MySQL 8.4 with fresh and restored databases
         run: python3 -I scripts/test-mysql.py
+
+  storage-sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Install federation lab dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y postgresql libpq-dev python3-nacl
+      - name: Build the homeserver with both storage pilots
+        run: cargo build --locked -p asaroton --features sqlite-pilot,mysql-pilot
+      - name: Resume both clients after native database recovery
+        run: |
+          export PATH="$(pg_config --bindir):$PATH"
+          cluster=$(mktemp -d)
+          initdb -D "$cluster/data" --username=postgres --no-locale --encoding=UTF8 --auth=trust >/dev/null
+          pg_ctl -D "$cluster/data" -l "$cluster/postgres.log" -o "-k $cluster -c listen_addresses=''" -w start
+          trap 'pg_ctl -D "$cluster/data" -m fast -w stop' EXIT
+          export DATABASE_URL="postgresql://postgres@localhost/postgres?host=$cluster"
+          for backend in postgres sqlite mysql; do
+            /usr/bin/python3 scripts/storagesynctest.py --backend "$backend"
+          done
