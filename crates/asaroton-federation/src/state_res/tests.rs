@@ -732,6 +732,29 @@ impl Case {
     }
 
     /// State resolution with the given chains, every known event fetchable.
+    /// The conflicted state set's events, and the conflicted state subgraph worked out over
+    /// every event the case knows (the reference).
+    fn conflicted_and_subgraph(&self) -> (HashSet<OwnedEventId>, HashSet<OwnedEventId>) {
+        let mut set: StateMap<Vec<OwnedEventId>> = StateMap::new();
+        let keys: BTreeSet<_> = self.maps.iter().flat_map(|m| m.keys()).collect();
+        for key in keys {
+            let values: Vec<Option<&OwnedEventId>> = self.maps.iter().map(|m| m.get(key)).collect();
+            if values.iter().all(|v| *v == values[0]) {
+                continue;
+            }
+            let mut differing: Vec<OwnedEventId> = values.into_iter().flatten().cloned().collect();
+            differing.sort();
+            differing.dedup();
+            set.insert(key.clone(), differing);
+        }
+        let fetch = |id: &ruma::EventId| self.known.get(id).cloned();
+        let subgraph = conflicted_state_subgraph(&fetch, &set)
+            .iter()
+            .cloned()
+            .collect();
+        (set.into_values().flatten().collect(), subgraph)
+    }
+
     fn resolve_with(
         &self,
         chains: Vec<EventIdSet<OwnedEventId>>,
@@ -796,6 +819,10 @@ struct Coverage {
     state_unlike_before: Vec<u64>,
     state_unlike_before_v12: usize,
     missing: usize,
+    /// Room version 12 runs that left open events unwalked, and of those the ones whose
+    /// difference then held more than the true one.
+    skipped: usize,
+    skipped_differs: usize,
     resolution_errors: usize,
     reruns: usize,
     /// Events loaded by `resolve`, and stored in the rooms, over all runs.
@@ -866,7 +893,7 @@ async fn check_case<G: AuthGraph + ?Sized>(seed: u64, case: &Case, graph: &G, co
             cache
         };
         let cache = fill();
-        let chains = auth_chains(graph, &case.maps, &cache, limits)
+        let chains = auth_chains(graph, &case.maps, &cache, limits, false)
             .await
             .unwrap();
         let per_map: Vec<HashSet<OwnedEventId>> = chains.per_map.iter().map(to_set).collect();
@@ -913,6 +940,48 @@ async fn check_case<G: AuthGraph + ?Sized>(seed: u64, case: &Case, graph: &G, co
                 usize::from(chains.stats.read_unconflicted_links && !chains.stats.full_chain);
         }
 
+        // Room version 12: the open events resolved anyway (in the conflicted state set or
+        // the conflicted state subgraph) are not walked for. The subgraph is the spec's, and
+        // the difference differs from the true one only by such events, so the full
+        // conflicted set, and with it the state, is the same.
+        if case.version == RoomVersionId::V12 {
+            let cache = fill();
+            let chains = auth_chains(graph, &case.maps, &cache, limits, true)
+                .await
+                .unwrap();
+            let (conflicted, reference) = case.conflicted_and_subgraph();
+            let subgraph: HashSet<OwnedEventId> =
+                to_set(chains.subgraph.as_ref().expect("the subgraph asked for"));
+            assert_eq!(
+                subgraph, reference,
+                "seed {seed}, limits {limits:?}, warm {warm}: conflicted state subgraph"
+            );
+            let per_map: Vec<HashSet<OwnedEventId>> = chains.per_map.iter().map(to_set).collect();
+            let got = auth_difference(&per_map);
+            assert!(
+                expected.is_subset(&got),
+                "seed {seed}, limits {limits:?}, warm {warm}: an event of the true difference left out"
+            );
+            let outside = |d: &BTreeSet<OwnedEventId>| -> BTreeSet<OwnedEventId> {
+                d.iter()
+                    .filter(|id| !conflicted.contains(*id) && !subgraph.contains(*id))
+                    .cloned()
+                    .collect()
+            };
+            assert_eq!(
+                outside(&got),
+                outside(&expected),
+                "seed {seed}, limits {limits:?}, warm {warm}: the difference beyond the resolved-anyway events"
+            );
+            assert_eq!(
+                case.resolve_with(chains.per_map.clone()),
+                expected_state,
+                "seed {seed}, limits {limits:?}, warm {warm}: resolved state with the reduced walk"
+            );
+            cov.skipped += usize::from(chains.stats.skipped > 0);
+            cov.skipped_differs += usize::from(got != expected);
+        }
+
         // The whole of it: loading only what it needs.
         let cache = fill();
         let (resolved, stats) = match resolve(
@@ -946,8 +1015,11 @@ async fn check_case<G: AuthGraph + ?Sized>(seed: u64, case: &Case, graph: &G, co
                 asked.lock().insert(id.to_owned());
                 case.known.get(id).cloned()
             };
+            // The conflicted state subgraph is handed to the resolution, worked out from the
+            // links read for the chains: what working it out looks up is not asked by it.
+            let known = |id: &ruma::EventId| case.known.get(id).cloned();
             let _ = state::resolve(&case.rules, &case.maps, to_id_sets(&full), fetch, |c| {
-                Some(conflicted_state_subgraph(&fetch, c))
+                Some(conflicted_state_subgraph(&known, c))
             });
             let unknown = asked
                 .into_inner()
@@ -987,6 +1059,8 @@ async fn chains_give_the_full_chains_auth_difference_and_resolution() {
     // The cases must exercise what they are for.
     assert!(cov.with_difference > 200, "{cov:?}");
     assert!(cov.walked > 50, "{cov:?}");
+    assert!(cov.skipped > 20, "{cov:?}");
+    assert!(cov.skipped_differs > 0, "{cov:?}");
     assert!(cov.unstored > 100, "{cov:?}");
     assert!(cov.unstored_in_every_map > 10, "{cov:?}");
     assert!(cov.several_below_reads > 0, "{cov:?}");
@@ -1467,7 +1541,7 @@ async fn problem_b_of_msc4297_keeps_the_newest_power_levels() {
                 cache.insert(id.clone(), p.clone());
             }
         }
-        let reduced = auth_chains(&graph, &maps, &cache, WalkLimits::default())
+        let reduced = auth_chains(&graph, &maps, &cache, WalkLimits::default(), false)
             .await
             .unwrap();
         let per_map: Vec<HashSet<OwnedEventId>> = reduced.per_map.iter().map(to_set).collect();
@@ -1538,7 +1612,9 @@ async fn hand_case(
             for p in if warm { stored } else { &[] }.iter().chain(unstored) {
                 cache.insert(p.event_id().to_owned(), (*p).clone());
             }
-            let chains = auth_chains(&graph, maps, &cache, limits).await.unwrap();
+            let chains = auth_chains(&graph, maps, &cache, limits, false)
+                .await
+                .unwrap();
             let per_map: Vec<HashSet<OwnedEventId>> = chains.per_map.iter().map(to_set).collect();
             assert_eq!(
                 auth_difference(&per_map),
@@ -2054,7 +2130,7 @@ async fn measure_a_large_room(pool: sqlx::PgPool) {
 
             let cache = fill();
             let started = std::time::Instant::now();
-            let chains = auth_chains(&store, &maps, &cache, WalkLimits::default())
+            let chains = auth_chains(&store, &maps, &cache, WalkLimits::default(), false)
                 .await
                 .unwrap();
             new_part.push(started.elapsed());

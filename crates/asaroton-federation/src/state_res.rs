@@ -42,8 +42,14 @@
 //!
 //! Room version 12 adds the *conflicted state subgraph* to the events resolved: the events on
 //! a path of auth links from one conflicted event to another. Those lie in the conflicted
-//! events and `C`, so it is worked out in memory, from the events loaded for resolution (see
-//! [`conflicted_state_subgraph`]).
+//! events and `C`, whose links are all read, so it is worked out in memory from those links
+//! (see [`on_auth_paths`]) and handed to the resolution. Its full conflicted set is the
+//! conflicted state set, the subgraph and the auth difference together, so for an open event
+//! in the first two it does not matter whether it is in `K`: it is not walked for, and counts
+//! as in the difference. The difference these chains give is then the true one plus some of
+//! those events, and the full conflicted set, and with it the state, is the same. (In a long
+//! chain of one member's changes between two conflicted events, every open event is such an
+//! event, and the walk, which would go up from all of them, is not needed at all.)
 //!
 //! Then only the events the resolution reads are loaded: the conflicted events and everything
 //! below them (which holds the auth difference, the conflicted state subgraph, and every auth
@@ -204,6 +210,9 @@ pub(crate) struct ChainStats {
     pub(crate) read_unconflicted_links: bool,
     /// Whether the walk gave up and the unconflicted state's full chain was read.
     pub(crate) full_chain: bool,
+    /// Open events not walked for because they are resolved anyway: in the conflicted state
+    /// set or the conflicted state subgraph (room version 12).
+    pub(crate) skipped: usize,
     /// Time spent reading the links below the conflicted events, and in the walk (with the
     /// full chain read when it gave up).
     pub(crate) below_time: std::time::Duration,
@@ -221,6 +230,9 @@ pub(crate) struct Chains {
     pub(crate) conflicted: HashSet<OwnedEventId>,
     /// `C`: the auth chains of `conflicted`.
     pub(crate) below_conflicted: HashSet<OwnedEventId>,
+    /// The conflicted state subgraph, when asked for (room version 12): the one the
+    /// resolution is to be given, as the open events in it were not walked for.
+    pub(crate) subgraph: Option<EventIdSet<OwnedEventId>>,
     pub(crate) stats: ChainStats,
 }
 
@@ -269,11 +281,14 @@ impl Links {
 }
 
 /// The auth chains state resolution needs for `maps` (see the module documentation).
+/// With `subgraph` (state resolution v2.1, room version 12), the conflicted state subgraph is
+/// worked out too, and the open events in it or in the conflicted state set are not walked for.
 pub(crate) async fn auth_chains<G: AuthGraph + ?Sized>(
     graph: &G,
     maps: &[StateMap<OwnedEventId>],
     cache: &dyn EventCache,
     limits: WalkLimits,
+    subgraph: bool,
 ) -> Result<Chains> {
     let mut stats = ChainStats::default();
 
@@ -284,6 +299,7 @@ pub(crate) async fn auth_chains<G: AuthGraph + ?Sized>(
             auth_difference: HashSet::new(),
             conflicted: HashSet::new(),
             below_conflicted: HashSet::new(),
+            subgraph: subgraph.then(EventIdSet::new),
             stats,
         });
     };
@@ -311,6 +327,7 @@ pub(crate) async fn auth_chains<G: AuthGraph + ?Sized>(
             auth_difference: HashSet::new(),
             conflicted,
             below_conflicted: HashSet::new(),
+            subgraph: subgraph.then(EventIdSet::new),
             stats,
         });
     }
@@ -338,10 +355,35 @@ pub(crate) async fn auth_chains<G: AuthGraph + ?Sized>(
     stats.below_conflicted = below_conflicted.len();
     stats.open = open.len();
 
+    // Room version 12 resolves the conflicted state subgraph and the conflicted state set
+    // whatever the auth difference: whether an open event among them is in `K` changes
+    // nothing, so it is not walked for (it counts as not in `K`, so it is in the difference
+    // these chains give, beside the events of the true one). The subgraph lies in the
+    // conflicted events and `C`, whose links are all read: it is worked out from those, and
+    // the resolution is given this one.
+    let subgraph = subgraph.then(|| {
+        let mut set = EventIdSet::new();
+        for id in on_auth_paths(&conflicted, |id| links.out.get(id).cloned()) {
+            set.insert(id);
+        }
+        set
+    });
+    let resolved_anyway = |id: &OwnedEventId| {
+        subgraph
+            .as_ref()
+            .is_some_and(|sub| conflicted.contains(id) || sub.contains(id))
+    };
+    let walked: HashSet<OwnedEventId> = open
+        .iter()
+        .filter(|id| !resolved_anyway(id))
+        .cloned()
+        .collect();
+    stats.skipped = open.len() - walked.len();
+
     // R, for the open events: those in K, the unconflicted part of every chain.
     let mut in_unconflicted_chain: HashSet<OwnedEventId> = HashSet::new();
-    if !open.is_empty() {
-        let open: Vec<OwnedEventId> = open.iter().cloned().collect();
+    if !walked.is_empty() {
+        let walked: Vec<OwnedEventId> = walked.into_iter().collect();
         let mut uncached: Vec<OwnedEventId> = Vec::new();
         let mut direct: HashSet<&OwnedEventId> = HashSet::new();
         for id in &unconflicted {
@@ -361,7 +403,7 @@ pub(crate) async fn auth_chains<G: AuthGraph + ?Sized>(
             }
         }
         let walk = Walk {
-            undecided: &open,
+            undecided: &walked,
             unconflicted: &unconflicted,
             uncached: &uncached,
             direct: &direct,
@@ -375,7 +417,7 @@ pub(crate) async fn auth_chains<G: AuthGraph + ?Sized>(
         } else {
             stats.full_chain = true;
             let full = chain_of(graph, &unconflicted, &cached).await?;
-            open.into_iter().filter(|id| full.contains(id)).collect()
+            walked.into_iter().filter(|id| full.contains(id)).collect()
         };
         stats.walk_time = walk_started.elapsed();
     }
@@ -399,6 +441,7 @@ pub(crate) async fn auth_chains<G: AuthGraph + ?Sized>(
         auth_difference,
         conflicted,
         below_conflicted,
+        subgraph,
         stats,
     })
 }
@@ -715,7 +758,12 @@ pub(crate) async fn resolve<G: AuthGraph + ?Sized>(
     cache: &dyn EventCache,
     limits: WalkLimits,
 ) -> Result<(StateMap<OwnedEventId>, ResolveStats)> {
-    let chains = auth_chains(graph, maps, cache, limits).await?;
+    let subgraph = matches!(
+        &rules.state_res,
+        ruma::room_version_rules::StateResolutionVersion::V2(v2)
+            if v2.consider_conflicted_state_subgraph
+    );
+    let chains = auth_chains(graph, maps, cache, limits, subgraph).await?;
     let mut stats = ResolveStats {
         chains: chains.stats,
         ..ResolveStats::default()
@@ -776,7 +824,19 @@ pub(crate) async fn resolve<G: AuthGraph + ?Sized>(
                 p
             };
             let result = state::resolve(rules, maps, chains.per_map.clone(), fetch, |conflicted| {
-                Some(conflicted_state_subgraph(&fetch, conflicted))
+                // The subgraph the open events were left unwalked by, worked out from the
+                // same conflicted events.
+                debug_assert!(
+                    conflicted.values().flatten().collect::<HashSet<_>>()
+                        == chains.conflicted.iter().collect::<HashSet<_>>(),
+                    "the resolution's conflicted state set differs from the chains'"
+                );
+                Some(
+                    chains
+                        .subgraph
+                        .clone()
+                        .unwrap_or_else(|| conflicted_state_subgraph(&fetch, conflicted)),
+                )
             });
             (result, missed.into_inner())
         };
