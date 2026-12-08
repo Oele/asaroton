@@ -819,6 +819,8 @@ struct Coverage {
     state_unlike_before: Vec<u64>,
     state_unlike_before_v12: usize,
     missing: usize,
+    /// Walks that took citers they had read before from what they kept.
+    citers_reused: usize,
     /// Room version 12 runs that left open events unwalked, and of those the ones whose
     /// difference then held more than the true one.
     skipped: usize,
@@ -929,6 +931,8 @@ async fn check_case<G: AuthGraph + ?Sized>(seed: u64, case: &Case, graph: &G, co
             && limits.steps == WalkLimits::default().steps
         {
             cov.walked += usize::from(chains.stats.walked_for > 0);
+            // Events that came back to the frontier had their citers from the earlier read.
+            cov.citers_reused += usize::from(chains.stats.walk_read < chains.stats.walk_scanned);
             cov.full_chain += usize::from(chains.stats.full_chain);
         } else {
             cov.cut_short += usize::from(chains.stats.full_chain);
@@ -1060,6 +1064,7 @@ async fn chains_give_the_full_chains_auth_difference_and_resolution() {
     assert!(cov.with_difference > 200, "{cov:?}");
     assert!(cov.walked > 50, "{cov:?}");
     assert!(cov.skipped > 20, "{cov:?}");
+    assert!(cov.citers_reused > 10, "{cov:?}");
     assert!(cov.skipped_differs > 0, "{cov:?}");
     assert!(cov.unstored > 100, "{cov:?}");
     assert!(cov.unstored_in_every_map > 10, "{cov:?}");

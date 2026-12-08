@@ -205,6 +205,8 @@ pub(crate) struct ChainStats {
     /// Events the walk visited, and auth links it looked at.
     pub(crate) walk_visited: usize,
     pub(crate) walk_scanned: usize,
+    /// Of those links, the ones read from the store (each event's citers are read once).
+    pub(crate) walk_read: usize,
     /// Whether the walk read the auth events of the unconflicted events the cache does not
     /// hold (it needs them only to settle a much-cited event).
     pub(crate) read_unconflicted_links: bool,
@@ -554,6 +556,10 @@ impl Walk<'_> {
         let mut frontier: Vec<OwnedEventId> = self.undecided.to_vec();
         let mut scanned = 0usize;
         let mut steps = 0usize;
+        // The citers of the events whose citers were read in full: an event comes back to
+        // the frontier when it lies above more undecided events than before, and its citers
+        // are the same. Answers cut short by the limit are not kept.
+        let mut known_citers: HashMap<OwnedEventId, Vec<AuthCiter>> = HashMap::new();
         loop {
             for id in &frontier {
                 self.settle_if_cited(id, &above, &stored_cited, &index, &mut found);
@@ -572,7 +578,9 @@ impl Walk<'_> {
                 return Ok(None);
             }
             let remaining = self.limits.scanned.saturating_sub(scanned);
-            let answer = graph.citers(&frontier, remaining + 1).await?;
+            let answer = self
+                .citers(graph, &frontier, remaining, &mut known_citers, stats)
+                .await?;
             if answer.len() > remaining {
                 if all_cited_read {
                     stats.walk_visited = above.len();
@@ -636,6 +644,41 @@ impl Walk<'_> {
             .map(|(_, id)| id.clone())
             .collect();
         Ok(Some(found))
+    }
+
+    /// The citers of `frontier`, as one read of them with room for `remaining` links would
+    /// give them (more than `remaining` when there are more): the ones known from earlier
+    /// steps, and the rest read from the store and kept when complete.
+    async fn citers<G: AuthGraph + ?Sized>(
+        &self,
+        graph: &G,
+        frontier: &[OwnedEventId],
+        remaining: usize,
+        known: &mut HashMap<OwnedEventId, Vec<AuthCiter>>,
+        stats: &mut ChainStats,
+    ) -> Result<Vec<AuthCiter>> {
+        let (have, ask): (Vec<&OwnedEventId>, Vec<&OwnedEventId>) =
+            frontier.iter().partition(|id| known.contains_key(*id));
+        let mut answer: Vec<AuthCiter> = have
+            .iter()
+            .flat_map(|id| known[*id].iter().cloned())
+            .collect();
+        if answer.len() > remaining || ask.is_empty() {
+            return Ok(answer);
+        }
+        let ask: Vec<OwnedEventId> = ask.into_iter().cloned().collect();
+        let read = graph.citers(&ask, remaining - answer.len() + 1).await?;
+        stats.walk_read += read.len();
+        if answer.len() + read.len() <= remaining {
+            for id in &ask {
+                known.entry(id.clone()).or_default();
+            }
+            for c in &read {
+                known.entry(c.cited.clone()).or_default().push(c.clone());
+            }
+        }
+        answer.extend(read);
+        Ok(answer)
     }
 
     /// Settle what `id` lies above if it is known to be in `A_U`: read from the store, or
