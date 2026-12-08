@@ -88,9 +88,17 @@ with sync_playwright() as p:
             pass
     buttons = page.locator("button").all_inner_texts()
     note("buttons: " + " | ".join(t.strip() for t in buttons if t.strip())[:300])
+    # What is left after the dismissals (a dialog the list above does not know shows here).
+    page.screenshot(path=f"{OUT}/web-afterdismiss.png")
     # Skip "verify this device" prompts if any by navigating straight to the room.
     page.goto(f"{BASE}/#/room/{room_id}")
-    page.wait_for_selector("[data-testid=room-header-name], .mx_RoomHeader", timeout=60000)
+    try:
+        page.wait_for_selector("[data-testid=room-header-name], .mx_RoomHeader", timeout=60000)
+    except Exception:
+        # Not in the room (left, or never invited), or a dialog in the way: show which.
+        page.screenshot(path=f"{OUT}/web-noroom.png")
+        note(f"no room header for {room_id} after 60 s: is {user} in the room? see web-noroom.png")
+        raise
     time.sleep(3)
     page.screenshot(path=f"{OUT}/web-room.png")
     # Start a video call: the header "Video call" button; if a call is active, it's "Join".
