@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-ruma = { version = "0.17.2", features = ["state-res", "signatures", "compat-null", "compat-optional", "compat-empty-string-null", "compat-arbitrary-length-ids"] }
+ruma = { version = "0.18.0", features = ["state-res", "signatures", "compat-null", "compat-optional", "compat-empty-string-null", "compat-arbitrary-length-ids"] }
 serde_json = "1"
 
 [dependencies.asaroton-core]
