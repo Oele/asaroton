@@ -994,7 +994,11 @@ fn _versions(_: RoomVersionId) {}
 /// members could not see at that point is served in redacted form (as Synapse does), so the
 /// receiver still gets a complete DAG. So is an event of an erased account when no user of the
 /// origin had joined or been invited before the erasure (Matrix v1.10, see
-/// `asaroton_service::erasure`).
+/// `asaroton_service::erasure`). A sticky event (MSC4354) that is still sticky goes out whole
+/// to a server with a member in the room now, whatever the history visibility, as it does to a
+/// joined user in sync: a server that joined after it was sent and fetches it (it is named in
+/// `prev_events`, or backfilled) needs its content as much as one that had it pushed (tracker
+/// #216). Once it has expired the ordinary rules apply again.
 async fn filter_visible_to_server(
     app: &AppState,
     origin: &ruma::ServerName,
@@ -1006,8 +1010,32 @@ async fn filter_visible_to_server(
         .erasure_copies(asaroton_service::erasure::Viewer::Server(origin), events)
         .await?;
     let suffix = format!(":{origin}");
+    let now = asaroton_store::now_ts();
+    // Whether the origin has a member in each room now, asked once per room.
+    let mut origin_joined: std::collections::HashMap<ruma::OwnedRoomId, bool> =
+        std::collections::HashMap::new();
     let mut out = Vec::with_capacity(events.len());
     for ev in events {
+        if asaroton_service::rooms::relations::sticky_left(&ev, now).is_some() {
+            let room_id = ev.pdu.room_id().to_owned();
+            let joined = match origin_joined.get(&room_id) {
+                Some(joined) => *joined,
+                None => {
+                    let joined = app
+                        .store
+                        .servers_in_room(&room_id)
+                        .await?
+                        .iter()
+                        .any(|s| s.as_str() == origin.as_str());
+                    origin_joined.insert(room_id, joined);
+                    joined
+                }
+            };
+            if joined {
+                out.push(ev.pdu);
+                continue;
+            }
+        }
         // A membership change is visible to the server of its subject.
         let about_origin = ev.pdu.event_type() == &ruma::events::TimelineEventType::RoomMember
             && ev.pdu.state_key().is_some_and(|k| k.ends_with(&suffix));

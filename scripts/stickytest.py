@@ -36,11 +36,16 @@ Stage D, federation: when the first user of another server joins a room, that se
 our own sticky events in the room that are still sticky, oldest first, with their marker; not
 expired ones, and not again when a second user of that server joins.
 
+Stage D2, federation fetches (tracker #216): in a room whose history visibility is `joined`,
+a server whose user joined after a sticky event was sent and that fetches it (`/event`) gets
+it whole while it is sticky; a plain message from before the join comes redacted, as does a
+sticky event once it has expired, and a sticky event to a server with no member in the room.
+
 Stage E, soft failure: a remote sticky event that passes its own auth events but not the room's
 current state is soft-failed (kept, not shown). When the state changes so that it passes, it is
 accepted after all and reaches clients like a new event.
 
-Needs what scripts/fedlab.py needs. Takes about fifteen seconds.
+Needs what scripts/fedlab.py needs. Takes about twenty seconds.
 
 Usage: scripts/stickytest.py [--keep]
 """
@@ -169,6 +174,7 @@ def run(hs, peers):
     sync_part(hs, a)
     sliding_part(hs, a)
     federation_part(hs, a, peers["mock"])
+    fetch_part(hs, a, peers["mock"])
     soft_fail_part(hs, a, peers["mock"])
 
 
@@ -394,6 +400,43 @@ def federation_part(hs, a, mock):
     again = [p.get("content", {}).get("body") for p in pdus_since(mark)]
     check("sticky before the mock joins" not in again,
           f"a second user of that server joining does not bring them again ({again})")
+
+
+def fetch_part(hs, a, mock):
+    st, r = hs.req("POST", "/_matrix/client/v3/createRoom", {
+        "preset": "public_chat", "room_version": "11",
+        "initial_state": [{"type": "m.room.history_visibility", "state_key": "", "content": {"history_visibility": "joined"}}],
+    }, a)
+    room = r["room_id"]
+
+    def send(body, sticky_ms=None):
+        path = f"/_matrix/client/v3/rooms/{q(room)}/send/m.room.message/{uuid.uuid4().hex}"
+        if sticky_ms:
+            path += f"?sticky_duration_ms={sticky_ms}"
+        st, r = hs.req("PUT", path, {"msgtype": "m.text", "body": body}, a)
+        assert st == 200, (st, r)
+        return r["event_id"]
+
+    sticky = send("sticky, fetched later", 600000)
+    short = send("sticky for a moment, fetched later", 4000)
+    short_sent = time.time()
+    plain = send("plain, fetched later")
+    mock.join(hs.fed, room, "fetcher")
+
+    def fetch(event_id):
+        st, r = mock.fed(hs.fed, "GET", f"/_matrix/federation/v1/event/{q(event_id)}")
+        assert st == 200, (st, r)
+        return r["pdus"][0].get("content", {}).get("body")
+
+    check(fetch(sticky) == "sticky, fetched later", "a server that joined later fetches a sticky event whole")
+    check(fetch(short) == "sticky for a moment, fetched later", "also one that is sticky for a few seconds, while it is")
+    check(fetch(plain) is None, "a plain message from before its join comes redacted (history visibility `joined`)")
+    time.sleep(max(0.0, short_sent + 4.5 - time.time()))
+    check(fetch(short) is None, "the short one comes redacted once it has expired")
+    mock.leave(hs.fed, room, "fetcher")
+    st, r = mock.fed(hs.fed, "GET", f"/_matrix/federation/v1/event/{q(sticky)}")
+    body = r.get("pdus", [{}])[0].get("content", {}).get("body") if st == 200 else None
+    check(body is None, f"a server with no member in the room any more does not get the sticky event's content ({st})")
 
 
 def soft_fail_part(hs, a, mock):
