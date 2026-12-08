@@ -507,13 +507,12 @@ async fn pushes_for_event(
             continue;
         }
         let (ruleset, ctx) = services.push_rule_context(room_id, &user_id).await?;
-        let Some(highlight) = services.push_actions_for(&ruleset, &ctx, &ev).await else {
+        let Some(tweaks) = services.push_tweaks_for(&ruleset, &ctx, &ev).await else {
             continue;
         };
         let unread = unread_total(services, &user_id).await;
-        let notification = Arc::new(
-            build_notification(services, room_id, &ev, &user_id, highlight, unread).await?,
-        );
+        let notification =
+            Arc::new(build_notification(services, room_id, &ev, &user_id, tweaks, unread).await?);
         out.extend(pushers.into_iter().map(|p| (p, Arc::clone(&notification))));
     }
     Ok(out)
@@ -541,7 +540,7 @@ async fn build_notification(
     room_id: &RoomId,
     ev: &StoredEvent,
     user: &ruma::UserId,
-    highlight: bool,
+    tweaks: serde_json::Map<String, Value>,
     unread: u64,
 ) -> ServiceResult<Value> {
     let content: Value = serde_json::from_str(ev.pdu.content().get()).unwrap_or_default();
@@ -554,12 +553,16 @@ async fn build_notification(
         .state_content(room_id, &StateEventType::RoomCanonicalAlias, "")
         .await?
         .and_then(|c| c.get("alias").and_then(Value::as_str).map(str::to_owned));
+    // High priority for what is to alert the user: a highlight, or a sound (a direct message,
+    // a mention, a call invitation's ring). Gateways may hold low-priority pushes back to
+    // save power, which would make a phone ring late.
+    let alert = tweaks.get("highlight") == Some(&Value::Bool(true)) || tweaks.contains_key("sound");
     let mut n = json!({
         "event_id": ev.pdu.event_id(),
         "room_id": room_id,
         "type": ev.pdu.event_type(),
         "sender": ev.pdu.sender(),
-        "prio": if highlight { "high" } else { "low" },
+        "prio": if alert { "high" } else { "low" },
         "content": content,
         "counts": { "unread": unread },
         "user_is_target": ev.pdu.state_key() == Some(user.as_str()),
@@ -576,7 +579,7 @@ async fn build_notification(
     if let Some(key) = ev.pdu.state_key() {
         n["state_key"] = json!(key);
     }
-    n["tweaks"] = json!({ "highlight": highlight });
+    n["tweaks"] = Value::Object(tweaks);
     Ok(n)
 }
 
@@ -596,6 +599,11 @@ async fn deliver(services: &Services, outbound: &Outbound, pusher: &Pusher, noti
     };
     let format = pusher.data.get("format").and_then(Value::as_str);
     let mut n = notification.clone();
+    // The tweaks go to the device whatever the format: an `event_id_only` push rings too.
+    let tweaks = n
+        .as_object_mut()
+        .and_then(|o| o.remove("tweaks"))
+        .unwrap_or_else(|| json!({}));
     if format == Some("event_id_only")
         && let Some(o) = n.as_object_mut()
     {
@@ -606,10 +614,6 @@ async fn deliver(services: &Services, outbound: &Outbound, pusher: &Pusher, noti
         o.remove("url");
         o.remove("format");
     }
-    let tweaks = n
-        .as_object_mut()
-        .and_then(|o| o.remove("tweaks"))
-        .unwrap_or_else(|| json!({}));
     n["devices"] = json!([{
         "app_id": pusher.app_id,
         "pushkey": pusher.pushkey,

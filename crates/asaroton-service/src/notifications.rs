@@ -393,24 +393,38 @@ impl Services {
     }
 
     /// Evaluate the user's push rules for one event: `None` when it does not notify,
-    /// otherwise whether it is a highlight.
-    pub async fn push_actions_for(
+    /// otherwise the tweaks its actions set, for the push gateway (`devices[].tweaks`):
+    /// `highlight` always, as a boolean, and `sound` and any other tweak as the rule set it
+    /// (MSC4075's call invitations ring with `sound: ring`).
+    pub async fn push_tweaks_for(
         &self,
         ruleset: &ruma::push::Ruleset,
         push_ctx: &PushConditionRoomCtx,
         ev: &asaroton_store::StoredEvent,
-    ) -> Option<bool> {
+    ) -> Option<serde_json::Map<String, Value>> {
         let raw = serde_json::value::to_raw_value(&ev.pdu.to_client_json()).ok()?;
         let raw: Raw<Value> = Raw::from_json(raw);
         let actions = actions_of(ruleset, &raw, push_ctx).await;
         if !actions.iter().any(|a| matches!(a, Action::Notify)) {
             return None;
         }
-        Some(actions.iter().any(|a| {
-            matches!(
-                a,
-                Action::SetTweak(Tweak::Highlight(HighlightTweakValue::Yes))
-            )
-        }))
+        let mut tweaks = serde_json::Map::new();
+        tweaks.insert("highlight".to_owned(), Value::Bool(false));
+        for action in actions {
+            let Action::SetTweak(tweak) = action else {
+                continue;
+            };
+            // A tweak serialises as `{"set_tweak": NAME, "value": VALUE}`; a highlight
+            // without a value is a highlight.
+            let Ok(Value::Object(t)) = serde_json::to_value(tweak) else {
+                continue;
+            };
+            let Some(name) = t.get("set_tweak").and_then(Value::as_str) else {
+                continue;
+            };
+            let value = t.get("value").cloned().unwrap_or(Value::Bool(true));
+            tweaks.insert(name.to_owned(), value);
+        }
+        Some(tweaks)
     }
 }

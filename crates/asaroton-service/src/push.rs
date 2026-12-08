@@ -6,7 +6,7 @@ use std::sync::Arc;
 use asaroton_store::Pusher;
 use ruma::{
     UserId,
-    push::{EventMatchConditionData, PushCondition, Ruleset, ScalarJsonValue},
+    push::{ConditionalPushRule, EventMatchConditionData, PushCondition, Ruleset, ScalarJsonValue},
 };
 use serde_json::Value;
 
@@ -132,7 +132,91 @@ pub fn default_ruleset(user_id: &UserId) -> Ruleset {
             rules.underride.replace(fixed);
         }
     }
+    // Call invitations (MSC4075) ring: one that mentions the user, before the user-mention
+    // rule, and one that mentions the room from a sender who may notify the room, before the
+    // room-mention rule.
+    for (rule, before) in rtc_invite_rules(user_id) {
+        let at = rules
+            .override_
+            .iter()
+            .position(|r| r.rule_id == before)
+            .unwrap_or(rules.override_.len());
+        rules.override_.shift_insert(at, rule);
+    }
     rules
+}
+
+/// The unstable event type of a call invitation (MSC4075's `m.rtc.invite`): the name
+/// of the proposal's first revision, which clients send.
+const RTC_INVITE_TYPE: &str = "org.matrix.msc4075.rtc.notification";
+
+/// MSC4075's two default rules, under their unstable IDs, with the rule each goes before.
+fn rtc_invite_rules(user_id: &UserId) -> [(ConditionalPushRule, &'static str); 2] {
+    let ring = serde_json::json!(["notify", { "set_tweak": "sound", "value": "ring" }]);
+    let rule = |value: Value| {
+        serde_json::from_value::<ConditionalPushRule>(value)
+            .unwrap_or_else(|e| unreachable!("a fixed push rule parses: {e}"))
+    };
+    [
+        (
+            rule(serde_json::json!({
+                "rule_id": ".org.matrix.msc4075.rule.rtc.invite_for_me",
+                "default": true,
+                "enabled": true,
+                "conditions": [
+                    { "kind": "event_property_is", "key": "type", "value": RTC_INVITE_TYPE },
+                    {
+                        "kind": "event_property_contains",
+                        "key": "content.m\\.mentions.user_ids",
+                        "value": user_id.as_str(),
+                    },
+                ],
+                "actions": ring,
+            })),
+            ".m.rule.is_user_mention",
+        ),
+        (
+            rule(serde_json::json!({
+                "rule_id": ".org.matrix.msc4075.rule.rtc.invite_for_room",
+                "default": true,
+                "enabled": true,
+                "conditions": [
+                    { "kind": "event_property_is", "key": "type", "value": RTC_INVITE_TYPE },
+                    { "kind": "event_property_is", "key": "content.m\\.mentions.room", "value": true },
+                    { "kind": "sender_notification_permission", "key": "room" },
+                ],
+                "actions": ring,
+            })),
+            ".m.rule.is_room_mention",
+        ),
+    ]
+}
+
+/// A stored ruleset with the server-default rules it lacks. A user's ruleset is stored whole
+/// once the user changes it, and server-default rules cannot be deleted, so a missing one is
+/// a default that came after (MSC4075's call invitations, say). It goes in its default place:
+/// before the next default rule of its kind that the ruleset has, or last. The user's own
+/// settings of the rules it has stay as they are.
+fn with_new_defaults(mut stored: Ruleset, defaults: &Ruleset) -> Ruleset {
+    macro_rules! add {
+        ($kind:ident) => {
+            for (i, rule) in defaults.$kind.iter().enumerate() {
+                if stored.$kind.iter().any(|r| r.rule_id == rule.rule_id) {
+                    continue;
+                }
+                let at = defaults
+                    .$kind
+                    .iter()
+                    .skip(i + 1)
+                    .find_map(|next| stored.$kind.iter().position(|r| r.rule_id == next.rule_id))
+                    .unwrap_or(stored.$kind.len());
+                stored.$kind.shift_insert(at, rule.clone());
+            }
+        };
+    }
+    add!(override_);
+    add!(underride);
+    stored
 }
 
 impl Services {
@@ -154,8 +238,11 @@ impl Services {
     async fn stored_push_rules(&self, user_id: &UserId) -> Result<(Ruleset, i64)> {
         Ok(match self.store.get_push_rules(user_id).await? {
             Some((json, stream)) => (
-                serde_json::from_value(json)
-                    .map_err(|e| Error::internal(format!("stored push rules: {e}")))?,
+                with_new_defaults(
+                    serde_json::from_value(json)
+                        .map_err(|e| Error::internal(format!("stored push rules: {e}")))?,
+                    &default_ruleset(user_id),
+                ),
                 stream,
             ),
             None => (default_ruleset(user_id), 0),
@@ -228,5 +315,101 @@ impl Services {
 
     pub async fn delete_pusher(&self, user_id: &UserId, app_id: &str, pushkey: &str) -> Result<()> {
         Ok(self.store.delete_pusher(user_id, app_id, pushkey).await?)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use ruma::user_id;
+
+    use super::*;
+
+    fn ids(rules: &Ruleset) -> Vec<&str> {
+        rules.override_.iter().map(|r| r.rule_id.as_str()).collect()
+    }
+
+    fn after(rules: &Ruleset, first: &str, second: &str) -> bool {
+        let ids = ids(rules);
+        let at = |id: &str| ids.iter().position(|r| *r == id).unwrap();
+        at(first) + 1 == at(second)
+    }
+
+    #[test]
+    fn call_invitations_ring_before_the_mention_rules() {
+        let rules = default_ruleset(user_id!("@kiln:example.org"));
+        assert!(after(
+            &rules,
+            ".org.matrix.msc4075.rule.rtc.invite_for_me",
+            ".m.rule.is_user_mention"
+        ));
+        assert!(after(
+            &rules,
+            ".org.matrix.msc4075.rule.rtc.invite_for_room",
+            ".m.rule.is_room_mention"
+        ));
+        let me = rules
+            .override_
+            .iter()
+            .find(|r| r.rule_id == ".org.matrix.msc4075.rule.rtc.invite_for_me")
+            .unwrap();
+        let json = serde_json::to_value(me).unwrap();
+        assert_eq!(json["conditions"][1]["value"], "@kiln:example.org");
+        assert_eq!(
+            json["conditions"][1]["key"],
+            "content.m\\.mentions.user_ids"
+        );
+        assert_eq!(json["actions"][1]["value"], "ring");
+    }
+
+    #[test]
+    fn a_stored_ruleset_gains_new_defaults_and_keeps_its_own_settings() {
+        let user = user_id!("@kiln:example.org");
+        let defaults = default_ruleset(user);
+        // As stored before the call-invitation rules existed, with a user rule of its own
+        // and a default rule the user switched off.
+        let mut stored = defaults.clone();
+        stored
+            .override_
+            .retain(|r| !r.rule_id.starts_with(".org.matrix.msc4075."));
+        let mut own = stored.override_.get_index(1).unwrap().clone();
+        own.rule_id = "mute-glaze-room".to_owned();
+        own.default = false;
+        stored.override_.shift_insert(1, own);
+        let mut off = stored
+            .override_
+            .iter()
+            .find(|r| r.rule_id == ".m.rule.is_user_mention")
+            .unwrap()
+            .clone();
+        off.enabled = false;
+        stored.override_.replace(off);
+
+        let merged = with_new_defaults(stored, &defaults);
+        assert!(after(
+            &merged,
+            ".org.matrix.msc4075.rule.rtc.invite_for_me",
+            ".m.rule.is_user_mention"
+        ));
+        assert!(after(
+            &merged,
+            ".org.matrix.msc4075.rule.rtc.invite_for_room",
+            ".m.rule.is_room_mention"
+        ));
+        assert_eq!(ids(&merged)[1], "mute-glaze-room");
+        assert!(
+            !merged
+                .override_
+                .iter()
+                .find(|r| r.rule_id == ".m.rule.is_user_mention")
+                .unwrap()
+                .enabled
+        );
+        assert_eq!(merged.override_.len(), defaults.override_.len() + 1);
+        // A ruleset that has every default stays as it is.
+        assert_eq!(
+            serde_json::to_value(with_new_defaults(merged.clone(), &defaults)).unwrap(),
+            serde_json::to_value(&merged).unwrap()
+        );
     }
 }
