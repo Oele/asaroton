@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use asaroton_core::{Pdu, auth, redaction, room_version, signing, state};
 use asaroton_service::{Notification, Services};
 use asaroton_store::{CurrentStateDelta, EventState, PersistEvent, StateGroupId, StoredEvent};
+use futures::StreamExt;
 use ruma::{
     CanonicalJsonObject, OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomId,
     RoomVersionId, ServerName, UInt,
@@ -39,6 +40,9 @@ use crate::{Error, Federation, Result, failed_txns};
 const MAX_MISSING_EVENTS: u32 = 10;
 /// Bound on recursive auth-event fetching.
 const MAX_AUTH_FETCH_DEPTH: u32 = 50;
+/// Events of a fetched state that are fetched at once (`fetch_state_at`). Synapse, for one,
+/// queues a peer's requests beyond a few at a time and refuses beyond fifty.
+const STATE_FETCH_PARALLEL: usize = 10;
 /// How a rejection starts when the event could not be checked at all: an auth event it cites
 /// could not be obtained. That says nothing about the event, and it is looked at again
 /// (see `recheck`).
@@ -1725,9 +1729,23 @@ impl Federation {
             .await?
             .into_iter()
             .collect();
+        // A few at a time rather than one after another: the state of a busy room can lack
+        // hundreds of events (a long chain of member events), and one round trip each in a row
+        // outlasted the origin's patience with the transaction that led here. The bound keeps
+        // within what a server lets one peer have in flight.
+        let missing: Vec<OwnedEventId> =
+            all.iter().filter(|i| !have.contains(*i)).cloned().collect();
+        let results: Vec<(OwnedEventId, Result<Pdu>)> = futures::stream::iter(missing)
+            .map(|id: OwnedEventId| async move {
+                let result = self.fetch_event(origin, &id, rules).await;
+                (id, result)
+            })
+            .buffer_unordered(STATE_FETCH_PARALLEL)
+            .collect()
+            .await;
         let mut fetched: Vec<Pdu> = Vec::new();
-        for id in all.iter().filter(|i| !have.contains(*i)) {
-            match self.fetch_event(origin, id, rules).await {
+        for (id, result) in results {
+            match result {
                 Ok(p) => fetched.push(p),
                 // Without it the state would be wrong, and kept so in `state_at_cache`.
                 Err(e) if e.is_local() => return Err(e),
