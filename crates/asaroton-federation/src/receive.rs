@@ -1859,7 +1859,10 @@ impl Federation {
             tracing::info!(
                 %room_id, states = maps.len(), unconflicted = c.unconflicted,
                 conflicted = c.conflicted, open = c.open, walk_visited = c.walk_visited,
-                walk_scanned = c.walk_scanned, loaded = stats.loaded, elapsed_ms,
+                walk_scanned = c.walk_scanned, loaded = stats.loaded,
+                below_ms = c.below_time.as_millis(), walk_ms = c.walk_time.as_millis(),
+                load_ms = stats.load_time.as_millis(), resolve_ms = stats.resolve_time.as_millis(),
+                elapsed_ms,
                 "state resolution read the full auth chain of the unconflicted state: the walk went past its limits"
             );
         } else {
@@ -1868,7 +1871,10 @@ impl Federation {
                 conflicted = c.conflicted, below_conflicted = c.below_conflicted, open = c.open,
                 walked_for = c.walked_for, walk_visited = c.walk_visited,
                 walk_scanned = c.walk_scanned, read_unconflicted_links = c.read_unconflicted_links,
-                loaded = stats.loaded, reruns = stats.reruns, elapsed_ms,
+                below_reads = c.below_reads, loaded = stats.loaded, reruns = stats.reruns,
+                below_ms = c.below_time.as_millis(), walk_ms = c.walk_time.as_millis(),
+                load_ms = stats.load_time.as_millis(), resolve_ms = stats.resolve_time.as_millis(),
+                elapsed_ms,
                 "state resolved"
             );
         }

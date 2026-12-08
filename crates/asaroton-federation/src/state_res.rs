@@ -204,6 +204,10 @@ pub(crate) struct ChainStats {
     pub(crate) read_unconflicted_links: bool,
     /// Whether the walk gave up and the unconflicted state's full chain was read.
     pub(crate) full_chain: bool,
+    /// Time spent reading the links below the conflicted events, and in the walk (with the
+    /// full chain read when it gave up).
+    pub(crate) below_time: std::time::Duration,
+    pub(crate) walk_time: std::time::Duration,
 }
 
 /// The auth chains to give state resolution, and what they were made from.
@@ -320,7 +324,9 @@ pub(crate) async fn auth_chains<G: AuthGraph + ?Sized>(
         .collect();
 
     // C, and each V_i in it.
+    let below_started = std::time::Instant::now();
     let links = links_below(graph, &conflicted, &cached, &mut stats).await?;
+    stats.below_time = below_started.elapsed();
     let below: Vec<HashSet<OwnedEventId>> =
         differing.iter().map(|d| links.reach(d, false)).collect();
     let below_conflicted: HashSet<OwnedEventId> = below.iter().flatten().cloned().collect();
@@ -363,6 +369,7 @@ pub(crate) async fn auth_chains<G: AuthGraph + ?Sized>(
             links: &links,
             limits,
         };
+        let walk_started = std::time::Instant::now();
         in_unconflicted_chain = if let Some(found) = walk.run(graph, &mut stats).await? {
             found
         } else {
@@ -370,6 +377,7 @@ pub(crate) async fn auth_chains<G: AuthGraph + ?Sized>(
             let full = chain_of(graph, &unconflicted, &cached).await?;
             open.into_iter().filter(|id| full.contains(id)).collect()
         };
+        stats.walk_time = walk_started.elapsed();
     }
 
     let per_map = below
@@ -693,6 +701,9 @@ pub(crate) struct ResolveStats {
     /// Events the run that gave the answer asked for and did not find: ones that are not
     /// stored (auth events never obtained).
     pub(crate) unavailable: usize,
+    /// Time spent loading events from the store, and in the resolution itself (every run).
+    pub(crate) load_time: std::time::Duration,
+    pub(crate) resolve_time: std::time::Duration,
 }
 
 /// Resolve `maps`, room version 2 and later.
@@ -725,6 +736,7 @@ pub(crate) async fn resolve<G: AuthGraph + ?Sized>(
     if let Ok(create_id) = asaroton_core::pdu::create_event_id_for_room(room_id) {
         wanted.push(create_id);
     }
+    let load_started = std::time::Instant::now();
     stats.loaded += load(graph, cache, wanted).await?;
 
     // The iterative auth checks look up the state events each event of the full conflicted
@@ -748,10 +760,12 @@ pub(crate) async fn resolve<G: AuthGraph + ?Sized>(
     }
     looked_up.extend(maps.iter().filter_map(|m| m.get(&power_levels)).cloned());
     stats.loaded += load(graph, cache, looked_up).await?;
+    stats.load_time += load_started.elapsed();
 
     // Events asked for that turned out not to be stored (an auth event never obtained).
     let mut absent: HashSet<OwnedEventId> = HashSet::new();
     loop {
+        let resolve_started = std::time::Instant::now();
         let (result, missed) = {
             let missed = parking_lot::Mutex::new(HashSet::new());
             let fetch = |id: &EventId| {
@@ -766,6 +780,7 @@ pub(crate) async fn resolve<G: AuthGraph + ?Sized>(
             });
             (result, missed.into_inner())
         };
+        stats.resolve_time += resolve_started.elapsed();
         stats.unavailable = missed.len();
         let missed: Vec<OwnedEventId> = missed
             .into_iter()
@@ -774,7 +789,9 @@ pub(crate) async fn resolve<G: AuthGraph + ?Sized>(
         if missed.is_empty() {
             return Ok((result?, stats));
         }
+        let load_started = std::time::Instant::now();
         stats.loaded += load(graph, cache, missed.iter().cloned()).await?;
+        stats.load_time += load_started.elapsed();
         let (now_held, not_stored): (Vec<OwnedEventId>, Vec<OwnedEventId>) =
             missed.into_iter().partition(|id| cache.holds(id));
         absent.extend(not_stored);
