@@ -110,8 +110,10 @@ impl Services {
             .content(&content)?;
         ev.origin_server_ts = origin_server_ts;
         ev.sticky = sticky;
+        ev.echo_txn = device_id.map(|d| (d.to_owned(), txn_id.to_owned()));
         let stored = self.send_local_event(ev).await?;
-        self.store
+        let saved = self
+            .store
             .set_txn_event(
                 sender,
                 device_id,
@@ -119,7 +121,9 @@ impl Services {
                 stored.pdu.event_id(),
                 Some(txn_id),
             )
-            .await?;
+            .await;
+        self.sent_txn_saved(stored.pdu.event_id());
+        saved?;
         Ok(stored.pdu.event_id().to_owned())
     }
 
@@ -263,8 +267,10 @@ impl Services {
         )
         .content(&Value::Object(content))?;
         ev.redacts = Some(target.to_owned());
+        ev.echo_txn = device_id.map(|d| (d.to_owned(), txn_id.to_owned()));
         let stored = self.send_local_event(ev).await?;
-        self.store
+        let saved = self
+            .store
             .set_txn_event(
                 sender,
                 device_id,
@@ -272,7 +278,9 @@ impl Services {
                 stored.pdu.event_id(),
                 Some(txn_id),
             )
-            .await?;
+            .await;
+        self.sent_txn_saved(stored.pdu.event_id());
+        saved?;
         Ok(stored.pdu.event_id().to_owned())
     }
 

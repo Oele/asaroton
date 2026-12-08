@@ -32,6 +32,17 @@ pub struct LocalEvent {
     pub origin_server_ts: Option<MilliSecondsSinceUnixEpoch>,
     /// Sent as a sticky event (MSC4354).
     pub sticky: Option<asaroton_core::sticky::Sticky>,
+    /// The sending device and the client's transaction ID, echoed in `unsigned` to that
+    /// device from the moment the event can be seen (see `Services::sending_txns`).
+    pub echo_txn: Option<(ruma::OwnedDeviceId, String)>,
+}
+
+/// An event being sent with a client transaction ID (see `Services::sending_txns`).
+pub(crate) struct SendingTxn {
+    user: ruma::OwnedUserId,
+    device: ruma::OwnedDeviceId,
+    txn: String,
+    since: std::time::Instant,
 }
 
 impl LocalEvent {
@@ -49,6 +60,7 @@ impl LocalEvent {
             redacts: None,
             origin_server_ts: None,
             sticky: None,
+            echo_txn: None,
         }
     }
 
@@ -285,10 +297,61 @@ impl Services {
     pub async fn send_local_event_locked(
         &self,
         ctx: &mut RoomContext,
-        ev: LocalEvent,
+        mut ev: LocalEvent,
     ) -> Result<StoredEvent> {
+        let echo = ev.echo_txn.take();
+        let sender = ev.sender.clone();
         let pdu = self.build_local_event_locked(ctx, ev)?;
-        self.persist_built_event_locked(ctx, pdu).await
+        // Known before the event can be seen: a sync woken by it echoes the transaction ID
+        // even before the sender's request has saved it. The sender's request removes the
+        // entry once it has (`Services::sent_txn_saved`); a failed write removes it here.
+        let echoed = echo.map(|(device, txn)| {
+            // A request cancelled between storing the event and saving its transaction ID
+            // leaves its entry: drop those once they are surely done.
+            self.sending_txns
+                .retain(|_, s| s.since.elapsed() < std::time::Duration::from_secs(60));
+            let id = pdu.event_id().to_owned();
+            self.sending_txns.insert(
+                id.clone(),
+                SendingTxn {
+                    user: sender,
+                    device,
+                    txn,
+                    since: std::time::Instant::now(),
+                },
+            );
+            id
+        });
+        let persisted = self.persist_built_event_locked(ctx, pdu).await;
+        if persisted.is_err()
+            && let Some(id) = echoed
+        {
+            self.sending_txns.remove(&id);
+        }
+        persisted
+    }
+
+    /// The client transaction ID of an event sent with `LocalEvent::echo_txn` is saved (or
+    /// could not be): from now on the store answers for it.
+    pub fn sent_txn_saved(&self, event_id: &ruma::EventId) {
+        self.sending_txns.remove(event_id);
+    }
+
+    /// The client transaction ID to echo in `unsigned` for one of the user's own events, to
+    /// the device that sent it: from the event being sent right now, or from the store.
+    pub async fn event_txn_id(
+        &self,
+        event_id: &ruma::EventId,
+        user: &ruma::UserId,
+        device: &ruma::DeviceId,
+    ) -> Result<Option<String>> {
+        if let Some(s) = self.sending_txns.get(event_id) {
+            return Ok((s.user == user && s.device == device).then(|| s.txn.clone()));
+        }
+        Ok(self
+            .store
+            .get_event_txn_id(event_id, user, Some(device))
+            .await?)
     }
 
     /// Build and authorise an event against the context without persisting it.

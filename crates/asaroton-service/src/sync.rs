@@ -929,8 +929,7 @@ impl Services {
                 if ev.pdu.sender() == user
                     && !room.delay_ids.contains_key(ev.pdu.event_id())
                     && let Some(txn) = self
-                        .store
-                        .get_event_txn_id(ev.pdu.event_id(), user, Some(device_id))
+                        .event_txn_id(ev.pdu.event_id(), user, device_id)
                         .await?
                 {
                     room.txn_ids.insert(ev.pdu.event_id().to_owned(), txn);

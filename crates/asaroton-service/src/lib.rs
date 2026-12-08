@@ -122,6 +122,11 @@ pub struct Services {
     /// Room contexts left behind by the last local write per room (see `room_context`).
     pub(crate) room_ctx_cache:
         std::sync::Mutex<lru::LruCache<ruma::OwnedRoomId, Arc<rooms::pipeline::RoomContext>>>,
+    /// The client transaction IDs of events being sent right now, from the moment the event's
+    /// ID is known until its transaction ID is saved: a sync that sees the event in between
+    /// still echoes `unsigned.transaction_id` to the device that sent it. With the time of
+    /// sending, so that an entry left by a cancelled request is dropped later.
+    pub(crate) sending_txns: dashmap::DashMap<ruma::OwnedEventId, rooms::pipeline::SendingTxn>,
     /// Parsed push rulesets with their stream id, dropped when the user changes them.
     pub push_rules_cache: dashmap::DashMap<ruma::OwnedUserId, Arc<(ruma::push::Ruleset, i64)>>,
     /// Rooms whose unread counts could not be computed, so that each is reported once and
@@ -215,6 +220,7 @@ impl Services {
             sliding_sync: sliding_sync::SlidingSyncConnections::default(),
             delayed: delayed_events::DelayedEvents::default(),
             rtc: rtc::RtcState::new(config.rtc.as_ref()),
+            sending_txns: dashmap::DashMap::new(),
             push_rules_cache: dashmap::DashMap::new(),
             unread_failures: dashmap::DashSet::new(),
             pushers_generation: std::sync::atomic::AtomicU64::new(0),

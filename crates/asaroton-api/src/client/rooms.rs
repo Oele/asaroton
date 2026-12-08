@@ -1778,8 +1778,7 @@ async fn add_txn_ids(
         }
         if let Some(device_id) = &sender.device_id
             && let Some(txn) = services
-                .store
-                .get_event_txn_id(ev.pdu.event_id(), &sender.user_id, Some(device_id))
+                .event_txn_id(ev.pdu.event_id(), &sender.user_id, device_id)
                 .await?
             && let Some(u) = v.get_mut("unsigned").and_then(Value::as_object_mut)
         {
