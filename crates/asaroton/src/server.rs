@@ -21,6 +21,13 @@ const WEBRTC_LOG_DEFAULTS: &str = "rtc=error,rtc_crypto=error,rtc_datachannel=er
     rtc_rtp=error,rtc_sctp=error,rtc_sdp=error,rtc_shared=error,rtc_srtp=error,rtc_stun=error,\
     rtc_turn=error";
 
+/// rustls warns about malformed messages from the other side in its handshake parsing: an IP
+/// address or an invalid name as SNI, a duplicate SNI name, a `CertificateRequest` without
+/// signature schemes. Scanners send the first one to every TLS port (the TURN-over-TLS port
+/// most of all), and none of them is something to act on; the handshake errors themselves
+/// still show where they matter. The configured filter comes after this and can set it otherwise.
+const TLS_PEER_LOG_DEFAULTS: &str = "rustls::msgs::handshake=error";
+
 pub fn init_tracing(config: &Config) {
     let sfu_debug = &config.logging.sfu_debug_components;
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
@@ -32,7 +39,7 @@ pub fn init_tracing(config: &Config) {
             ",musivum=debug"
         };
         EnvFilter::new(format!(
-            "{WEBRTC_LOG_DEFAULTS},{}{musivum}",
+            "{WEBRTC_LOG_DEFAULTS},{TLS_PEER_LOG_DEFAULTS},{}{musivum}",
             config.logging.filter
         ))
     });
