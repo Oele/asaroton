@@ -77,32 +77,19 @@ def session_capabilities(hs, user, device, token, label, *, can_moderate):
                 f"{label} receives no administrative account data")
 
 
-def check_admin_device_consent(hs, meta, user, client_id):
-    device = "ADMINDEVICE"
-    scope = f"urn:matrix:client:api:* urn:matrix:client:device:{device} {ADMIN_SCOPE}"
+def check_admin_device_refused(meta, client_id):
+    """The device code grant never carries administrator access, even for a trusted client: its
+    tokens go to whoever polls with the device code, so one approval of a link someone else sent
+    would hand them administrator access (lithostroton 116b4f0)."""
+    scope = f"urn:matrix:client:api:* urn:matrix:client:device:ADMINDEVICE {ADMIN_SCOPE}"
     status, grant = post_form(meta["device_authorization_endpoint"], {"client_id": client_id, "scope": scope})
-    verification = grant.get("verification_uri_complete", "")
-    require(status == 200 and grant.get("device_code") and grant.get("user_code")
-            and urlsplit(verification)[:2] == urlsplit(hs.url)[:2],
-            "the trusted client receives a local device verification link and user code")
-
-    browser = Browser()
-    consent = submit(browser, browser.open(verification), {"username": user, "password": INITIAL_PASSWORD})
-    require(consent[0] == 200 and grant["user_code"] in consent[2] and device in consent[2]
-            and "Grant lab" in consent[2] and "Administrator access requested" in consent[2]
-            and "Allow administrator access" in consent[2],
-            "device consent displays the matching code, device, client and administrative request")
-    status, _, page = submit(browser, consent, {}, "allow")
-    require(status == 200 and "Your device is being signed in" in page,
-            "the administrator explicitly approves this device")
-
-    status, tokens = post_form(meta["token_endpoint"], {
-        "grant_type": DEVICE_GRANT, "device_code": grant["device_code"], "client_id": client_id,
+    require(status == 400 and grant.get("error") == "invalid_scope" and not grant.get("device_code"),
+            "the device code grant refuses the administrative scope, also for a trusted client")
+    status, grant = post_form(meta["device_authorization_endpoint"], {
+        "client_id": client_id, "scope": "urn:matrix:client:api:* urn:matrix:client:device:ORDINARYDEVICE",
     })
-    require(status == 200 and tokens.get("access_token") and tokens.get("refresh_token")
-            and sorted(tokens.get("scope", "").split()) == sorted(scope.split()),
-            "the device receives tokens with the exact approved scopes")
-    session_capabilities(hs, user, device, tokens["access_token"], "approved device grant", can_moderate=True)
+    require(status == 200 and grant.get("device_code") and grant.get("user_code"),
+            "the same client still gets an ordinary device code grant")
 
 
 def check_admin_consent(hs, user, client_id, ordinary_token):
@@ -162,7 +149,7 @@ def check_admin_consent(hs, user, client_id, ordinary_token):
         session_capabilities(hs, user, "CONSENTLAB", fresh["access_token"],
                              "refreshed approved client", can_moderate=True)
 
-    check_admin_device_consent(hs, meta, user, client_id)
+    check_admin_device_refused(meta, client_id)
 
     hs.stop()
     hs.extra_config = "\n[oauth]\nenabled = true\n"

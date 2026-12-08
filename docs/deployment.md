@@ -530,7 +530,11 @@ the tool and its registered redirect URIs before adding it. The list is empty by
 default. With at least one entry, the OAuth metadata advertises
 `urn:synapse:admin:*`. The tool requests it alongside the normal Matrix API and
 device scopes. The consent page names the application and asks the administrator
-to approve administrative access.
+to approve administrative access. Administrative access is granted only through
+the ordinary sign-in in a browser (the authorization code grant). The device
+code grant refuses `urn:synapse:admin:*` with `invalid_scope`: its tokens go to
+whoever holds the device code, so one approval of a link someone else sent would
+hand them administrator access.
 
 The server checks the client's ID and the user's current administrator role when
 issuing and refreshing the grant and when authenticating its access token.

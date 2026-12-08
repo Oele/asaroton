@@ -884,21 +884,33 @@ mod tests {
             Arc::new(PostgresStore::from_pool(pool)),
         )
         .await?;
-        let username = "alice";
-        let password = "ordinary contract test password";
-        services
-            .register(Registration {
-                localpart: Some(username.to_owned()),
-                password: Some(password.to_owned()),
-                ..Registration::default()
-            })
-            .await?;
+        let (username, password) = ("alice", "ordinary contract test password");
+        let (other_username, other_password) = ("bob", "another contract test password");
+        for (localpart, pw) in [(username, password), (other_username, other_password)] {
+            services
+                .register(Registration {
+                    localpart: Some(localpart.to_owned()),
+                    password: Some(pw.to_owned()),
+                    ..Registration::default()
+                })
+                .await?;
+        }
         let host = AsarotonHost {
             services,
             registration: false,
             mail: None,
         };
         lithostroton::testing::check_host(&host, username, password).await?;
+        // One identity belongs to one user at a time, only its owner unlinks it, and a password
+        // change invalidates a link confirmed with the old password.
+        lithostroton::testing::check_external_identities(
+            &host,
+            username,
+            password,
+            other_username,
+            other_password,
+        )
+        .await?;
         Ok(())
     }
 

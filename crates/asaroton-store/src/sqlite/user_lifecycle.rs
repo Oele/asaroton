@@ -110,6 +110,8 @@ impl SqliteStore {
             "UPDATE users SET is_deactivated = 1, password_hash = NULL,
                               credential_version = credential_version + 1 WHERE user_id = ?",
             "DELETE FROM user_threepids WHERE user_id = ?",
+            // No sign-in route survives: not its linked external identities either.
+            "DELETE FROM external_oidc_identities WHERE user_id = ?",
             "DELETE FROM access_tokens WHERE user_id = ?",
             "DELETE FROM refresh_tokens WHERE user_id = ?",
             "DELETE FROM devices WHERE user_id = ?",

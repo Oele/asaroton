@@ -26,6 +26,8 @@ impl MySqlStore {
             .await?;
             for statement in [
                 "DELETE FROM user_threepids WHERE user_pk=?",
+                // No sign-in route survives: not its linked external identities either.
+                "DELETE FROM external_oidc_identities WHERE user_pk=?",
                 "DELETE FROM access_tokens WHERE user_pk=?",
                 "DELETE FROM refresh_tokens WHERE user_pk=?",
                 // Per-device inboxes cascade from the physical device record.

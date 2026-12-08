@@ -412,6 +412,18 @@ async fn deactivation_serializes_device_sessions_and_clears_all_credentials(pool
         Some("changed")
     );
     let (_, changed_version) = store.get_password_credential(alice).await.unwrap().unwrap();
+    // A linked external identity is a sign-in route too: deactivation removes it.
+    assert!(
+        asaroton_store::ExternalIdentityStore::link_external_identity(
+            &store,
+            alice,
+            "https://idp.example",
+            "alice-subject",
+            changed_version,
+        )
+        .await
+        .unwrap()
+    );
     sqlx::query("UPDATE devices SET hidden=TRUE WHERE user_id=$1")
         .bind(alice.as_str())
         .execute(&pool)
@@ -438,6 +450,17 @@ async fn deactivation_serializes_device_sessions_and_clears_all_credentials(pool
 
     store.deactivate_account(alice).await.unwrap();
     assert!(store.user_exists(alice).await.unwrap());
+    assert!(
+        asaroton_store::ExternalIdentityStore::external_identity_owner(
+            &store,
+            "https://idp.example",
+            "alice-subject",
+            false,
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
     assert!(
         store
             .get_device(alice, device_id!("FIRST"))

@@ -174,6 +174,8 @@ async fn deactivation_revokes_all_addresses_sessions_and_messages_or_rolls_back(
     let mut conn = SqliteConnection::connect(&url).await.unwrap();
     sqlx::raw_sql(
         "INSERT INTO user_threepids VALUES ('@alice:x','email','alice@test',1,1);
+        INSERT INTO external_oidc_identities (issuer, subject, user_id)
+        VALUES ('https://idp.example','alice-subject','@alice:x');
         CREATE TRIGGER stop_delete BEFORE DELETE ON to_device_messages
         BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;",
     )
@@ -222,6 +224,12 @@ async fn deactivation_revokes_all_addresses_sessions_and_messages_or_rolls_back(
         .await
         .unwrap();
     assert_eq!(address_count, 0);
+    // A linked external identity is a sign-in route too: deactivation removes it.
+    let identity_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM external_oidc_identities")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(identity_count, 0);
     assert_eq!(
         db.to_device_messages(alice, device_id!("OLD"), 0, i64::MAX, 10)
             .await
