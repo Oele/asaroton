@@ -170,7 +170,9 @@ def run(hs, peers):
         assert not old.get("limited"), "the test's timeline is too short for what waited"
         bodies.extend(e["content"]["body"] for e in old.get("events", []) if e["type"] == "m.room.message")
 
-    while time.monotonic() < ends:
+    # At least 4 s, and on a busy machine until a few rooms were made meanwhile (at most 30 s):
+    # the checks below are about reading while rooms are created, not about how fast that is.
+    while time.monotonic() < ends or (len(created) <= 5 and time.monotonic() < ends + 26):
         read_on()
     stop.set()
     for t in threads:

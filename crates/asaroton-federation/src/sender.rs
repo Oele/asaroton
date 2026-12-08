@@ -836,16 +836,8 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                 let action = if discard { "discard" } else { "retry" };
                 let error = problem.as_deref().unwrap_or_default();
                 let kind = failure_kind(error, txn_id.as_str());
-                if failure_is_news(discard, &state, next, state.last_failure.as_deref(), &kind) {
-                    tracing::warn!(%destination, error, retry_in = ?next, action, pdu_count, edu_count, %txn_id, "transaction failed");
-                } else {
-                    tracing::debug!(%destination, error, retry_in = ?next, action, pdu_count, edu_count, %txn_id, "transaction failed");
-                }
-                if discard {
-                    let _ = store.delete_outbox_items(&batch.ids).await;
-                } else {
-                    pending = Some(batch);
-                }
+                let news =
+                    failure_is_news(discard, &state, next, state.last_failure.as_deref(), &kind);
                 let now = now_ts();
                 asked_until = requested
                     .map(|d| now.saturating_add(i64::try_from(d.as_millis()).unwrap_or(i64::MAX)));
@@ -861,6 +853,18 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                         },
                     )
                     .await;
+                // Logged once the failure is saved: a restart right after the warning then
+                // knows it was given, and the same failure again stays at debug.
+                if news {
+                    tracing::warn!(%destination, error, retry_in = ?next, action, pdu_count, edu_count, %txn_id, "transaction failed");
+                } else {
+                    tracing::debug!(%destination, error, retry_in = ?next, action, pdu_count, edu_count, %txn_id, "transaction failed");
+                }
+                if discard {
+                    let _ = store.delete_outbox_items(&batch.ids).await;
+                } else {
+                    pending = Some(batch);
+                }
             }
         }
     }

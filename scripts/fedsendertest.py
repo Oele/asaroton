@@ -170,6 +170,9 @@ def run(hs, peers):
     p["restart"].script += [(503, {"errcode": "M_UNKNOWN", "error": "mock"})] * 2
     hs.to_device(token, p["restart"], "restart-1")
     wait_for(lambda: p["restart"].count() >= 1, 5)
+    # The warning is logged once the failure is saved: stopping before it would test a
+    # restart before the failure, not after it.
+    wait_for(lambda: hs.log_lines(f"transaction failed destination={p['restart'].name}"), 5)
     hs.stop()
     hs.start()
     wait_for(lambda: p["restart"].count() >= 3, 15)
