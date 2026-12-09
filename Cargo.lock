@@ -3075,7 +3075,7 @@ dependencies = [
 [[package]]
 name = "musivum"
 version = "0.0.0"
-source = "git+https://github.com/Oele/musivum?rev=8861333d0d9dac774f848c27b6a3e56dad7f93fb#8861333d0d9dac774f848c27b6a3e56dad7f93fb"
+source = "git+https://github.com/Oele/musivum?rev=96249f7cb5d4202ae4ccc15b8f84913e454d932b#96249f7cb5d4202ae4ccc15b8f84913e454d932b"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3109,7 +3109,7 @@ dependencies = [
 [[package]]
 name = "musivum-protocol"
 version = "0.0.0"
-source = "git+https://github.com/Oele/musivum?rev=8861333d0d9dac774f848c27b6a3e56dad7f93fb#8861333d0d9dac774f848c27b6a3e56dad7f93fb"
+source = "git+https://github.com/Oele/musivum?rev=96249f7cb5d4202ae4ccc15b8f84913e454d932b#96249f7cb5d4202ae4ccc15b8f84913e454d932b"
 dependencies = [
  "pbjson",
  "pbjson-build",
@@ -3123,7 +3123,7 @@ dependencies = [
 [[package]]
 name = "musivum-server"
 version = "0.0.0"
-source = "git+https://github.com/Oele/musivum?rev=8861333d0d9dac774f848c27b6a3e56dad7f93fb#8861333d0d9dac774f848c27b6a3e56dad7f93fb"
+source = "git+https://github.com/Oele/musivum?rev=96249f7cb5d4202ae4ccc15b8f84913e454d932b#96249f7cb5d4202ae4ccc15b8f84913e454d932b"
 dependencies = [
  "axum",
  "bytes",
@@ -4326,7 +4326,7 @@ dependencies = [
 [[package]]
 name = "rtc"
 version = "0.21.3"
-source = "git+https://github.com/Oele/musivum?rev=8861333d0d9dac774f848c27b6a3e56dad7f93fb#8861333d0d9dac774f848c27b6a3e56dad7f93fb"
+source = "git+https://github.com/Oele/musivum?rev=96249f7cb5d4202ae4ccc15b8f84913e454d932b#96249f7cb5d4202ae4ccc15b8f84913e454d932b"
 dependencies = [
  "bytes",
  "hex",
@@ -4393,7 +4393,7 @@ dependencies = [
 [[package]]
 name = "rtc-dtls"
 version = "0.21.3"
-source = "git+https://github.com/Oele/musivum?rev=8861333d0d9dac774f848c27b6a3e56dad7f93fb#8861333d0d9dac774f848c27b6a3e56dad7f93fb"
+source = "git+https://github.com/Oele/musivum?rev=96249f7cb5d4202ae4ccc15b8f84913e454d932b#96249f7cb5d4202ae4ccc15b8f84913e454d932b"
 dependencies = [
  "bytecheck",
  "byteorder",
@@ -4412,7 +4412,7 @@ dependencies = [
 [[package]]
 name = "rtc-ice"
 version = "0.21.3"
-source = "git+https://github.com/Oele/musivum?rev=8861333d0d9dac774f848c27b6a3e56dad7f93fb#8861333d0d9dac774f848c27b6a3e56dad7f93fb"
+source = "git+https://github.com/Oele/musivum?rev=96249f7cb5d4202ae4ccc15b8f84913e454d932b#96249f7cb5d4202ae4ccc15b8f84913e454d932b"
 dependencies = [
  "bytes",
  "crc",
@@ -4481,7 +4481,7 @@ dependencies = [
 [[package]]
 name = "rtc-rtp"
 version = "0.21.3"
-source = "git+https://github.com/Oele/musivum?rev=8861333d0d9dac774f848c27b6a3e56dad7f93fb#8861333d0d9dac774f848c27b6a3e56dad7f93fb"
+source = "git+https://github.com/Oele/musivum?rev=96249f7cb5d4202ae4ccc15b8f84913e454d932b#96249f7cb5d4202ae4ccc15b8f84913e454d932b"
 dependencies = [
  "bytes",
  "memchr",

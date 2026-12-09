@@ -14,8 +14,8 @@ authors = ["The asaroton authors"]
 # The SFU that runs in asaroton's process (`[rtc.livekit] in_process`): musivum, a port of
 # LiveKit's media server, Apache-2.0 like asaroton. Pinned to a commit: its main moves, and it is
 # not on crates.io. Move the six revs together.
-musivum = { git = "https://github.com/Oele/musivum", rev = "8861333d0d9dac774f848c27b6a3e56dad7f93fb" }
-musivum-server = { git = "https://github.com/Oele/musivum", rev = "8861333d0d9dac774f848c27b6a3e56dad7f93fb" }
+musivum = { git = "https://github.com/Oele/musivum", rev = "96249f7cb5d4202ae4ccc15b8f84913e454d932b" }
+musivum-server = { git = "https://github.com/Oele/musivum", rev = "96249f7cb5d4202ae4ccc15b8f84913e454d932b" }
 # The OAuth 2.0 authorization server that runs in asaroton's process (`[oauth]`): lithostroton,
 # Apache-2.0, written from the Matrix spec and the RFCs. Pinned to a commit.
 lithostroton = { git = "https://github.com/Oele/lithostroton", rev = "116b4f0155939a0449245c1c997e6772c575dee5" }
@@ -152,7 +152,7 @@ opt-level = 2
 # applies only from the workspace that is built, so it is repeated here, from the same rev.
 # Without it the build takes the unpatched crates and lacks musivum's codec and RTP fixes.
 [patch.crates-io]
-rtc-rtp = { git = "https://github.com/Oele/musivum", rev = "8861333d0d9dac774f848c27b6a3e56dad7f93fb" }
-rtc = { git = "https://github.com/Oele/musivum", rev = "8861333d0d9dac774f848c27b6a3e56dad7f93fb" }
-rtc-ice = { git = "https://github.com/Oele/musivum", rev = "8861333d0d9dac774f848c27b6a3e56dad7f93fb" }
-rtc-dtls = { git = "https://github.com/Oele/musivum", rev = "8861333d0d9dac774f848c27b6a3e56dad7f93fb" }
+rtc-rtp = { git = "https://github.com/Oele/musivum", rev = "96249f7cb5d4202ae4ccc15b8f84913e454d932b" }
+rtc = { git = "https://github.com/Oele/musivum", rev = "96249f7cb5d4202ae4ccc15b8f84913e454d932b" }
+rtc-ice = { git = "https://github.com/Oele/musivum", rev = "96249f7cb5d4202ae4ccc15b8f84913e454d932b" }
+rtc-dtls = { git = "https://github.com/Oele/musivum", rev = "96249f7cb5d4202ae4ccc15b8f84913e454d932b" }
