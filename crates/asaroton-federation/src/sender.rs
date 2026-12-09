@@ -555,12 +555,15 @@ fn failure_kind(error: &str, txn_id: &str) -> String {
 /// Whether a failed transaction is worth a warning. A destination that stays down would
 /// otherwise warn every hour for as long as it is gone (most of the warnings on a host were
 /// such repeats, hiding the rest), so the warnings are: the first failure, the backoff
-/// reaching its maximum, a different error than the last, and dropped items. The repeats in
-/// between are logged at debug level, and a destination that answers again says so at info.
-/// The last failure is kept with the destination's state, so a restart does not make every
-/// destination that is still down news again.
+/// reaching its maximum, a different error than the last, and items dropped because the batch
+/// was at fault. The repeats in between are logged at debug level, and a destination that
+/// answers again says so at info. A destination that refuses to federate with us (403) also
+/// drops what it is sent, but each later batch is refused for the same reason: after the first
+/// warning that repeats like any other failure (on cluephone.org two such servers gave ~70
+/// warnings a day). The last failure is kept with the destination's state, so a restart does
+/// not make every destination that is still down news again.
 fn failure_is_news(
-    discard: bool,
+    dropped_at_fault: bool,
     state: &DestinationState,
     next: Duration,
     last: Option<&str>,
@@ -571,7 +574,7 @@ fn failure_is_news(
         && u64::try_from(state.retry_interval_ms)
             .is_ok_and(|ms| Duration::from_millis(ms) < MAX_RETRY);
     let changed = last != Some(kind);
-    discard || first || reached_max || changed
+    dropped_at_fault || first || reached_max || changed
 }
 
 /// The wait before the next attempt: double the previous one, or what the destination
@@ -832,12 +835,18 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
             }
             Verdict::Discard | Verdict::Split | Verdict::Retry => {
                 let discard = verdict != Verdict::Retry;
+                let refused = matches!(&reply, Ok(r) if r.status == http::StatusCode::FORBIDDEN);
                 let next = next_retry(state.retry_interval_ms, requested);
                 let action = if discard { "discard" } else { "retry" };
                 let error = problem.as_deref().unwrap_or_default();
                 let kind = failure_kind(error, txn_id.as_str());
-                let news =
-                    failure_is_news(discard, &state, next, state.last_failure.as_deref(), &kind);
+                let news = failure_is_news(
+                    discard && !refused,
+                    &state,
+                    next,
+                    state.last_failure.as_deref(),
+                    &kind,
+                );
                 let now = now_ts();
                 asked_until = requested
                     .map(|d| now.saturating_add(i64::try_from(d.as_millis()).unwrap_or(i64::MAX)));
@@ -1035,13 +1044,30 @@ mod tests {
             None,
             refused
         ));
-        // Items dropped.
+        // Items dropped because the batch was at fault: every time.
         assert!(failure_is_news(
             true,
             &down(3_600_000),
             MAX_RETRY,
             Some(refused),
             refused
+        ));
+        // A destination that refuses to federate with us drops the items too, but the same
+        // refusal again is a repeat (the caller passes false for a 403).
+        let denied = "x.test answered 403 Forbidden: {\"errcode\":\"M_FORBIDDEN\",\"error\":\"Federation denied\"}";
+        assert!(failure_is_news(
+            false,
+            &DestinationState::default(),
+            MIN_RETRY,
+            None,
+            denied
+        ));
+        assert!(!failure_is_news(
+            false,
+            &down(3_600_000),
+            MAX_RETRY,
+            Some(denied),
+            denied
         ));
     }
 

@@ -13,8 +13,9 @@ servers, and checks what those servers receive:
     events and to-device messages go out at once;
   * passing the ceiling is logged as an error;
   * only news about a failing destination is a warning (the first failure, the backoff reaching
-    its maximum, another error); repeats are debug, answering again is info, and a restart
-    does not make the same failure news again.
+    its maximum, another error, a batch at fault); repeats, including the same refusal to
+    federate (403) again, are debug, answering again is info, and a restart does not make the
+    same failure news again.
 
 Needs what scripts/fedlab.py needs. Takes about a minute.
 
@@ -145,15 +146,26 @@ def run(hs, peers):
         back = hs.log_lines(f"the destination answers again destination={p[label].name}")
         check(len(back) == 1 and " INFO " in back[0] and "down_for=" in back[0], f"{label}: answering again is logged once, at info ({len(back)})")
 
-    for label, status in [("denied", 403), ("malformed", 400)]:
+    # Both discard every time. A batch at fault (400) is a warning every time; the same refusal
+    # to federate (403) again is a repeat, at debug.
+    for label, status, again in [("denied", 403, (403, {"errcode": "M_FORBIDDEN", "error": "Federation denied with sender.test"})),
+                                 ("malformed", 400, (400, {"errcode": "M_BAD_JSON", "error": "mock"}))]:
         r = p[label].requests()
         check(len(r) == 1, f"{status}: not retried ({len(r)} requests)")
+        p[label].script += [again]
         hs.to_device(token, p[label], f"{label}-2")
         wait_for(lambda: p[label].count() >= 2, 5)
         r = p[label].requests()
         check(len(r) == 2 and markers(r[1]) == [f"{label}-2"] and r[1]["txn"] != r[0]["txn"], f"{status}: the batch was discarded; the next message arrives alone")
+        hs.to_device(token, p[label], f"{label}-3")
+        wait_for(lambda: p[label].count() >= 3, 10)
+        r = p[label].requests()
+        check(len(r) == 3 and markers(r[2]) == [f"{label}-3"], f"{status}: discarded again; the third message arrives alone")
         lines = hs.log_lines(f"transaction failed destination={p[label].name}")
-        check(len(lines) == 1 and 'action="discard"' in lines[0], f"{status}: logged as a discard")
+        levels = [next((lv for lv in ("WARN", "DEBUG") if f" {lv} " in line), "?") for line in lines]
+        check(len(lines) == 2 and all('action="discard"' in line for line in lines), f"{status}: logged as discards ({len(lines)})")
+        want = ["WARN", "DEBUG"] if status == 403 else ["WARN", "WARN"]
+        check(levels == want, f"{status}: levels {levels}, want {want}")
 
     r = p["small"].requests()
     got = [markers(x) for x in r]
