@@ -263,15 +263,32 @@ impl Services {
         let (ruleset, push_ctx) = self.push_rule_context(room_id, user).await?;
 
         for ev in events {
-            if ev.pdu.sender() == user {
-                continue;
-            }
             let content: Value = serde_json::from_str(ev.pdu.content().get()).unwrap_or_default();
             let thread_root = content
                 .get("m.relates_to")
                 .filter(|r| r.get("rel_type").and_then(Value::as_str) == Some("m.thread"))
                 .and_then(|r| r.get("event_id").and_then(Value::as_str))
                 .and_then(|id| OwnedEventId::try_from(id).ok());
+            if ev.pdu.sender() == user {
+                // Sending an event moves the user's read position to it ("Marking notifications
+                // as read": "either by using the API or by sending an event"): what came before
+                // it in its thread, or in the main timeline, no longer counts. Only the counts
+                // change; no receipt is stored or sent, as clients send none for their own
+                // events either.
+                let cleared = match &thread_root {
+                    None => std::mem::take(&mut out.main),
+                    Some(root) => out.threads.remove(root).unwrap_or_default(),
+                };
+                out.total.notification_count = out
+                    .total
+                    .notification_count
+                    .saturating_sub(cleared.notification_count);
+                out.total.highlight_count = out
+                    .total
+                    .highlight_count
+                    .saturating_sub(cleared.highlight_count);
+                continue;
+            }
             let pos = ev.stream_ordering;
             let read = unthreaded.is_some_and(|u| pos <= u)
                 || match &thread_root {
