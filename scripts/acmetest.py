@@ -46,27 +46,37 @@ def start_pebble(work, tls_port):
     if docker("image", "inspect", IMAGE, check_ok=False).returncode != 0:
         print(f"pulling {IMAGE}")
         docker("pull", IMAGE)
-    directory_port, management_port = fedlab.free_port(), fedlab.free_port()
-    docker(
-        "create", "--name", CONTAINER,
-        "-p", f"127.0.0.1:{directory_port}:14000", "-p", f"127.0.0.1:{management_port}:15000",
-        # The lab's server name, as Pebble's validation looks it up, is this machine.
-        "--add-host", f"{fedlab.SERVER_NAME}:{HOST_LOOPBACK}",
-        # Validate at once, and refuse no nonces at random: the test is about asaroton.
-        "-e", "PEBBLE_VA_NOSLEEP=1", "-e", "PEBBLE_WFE_NONCEREJECT=0",
-        IMAGE, "-config", "/acmelab.json",
-    )
-    config = os.path.join(work, "pebble.json")
-    docker("cp", f"{CONTAINER}:/test/config/pebble-config.json", config)
-    with open(config) as f:
-        settings = json.load(f)
-    settings["pebble"]["tlsPort"] = tls_port
-    with open(config, "w") as f:
-        json.dump(settings, f)
-    docker("cp", config, f"{CONTAINER}:/acmelab.json")
-    ca = os.path.join(work, "pebble.minica.pem")
-    docker("cp", f"{CONTAINER}:/test/certs/pebble.minica.pem", ca)
-    docker("start", CONTAINER)
+    # free_port() only finds a port free at that moment: a lab test running alongside can bind it
+    # before Docker does (seen 2026-12-10: "bind: address already in use" from RootlessKit). Such
+    # a start is retried with fresh ports; any other failure is not.
+    for attempt in range(3):
+        directory_port, management_port = fedlab.free_port(), fedlab.free_port()
+        docker(
+            "create", "--name", CONTAINER,
+            "-p", f"127.0.0.1:{directory_port}:14000", "-p", f"127.0.0.1:{management_port}:15000",
+            # The lab's server name, as Pebble's validation looks it up, is this machine.
+            "--add-host", f"{fedlab.SERVER_NAME}:{HOST_LOOPBACK}",
+            # Validate at once, and refuse no nonces at random: the test is about asaroton.
+            "-e", "PEBBLE_VA_NOSLEEP=1", "-e", "PEBBLE_WFE_NONCEREJECT=0",
+            IMAGE, "-config", "/acmelab.json",
+        )
+        config = os.path.join(work, "pebble.json")
+        docker("cp", f"{CONTAINER}:/test/config/pebble-config.json", config)
+        with open(config) as f:
+            settings = json.load(f)
+        settings["pebble"]["tlsPort"] = tls_port
+        with open(config, "w") as f:
+            json.dump(settings, f)
+        docker("cp", config, f"{CONTAINER}:/acmelab.json")
+        ca = os.path.join(work, "pebble.minica.pem")
+        docker("cp", f"{CONTAINER}:/test/certs/pebble.minica.pem", ca)
+        started = docker("start", CONTAINER, check_ok=False)
+        if started.returncode == 0:
+            break
+        if "address already in use" not in started.stderr or attempt == 2:
+            raise RuntimeError(f"docker start failed: {started.stderr.strip()}")
+        print(f"a port was taken before Docker bound it ({directory_port}, {management_port}); new ports")
+        docker("rm", "-f", CONTAINER, check_ok=False)
     directory = f"https://127.0.0.1:{directory_port}/dir"
     context = ssl.create_default_context(cafile=ca)
 
