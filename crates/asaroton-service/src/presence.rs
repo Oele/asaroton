@@ -15,6 +15,10 @@
 //! that, a server that joined later saw everyone offline until their next change, and one that
 //! forgets presence it has not heard about for a while (Synapse does after 30 minutes) showed
 //! a user who stayed online as offline.
+//!
+//! The other way round, a user of another server whose server has said nothing about them for
+//! [`REMOTE_TIMEOUT_MS`] is taken offline here, as Synapse does: a server that went away left
+//! its users online here for good.
 #![allow(clippy::option_option)] // `Some(None)` clears the status message, `None` keeps it
 
 use std::{
@@ -55,6 +59,10 @@ const _: () =
     assert!(FEDERATION_PING_INTERVAL_MS + PING_SWEEP_TICKS as i64 * 5_000 < 30 * 60 * 1000);
 /// The most users one `m.presence` EDU carries; more go in further EDUs.
 const PUSHES_PER_EDU: usize = 50;
+/// How long a user of another server stays online or unavailable here without word from their
+/// server: then they are taken offline. The same as Synapse, whose servers (and this one, see
+/// [`FEDERATION_PING_INTERVAL_MS`]) repeat a present user's presence within it.
+pub const REMOTE_TIMEOUT_MS: i64 = 30 * 60 * 1000;
 
 /// A user's allowance of presence pushes to other servers.
 #[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -107,6 +115,9 @@ pub struct PresenceMap {
     /// a user missing here is pushed again at the next sweep, which also tells other servers
     /// what changed while this one was down.
     last_sent: DashMap<OwnedUserId, i64>,
+    /// When each user of another server was last reported by their server. Not kept over a
+    /// restart: the clock of a user missing here starts at the first sweep.
+    remote_heard: DashMap<OwnedUserId, i64>,
     position: AtomicI64,
 }
 
@@ -120,6 +131,7 @@ impl Default for PresenceMap {
             devices: DashMap::new(),
             federation: DashMap::new(),
             last_sent: DashMap::new(),
+            remote_heard: DashMap::new(),
             position: AtomicI64::new(now_ts()),
         }
     }
@@ -275,7 +287,37 @@ impl PresenceMap {
         state: PresenceState,
         status_msg: Option<String>,
     ) -> bool {
+        self.set_remote_at(user, state, status_msg, now_ts())
+    }
+
+    fn set_remote_at(
+        &self,
+        user: &UserId,
+        state: PresenceState,
+        status_msg: Option<String>,
+        now: i64,
+    ) -> bool {
+        self.remote_heard.insert(user.to_owned(), now);
         self.apply(user, state, Some(status_msg))
+    }
+
+    /// Takes offline the users of other servers (all but those `is_local` tells) who are
+    /// online or unavailable and whose server has said nothing about them for
+    /// [`REMOTE_TIMEOUT_MS`]; returns them.
+    fn expire_remote_at(&self, now: i64, is_local: impl Fn(&UserId) -> bool) -> Vec<OwnedUserId> {
+        let mut silent = Vec::new();
+        for entry in &self.users {
+            if entry.state == PresenceState::Offline || is_local(entry.key()) {
+                continue;
+            }
+            let heard = *self.remote_heard.entry(entry.key().clone()).or_insert(now);
+            if now - heard > REMOTE_TIMEOUT_MS {
+                silent.push(entry.key().clone());
+            }
+        }
+        // Applied once the iteration is over: `apply` writes to the map iterated above.
+        silent.retain(|user| self.apply(user, PresenceState::Offline, None));
+        silent
     }
 
     /// Sets the user's visible state; `status_msg` `None` keeps the current message. Returns
@@ -452,6 +494,18 @@ impl Services {
         }
     }
 
+    /// Takes offline the users of other servers whose servers went silent about them (see
+    /// [`REMOTE_TIMEOUT_MS`]), telling the clients that see them.
+    fn expire_remote_presence(&self) {
+        for user in self
+            .presence
+            .expire_remote_at(now_ts(), |u| self.is_local(u))
+        {
+            self.notifier
+                .notify(Notification::Presence { user_id: user });
+        }
+    }
+
     async fn presence_changed(&self, user: &UserId) {
         self.notifier.notify(Notification::Presence {
             user_id: user.to_owned(),
@@ -567,8 +621,9 @@ fn presence_update(user: &UserId, entry: &PresenceEntry, now: i64) -> Value {
 }
 
 /// Starts the worker that sends the presence pushes held back by the spacing interval, repeats
-/// the presence of users who stay present (see [`FEDERATION_PING_INTERVAL_MS`]) and takes
-/// users offline once none of their devices sync any more.
+/// the presence of users who stay present (see [`FEDERATION_PING_INTERVAL_MS`]), takes users
+/// offline once none of their devices sync any more, and users of other servers once their
+/// servers went silent about them (see [`REMOTE_TIMEOUT_MS`]).
 pub fn start_worker(services: Arc<Services>) {
     tokio::spawn(async move {
         let mut tick: u32 = 0;
@@ -590,6 +645,7 @@ pub fn start_worker(services: Arc<Services>) {
                 if !due.is_empty() {
                     services.ping_presence(due).await;
                 }
+                services.expire_remote_presence();
             }
         }
     });
@@ -775,5 +831,62 @@ mod tests {
         let mut due = map.pings_due_at(start + 60_000 + FEDERATION_PING_INTERVAL_MS, local);
         due.sort();
         assert_eq!(due, vec![ada, bob]);
+    }
+
+    #[test]
+    fn users_of_a_silent_server_go_offline_after_the_timeout() {
+        let map = PresenceMap::default();
+        let (ada, far, gone, idle) = (
+            user("@ada:here.test"),
+            user("@far:there.test"),
+            user("@gone:there.test"),
+            user("@idle:there.test"),
+        );
+        let local = |u: &UserId| u.server_name() == "here.test";
+        let start = 1_793_000_000_000;
+        map.set_device(&ada, None, PresenceState::Online, None);
+        map.set_remote_at(&far, PresenceState::Online, Some("away".into()), start);
+        map.set_remote_at(&gone, PresenceState::Online, None, start);
+        map.set_remote_at(&idle, PresenceState::Unavailable, None, start);
+        let nothing = Vec::<OwnedUserId>::new();
+        assert_eq!(
+            map.expire_remote_at(start + REMOTE_TIMEOUT_MS, local),
+            nothing
+        );
+        // Far's server repeats her presence (nothing changed); the others stay silent.
+        let later = start + FEDERATION_PING_INTERVAL_MS;
+        assert!(!map.set_remote_at(&far, PresenceState::Online, Some("away".into()), later));
+        let mut expired = map.expire_remote_at(start + REMOTE_TIMEOUT_MS + 1, local);
+        expired.sort();
+        assert_eq!(expired, vec![gone.clone(), idle]);
+        assert_eq!(map.get(&gone).unwrap().state, PresenceState::Offline);
+        assert_eq!(map.get(&far).unwrap().state, PresenceState::Online);
+        // Local users are never taken offline this way, and an offline user only once.
+        assert_eq!(map.get(&ada).unwrap().state, PresenceState::Online);
+        assert_eq!(
+            map.expire_remote_at(start + REMOTE_TIMEOUT_MS + 2, local),
+            nothing
+        );
+        // Far goes too once her server falls silent, with her status message kept.
+        let expired = map.expire_remote_at(later + REMOTE_TIMEOUT_MS + 1, local);
+        assert_eq!(expired, vec![far.clone()]);
+        assert_eq!(map.get(&far).unwrap().status_msg.as_deref(), Some("away"));
+        // A user restored from a snapshot, never heard of in this process, gets the full time.
+        let restored = PresenceMap::default();
+        restored.users.insert(
+            gone.clone(),
+            PresenceEntry {
+                state: PresenceState::Online,
+                status_msg: None,
+                last_active_ts: start,
+                stream: 1,
+            },
+        );
+        let t = start + 10 * REMOTE_TIMEOUT_MS;
+        assert_eq!(restored.expire_remote_at(t, local), nothing);
+        assert_eq!(
+            restored.expire_remote_at(t + REMOTE_TIMEOUT_MS + 1, local),
+            vec![gone]
+        );
     }
 }
