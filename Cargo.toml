@@ -14,8 +14,8 @@ authors = ["The asaroton authors"]
 # The SFU that runs in asaroton's process (`[rtc.livekit] in_process`): musivum, a port of
 # LiveKit's media server, Apache-2.0 like asaroton. Pinned to a commit: its main moves, and it is
 # not on crates.io. Move the six revs together.
-musivum = { git = "https://github.com/Oele/musivum", rev = "b7bcc60d804d92c6b4b436099a1565fc70249e6e" }
-musivum-server = { git = "https://github.com/Oele/musivum", rev = "b7bcc60d804d92c6b4b436099a1565fc70249e6e" }
+musivum = { git = "https://github.com/Oele/musivum", rev = "4f335f73ed52635469e2e8cdfc4645b7f994bbb9" }
+musivum-server = { git = "https://github.com/Oele/musivum", rev = "4f335f73ed52635469e2e8cdfc4645b7f994bbb9" }
 # The OAuth 2.0 authorization server that runs in asaroton's process (`[oauth]`): lithostroton,
 # Apache-2.0, written from the Matrix spec and the RFCs. Pinned to a commit.
 lithostroton = { git = "https://github.com/Oele/lithostroton", rev = "14d1b0630ecde7ac1d25aae28b147a9f1ce57af4" }
@@ -152,7 +152,7 @@ opt-level = 2
 # applies only from the workspace that is built, so it is repeated here, from the same rev.
 # Without it the build takes the unpatched crates and lacks musivum's codec and RTP fixes.
 [patch.crates-io]
-rtc-rtp = { git = "https://github.com/Oele/musivum", rev = "b7bcc60d804d92c6b4b436099a1565fc70249e6e" }
-rtc = { git = "https://github.com/Oele/musivum", rev = "b7bcc60d804d92c6b4b436099a1565fc70249e6e" }
-rtc-ice = { git = "https://github.com/Oele/musivum", rev = "b7bcc60d804d92c6b4b436099a1565fc70249e6e" }
-rtc-dtls = { git = "https://github.com/Oele/musivum", rev = "b7bcc60d804d92c6b4b436099a1565fc70249e6e" }
+rtc-rtp = { git = "https://github.com/Oele/musivum", rev = "4f335f73ed52635469e2e8cdfc4645b7f994bbb9" }
+rtc = { git = "https://github.com/Oele/musivum", rev = "4f335f73ed52635469e2e8cdfc4645b7f994bbb9" }
+rtc-ice = { git = "https://github.com/Oele/musivum", rev = "4f335f73ed52635469e2e8cdfc4645b7f994bbb9" }
+rtc-dtls = { git = "https://github.com/Oele/musivum", rev = "4f335f73ed52635469e2e8cdfc4645b7f994bbb9" }
