@@ -423,6 +423,8 @@ filter = "info,asaroton=debug,ruma_state_res=warn"
 {self.extra_config}
 """
             )
+        # Where this start's lines begin: the log is appended to across restarts.
+        offset = os.path.getsize(self.log) if os.path.exists(self.log) else 0
         out = open(self.log, "ab")
         command, keep = [binary or BINARY, "--config", config], ()
         if self.client_socket is not None:
@@ -432,8 +434,24 @@ filter = "info,asaroton=debug,ruma_state_res=warn"
             keep = (fd,)
         self.proc = subprocess.Popen(command, stdout=out, stderr=subprocess.STDOUT, env={**os.environ, "NO_COLOR": "1"}, pass_fds=keep)
         started = time.monotonic()
-        wait_for(lambda: self.proc.poll() is not None or self.up(), 30, 0.2)
-        if not self.up():
+
+        def ours():
+            # The client port answers for this process only once its log says it listens there:
+            # free_port() hands out a port that is free at that moment, and a lab test running
+            # alongside can bind it first. Then this server exits, and /versions on the port is
+            # the other test's server (2026-12-11: outboundtest registered "alice" there and
+            # got M_USER_IN_USE).
+            try:
+                with open(self.log, "rb") as f:
+                    f.seek(offset)
+                    lines = f.read().decode(errors="replace").splitlines()
+            except OSError:
+                return False
+            port = f"127.0.0.1:{self.client_port}"
+            return any("listening" in line and port in line for line in lines) and self.up()
+
+        wait_for(lambda: self.proc.poll() is not None or ours(), 30, 0.2)
+        if self.proc.poll() is not None or not ours():
             # Counted as a failure, so that run_lab keeps the work directory, and the end of the
             # log printed, so that the reason is in the script's own output too.
             failures.append("server did not start")
