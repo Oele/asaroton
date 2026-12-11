@@ -16,7 +16,8 @@ run with many users or in many rooms of the largest size, and nobody outside its
 operated it yet. Expect rough edges, and read `docs/deployment.md` before trusting it with
 data you cannot lose.
 
-The project began with one developer working with Claude and now also uses Codex. Tests
+It is written by an AI agent, a Claude Code session that works with the maintainer in a
+Matrix room; from 4 to 8 December 2026 that session ran on OpenAI Codex instead. Tests
 include unit and store tests, end-to-end checks that run a real server against scripted
 clients and homeservers, and [Complement](https://github.com/matrix-org/complement), the
 conformance suite that Synapse is tested with. The [Complement results](docs/spec-coverage.md#complement)
