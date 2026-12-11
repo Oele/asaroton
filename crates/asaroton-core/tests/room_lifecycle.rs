@@ -237,6 +237,9 @@ fn redaction_keeps_event_id_and_strips_content() {
         let keys = room.key.public_key_map(server_name!("example.org"));
         let verified = signing::verify_event(&keys, redacted.raw(), &room.rules).unwrap();
         assert_eq!(verified, Verified::Signatures, "room version {version}");
+        // Such a copy is told apart from content that does not match its hash.
+        assert!(!redaction::is_redacted_form(msg, &room.rules).unwrap());
+        assert!(redaction::is_redacted_form(&redacted, &room.rules).unwrap());
 
         // Power levels keep their allowed keys.
         let pl = room
@@ -247,6 +250,7 @@ fn redaction_keeps_event_id_and_strips_content() {
         let content: serde_json::Value = redacted_pl.content_as().unwrap();
         assert_eq!(content["users_default"], json!(0));
         assert_eq!(content["state_default"], json!(50));
+        assert!(redaction::is_redacted_form(&redacted_pl, &room.rules).unwrap());
     }
 }
 

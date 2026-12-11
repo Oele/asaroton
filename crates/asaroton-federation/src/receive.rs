@@ -600,7 +600,15 @@ impl Federation {
         match signing::verify_event(&keys, pdu.raw(), rules) {
             Ok(Verified::All) => Ok(pdu),
             Ok(Verified::Signatures) => {
-                tracing::warn!(event_id = %pdu.event_id(), "content hash mismatch; redacting");
+                // An event its server redacted comes in its redacted form, whose content no
+                // longer matches the hash of the original: ordinary, for instance when a
+                // client pages back through history. Content beyond what a redaction keeps
+                // that does not match the hash is not, and only that warns.
+                if redaction::is_redacted_form(&pdu, rules)? {
+                    tracing::debug!(event_id = %pdu.event_id(), "content hash mismatch on an event in its redacted form");
+                } else {
+                    tracing::warn!(event_id = %pdu.event_id(), "content hash mismatch; redacting");
+                }
                 Ok(redaction::redact_pdu(&pdu, rules, None)?)
             }
             Err(e) => Err(Error::Rejected(format!(

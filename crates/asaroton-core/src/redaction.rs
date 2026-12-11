@@ -54,3 +54,12 @@ pub fn redact_pdu_because(
     let redacted = Pdu::from_canonical(raw, rules)?;
     Ok(redacted.with_rejected(pdu.rejected()))
 }
+
+/// Whether `pdu` is already in its redacted form: redacting it leaves its content as it is.
+/// A server serves an event it redacted in that form, and its content hash, which covers the
+/// original content, then no longer matches although nothing is wrong with the event.
+pub fn is_redacted_form(pdu: &Pdu, rules: &RoomVersionRules) -> Result<bool> {
+    let redacted = redact_pdu(pdu, rules, None)?;
+    Ok(redacted.content_as::<serde_json::Value>().ok()
+        == pdu.content_as::<serde_json::Value>().ok())
+}
