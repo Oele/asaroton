@@ -8,8 +8,8 @@ depths (scripts/v120test.py). v1.20 goes into `/versions` once it is released.
 
 ## Complement
 
-On 2026-12-04, 209 top-level tests and 574 subtests passed. Complement marked seven
-subtests as skipped and reported zero failures. [Asaroton `40b3740`](https://github.com/Oele/asaroton/commit/40b37405965ee0795ef95dacdc2a41bc526edaca) · [Complement `5a6e00b`](https://github.com/matrix-org/complement/commit/5a6e00b898311aaa5452dfcef780d1672d12cbcb)
+On 2026-12-11, 209 top-level tests and 574 subtests passed. Complement marked seven
+subtests as skipped and reported zero failures. [Asaroton `6e0065f`](https://github.com/Oele/asaroton/commit/6e0065f7c702c1b1a89fd41a26e7dff6bf6bffc4) · [Complement `db6d0da`](https://github.com/matrix-org/complement/commit/db6d0da780f97000ed9bfbc4621b6d0e36d5a171)
 
 To reproduce the run, check out those revisions and run `scripts/complement.sh` from
 the Asaroton checkout with `COMPLEMENT_DIR` set to the Complement checkout.
