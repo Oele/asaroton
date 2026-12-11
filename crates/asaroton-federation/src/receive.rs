@@ -946,7 +946,7 @@ impl Federation {
         if !soft_failed {
             services.notify_room_event(&pdu, persisted.stream_ordering);
             services.rtc_on_event(&pdu);
-            self.push_sticky_to_joining_server(&room_id, &pdu).await;
+            self.welcome_joining_server(&room_id, &pdu).await;
             if delta_applied && pdu.is_state() {
                 self.recheck_soft_failed_sticky(&room_id).await;
             }
@@ -1014,10 +1014,11 @@ impl Federation {
         }
     }
 
-    /// When `pdu` is the join of the first member of another server, send that server our own
-    /// sticky events in the room that are still sticky, oldest first (MSC4354: a server that
-    /// joins gets them pushed, as the room's history does not reach it by itself).
-    async fn push_sticky_to_joining_server(&self, room_id: &RoomId, pdu: &Pdu) {
+    /// When `pdu` is the join of the first member of another server, send that server the
+    /// presence of our members of the room, and our own sticky events in the room that are
+    /// still sticky, oldest first (MSC4354: a server that joins gets them pushed, as the
+    /// room's history does not reach it by itself).
+    async fn welcome_joining_server(&self, room_id: &RoomId, pdu: &Pdu) {
         if pdu.event_type() != &ruma::events::TimelineEventType::RoomMember {
             return;
         }
@@ -1052,6 +1053,9 @@ impl Federation {
         if !first_of_its_server {
             return;
         }
+        self.services
+            .send_presence_to_joining_server(room_id, &server)
+            .await;
         // Not those of erased accounts: "servers SHOULD NOT send it to other homeservers as
         // part of catching up" (the server-server spec on sticky events).
         let erased = match self.services.erased_users().await {

@@ -8,6 +8,13 @@
 //! a room with the user: a feedback loop that flooded the federation. Devices that stop syncing
 //! drop out after [`DEVICE_TTL_MS`], and pushes to other servers are limited per user to a
 //! few at once and then one per [`FEDERATION_MIN_INTERVAL_MS`], the latest state winning.
+//!
+//! Other servers are told a user's presence when it changes, when they start sharing a room
+//! with the user (the user joins a room of theirs, or their first member joins one of ours),
+//! and again every [`FEDERATION_PING_INTERVAL_MS`] while the user stays present: without
+//! that, a server that joined later saw everyone offline until their next change, and one that
+//! forgets presence it has not heard about for a while (Synapse does after 30 minutes) showed
+//! a user who stayed online as offline.
 #![allow(clippy::option_option)] // `Some(None)` clears the status message, `None` keeps it
 
 use std::{
@@ -21,7 +28,9 @@ use std::{
 
 use asaroton_store::now_ts;
 use dashmap::DashMap;
-use ruma::{DeviceId, OwnedUserId, UserId, presence::PresenceState};
+use ruma::{
+    DeviceId, OwnedServerName, OwnedUserId, RoomId, ServerName, UserId, presence::PresenceState,
+};
 use serde_json::{Value, json};
 
 use crate::{Notification, Services};
@@ -34,6 +43,18 @@ pub const FEDERATION_MIN_INTERVAL_MS: i64 = 15_000;
 /// couple of times in a row (coming online, then going idle); only something that keeps
 /// flipping runs into the limit, and that is then held to the long-run rate.
 pub const FEDERATION_BURST: i64 = 3;
+/// How long a local user who stays online or unavailable may go without being pushed to other
+/// servers: then the same presence is sent again. Synapse takes a user of another server
+/// offline when it has heard nothing about them for 30 minutes, and repeats its own users'
+/// presence every 25; this keeps below that.
+pub const FEDERATION_PING_INTERVAL_MS: i64 = 25 * 60 * 1000;
+/// How often the worker looks for users due a repeat, in its 5 s ticks (a minute).
+const PING_SWEEP_TICKS: u32 = 12;
+// Each repeat, found up to a sweep late, still lands within Synapse's 30 minutes.
+const _: () =
+    assert!(FEDERATION_PING_INTERVAL_MS + PING_SWEEP_TICKS as i64 * 5_000 < 30 * 60 * 1000);
+/// The most users one `m.presence` EDU carries; more go in further EDUs.
+const PUSHES_PER_EDU: usize = 50;
 
 /// A user's allowance of presence pushes to other servers.
 #[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -82,6 +103,10 @@ pub struct PresenceMap {
     /// Each local user's allowance of pushes to other servers, and whether a change is
     /// waiting for it.
     federation: DashMap<OwnedUserId, PushSlot>,
+    /// When each local user's presence last went to other servers. Not kept over a restart:
+    /// a user missing here is pushed again at the next sweep, which also tells other servers
+    /// what changed while this one was down.
+    last_sent: DashMap<OwnedUserId, i64>,
     position: AtomicI64,
 }
 
@@ -94,6 +119,7 @@ impl Default for PresenceMap {
             users: DashMap::new(),
             devices: DashMap::new(),
             federation: DashMap::new(),
+            last_sent: DashMap::new(),
             position: AtomicI64::new(now_ts()),
         }
     }
@@ -349,6 +375,31 @@ impl PresenceMap {
         }
         due
     }
+
+    /// Records that the user's presence went to other servers at `now`.
+    fn note_sent(&self, user: &UserId, now: i64) {
+        self.last_sent.insert(user.to_owned(), now);
+    }
+
+    /// Local users (as `is_local` tells) who are online or unavailable and whose presence has
+    /// not gone to other servers for [`FEDERATION_PING_INTERVAL_MS`], or not since this
+    /// process started; recorded as sent now.
+    fn pings_due_at(&self, now: i64, is_local: impl Fn(&UserId) -> bool) -> Vec<OwnedUserId> {
+        let mut due = Vec::new();
+        for entry in &self.users {
+            if entry.state == PresenceState::Offline || !is_local(entry.key()) {
+                continue;
+            }
+            let last = self.last_sent.get(entry.key()).map(|t| *t);
+            if last.is_none_or(|t| now - t >= FEDERATION_PING_INTERVAL_MS) {
+                due.push(entry.key().clone());
+            }
+        }
+        for user in &due {
+            self.note_sent(user, now);
+        }
+        due
+    }
 }
 
 fn strongest(devices: &HashMap<String, DeviceState>) -> PresenceState {
@@ -422,24 +473,102 @@ impl Services {
             return;
         };
         let now = now_ts();
-        let mut update = json!({
-            "user_id": user,
-            "presence": entry.state,
-            "last_active_ago": (now - entry.last_active_ts).max(0),
-            "currently_active": entry.state == PresenceState::Online,
-        });
-        if let Some(m) = &entry.status_msg {
-            update["status_msg"] = json!(m);
+        self.presence.note_sent(user, now);
+        self.send_presence_edus(&servers, &[presence_update(user, &entry, now)]);
+    }
+
+    /// Repeats the presence of the given users (online or unavailable, nothing changed) to the
+    /// servers sharing a room with them: one EDU per server with all of its users in it.
+    async fn ping_presence(&self, users: Vec<OwnedUserId>) {
+        let now = now_ts();
+        let mut per_server: HashMap<OwnedServerName, Vec<Value>> = HashMap::new();
+        for user in users {
+            let Some(entry) = self.presence.get(&user) else {
+                continue;
+            };
+            let servers = match self.remote_servers_sharing_rooms_with(&user).await {
+                Ok(servers) => servers,
+                Err(e) => {
+                    tracing::debug!(error = %e, %user, "presence ping: shared servers unknown");
+                    continue;
+                }
+            };
+            let update = presence_update(&user, &entry, now);
+            for server in servers {
+                per_server.entry(server).or_default().push(update.clone());
+            }
         }
-        self.send_edu_to(
-            servers,
-            json!({ "edu_type": "m.presence", "content": { "push": [update] } }),
-        );
+        for (server, updates) in per_server {
+            self.send_presence_edus(&[server], &updates);
+        }
+    }
+
+    /// Tells a server whose first member just joined `room_id` the presence of this server's
+    /// members of the room who are online or unavailable: it shared no room with them, so it
+    /// was told nothing so far and would show them offline until they next change.
+    pub async fn send_presence_to_joining_server(&self, room_id: &RoomId, server: &ServerName) {
+        let members = match self.store.members(room_id, Some("join")).await {
+            Ok(members) => members,
+            Err(e) => {
+                tracing::debug!(error = %e, %room_id, "presence for a joining server: members unknown");
+                return;
+            }
+        };
+        let now = now_ts();
+        let updates: Vec<Value> = members
+            .iter()
+            .filter(|m| self.is_local(&m.user_id))
+            .filter_map(|m| {
+                let entry = self.presence.get(&m.user_id)?;
+                (entry.state != PresenceState::Offline)
+                    .then(|| presence_update(&m.user_id, &entry, now))
+            })
+            .collect();
+        self.send_presence_edus(&[server.to_owned()], &updates);
+    }
+
+    /// Tells servers that a local user now shares a room with for the first time the user's
+    /// presence, if online or unavailable (offline is what they assume anyway).
+    pub fn send_presence_to_new_servers(&self, user: &UserId, servers: &[OwnedServerName]) {
+        let Some(entry) = self.presence.get(user) else {
+            return;
+        };
+        if entry.state == PresenceState::Offline {
+            return;
+        }
+        self.send_presence_edus(servers, &[presence_update(user, &entry, now_ts())]);
+    }
+
+    fn send_presence_edus(&self, servers: &[OwnedServerName], updates: &[Value]) {
+        if servers.is_empty() {
+            return;
+        }
+        for chunk in updates.chunks(PUSHES_PER_EDU) {
+            self.send_edu_to(
+                servers.to_vec(),
+                json!({ "edu_type": "m.presence", "content": { "push": chunk } }),
+            );
+        }
     }
 }
 
-/// Starts the worker that sends the presence pushes held back by the spacing interval and
-/// takes users offline once none of their devices sync any more.
+/// One entry of an `m.presence` EDU's `push` list.
+fn presence_update(user: &UserId, entry: &PresenceEntry, now: i64) -> Value {
+    let mut update = json!({
+        "user_id": user,
+        "presence": entry.state,
+        "last_active_ago": (now - entry.last_active_ts).max(0),
+        "currently_active": entry.state == PresenceState::Online,
+    });
+    if let Some(m) = &entry.status_msg {
+        update["status_msg"] = json!(m);
+    }
+    update
+}
+
+/// Starts the worker that sends the presence pushes held back by the spacing interval, repeats
+/// the presence of users who stay present (see [`FEDERATION_PING_INTERVAL_MS`]) and takes
+/// users offline once none of their devices sync any more.
 pub fn start_worker(services: Arc<Services>) {
     tokio::spawn(async move {
         let mut tick: u32 = 0;
@@ -452,6 +581,14 @@ pub fn start_worker(services: Arc<Services>) {
             if tick.is_multiple_of(6) {
                 for user in services.presence.expire_devices() {
                     services.presence_changed(&user).await;
+                }
+            }
+            if tick.is_multiple_of(PING_SWEEP_TICKS) {
+                let due = services
+                    .presence
+                    .pings_due_at(now_ts(), |u| services.is_local(u));
+                if !due.is_empty() {
+                    services.ping_presence(due).await;
                 }
             }
         }
@@ -602,5 +739,41 @@ mod tests {
             assert!(map.federation_slot_at(&user, later));
         }
         assert!(!map.federation_slot_at(&user, later));
+    }
+
+    #[test]
+    fn present_local_users_are_repeated_to_other_servers_every_interval() {
+        let map = PresenceMap::default();
+        let (ada, bob, cy, far) = (
+            user("@ada:here.test"),
+            user("@bob:here.test"),
+            user("@cy:here.test"),
+            user("@far:there.test"),
+        );
+        let local = |u: &UserId| u.server_name() == "here.test";
+        map.set_device(&ada, None, PresenceState::Online, None);
+        map.set_device(&bob, None, PresenceState::Unavailable, None);
+        map.set_device(&cy, None, PresenceState::Offline, None);
+        map.set_remote(&far, PresenceState::Online, None);
+        let start = 1_793_000_000_000;
+        // Ada was pushed when she came online; Bob was not pushed since this process started.
+        map.note_sent(&ada, start);
+        let mut due = map.pings_due_at(start + 1, local);
+        due.sort();
+        // Offline Cy and the other server's user are never repeated.
+        assert_eq!(due, vec![bob.clone()]);
+        assert_eq!(
+            map.pings_due_at(start + 2, local),
+            Vec::<OwnedUserId>::new()
+        );
+        // A change pushed in between moves Ada's repeat on.
+        map.note_sent(&ada, start + 60_000);
+        assert_eq!(
+            map.pings_due_at(start + FEDERATION_PING_INTERVAL_MS, local),
+            Vec::<OwnedUserId>::new()
+        );
+        let mut due = map.pings_due_at(start + 60_000 + FEDERATION_PING_INTERVAL_MS, local);
+        due.sort();
+        assert_eq!(due, vec![ada, bob]);
     }
 }
