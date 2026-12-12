@@ -9,6 +9,8 @@ use crate::{Error, Federation, Result};
 
 /// Bytes of HTML we are willing to read.
 const MAX_HTML_BYTES: usize = 1024 * 1024;
+/// Bytes of an oEmbed answer we are willing to read.
+const MAX_OEMBED_BYTES: usize = 64 * 1024;
 /// Bytes of image we are willing to cache.
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 /// The name the fetcher gives itself. It says what it is ("bot") and where a publisher reads
@@ -136,33 +138,49 @@ impl Federation {
         // JSON-LD: those fill what is missing, before the plain <title> and description.
         let linked = linked_data(&html);
         let named = |name: &str| tags.iter().find(|(p, _)| p == name).map(|(_, c)| c.clone());
-        let fallbacks = [
-            (
-                "og:title",
-                named("twitter:title")
-                    .or_else(|| linked.title.clone())
-                    .or_else(|| title_tag(&html)),
-            ),
-            (
-                "og:description",
-                named("twitter:description")
-                    .or_else(|| linked.description.clone())
-                    .or_else(|| named("description")),
-            ),
-            (
-                "og:image",
-                named("twitter:image")
-                    .or_else(|| named("twitter:image:src"))
-                    .or_else(|| linked.image.clone()),
-            ),
-        ];
-        for (key, value) in fallbacks {
-            if !og.contains_key(key)
-                && let Some(value) = value.filter(|v| !v.trim().is_empty())
-            {
-                og.insert(key.into(), Value::String(value));
-            }
+        fill(
+            &mut og,
+            "og:title",
+            named("twitter:title").or_else(|| linked.title.clone()),
+        );
+        fill(
+            &mut og,
+            "og:description",
+            named("twitter:description").or_else(|| linked.description.clone()),
+        );
+        fill(
+            &mut og,
+            "og:image",
+            named("twitter:image")
+                .or_else(|| named("twitter:image:src"))
+                .or_else(|| linked.image.clone()),
+        );
+        // Still no title or picture: a site that offers oEmbed for the page (Reddit, YouTube,
+        // Vimeo, many blogs) names its address in the page. Only the title, the picture and the
+        // provider's name are taken from it, never its HTML.
+        if (!og.contains_key("og:title") || !og.contains_key("og:image"))
+            && let Some(href) = oembed_link(&html)
+            && let Ok(oembed_url) = parsed.join(&href)
+            && let Ok(oembed_url) = self.outbound.parse(oembed_url.as_str())
+            && let Ok(resp) = get(oembed_url).send().await
+            && resp.status().is_success()
+            && let Ok(body) = read_limited(resp, MAX_OEMBED_BYTES).await
+            && let Ok(Value::Object(oembed)) = serde_json::from_slice::<Value>(&body)
+        {
+            let text = |key: &str| {
+                oembed
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(|s| decode_entities(s.trim()))
+            };
+            fill(&mut og, "og:title", text("title"));
+            fill(&mut og, "og:image", text("thumbnail_url"));
+            fill(&mut og, "og:site_name", text("provider_name"));
         }
+        // The plain HTML title and description come last: a <title> often carries the site's
+        // name as well.
+        fill(&mut og, "og:title", title_tag(&html));
+        fill(&mut og, "og:description", named("description"));
         // Resolve and cache the image.
         if let Some(Value::String(img)) = og.get("og:image").cloned()
             && let Ok(img_url) = parsed.join(&img)
@@ -235,6 +253,41 @@ impl Federation {
             }
         }
     }
+}
+
+/// Put `value` under `key` unless the preview has that already or the value is empty.
+fn fill(og: &mut serde_json::Map<String, Value>, key: &str, value: Option<String>) {
+    if !og.contains_key(key)
+        && let Some(value) = value.filter(|v| !v.trim().is_empty())
+    {
+        og.insert(key.into(), Value::String(value));
+    }
+}
+
+/// The address of the page's JSON oEmbed answer, from its discovery link
+/// (`<link rel="alternate" type="application/json+oembed" href="...">`).
+fn oembed_link(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut pos = 0;
+    while let Some(i) = lower[pos..].find("<link") {
+        let start = pos + i;
+        let end = lower[start..].find('>').map_or(lower.len(), |e| start + e);
+        let tag = &html[start..end];
+        let alternate = attr(tag, "rel").is_some_and(|rel| {
+            rel.split_ascii_whitespace()
+                .any(|r| r.eq_ignore_ascii_case("alternate"))
+        });
+        let oembed = attr(tag, "type")
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/json+oembed"));
+        if alternate
+            && oembed
+            && let Some(href) = attr(tag, "href")
+        {
+            return Some(decode_entities(href.trim()));
+        }
+        pos = end;
+    }
+    None
 }
 
 /// The host of a URL for the log: never the rest of it, which is the user's.
@@ -576,6 +629,18 @@ mod tests {
             <script type="application/ld+json">{"headline": </script>
             <script>var x = {"headline":"not linked data"};</script>"#;
         assert_eq!(linked_data(html), LinkedData::default());
+    }
+
+    #[test]
+    fn finds_the_json_oembed_address_of_a_page() {
+        let html = r#"<head><link rel="stylesheet" href="/s.css">
+            <link type="text/xml+oembed" rel="alternate" href="/oembed.xml">
+            <LINK REL="Alternate" TYPE="application/json+oembed" HREF="https://forum.example/oembed?url=x&amp;format=json"></head>"#;
+        assert_eq!(
+            oembed_link(html).as_deref(),
+            Some("https://forum.example/oembed?url=x&format=json")
+        );
+        assert_eq!(oembed_link("<link rel=\"alternate\" href=\"/feed\">"), None);
     }
 
     #[test]

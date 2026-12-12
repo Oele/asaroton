@@ -17,7 +17,7 @@ Needs what scripts/fedlab.py needs. Takes a few seconds.
 
 Usage: scripts/previewtest.py [--keep]
 """
-import base64, threading, urllib.parse
+import base64, json, threading, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from fedlab import check, free_port, run_lab
@@ -73,6 +73,16 @@ class Site(BaseHTTPRequestHandler):
                              b'{"@type":"NewsArticle","headline":"Raku evening on Friday",'
                              b'"description":"Bring gloves.","image":{"@type":"ImageObject","url":"/kiln.png"}}]}'
                              b'</script></head></html>')
+        elif self.path == "/thread":
+            # A forum page with only a <title>, offering oEmbed for itself.
+            self.answer(200, b'<html><head><title>r/pottery</title>'
+                             b'<link rel="alternate" type="application/json+oembed" href="/oembed?url=thread&amp;format=json">'
+                             b'</head></html>')
+        elif self.path == "/oembed?url=thread&format=json":
+            self.answer(200, b'{"type":"rich","version":"1.0","title":"Glaze test tiles",'
+                             b'"thumbnail_url":"/kiln.png","provider_name":"Clay Forum",'
+                             b'"html":"<iframe src=\\"https://evil.example/\\"></iframe>"}',
+                        "application/json")
         elif self.path == "/app":
             # A page that builds everything with JavaScript: nothing to preview.
             self.answer(200, b'<html><head><script src="/app.js"></script></head><body><div id="root"></div></body></html>')
@@ -126,6 +136,12 @@ def run(hs, peers):
     check(st == 200 and r.get("og:title") == "Raku evening on Friday" and r.get("og:description") == "Bring gloves."
           and str(r.get("og:image", "")).startswith("mxc://"),
           f"a page described only in JSON-LD gets the article's title, description and picture, not the publisher's ({st}, {r})")
+    st, r = preview("/thread")
+    check(st == 200 and r.get("og:title") == "Glaze test tiles" and r.get("og:site_name") == "Clay Forum"
+          and str(r.get("og:image", "")).startswith("mxc://") and "iframe" not in json.dumps(r),
+          f"a page that offers oEmbed gets its title, picture and provider from it, never its HTML ({st}, {r})")
+    check(HITS.get("/oembed?url=thread&format=json") == 1 and not any(p.startswith("/oembed") and "kiln" in p for p in HITS),
+          f"the oEmbed answer is asked once, and only for the page that offers it ({HITS})")
     st, r = preview("/big")
     check(st == 200 and r.get("og:title") == "A very long catalogue",
           f"a 3 MB page is previewed from its beginning ({st}, {r.get('og:title') or r})")
