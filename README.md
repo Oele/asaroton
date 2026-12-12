@@ -2,7 +2,8 @@
 
 A [Matrix](https://matrix.org) homeserver written in Rust, from scratch, against the current
 Matrix specification (v1.19, room version 12 by default). One binary and a PostgreSQL
-database.
+database; SQLite and MySQL 8.4 are pilots in separate builds
+([how to try them](scripts/README.md#sqlite-and-mysql-storage-pilots)).
 
 Website: [asaroton.org](https://asaroton.org/). Questions and discussion:
 [#asaroton:cluephone.org](https://matrix.to/#/#asaroton:cluephone.org) on Matrix.
