@@ -2,7 +2,7 @@
 """An event's auth events are exactly the right set, for outliers too.
 
 The auth rules reject an event whose auth events hold two entries for one type and state key,
-or entries of types the event does not need. asaroton left out an auth event named twice while
+or entries of types the event does not need. Asaroton left out an auth event named twice while
 parsing, so that rule never saw it; and events fetched as outliers (an auth event another event
 cites) and the events of a join were checked only against the state their auth events make,
 not by the rules on the auth events themselves. Events that other servers reject were accepted

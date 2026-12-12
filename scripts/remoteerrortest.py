@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """An error answer from another server costs little, however large it is.
 
-asaroton read an error answer to a federation request as far as the endpoint's limit allowed
+Asaroton read an error answer to a federation request as far as the endpoint's limit allowed
 (64 MiB for a query, 512 MiB for a join), kept all of it in the error (whose text, in any log
 line about it, held all of it too), and parsed it as a JSON value to find a Matrix error code:
 a 24 MiB answer took 922 MB more memory for a moment (tracker #156). The

@@ -3,7 +3,7 @@
 
 The spec ("Marking notifications as read"): when the user updates their read receipt, "either by
 using the API or by sending an event", notifications prior to and including that event MUST be
-marked as read. smaltino found asaroton kept counting: Bo sends two messages, Ada's count is 2;
+marked as read. Smaltino found Asaroton kept counting: Bo sends two messages, Ada's count is 2;
 Ada answers and it stays 2, and Bo's next message makes it 3 (expected 0, then 1).
 
 Bo and Ada share a room; Ada's counts come from a full sync, with per-thread counts asked for:

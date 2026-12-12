@@ -1,5 +1,5 @@
 #!/bin/sh
-# Stops asaroton when its federation output or CPU use looks like a runaway, and says why.
+# Stops Asaroton when its federation output or CPU use looks like a runaway, and says why.
 # Also warns, without stopping anything, when the disk that holds the database runs low.
 #
 # A homeserver that misbehaves bothers every server it federates with, so this errs on the
@@ -10,8 +10,8 @@
 # /etc/default/asaroton-watchdog); the unit and database can also be given as arguments:
 #   asaroton-watchdog.sh [UNIT [DBNAME]]
 #
-# The transaction count is read from asaroton's own log ("transaction sent", a DEBUG line), so
-# it only works while asaroton logs at debug level.
+# The transaction count is read from Asaroton's own log ("transaction sent", a DEBUG line), so
+# it only works while Asaroton logs at debug level.
 #
 # What it does is written to $LOG and to syslog, and mailed to $WATCHDOG_MAIL_TO (default root;
 # empty for no mail) with mail(1), or sendmail where there is no mail(1).
@@ -43,7 +43,7 @@ hot=0
 low=0
 echo "$(date '+%F %T') watchdog started (unit=$UNIT db=$DB disk=$DISK_PATH min_free=${MIN_FREE_GB}G mail=${MAIL_TO:-none})" >> "$LOG"
 while :; do
-  # The disk first: it fills whether asaroton runs or not. One mail when the free space drops
+  # The disk first: it fills whether Asaroton runs or not. One mail when the free space drops
   # below the line, a note when it is 2 GB above it again, and a mail the next time it drops.
   free_mb=$(df -P -BM "$DISK_PATH" 2>/dev/null | awk 'NR == 2 { sub("M", "", $4); print $4 + 0 }')
   if [ -n "$free_mb" ]; then

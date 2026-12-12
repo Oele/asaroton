@@ -659,7 +659,7 @@ impl UserStore for PostgresStore {
         for statement in [
             "DELETE FROM user_threepids WHERE user_id = $1",
             // A deactivated account keeps no sign-in route: not its linked external
-            // identities either (lithostroton's AccountDeactivation contract).
+            // identities either (Lithostroton's AccountDeactivation contract).
             "DELETE FROM external_oidc_identities WHERE user_id = $1",
             "DELETE FROM access_tokens WHERE user_id = $1",
             "DELETE FROM refresh_tokens WHERE user_id = $1",

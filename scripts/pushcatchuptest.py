@@ -9,7 +9,7 @@ and Carol one into rooms Bob is not in, from eight threads at once. Every messag
 in Bob's rooms must reach Bob's gateway, each once, and the server must say it caught up. Then
 Alice sends one more message to Bob: it must reach the gateway within two seconds.
 
-Under smaltino's soak the worker took about 45 ms per event, one at a time, and caught up inside
+Under Smaltino's soak the worker took about 45 ms per event, one at a time, and caught up inside
 its only loop: a catch-up of 2,000 events held up every push for a minute and a half. Before the
 catch-up ran in a task of its own, here the message after the burst came 4 s late. And the
 worker went on from the highest position it had handled live, which could lie above events

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """MSC4195 over federation: a user on hs2 joins a call hosted on hs1's SFU.
 
-hs1 runs the SFU in its own process (musivum, `in_process`, as in production), hs2 has none. Checks that hs2 fetches a token for hs1's SFU over federation with the right claims, that
+hs1 runs the SFU in its own process (Musivum, `in_process`, as in production), hs2 has none. Checks that hs2 fetches a token for hs1's SFU over federation with the right claims, that
 a wrong URL, an SFU-less server and a missing SFU give the right errors, the legacy flow with
 an OpenID token from the other server, and that an unsigned federation request is refused.
 

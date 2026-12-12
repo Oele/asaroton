@@ -627,7 +627,7 @@ pub async fn change_password(
     Ok(change_password::v3::Response::new())
 }
 
-/// `POST /account/deactivate`. asaroton binds no address to an identity server, so there is
+/// `POST /account/deactivate`. Asaroton binds no address to an identity server, so there is
 /// nothing to unbind, and the spec says the answer must then be `success` (tracker #102).
 /// (`/account/3pid/delete` and `/account/3pid/unbind` keep `no-support`: their spec has no
 /// such rule, and "not able to determine an identity server to unbind from" is the case.)

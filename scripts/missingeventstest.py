@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """/get_missing_events answers with the events nearest to `latest_events` (tracker #86).
 
-The spec defines the walk as breadth-first from `latest_events`, stopping at `limit`. asaroton
+The spec defines the walk as breadth-first from `latest_events`, stopping at `limit`. Asaroton
 used to keep the *oldest* `limit` events within reach, so with a fork in range the direct prev
 events of the event the caller is trying to accept were the first to be cut, and the caller
 refused the event because some of its predecessors were missing.

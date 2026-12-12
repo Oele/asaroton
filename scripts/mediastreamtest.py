@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Downloads are streamed from disk, not held in memory.
 
-asaroton read a stored file whole into memory for each download, copied it, and copied it again
+Asaroton read a stored file whole into memory for each download, copied it, and copied it again
 into the response: eight downloads at once of one 48 MiB file took 604 MB more for a moment,
 and any user could repeat that with an upload of 100 MiB (tracker #156). The same held for
 other servers' downloads over federation, in a multipart answer (four at once: 347 MB). On a throwaway server with a mock

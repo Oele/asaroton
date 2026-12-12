@@ -2,7 +2,7 @@
 """Federation does not go to internal addresses.
 
 Anyone can make a homeserver contact a server name: ask it for the profile of a user there,
-invite one, or send it a request that names an unknown origin. asaroton went wherever the name
+invite one, or send it a request that names an unknown origin. Asaroton went wherever the name
 led, internal addresses included: a name that is a private address (127.0.0.1:PORT, 10.0.0.5)
 or that resolves to one (localhost:PORT), or a .well-known that redirects there, made it connect
 to services on its own host or network (tracker #144, after Synapse's GHSA-v936). URL previews

@@ -325,12 +325,12 @@ accounts can continue signing in. The default configuration does not request agr
 
 ## Authentication service
 
-With `[mas] enabled = true` asaroton validates access tokens through Matrix Authentication
+With `[mas] enabled = true` Asaroton validates access tokens through Matrix Authentication
 Service and MAS provisions users and devices through `/_synapse/mas/*`. In the MAS
 configuration set `matrix.kind: synapse`, `matrix.homeserver` to the server name,
-`matrix.endpoint` to asaroton's client listener and `matrix.secret` to the same value as
+`matrix.endpoint` to Asaroton's client listener and `matrix.secret` to the same value as
 `mas.secret`. Route `/_matrix/client/*/login`, `/logout` and `/refresh` to MAS in the reverse
-proxy; asaroton answers them with an error when delegation is on. Clients discover MAS through
+proxy; Asaroton answers them with an error when delegation is on. Clients discover MAS through
 `/_matrix/client/v1/auth_metadata` and `/.well-known/matrix/client`.
 
 ## Operations
@@ -350,7 +350,7 @@ proxy; asaroton answers them with an error when delegation is on. Clients discov
   (600 by default). A minute with more transactions than that logs an error ("outbound
   federation is unusually busy"). A transaction that fails is retried unchanged, with the
   same ID, backing off from 2 seconds to an hour and waiting longer when the destination
-  asks; only a `400` or `403` answer discards it. Once an hour asaroton forgets inbound
+  asks; only a `400` or `403` answer discards it. Once an hour Asaroton forgets inbound
   transactions older than a day and, for destinations that have been failing for a week,
   drops queued EDUs and all but the newest queued event per room.
 - Inbound federation: a transaction from another server that fails on a fault of this server
@@ -372,7 +372,7 @@ proxy; asaroton answers them with an error when delegation is on. Clients discov
   missing event can be had, the event gets its normal checks and reaches clients as a
   message that arrived late, together with the events that were rejected meanwhile only
   because they cite it. A warning "giving up on an event that was set aside a week ago"
-  means it never could be checked. Leaving and rejoining a room has asaroton fetch the
+  means it never could be checked. Leaving and rejoining a room has Asaroton fetch the
   room's state afresh and looks at its set-aside and rejected messages again; that is the
   way to repair a room by hand.
 - Events for a room this server is not in are refused and counted; once an hour a line
@@ -434,7 +434,7 @@ proxy; asaroton answers them with an error when delegation is on. Clients discov
   restart (the old socket is reported as unused). The log says per listener whether it is
   `bound here` or a `socket from systemd`. Sockets from a socket unit are taken the same way.
   `scripts/fdstoretest.py` tries it on a systemd user instance.
-- `deploy/systemd/` also holds a watchdog that runs beside asaroton as its own service and stops
+- `deploy/systemd/` also holds a watchdog that runs beside Asaroton as its own service and stops
   it when it sends more than 1000 federation transactions in a minute, queues more than 5000
   outbox rows, or stays above 60% CPU. A homeserver that misbehaves bothers every server it
   federates with, so it errs on the side of stopping; it logs the reason to
@@ -443,7 +443,7 @@ proxy; asaroton answers them with an error when delegation is on. Clients discov
   disk that holds PostgreSQL's data has less than `MIN_FREE_GB` free (default 10); it stops
   nothing for that. Install it with
   `deploy/systemd/install-watchdog.sh [UNIT [DBNAME]]` as root; it is enabled at boot and
-  never starts asaroton again by itself. It counts transactions in asaroton's log, so it needs
+  never starts Asaroton again by itself. It counts transactions in Asaroton's log, so it needs
   `RUST_LOG` to include `asaroton_federation=debug`. Thresholds go in
   `/etc/default/asaroton-watchdog`.
 - `deploy/systemd/asaroton-deploy.sh` installs a new binary on a host: it compares the
@@ -466,7 +466,7 @@ proxy; asaroton answers them with an error when delegation is on. Clients discov
 
 ## The request log
 
-asaroton logs one line for every request it answers, at INFO under the target
+Asaroton logs one line for every request it answers, at INFO under the target
 `asaroton::request`, whatever runs in front of it (nginx, another proxy, or nothing). Unlike a
 proxy's access log it says who asked and which Matrix error came back. A line has, when known:
 
@@ -510,8 +510,8 @@ and transfer of its results to the server process.
 
 ## Sign-in through OAuth 2.0
 
-With `[oauth] enabled = true` asaroton serves the spec's OAuth 2.0 API itself: the
-authorization server [lithostroton](https://github.com/Oele/lithostroton) runs in the process,
+With `[oauth] enabled = true` Asaroton serves the spec's OAuth 2.0 API itself: the
+authorization server [Lithostroton](https://github.com/Oele/lithostroton) runs in the process,
 on the client listener under `oauth.path` (default `/_lithostroton`). Clients find it through
 `/_matrix/client/v1/auth_metadata`; its issuer is `public_base_url` + `oauth.path`. It has
 login and consent pages, client registration, the authorization code flow with PKCE, refresh
@@ -612,7 +612,7 @@ With `rate_limiting.enabled = false` (labs only) its own rate limits are off as 
 ## Email addresses on accounts
 
 With `[email] enabled = true` users can add email addresses to their accounts, verified by
-asaroton itself (no identity server): `requestToken` mails a six-digit code and a link,
+Asaroton itself (no identity server): `requestToken` mails a six-digit code and a link,
 `/account/3pid/add` puts the confirmed address on the account with the user's password, and
 `m.3pid_changes` is on. An address belongs to one account; a deactivated account frees its
 addresses. Mail goes over SMTP (`smtp_host`, `smtp_port`, `smtp_tls` = `none`, `starttls` or
@@ -643,7 +643,7 @@ flows, existing OAuth browser sessions require a fresh sign-in.
 
 Set `public_base_url = "https://matrix.example.org"` so `.well-known/matrix/client` and login
 responses carry the public URL, and `federation.well_known_server = "matrix.example.org:443"` so
-asaroton serves `.well-known/matrix/server` and other servers reach it through the proxy instead
+Asaroton serves `.well-known/matrix/server` and other servers reach it through the proxy instead
 of port 8448 (the federation listener can then be disabled). Proxy `/_matrix`, `/_synapse` and
 `/.well-known/matrix` to the client listener with `nocanon` and `AllowEncodedSlashes NoDecode`
 (Apache) or the equivalent, keep the proxy timeout above the longest `/sync` long-poll, let
@@ -675,11 +675,11 @@ in the firewall. Once the network restrictions are in effect, set
 
 ## Without a reverse proxy
 
-asaroton can face the internet itself, with TLS on its own listeners. A listener gets its
+Asaroton can face the internet itself, with TLS on its own listeners. A listener gets its
 certificate in one of two ways.
 
 **From files**, `tls_cert` (the full chain) and `tls_key`, from certbot or any other source.
-asaroton looks at both files every `tls_check_secs` seconds (60 by default; 0 never looks) and
+Asaroton looks at both files every `tls_check_secs` seconds (60 by default; 0 never looks) and
 loads them again when their contents or metadata changed and they have stood still since the
 previous look, so that a certificate and key written one after the other are not read halfway.
 A renewal is served within two minutes, without a restart; connections that are open keep
@@ -687,7 +687,7 @@ the certificate they started with. The log says so at INFO ("loaded the changed 
 certificate"). Files that cannot be loaded (missing, unreadable, a key that does not fit the
 certificate) leave the previous certificate in use, with a warning that names them, once per
 change. certbot keeps its keys readable by root only; a deploy hook copies them for the
-server's user, and asaroton picks the copies up by itself:
+server's user, and Asaroton picks the copies up by itself:
 
 ```sh
 #!/bin/sh
@@ -704,12 +704,12 @@ tls_cert = "/etc/asaroton/tls/fullchain.pem"
 tls_key = "/etc/asaroton/tls/privkey.pem"
 ```
 
-**From Let's Encrypt, by asaroton itself**: `acme = true` on the listener, and an `[acme]`
-section where the defaults do not fit. asaroton asks the ACME directory for a certificate for
+**From Let's Encrypt, by Asaroton itself**: `acme = true` on the listener, and an `[acme]`
+section where the defaults do not fit. Asaroton asks the ACME directory for a certificate for
 `acme.domains` (the server name unless set), answers the certificate authority's validation on
 the listener itself (TLS-ALPN-01: a TLS handshake on port 443, so nothing has to listen on
 port 80), keeps the account key and the certificate in `acme.cache_dir` (`acme` in `data_dir`
-unless set). Use a dedicated directory owned by the service user with mode 0700. asaroton
+unless set). Use a dedicated directory owned by the service user with mode 0700. Asaroton
 creates it with that mode if needed, checks that it is private and writable, and renews the certificate
 when a third of its lifetime is left (for 90 days: after 60). Listeners with `acme = true`
 share the one certificate. The validation always comes to port 443 of each name in `domains`,
@@ -719,7 +719,7 @@ certificate is there, TLS handshakes on these listeners fail; the log follows th
 retried with growing waits). Try a new setup with `staging = true`: Let's Encrypt's staging
 certificates are trusted by no client, but it allows far more attempts; remove it once that
 works, and the next start asks for a real certificate. `acme = true` and `tls_cert`/`tls_key`
-on the same listener exclude each other: asaroton refuses to start with both.
+on the same listener exclude each other: Asaroton refuses to start with both.
 
 ```toml
 [listeners.client]
@@ -747,7 +747,7 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 ```
 
-or let systemd open the ports in a socket unit and hand them over. asaroton takes the
+or let systemd open the ports in a socket unit and hand them over. Asaroton takes the
 sockets systemd passes (`LISTEN_FDS`) and gives each to the listener whose `bind` is exactly
 its address; a listener without one binds its address itself, and a socket that matches no
 listener is reported in the log and not used. `ListenStream=443` makes a socket on `[::]:443`
@@ -786,12 +786,12 @@ enabled = false
 well_known_server = "example.org:443"
 ```
 
-and asaroton answers `/.well-known/matrix/server` itself with that delegation. That works when
-asaroton runs on the host of the server name, which then also reaches its
+and Asaroton answers `/.well-known/matrix/server` itself with that delegation. That works when
+Asaroton runs on the host of the server name, which then also reaches its
 `/.well-known/matrix/client`; `public_base_url` defaults to `https://<server_name>` when the
 client listener has TLS. When the server name's host is another machine (a website at
-`example.org`, asaroton at `matrix.example.org`), that website serves both `.well-known`
-files, pointing at `matrix.example.org:443` and `https://matrix.example.org`, and asaroton gets
+`example.org`, Asaroton at `matrix.example.org`), that website serves both `.well-known`
+files, pointing at `matrix.example.org:443` and `https://matrix.example.org`, and Asaroton gets
 `acme.domains = ["matrix.example.org"]` and `public_base_url = "https://matrix.example.org"`.
 
 ### What changes, and what a proxy still does
@@ -807,7 +807,7 @@ have 30 seconds to send their headers. Uploads and long-polling syncs can contin
 that time once the headers have arrived.
 
 For client sync (including sliding sync), room history, full room state, member lists and
-the public room directory, asaroton negotiates gzip or Brotli through `Accept-Encoding`.
+the public room directory, Asaroton negotiates gzip or Brotli through `Accept-Encoding`.
 It compresses successful JSON responses of at least 1 KiB and includes
 `Vary: Accept-Encoding` on those responses. Smaller responses are sent as plain JSON.
 
@@ -848,31 +848,31 @@ rooms searched to count them: roughly 4 µs per event, a fifth of a second for 5
 
 Calls (Element Call, in Element Web, Element X and the standalone app) use MatrixRTC over
 LiveKit: the clients exchange call membership as room events and send media through a LiveKit
-SFU. asaroton implements the homeserver side of MSC4195 itself. The SFU can run in two ways:
+SFU. Asaroton implements the homeserver side of MSC4195 itself. The SFU can run in two ways:
 
-- **In asaroton's own process** (`in_process = true`): asaroton has
-  [musivum](https://github.com/Oele/musivum) built in, a port of LiveKit's media server to Rust
+- **In Asaroton's own process** (`in_process = true`): Asaroton has
+  [Musivum](https://github.com/Oele/musivum) built in, a port of LiveKit's media server to Rust
   that speaks LiveKit's protocol. There is no other service to run and no `livekit.yaml`:
-  asaroton opens the media and TURN ports itself and serves the signalling under its own
+  Asaroton opens the media and TURN ports itself and serves the signalling under its own
   address. This is new (November 2026). It has carried calls with Element Call in browsers,
   Element X on Android and on iOS (also over mobile networks and through a phone's hotspot), and
   calls with users of a server that runs `livekit-server`, and, on a host behind NAT (port
   forwarding on a router), clients that could reach it only through its TURN server.
-  A restart of asaroton
-  (an upgrade) now also interrupts the calls: a stopping asaroton tells their clients to
+  A restart of Asaroton
+  (an upgrade) now also interrupts the calls: a stopping Asaroton tells their clients to
   reconnect, and they join the new process by themselves, which in tests took a few seconds.
-  After a crash they find out by themselves; musivum then logs
+  After a crash they find out by themselves; Musivum then logs
   `could not handle new participant ... could not restart participant` once per participant,
   as LiveKit does.
-- **As a separate `livekit-server`** on the same host: asaroton relays its signalling and writes
+- **As a separate `livekit-server`** on the same host: Asaroton relays its signalling and writes
   its configuration (`asaroton livekit-config`). The long-tried way.
 
 Everything below applies to both, except where it names `livekit-server`.
 
-To look into calls with the SFU in the process, list musivum's components whose DEBUG lines
+To look into calls with the SFU in the process, list Musivum's components whose DEBUG lines
 you want under `[logging]`, e.g. `sfu_debug_components = ["pion.turn", "transport"]` for its
-TURN server and the connections' ICE; musivum's other DEBUG lines stay out. (Its own
-`logging` settings do not apply inside asaroton.)
+TURN server and the connections' ICE; Musivum's other DEBUG lines stay out. (Its own
+`logging` settings do not apply inside Asaroton.)
 
 ```toml
 [rtc.livekit]
@@ -894,22 +894,22 @@ asaroton --config /etc/asaroton/asaroton.toml livekit-config > /etc/livekit/live
 ```
 
 produces the complete `livekit.yaml`: signalling and API on 127.0.0.1:7880, media on UDP
-50000–60000 and TCP 7881, the key, the webhook back to asaroton and the TURN section.
+50000–60000 and TCP 7881, the key, the webhook back to Asaroton and the TURN section.
 `[rtc.livekit.sfu]` changes those ports and the bind address. Open UDP 50000–60000, TCP 7881
 and (with TURN) TCP 5349 to the world; nothing else. Behind a router, forward the same ports
 and, when the public IPv4 address is fixed, state it with `public_ip = "203.0.113.7"` in
 `[rtc.livekit.sfu]`: the SFU otherwise discovers the address at every start and checks that
 it leads back to itself through the router, and when that check fails it may tell clients
 only its local addresses, so that calls work at home and nowhere else. Clients open their LiveKit WebSocket on
-asaroton's own URL, under `/_matrix/client/unstable/io.element.msc4195/rtc/livekit/signal`, and
-asaroton relays it to the SFU. The reverse proxy must let WebSocket upgrades through on
+Asaroton's own URL, under `/_matrix/client/unstable/io.element.msc4195/rtc/livekit/signal`, and
+Asaroton relays it to the SFU. The reverse proxy must let WebSocket upgrades through on
 `/_matrix`, which a proxy set up for Synapse does not do by default: Apache 2.4.47+ takes
 `upgrade=websocket` on the existing `ProxyPass /_matrix ...` line, nginx needs
 `proxy_set_header Upgrade $http_upgrade;` and `proxy_set_header Connection "upgrade";` in the
 `/_matrix` location, Caddy and Traefik need nothing. If the SFU's WebSocket is exposed in some
 other way, set `url` to it instead.
 
-asaroton advertises the SFU through `/rtc/transports` and the `org.matrix.msc4143.rtc_foci`
+Asaroton advertises the SFU through `/rtc/transports` and the `org.matrix.msc4143.rtc_foci`
 entry of `.well-known/matrix/client`, checks room membership, signs the LiveKit access tokens,
 creates the LiveKit rooms, serves the federation endpoint through which users of other
 homeservers join calls hosted here (and asks the remote server for tokens when a local user
@@ -929,7 +929,7 @@ its first round of connectivity checks and connects at once. It is a listener of
 not a separate TURN server, and the relayed media never leaves the host.
 
 LiveKit tells clients to find that relay on port 443 whatever port it listens on (its
-maintainers assume a load balancer in front). asaroton's signalling relay corrects the port in
+maintainers assume a load balancer in front). Asaroton's signalling relay corrects the port in
 the SFU's answers, so the relay can use 5349 or any other free port, and 443 is only needed
 for the strictest networks, which allow nothing else: give it a second address then, or an
 SNI router in front of 443. The relay forwards only to the SFU itself, and LiveKit refuses to

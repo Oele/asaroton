@@ -48,7 +48,7 @@ pub struct Config {
     #[serde(default)]
     pub mas: MasConfig,
     /// Sign-in through OAuth 2.0 (the spec's OAuth 2.0 API), served from this process by the
-    /// embedded authorization server lithostroton. Password login keeps working beside it.
+    /// embedded authorization server Lithostroton. Password login keeps working beside it.
     /// Not together with `[mas]`.
     #[serde(default)]
     pub oauth: OauthConfig,
@@ -122,7 +122,7 @@ pub struct Listener {
     /// halfway. The default is 60; 0 never looks.
     #[serde(default = "default_tls_check_secs")]
     pub tls_check_secs: u64,
-    /// TLS with a certificate that asaroton obtains and renews itself, from Let's Encrypt or
+    /// TLS with a certificate that Asaroton obtains and renews itself, from Let's Encrypt or
     /// another ACME certificate authority (see `[acme]`). The authority's check is answered on
     /// this listener (TLS-ALPN-01), so it must be reachable on port 443. Not together with
     /// `tls_cert` and `tls_key`.
@@ -171,7 +171,7 @@ impl Listener {
 }
 
 /// `[acme]`: one certificate for every listener with `acme = true`, obtained from the
-/// authority's ACME directory and renewed by asaroton, a third of its lifetime before it
+/// authority's ACME directory and renewed by Asaroton, a third of its lifetime before it
 /// ends (for Let's Encrypt's 90 days: after 60).
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -464,7 +464,7 @@ fn datetime_ms(dt: &toml::value::Datetime) -> Option<i64> {
 }
 
 /// Days since 1970-01-01 of a proleptic Gregorian date (the well-known civil-calendar
-/// arithmetic; asaroton needs no date library for this, see tracker #122).
+/// arithmetic; Asaroton needs no date library for this, see tracker #122).
 pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
@@ -528,7 +528,7 @@ pub struct RtcConfig {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LivekitConfig {
-    /// The WebSocket URL clients connect to. Leave it out and clients connect to asaroton, which
+    /// The WebSocket URL clients connect to. Leave it out and clients connect to Asaroton, which
     /// forwards the signalling to the SFU on `sfu.bind:sfu.port`; set it when the SFU's
     /// WebSocket is exposed some other way (`wss://livekit.example.org`).
     #[serde(default)]
@@ -550,10 +550,10 @@ pub struct LivekitConfig {
     /// `asaroton livekit-config`.
     #[serde(default)]
     pub turn: Option<TurnConfig>,
-    /// Run the SFU in asaroton's own process (musivum, which speaks `LiveKit`'s protocol)
+    /// Run the SFU in Asaroton's own process (Musivum, which speaks `LiveKit`'s protocol)
     /// instead of reaching a separate `livekit-server`. It takes its listeners from `sfu` and
     /// `turn` as `livekit-config` writes them for `livekit-server`; `url` and `api_url` are
-    /// then not used, and the signalling is served under asaroton's own address.
+    /// then not used, and the signalling is served under Asaroton's own address.
     #[serde(default)]
     pub in_process: bool,
 }
@@ -579,7 +579,7 @@ pub struct SfuConfig {
     /// Address of `livekit-server`'s signalling (WebSocket and API) listener; the reverse
     /// proxy forwards `url` to it. `0.0.0.0` to listen on every interface. Only this listener:
     /// the media ports below listen on every address unless `ips` limits them. Not used with
-    /// `in_process`, where asaroton serves the signalling itself.
+    /// `in_process`, where Asaroton serves the signalling itself.
     #[serde(default = "default_sfu_bind")]
     pub bind: String,
     /// Port of that listener; not used with `in_process` either.
@@ -641,7 +641,7 @@ pub struct TurnConfig {
     #[serde(default)]
     pub domain: Option<String>,
     /// Where `livekit-server` listens for TURN over TLS. `LiveKit` tells clients to use port 443
-    /// whatever this says; asaroton's signalling proxy corrects that, so any free port works
+    /// whatever this says; Asaroton's signalling proxy corrects that, so any free port works
     /// (443 itself still reaches the most restrictive networks). With an explicit `url` the
     /// correction cannot happen and this must be 443.
     #[serde(default = "default_turn_tls_port")]
@@ -693,7 +693,7 @@ impl LivekitConfig {
         }
     }
 
-    /// The port asaroton's signalling proxy writes into the SFU's `turns:` URLs: the TURN port
+    /// The port Asaroton's signalling proxy writes into the SFU's `turns:` URLs: the TURN port
     /// when it is not the 443 `LiveKit` claims, and only when clients go through the proxy.
     pub fn advertised_turn_port(&self) -> Option<u16> {
         self.url.is_none().then_some(()).and(
@@ -713,10 +713,10 @@ pub struct LoggingConfig {
     pub filter: String,
     #[serde(default)]
     pub json: bool,
-    /// Components of the SFU in the process (musivum) whose DEBUG lines are logged, for
+    /// Components of the SFU in the process (Musivum) whose DEBUG lines are logged, for
     /// looking into calls: `["pion.turn", "transport"]` shows its TURN server and the
     /// connections' ICE. A component includes its sub-components (`transport` covers
-    /// `transport.pion`). musivum's other DEBUG lines stay out. Ignored when `RUST_LOG` is set.
+    /// `transport.pion`). Musivum's other DEBUG lines stay out. Ignored when `RUST_LOG` is set.
     #[serde(default)]
     pub sfu_debug_components: Vec<String>,
     /// Whether the request log (target `asaroton::request`, one line per request) names each
@@ -1019,7 +1019,7 @@ fn default_notices_name() -> String {
     "Server Notices".to_owned()
 }
 
-/// Sign-in through OAuth 2.0, served by the embedded authorization server (lithostroton) on the
+/// Sign-in through OAuth 2.0, served by the embedded authorization server (Lithostroton) on the
 /// client listener under `path`. The issuer clients see is `public_base_url` + `path`; behind a
 /// reverse proxy, that path has to reach this server.
 #[derive(Clone, Debug, Deserialize)]

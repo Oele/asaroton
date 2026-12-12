@@ -1,6 +1,6 @@
 //! The persistent data unit: a room event as exchanged between servers.
 //!
-//! [`Pdu`] is asaroton's own event type. It keeps the original canonical JSON (needed for
+//! [`Pdu`] is Asaroton's own event type. It keeps the original canonical JSON (needed for
 //! signatures, hashes and storage) alongside parsed copies of the fields the server reasons
 //! about, and implements [`ruma::state_res::Event`] so it can be fed straight into the auth
 //! rules and state resolution.

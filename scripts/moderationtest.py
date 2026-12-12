@@ -4,7 +4,7 @@ for both (v1.18, MSC4323).
 
 The lab: an admin, a second admin, Alice (who gets locked and suspended), Bob and Carol. Bob's
 public room has Alice in it with power to redact; Bob has a second room, and invites Alice to a
-third. The server signs in through OAuth 2.0 as well (`[oauth]`, lithostroton), and Alice has
+third. The server signs in through OAuth 2.0 as well (`[oauth]`, Lithostroton), and Alice has
 a session from there too.
 
 - Who may ask: a non-admin gets 403 on all four endpoints, the same answer for an account that
@@ -20,7 +20,7 @@ a session from there too.
   a handler that reads its token itself (`/mutual_rooms`), `/login` with the right password
   and `/refresh` all give 401 `M_USER_LOCKED` with `soft_logout`; a wrong password is still a
   plain 403. `/logout` works and the other tokens stay. The OAuth session's token is locked
-  the same way; lithostroton's sign-in turns her away; its refresh keeps the session (the new
+  the same way; Lithostroton's sign-in turns her away; its refresh keeps the session (the new
   token locked too). The admin API's user object says `locked`. Unlocked, the same tokens and
   refresh token work at once.
 - Suspended: `/sync`, `/messages`, `/leave` (and rejecting an invite), redacting her own event
@@ -165,7 +165,7 @@ def run(hs, peers):
         client_id = json.loads(resp.read())["client_id"]
 
     def oauth_sign_in(device):
-        """Alice signs in through lithostroton's pages: the tokens, or None when the login page
+        """Alice signs in through Lithostroton's pages: the tokens, or None when the login page
         comes back after the right password."""
         browser, verifier = Browser(), b64(os.urandom(32))
         st, url, page = browser.open(meta["authorization_endpoint"] + "?" + urllib.parse.urlencode({

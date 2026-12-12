@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Entrypoint for the Complement image. Starts a local PostgreSQL, mints a federation
-# certificate for $SERVER_NAME signed by Complement's CA, writes the config, runs asaroton.
+# certificate for $SERVER_NAME signed by Complement's CA, writes the config, runs Asaroton.
 set -euo pipefail
 
 : "${SERVER_NAME:=localhost}"
@@ -72,7 +72,7 @@ legacy_unauthenticated = "open"
 CFG
 
 export RUST_LOG="${RUST_LOG:-info,asaroton_federation=debug}"
-# asaroton ends when it is told to stop, and the container ends with its first process. This
+# Asaroton ends when it is told to stop, and the container ends with its first process. This
 # PostgreSQL does not write a commit to disk at once (synchronous_commit=off), so it has to be
 # shut down too, or what was committed in the last moments is gone when Complement starts
 # the container again. Hence no exec: the shell passes the signal on and stops the database.

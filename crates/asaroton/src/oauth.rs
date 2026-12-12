@@ -1,10 +1,10 @@
-//! Sign-in through OAuth 2.0 (`[oauth]`): lithostroton, the authorization server that runs in
-//! this process on the client listener, and what it asks of asaroton.
+//! Sign-in through OAuth 2.0 (`[oauth]`): Lithostroton, the authorization server that runs in
+//! this process on the client listener, and what it asks of Asaroton.
 //!
-//! asaroton stays the owner of users, devices and tokens: lithostroton checks passwords,
+//! Asaroton stays the owner of users, devices and tokens: Lithostroton checks passwords,
 //! creates sessions, refreshes and ends them through [`AsarotonHost`], and the tokens it hands
-//! out are asaroton's own, so the usual token check accepts them. Password login keeps working
-//! beside it. lithostroton's own state (registered clients, sign-ins in progress, codes,
+//! out are Asaroton's own, so the usual token check accepts them. Password login keeps working
+//! beside it. Lithostroton's own state (registered clients, sign-ins in progress, codes,
 //! browser sessions) lives in the `lithostroton_store` table through [`KvStore`].
 
 mod account_email;
@@ -34,7 +34,7 @@ use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
 
 use crate::config::Config;
 
-/// Starts lithostroton when `[oauth]` is enabled, and publishes its metadata for
+/// Starts Lithostroton when `[oauth]` is enabled, and publishes its metadata for
 /// `/_matrix/client/v1/auth_metadata`. The router goes on the client listener under
 /// `oauth.path`.
 pub async fn start(services: &Arc<Services>, config: &Config) -> anyhow::Result<Option<Embedded>> {
@@ -64,7 +64,7 @@ pub async fn start(services: &Arc<Services>, config: &Config) -> anyhow::Result<
         });
     }
     oauth.registration_policy.minimum_password_length = config.registration.minimum_password_length;
-    // A lab without asaroton's rate limits goes without lithostroton's as well (its password
+    // A lab without Asaroton's rate limits goes without Lithostroton's as well (its password
     // limits included): never in production.
     if !config.rate_limiting.enabled {
         oauth.rate_limits = lithostroton::RateLimits::unlimited();
@@ -98,7 +98,7 @@ pub fn oauth_path(config: &Config) -> anyhow::Result<&str> {
     Ok(path)
 }
 
-/// The key lithostroton signs its form tokens with, kept in its own table so that forms open
+/// The key Lithostroton signs its form tokens with, kept in its own table so that forms open
 /// across a restart keep working.
 async fn secret_key(store: &DynStore) -> anyhow::Result<[u8; 32]> {
     let fresh: [u8; 32] = rand::random();
@@ -114,7 +114,7 @@ async fn secret_key(store: &DynStore) -> anyhow::Result<[u8; 32]> {
         .map_err(|_| anyhow::anyhow!("the stored form key is not 32 bytes"))
 }
 
-/// What lithostroton asks of asaroton.
+/// What Lithostroton asks of Asaroton.
 pub struct AsarotonHost {
     services: Arc<Services>,
     registration: bool,
@@ -233,7 +233,7 @@ impl AsarotonHost {
         tokens(session)
     }
 
-    /// Whether asaroton has a password for the user, as `check_password` looks it up (with the
+    /// Whether Asaroton has a password for the user, as `check_password` looks it up (with the
     /// lower-cased localpart as a fallback).
     async fn has_password(&self, user_id: &UserId) -> Result<bool, HostError> {
         let store = &self.services.store;
@@ -769,7 +769,7 @@ impl Host for AsarotonHost {
         }
     }
 
-    /// The last `X-Forwarded-For` entry when asaroton trusts its reverse proxy (as its own
+    /// The last `X-Forwarded-For` entry when Asaroton trusts its reverse proxy (as its own
     /// rate limits do), otherwise the connection's peer.
     fn client_ip(&self, request: &http::request::Parts) -> Option<IpAddr> {
         if self.services.config.rate_limits.trust_x_forwarded_for
@@ -789,7 +789,7 @@ impl Host for AsarotonHost {
     }
 }
 
-/// lithostroton's key-value state in asaroton's database (`lithostroton_store`).
+/// Lithostroton's key-value state in Asaroton's database (`lithostroton_store`).
 pub struct KvStore {
     store: DynStore,
 }

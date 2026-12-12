@@ -1,5 +1,5 @@
 #!/bin/bash
-# Installs a new asaroton binary on this host, restarts the service, checks that it is healthy
+# Installs a new Asaroton binary on this host, restarts the service, checks that it is healthy
 # and puts the previous binary back if it is not.
 #
 #   asaroton-deploy status

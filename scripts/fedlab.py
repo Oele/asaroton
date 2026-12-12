@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A small federation lab for end-to-end tests: a throwaway asaroton with its own database,
+"""A small federation lab for end-to-end tests: a throwaway Asaroton with its own database,
 and mock homeservers it federates with over plain HTTP (`run_lab`); or two throwaway asarotons
 that federate with each other (`run_pair`); or just a throwaway server for a script written
 against a running one (`serve_url`).
@@ -357,7 +357,7 @@ class Peer:
 
 
 class Homeserver:
-    """A throwaway asaroton. `peers` are the servers it may reach over plain HTTP (mock `Peer`s
+    """A throwaway Asaroton. `peers` are the servers it may reach over plain HTTP (mock `Peer`s
     or other `Homeserver`s), the first of them its key notary. `server_name` defaults to
     SERVER_NAME; None makes it `127.0.0.1:<federation port>`, a name other servers resolve to
     this server without DNS. `extra_config` is appended to the configuration file (sections

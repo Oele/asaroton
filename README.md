@@ -1,4 +1,4 @@
-# asaroton
+# Asaroton
 
 A [Matrix](https://matrix.org) homeserver written in Rust, from scratch, against the current
 Matrix specification (v1.19, room version 12 by default). One binary and a PostgreSQL
@@ -13,7 +13,7 @@ everything that ever fell on it. A homeserver never sweeps an event away either.
 
 ## Where it stands
 
-asaroton is young: the first commit is from October 2026. It runs two small homeservers
+Asaroton is young: the first commit is from October 2026. It runs two small homeservers
 that federate with the public network, one of them moved over from Synapse with its history,
 and people use it every day with Element Web, Element X and other clients. It has not been
 run with many users or in many rooms of the largest size, and nobody outside its author has
@@ -46,7 +46,7 @@ give the tested revisions, the pass and skip counts, and the reasons for the pro
   [Matrix Authentication Service](docs/deployment.md#authentication-service).
 - **Voice and video calls:** MatrixRTC over LiveKit's protocol (MSC4195) with the token service
   built in, and with the media server built in too if you like
-  ([musivum](https://github.com/Oele/musivum), a port of LiveKit's SFU to Rust): one process for
+  ([Musivum](https://github.com/Oele/musivum), a port of LiveKit's SFU to Rust): one process for
   chat and calls. A separate LiveKit server works as well.
 - Operators can manage accounts, devices, rooms, registration tokens, reports, media and
   federation in Ketesa. The [administration API](docs/admin-api.md) also exposes maintenance

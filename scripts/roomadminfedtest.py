@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Room-admin grants through the Synapse admin API, federated between two disposable Asarotons.
 
-Run python3 scripts/roomadminfedtest.py after building asaroton. Uses the same local PostgreSQL
+Run python3 scripts/roomadminfedtest.py after building Asaroton. Uses the same local PostgreSQL
 role, PyNaCl and loopback ports as scripts/fedlab.py.
 """
 import hmac

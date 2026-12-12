@@ -31,7 +31,7 @@ const TLS_PEER_LOG_DEFAULTS: &str = "rustls::msgs::handshake=error";
 pub fn init_tracing(config: &Config) {
     let sfu_debug = &config.logging.sfu_debug_components;
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        // musivum's DEBUG lines are let through here, and all but the listed components'
+        // Musivum's DEBUG lines are let through here, and all but the listed components'
         // are taken out again by `SfuDebugComponents`.
         let musivum = if sfu_debug.is_empty() {
             ""
@@ -61,7 +61,7 @@ pub fn init_tracing(config: &Config) {
 }
 
 /// Lets the DEBUG and TRACE events of the SFU in the process (target `musivum`) through only
-/// for the components in `logging.sfu_debug_components`; musivum names the component in each
+/// for the components in `logging.sfu_debug_components`; Musivum names the component in each
 /// event's `component` field, as `LiveKit`'s logger does. Everything else passes as the
 /// filter before it decided.
 struct SfuDebugComponents(Vec<String>);

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A certificate from an ACME certificate authority (`acme = true`), from Pebble, Let's Encrypt's
-test CA, in Docker, with a real TLS-ALPN-01 validation answered on asaroton's own listener.
+test CA, in Docker, with a real TLS-ALPN-01 validation answered on Asaroton's own listener.
 
   * A throwaway server whose client listener has `acme = true` and no certificate gets one
     from Pebble for its server name (the default of `acme.domains`). Pebble's validation, a TLS
@@ -56,7 +56,7 @@ def start_pebble(work, tls_port):
             "-p", f"127.0.0.1:{directory_port}:14000", "-p", f"127.0.0.1:{management_port}:15000",
             # The lab's server name, as Pebble's validation looks it up, is this machine.
             "--add-host", f"{fedlab.SERVER_NAME}:{HOST_LOOPBACK}",
-            # Validate at once, and refuse no nonces at random: the test is about asaroton.
+            # Validate at once, and refuse no nonces at random: the test is about Asaroton.
             "-e", "PEBBLE_VA_NOSLEEP=1", "-e", "PEBBLE_WFE_NONCEREJECT=0",
             IMAGE, "-config", "/acmelab.json",
         )

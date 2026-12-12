@@ -1,4 +1,4 @@
-//! Federation for the asaroton homeserver.
+//! Federation for the Asaroton homeserver.
 //!
 //! * [`discovery`]: resolving server names to hosts (well-known, SRV).
 //! * [`client`]: signed outbound requests.

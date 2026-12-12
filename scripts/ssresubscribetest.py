@@ -13,7 +13,7 @@ On one sliding sync connection:
    the one in the gap among them, and `expanded_timeline` (MSC4186, "Changes to timeline_limit":
    the server has not sent all of the latest 20 events).
 
-asaroton remembered the longest timeline it ever sent for R and sent nothing in step 4. And the
+Asaroton remembered the longest timeline it ever sent for R and sent nothing in step 4. And the
 other way round: dropping the subscription and taking it again with no gap in between sends no
 old events again.
 """

@@ -1,6 +1,6 @@
-//! The SFU signalling proxy: clients open their `LiveKit` WebSocket on asaroton, which forwards
+//! The SFU signalling proxy: clients open their `LiveKit` WebSocket on Asaroton, which forwards
 //! it to the SFU on the loopback interface. Besides sparing the admin a WebSocket rule in the
-//! reverse proxy, this lets asaroton correct one thing in the SFU's answers: `LiveKit` always
+//! reverse proxy, this lets Asaroton correct one thing in the SFU's answers: `LiveKit` always
 //! tells clients that its TURN-over-TLS relay listens on port 443, whatever port it was given
 //! (its maintainers expect a load balancer there), so clients would never find a relay on
 //! another port. Rewriting the port in the `turns:` URLs of the join and reconnect responses

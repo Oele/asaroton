@@ -4,7 +4,7 @@
 It used to give one only when a room was new to the connection, limited, or widened. A client
 that had emptied its cache of a room (the Rust SDK does so for every room when the ignore list
 changes) then got the next message without a token to page back from, took it for the start of
-the room, and never loaded what came before. Synapse, and asaroton's own `/v3/sync`, give it
+the room, and never loaded what came before. Synapse, and Asaroton's own `/v3/sync`, give it
 in every answer.
 
 Ada writes three messages and syncs; then one more, and the next answer, which is not limited,

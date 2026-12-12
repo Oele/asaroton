@@ -1,6 +1,6 @@
-//! `LiveKit` signalling through asaroton: `GET {SIGNAL_PATH}/rtc` (WebSocket) and
+//! `LiveKit` signalling through Asaroton: `GET {SIGNAL_PATH}/rtc` (WebSocket) and
 //! `GET {SIGNAL_PATH}/rtc/validate` are forwarded to the SFU's own listener, so the SFU can
-//! stay on the loopback interface and asaroton can correct the TURN port in its answers
+//! stay on the loopback interface and Asaroton can correct the TURN port in its answers
 //! (see `asaroton_service::rtc::signal`).
 //!
 //! The same goes for `{SIGNAL_PATH}/rtc/v1` and `{SIGNAL_PATH}/rtc/v1/validate`, which

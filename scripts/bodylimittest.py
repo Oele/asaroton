@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A request body costs the server little before it knows who sent it.
 
-asaroton read every request body up to 64 MiB and parsed it into a JSON value whatever the
+Asaroton read every request body up to 64 MiB and parsed it into a JSON value whatever the
 endpoint, before any authentication on endpoints without a token and before the signature
 check on the federation API. A JSON value takes many times the size of its text: one
 unauthenticated 64 MiB array of zeros sent to /login took 2.4 GB for a few seconds (tracker

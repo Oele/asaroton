@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The federation sender, end to end, against mock destination servers.
 
-Starts a throwaway asaroton with its own database and plain-HTTP federation to a set of mock
+Starts a throwaway Asaroton with its own database and plain-HTTP federation to a set of mock
 servers, and checks what those servers receive:
 
   * a retry carries the same transaction ID and the same contents, also when more was queued

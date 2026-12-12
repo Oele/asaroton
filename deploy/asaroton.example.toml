@@ -1,4 +1,4 @@
-# asaroton configuration. Every section has defaults; the first three settings are required.
+# Asaroton configuration. Every section has defaults; the first three settings are required.
 
 # Appears in all user, room and event IDs. Cannot be changed later.
 server_name = "example.org"
@@ -18,7 +18,7 @@ bind = "0.0.0.0:8008"
 # tls_cert = "/data/fullchain.pem"
 # tls_key = "/data/privkey.pem"
 # tls_check_secs = 60          # how often to look at the files; 0 never looks
-# or a certificate that asaroton obtains and renews itself from Let's Encrypt (see [acme]);
+# or a certificate that Asaroton obtains and renews itself from Let's Encrypt (see [acme]);
 # the validation comes to port 443:
 # acme = true
 
@@ -123,11 +123,11 @@ mode = "word"
 # fill the disk by asking for other servers' large files.
 # remote_cache_max_mib = 10240
 
-# Voice and video calls: the LiveKit SFU this server offers (MSC4195). asaroton signs the SFU
+# Voice and video calls: the LiveKit SFU this server offers (MSC4195). Asaroton signs the SFU
 # tokens itself, relays the SFU's signalling and writes its livekit.yaml with
 # `asaroton livekit-config`; see docs/deployment.md.
 # [rtc.livekit]
-# in_process = true                        # the SFU inside asaroton (musivum): no livekit-server
+# in_process = true                        # the SFU inside Asaroton (Musivum): no livekit-server
 # api_key = "APIabc123"
 # api_secret = "the-secret-from-livekit-server-generate-keys"
 # url = "wss://livekit.example.org"         # only if the SFU's WebSocket is exposed separately

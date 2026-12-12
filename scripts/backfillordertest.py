@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """One server in a room cannot end everyone's history.
 
-When a client pages back past what asaroton holds, it asks the room's other servers for older
+When a client pages back past what Asaroton holds, it asks the room's other servers for older
 events. It asked them in the order of their names and stopped at the first that answered with
 anything it did not have: a server whose name sorted first could answer with a new event of its
 own every time, and the room's history ended there for every user (tracker #150, after Synapse's
 GHSA-6qf2). Now the servers with the most members are asked first, and an answer counts only
 when it reaches back from where we asked and something of it could be stored.
 
-The lab: two asaroton servers, hs1 and hs2, and a mock server `bad` whose name sorts before
+The lab: two Asaroton servers, hs1 and hs2, and a mock server `bad` whose name sorts before
 hs2's. Alice on hs2 creates a public room and writes 30 messages; three users of `bad` join, so
 that `bad` has the most members; Alice writes one more; Bob on hs1 joins. `bad` answers every /backfill with a fresh
 message of its own. Bob pages back:

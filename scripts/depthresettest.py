@@ -2,7 +2,7 @@
 """A remote server that resets `depth` does not hide a room's newest events (tracker #99).
 
 Synapse #20524: a server sent events with `depth: 0` on top of a room at depth ~1450, and the
-events built on them continued from 0. asaroton ordered the first view of a room (initial
+events built on them continued from 0. Asaroton ordered the first view of a room (initial
 sync, a newly joined room) by that wire depth, so it showed events from before the reset as the
 latest and left the new ones out.
 

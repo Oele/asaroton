@@ -48,7 +48,7 @@ pub async fn versions(
         // Sticky events (MSC4354, v1.20), in both dialects, with the sliding sync extension of
         // MSC4480. matrix-js-sdk sends them (MatrixRTC call membership) only when this is set.
         ("org.matrix.msc4354".to_owned(), true),
-        // /search filters by period, message kind and link (asaroton's own extension).
+        // /search filters by period, message kind and link (Asaroton's own extension).
         ("net.oele.search_filters".to_owned(), true),
         // /search with an empty term and a filter: everything the filter lets through.
         ("net.oele.search_without_words".to_owned(), true),

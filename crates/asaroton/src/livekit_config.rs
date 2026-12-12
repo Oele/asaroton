@@ -20,7 +20,7 @@ pub fn render(config: &Config, config_path: &Path) -> anyhow::Result<String> {
 }
 
 /// The configuration of the SFU that runs in this process: the same, without the webhook,
-/// whose events reach asaroton without HTTP.
+/// whose events reach Asaroton without HTTP.
 pub fn render_in_process(config: &Config, config_path: &Path) -> anyhow::Result<String> {
     render_with(config, config_path, false)
 }

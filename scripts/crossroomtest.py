@@ -2,7 +2,7 @@
 """An event cannot pull in another room's events by naming them.
 
 An event names earlier events (prev_events) and the events that authorise it (auth_events);
-they must be in its own room. asaroton looked them up by ID alone: an event in room A naming
+they must be in its own room. Asaroton looked them up by ID alone: an event in room A naming
 an event of room B got room B's state as the state before it, and its links were stored
 whatever room they led into. A server in room A that knew one event ID of a private room B
 could then read B's state, history and auth chain through room A (tracker #142, after

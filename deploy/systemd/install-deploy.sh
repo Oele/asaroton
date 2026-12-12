@@ -3,7 +3,7 @@
 #   ./install-deploy.sh [UNIT [DBNAME ['ssh-ed25519 AAAA… comment']]]
 #
 # With a public key as third argument, that key is allowed to run asaroton-deploy over ssh and
-# nothing else (a forced command). Whoever holds the key can replace the asaroton binary on this
+# nothing else (a forced command). Whoever holds the key can replace the Asaroton binary on this
 # host, which then runs as the service user: treat it like a password to the homeserver.
 set -eu
 UNIT=${1:-asaroton}

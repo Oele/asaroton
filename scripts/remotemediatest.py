@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Remote media and thumbnails stay within bounds, end to end.
 
-Starts a throwaway asaroton and a mock homeserver that serves media, and checks that
+Starts a throwaway Asaroton and a mock homeserver that serves media, and checks that
 
   * ordinary remote media is fetched (over the authenticated endpoint and the legacy one) and
     cached;

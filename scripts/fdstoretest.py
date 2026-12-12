@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""A restart under systemd refuses no requests when the unit lets asaroton keep its sockets.
+"""A restart under systemd refuses no requests when the unit lets Asaroton keep its sockets.
 
 The setting that removes the 502s of a deploy, tried on the real thing: a throwaway server run
 as a transient systemd user service, once with `NotifyAccess=main`,
-`FileDescriptorStoreMax=4` and `FileDescriptorStorePreserve=restart` (asaroton then gives
+`FileDescriptorStoreMax=4` and `FileDescriptorStorePreserve=restart` (Asaroton then gives
 systemd its listening sockets to keep, and takes them back after a restart), and once without
 them, as the units ran before. While each is restarted, a request goes out every 50 ms:
 

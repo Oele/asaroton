@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the Complement image for asaroton and run the conformance suite.
+# Build the Complement image for Asaroton and run the conformance suite.
 # Usage: scripts/complement.sh [go test args...]   e.g. scripts/complement.sh -run TestVersionStructure
 # Tests listed in tests/complement/expected-failures.txt are skipped unless COMPLEMENT_ALL=1.
 set -euo pipefail

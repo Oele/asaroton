@@ -1429,7 +1429,7 @@ impl Services {
         }
         // A room the user left themselves is reported once more, outside the lists, and is
         // then dropped. MSC4186 keeps such a room in the server's list for the rest of the
-        // connection once it was sent; asaroton keeps its own treatment on both endpoints
+        // connection once it was sent; Asaroton keeps its own treatment on both endpoints
         // (open question 2 of the v4 plan), so on `/v4/sync` it comes without `lists`.
         if let (Some(s), Some(b)) = (since, base) {
             for m in &memberships {

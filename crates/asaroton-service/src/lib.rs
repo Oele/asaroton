@@ -1,4 +1,4 @@
-//! Business logic for the asaroton homeserver.
+//! Business logic for the Asaroton homeserver.
 //!
 //! [`Services`] is the single shared handle API handlers receive: configuration, the store,
 //! the signing key, the authenticator and the notifier, plus the per-area services built on

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """URLs that somebody else chose only lead to public addresses, end to end.
 
-Starts a throwaway asaroton that exempts 127.0.0.2, a listener on 127.0.0.1 that stands in for
+Starts a throwaway Asaroton that exempts 127.0.0.2, a listener on 127.0.0.1 that stands in for
 an internal service and must never hear from the server, and a listener on 127.0.0.2 that
 stands in for the outside world. Checks that
 

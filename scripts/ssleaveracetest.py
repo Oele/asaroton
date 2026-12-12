@@ -3,10 +3,10 @@
 
     scripts/ssleaveracetest.py [URL] [TRIALS]   (a server with open registration; without URL it starts its own)
 
-Clients built on matrix-rust-sdk (Element X, smaltino) read the user's own membership only from
+Clients built on matrix-rust-sdk (Element X, Smaltino) read the user's own membership only from
 `required_state`: a room in an answer without `invite_state` counts as joined unless
 `required_state` carries the user's membership event, and the timeline is never read for it.
-asaroton used to cap a joined room's timeline at the answer's position but read its state as it
+Asaroton used to cap a joined room's timeline at the answer's position but read its state as it
 was when the room's turn came, so a leave that committed in between went out in `required_state`
 of an answer that still showed the room as joined, and the next answer, which reported the room
 as left, held the leave back because the connection had it. The room then stayed joined in the

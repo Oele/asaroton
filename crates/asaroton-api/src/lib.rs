@@ -1,4 +1,4 @@
-//! HTTP API surface for the asaroton homeserver.
+//! HTTP API surface for the Asaroton homeserver.
 //!
 //! Handlers are written against `ruma` request/response types. [`Ruma<T>`] is an axum
 //! extractor that parses the incoming request into `T` and performs the authentication the

@@ -1,4 +1,4 @@
-//! `asaroton import-synapse`: copy a Synapse homeserver's data into an empty asaroton database.
+//! `asaroton import-synapse`: copy a Synapse homeserver's data into an empty Asaroton database.
 //!
 //! What is taken along: every user row (deactivated accounts as
 //! names only), the rooms a non-deactivated local account is or was a member of, every event of
@@ -84,7 +84,7 @@ pub async fn run(config: Config, args: ImportArgs) -> anyhow::Result<()> {
         .get(0);
     if existing > 0 && !args.force && !args.only_server_keys {
         anyhow::bail!(
-            "the asaroton database already holds {existing} users; use --force to import anyway"
+            "the Asaroton database already holds {existing} users; use --force to import anyway"
         );
     }
     let mut imp = Importer {
@@ -1265,7 +1265,7 @@ impl Importer {
             if parts.len() != 3 || parts[0] != "ed25519" {
                 continue;
             }
-            // Synapse writes the seed as unpadded base64, as asaroton does.
+            // Synapse writes the seed as unpadded base64, as Asaroton does.
             let key_id = format!("ed25519:{}", parts[1]);
             n += sqlx::query("INSERT INTO server_signing_keys (key_id, seed_b64, created_ts, expired_ts) VALUES ($1, $2, $3, NULL) ON CONFLICT (key_id) DO UPDATE SET seed_b64 = EXCLUDED.seed_b64, expired_ts = NULL")
                 .bind(&key_id).bind(parts[2]).bind(self.now).execute(&self.dst).await?.rows_affected() as usize;

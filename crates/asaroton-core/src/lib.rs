@@ -1,7 +1,7 @@
-//! Matrix protocol core for the asaroton homeserver: event model, room versions, canonical JSON,
+//! Matrix protocol core for the Asaroton homeserver: event model, room versions, canonical JSON,
 //! hashing and signing, authorization rules and state resolution. No I/O lives here.
 //!
-//! Most of the heavy lifting is delegated to the `ruma` crates; this crate provides asaroton's
+//! Most of the heavy lifting is delegated to the `ruma` crates; this crate provides Asaroton's
 //! own [`Pdu`] type, a uniform error type and small, well-tested wrappers.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]

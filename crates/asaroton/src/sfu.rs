@@ -1,18 +1,18 @@
-//! The SFU in asaroton's own process (`[rtc.livekit] in_process = true`): musivum, a port of
+//! The SFU in Asaroton's own process (`[rtc.livekit] in_process = true`): Musivum, a port of
 //! `LiveKit`'s media server, started from the configuration `asaroton livekit-config` writes
 //! for `livekit-server`.
 //!
-//! It takes the three places where asaroton otherwise reaches an external SFU:
+//! It takes the three places where Asaroton otherwise reaches an external SFU:
 //!
 //! - the room calls (create a room, list and remove participants) go to it directly
 //!   ([`SfuRooms`]) instead of to `LiveKit`'s API over HTTP;
-//! - its signalling routes are served under asaroton's signalling path, instead of the relay
+//! - its signalling routes are served under Asaroton's signalling path, instead of the relay
 //!   to an external SFU, and it names the real TURN port itself, which the relay corrects
 //!   for `livekit-server`;
 //! - its events (who joined and left, rooms that closed) are handed to
 //!   `Services::rtc_sfu_event` in the process; it sends no webhooks.
 //!
-//! musivum runs on asaroton's runtime and starts some threads of its own: see the
+//! Musivum runs on Asaroton's runtime and starts some threads of its own: see the
 //! documentation of `musivum_server::embed`.
 //!
 //! When the server stops it is shut down for a restart: every participant is told to
@@ -65,7 +65,7 @@ impl InProcessSfu {
             .context("[rtc.livekit] is not configured")?;
         anyhow::ensure!(
             lk.url.is_none(),
-            "[rtc.livekit] in_process serves the signalling under asaroton's own address: leave url out"
+            "[rtc.livekit] in_process serves the signalling under Asaroton's own address: leave url out"
         );
         let yaml = crate::livekit_config::render_in_process(config, Path::new("[rtc.livekit]"))?;
         // Reading the configuration may ask STUN servers for the public address
@@ -75,7 +75,7 @@ impl InProcessSfu {
             .context("reading the SFU's configuration")?
             .context("the SFU's configuration")?;
         let options = EmbedOptions {
-            // asaroton names the port TURN listens on: there is no load balancer on 443.
+            // Asaroton names the port TURN listens on: there is no load balancer on 443.
             advertised_turn_tls_port: lk.turn.as_ref().filter(|t| t.enabled).map(|t| t.tls_port),
             metrics: false,
             ..EmbedOptions::default()

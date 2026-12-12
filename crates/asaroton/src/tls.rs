@@ -1,6 +1,6 @@
-//! TLS on asaroton's own listeners, for a server without a reverse proxy in front: certificate
+//! TLS on Asaroton's own listeners, for a server without a reverse proxy in front: certificate
 //! files that are read again when they change (a renewal by certbot or another ACME client),
-//! or a certificate that asaroton obtains and renews itself from an ACME certificate authority
+//! or a certificate that Asaroton obtains and renews itself from an ACME certificate authority
 //! (Let's Encrypt), validated on the listener itself (TLS-ALPN-01, so no port 80).
 
 use std::{

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create a user on an asaroton server whose registration is closed.
+"""Create a user on an Asaroton server whose registration is closed.
 
     sudo scripts/adduser.py NAME [--admin] [--generate] [--config /etc/asaroton/asaroton.toml]
 

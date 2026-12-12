@@ -11,12 +11,12 @@ repository = "https://github.com/Oele/asaroton"
 authors = ["The asaroton authors"]
 
 [workspace.dependencies]
-# The SFU that runs in asaroton's process (`[rtc.livekit] in_process`): musivum, a port of
-# LiveKit's media server, Apache-2.0 like asaroton. Pinned to a commit: its main moves, and it is
+# The SFU that runs in Asaroton's process (`[rtc.livekit] in_process`): Musivum, a port of
+# LiveKit's media server, Apache-2.0 like Asaroton. Pinned to a commit: its main moves, and it is
 # not on crates.io. Move the six revs together.
 musivum = { git = "https://github.com/Oele/musivum", rev = "4f335f73ed52635469e2e8cdfc4645b7f994bbb9" }
 musivum-server = { git = "https://github.com/Oele/musivum", rev = "4f335f73ed52635469e2e8cdfc4645b7f994bbb9" }
-# The OAuth 2.0 authorization server that runs in asaroton's process (`[oauth]`): lithostroton,
+# The OAuth 2.0 authorization server that runs in Asaroton's process (`[oauth]`): Lithostroton,
 # Apache-2.0, written from the Matrix spec and the RFCs. Pinned to a commit.
 lithostroton = { git = "https://github.com/Oele/lithostroton", rev = "14d1b0630ecde7ac1d25aae28b147a9f1ce57af4" }
 html-escape = "0.3.0"
@@ -78,7 +78,7 @@ rustls = "0.23"
 tokio-rustls = "0.26"
 # Certificates from Let's Encrypt or another ACME CA for a listener with `acme = true`,
 # validated with TLS-ALPN-01 on the listener itself. Its `axum` feature is for axum-server 0.8, so
-# asaroton uses its low-level API with an acceptor of its own (crates/asaroton/src/tls.rs).
+# Asaroton uses its low-level API with an acceptor of its own (crates/asaroton/src/tls.rs).
 rustls-acme = "0.15"
 webpki-roots = "1"
 
@@ -148,9 +148,9 @@ debug = 1
 [profile.dev.package."*"]
 opt-level = 2
 
-# musivum builds against patched copies of four webrtc-rs crates (its third_party/); a patch
+# Musivum builds against patched copies of four webrtc-rs crates (its third_party/); a patch
 # applies only from the workspace that is built, so it is repeated here, from the same rev.
-# Without it the build takes the unpatched crates and lacks musivum's codec and RTP fixes.
+# Without it the build takes the unpatched crates and lacks Musivum's codec and RTP fixes.
 [patch.crates-io]
 rtc-rtp = { git = "https://github.com/Oele/musivum", rev = "4f335f73ed52635469e2e8cdfc4645b7f994bbb9" }
 rtc = { git = "https://github.com/Oele/musivum", rev = "4f335f73ed52635469e2e8cdfc4645b7f994bbb9" }

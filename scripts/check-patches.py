@@ -2,7 +2,7 @@
 """Every crate replaced in Cargo.toml's [patch.crates-io] must really be the replacement in
 Cargo.lock: a lock entry of that name from crates.io means the patch was dropped (cargo only
 warns, "was not used in the crate graph"), for example when crates.io has a newer version
-than the patched copy and a `cargo update` takes it. For musivum's rtc-* copies that would
+than the patched copy and a `cargo update` takes it. For Musivum's rtc-* copies that would
 build the SFU without its RTP and codec fixes, unnoticed. Exits 1 and says which."""
 import sys, tomllib
 from pathlib import Path

@@ -1,8 +1,8 @@
 [Unit]
 Description=Watchdog that stops asaroton when it floods the federation or runs away
 After=asaroton.service postgresql.service
-# Deliberately not bound to asaroton.service: it has to keep watching across asaroton restarts,
-# and it must not be pulled down when it stops asaroton itself.
+# Deliberately not bound to asaroton.service: it has to keep watching across Asaroton restarts,
+# and it must not be pulled down when it stops Asaroton itself.
 
 [Service]
 Type=simple

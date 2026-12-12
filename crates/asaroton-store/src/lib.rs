@@ -1,4 +1,4 @@
-//! Storage trait and PostgreSQL backend for the asaroton homeserver.
+//! Storage trait and PostgreSQL backend for the Asaroton homeserver.
 //!
 //! Everything outside this crate talks to a `dyn Store` in domain types; SQL never leaks out.
 //! The traits are split by area so each backend file stays readable; [`Store`] is the sum.

@@ -1,5 +1,5 @@
-# The unit asaroton runs under. Copy it to /etc/systemd/system/asaroton.service, adjust the
-# paths and the user, then: systemctl daemon-reload && systemctl enable --now asaroton
+# The unit Asaroton runs under. Copy it to /etc/systemd/system/asaroton.service, adjust the
+# paths and the user, then: systemctl daemon-reload && systemctl enable --now Asaroton
 [Unit]
 Description=asaroton Matrix homeserver
 After=network-online.target postgresql.service

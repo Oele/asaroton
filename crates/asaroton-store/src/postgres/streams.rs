@@ -28,7 +28,7 @@
 //! counted, and says so in the log. Its row may then be skipped, which is what this module
 //! exists to prevent, but the alternative is that no sync on the server sees anything new.
 //!
-//! All of this lives in the process: asaroton runs as one process per database.
+//! All of this lives in the process: Asaroton runs as one process per database.
 
 use std::{
     collections::BTreeMap,

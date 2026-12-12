@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Who may no longer be in a call is taken out of it, also with a token from before.
 
-A LiveKit token is valid for an hour and cannot be revoked. asaroton removes a participant
+A LiveKit token is valid for an hour and cannot be revoked. Asaroton removes a participant
 from its SFU when the user leaves the room, and again when it connects after that. Before,
 the record of the token was deleted at the first removal, so whoever was kicked could connect
 again with the token they had, for the rest of the hour. And an account an admin locked or

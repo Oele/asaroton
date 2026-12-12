@@ -2,7 +2,7 @@
 """A NUL character in an event stalls no room (tracker issue 67).
 
 PostgreSQL cannot hold NUL in text or jsonb. A state event with NUL anywhere in it (a display
-name) used to make asaroton fail to store it and everything after it in the room; one with NUL in
+name) used to make Asaroton fail to store it and everything after it in the room; one with NUL in
 its type or state key cannot be stored at all. Here Bob, a member on a mock server, changes his
 display name to one with NUL, sends a state event whose state key holds NUL, and goes on talking.
 Alice, the local user, must see his name change and his later messages; the event with the

@@ -80,7 +80,7 @@ def session_capabilities(hs, user, device, token, label, *, can_moderate):
 def check_admin_device_refused(meta, client_id):
     """The device code grant never carries administrator access, even for a trusted client: its
     tokens go to whoever polls with the device code, so one approval of a link someone else sent
-    would hand them administrator access (lithostroton 116b4f0)."""
+    would hand them administrator access (Lithostroton 116b4f0)."""
     scope = f"urn:matrix:client:api:* urn:matrix:client:device:ADMINDEVICE {ADMIN_SCOPE}"
     status, grant = post_form(meta["device_authorization_endpoint"], {"client_id": client_id, "scope": scope})
     require(status == 400 and grant.get("error") == "invalid_scope" and not grant.get("device_code"),

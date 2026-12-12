@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """An answer from another server is read only up to a limit.
 
-asaroton read the answers to most of its federation requests whole, with no limit, so a server
+Asaroton read the answers to most of its federation requests whole, with no limit, so a server
 could stream for as long as the timeout allowed and fill memory (tracker #139). On a throwaway
 server, with a mock server answering profile queries (an ordinary request, limited to 64 MiB):
 

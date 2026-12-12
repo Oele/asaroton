@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Sign-in through OAuth 2.0 with the authorization server in asaroton's process (`[oauth]`,
-lithostroton): discovery, client registration, the authorization code flow with PKCE through the
-login and consent pages, the tokens working as asaroton's own, refresh rotation with the retry
+"""Sign-in through OAuth 2.0 with the authorization server in Asaroton's process (`[oauth]`,
+Lithostroton): discovery, client registration, the authorization code flow with PKCE through the
+login and consent pages, the tokens working as Asaroton's own, refresh rotation with the retry
 window, revocation, the device authorization grant, and password login beside it.
 Deactivation through the account page ends other devices' sessions and respects a user's
 choice about showing earlier messages to people who join the room later.
@@ -331,7 +331,7 @@ def run(hs, peers):
     check(st == 200 and st2 == 404, f"and revoking its token removes the device ({st}, then {st2})")
 
     # The rendezvous of sign-in with a QR code: the 2024 MSC4108 protocol (what released
-    # matrix-rust-sdk versions speak), advertised in /versions, with asaroton's CORS on it and
+    # matrix-rust-sdk versions speak), advertised in /versions, with Asaroton's CORS on it and
     # the ETag exposed to browsers; MSC4388 answers its discovery.
     st, versions = hs.req("GET", "/_matrix/client/versions")
     check(versions.get("unstable_features", {}).get("org.matrix.msc4108") is True, "/versions advertises the MSC4108 rendezvous")
@@ -429,7 +429,7 @@ def run(hs, peers):
                    {**master(b"third"), "auth": {"type": "m.oauth", "session": uia3.get("session")}}, dtokens["access_token"])
     check(st in (401, 403), f"an approval is good for one reset ({st})")
 
-    # The lab runs without rate limits; lithostroton's are off with them, and the log says so.
+    # The lab runs without rate limits; Lithostroton's are off with them, and the log says so.
     check(bool(hs.log_lines("the OAuth 2.0 sign-in has no rate limits")), "without rate limiting, the log warns that sign-in has none either")
 
     # Password login is still there beside it.

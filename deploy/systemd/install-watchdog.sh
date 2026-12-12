@@ -1,7 +1,7 @@
 #!/bin/sh
-# Installs the asaroton watchdog as a systemd service that starts at boot. Run as root from
+# Installs the Asaroton watchdog as a systemd service that starts at boot. Run as root from
 # this directory:
-#   ./install-watchdog.sh [UNIT [DBNAME]]      defaults: asaroton asaroton
+#   ./install-watchdog.sh [UNIT [DBNAME]]      defaults: Asaroton Asaroton
 set -eu
 UNIT=${1:-asaroton}
 DB=${2:-asaroton}

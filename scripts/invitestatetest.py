@@ -2,7 +2,7 @@
 """What another server sends as an invite's room state reaches the invitee in a sensible form.
 
 A server that invites a user here sends stripped state with the invite (the room's name,
-avatar, create event), which reaches the invitee's /sync as it is. asaroton checked only that it
+avatar, create event), which reaches the invitee's /sync as it is. Asaroton checked only that it
 was a list: an entry of any form or size went to the client (tracker #153, after Synapse's
 GHSA-f3r3). On a throwaway server, a mock server invites alice with 120 entries of stripped
 state: the create event, a name, an entry without a sender, one whose content is a string, one

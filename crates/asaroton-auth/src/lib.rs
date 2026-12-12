@@ -1,4 +1,4 @@
-//! Authentication for the asaroton homeserver: password hashing, access and refresh tokens,
+//! Authentication for the Asaroton homeserver: password hashing, access and refresh tokens,
 //! resolving tokens to a [`Sender`], and User-Interactive Authentication sessions.
 //!
 //! MSC3861 (delegating auth to Matrix Authentication Service) plugs in behind the same

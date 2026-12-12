@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare a Synapse database with the asaroton database imported from it.
+"""Compare a Synapse database with the Asaroton database imported from it.
 
 Compares accounts by Matrix ID and checks records for the selected rooms and active users.
 Usage: compare-synapse.py SYNAPSE_DSN ASAROTON_DSN   (libpq connection strings or URLs)
