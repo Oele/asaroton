@@ -11,6 +11,16 @@ use crate::{Error, Federation, Result};
 const MAX_HTML_BYTES: usize = 1024 * 1024;
 /// Bytes of image we are willing to cache.
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+/// The name the fetcher gives itself. It says what it is ("bot") and where a publisher reads
+/// about it; it contains `asaroton-url-preview`, as the page there promises. Some publishers
+/// let a fetcher with "bot" in its name through to the page and send anything else to their
+/// consent page (DPG Media: nu.nl, ad.nl, volkskrant.nl, ...; measured 2026-12-12). It never
+/// names another service's fetcher.
+const PREVIEW_USER_AGENT: &str = concat!(
+    "Mozilla/5.0 (compatible; asaroton-url-preview-bot/",
+    env!("CARGO_PKG_VERSION"),
+    "; +https://asaroton.org/preview-fetcher/)"
+);
 /// How long a preview is given again without fetching the page anew.
 const PREVIEW_KEPT: Duration = Duration::from_hours(1);
 /// Previews kept at most; past it the expired ones go, then all.
@@ -55,7 +65,7 @@ impl Federation {
         let get = |url: reqwest::Url| {
             self.outbound
                 .request(reqwest::Method::GET, url)
-                .header(http::header::USER_AGENT, "asaroton-url-preview")
+                .header(http::header::USER_AGENT, PREVIEW_USER_AGENT)
         };
         let resp = get(parsed.clone()).send().await.map_err(|e| {
             // Without the URL: it is the user's, and goes into the log.
@@ -254,7 +264,7 @@ pub(crate) fn plain_http() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::limited(5))
-        .user_agent("asaroton-url-preview")
+        .user_agent(concat!("asaroton/", env!("CARGO_PKG_VERSION")))
         .build()
         .unwrap_or_default()
 }

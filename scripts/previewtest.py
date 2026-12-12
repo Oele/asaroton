@@ -24,6 +24,7 @@ from fedlab import check, free_port, run_lab
 
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
 PORT = free_port()
+AGENTS = set()
 HITS, HITS_LOCK = {}, threading.Lock()  # requests per path
 SITE = f"http://127.0.0.1:{PORT}"
 
@@ -49,6 +50,7 @@ class Site(BaseHTTPRequestHandler):
     def do_GET(self):
         with HITS_LOCK:
             HITS[self.path] = HITS.get(self.path, 0) + 1
+            AGENTS.add(self.headers.get("User-Agent", ""))
         if self.path == "/kiln":
             self.answer(200, article("Kiln opening on Saturday", "/kiln.png"))
         elif self.path == "/kiln.png":
@@ -85,6 +87,10 @@ def run(hs, peers):
     again = preview("/kiln")
     check(again == (st, r) and HITS.get("/kiln") == 1 and HITS.get("/kiln.png") == 1,
           f"asked again, the same preview, without fetching the page or its image anew ({HITS.get('/kiln')}, {HITS.get('/kiln.png')}; tracker #154)")
+    agents = sorted(AGENTS)
+    check(len(agents) == 1 and agents[0].startswith("Mozilla/5.0 (compatible; asaroton-url-preview-bot/")
+          and agents[0].endswith("; +https://asaroton.org/preview-fetcher/)"),
+          f"the page and its image are fetched under the fetcher's own name, with the page about it ({agents})")
     st, r = preview("/waf")
     check(st == 200 and "og:title" not in r, f"a page the site refuses with 406 has no preview, not one titled after the refusal ({st}, {r})")
     lines = hs.log_lines("URL preview: none, the site answered with an error")
