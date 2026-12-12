@@ -61,6 +61,18 @@ class Site(BaseHTTPRequestHandler):
             self.answer(302, b"", headers={"Location": "/waf"})
         elif self.path == "/glaze":
             self.answer(200, article("Glazes for beginners", "/gone.png"))
+        elif self.path == "/tweet":
+            # Described for Twitter (X) only, with a longer <title> that names the site.
+            self.answer(200, b'<html><head><title>Clay News | Firing schedules</title>'
+                             b'<meta name="twitter:title" content="Firing schedules for winter">'
+                             b'<meta name="twitter:image" content="/kiln.png"></head></html>')
+        elif self.path == "/linked":
+            # Described only in schema.org JSON-LD, after the publisher's own entry.
+            self.answer(200, b'<html><head><title>Clay News</title><script type="application/ld+json">'
+                             b'{"@graph":[{"@type":"Organization","name":"Clay News"},'
+                             b'{"@type":"NewsArticle","headline":"Raku evening on Friday",'
+                             b'"description":"Bring gloves.","image":{"@type":"ImageObject","url":"/kiln.png"}}]}'
+                             b'</script></head></html>')
         elif self.path == "/app":
             # A page that builds everything with JavaScript: nothing to preview.
             self.answer(200, b'<html><head><script src="/app.js"></script></head><body><div id="root"></div></body></html>')
@@ -107,6 +119,13 @@ def run(hs, peers):
     lines = hs.log_lines("URL preview: none, the page has no title")
     check(st == 200 and "og:title" not in r and lines and "/app" not in lines[-1],
           f"a page built by JavaScript has no preview, and the log says why ({st}, {r}, {lines[-1][-200:] if lines else None})")
+    st, r = preview("/tweet")
+    check(st == 200 and r.get("og:title") == "Firing schedules for winter" and str(r.get("og:image", "")).startswith("mxc://"),
+          f"a page described for Twitter only gets that title and picture ({st}, {r.get('og:title')}, {r.get('og:image')})")
+    st, r = preview("/linked")
+    check(st == 200 and r.get("og:title") == "Raku evening on Friday" and r.get("og:description") == "Bring gloves."
+          and str(r.get("og:image", "")).startswith("mxc://"),
+          f"a page described only in JSON-LD gets the article's title, description and picture, not the publisher's ({st}, {r})")
     st, r = preview("/big")
     check(st == 200 and r.get("og:title") == "A very long catalogue",
           f"a 3 MB page is previewed from its beginning ({st}, {r.get('og:title') or r})")

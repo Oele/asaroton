@@ -126,23 +126,42 @@ impl Federation {
         // up to it, not refused.
         let bytes = read_prefix(resp, MAX_HTML_BYTES).await?;
         let html = String::from_utf8_lossy(&bytes);
-        for (prop, content) in meta_tags(&html) {
-            if prop.starts_with("og:") && !og.contains_key(&prop) {
-                og.insert(prop, Value::String(content));
+        let tags = meta_tags(&html);
+        for (prop, content) in &tags {
+            if prop.starts_with("og:") && !og.contains_key(prop) {
+                og.insert(prop.clone(), Value::String(content.clone()));
             }
         }
-        if !og.contains_key("og:title")
-            && let Some(t) = title_tag(&html)
-        {
-            og.insert("og:title".into(), Value::String(t));
-        }
-        if !og.contains_key("og:description")
-            && let Some(d) = meta_tags(&html)
-                .into_iter()
-                .find(|(p, _)| p == "description")
-                .map(|(_, c)| c)
-        {
-            og.insert("og:description".into(), Value::String(d));
+        // A page without Open Graph often describes itself for Twitter (X) or in schema.org
+        // JSON-LD: those fill what is missing, before the plain <title> and description.
+        let linked = linked_data(&html);
+        let named = |name: &str| tags.iter().find(|(p, _)| p == name).map(|(_, c)| c.clone());
+        let fallbacks = [
+            (
+                "og:title",
+                named("twitter:title")
+                    .or_else(|| linked.title.clone())
+                    .or_else(|| title_tag(&html)),
+            ),
+            (
+                "og:description",
+                named("twitter:description")
+                    .or_else(|| linked.description.clone())
+                    .or_else(|| named("description")),
+            ),
+            (
+                "og:image",
+                named("twitter:image")
+                    .or_else(|| named("twitter:image:src"))
+                    .or_else(|| linked.image.clone()),
+            ),
+        ];
+        for (key, value) in fallbacks {
+            if !og.contains_key(key)
+                && let Some(value) = value.filter(|v| !v.trim().is_empty())
+            {
+                og.insert(key.into(), Value::String(value));
+            }
         }
         // Resolve and cache the image.
         if let Some(Value::String(img)) = og.get("og:image").cloned()
@@ -321,6 +340,126 @@ fn meta_tags(html: &str) -> Vec<(String, String)> {
     out
 }
 
+/// What a page says about itself in schema.org JSON-LD
+/// (`<script type="application/ld+json">`): the title, description and picture of the thing
+/// the page is about.
+#[derive(Debug, Default, PartialEq)]
+struct LinkedData {
+    title: Option<String>,
+    description: Option<String>,
+    image: Option<String>,
+}
+
+/// Types whose `name` is the title of what the page shows. For any other type only a
+/// `headline` counts: the `name` of an `Organization` or `WebSite` is the publisher's.
+const NAMED_TYPES: &[&str] = &[
+    "Product",
+    "VideoObject",
+    "Recipe",
+    "Event",
+    "Book",
+    "Movie",
+    "Course",
+    "SoftwareApplication",
+];
+
+fn linked_data(html: &str) -> LinkedData {
+    let lower = html.to_ascii_lowercase();
+    let mut documents = Vec::new();
+    let mut pos = 0;
+    while let Some(i) = lower[pos..].find("<script") {
+        let start = pos + i;
+        let Some(open_end) = lower[start..].find('>').map(|e| start + e + 1) else {
+            break;
+        };
+        let Some(close) = lower[open_end..].find("</script").map(|e| open_end + e) else {
+            break;
+        };
+        pos = close;
+        let is_linked_data = attr(&html[start..open_end], "type")
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/ld+json"));
+        if is_linked_data && let Ok(value) = serde_json::from_str::<Value>(&html[open_end..close]) {
+            documents.push(value);
+        }
+    }
+    let mut things = Vec::new();
+    for document in &documents {
+        collect_things(document, &mut things, 0);
+    }
+    let has_type = |thing: &serde_json::Map<String, Value>| match thing.get("@type") {
+        Some(Value::String(t)) => NAMED_TYPES.contains(&t.as_str()),
+        Some(Value::Array(ts)) => ts
+            .iter()
+            .any(|t| t.as_str().is_some_and(|t| NAMED_TYPES.contains(&t))),
+        _ => false,
+    };
+    let text = |thing: &serde_json::Map<String, Value>, key: &str| {
+        thing
+            .get(key)
+            .and_then(Value::as_str)
+            .map(|s| decode_entities(s.trim()))
+            .filter(|s| !s.is_empty())
+    };
+    let chosen = things
+        .iter()
+        .find_map(|thing| text(thing, "headline").map(|title| (thing, title)))
+        .or_else(|| {
+            things
+                .iter()
+                .filter(|thing| has_type(thing))
+                .find_map(|thing| text(thing, "name").map(|title| (thing, title)))
+        });
+    let Some((thing, title)) = chosen else {
+        return LinkedData::default();
+    };
+    LinkedData {
+        title: Some(title),
+        description: text(thing, "description"),
+        image: thing
+            .get("image")
+            .and_then(image_url)
+            .or_else(|| thing.get("thumbnailUrl").and_then(image_url)),
+    }
+}
+
+/// The objects of a JSON-LD document: itself, the items of a list, and a `@graph`.
+fn collect_things<'a>(
+    value: &'a Value,
+    out: &mut Vec<&'a serde_json::Map<String, Value>>,
+    depth: usize,
+) {
+    if depth > 3 {
+        return;
+    }
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                collect_things(item, out, depth + 1);
+            }
+        }
+        Value::Object(thing) => {
+            out.push(thing);
+            if let Some(graph) = thing.get("@graph") {
+                collect_things(graph, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A JSON-LD picture: an address, an `ImageObject` with a `url`, or a list of either.
+fn image_url(value: &Value) -> Option<String> {
+    match value {
+        Value::String(url) => Some(url.trim().to_owned()).filter(|u| !u.is_empty()),
+        Value::Object(image) => image
+            .get("url")
+            .or_else(|| image.get("contentUrl"))
+            .and_then(image_url),
+        Value::Array(images) => images.iter().find_map(image_url),
+        _ => None,
+    }
+}
+
 fn title_tag(html: &str) -> Option<String> {
     let lower = html.to_ascii_lowercase();
     let start = lower.find("<title")?;
@@ -409,6 +548,34 @@ mod tests {
             &url("http://example.org/"),
             &url("https://www.example.org/")
         ));
+    }
+
+    #[test]
+    fn reads_what_a_page_says_about_itself_in_json_ld() {
+        // A news article in a @graph, after the publisher's own description.
+        let html = r#"<head><script type="application/ld+json">{"@context":"https://schema.org",
+            "@graph":[{"@type":"Organization","name":"Daily Clay","logo":"/logo.png"},
+            {"@type":"NewsArticle","headline":"Kiln opens &amp; glazes sell out",
+             "description":"A busy Saturday.","image":[{"@type":"ImageObject","url":"https://img.example/k.jpg"}]}]}
+            </script></head>"#;
+        assert_eq!(
+            linked_data(html),
+            LinkedData {
+                title: Some("Kiln opens & glazes sell out".into()),
+                description: Some("A busy Saturday.".into()),
+                image: Some("https://img.example/k.jpg".into()),
+            }
+        );
+        // A product: its name is the title; a list of documents; the type in upper case.
+        let html = r#"<script TYPE="application/ld+json">[{"@type":"WebSite","name":"Shop"},
+            {"@type":["Product"],"name":"Stoneware mug","image":"/mug.jpg"}]</script>"#;
+        assert_eq!(linked_data(html).title.as_deref(), Some("Stoneware mug"));
+        assert_eq!(linked_data(html).image.as_deref(), Some("/mug.jpg"));
+        // Only the publisher: no title (its name is not the page's); broken JSON is ignored.
+        let html = r#"<script type="application/ld+json">{"@type":"Organization","name":"Daily Clay"}</script>
+            <script type="application/ld+json">{"headline": </script>
+            <script>var x = {"headline":"not linked data"};</script>"#;
+        assert_eq!(linked_data(html), LinkedData::default());
     }
 
     #[test]
