@@ -54,7 +54,11 @@ On the next incremental sync these positions tell the server which changes to re
 
 ## Storage
 
-PostgreSQL is the only supported database. The runtime services access it through the
-asynchronous [`Store` traits](../crates/asaroton-store/src/lib.rs). The
+PostgreSQL is the default database and the one the deployment tooling, the Synapse importer,
+Complement and the federation lab use. SQLite and MySQL 8.4 are pilots, compiled in only with
+the `sqlite-pilot` and `mysql-pilot` features; their setup is in the
+[scripts README](../scripts/README.md#sqlite-and-mysql-storage-pilots). Each backend has its
+own migrations under `crates/asaroton-store/`. The runtime services reach whichever backend the
+database URL selects through the asynchronous [`Store` traits](../crates/asaroton-store/src/lib.rs). The
 [Synapse importer](../crates/asaroton/src/import_synapse.rs) uses SQL directly to read the
 source database and populate Asaroton's tables.
