@@ -236,6 +236,15 @@ full Matrix user ID to the top-level `admins` list and restart Asaroton. An exis
 can also grant the role through the Synapse-compatible API under `/_synapse/admin/`, which
 supports managing users and rooms, deletion, history purge and server notices.
 
+### Hear about reports
+
+When someone reports a message, a room or a user, every local administrator gets a server
+notice naming the reporter, what was reported, a link to it and the reason. This needs
+`[server_notices] enabled = true`; without it reports are only stored, and the log says so.
+One reporter's reports beyond five in an hour are stored without a notice each; the next
+notice says how many were held back. All reports stay listed in the
+[administration API](admin-api.md) and in Ketesa's moderation reports.
+
 ### Appoint a room administrator
 
 When a room needs a new administrator, a homeserver administrator can use

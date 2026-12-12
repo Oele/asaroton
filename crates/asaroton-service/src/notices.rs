@@ -120,6 +120,54 @@ impl Services {
         } else {
             None
         };
+        // Different POSTs must remain independent even if their millisecond timestamps coincide.
+        let txn = match key.as_deref() {
+            Some(key) => json!(["admin-notice", operator.user_id, device, key]).to_string(),
+            None => format!("admin-notice-{:032x}", rand::random::<u128>()),
+        };
+        let event = self
+            .notice_into_room(target, event_type, state_key, content, &txn)
+            .await?;
+        if let Some(key) = key.as_deref() {
+            self.store
+                .set_txn_event(&operator.user_id, device, key, &event, None)
+                .await?;
+        }
+        Ok(event)
+    }
+
+    /// Send a notice from the server itself, with no operator behind it (an alert about a
+    /// report, for one).
+    pub async fn deliver_server_notice(
+        &self,
+        target: &UserId,
+        event_type: &str,
+        content: Value,
+    ) -> Result<ruma::OwnedEventId> {
+        if self.config.server_notices.is_none() {
+            return Err(Error::invalid_param(
+                "Enable server notices before sending one.",
+            ));
+        }
+        if !self.is_local(target) {
+            return Err(Error::invalid_param(
+                "A server notice needs a local recipient.",
+            ));
+        }
+        let txn = format!("server-notice-{:032x}", rand::random::<u128>());
+        self.notice_into_room(target, event_type, None, content, &txn)
+            .await
+    }
+
+    /// Deliver a notice into `target`'s notices room, making or re-inviting to it as needed.
+    async fn notice_into_room(
+        &self,
+        target: &UserId,
+        event_type: &str,
+        state_key: Option<&str>,
+        content: Value,
+        txn: &str,
+    ) -> Result<ruma::OwnedEventId> {
         let notices_user = self.ensure_notices_user().await?;
         if self.store.get_user(target).await?.is_none() {
             return Err(Error::not_found("Unknown local user."));
@@ -183,16 +231,11 @@ impl Services {
             )
             .await?
         } else {
-            // Different POSTs must remain independent even if their millisecond timestamps coincide.
-            let txn = match key.as_deref() {
-                Some(key) => json!(["admin-notice", operator.user_id, device, key]).to_string(),
-                None => format!("admin-notice-{:032x}", rand::random::<u128>()),
-            };
             self.send_message(
                 &room_id,
                 &notices_user,
                 None,
-                &txn,
+                txn,
                 event_type,
                 content,
                 None,
@@ -200,11 +243,6 @@ impl Services {
             )
             .await?
         };
-        if let Some(key) = key.as_deref() {
-            self.store
-                .set_txn_event(&operator.user_id, device, key, &event, None)
-                .await?;
-        }
         Ok(event)
     }
 }

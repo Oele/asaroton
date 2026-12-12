@@ -1,5 +1,6 @@
 //! Room creation, membership, state and timeline endpoints.
 
+use asaroton_service::report_alerts::Reported;
 use asaroton_service::{
     federation_hooks::RemotePublicRooms,
     glob_match,
@@ -1494,6 +1495,16 @@ pub async fn report_event(
         report,
     )
     .await?;
+    alert_admins(
+        &services,
+        &sender.user_id,
+        Reported::Event {
+            room_id: req.body.room_id.clone(),
+            event_id: req.body.event_id.clone(),
+            sender: event.pdu.sender().to_owned(),
+        },
+        req.body.reason.clone(),
+    );
     Ok(room::report_content::v3::Response::new())
 }
 
@@ -1519,6 +1530,14 @@ pub async fn report_room(
         serde_json::json!({"reason":req.body.reason}),
     )
     .await?;
+    alert_admins(
+        &services,
+        &sender.user_id,
+        Reported::Room {
+            room_id: req.body.room_id.clone(),
+        },
+        Some(req.body.reason.clone()),
+    );
     Ok(room::report_room::v3::Response::new())
 }
 
@@ -1536,7 +1555,31 @@ pub async fn report_user(
         serde_json::json!({"reason":req.body.reason}),
     )
     .await?;
+    alert_admins(
+        &services,
+        &sender.user_id,
+        Reported::User {
+            user_id: req.body.user_id.clone(),
+        },
+        Some(req.body.reason.clone()),
+    );
     Ok(ruma::api::client::reporting::report_user::v3::Response::new())
+}
+
+/// Tell the administrators about a stored report, without holding up the reporter's request.
+fn alert_admins(
+    services: &AppState,
+    reporter: &ruma::UserId,
+    reported: Reported,
+    reason: Option<String>,
+) {
+    let services = services.services.clone();
+    let alert = asaroton_service::report_alerts::ReportAlert {
+        reporter: reporter.to_owned(),
+        reported,
+        reason,
+    };
+    tokio::spawn(async move { services.alert_admins_of_report(alert).await });
 }
 
 async fn persist_report(

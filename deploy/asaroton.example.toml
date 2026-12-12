@@ -154,7 +154,7 @@ enabled = false
 # default_max_lifetime_ms = 31536000000   # one year, for rooms without m.room.retention
 
 [server_notices]
-enabled = false
+enabled = false                  # also tells administrators about new reports
 
 # Email addresses on accounts, verified by a mailed code (see docs/deployment.md).
 [email]
