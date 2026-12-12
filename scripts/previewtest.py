@@ -59,6 +59,9 @@ class Site(BaseHTTPRequestHandler):
             self.answer(302, b"", headers={"Location": "/waf"})
         elif self.path == "/glaze":
             self.answer(200, article("Glazes for beginners", "/gone.png"))
+        elif self.path == "/app":
+            # A page that builds everything with JavaScript: nothing to preview.
+            self.answer(200, b'<html><head><script src="/app.js"></script></head><body><div id="root"></div></body></html>')
         elif self.path == "/big":
             head = article("A very long catalogue", "/kiln.png").replace(b"</body></html>", b"")
             self.answer(200, head + b"<p>" + b"clay " * (3 * 1024 * 1024 // 5) + b"</p></body></html>")
@@ -84,6 +87,9 @@ def run(hs, peers):
           f"asked again, the same preview, without fetching the page or its image anew ({HITS.get('/kiln')}, {HITS.get('/kiln.png')}; tracker #154)")
     st, r = preview("/waf")
     check(st == 200 and "og:title" not in r, f"a page the site refuses with 406 has no preview, not one titled after the refusal ({st}, {r})")
+    lines = hs.log_lines("URL preview: none, the site answered with an error")
+    check(lines and "406" in lines[-1] and "127.0.0.1" in lines[-1] and "/waf" not in lines[-1],
+          f"the refusal is logged with the site's host and status, without the path ({lines[-1][-200:] if lines else None})")
     st, r = preview("/moved")
     check(st == 200 and "og:title" not in r, f"nor has a redirect that ends at the refusal ({st}, {r})")
     st, r = preview("/nowhere")
@@ -91,6 +97,10 @@ def run(hs, peers):
     st, r = preview("/glaze")
     check(st == 200 and r.get("og:title") == "Glazes for beginners" and "og:image" not in r,
           f"an article whose image is missing keeps its title, without an image ({st}, {r.get('og:image')})")
+    st, r = preview("/app")
+    lines = hs.log_lines("URL preview: none, the page has no title")
+    check(st == 200 and "og:title" not in r and lines and "/app" not in lines[-1],
+          f"a page built by JavaScript has no preview, and the log says why ({st}, {r}, {lines[-1][-200:] if lines else None})")
     st, r = preview("/big")
     check(st == 200 and r.get("og:title") == "A very long catalogue",
           f"a 3 MB page is previewed from its beginning ({st}, {r.get('og:title') or r})")

@@ -42,10 +42,7 @@ impl Federation {
                 .insert(url.to_owned(), (std::time::Instant::now(), preview.clone()));
         }
         if let Err(e) = &result {
-            let host = reqwest::Url::parse(url)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_owned))
-                .unwrap_or_else(|| "?".to_owned());
+            let host = reqwest::Url::parse(url).map_or_else(|_| "?".to_owned(), |u| host_of(&u));
             tracing::warn!(%host, error = %e, "URL preview failed");
         }
         result
@@ -71,13 +68,23 @@ impl Federation {
             // The site did not show us the page: it sent us to another site to be let in
             // first (a consent page, a login). What is there is not a preview of what the
             // user linked, so there is none; an answer without a title shows no card.
-            tracing::debug!(asked = %parsed, ended = %resp.url(), "URL preview ended at a gate");
+            // Logged with both hosts and never the URLs (they are the user's): the weekly look at
+            // the logs counts how often each reason leaves a link without a preview.
+            tracing::warn!(
+                host = %host_of(&parsed),
+                gate = %host_of(resp.url()),
+                "URL preview: none, the site sent us to a consent or login page on another site"
+            );
             return Ok(json!({}));
         }
         if !resp.status().is_success() {
             // A refusal or an error page (a site firewall's "406 WAF Forbidden", a 404) is not
             // the page the user linked: its title would pass for the article's. No preview.
-            tracing::debug!(url = %parsed, status = %resp.status(), "URL preview: the site did not give the page");
+            tracing::warn!(
+                host = %host_of(&parsed),
+                status = resp.status().as_u16(),
+                "URL preview: none, the site answered with an error instead of the page"
+            );
             return Ok(json!({}));
         }
         let content_type = resp
@@ -157,6 +164,18 @@ impl Federation {
         {
             og.remove("og:image");
         }
+        if !["og:title", "og:description", "og:image"]
+            .iter()
+            .any(|key| og.contains_key(*key))
+        {
+            // A page that builds its head with JavaScript, or a challenge page that answered
+            // 200: a client shows no card for it.
+            tracing::warn!(
+                host = %host_of(&parsed),
+                bytes = bytes.len(),
+                "URL preview: none, the page has no title, description or picture"
+            );
+        }
         Ok(Value::Object(og))
     }
 
@@ -187,6 +206,11 @@ impl Federation {
             }
         }
     }
+}
+
+/// The host of a URL for the log: never the rest of it, which is the user's.
+fn host_of(url: &reqwest::Url) -> String {
+    url.host_str().unwrap_or("?").to_owned()
 }
 
 /// Whether a fetch of `asked` that ended at `ended` was sent to a gate: a page on another
