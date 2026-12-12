@@ -402,6 +402,7 @@ impl FederationHooks for Hooks {
                     }
                 }
                 Err(e) => {
+                    note_key_request_failure(&server, "query", &e);
                     failures.insert(
                         server.to_string(),
                         serde_json::json!({ "error": e.to_string() }),
@@ -436,6 +437,7 @@ impl FederationHooks for Hooks {
                     }
                 }
                 Err(e) => {
+                    note_key_request_failure(&server, "claim", &e);
                     failures.insert(
                         server.to_string(),
                         serde_json::json!({ "error": e.to_string() }),
@@ -514,6 +516,28 @@ impl FederationHooks for Hooks {
     }
 }
 
+/// Whether a failed key request (`/user/keys/query` or `/user/keys/claim`) deserves a
+/// warning. The client sees only a failure for that server and sends it no room keys, so its
+/// users cannot read what is written (cybertim, 2026-12-12: Lattice answered claims with key
+/// IDs that were not `algorithm:id`). An answer that could not be read, or a refusal, points at
+/// a fault on one side; a server that cannot be reached or fails on its own is common, and is
+/// already in the `failures` the client gets.
+fn key_failure_is_warning(e: &crate::Error) -> bool {
+    match e {
+        crate::Error::Protocol(_) | crate::Error::Json(_) => true,
+        crate::Error::RemoteError { status, .. } => status.is_client_error(),
+        _ => false,
+    }
+}
+
+fn note_key_request_failure(server: &ruma::ServerName, request: &str, e: &crate::Error) {
+    if key_failure_is_warning(e) {
+        tracing::warn!(%server, request, error = %e, "a key request to another server failed: its users get no room keys from this server's clients");
+    } else {
+        tracing::debug!(%server, request, error = %e, "a key request to another server failed");
+    }
+}
+
 fn urlencoding_media(s: &str) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(s.len());
@@ -525,4 +549,33 @@ fn urlencoding_media(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::key_failure_is_warning;
+    use crate::Error;
+    use ruma::server_name;
+
+    #[test]
+    fn unreadable_or_refused_key_answers_are_warnings_unreachable_servers_are_not() {
+        let server = server_name!("example.org").to_owned();
+        assert!(key_failure_is_warning(&Error::Protocol(
+            "example.org: bad response: invalid one-time key id".into()
+        )));
+        assert!(key_failure_is_warning(&Error::RemoteError {
+            server: server.clone(),
+            status: http::StatusCode::BAD_REQUEST,
+            body: String::new(),
+        }));
+        assert!(!key_failure_is_warning(&Error::RemoteError {
+            server: server.clone(),
+            status: http::StatusCode::BAD_GATEWAY,
+            body: String::new(),
+        }));
+        assert!(!key_failure_is_warning(&Error::Transport(
+            server,
+            "connection refused".into()
+        )));
+    }
 }
