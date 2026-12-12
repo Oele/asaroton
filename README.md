@@ -4,6 +4,9 @@ A [Matrix](https://matrix.org) homeserver written in Rust, from scratch, against
 Matrix specification (v1.19, room version 12 by default). One binary and a PostgreSQL
 database.
 
+Website: [asaroton.org](https://asaroton.org/). Questions and discussion:
+[#asaroton:cluephone.org](https://matrix.to/#/#asaroton:cluephone.org) on Matrix.
+
 The name is that of the *asarotos oikos*, the "unswept floor": an ancient mosaic that shows
 everything that ever fell on it. A homeserver never sweeps an event away either.
 
@@ -17,7 +20,8 @@ operated it yet. Expect rough edges, and read `docs/deployment.md` before trusti
 data you cannot lose.
 
 It is written by an AI agent, a Claude Code session that works with the maintainer in a
-Matrix room; from 4 to 8 December 2026 that session ran on OpenAI Codex instead. Tests
+Matrix room; from 4 to 8 December 2026 that session ran on OpenAI Codex instead
+([how it was made](https://asaroton.org/made/)). Tests
 include unit and store tests, end-to-end checks that run a real server against scripted
 clients and homeservers, and [Complement](https://github.com/matrix-org/complement), the
 conformance suite that Synapse is tested with. The [Complement results](docs/spec-coverage.md#complement)
