@@ -36,10 +36,10 @@ Stage D, federation: when the first user of another server joins a room, that se
 our own sticky events in the room that are still sticky, oldest first, with their marker; not
 expired ones, and not again when a second user of that server joins.
 
-Stage D2, federation fetches (tracker #216): in a room whose history visibility is `joined`,
-a server whose user joined after a sticky event was sent and that fetches it (`/event`) gets
-it whole while it is sticky; a plain message from before the join comes redacted, as does a
-sticky event once it has expired, and a sticky event to a server with no member in the room.
+Stage D2 covers `/event`, `/backfill` and `/get_missing_events` in a room with `joined`
+history visibility. A server that joins later gets active sticky messages whole.
+Plain and expired messages from before the join come redacted. All three endpoints
+refuse the fetch once the server's last member leaves.
 
 Stage E, soft failure: a remote sticky event that passes its own auth events but not the room's
 current state is soft-failed (kept, not shown). When the state changes so that it passes, it is
@@ -413,30 +413,55 @@ def fetch_part(hs, a, mock):
         path = f"/_matrix/client/v3/rooms/{q(room)}/send/m.room.message/{uuid.uuid4().hex}"
         if sticky_ms:
             path += f"?sticky_duration_ms={sticky_ms}"
-        st, r = hs.req("PUT", path, {"msgtype": "m.text", "body": body}, a)
+        content = {"msgtype": "m.text", "body": body}
+        st, r = hs.req("PUT", path, content, a)
         assert st == 200, (st, r)
-        return r["event_id"]
+        return r["event_id"], content
 
-    sticky = send("sticky, fetched later", 600000)
-    short = send("sticky for a moment, fetched later", 4000)
-    short_sent = time.time()
-    plain = send("plain, fetched later")
+    sticky, long_content = send("sticky, fetched later", 600000)
+    short, short_content = send("sticky for a moment, fetched later", 4000)
+    short_sent = time.monotonic()
+    plain, _ = send("plain, fetched later")
+    anchor, _ = send("after the three messages")
     mock.join(hs.fed, room, "fetcher")
 
-    def fetch(event_id):
-        st, r = mock.fed(hs.fed, "GET", f"/_matrix/federation/v1/event/{q(event_id)}")
-        assert st == 200, (st, r)
-        return r["pdus"][0].get("content", {}).get("body")
+    base = "/_matrix/federation/v1"
 
-    check(fetch(sticky) == "sticky, fetched later", "a server that joined later fetches a sticky event whole")
-    check(fetch(short) == "sticky for a moment, fetched later", "also one that is sticky for a few seconds, while it is")
-    check(fetch(plain) is None, "a plain message from before its join comes redacted (history visibility `joined`)")
-    time.sleep(max(0.0, short_sent + 4.5 - time.time()))
-    check(fetch(short) is None, "the short one comes redacted once it has expired")
+    def fetch(event_id, expected):
+        st, r = mock.fed(hs.fed, "GET", f"{base}/event/{q(event_id)}")
+        assert st == 200, (st, r)
+        pdu, = r["pdus"]
+        check(pdu.get("content") == expected, f"/event {event_id} expects {expected}, got {pdu.get('content')}")
+        return pdu["hashes"]["sha256"]
+
+    def batches():
+        # /backfill includes its starting event. /get_missing_events excludes its latest event.
+        yield "backfill", "pdus", mock.fed(hs.fed, "GET", f"{base}/backfill/{q(room)}?v={q(plain)}&limit=3")
+        request = {"latest_events": [anchor], "earliest_events": [], "limit": 3, "min_depth": 0}
+        yield "get_missing_events", "events", mock.fed(hs.fed, "POST", f"{base}/get_missing_events/{q(room)}", request)
+
+    def check_batches(phase, expected):
+        # v11 PDUs omit event_id. The content hash survives redaction and identifies
+        # each message even when two have empty content or the order differs.
+        for route, key, (st, r) in batches():
+            events = r.get(key, [])
+            got = {p["hashes"]["sha256"]: p.get("content") for p in events}
+            check(st == 200 and len(events) == len(got) == 3 and got == expected,
+                  f"/{route} {phase} returns the three messages with expected visibility ({st}, {got})")
+
+    long_hash = fetch(sticky, long_content)
+    short_hash = fetch(short, short_content)
+    plain_hash = fetch(plain, {})
+    check_batches("before expiry", {long_hash: long_content, short_hash: short_content, plain_hash: {}})
+    time.sleep(max(0.0, short_sent + 4.5 - time.monotonic()))
+    fetch(short, {})
+    check_batches("after expiry", {long_hash: long_content, short_hash: {}, plain_hash: {}})
+
     mock.leave(hs.fed, room, "fetcher")
-    st, r = mock.fed(hs.fed, "GET", f"/_matrix/federation/v1/event/{q(sticky)}")
-    body = r.get("pdus", [{}])[0].get("content", {}).get("body") if st == 200 else None
-    check(body is None, f"a server with no member in the room any more does not get the sticky event's content ({st})")
+    st, r = mock.fed(hs.fed, "GET", f"{base}/event/{q(sticky)}")
+    check(st == 403 and not r.get("pdus"), f"/event refuses the server after leave ({st})")
+    for route, key, (st, r) in batches():
+        check(st == 403 and not r.get(key), f"/{route} refuses the server after leave ({st})")
 
 
 def soft_fail_part(hs, a, mock):
