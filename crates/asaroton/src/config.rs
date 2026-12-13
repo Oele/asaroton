@@ -211,6 +211,11 @@ pub struct FederationConfig {
     /// Disable all federation (the server becomes an island).
     #[serde(default)]
     pub disabled: bool,
+    /// Exact Matrix server names, including any port. Omitted means open, empty means off.
+    pub allowed_servers: Option<std::collections::BTreeSet<OwnedServerName>>,
+    /// Let authenticated local users read the Synapse-compatible server list.
+    #[serde(default)]
+    pub whitelist_endpoint_enabled: bool,
     /// Additional CA certificates to trust for outbound federation (PEM files).
     #[serde(default)]
     pub extra_ca_certs: Vec<PathBuf>,
@@ -252,6 +257,16 @@ pub struct FederationConfig {
     /// that server for good. The default is 600.
     #[serde(default)]
     pub local_failure_retry_secs: Option<u32>,
+}
+
+impl FederationConfig {
+    pub fn is_disabled(&self) -> bool {
+        self.disabled
+            || self
+                .allowed_servers
+                .as_ref()
+                .is_some_and(std::collections::BTreeSet::is_empty)
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -935,7 +950,7 @@ impl Config {
         let client = &self.listeners.client;
         let federation = &self.listeners.federation;
         usize::from(client.enabled && client.acme)
-            + usize::from(federation.enabled && federation.acme && !self.federation.disabled)
+            + usize::from(federation.enabled && federation.acme && !self.federation.is_disabled())
     }
 
     /// The host names the ACME certificate is for: `acme.domains`, or the server name without

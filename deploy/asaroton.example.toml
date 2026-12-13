@@ -45,6 +45,13 @@ bind = "0.0.0.0:8448"
 # cache_dir = "/data/acme"           # account key and certificate; default: acme in data_dir
 
 [federation]
+# Open by default. To run standalone, set disabled = true or allowed_servers = [].
+# For a private federation, set the same list of exact Matrix server names on each server.
+# See docs/deployment.md for membership checks, key servers and network restrictions.
+# allowed_servers = ["north.example.org", "south.example.org:8448"]
+# trusted_key_servers = ["north.example.org"]
+# Let authenticated local users read the list via the Synapse-compatible client endpoint.
+# whitelist_endpoint_enabled = true
 # Serve .well-known/matrix/server so other servers use the reverse proxy on 443 instead of 8448.
 # well_known_server = "matrix.example.org:443"
 # Ceiling on outbound transactions per minute that carry only presence, typing, receipts or

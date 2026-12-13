@@ -37,6 +37,14 @@ use asaroton_service::Services;
 
 pub use error::{Error, Result};
 
+/// Apply the same name policy to direct requests, key lookups and cached identities.
+fn check_server(services: &Services, name: &ruma::ServerName) -> Result<()> {
+    if !services.config.allows_federation_with(name) {
+        return Err(Error::FederationDenied(name.to_owned()));
+    }
+    Ok(())
+}
+
 /// Federation configuration beyond what the services already know.
 #[derive(Clone, Debug, Default)]
 pub struct FederationConfig {

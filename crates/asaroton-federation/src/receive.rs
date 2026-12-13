@@ -544,6 +544,8 @@ impl Federation {
     ) -> Result<Pdu> {
         let pdu = Pdu::from_canonical(raw, rules)
             .map_err(|e| Error::Rejected(format!("malformed event: {e}")))?;
+        // A permitted origin may be forwarding an event sent by another server.
+        crate::check_server(&self.services, pdu.sender().server_name())?;
         auth::check_storable(&pdu).map_err(|e| Error::Rejected(format!("malformed event: {e}")))?;
         // Oversized fields are not a format error here: the event is accepted into the
         // pipeline, which rejects it (and stores it as rejected) like any auth failure.
@@ -690,6 +692,8 @@ impl Federation {
         stream_ordering: Option<i64>,
     ) -> Result<Outcome> {
         let services = &self.services;
+        // Rechecks of events stored under an earlier policy can skip parsing.
+        crate::check_server(services, pdu.sender().server_name())?;
         let room_id = pdu.room_id().to_owned();
         if let Some(e) = crate::faults::injected(pdu.event_id().as_str(), pdu.content().get()) {
             return Err(e);
@@ -1000,7 +1004,12 @@ impl Federation {
         // here: what was soft-failed for want of it stays so.
         let policy = asaroton_core::policy::in_use(&current);
         for ev in candidates {
-            if auth::check_against_state(&ev.pdu, &rules, &current).is_err() {
+            if !self
+                .services
+                .config
+                .allows_federation_with(ev.pdu.sender().server_name())
+                || auth::check_against_state(&ev.pdu, &rules, &current).is_err()
+            {
                 continue;
             }
             if let Some(policy) = &policy

@@ -162,6 +162,11 @@ async fn reset(
             let name = server_name(raw)?;
             known(&app, &name).await?;
             let federation = app.fed()?;
+            if !app.config.allows_federation_with(&name) {
+                return Err(Error::forbidden(
+                    "Federation with this server is not permitted.",
+                ));
+            }
             if !app.store.reset_destination_retry(&name).await? {
                 return Err(Error::invalid_param(
                     "This destination has no pending retry timer.",

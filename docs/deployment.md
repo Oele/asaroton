@@ -212,6 +212,58 @@ order it first appears in the candidate list. After a successful join, the INFO 
 `send_join_ms`, `check_ms` and `store_ms` fields measure the successful attempt's
 `send_join` exchange, verification and storage, respectively.
 
+### Private federation
+
+By default Asaroton federates with the public Matrix network. For **one standalone
+server**, set `disabled = true` or `allowed_servers = []` in the existing `[federation]`
+section of `asaroton.toml`. Either shuts down federation on both listeners. Local chat,
+push notifications and application services continue to work. `disabled = true` takes
+precedence over any list.
+
+For **a private group of servers**, use the same list on every participant and restart
+each server. For example, on both of these servers use
+
+```toml
+[federation]
+allowed_servers = ["north.example.org", "south.example.org:8448"]
+```
+
+Use the exact Matrix server names found in user IDs, including a port only where the ID
+includes one. The local name is implicit. There are no wildcard or subdomain matches.
+On a Synapse participant, use the same names in
+[`federation_domain_whitelist`](https://element-hq.github.io/synapse/latest/usage/configuration/config_documentation.html#federation_domain_whitelist).
+
+- Asaroton checks signed requests against the list before looking up keys, and checks
+  outgoing requests before discovery. It skips unlisted destinations when queuing
+  messages. Old queued items for removed partners remain subject to normal expiry and
+  may be sent if you later add a partner back.
+- With a list, Asaroton uses only explicitly configured `trusted_key_servers` on that
+  list. It no longer defaults to asking `matrix.org` for signing keys. For a private
+  certificate authority, set `extra_ca_certs` to an array of PEM file paths.
+- Asaroton checks current joined members when admitting users to a room. It refuses to
+  import a remote room if a joined server is outside the list or the resident returns
+  incomplete membership. Matrix supplies the state **after** the signed join. The
+  resident may already have shared the join, including the user's ID and profile.
+  Asaroton then requests a leave, which can fail. Every partner must enforce the same
+  boundary. A partner can omit members or share data with others.
+- Review existing rooms before tightening a list. The setting does not remove members,
+  erase history or split an existing room. For a clean separation, create new rooms
+  after all servers have switched.
+
+To let signed-in users other than guests inspect the configured list, set
+`whitelist_endpoint_enabled = true` in `[federation]`. By default the Synapse-compatible
+`GET /_synapse/client/v1/config/federation_whitelist` endpoint is off. When enabled it
+requires a bearer token. A standalone server reports `whitelist_enabled: true` with an
+empty list. An open server reports `whitelist_enabled: false`.
+
+**Network isolation.** The list controls Matrix identities. An allowed server can
+delegate to a different host. Public endpoints such as signing keys and version
+information can still be reachable. For a closed network, also limit incoming and
+outgoing traffic with firewall rules, including the client listener and any reverse
+proxy on port 443. For peers on private addresses, exempt only their required ranges
+in `allowed_internal_ranges`. Those exceptions also apply to URL previews, push
+gateways and media redirects. Review those services and any bridges separately.
+
 ## First admin
 
 For accounts managed by Asaroton, you can create the first admin while public registration

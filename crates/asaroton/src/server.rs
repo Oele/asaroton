@@ -248,7 +248,10 @@ pub(super) fn service_config(
         );
     }
     let mut trusted = config.federation.trusted_key_servers.clone();
-    if trusted.is_empty()
+    // Never implicitly ask a public notary about a private federation.
+    if let Some(allowed) = &config.federation.allowed_servers {
+        trusted.retain(|name| allowed.contains(name));
+    } else if trusted.is_empty()
         && let Ok(m) = ruma::OwnedServerName::try_from("matrix.org")
     {
         trusted.push(m);
@@ -283,7 +286,9 @@ pub(super) fn service_config(
         account_validity: config.account_validity.clone(),
         minimum_password_length: config.registration.minimum_password_length,
         allow_guests: config.registration.allow_guests,
-        federation_disabled: config.federation.disabled,
+        federation_disabled: config.federation.is_disabled(),
+        allowed_servers: config.federation.allowed_servers.clone(),
+        federation_whitelist_endpoint_enabled: config.federation.whitelist_endpoint_enabled,
         trusted_key_servers: trusted,
         rate_limits: {
             let rl = &config.rate_limiting;
@@ -587,7 +592,7 @@ pub async fn serve(
         None => (None, None),
     };
 
-    let federation = if config.federation.disabled {
+    let federation = if services.config.federation_disabled {
         // A closed server still wakes its own users and feeds its application services.
         asaroton_federation::start_without_federation(
             &services,
@@ -678,7 +683,7 @@ pub async fn serve(
             acme.clone(),
         ));
     }
-    if config.listeners.federation.enabled && !config.federation.disabled {
+    if config.listeners.federation.enabled && !config.federation.is_disabled() {
         let socket = take_socket(&mut from_systemd, config.listeners.federation.bind);
         tasks.spawn(listen(
             config.listeners.federation.clone(),
@@ -1207,6 +1212,51 @@ protocols:
         );
         assert_eq!(reg.namespaces.aliases.len(), 1);
         assert!(reg.namespaces.rooms.is_empty());
+    }
+
+    #[test]
+    fn federation_policy_is_opt_in_and_matches_exact_identities() {
+        let config = |options: &str| {
+            let config: Config = toml::from_str(&format!(
+                "server_name = 'home.test'\ndatabase_url = 'postgres://x/y'\n[federation]\n{options}"
+            )).unwrap();
+            service_config(&config, LegacyMedia::Off).unwrap()
+        };
+        let open = config("");
+        assert!(open.allows_federation_with(ruma::server_name!("any.test")));
+        assert_eq!(open.trusted_key_servers, [ruma::server_name!("matrix.org")]);
+        assert!(!open.federation_whitelist_endpoint_enabled);
+
+        let private = config("allowed_servers = ['a.test:8448', 'b.test', 'a.test:8448']");
+        assert!(private.allows_federation_with(ruma::server_name!("home.test")));
+        assert!(private.allows_federation_with(ruma::server_name!("a.test:8448")));
+        assert!(private.allows_federation_with(ruma::server_name!("b.test")));
+        assert!(!private.allows_federation_with(ruma::server_name!("a.test")));
+        assert!(!private.allows_federation_with(ruma::server_name!("a.test:443")));
+        assert!(!private.allows_federation_with(ruma::server_name!("sub.b.test")));
+        assert_eq!(
+            private.trusted_key_servers,
+            Vec::<ruma::OwnedServerName>::new()
+        );
+        let keys =
+            config("allowed_servers = ['b.test']\ntrusted_key_servers = ['other.test', 'b.test']");
+        assert_eq!(keys.trusted_key_servers, [ruma::server_name!("b.test")]);
+
+        for options in [
+            "allowed_servers = []",
+            "disabled = true",
+            "disabled = true\nallowed_servers = ['b.test']",
+        ] {
+            let closed = config(options);
+            assert!(closed.federation_disabled);
+            assert!(!closed.allows_federation_with(ruma::server_name!("b.test")));
+        }
+        assert!(
+            toml::from_str::<crate::config::FederationConfig>(
+                "allowed_servers = ['https://a.test']"
+            )
+            .is_err()
+        );
     }
 
     #[test]

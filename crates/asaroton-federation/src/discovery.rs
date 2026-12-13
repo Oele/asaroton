@@ -135,6 +135,9 @@ impl Discovery {
 
     /// Resolve, using the in-memory and database caches.
     pub async fn resolve(&self, server_name: &ServerName) -> Result<Resolved> {
+        // All federation HTTP requests, including unsigned ones, pass through here.
+        // Check the Matrix destination before any cache hit, delegation or DNS request.
+        crate::check_server(&self.services, server_name)?;
         let now = now_ts();
         if let Some(entry) = self.cache.get(server_name)
             && entry.1 > now

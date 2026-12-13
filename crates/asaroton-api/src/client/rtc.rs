@@ -174,7 +174,7 @@ pub async fn federation_get_token(State(app): State<AppState>, request: Request)
             .fed()?
             .authenticate_request(&http_req)
             .await
-            .map_err(|e| Error::unauthorized(e.to_string()))?;
+            .map_err(Error::federation_auth)?;
         let req: FederationGetTokenRequest = parse(&bytes)?;
         let jwt = app.rtc_federation_get_token(&origin, req).await?;
         Ok::<_, Error>(json!({ "jwt": jwt }))

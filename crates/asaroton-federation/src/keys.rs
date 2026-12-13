@@ -101,6 +101,9 @@ impl Federation {
         key_ids: &[OwnedServerSigningKeyId],
         min_valid_until: i64,
     ) -> Result<PublicKeySet> {
+        // This is also the first step of inbound X-Matrix authentication. A cached
+        // key from before a change of policy must not let a former partner back in.
+        crate::check_server(&self.services, server_name)?;
         if server_name == self.services.config.server_name {
             let mut set = PublicKeySet::new();
             set.insert(
@@ -216,6 +219,8 @@ impl Federation {
         wanted: &[String],
         min_valid_until: i64,
     ) -> Result<()> {
+        // A denied subject must not be looked up through an allowed notary either.
+        crate::check_server(&self.services, server_name)?;
         let mut found_any = false;
         let mut last_err = Error::NoKeys(server_name.to_owned());
         match self.fetch_keys_direct(server_name).await {
@@ -406,6 +411,7 @@ impl Federation {
         server_name: &ServerName,
         min_valid_until: i64,
     ) -> Result<Vec<CanonicalJsonObject>> {
+        crate::check_server(&self.services, server_name)?;
         if server_name == self.services.config.server_name {
             return Ok(vec![self.our_server_keys().await?]);
         }

@@ -372,13 +372,7 @@ where
                 .fed()?
                 .origin_key_known(&parts.headers)
                 .await
-                .map_err(|e| {
-                    Error::matrix(
-                        ErrorKind::Unauthorized,
-                        StatusCode::UNAUTHORIZED,
-                        e.to_string(),
-                    )
-                })?;
+                .map_err(Error::federation_auth)?;
         }
         let limit = match auth {
             Auth::Server => MAX_FEDERATION_BODY_BYTES,
@@ -425,13 +419,10 @@ where
         let http_req = http::Request::from_parts(parts, bytes.as_ref());
         let origin = if auth == Auth::Server {
             let fed = services.fed()?;
-            let origin = fed.authenticate_request(&http_req).await.map_err(|e| {
-                Error::matrix(
-                    ErrorKind::Unauthorized,
-                    StatusCode::UNAUTHORIZED,
-                    e.to_string(),
-                )
-            })?;
+            let origin = fed
+                .authenticate_request(&http_req)
+                .await
+                .map_err(Error::federation_auth)?;
             if let Some(who) = &who {
                 who.server(&origin);
             }

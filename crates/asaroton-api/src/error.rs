@@ -81,6 +81,12 @@ impl Error {
             "You cannot perform this action while suspended.",
         )
     }
+    pub(crate) fn federation_auth(e: asaroton_federation::Error) -> Self {
+        match e {
+            asaroton_federation::Error::FederationDenied(_) => Self::Service(e.into()),
+            _ => Self::unauthorized(e.to_string()),
+        }
+    }
     pub fn unauthorized(message: impl Into<String>) -> Self {
         Self::matrix(ErrorKind::Unauthorized, StatusCode::UNAUTHORIZED, message)
     }

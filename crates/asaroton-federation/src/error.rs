@@ -4,6 +4,8 @@ use ruma::OwnedServerName;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("Federation with {0} is not permitted on this server.")]
+    FederationDenied(OwnedServerName),
     #[error("could not resolve server {0}: {1}")]
     Discovery(OwnedServerName, String),
     #[error("request to {0} failed: {1}")]
@@ -85,6 +87,7 @@ impl From<Error> for asaroton_service::Error {
     fn from(e: Error) -> Self {
         use ruma::api::error::ErrorKind;
         match e {
+            Error::FederationDenied(_) => asaroton_service::Error::forbidden(e.to_string()),
             Error::Service(s) => s,
             Error::Core(c) => c.into(),
             Error::Store(s) => s.into(),

@@ -38,7 +38,8 @@ give the tested revisions, the pass and skip counts, and the reasons for the pro
   keys, to-device messages, key backups, dehydrated devices (MSC3814). The server stores and
   delivers; the cryptography is the clients'.
 - **Federation:** signing keys, joins, leaves, invites and knocks, transactions with the full
-  checks on authorisation and state, backfill, server ACLs, media, space hierarchy.
+  checks on authorisation and state, backfill, server ACLs, media, space hierarchy. Run
+  [standalone, in a private federation or on the public network](docs/deployment.md#private-federation).
 - **Application services:** registration files, namespaces, transactions, third-party
   lookups.
 - **Authentication:** local passwords and tokens, an optional [built-in OAuth 2.0

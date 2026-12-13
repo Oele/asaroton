@@ -133,6 +133,32 @@ pub fn capabilities(
     Ok(resp)
 }
 
+/// Synapse-compatible discovery for local clients. Disabled by default since the list
+/// can identify private partners. An explicit shutdown takes precedence over a list.
+pub async fn federation_whitelist(
+    State(app): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<serde_json::Value>> {
+    let config = &app.config;
+    if !config.federation_whitelist_endpoint_enabled {
+        return Err(crate::Error::unrecognized("Unknown endpoint."));
+    }
+    let sender = super::account::authenticate_headers(&app, &headers).await?;
+    if sender.is_guest {
+        return Err(crate::Error::forbidden(
+            "Guests cannot read the federation list.",
+        ));
+    }
+    let allowed = config
+        .allowed_servers
+        .as_ref()
+        .filter(|_| !config.federation_disabled);
+    Ok(Json(serde_json::json!({
+        "whitelist_enabled": config.federation_disabled || allowed.is_some(),
+        "whitelist": allowed.into_iter().flatten().collect::<Vec<_>>(),
+    })))
+}
+
 /// `.well-known/matrix/server`: where other servers find this one, when configured.
 pub async fn well_known_server(State(services): State<AppState>) -> axum::response::Response {
     use axum::response::IntoResponse;

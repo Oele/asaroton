@@ -112,6 +112,10 @@ impl SenderHandle {
     }
 
     fn notify(&self, fed: &Arc<Federation>, destination: &ServerName, urgent: bool) {
+        // Also covers pending work from an earlier configuration and admin retries.
+        if !fed.services.config.allows_federation_with(destination) {
+            return;
+        }
         let wake = self
             .workers
             .entry(destination.to_owned())
@@ -212,8 +216,14 @@ impl Federation {
     ) {
         let destinations: Vec<OwnedServerName> = destinations
             .into_iter()
-            .filter(|d| *d != self.services.config.server_name)
+            .filter(|d| {
+                *d != self.services.config.server_name
+                    && self.services.config.allows_federation_with(d)
+            })
             .collect();
+        if destinations.is_empty() {
+            return;
+        }
         if let Err(e) = self
             .services
             .store
@@ -236,8 +246,14 @@ impl Federation {
     ) {
         let destinations: Vec<OwnedServerName> = destinations
             .into_iter()
-            .filter(|d| *d != self.services.config.server_name)
+            .filter(|d| {
+                *d != self.services.config.server_name
+                    && self.services.config.allows_federation_with(d)
+            })
             .collect();
+        if destinations.is_empty() {
+            return;
+        }
         if let Err(e) = self.services.store.enqueue_edu(&destinations, &edu).await {
             tracing::error!(error = %e, "could not enqueue EDU");
             return;

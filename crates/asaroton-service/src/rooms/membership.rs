@@ -26,6 +26,24 @@ impl Services {
         Ok(())
     }
 
+    /// Also cover rooms already known here, e.g. after tightening the list on restart.
+    pub async fn check_federation_members(&self, room_id: &RoomId) -> Result<()> {
+        if self.config.allowed_servers.is_some()
+            && !self.config.federation_disabled
+            && self
+                .store
+                .servers_in_room(room_id)
+                .await?
+                .iter()
+                .any(|server| !self.config.allows_federation_with(server))
+        {
+            return Err(Error::forbidden(
+                "This room includes a server outside the private federation.",
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn set_room_admission_block(
         &self,
         room_id: &RoomId,
@@ -75,6 +93,7 @@ impl Services {
         }
 
         self.check_room_admission(room_id).await?;
+        self.check_federation_members(room_id).await?;
         let mut content = self.member_content_for(user, "join", reason).await?;
         if let Some(extra) = extra {
             for (k, v) in extra {
@@ -360,6 +379,11 @@ impl Services {
         reason: Option<&str>,
         is_direct: bool,
     ) -> Result<StoredEvent> {
+        if !self.is_local(invitee) && !self.config.allows_federation_with(invitee.server_name()) {
+            return Err(Error::forbidden(
+                "Federation with the invitee's server is not permitted.",
+            ));
+        }
         if self.is_local(invitee)
             && self.store.get_user(invitee).await?.is_none()
             && !self.query_appservice_user(invitee).await.unwrap_or(false)

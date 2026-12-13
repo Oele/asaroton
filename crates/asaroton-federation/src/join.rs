@@ -34,6 +34,74 @@ enum JoinAdmission {
     NotInvited,
 }
 
+/// A policy refusal applies to the whole room, even if the caller supplied more via servers.
+enum JoinAttempt {
+    Joined,
+    Refused(Error),
+}
+
+/// Check the *current* memberships in the full state requested in `send_join`. Inspect them
+/// before verification can discard an event whose signing key we cannot fetch (in particular
+/// a join from outside the private federation). Old joins in the auth chain do not count.
+/// A resident can always conceal a member, so every participant must enforce the same policy.
+fn private_join_members(
+    state: &create_join_event::v2::RoomState,
+    resident: &ServerName,
+    allowed: impl Fn(&ServerName) -> bool,
+) -> std::result::Result<usize, &'static str> {
+    const UNKNOWN: &str = "cannot establish the room's full membership for private federation";
+    if state.members_omitted {
+        return Err(UNKNOWN);
+    }
+    let mut members = HashSet::new();
+    let mut servers = HashSet::new();
+    let mut joined = 0;
+    for raw in &state.state {
+        let event: Value = serde_json::from_str(raw.get()).map_err(|_| UNKNOWN)?;
+        if event["type"].as_str().ok_or(UNKNOWN)? != "m.room.member" {
+            continue;
+        }
+        let user =
+            UserId::parse(event["state_key"].as_str().ok_or(UNKNOWN)?).map_err(|_| UNKNOWN)?;
+        match event["content"]["membership"].as_str() {
+            Some("join") => {
+                if !allowed(user.server_name()) {
+                    return Err("room includes a server outside the private federation");
+                }
+                servers.insert(user.server_name().to_owned());
+                joined += 1;
+            }
+            Some("invite" | "knock" | "leave" | "ban") => {}
+            _ => return Err(UNKNOWN),
+        }
+        if !members.insert(user) {
+            return Err(UNKNOWN);
+        }
+    }
+    if !servers.contains(resident) {
+        return Err(UNKNOWN);
+    }
+    if let Some(reported) = &state.servers_in_room {
+        let reported: HashSet<_> = reported.iter().map(String::as_str).collect();
+        if reported.len() != servers.len() || servers.iter().any(|s| !reported.contains(s.as_str()))
+        {
+            return Err(UNKNOWN);
+        }
+    }
+    Ok(joined)
+}
+
+fn is_join(pdu: &Pdu) -> bool {
+    pdu.event_type() == &TimelineEventType::RoomMember
+        && pdu
+            .raw()
+            .get("content")
+            .and_then(|v| v.as_object())
+            .and_then(|c| c.get("membership"))
+            .and_then(|m| m.as_str())
+            == Some("join")
+}
+
 /// Remote candidates in the order they were first suggested.
 fn remote_via_servers<'a>(
     via: &'a [OwnedServerName],
@@ -84,6 +152,7 @@ impl Federation {
         let services = &self.services;
         let _admission = services.lock_room_admission(room_id).await;
         services.check_room_admission(room_id).await?;
+        services.check_federation_members(room_id).await?;
         let mut candidates: Vec<_> =
             remote_via_servers(via, &services.config.server_name).collect();
         if candidates.is_empty()
@@ -99,11 +168,16 @@ impl Federation {
         let started = Instant::now();
         let mut last_err = Error::Rejected("join failed".into());
         for (index, server) in candidates.into_iter().enumerate() {
+            if !services.config.allows_federation_with(server) {
+                last_err = Error::FederationDenied(server.to_owned());
+                continue;
+            }
             match self
                 .try_join_via(server, user_id, room_id, reason, started, index + 1)
                 .await
             {
-                Ok(()) => return Ok(()),
+                Ok(JoinAttempt::Joined) => return Ok(()),
+                Ok(JoinAttempt::Refused(error)) => return Err(error),
                 Err(e) => {
                     tracing::warn!(%server, %room_id, error = %e, "join attempt failed");
                     last_err = e;
@@ -121,7 +195,7 @@ impl Federation {
         reason: Option<&str>,
         started: Instant,
         via_attempts: usize,
-    ) -> Result<()> {
+    ) -> Result<JoinAttempt> {
         let services = &self.services;
 
         // make_join
@@ -176,50 +250,22 @@ impl Federation {
         let room_state = sj_resp.room_state;
         let checking = Instant::now();
 
-        // The resident server may have added its signature (restricted joins); prefer their copy.
-        let join = match &room_state.event {
-            Some(raw) => {
-                let obj = asaroton_core::canonical::from_str(raw.get())?;
-                self.parse_and_verify(server, obj, &rules).await?
+        let response = self
+            .check_join_response(server, room_id, join, &version, &rules, &room_state)
+            .await;
+        let (join, auth_chain, state_events) = match response {
+            Ok(verified) => verified,
+            Err(error) if services.config.allowed_servers.is_some() => {
+                // A resident can accept our signed join before we learn who else is
+                // there. Withdraw on that server and do not try a different resident.
+                tracing::warn!(%server, %room_id, %error, "refusing a private federation join");
+                if let Err(e) = self.send_remote_leave(user_id, room_id, server).await {
+                    tracing::warn!(%server, %room_id, error = %e, "could not undo the join on the resident server");
+                }
+                return Ok(JoinAttempt::Refused(error));
             }
-            None => join,
+            Err(error) => return Err(error),
         };
-
-        // Parse and verify everything we were given.
-        let mut auth_chain: Vec<Pdu> = Vec::new();
-        for raw in &room_state.auth_chain {
-            if let Some(p) = self
-                .join_response_event(server, room_id, raw.get(), &rules)
-                .await
-            {
-                auth_chain.push(p);
-            }
-        }
-        let mut state_events: Vec<Pdu> = Vec::new();
-        for raw in &room_state.state {
-            if let Some(p) = self
-                .join_response_event(server, room_id, raw.get(), &rules)
-                .await
-            {
-                state_events.push(p);
-            }
-        }
-        let create = state_events
-            .iter()
-            .find(|p| p.is_create())
-            .cloned()
-            .ok_or_else(|| Error::Protocol("send_join response has no m.room.create".into()))?;
-        if create.declared_room_version().as_ref() != Some(&version) {
-            return Err(Error::Protocol(
-                "room version mismatch in send_join response".into(),
-            ));
-        }
-        if create.room_id() != room_id {
-            return Err(Error::Protocol(
-                "send_join state is for another room".into(),
-            ));
-        }
-
         let checked = checking.elapsed();
         let (state_count, chain_count) = (state_events.len(), auth_chain.len());
         let _guard = services.lock_room(room_id).await;
@@ -267,7 +313,93 @@ impl Federation {
             total_ms = millis(started.elapsed()),
             "joined a room on another server"
         );
-        Ok(())
+        Ok(JoinAttempt::Joined)
+    }
+
+    /// Validate the state returned by a resident before writing anything to the room.
+    async fn check_join_response(
+        &self,
+        server: &ServerName,
+        room_id: &RoomId,
+        join: Pdu,
+        version: &RoomVersionId,
+        rules: &RoomVersionRules,
+        room_state: &create_join_event::v2::RoomState,
+    ) -> Result<(Pdu, Vec<Pdu>, Vec<Pdu>)> {
+        let config = &self.services.config;
+        let expected_joins = if config.allowed_servers.is_some() {
+            Some(
+                private_join_members(room_state, server, |s| config.allows_federation_with(s))
+                    .map_err(|why| Error::Rejected(why.into()))?,
+            )
+        } else {
+            None
+        };
+
+        // The resident server may have added its signature (restricted joins); prefer their copy.
+        let join = match &room_state.event {
+            Some(raw) => {
+                let obj = asaroton_core::canonical::from_str(raw.get())?;
+                let signed = self.parse_and_verify(server, obj, rules).await?;
+                if expected_joins.is_some()
+                    && (signed.event_id() != join.event_id()
+                        || signed.room_id() != room_id
+                        || signed.sender() != join.sender()
+                        || signed.state_key() != join.state_key()
+                        || !is_join(&signed))
+                {
+                    return Err(Error::Rejected(
+                        "resident returned a different join event".into(),
+                    ));
+                }
+                signed
+            }
+            None => join,
+        };
+
+        // Parse and verify everything we were given.
+        let mut auth_chain: Vec<Pdu> = Vec::new();
+        for raw in &room_state.auth_chain {
+            if let Some(p) = self
+                .join_response_event(server, room_id, raw.get(), rules)
+                .await
+            {
+                auth_chain.push(p);
+            }
+        }
+        let mut state_events: Vec<Pdu> = Vec::new();
+        for raw in &room_state.state {
+            if let Some(p) = self
+                .join_response_event(server, room_id, raw.get(), rules)
+                .await
+            {
+                state_events.push(p);
+            }
+        }
+        if let Some(count) = expected_joins
+            && state_events.iter().filter(|p| is_join(p)).count() != count
+        {
+            return Err(Error::Rejected(
+                "could not verify all joined members of a private room".into(),
+            ));
+        }
+        let create = state_events
+            .iter()
+            .find(|p| p.is_create())
+            .cloned()
+            .ok_or_else(|| Error::Protocol("send_join response has no m.room.create".into()))?;
+        if create.declared_room_version().as_ref() != Some(version) {
+            return Err(Error::Protocol(
+                "room version mismatch in send_join response".into(),
+            ));
+        }
+        if create.room_id() != room_id {
+            return Err(Error::Protocol(
+                "send_join state is for another room".into(),
+            ));
+        }
+
+        Ok((join, auth_chain, state_events))
     }
 
     /// One event of a `send_join` response, parsed and verified. An event that does not check
@@ -582,7 +714,13 @@ impl Federation {
             .chain(set_aside.into_iter().map(|e| (e, true)))
         {
             let p = &ev.pdu;
-            if p.is_state() || !p.rejected() || (aside && !ev.outlier) {
+            if p.is_state()
+                || !p.rejected()
+                || (aside && !ev.outlier)
+                || !services
+                    .config
+                    .allows_federation_with(p.sender().server_name())
+            {
                 kept += 1;
                 continue;
             }
@@ -656,6 +794,41 @@ impl Federation {
 
     // ------------------------------------------------------------------ outbound leave
 
+    /// Send the leave to one resident. Only an ordinary leave should change local state.
+    async fn send_remote_leave(
+        &self,
+        user_id: &UserId,
+        room_id: &RoomId,
+        server: &ServerName,
+    ) -> Result<Pdu> {
+        let services = &self.services;
+        let ml = prepare_leave_event::v1::Request::new(room_id.to_owned(), user_id.to_owned());
+        let ml_resp = self.client.send(server, ml).await?;
+        let version = ml_resp.room_version.unwrap_or(RoomVersionId::V1);
+        let rules = room_version::rules(&version)?;
+        let template: Value = serde_json::from_str(ml_resp.event.get())?;
+        let depth = template
+            .get("depth")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let leave = PduBuilder::new(user_id.to_owned(), TimelineEventType::RoomMember)
+            .room_id(room_id.to_owned())
+            .state_key(user_id.as_str())
+            .content(&json!({ "membership": "leave" }))?
+            .depth(UInt::try_from(depth).unwrap_or(UInt::MAX))
+            .prev_events(ids_from(template.get("prev_events")))
+            .auth_events(ids_from(template.get("auth_events")))
+            .build(&rules, &services.signing_key, &services.config.server_name)?;
+        let pdu_json = asaroton_core::canonical::to_json_value(leave.to_federation_json());
+        let sl = create_leave_event::v2::Request::new(
+            room_id.to_owned(),
+            leave.event_id().to_owned(),
+            serde_json::value::to_raw_value(&pdu_json)?,
+        );
+        self.client.send(server, sl).await?;
+        Ok(leave)
+    }
+
     /// Reject an invite (or leave) in a room where we have no other members: `make_leave` /
     /// `send_leave` through one of the given servers.
     pub async fn leave_remote_room(
@@ -667,37 +840,8 @@ impl Federation {
         let services = &self.services;
         let mut last_err = Error::Rejected("leave failed".into());
         for server in remote_via_servers(via, &services.config.server_name) {
-            let ml = prepare_leave_event::v1::Request::new(room_id.to_owned(), user_id.to_owned());
-            let ml_resp = match self.client.send(server, ml).await {
-                Ok(r) => r,
-                Err(e) => {
-                    last_err = e;
-                    continue;
-                }
-            };
-            let version = ml_resp.room_version.unwrap_or(RoomVersionId::V1);
-            let rules = room_version::rules(&version)?;
-            let template: Value = serde_json::from_str(ml_resp.event.get())?;
-            let depth = template
-                .get("depth")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
-            let leave = PduBuilder::new(user_id.to_owned(), TimelineEventType::RoomMember)
-                .room_id(room_id.to_owned())
-                .state_key(user_id.as_str())
-                .content(&json!({ "membership": "leave" }))?
-                .depth(UInt::try_from(depth).unwrap_or(UInt::MAX))
-                .prev_events(ids_from(template.get("prev_events")))
-                .auth_events(ids_from(template.get("auth_events")))
-                .build(&rules, &services.signing_key, &services.config.server_name)?;
-            let pdu_json = asaroton_core::canonical::to_json_value(leave.to_federation_json());
-            let sl = create_leave_event::v2::Request::new(
-                room_id.to_owned(),
-                leave.event_id().to_owned(),
-                serde_json::value::to_raw_value(&pdu_json)?,
-            );
-            match self.client.send(server, sl).await {
-                Ok(_) => {
+            match self.send_remote_leave(user_id, room_id, server).await {
+                Ok(leave) => {
                     // Record the leave locally as an outlier that updates membership.
                     let delta = leave.state_tuple().map(|(t, k)| CurrentStateDelta {
                         upsert: vec![((t, k.to_owned()), leave.event_id().to_owned())],
@@ -1036,6 +1180,7 @@ impl Federation {
                 "user is not on the requesting server".into(),
             ));
         }
+        services.check_federation_members(room_id).await?;
         let room = services.store.get_room(room_id).await?.ok_or_else(|| {
             Error::Rejected("This homeserver has no local record of the room.".into())
         })?;
@@ -1093,6 +1238,7 @@ impl Federation {
         omit_members: bool,
     ) -> Result<create_join_event::v2::RoomState> {
         let services = &self.services;
+        services.check_federation_members(room_id).await?;
         let room = services.store.get_room(room_id).await?.ok_or_else(|| {
             Error::Rejected("This homeserver has no local record of the room.".into())
         })?;
@@ -1695,6 +1841,74 @@ fn partial_join_state<'a>(
         })
         .collect();
     (kept, servers)
+}
+
+#[cfg(test)]
+mod private_join_tests {
+    use super::{create_join_event::v2::RoomState, private_join_members};
+    use serde_json::{json, value::to_raw_value};
+
+    fn member(id: &str, membership: &str) -> Box<serde_json::value::RawValue> {
+        to_raw_value(&json!({
+            "type": "m.room.member", "state_key": id, "content": { "membership": membership }
+        }))
+        .unwrap()
+    }
+
+    fn room() -> RoomState {
+        let mut room = RoomState::new();
+        room.state.push(member("@a:resident.test", "join"));
+        room
+    }
+
+    fn check(room: &RoomState) -> std::result::Result<usize, &'static str> {
+        private_join_members(room, ruma::server_name!("resident.test"), |s| {
+            matches!(s.as_str(), "resident.test" | "peer.test:443")
+        })
+    }
+
+    #[test]
+    fn only_current_joined_users_count() {
+        let mut room = room();
+        room.state.push(member("@b:peer.test:443", "join"));
+        room.state.push(member("@c:peer.test:443", "join"));
+        room.servers_in_room = Some(vec!["peer.test:443".into(), "resident.test".into()]);
+        room.auth_chain.push(member("@old:other.test", "join"));
+        for status in ["ban", "leave", "invite", "knock"] {
+            room.state
+                .push(member(&format!("@{status}:other.test"), status));
+        }
+        assert_eq!(check(&room), Ok(3));
+        room.servers_in_room = None;
+        assert_eq!(check(&room), Ok(3));
+        // Even a member we could not verify must prevent admission.
+        room.state.push(member("@d:peer.test", "join"));
+        assert!(check(&room).is_err());
+    }
+
+    #[test]
+    fn require_complete_unambiguous_membership() {
+        assert!(check(&RoomState::new()).is_err());
+        let mut omitted = room();
+        omitted.servers_in_room = Some(vec!["resident.test".into()]);
+        omitted.members_omitted = true;
+        assert!(check(&omitted).is_err());
+        let mut conflict = room();
+        conflict.servers_in_room = Some(vec!["resident.test".into(), "outside.test".into()]);
+        assert!(check(&conflict).is_err());
+        for event in [
+            member("invalid", "join"),
+            member("@a:resident.test", "leave"),
+            member("@d:outside.test", "unknown"),
+            to_raw_value(&json!({"type": "m.room.member", "state_key": "@d:outside.test"}))
+                .unwrap(),
+            to_raw_value(&json!({"content": {}})).unwrap(),
+        ] {
+            let mut room = room();
+            room.state.push(event);
+            assert!(check(&room).is_err());
+        }
+    }
 }
 
 #[cfg(test)]

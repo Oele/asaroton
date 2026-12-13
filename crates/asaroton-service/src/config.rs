@@ -26,6 +26,9 @@ pub struct Config {
     pub minimum_password_length: usize,
     pub allow_guests: bool,
     pub federation_disabled: bool,
+    /// Remote Matrix identities this server may federate with. None means unrestricted.
+    pub allowed_servers: Option<std::collections::BTreeSet<OwnedServerName>>,
+    pub federation_whitelist_endpoint_enabled: bool,
     pub trusted_key_servers: Vec<OwnedServerName>,
     pub rate_limits: RateLimits,
     /// Users made server admins at startup.
@@ -60,6 +63,19 @@ pub struct Config {
     pub rtc: Option<LivekitSettings>,
     /// Mail for email addresses on accounts, when configured.
     pub email: Option<EmailSettings>,
+}
+
+impl Config {
+    /// Compare Matrix identities, before DNS or delegation. The local name is implicit
+    /// for checking event signatures and room membership in a private federation.
+    pub fn allows_federation_with(&self, server: &ruma::ServerName) -> bool {
+        !self.federation_disabled
+            && (server == self.server_name
+                || self
+                    .allowed_servers
+                    .as_ref()
+                    .is_none_or(|names| names.contains(server)))
+    }
 }
 
 /// What the deprecated unauthenticated media endpoints serve: `/_matrix/media/{r0,v3}/download`

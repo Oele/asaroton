@@ -114,6 +114,14 @@ impl Federation {
             // The room or the event has been purged.
             return Ok(store.forget_awaiting_auth(&row.event_id).await?);
         };
+        // A restart may have taken the sender out of the private federation.
+        if !services
+            .config
+            .allows_federation_with(stored.pdu.sender().server_name())
+        {
+            self.wait_or_give_up(row).await?;
+            return Ok(());
+        }
         if !self.we_are_in_room(room_id).await? {
             // Left, perhaps to join again in a moment (which is how a room is repaired by
             // hand). The event keeps its place on the list until its week is over.
@@ -275,7 +283,14 @@ impl Federation {
         }
         // A rejected event in the timeline has had, or gets, its own turn in the pipeline,
         // and so does one that is still set aside.
-        if !ev.outlier || listed.contains(id) || depth >= MAX_CHAIN {
+        if !ev.outlier
+            || listed.contains(id)
+            || depth >= MAX_CHAIN
+            || !self
+                .services
+                .config
+                .allows_federation_with(ev.pdu.sender().server_name())
+        {
             return Ok(false);
         }
         for cited in ev.pdu.auth_events() {
