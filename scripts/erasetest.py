@@ -19,9 +19,9 @@ Then she deactivates with `erase: true`, and:
   not find them, and her sticky event is not in Carol's sticky section. The room's name, set by
   Alice and still the room's state, stays.
 - Alice's account data, push rules, filters, email addresses and profile are gone.
-- The mock server `mock`, whose first user joins afterwards, gets redacted copies over
-  `/event` and `/backfill`, and is not pushed Alice's sticky event (Bob's it is); `early` still
-  gets the original.
+- On `/event`, `/backfill` and `/get_missing_events`, the server `early` still sees both
+  sticky messages. The server `mock` joins after erasure and gets a redacted copy of
+  Alice's message even while it is sticky. Only Bob's sticky message is pushed to it.
 - Nothing is sent: no redaction events, here or to the mock servers.
 - Dave deactivates without `erase`: Carol, joining afterwards, sees his messages as they were.
 - Deactivation itself (tracker #107, #108): Alice and Dave leave their rooms, Dave's open
@@ -37,6 +37,50 @@ from fedlab import check, query, run_lab
 
 q = urllib.parse.quote
 SLIDING = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"
+
+
+def check_sticky_history(hs, room, early, late, alice, bob, alice_sticky, bob_sticky, bob_topic):
+    """Erasure takes precedence over the sticky exception to history visibility."""
+    base = "/_matrix/federation/v1"
+    # These messages are consecutive. Backfill includes Bob's message, while the
+    # missing-events walk starts just before the topic update that followed it.
+    backfill = f"{base}/backfill/{q(room)}?v={q(bob_sticky)}&limit=2"
+    missing = {"latest_events": [bob_topic], "earliest_events": [], "limit": 2, "min_depth": 0}
+    messages = [(alice_sticky, alice, "alice sticky secret"), (bob_sticky, bob, "bob sticky")]
+
+    def message(pdu):
+        return pdu.get("sender"), pdu.get("content")
+
+    def valid(pdu):
+        return (pdu.get("type") == "m.room.message"
+                and (not pdu.get("content") or pdu.get("msc4354_sticky") == {"duration_ms": 600000})
+                and "redacted_because" not in pdu.get("unsigned", {}))
+
+    # A v11 PDU omits event_id. Use the original hashes from the early server's
+    # single-event requests to identify copies across peers and in either order.
+    hashes = {}
+    for peer, joined in [(early, "before"), (late, "after")]:
+        expected = {}
+        for event_id, sender, body in messages:
+            st, r = peer.fed(hs.fed, "GET", f"{base}/event/{q(event_id)}")
+            assert st == 200 and len(r.get("pdus", [])) == 1, (joined, event_id, st, r)
+            pdu = r["pdus"][0]
+            digest = pdu["hashes"]["sha256"]
+            if peer is early:
+                hashes[event_id] = digest
+            content = {} if peer is late and sender == alice else {"msgtype": "m.text", "body": body}
+            expected[hashes[event_id]] = (sender, content)
+            check(valid(pdu) and digest == hashes[event_id] and message(pdu) == (sender, content),
+                  f"/event for {sender} on the server that joined {joined} erasure ({message(pdu)})")
+
+        for route, key, (st, r) in [
+            ("backfill", "pdus", peer.fed(hs.fed, "GET", backfill)),
+            ("get_missing_events", "events", peer.fed(hs.fed, "POST", f"{base}/get_missing_events/{q(room)}", missing)),
+        ]:
+            events = r.get(key, [])
+            got = {p["hashes"]["sha256"]: message(p) for p in events}
+            check(st == 200 and len(events) == len(got) == 2 and got == expected and all(valid(p) for p in events),
+                  f"/{route} returns both sticky messages to the server that joined {joined} erasure ({st}, {got})")
 
 
 def run(hs, peers):
@@ -306,6 +350,7 @@ def run(hs, peers):
     check(st == 200 and len(alices) >= 3 and all(g[2] == {} for g in alices),
           f"/backfill: her messages redacted ({st}, {[g[2] for g in alices]})")
     check(any(g[0] == bob and (g[2] or {}).get("body") == "bob sticky" for g in got), "Bob's as they are")
+    check_sticky_history(hs, room, early, mock, alice, bob, alice_sticky, bob_sticky, bob_topic)
     time.sleep(1.5)
     pushed = [p.get("content", {}).get("body") for req in mock.requests(marks[mock]) for p in req["body"].get("pdus", [])]
     check("alice sticky secret" not in pushed and "bob sticky" in pushed,
