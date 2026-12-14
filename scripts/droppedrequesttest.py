@@ -24,13 +24,17 @@ one line of events, and no word from the database about a transaction that was a
 longer in progress. Then it cuts requests off and tries them again at once with the same
 transaction ID: a message, a redaction, a to-device message and a delayed event each have to
 be there once. So does what another server sends in a transaction that arrives twice at the
-same time. And it reads writes that were acknowledged afterwards over another connection.
+same time. The lab records each insert and update of the stored federation answer so a
+second write cannot hide behind an unchanged result. Finally, it reads acknowledged writes
+over another connection.
 
 Needs what scripts/fedlab.py needs. Takes about a minute.
 
 Usage: scripts/droppedrequesttest.py [--keep]
 """
 import json, random, socket, struct, threading, time, urllib.parse, uuid
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 
 from fedlab import check, query, run_lab, wait_for
 
@@ -79,6 +83,55 @@ def settle():
         return busy == "0" and now == before
 
     return wait_for(quiet, 90, 0.5)
+
+
+def concurrent_retries(hs, peer, carol):
+    print(f"-- {TWICE} transactions from another server, each sent twice at the same time")
+    # To-device messages have their own deduplication. The response table also has a
+    # unique key, so count committed writes in the disposable lab database.
+    query("""
+        CREATE TABLE lab_response_writes (transaction_id text, operation text);
+        CREATE FUNCTION lab_record_response() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            INSERT INTO lab_response_writes VALUES (NEW.transaction_id, TG_OP);
+            RETURN NULL;
+        END;
+        $$;
+        CREATE TRIGGER lab_record_response AFTER INSERT OR UPDATE ON federation_received_transactions
+            FOR EACH ROW WHEN (NEW.transaction_id LIKE 'twice-%') EXECUTE FUNCTION lab_record_response();
+    """)
+
+    def send(start, txn, body):
+        start.wait()
+        return peer.fed(hs.fed, "PUT", f"/_matrix/federation/v1/send/{txn}", body)
+
+    transactions = [f"twice-{n}" for n in range(TWICE)]
+    wrong = []
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        for txn in transactions:
+            edu = {"edu_type": "m.direct_to_device", "content": {
+                "sender": f"@x:{peer.name}", "type": "m.test.twice", "message_id": txn,
+                "messages": {carol: {"*": {"marker": txn}}}}}
+            body = {"origin": peer.name, "origin_server_ts": int(time.time() * 1000), "pdus": [], "edus": [edu]}
+            start = threading.Barrier(2, timeout=10)
+            pair = [workers.submit(send, start, txn, body) for _ in range(2)]
+            answers = [task.result() for task in pair]
+            if answers != [(200, {"pdus": {}})] * 2:
+                wrong.append((txn, answers))
+    check(not wrong, f"both attempts return 200 and an empty PDU result ({len(wrong)} wrong: {wrong[:2]})")
+
+    writes = Counter((txn, op) for txn, op in query("SELECT transaction_id, operation FROM lab_response_writes"))
+    expected = Counter((txn, "INSERT") for txn in transactions)
+    check(writes == expected, f"one stored response per transaction (missing: {list((expected - writes).items())[:3]}, "
+                              f"extra: {list((writes - expected).items())[:3]})")
+    stored = query("SELECT origin, transaction_id, response FROM federation_received_transactions "
+                   "WHERE transaction_id LIKE 'twice-%'")
+    check(sorted(stored) == sorted([peer.name, txn, "{}"] for txn in transactions),
+          "the stored results match the sender, transaction IDs and both replies")
+    taken_in = dict(query("SELECT content->>'marker', count(*) FROM to_device_messages "
+                          "WHERE event_type = 'm.test.twice' GROUP BY 1"))
+    wrong = sorted(set(taken_in.items()) ^ {(txn, "1") for txn in transactions})
+    check(not wrong, f"each to-device message taken in once (differences: {wrong[:3]})")
 
 
 def run(hs, peers):
@@ -213,25 +266,7 @@ def run(hs, peers):
     once("each delayed event is scheduled once, under the ID the second attempt was answered with", 3,
          query("SELECT txn_id, delay_id FROM delayed_events"))
 
-    print(f"-- {TWICE} transactions from another server, each sent twice at the same time")
-    # A server that got no answer in time sends its transaction again, and the first may
-    # still be at work.
-    peer, statuses = peers["peer"], []
-
-    def transaction(txn):
-        edu = {"edu_type": "m.direct_to_device", "content": {"sender": f"@x:{peer.name}", "type": "m.test.twice", "message_id": txn, "messages": {carol: {"*": {"marker": txn}}}}}
-        st, _ = peer.fed(hs.fed, "PUT", f"/_matrix/federation/v1/send/{txn}", {"origin": peer.name, "origin_server_ts": int(time.time() * 1000), "pdus": [], "edus": [edu]})
-        statuses.append(st)
-
-    for n in range(TWICE):
-        both = [threading.Thread(target=transaction, args=(f"twice-{n}",)) for _ in range(2)]
-        for t in both:
-            t.start()
-        for t in both:
-            t.join()
-    taken_in = dict(query("SELECT content->>'marker', count(*) FROM to_device_messages WHERE event_type = 'm.test.twice' GROUP BY 1"))
-    wrong = [f"twice-{n}" for n in range(TWICE) if taken_in.get(f"twice-{n}") != "1"]
-    check(statuses == [200] * (2 * TWICE) and not wrong, f"each is answered both times and its to-device message taken in once ({len(wrong)} not: {[(w, taken_in.get(w)) for w in wrong[:3]]}, answers other than 200: {[s for s in statuses if s != 200][:3]})")
+    concurrent_retries(hs, peers["peer"], carol)
 
     print(f"-- {AFTERWARDS} writes that are answered, read back over another connection")
     for n in range(AFTERWARDS):

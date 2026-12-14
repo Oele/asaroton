@@ -311,7 +311,7 @@ starts a temporary server and exercises room creation.
 | `scripts/todevicekepttest.py` | To-device messages are kept only for devices that exist (local and from another server; `*` reaches each device), and go with a device that is signed out |
 | `scripts/crossroomtest.py` | An event cannot pull in another room's events by naming them: prev or auth events of another room are refused, and nothing of a private room comes back through state, state_ids, backfill or event_auth of another room, also from links stored before the fix |
 | `scripts/devicelisttest.py` | Device lists as other servers see them: cross-signing signatures, prev_id, one stream ID per device |
-| `scripts/droppedrequesttest.py` | Requests cut off halfway leave nothing half done: no open transaction, nothing twice on a second attempt, from a client or from another server |
+| `scripts/droppedrequesttest.py` | Interrupted writes leave no open transactions or duplicate deliveries. Concurrent retries of a federation transaction get identical replies, store the answer once and deliver the to-device message once. |
 | `scripts/refreshtest.py` | A refresh whose answer is lost does not end the session: the old refresh token is good until the new pair is used |
 | `scripts/stoptest.py` | A server that is told to stop answers who waits, finishes the writes and leaves no message to be sent twice |
 | `scripts/dehydratedtest.py` | Dehydrated devices (MSC3814): others see the device and send it keys, its owner reads them out page by page, replacing and deleting |
