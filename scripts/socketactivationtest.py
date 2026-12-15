@@ -16,7 +16,7 @@ Needs what scripts/fedlab.py needs. Takes about fifteen seconds.
 
 Usage: scripts/socketactivationtest.py [--keep]     (--keep leaves the work directory and database)
 """
-import socket, threading, time, urllib.request
+import fcntl, socket, threading, time, urllib.request
 
 from fedlab import check, run_lab
 
@@ -54,21 +54,24 @@ def run(hs, peers):
 
     # The client port's socket, held here as systemd holds it for asaroton.socket.
     hs.stop()
-    held = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    held.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    held.bind(("127.0.0.1", hs.client_port))
-    held.listen(128)
-    hs.client_socket = held
-    hs.start()
-    lines = hs.log_lines("listening (http)")
-    client = [line for line in lines if "name=client" in line]
-    federation = [line for line in lines if "name=federation" in line]
-    check(bool(client) and "socket from systemd" in client[-1], f"the client listener serves on the socket it was given ({client[-1:]})")
-    check(bool(federation) and "bound here" in federation[-1], f"the federation listener, given none, binds its port itself ({federation[-1:]})")
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as held:
+        held.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        held.bind(("127.0.0.1", hs.client_port))
+        held.listen(128)
+        hs.client_socket = held
+        hs.start()
+        lines = hs.log_lines("listening (http)")
+        client = [line for line in lines if "name=client" in line]
+        federation = [line for line in lines if "name=federation" in line]
+        check(bool(client) and "socket from systemd" in client[-1], f"the client listener serves on the socket it was given ({client[-1:]})")
+        check(bool(federation) and "bound here" in federation[-1], f"the federation listener, given none, binds its port itself ({federation[-1:]})")
 
-    got = during_restart(hs, 1.5)
-    check(got is not None and got[0] == 200 and got[1] >= 1.4, f"with it, a request during a restart waits and is answered by the next process ({got})")
-    held.close()
+        # A busy lab can hand the same listener to the next process on a two-digit fd.
+        fd = fcntl.fcntl(held, fcntl.F_DUPFD_CLOEXEC, 10)
+        with socket.socket(fileno=fd) as duplicate:
+            hs.client_socket = duplicate
+            got = during_restart(hs, 1.5)
+        check(got is not None and got[0] == 200 and got[1] >= 1.4, f"with fd {fd}, a request during a restart waits and is answered by the next process ({got})")
 
 
 if __name__ == "__main__":

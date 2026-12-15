@@ -358,7 +358,7 @@ rebind its TCP port. Programs outside the lab can still claim the TCP port indep
 | `scripts/ignoretest.py` | Events of an ignored user stay out of /messages, /context, /event, /relations, /threads, /search and pushes; state events stay |
 | `scripts/ssreceiptstest.py` | Sliding sync hands out read receipts for the rooms of a list, whichever of `lists` and `rooms` the extension names, and again after a lost answer |
 | `scripts/ssprevbatchtest.py` | Sliding sync gives a `prev_batch` with every timeline that has events, also in an answer that is not limited, and paging back from it gives what came before |
-| `scripts/socketactivationtest.py` | A listening socket held from outside (as systemd holds it) is taken over by address: a request during a restart waits and is answered; without it, it is refused |
+| `scripts/socketactivationtest.py` | A request during a restart waits for the next server when the lab holds the client socket open, even when its descriptor is 10 or higher. Without socket activation the connection is refused. |
 | `scripts/fdstoretest.py` | Under systemd (`--user`, transient unit): with the fd store settings no request is refused during a restart; without them some are; a stop closes the port |
 | `scripts/ssrestarttest.py` | Sliding sync connections and presence survive an orderly restart (a deploy): the old `pos` carries on, typing is reset, a status message stays; after a crash `M_UNKNOWN_POS` and no presence, as before |
 | `scripts/idlewaketest.py` | A waiting `/sync` or sliding sync is not woken by the device lists of people it shares no room with, and is woken at once by those of a room mate |

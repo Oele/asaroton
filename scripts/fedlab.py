@@ -440,14 +440,14 @@ filter = "info,asaroton=debug,ruma_state_res=warn"
             )
         # Where this start's lines begin: the log is appended to across restarts.
         offset = os.path.getsize(self.log) if os.path.exists(self.log) else 0
-        out = open(self.log, "ab")
-        command, keep = [binary or BINARY, "--config", config], ()
+        command = [binary or BINARY, "--config", config]
         if self.client_socket is not None:
-            fd = self.client_socket.fileno()
-            # The shell puts the socket at fd 3 and execs the server under its own PID.
-            command = ["sh", "-c", f'exec 3<&{fd}; LISTEN_FDS=1 LISTEN_PID=$$ exec "$0" "$@"', *command]
-            keep = (fd,)
-        self.proc = subprocess.Popen(command, stdout=out, stderr=subprocess.STDOUT, env={**os.environ, "NO_COLOR": "1"}, pass_fds=keep)
+            # Some shells only accept single-digit descriptors in redirections. Pass the
+            # listener on stdin, move it to fd 3 and exec the server under the shell's PID.
+            command = ["sh", "-c", 'exec 3<&0 0</dev/null; LISTEN_FDS=1 LISTEN_PID=$$ exec "$0" "$@"', *command]
+        with open(self.log, "ab") as out:
+            self.proc = subprocess.Popen(command, stdin=self.client_socket, stdout=out,
+                                         stderr=subprocess.STDOUT, env={**os.environ, "NO_COLOR": "1"})
         started = time.monotonic()
 
         def ours():
