@@ -111,6 +111,33 @@ impl LeftOut {
 /// What became of each PDU of a transaction, as the answer to it reports it.
 type PduResults = BTreeMap<OwnedEventId, std::result::Result<(), String>>;
 
+type RoomPdus = BTreeMap<OwnedRoomId, Vec<CanonicalJsonObject>>;
+
+/// Preserve the order of the events within each room.
+fn group_pdus(origin: &ServerName, pdus: Vec<Box<serde_json::value::RawValue>>) -> RoomPdus {
+    let mut by_room = RoomPdus::new();
+    let mut unparseable = 0usize;
+    for raw in pdus {
+        let Ok(obj) = asaroton_core::canonical::from_str(raw.get()) else {
+            unparseable += 1;
+            continue;
+        };
+        let Some(room_id) = obj
+            .get("room_id")
+            .and_then(|r| r.as_str())
+            .and_then(|r| OwnedRoomId::try_from(r).ok())
+        else {
+            unparseable += 1;
+            continue;
+        };
+        by_room.entry(room_id).or_default().push(obj);
+    }
+    if unparseable > 0 {
+        tracing::warn!(%origin, unparseable, "transaction contained unparseable PDUs");
+    }
+    by_room
+}
+
 /// A local error that met a transaction: where (an event ID, an EDU type) and what.
 #[derive(Debug)]
 struct LocalFailure {
@@ -168,6 +195,12 @@ impl Federation {
             return Ok(send_transaction_message::v1::Response::new(pdus));
         }
 
+        let by_room = group_pdus(origin, req.pdus);
+        // Wait before looking up room versions or applying any part of the transaction.
+        // On overload or timeout, leave it unanswered in the store even if the bounded
+        // retries for ordinary local errors would otherwise have run out.
+        self.joins_in_progress.wait(by_room.keys()).await?;
+
         let window = match self.config.local_failure_retry_secs {
             0 => failed_txns::WINDOW,
             secs => std::time::Duration::from_secs(u64::from(secs)),
@@ -177,7 +210,7 @@ impl Federation {
                 .may_fail(origin, &txn_id, window, std::time::Instant::now());
         let mut swallowed = None;
         let results = match self
-            .take_in_transaction(origin, &req, strict, &mut swallowed)
+            .take_in_transaction(origin, by_room, &req.edus, strict, &mut swallowed)
             .await
         {
             Ok(results) => results,
@@ -234,32 +267,12 @@ impl Federation {
     async fn take_in_transaction(
         &self,
         origin: &ServerName,
-        req: &send_transaction_message::v1::Request,
+        by_room: RoomPdus,
+        edus: &[ruma::serde::Raw<Edu>],
         strict: bool,
         swallowed: &mut Option<LocalFailure>,
     ) -> std::result::Result<PduResults, LocalFailure> {
         let mut results = PduResults::new();
-        // Group PDUs by room, keeping order, so each room is processed under its lock.
-        let mut by_room: BTreeMap<OwnedRoomId, Vec<CanonicalJsonObject>> = BTreeMap::new();
-        let mut unparseable = 0usize;
-        for raw in &req.pdus {
-            let Ok(obj) = asaroton_core::canonical::from_str(raw.get()) else {
-                unparseable += 1;
-                continue;
-            };
-            let Some(room_id) = obj
-                .get("room_id")
-                .and_then(|r| r.as_str())
-                .and_then(|r| OwnedRoomId::try_from(r).ok())
-            else {
-                unparseable += 1;
-                continue;
-            };
-            by_room.entry(room_id).or_default().push(obj);
-        }
-        if unparseable > 0 {
-            tracing::warn!(%origin, unparseable, "transaction contained unparseable PDUs");
-        }
         for (room_id, pdus) in by_room {
             // Failures are reported per event; older room versions carry no `event_id`
             // field, so the ID is computed from the event when the room is known.
@@ -325,7 +338,7 @@ impl Federation {
             }
         }
 
-        for edu in &req.edus {
+        for edu in edus {
             let json = edu.json().get();
             // A NUL character cannot be stored in the JSON columns EDUs end up in; such an
             // EDU is dropped here rather than failing in the database (tracker issue 67).

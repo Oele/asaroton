@@ -27,6 +27,7 @@ mod policy;
 pub mod push;
 pub mod receive;
 mod recheck;
+mod remote_joins;
 pub mod sender;
 mod state_res;
 pub mod url_preview;
@@ -98,8 +99,7 @@ pub struct Federation {
     /// The client for URLs that somebody else chose (previews, push gateways, media redirects).
     pub outbound: outbound::Outbound,
     pub config: FederationConfig,
-    /// Rooms whose join we are currently performing, to avoid duplicate remote joins.
-    joins_in_progress: dashmap::DashMap<ruma::OwnedRoomId, ()>,
+    joins_in_progress: remote_joins::RemoteJoins,
     sender: sender::SenderHandle,
     /// Recently seen events, so auth checks and state resolution can look events up
     /// synchronously. Bounded by periodic clearing.
@@ -171,7 +171,7 @@ impl Federation {
             discovery,
             outbound,
             config,
-            joins_in_progress: dashmap::DashMap::new(),
+            joins_in_progress: remote_joins::RemoteJoins::default(),
             sender,
             event_cache: dashmap::DashMap::new(),
             preview_cache: dashmap::DashMap::new(),

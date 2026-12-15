@@ -427,6 +427,12 @@ proxy; Asaroton answers them with an error when delegation is on. Clients discov
   means it never could be checked. Leaving and rejoining a room has Asaroton fetch the
   room's state afresh and looks at its set-aside and rejected messages again; that is the
   way to repair a room by hand.
+- A resident may send events while Asaroton is still joining its room. An incoming
+  transaction with events for that room waits for the join to finish before processing
+  any part of the transaction. Normal room and membership checks then apply, including
+  after a failed join. Up to 16 transactions can wait at once, each for up to 60 seconds
+  across all its rooms. At either limit Asaroton returns `503 M_UNKNOWN` and leaves
+  the transaction unrecorded so the sender can retry it.
 - Events for a room this server is not in are refused and counted; once an hour a line
   "refused events for rooms this server is not in" gives the total and the busiest room. They
   arrive as long as another server lists an account of this server as a member there. If

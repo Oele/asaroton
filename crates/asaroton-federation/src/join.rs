@@ -124,31 +124,7 @@ impl Federation {
         via: &[OwnedServerName],
         reason: Option<&str>,
     ) -> Result<()> {
-        let services = &self.services;
-        if self
-            .joins_in_progress
-            .insert(room_id.to_owned(), ())
-            .is_some()
-        {
-            return Err(Error::Rejected(
-                "a join to this room is already in progress".into(),
-            ));
-        }
-        let result = self
-            .join_remote_room_inner(user_id, room_id, via, reason)
-            .await;
-        self.joins_in_progress.remove(room_id);
-        let _ = services;
-        result
-    }
-
-    async fn join_remote_room_inner(
-        &self,
-        user_id: &UserId,
-        room_id: &RoomId,
-        via: &[OwnedServerName],
-        reason: Option<&str>,
-    ) -> Result<()> {
+        let _joining = self.joins_in_progress.begin(room_id)?;
         let services = &self.services;
         let _admission = services.lock_room_admission(room_id).await;
         services.check_room_admission(room_id).await?;
