@@ -47,8 +47,9 @@ def run(hs, peers):
     refused = deliver(stranger, event, txn, timestamp)
     st, r = refused
     verdict = r.get("pdus", {}).get(event_id)
-    check(st == 200 and r.get("pdus") == {event_id: verdict} and isinstance(verdict, dict)
-          and "not in the room" in verdict.get("error", ""),
+    error = verdict.get("error") if isinstance(verdict, dict) else None
+    check(st == 200 and r.get("pdus") == {event_id: verdict}
+          and isinstance(error, str) and "not in the room" in error,
           f"a join passed on by a server outside the room is refused ({st} {verdict})")
     check(dave not in members(), "and the user is not a member")
 
@@ -65,9 +66,12 @@ def run(hs, peers):
                      f"WHERE transaction_id = '{txn}' ORDER BY origin")
 
     before = stored()
-    expected = sorted([(stranger.name, {event_id: verdict}), (other.name, {event_id: {}})])
-    check([(origin, json.loads(response)) for origin, _, response in before] == expected,
-          "the receiver stored each server's own answer")
+    # The store serializes Rust Result values. Ruma converts them to Matrix JSON for HTTP.
+    expected = sorted([(stranger.name, {event_id: {"Err": error}}), (other.name, {event_id: {"Ok": None}})])
+    answers = [(origin, json.loads(response)) for origin, _, response in before]
+    check(answers == expected, "the receiver stored each server's own answer")
+    if answers != expected:
+        print(f"stored {answers}, expected {expected}")
 
     hs.stop()
     hs.start()
