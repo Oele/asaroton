@@ -17,6 +17,17 @@ async fn database() -> (tempfile::TempDir, String, SqliteStore) {
     (dir, url, store)
 }
 
+fn account(user: &UserId) -> NewUser {
+    NewUser {
+        user_id: user.to_owned(),
+        password_hash: None,
+        display_name: None,
+        is_admin: false,
+        is_guest: false,
+        appservice_id: None,
+    }
+}
+
 fn pusher(owner: &UserId, key: &str, token: Option<&str>) -> Pusher {
     Pusher {
         enabled: true,
@@ -43,15 +54,7 @@ async fn device_deletion_removes_device_keys_and_dehydration_but_preserves_cross
     let a = device_id!("A");
     let b = device_id!("B");
     let e2ee: &dyn E2eeStore = &db;
-    db.create_user(NewUser {
-        user_id: alice.to_owned(),
-        password_hash: None,
-        display_name: None,
-        is_admin: false,
-        is_guest: false,
-        appservice_id: None,
-    })
-    .await?;
+    db.create_user(account(alice)).await?;
     let encrypted = json!({"algorithm":"org.matrix.msc3814.v1.olm","device":"encrypted-data"});
     assert!(
         e2ee.set_dehydrated_device(alice, a, &encrypted)
@@ -153,15 +156,7 @@ async fn replacing_a_dehydrated_device_commits_the_inbox_and_keys_together() -> 
     let phone = device_id!("PHONE");
     let a = device_id!("A");
     let b = device_id!("B");
-    db.create_user(NewUser {
-        user_id: alice.to_owned(),
-        password_hash: None,
-        display_name: None,
-        is_admin: false,
-        is_guest: false,
-        appservice_id: None,
-    })
-    .await?;
+    db.create_user(account(alice)).await?;
     db.create_device(alice, phone, Some("Phone")).await?;
     let algorithm = "signed_curve25519";
     let key = |id: &str| OneTimeKeyRow {
@@ -294,6 +289,8 @@ async fn sync_reads_the_committed_key_changes_inbox_and_account_data_position() 
     let alice = user_id!("@alice:example.org");
     let sender = user_id!("@bob:example.net");
     let phone = device_id!("PHONE");
+    db.create_user(account(alice)).await?;
+    db.create_device(alice, phone, None).await?;
     let begin = db.stream_positions().await?;
     let change = e2ee.add_device_list_change(alice, Some(phone)).await?;
     let msg = json!({"ciphertext":{"key":{"type":0,"body":"example"}}});

@@ -1143,6 +1143,8 @@ pub trait E2eeStore: Send + Sync {
     /// Every device that carries a signature by its owner (cross-signing), on any server.
     async fn owner_signed_devices(&self) -> Result<Vec<(OwnedUserId, OwnedDeviceId)>>;
 
+    /// Check the device again at write time. Return the new stream position or zero
+    /// if the device has disappeared since the service selected the recipients.
     async fn add_to_device_message(
         &self,
         user_id: &UserId,
@@ -1151,11 +1153,11 @@ pub trait E2eeStore: Send + Sync {
         event_type: &str,
         content: &serde_json::Value,
     ) -> Result<i64>;
-    /// Takes in the messages of an `m.direct_to_device` EDU that `origin` sent, each as
-    /// `(recipient, device, content)`: all of them or, on an error, none. A `message_id` that
-    /// `origin` used before (and that is not pruned yet) is not taken in again: then nothing
-    /// is written and the answer is `None`. Otherwise it is the position of the newest
-    /// message written.
+    /// Store the `(recipient, device, content)` messages of an `m.direct_to_device` EDU
+    /// for devices that still exist. Commit these messages and the origin's message ID
+    /// together. Return the newest position, or `Some(0)` if no recipients remain.
+    /// A duplicate ID from this origin returns `None` without writing anything until
+    /// the ID is pruned.
     async fn add_remote_to_device_messages(
         &self,
         origin: &ServerName,

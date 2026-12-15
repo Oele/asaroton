@@ -472,9 +472,13 @@ impl E2eeStore for PostgresStore {
         let position = self
             .write_to_stream(Stream::ToDevice, move |conn| {
                 Box::pin(async move {
-                    let row = sqlx::query(
+                    // Pin the recipient until the insert commits. A concurrent deletion
+                    // either removes the device first or clears the message afterwards.
+                    let position = sqlx::query_scalar(
                         "INSERT INTO to_device_messages (stream_id, user_id, device_id, sender, event_type, content, created_ts)
-                         VALUES (nextval('to_device_seq'), $1, $2, $3, $4, $5, $6) RETURNING stream_id",
+                         SELECT nextval('to_device_seq'), user_id, device_id, $3, $4, $5, $6
+                         FROM devices WHERE user_id = $1 AND device_id = $2
+                         FOR KEY SHARE RETURNING stream_id",
                     )
                     .bind(user)
                     .bind(device)
@@ -482,9 +486,9 @@ impl E2eeStore for PostgresStore {
                     .bind(event_type)
                     .bind(content)
                     .bind(now_ts())
-                    .fetch_one(conn)
+                    .fetch_optional(conn)
                     .await?;
-                    Ok(Some(row.get::<i64, _>(0)))
+                    Ok(position)
                 })
             })
             .await?;
@@ -534,11 +538,15 @@ impl E2eeStore for PostgresStore {
                     tx.rollback().await?;
                     return Ok(None);
                 }
+                // Lock only the surviving devices, preserving the original order even
+                // when several messages in the batch go to the same device.
                 let newest: Option<i64> = sqlx::query_scalar(
                     "WITH written AS (
                          INSERT INTO to_device_messages (stream_id, user_id, device_id, sender, event_type, content, created_ts)
                          SELECT nextval('to_device_seq'), u, d, $3, $4, c, $5
-                         FROM UNNEST($1::text[], $2::text[], $6::jsonb[]) AS m(u, d, c)
+                         FROM UNNEST($1::text[], $2::text[], $6::jsonb[]) WITH ORDINALITY AS m(u, d, c, ord)
+                         JOIN devices AS target ON target.user_id = u AND target.device_id = d
+                         ORDER BY ord FOR KEY SHARE OF target
                          RETURNING stream_id)
                      SELECT MAX(stream_id) FROM written",
                 )

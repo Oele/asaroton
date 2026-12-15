@@ -113,10 +113,26 @@ impl SqliteStore {
     ) -> Result<i64> {
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let at = streams::advance(&mut tx, SyncStream::ToDevice).await?;
-        sqlx::query("INSERT INTO to_device_messages (stream_id, user_id, device_id, sender, event_type, content, created_ts)
-                     VALUES (?, ?, ?, ?, ?, ?, ?)")
-            .bind(at).bind(user.as_str()).bind(device.as_str()).bind(sender.as_str()).bind(event_type)
-            .bind(Json(content)).bind(now_ts()).execute(&mut *tx).await?;
+        // BEGIN IMMEDIATE excludes deletion until this transaction finishes.
+        let written = sqlx::query(
+            "INSERT INTO to_device_messages (stream_id, user_id, device_id, sender, event_type, content, created_ts)
+             SELECT ?, user_id, device_id, ?, ?, ?, ?
+             FROM devices WHERE user_id = ? AND device_id = ?",
+        )
+        .bind(at)
+        .bind(sender.as_str())
+        .bind(event_type)
+        .bind(Json(content))
+        .bind(now_ts())
+        .bind(user.as_str())
+        .bind(device.as_str())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if written == 0 {
+            tx.rollback().await?;
+            return Ok(0);
+        }
         tx.commit().await?;
         Ok(at)
     }
@@ -131,7 +147,6 @@ impl SqliteStore {
         event_type: &str,
         messages: Vec<(OwnedUserId, OwnedDeviceId, Value)>,
     ) -> Result<Option<i64>> {
-        let count = i64::try_from(messages.len()).map_err(|e| Error::Corrupt(e.to_string()))?;
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let now = now_ts();
         let claimed = sqlx::query(
@@ -148,23 +163,34 @@ impl SqliteStore {
             tx.rollback().await?;
             return Ok(None);
         }
-        let mut newest = 0;
-        if count > 0 {
-            newest = sqlx::query_scalar(
+        // Number only the surviving recipients in input order. The writer owns the
+        // stream counter for this transaction. Keep scalar content as JSON with ->.
+        let written = sqlx::query(
+            "INSERT INTO to_device_messages (stream_id, user_id, device_id, sender, event_type, content, created_ts)
+             SELECT (SELECT position FROM sync_stream_positions WHERE name = 'to_device')
+                        + ROW_NUMBER() OVER (ORDER BY m.key),
+                    d.user_id, d.device_id, ?, ?, m.value -> '$[2]', ?
+             FROM json_each(?) AS m
+             JOIN devices AS d ON d.user_id = m.value ->> '$[0]' AND d.device_id = m.value ->> '$[1]'",
+        )
+        .bind(sender.as_str())
+        .bind(event_type)
+        .bind(now)
+        .bind(Json(messages))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        let newest = if written == 0 {
+            0
+        } else {
+            sqlx::query_scalar(
                 "UPDATE sync_stream_positions SET position = position + ?
                 WHERE name = 'to_device' RETURNING position",
             )
-            .bind(count)
+            .bind(i64::try_from(written).map_err(|e| Error::Corrupt(e.to_string()))?)
             .fetch_one(&mut *tx)
-            .await?;
-            // json_each.key is the zero-based array index. The -> operator keeps the
-            // message content as JSON even for a scalar (->> would coerce it to SQL).
-            sqlx::query("INSERT INTO to_device_messages (stream_id, user_id, device_id, sender, event_type, content, created_ts)
-                SELECT ? + m.key, m.value ->> '$[0]', m.value ->> '$[1]', ?, ?, m.value -> '$[2]', ?
-                FROM json_each(?) AS m")
-                .bind(newest - count + 1).bind(sender.as_str()).bind(event_type).bind(now)
-                .bind(Json(messages)).execute(&mut *tx).await?;
-        }
+            .await?
+        };
         tx.commit().await?;
         Ok(Some(newest))
     }

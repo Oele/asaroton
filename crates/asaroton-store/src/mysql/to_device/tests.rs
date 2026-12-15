@@ -322,8 +322,61 @@ async fn batch_across_chunks(store: &MySqlStore, peer: &MySqlStore) {
         .unwrap();
 }
 
+async fn deleted_after_lookup(store: &MySqlStore, peer: &MySqlStore) {
+    let gone = device_id!("removed-after-lookup");
+    let live = device_id!("temp");
+    store.create_device(bob(), gone, None).await.unwrap();
+
+    // Both sends have resolved their recipients before the other connection deletes one.
+    let devices = store.list_devices(bob()).await.unwrap();
+    for target in [gone, live] {
+        assert!(
+            devices
+                .iter()
+                .any(|d| d.device_id.as_str() == target.as_str())
+        );
+    }
+    let rows = vec![
+        recipient(bob(), gone, json!("removed")),
+        recipient(bob(), live, json!("remote")),
+    ];
+    peer.delete_device(bob(), gone).await.unwrap();
+
+    for (target, position) in [(gone, 0), (live, BATCH_END + 1)] {
+        assert_eq!(
+            store
+                .add_to_device_message(bob(), target, alice(), "local", &json!("local"))
+                .await
+                .unwrap(),
+            position
+        );
+    }
+    let origin = server_name!("remote.test");
+    let id = "deleted-after-lookup";
+    assert_eq!(
+        remote(store, origin, id, rows.clone()).await.unwrap(),
+        Some(BATCH_END + 2)
+    );
+    peer.create_device(bob(), gone, None).await.unwrap();
+    assert_eq!(remote(peer, origin, id, rows).await.unwrap(), None);
+    assert_eq!(page(peer, bob(), gone, 0, i64::MAX, 10).await, []);
+    let received = page(peer, bob(), live, 0, i64::MAX, 10).await;
+    assert_eq!(received.len(), 2);
+    assert_eq!(received[0].content, json!("local"));
+    assert_eq!(received[1].content, json!("remote"));
+    // After acknowledging the sibling, even a row hidden by the device join
+    // would cause the raw inbox maximum checked on reopen to change.
+    store
+        .delete_to_device_messages_up_to(bob(), live, BATCH_END + 2)
+        .await
+        .unwrap();
+}
+
 async fn verify(store: &MySqlStore) {
-    assert_eq!(store.stream_positions().await.unwrap().to_device, BATCH_END);
+    assert_eq!(
+        store.stream_positions().await.unwrap().to_device,
+        BATCH_END + 2
+    );
     assert_eq!(store.max_to_device_stream_id().await.unwrap(), 45);
     for (user, dev, stream_id, content) in [
         (alice(), device("A"), 45, json!("new incarnation")),
@@ -361,6 +414,7 @@ async fn verify(store: &MySqlStore) {
         ("remote.test".to_owned(), id),
         ("remote.test".to_owned(), "retry".to_owned()),
         ("remote.test".to_owned(), "chunked".to_owned()),
+        ("remote.test".to_owned(), "deleted-after-lookup".to_owned()),
     ];
     expected.sort();
     known.sort();
@@ -389,6 +443,7 @@ async fn to_device_delivery_survives_reopen() {
             deliver_and_retry(&store, &peer).await;
             acknowledge(&store).await;
             batch_across_chunks(&store, &peer).await;
+            deleted_after_lookup(&store, &peer).await;
             peer.close().await;
             store.close().await;
             MySqlStore::connect(&url, 1).await.unwrap()

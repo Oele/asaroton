@@ -2906,6 +2906,116 @@ async fn queued_presence_and_typing_edus_are_replaced(pool: PgPool) {
     );
 }
 
+/// The service expands a wildcard before delivery. A device can disappear between the two.
+#[sqlx::test(migrations = "./migrations")]
+async fn to_device_delivery_skips_a_removed_target_and_keeps_its_sibling(pool: PgPool) {
+    use asaroton_store::E2eeStore;
+
+    let store = PostgresStore::from_pool(pool.clone());
+    let alice = user_id!("@alice:local.test");
+    let sender = user_id!("@bob:remote.example");
+    let (gone, kept) = (device_id!("A"), device_id!("B"));
+    store.create_user(account(alice)).await.unwrap();
+    for device in [gone, kept] {
+        store.create_device(alice, device, None).await.unwrap();
+    }
+    let targets = store.list_devices(alice).await.unwrap();
+    assert_eq!(targets.len(), 2);
+    store.delete_device(alice, gone).await.unwrap();
+
+    let content = json!({"source": "local"});
+    let local = |device| store.add_to_device_message(alice, device, alice, "m.test", &content);
+    let skipped = local(gone).await.unwrap();
+    let delivered = local(kept).await.unwrap();
+    let remote = || {
+        let rows = targets
+            .iter()
+            .map(|d| {
+                (
+                    alice.to_owned(),
+                    d.device_id.clone(),
+                    json!({"device": d.device_id}),
+                )
+            })
+            .collect();
+        store.add_remote_to_device_messages(sender.server_name(), "mixed", sender, "m.test", rows)
+    };
+    let newest = remote().await.unwrap().unwrap();
+
+    // Inspect the table before re-creating the device. A reader filtering by live devices
+    // could hide rows that will never be acknowledged.
+    let rows: Vec<(String, i64, serde_json::Value)> = sqlx::query_as(
+        "SELECT device_id, stream_id, content FROM to_device_messages ORDER BY stream_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        [
+            ("B".to_owned(), delivered, content),
+            ("B".to_owned(), newest, json!({"device": "B"}))
+        ]
+    );
+    assert_eq!(skipped, 0);
+    assert!(delivered > 0 && newest > delivered);
+
+    store.create_device(alice, gone, None).await.unwrap();
+    assert_eq!(remote().await.unwrap(), None);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM to_device_messages")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        2
+    );
+}
+
+/// A plain existence check can still see the deleted device until the deletion commits.
+#[sqlx::test(migrations = "./migrations")]
+async fn to_device_writes_wait_for_an_uncommitted_removal(pool: PgPool) {
+    use asaroton_store::E2eeStore;
+
+    let store = PostgresStore::from_pool(pool.clone());
+    let alice = user_id!("@alice:local.test");
+    let sender = user_id!("@bob:remote.example");
+    let device = device_id!("A");
+    store.create_user(account(alice)).await.unwrap();
+    store.create_device(alice, device, None).await.unwrap();
+    let mut deletion = pool.begin().await.unwrap();
+    sqlx::query("DELETE FROM devices WHERE user_id = $1 AND device_id = $2")
+        .bind(alice.as_str())
+        .bind(device.as_str())
+        .execute(&mut *deletion)
+        .await
+        .unwrap();
+
+    let content = json!({"n": 1});
+    let mut local = store.add_to_device_message(alice, device, alice, "m.test", &content);
+    let remote = || {
+        let rows = vec![(alice.to_owned(), device.to_owned(), content.clone())];
+        store.add_remote_to_device_messages(sender.server_name(), "gone", sender, "m.test", rows)
+    };
+    let mut incoming = remote();
+    tokio::select! {
+        result = &mut local => panic!("local delivery finished before deletion: {result:?}"),
+        result = &mut incoming => panic!("remote delivery finished before deletion: {result:?}"),
+        () = until(&pool, LOCK_WAITERS, 2) => {}
+    }
+    deletion.commit().await.unwrap();
+    assert_eq!(local.await.unwrap(), 0);
+    assert_eq!(incoming.await.unwrap(), Some(0));
+    store.create_device(alice, device, None).await.unwrap();
+    assert_eq!(remote().await.unwrap(), None);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM to_device_messages")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
 /// A to-device message from another server is taken in once per message ID (a transaction that
 /// failed comes again, tracker issue 114), and all of it or none of it.
 #[sqlx::test(migrations = "./migrations")]
@@ -2917,6 +3027,10 @@ async fn remote_to_device_messages_are_taken_in_once(pool: PgPool) {
     let sender = user_id!("@bob:remote.example");
     let alice = user_id!("@alice:local.test").to_owned();
     let (a, b) = (device_id!("A").to_owned(), device_id!("B").to_owned());
+    store.create_user(account(&alice)).await.unwrap();
+    for device in [&a, &b] {
+        store.create_device(&alice, device, None).await.unwrap();
+    }
     let message = |n: u32| {
         vec![
             (alice.clone(), a.clone(), json!({"n": n})),

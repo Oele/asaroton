@@ -3,10 +3,10 @@
 #![allow(clippy::unwrap_used)]
 
 use asaroton_store::{
-    ToDeviceMessage,
+    NewUser, Result, ToDeviceMessage,
     sqlite::{MIGRATOR, SqliteStore},
 };
-use ruma::{device_id, server_name, user_id};
+use ruma::{DeviceId, OwnedDeviceId, UserId, device_id, server_name, user_id};
 use serde_json::{Value, json};
 use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 use tempfile::{TempDir, tempdir};
@@ -16,6 +16,107 @@ async fn open() -> (TempDir, String, SqliteStore) {
     let url = format!("sqlite://{}", dir.path().join("store.db").display());
     let store = SqliteStore::connect(&url).await.unwrap();
     (dir, url, store)
+}
+
+async fn seed_devices(db: &SqliteStore, user: &UserId, devices: &[&DeviceId]) -> Result<()> {
+    db.create_user(NewUser {
+        user_id: user.to_owned(),
+        password_hash: None,
+        display_name: None,
+        is_admin: false,
+        is_guest: false,
+        appservice_id: None,
+    })
+    .await?;
+    for device in devices {
+        db.create_device(user, device, None).await?;
+    }
+    Ok(())
+}
+
+// Model the service resolving a wildcard before a concurrent deletion commits.
+async fn delete_after_selection(
+    db: &SqliteStore,
+    user: &UserId,
+) -> Result<(OwnedDeviceId, OwnedDeviceId)> {
+    seed_devices(db, user, &[device_id!("A"), device_id!("B")]).await?;
+    let selected = db.list_devices(user).await?;
+    assert_eq!(selected.len(), 2);
+    let removed = &selected[0].device_id;
+    let kept = &selected[1].device_id;
+    // The device ID still exists on another account.
+    seed_devices(db, user_id!("@bob:local.test"), &[removed]).await?;
+    db.delete_device(user, removed).await?;
+    Ok((removed.clone(), kept.clone()))
+}
+
+async fn stored_devices(url: &str) -> Result<Vec<String>> {
+    let mut conn = SqliteConnection::connect(url).await?;
+    Ok(
+        sqlx::query_scalar("SELECT device_id FROM to_device_messages ORDER BY stream_id")
+            .fetch_all(&mut conn)
+            .await?,
+    )
+}
+
+#[tokio::test]
+async fn local_to_device_skips_a_device_removed_after_selection() -> Result<()> {
+    let (_dir, url, db) = open().await;
+    let alice = user_id!("@alice:local.test");
+    let (removed, kept) = delete_after_selection(&db, alice).await?;
+    let skipped = db
+        .add_to_device_message(alice, &removed, alice, "m.test", &json!("stale"))
+        .await?;
+    let sent = db
+        .add_to_device_message(alice, &kept, alice, "m.test", &json!("live"))
+        .await?;
+    assert_eq!(stored_devices(&url).await?, [kept.as_str()]);
+    assert_eq!((skipped, sent), (0, 1));
+    assert_eq!(
+        db.to_device_messages(alice, &kept, 0, sent, 1).await?[0].content,
+        json!("live")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn remote_to_device_skips_removed_targets_and_claims_even_an_undeliverable_edu() -> Result<()>
+{
+    let (_dir, url, db) = open().await;
+    let alice = user_id!("@alice:local.test");
+    let (removed, kept) = delete_after_selection(&db, alice).await?;
+    let origin = server_name!("remote.example");
+    let sender = user_id!("@sender:remote.example");
+    let stale = (alice.to_owned(), removed.clone(), json!("stale"));
+    let live = (alice.to_owned(), kept.clone(), json!("live"));
+    let mixed = || {
+        db.add_remote_to_device_messages(
+            origin,
+            "mixed",
+            sender,
+            "m.test",
+            vec![stale.clone(), live.clone()],
+        )
+    };
+    let gone =
+        || db.add_remote_to_device_messages(origin, "gone", sender, "m.test", vec![stale.clone()]);
+
+    let mixed_result = mixed().await?;
+    let gone_result = gone().await?;
+    assert_eq!(stored_devices(&url).await?, [kept.as_str()]);
+    assert_eq!(mixed_result, Some(1));
+    assert_eq!(gone_result, Some(0));
+    assert_eq!(
+        db.to_device_messages(alice, &kept, 0, 1, 1).await?[0].content,
+        json!("live")
+    );
+
+    db.create_device(alice, &removed, None).await?;
+    assert_eq!(mixed().await?, None);
+    assert_eq!(gone().await?, None);
+    assert_eq!(stored_devices(&url).await?, [kept.as_str()]);
+    assert_eq!(db.stream_positions().await?.to_device, 1);
+    Ok(())
 }
 
 #[tokio::test]
@@ -169,6 +270,7 @@ async fn duplicate_edus_are_atomic_per_origin_even_on_separate_connections() {
     let alice = user_id!("@alice:local.test");
     let da = device_id!("A");
     let dz = device_id!("Z");
+    seed_devices(&a, alice, &[da, dz]).await.unwrap();
     let contents = [
         json!({"emoji": "☀", "nested":[true, null]}),
         json!("string"),
@@ -358,6 +460,7 @@ async fn distinct_edus_commit_complete_contiguous_batches() {
     let second = SqliteStore::connect(&url).await.unwrap();
     let user = user_id!("@recipient:local.test");
     let device = device_id!("A");
+    seed_devices(&first, user, &[device]).await.unwrap();
     let origin = server_name!("remote.example");
     let sender = user_id!("@sender:remote.example");
     let targets = || {

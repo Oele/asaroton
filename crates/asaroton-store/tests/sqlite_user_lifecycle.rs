@@ -167,13 +167,16 @@ async fn deactivation_revokes_all_addresses_sessions_and_messages_or_rolls_back(
         })
         .await
         .unwrap();
-        db.add_to_device_message(user, device_id!("OLD"), bob, "example", &json!({}))
+        db.add_to_device_message(user, device, bob, "example", &json!({}))
             .await
             .unwrap();
     }
     let mut conn = SqliteConnection::connect(&url).await.unwrap();
+    // Simulate legacy rows without a device so the account cleanup must remove
+    // them even though the device deletion trigger cannot match them.
     sqlx::raw_sql(
-        "INSERT INTO user_threepids VALUES ('@alice:x','email','alice@test',1,1);
+        "UPDATE to_device_messages SET device_id = 'OLD';
+        INSERT INTO user_threepids VALUES ('@alice:x','email','alice@test',1,1);
         INSERT INTO external_oidc_identities (issuer, subject, user_id)
         VALUES ('https://idp.example','alice-subject','@alice:x');
         CREATE TRIGGER stop_delete BEFORE DELETE ON to_device_messages
