@@ -579,43 +579,59 @@ impl Services {
     pub async fn send_to_device(
         &self,
         sender: &UserId,
+        device_id: Option<&DeviceId>,
+        txn_key: &str,
         event_type: &str,
         messages: &BTreeMap<OwnedUserId, BTreeMap<String, Value>>,
     ) -> Result<()> {
-        // The API records the transaction even when the recipient gets nothing.
-        if self.store.is_shadow_banned(sender).await? {
-            return Ok(());
-        }
+        let mut rows = Vec::new();
+        let mut recipients = Vec::new();
         // Remote recipients get one m.direct_to_device EDU per server.
         let mut by_server: BTreeMap<OwnedServerName, serde_json::Map<String, Value>> =
             BTreeMap::new();
-        for (user, per_device) in messages {
-            if !self.is_local(user) {
-                let entry = by_server.entry(user.server_name().to_owned()).or_default();
-                let devices: serde_json::Map<String, Value> = per_device
-                    .iter()
-                    .map(|(d, c)| (d.clone(), c.clone()))
-                    .collect();
-                entry.insert(user.to_string(), Value::Object(devices));
-                continue;
-            }
-            // The newest of this user's messages: the wake-up waits for that one.
-            let mut newest = 0;
-            for (d, content) in self.to_device_targets(user, per_device).await? {
-                let at = self
-                    .store
-                    .add_to_device_message(user, &d, sender, event_type, content)
-                    .await?;
-                newest = newest.max(at);
-            }
-            self.wake_when_reportable(
-                asaroton_store::SyncStream::ToDevice,
-                newest,
-                vec![Notification::User {
+        // A suppressed send still consumes the transaction ID as an empty batch.
+        if !self.store.is_shadow_banned(sender).await? {
+            for (user, per_device) in messages {
+                if !self.is_local(user) {
+                    let entry = by_server.entry(user.server_name().to_owned()).or_default();
+                    let devices: serde_json::Map<String, Value> = per_device
+                        .iter()
+                        .map(|(d, c)| (d.clone(), c.clone()))
+                        .collect();
+                    entry.insert(user.to_string(), Value::Object(devices));
+                    continue;
+                }
+                for (d, content) in self.to_device_targets(user, per_device).await? {
+                    rows.push((user.clone(), d, content.clone()));
+                }
+                recipients.push(Notification::User {
                     user_id: user.clone(),
-                }],
-            );
+                });
+            }
         }
+        let local_only = by_server.is_empty();
+        if local_only || !rows.is_empty() {
+            let Some(newest) = self
+                .store
+                .add_client_to_device_messages(
+                    sender,
+                    device_id,
+                    local_only.then_some(txn_key),
+                    event_type,
+                    rows,
+                )
+                .await?
+            else {
+                return Ok(());
+            };
+            if newest > 0 {
+                self.wake_when_reportable(asaroton_store::SyncStream::ToDevice, newest, recipients);
+            }
+        }
+        if local_only {
+            return Ok(());
+        }
+        // Leave the ID available until all remote sends have been scheduled.
         for (server, msgs) in by_server {
             self.send_edu_to(
                 vec![server],
@@ -629,6 +645,10 @@ impl Services {
                 }),
             );
         }
+        let marker: ruma::OwnedEventId = "$to_device".try_into().unwrap_or_else(|_| unreachable!());
+        self.store
+            .set_txn_event(sender, device_id, txn_key, &marker, None)
+            .await?;
         Ok(())
     }
 

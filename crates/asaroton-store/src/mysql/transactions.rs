@@ -85,6 +85,48 @@ impl<'a> Scope<'a> {
     }
 }
 
+/// A client retry must skip delivery even when the existing marker has the same value.
+pub(super) async fn claim_to_device(
+    conn: &mut MySqlConnection,
+    sender: &UserId,
+    device: Option<&DeviceId>,
+    txn_key: &str,
+) -> Result<bool> {
+    let scope = Scope::new(sender, device);
+    let key = txn_key.as_bytes();
+    let result = sqlx::query(
+        "INSERT INTO event_txn_ids (user_id,device_id,txn_id,event_id,is_echo)
+         VALUES (?,?,?,'$to_device',0)",
+    )
+    .bind(scope.user)
+    .bind(scope.device)
+    .bind(key)
+    .execute(&mut *conn)
+    .await;
+    match result {
+        Ok(_) => return Ok(true),
+        Err(sqlx::Error::Database(error)) if error.is_unique_violation() => {}
+        Err(error) => return Err(error.into()),
+    }
+    let exact: bool = sqlx::query_scalar(
+        "SELECT user_id=? AND device_id=? AND txn_id=? FROM event_txn_ids
+         WHERE user_hash=UNHEX(SHA2(?,256)) AND device_hash=UNHEX(SHA2(?,256))
+           AND is_echo=0 AND lookup_hash=UNHEX(SHA2(?,256)) FOR SHARE",
+    )
+    .bind(scope.user)
+    .bind(scope.device)
+    .bind(key)
+    .bind(scope.user)
+    .bind(scope.device)
+    .bind(key)
+    .fetch_one(conn)
+    .await?;
+    if !exact {
+        return Err(Error::Refused("transaction ID digest collision".into()));
+    }
+    Ok(false)
+}
+
 impl MySqlStore {
     pub async fn get_txn_event(
         &self,

@@ -1,5 +1,6 @@
 use ruma::{
-    DeviceId, OwnedDeviceId, OwnedUserId, ServerName, UserId, device_id, server_name, user_id,
+    DeviceId, OwnedDeviceId, OwnedUserId, ServerName, UserId, device_id, event_id, server_name,
+    user_id,
 };
 use serde_json::{Value, json};
 use sqlx::{Connection, Executor, MySqlConnection};
@@ -104,6 +105,8 @@ async fn seed_accounts(store: &MySqlStore) {
         .unwrap();
 }
 
+const CLIENT_KEY: &str = "to_device:retry\0X";
+
 async fn deliver_and_retry(store: &MySqlStore, peer: &MySqlStore) {
     let a = device("A");
     let missing = device_id!("removed");
@@ -163,11 +166,24 @@ async fn deliver_and_retry(store: &MySqlStore, peer: &MySqlStore) {
         BEGIN IF JSON_UNQUOTE(NEW.content)='second' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture rollback'; END IF; END")
         .execute(&store.pool).await.unwrap();
     // The first statement inserts Alice's message. Bob's message at the start of
-    // the second statement fails, so the first insert and the EDU claim must roll back.
+    // the second statement fails, so the first insert and any claim must roll back.
     let mut retry = vec![recipient(alice(), &a, json!("first"))];
     retry.extend((1..super::DELIVERY_CHUNK).map(|_| recipient(alice(), missing, Value::Null)));
     retry.push(recipient(bob(), &a, json!("second")));
     assert!(remote(store, origin, "retry", retry.clone()).await.is_err());
+    for key in [Some(CLIENT_KEY), None] {
+        let error = store
+            .add_client_to_device_messages(alice(), Some(&a), key, "local", retry.clone())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("fixture rollback"), "{error}");
+    }
+    assert_eq!(
+        peer.get_txn_event(alice(), Some(&a), CLIENT_KEY)
+            .await
+            .unwrap(),
+        None
+    );
     assert_eq!(peer.stream_positions().await.unwrap().to_device, 41);
     assert_eq!(page(peer, alice(), &a, 41, i64::MAX, 10).await, []);
     sqlx::raw_sql("DROP TRIGGER fail_second")
@@ -372,11 +388,79 @@ async fn deleted_after_lookup(store: &MySqlStore, peer: &MySqlStore) {
         .unwrap();
 }
 
+async fn client_delivery(store: &MySqlStore, peer: &MySqlStore) {
+    let a = device("A");
+    let key = Some(CLIENT_KEY);
+    let temp = device_id!("temp");
+    let rows = vec![recipient(bob(), temp, json!("local"))];
+    let (one, two) = tokio::join!(
+        store.add_client_to_device_messages(alice(), Some(&a), key, "local", rows.clone()),
+        peer.add_client_to_device_messages(alice(), Some(&a), key, "local", rows.clone())
+    );
+    let mut replies = [one.unwrap(), two.unwrap()];
+    replies.sort();
+    assert_eq!(replies, [None, Some(BATCH_END + 3)]);
+
+    // A device-less sender has its own scope, even when the last target disappeared.
+    let gone = vec![recipient(bob(), device_id!("missing"), Value::Null)];
+    assert_eq!(
+        store
+            .add_client_to_device_messages(alice(), None, key, "local", gone)
+            .await
+            .unwrap(),
+        Some(0)
+    );
+    assert_eq!(
+        peer.add_client_to_device_messages(alice(), None, key, "local", rows.clone())
+            .await
+            .unwrap(),
+        None
+    );
+
+    // Mixed sends defer the client claim until after remote dispatch.
+    for expected in [BATCH_END + 4, BATCH_END + 5] {
+        assert_eq!(
+            store
+                .add_client_to_device_messages(alice(), Some(&a), None, "local", rows.clone())
+                .await
+                .unwrap(),
+            Some(expected)
+        );
+    }
+    let claims: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM event_txn_ids")
+        .fetch_one(&peer.pool)
+        .await
+        .unwrap();
+    assert_eq!(claims, 2);
+    let received = page(peer, bob(), temp, 0, i64::MAX, 10).await;
+    assert_eq!(received.len(), 3);
+    assert!(
+        received
+            .iter()
+            .all(|m| m.sender == alice() && m.content == json!("local"))
+    );
+    store
+        .delete_to_device_messages_up_to(bob(), temp, BATCH_END + 5)
+        .await
+        .unwrap();
+}
+
 async fn verify(store: &MySqlStore) {
     assert_eq!(
         store.stream_positions().await.unwrap().to_device,
-        BATCH_END + 2
+        BATCH_END + 5
     );
+    let a = device("A");
+    for scope in [Some(a.as_ref()), None] {
+        assert_eq!(
+            store
+                .get_txn_event(alice(), scope, CLIENT_KEY)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(event_id!("$to_device"))
+        );
+    }
     assert_eq!(store.max_to_device_stream_id().await.unwrap(), 45);
     for (user, dev, stream_id, content) in [
         (alice(), device("A"), 45, json!("new incarnation")),
@@ -444,6 +528,7 @@ async fn to_device_delivery_survives_reopen() {
             acknowledge(&store).await;
             batch_across_chunks(&store, &peer).await;
             deleted_after_lookup(&store, &peer).await;
+            client_delivery(&store, &peer).await;
             peer.close().await;
             store.close().await;
             MySqlStore::connect(&url, 1).await.unwrap()

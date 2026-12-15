@@ -3,10 +3,10 @@
 #![allow(clippy::unwrap_used)]
 
 use asaroton_store::{
-    NewUser, Result, ToDeviceMessage,
+    NewUser, Result, RoomStore, ToDeviceMessage,
     sqlite::{MIGRATOR, SqliteStore},
 };
-use ruma::{DeviceId, OwnedDeviceId, UserId, device_id, server_name, user_id};
+use ruma::{DeviceId, OwnedDeviceId, UserId, device_id, event_id, server_name, user_id};
 use serde_json::{Value, json};
 use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 use tempfile::{TempDir, tempdir};
@@ -76,6 +76,101 @@ async fn local_to_device_skips_a_device_removed_after_selection() -> Result<()> 
         db.to_device_messages(alice, &kept, 0, sent, 1).await?[0].content,
         json!("live")
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn client_batch_rolls_back_with_its_marker_and_concurrent_retries_deliver_once() -> Result<()>
+{
+    let (_dir, url, a) = open().await;
+    let b = SqliteStore::connect(&url).await?;
+    let alice = user_id!("@alice:local.test");
+    let bob = user_id!("@bob:local.test");
+    let phone = Some(device_id!("PHONE"));
+    let key = "to_device:retry";
+    let da = device_id!("A");
+    let db = device_id!("B");
+    seed_devices(&a, alice, &[da]).await?;
+    seed_devices(&a, bob, &[db]).await?;
+    let batch = || {
+        vec![
+            (alice.to_owned(), da.to_owned(), json!("first")),
+            (bob.to_owned(), db.to_owned(), json!("last")),
+        ]
+    };
+
+    // Fail after the bulk insert, when the stream position is published.
+    let mut conn = SqliteConnection::connect(&url).await?;
+    sqlx::query(
+        "CREATE TRIGGER reject_publish AFTER UPDATE OF position ON sync_stream_positions
+         WHEN NEW.name = 'to_device' BEGIN SELECT RAISE(ABORT, 'queue interrupted'); END",
+    )
+    .execute(&mut conn)
+    .await?;
+    assert!(
+        a.add_client_to_device_messages(alice, phone, Some(key), "m.test", batch())
+            .await
+            .is_err()
+    );
+    assert!(stored_devices(&url).await?.is_empty());
+    assert_eq!(b.get_txn_event(alice, phone, key).await?, None);
+    assert_eq!(b.stream_positions().await?.to_device, 0);
+    sqlx::query("DROP TRIGGER reject_publish")
+        .execute(&mut conn)
+        .await?;
+
+    let (one, two) = tokio::join!(
+        a.add_client_to_device_messages(alice, phone, Some(key), "m.test", batch()),
+        b.add_client_to_device_messages(alice, phone, Some(key), "m.test", batch()),
+    );
+    let mut results = [one?, two?];
+    results.sort_unstable();
+    assert_eq!(results, [None, Some(2)]);
+    assert_eq!(stored_devices(&url).await?, ["A", "B"]);
+    assert_eq!(b.stream_positions().await?.to_device, 2);
+    assert_eq!(
+        b.get_txn_event(alice, phone, key).await?.as_deref(),
+        Some(event_id!("$to_device"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mixed_batches_defer_the_marker_and_empty_local_batches_claim_it_per_device() -> Result<()>
+{
+    let (_dir, url, db) = open().await;
+    let alice = user_id!("@alice:local.test");
+    let device = device_id!("A");
+    seed_devices(&db, alice, &[device]).await?;
+    let row = || vec![(alice.to_owned(), device.to_owned(), json!(1))];
+    assert_eq!(
+        db.add_client_to_device_messages(alice, None, None, "m.test", row())
+            .await?,
+        Some(1)
+    );
+    let mut conn = SqliteConnection::connect(&url).await?;
+    let markers: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM event_txn_ids")
+        .fetch_one(&mut conn)
+        .await?;
+    assert_eq!(markers, 0);
+
+    let key = Some("to_device:empty");
+    assert_eq!(
+        db.add_client_to_device_messages(alice, None, key, "m.test", vec![])
+            .await?,
+        Some(0)
+    );
+    assert_eq!(
+        db.add_client_to_device_messages(alice, None, key, "m.test", row())
+            .await?,
+        None
+    );
+    assert_eq!(
+        db.add_client_to_device_messages(alice, Some(device), key, "m.test", row())
+            .await?,
+        Some(2)
+    );
+    assert_eq!(stored_devices(&url).await?, ["A", "A"]);
     Ok(())
 }
 

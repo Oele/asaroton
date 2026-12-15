@@ -425,17 +425,12 @@ pub async fn send_to_device(
         messages.insert(user.clone(), m);
     }
     services
-        .send_to_device(&sender.user_id, &req.body.event_type.to_string(), &messages)
-        .await?;
-    let marker: ruma::OwnedEventId = "$to_device".try_into().unwrap_or_else(|_| unreachable!());
-    services
-        .store
-        .set_txn_event(
+        .send_to_device(
             &sender.user_id,
             sender.device_id.as_deref(),
             &txn_key,
-            &marker,
-            None,
+            &req.body.event_type.to_string(),
+            &messages,
         )
         .await?;
     Ok(send_event_to_device::v3::Response::new())

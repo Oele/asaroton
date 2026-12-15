@@ -2,7 +2,7 @@
 
 use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, ServerName, UserId};
 use serde_json::Value;
-use sqlx::types::Json;
+use sqlx::{Sqlite, Transaction, types::Json};
 
 use super::{SqliteStore, streams};
 use crate::{Error, Result, SyncStream, ToDeviceMessage, Ts, now_ts, parse_ids};
@@ -137,6 +137,38 @@ impl SqliteStore {
         Ok(at)
     }
 
+    /// Local-only sends claim the client transaction in the same commit as the inboxes.
+    /// Mixed sends leave that claim to the caller after remote dispatch.
+    pub async fn add_client_to_device_messages(
+        &self,
+        sender: &UserId,
+        device_id: Option<&DeviceId>,
+        txn_key: Option<&str>,
+        event_type: &str,
+        messages: Vec<(OwnedUserId, OwnedDeviceId, Value)>,
+    ) -> Result<Option<i64>> {
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
+        let now = now_ts();
+        if let Some(key) = txn_key {
+            let claimed = sqlx::query(
+                "INSERT INTO event_txn_ids (user_id, device_id, txn_id, event_id, created_ts)
+                 VALUES (?, ?, ?, '$to_device', ?) ON CONFLICT DO NOTHING",
+            )
+            .bind(sender.as_str())
+            .bind(device_id.map_or("", DeviceId::as_str))
+            .bind(key)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if claimed == 0 {
+                tx.rollback().await?;
+                return Ok(None);
+            }
+        }
+        Self::commit_device_messages(tx, sender, event_type, messages, now).await
+    }
+
     /// Claim the origin's EDU ID and publish its entire recipient list in one transaction.
     /// A new EDU with no local recipients is still acknowledged, at position zero.
     pub async fn add_remote_to_device_messages(
@@ -163,6 +195,16 @@ impl SqliteStore {
             tx.rollback().await?;
             return Ok(None);
         }
+        Self::commit_device_messages(tx, sender, event_type, messages, now).await
+    }
+
+    async fn commit_device_messages(
+        mut tx: Transaction<'_, Sqlite>,
+        sender: &UserId,
+        event_type: &str,
+        messages: Vec<(OwnedUserId, OwnedDeviceId, Value)>,
+        now: Ts,
+    ) -> Result<Option<i64>> {
         // Number only the surviving recipients in input order. The writer owns the
         // stream counter for this transaction. Keep scalar content as JSON with ->.
         let written = sqlx::query(

@@ -159,6 +159,18 @@ impl E2eeStore for MySqlStore {
         Self::add_to_device_message(self, user_id, device_id, sender, event_type, content).await
     }
 
+    async fn add_client_to_device_messages(
+        &self,
+        sender: &UserId,
+        device_id: Option<&DeviceId>,
+        txn_key: Option<&str>,
+        event_type: &str,
+        messages: Vec<(OwnedUserId, OwnedDeviceId, Value)>,
+    ) -> Result<Option<i64>> {
+        Self::add_client_to_device_messages(self, sender, device_id, txn_key, event_type, messages)
+            .await
+    }
+
     async fn add_remote_to_device_messages(
         &self,
         origin: &ServerName,

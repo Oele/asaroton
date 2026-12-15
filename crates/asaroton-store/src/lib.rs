@@ -1153,6 +1153,19 @@ pub trait E2eeStore: Send + Sync {
         event_type: &str,
         content: &serde_json::Value,
     ) -> Result<i64>;
+    /// Deliver one client's batch to devices that still exist, in a single transaction.
+    /// For local-only sends, commit the sender's transaction key with the inboxes.
+    /// For mixed sends the caller passes no key and records it after remote dispatch.
+    /// Return the newest position, `Some(0)` if no recipients remain, or `None` if
+    /// this sending device already used the key.
+    async fn add_client_to_device_messages(
+        &self,
+        sender: &UserId,
+        device_id: Option<&DeviceId>,
+        txn_key: Option<&str>,
+        event_type: &str,
+        messages: Vec<(OwnedUserId, OwnedDeviceId, serde_json::Value)>,
+    ) -> Result<Option<i64>>;
     /// Store the `(recipient, device, content)` messages of an `m.direct_to_device` EDU
     /// for devices that still exist. Commit these messages and the origin's message ID
     /// together. Return the newest position, or `Some(0)` if no recipients remain.

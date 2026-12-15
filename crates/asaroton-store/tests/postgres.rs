@@ -3016,6 +3016,69 @@ async fn to_device_writes_wait_for_an_uncommitted_removal(pool: PgPool) {
     );
 }
 
+/// A retry can reach the store while the original write is still committing.
+#[sqlx::test(migrations = "./migrations")]
+async fn client_to_device_claim_covers_the_entire_batch(pool: PgPool) {
+    use asaroton_store::E2eeStore;
+
+    let store = PostgresStore::from_pool(pool.clone());
+    let alice = user_id!("@alice:local.test");
+    let a = device_id!("A");
+    let b = device_id!("B");
+    store.create_user(account(alice)).await.unwrap();
+    for device in [a, b] {
+        store.create_device(alice, device, None).await.unwrap();
+    }
+    let key = "to_device:one";
+    let send = |device, key, messages| {
+        store.add_client_to_device_messages(alice, device, key, "m.test", messages)
+    };
+    let batch = || {
+        vec![
+            (alice.to_owned(), a.to_owned(), json!({"n": 1})),
+            (alice.to_owned(), b.to_owned(), json!({"n": 2})),
+        ]
+    };
+    let retry = || send(Some(a), Some(key), batch());
+    let (left, right) = tokio::join!(retry(), retry());
+    let results = [left.unwrap(), right.unwrap()];
+    assert_eq!(results.iter().flatten().count(), 1);
+    let newest = results.into_iter().flatten().next().unwrap();
+    assert!(newest > 0);
+    assert_eq!(store.max_to_device_stream_id().await.unwrap(), newest);
+    let rows: Vec<(String, i64)> =
+        sqlx::query_as("SELECT device_id, stream_id FROM to_device_messages ORDER BY stream_id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].0, "A");
+    assert_eq!(rows[1], ("B".to_owned(), newest));
+    assert_eq!(
+        store
+            .get_txn_event(alice, Some(a), key)
+            .await
+            .unwrap()
+            .unwrap()
+            .as_str(),
+        "$to_device"
+    );
+
+    // A second sending device can consume the same key with an empty delivery.
+    assert_eq!(send(Some(b), Some(key), vec![]).await.unwrap(), Some(0));
+    assert_eq!(send(Some(b), Some(key), batch()).await.unwrap(), None);
+    assert_eq!(store.max_to_device_stream_id().await.unwrap(), newest);
+    // A mixed send leaves its key to the caller.
+    assert!(send(Some(a), None, batch()).await.unwrap().unwrap() > newest);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM event_txn_ids")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        2
+    );
+}
+
 /// A to-device message from another server is taken in once per message ID (a transaction that
 /// failed comes again, tracker issue 114), and all of it or none of it.
 #[sqlx::test(migrations = "./migrations")]

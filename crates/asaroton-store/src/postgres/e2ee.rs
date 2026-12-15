@@ -119,6 +119,91 @@ async fn write_device_keys(
     Ok(written.rows_affected() != 0)
 }
 
+enum ToDeviceClaim {
+    Client { device: String, key: String },
+    Remote { origin: String, message_id: String },
+    Deferred,
+}
+
+impl PostgresStore {
+    async fn deliver_to_devices(
+        &self,
+        claim: ToDeviceClaim,
+        sender: &UserId,
+        event_type: &str,
+        messages: Vec<(OwnedUserId, OwnedDeviceId, serde_json::Value)>,
+    ) -> Result<Option<i64>> {
+        let sender = sender.to_string();
+        let event_type = event_type.to_owned();
+        let mut users = Vec::with_capacity(messages.len());
+        let mut devices = Vec::with_capacity(messages.len());
+        let mut contents = Vec::with_capacity(messages.len());
+        for (user, device, content) in messages {
+            users.push(user.to_string());
+            devices.push(device.to_string());
+            contents.push(content);
+        }
+        self.write_to_stream(Stream::ToDevice, move |conn| {
+            Box::pin(async move {
+                let mut tx = sqlx::Connection::begin(conn).await?;
+                let now = now_ts();
+                let fresh = match claim {
+                    ToDeviceClaim::Client { device, key } => sqlx::query(
+                        "INSERT INTO event_txn_ids (user_id, device_id, txn_id, event_id, created_ts)
+                         VALUES ($1, $2, $3, '$to_device', $4) ON CONFLICT DO NOTHING",
+                    )
+                    .bind(&sender)
+                    .bind(device)
+                    .bind(key)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected() == 1,
+                    ToDeviceClaim::Remote { origin, message_id } => sqlx::query(
+                        "INSERT INTO federation_received_to_device (origin, message_id, received_ts)
+                         VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                    )
+                    .bind(origin)
+                    .bind(message_id)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected() == 1,
+                    ToDeviceClaim::Deferred => true,
+                };
+                if !fresh {
+                    tx.rollback().await?;
+                    return Ok(None);
+                }
+                // Lock only the surviving devices, preserving the original order even
+                // when several messages in the batch go to the same device.
+                let newest: Option<i64> = sqlx::query_scalar(
+                    "WITH written AS (
+                         INSERT INTO to_device_messages (stream_id, user_id, device_id, sender, event_type, content, created_ts)
+                         SELECT nextval('to_device_seq'), u, d, $3, $4, c, $5
+                         FROM UNNEST($1::text[], $2::text[], $6::jsonb[]) WITH ORDINALITY AS m(u, d, c, ord)
+                         JOIN devices AS target ON target.user_id = u AND target.device_id = d
+                         ORDER BY ord FOR KEY SHARE OF target
+                         RETURNING stream_id)
+                     SELECT MAX(stream_id) FROM written",
+                )
+                .bind(users)
+                .bind(devices)
+                .bind(sender)
+                .bind(event_type)
+                .bind(now)
+                .bind(contents)
+                .fetch_one(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                // Zero means the transaction committed without advancing the stream.
+                Ok(Some(newest.unwrap_or_default()))
+            })
+        })
+        .await
+    }
+}
+
 #[async_trait]
 impl E2eeStore for PostgresStore {
     async fn set_device_keys(
@@ -495,6 +580,22 @@ impl E2eeStore for PostgresStore {
         Ok(position.unwrap_or_default())
     }
 
+    async fn add_client_to_device_messages(
+        &self,
+        sender: &UserId,
+        device_id: Option<&DeviceId>,
+        txn_key: Option<&str>,
+        event_type: &str,
+        messages: Vec<(OwnedUserId, OwnedDeviceId, serde_json::Value)>,
+    ) -> Result<Option<i64>> {
+        let claim = txn_key.map_or(ToDeviceClaim::Deferred, |key| ToDeviceClaim::Client {
+            device: device_id.map_or("", DeviceId::as_str).to_owned(),
+            key: key.to_owned(),
+        });
+        self.deliver_to_devices(claim, sender, event_type, messages)
+            .await
+    }
+
     async fn add_remote_to_device_messages(
         &self,
         origin: &ServerName,
@@ -503,67 +604,12 @@ impl E2eeStore for PostgresStore {
         event_type: &str,
         messages: Vec<(OwnedUserId, OwnedDeviceId, serde_json::Value)>,
     ) -> Result<Option<i64>> {
-        let (origin, message_id, sender, event_type) = (
-            origin.to_string(),
-            message_id.to_owned(),
-            sender.to_string(),
-            event_type.to_owned(),
-        );
-        let mut users = Vec::with_capacity(messages.len());
-        let mut devices = Vec::with_capacity(messages.len());
-        let mut contents = Vec::with_capacity(messages.len());
-        for (user, device, content) in messages {
-            users.push(user.to_string());
-            devices.push(device.to_string());
-            contents.push(content);
-        }
-        self.write_to_stream(Stream::ToDevice, move |conn| {
-            Box::pin(async move {
-                // The note of the message ID and the messages in one transaction: a message
-                // that is noted as taken in is there, and one that is not noted is not.
-                let mut tx = sqlx::Connection::begin(conn).await?;
-                let now = now_ts();
-                let fresh = sqlx::query(
-                    "INSERT INTO federation_received_to_device (origin, message_id, received_ts)
-                     VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
-                )
-                .bind(origin)
-                .bind(message_id)
-                .bind(now)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected()
-                    == 1;
-                if !fresh {
-                    tx.rollback().await?;
-                    return Ok(None);
-                }
-                // Lock only the surviving devices, preserving the original order even
-                // when several messages in the batch go to the same device.
-                let newest: Option<i64> = sqlx::query_scalar(
-                    "WITH written AS (
-                         INSERT INTO to_device_messages (stream_id, user_id, device_id, sender, event_type, content, created_ts)
-                         SELECT nextval('to_device_seq'), u, d, $3, $4, c, $5
-                         FROM UNNEST($1::text[], $2::text[], $6::jsonb[]) WITH ORDINALITY AS m(u, d, c, ord)
-                         JOIN devices AS target ON target.user_id = u AND target.device_id = d
-                         ORDER BY ord FOR KEY SHARE OF target
-                         RETURNING stream_id)
-                     SELECT MAX(stream_id) FROM written",
-                )
-                .bind(users)
-                .bind(devices)
-                .bind(sender)
-                .bind(event_type)
-                .bind(now)
-                .bind(contents)
-                .fetch_one(&mut *tx)
-                .await?;
-                tx.commit().await?;
-                // A message without recipients here is noted all the same, at position 0.
-                Ok(Some(newest.unwrap_or_default()))
-            })
-        })
-        .await
+        let claim = ToDeviceClaim::Remote {
+            origin: origin.to_string(),
+            message_id: message_id.to_owned(),
+        };
+        self.deliver_to_devices(claim, sender, event_type, messages)
+            .await
     }
 
     async fn prune_received_to_device(&self, before: Ts) -> Result<u64> {
