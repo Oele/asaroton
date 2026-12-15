@@ -21,7 +21,7 @@ musivum-server = { git = "https://github.com/Oele/musivum", rev = "4f335f73ed526
 lithostroton = { git = "https://github.com/Oele/lithostroton", rev = "7406684e06df8d3385c077081e6632f4e4a5b2b5" }
 html-escape = "0.3.0"
 # Mail for email addresses on accounts (`[email]`): SMTP, with rustls for STARTTLS/TLS.
-lettre = { version = "=0.11.24", default-features = false, features = ["builder", "smtp-transport", "hostname", "tokio1", "tokio1-rustls-tls", "webpki-roots"] }
+lettre = { version = "=0.11.26", default-features = false, features = ["builder", "smtp-transport", "hostname", "tokio1", "tokio1-rustls-tls", "webpki-roots"] }
 percent-encoding = "2"
 # internal crates
 asaroton-core = { path = "crates/asaroton-core" }
