@@ -12,7 +12,11 @@
 //!    asking it once for one that is missing (spec step 7);
 //! 7. persist with its state group, update forward extremities and the current state.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    hash::{BuildHasher, RandomState},
+    sync::LazyLock,
+};
 
 use asaroton_core::{Pdu, auth, redaction, room_version, signing, state};
 use asaroton_service::{Notification, Services};
@@ -25,8 +29,8 @@ use ruma::{
         event::{get_event, get_missing_events, get_room_state_ids},
         transactions::{edu::Edu, send_transaction_message},
     },
-    events::StateEventType,
     events::room::member::MembershipState,
+    events::{StateEventType, TimelineEventType},
     room_version_rules::RoomVersionRules,
     signatures::Verified,
     state_res::StateMap,
@@ -156,6 +160,44 @@ fn edu_type(edu: &Edu) -> &'static str {
         Edu::SigningKeyUpdate(_) => "m.signing_key_update",
         _ => "another EDU",
     }
+}
+
+// Only compare deliveries within this process. A server may relay another server's
+// events. Neither the server name nor arbitrary event types belong in this diagnostic.
+static DELIVERY_PEERS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+
+fn redact_mismatch(
+    pdu: &Pdu,
+    rules: &RoomVersionRules,
+    origin: &ServerName,
+    delivery: &'static str,
+    version: Option<&RoomVersionId>,
+) -> Result<Pdu> {
+    let (redacted, unchanged) = redaction::redact_and_check_content(pdu, rules)?;
+    if unchanged {
+        tracing::debug!("content hash mismatch on an event in its redacted form");
+    } else {
+        let event_type = match pdu.event_type() {
+            TimelineEventType::RoomMember => "m.room.member",
+            TimelineEventType::RoomMessage => "m.room.message",
+            TimelineEventType::RoomEncrypted => "m.room.encrypted",
+            TimelineEventType::RoomCreate => "m.room.create",
+            TimelineEventType::RoomPowerLevels => "m.room.power_levels",
+            TimelineEventType::RoomRedaction => "m.room.redaction",
+            TimelineEventType::Reaction => "m.reaction",
+            _ if pdu.state_key().is_some() => "other_state",
+            _ => "other",
+        };
+        tracing::warn!(
+            delivery,
+            room_version = version.map(RoomVersionId::as_str),
+            event_type,
+            peer = DELIVERY_PEERS.hash_one(origin.as_str()),
+            forwarded = origin != pdu.sender().server_name(),
+            "content hash mismatch; redacting"
+        );
+    }
+    Ok(redacted)
 }
 
 /// At most this many of our sticky events are pushed to a server that joins a room.
@@ -438,7 +480,10 @@ impl Federation {
                 "origin is denied by the room's server ACL".into(),
             ));
         }
-        let pdu = self.parse_and_verify(origin, raw, &rules).await?;
+        let delivery = if backfilled { "backfill" } else { "incoming" };
+        let pdu = self
+            .parse_and_verify_from(origin, raw, &rules, delivery, Some(&room.room_version))
+            .await?;
         if pdu.room_id() != room_id {
             return Err(Error::Rejected("event room_id does not match".into()));
         }
@@ -555,6 +600,20 @@ impl Federation {
         raw: CanonicalJsonObject,
         rules: &RoomVersionRules,
     ) -> Result<Pdu> {
+        self.parse_and_verify_from(origin, raw, rules, "unspecified", None)
+            .await
+    }
+
+    /// Keep delivery context separate from the event's signed fields. Some fetches
+    /// only have the rules, so leave the room version out when it is unknown.
+    pub(crate) async fn parse_and_verify_from(
+        &self,
+        origin: &ServerName,
+        raw: CanonicalJsonObject,
+        rules: &RoomVersionRules,
+        delivery: &'static str,
+        version: Option<&RoomVersionId>,
+    ) -> Result<Pdu> {
         let pdu = Pdu::from_canonical(raw, rules)
             .map_err(|e| Error::Rejected(format!("malformed event: {e}")))?;
         // A permitted origin may be forwarding an event sent by another server.
@@ -619,12 +678,7 @@ impl Federation {
                 // longer matches the hash of the original: ordinary, for instance when a
                 // client pages back through history. Content beyond what a redaction keeps
                 // that does not match the hash is not, and only that warns.
-                if redaction::is_redacted_form(&pdu, rules)? {
-                    tracing::debug!(event_id = %pdu.event_id(), "content hash mismatch on an event in its redacted form");
-                } else {
-                    tracing::warn!(event_id = %pdu.event_id(), "content hash mismatch; redacting");
-                }
-                Ok(redaction::redact_pdu(&pdu, rules, None)?)
+                redact_mismatch(&pdu, rules, origin, delivery, version)
             }
             Err(e) => Err(Error::Rejected(format!(
                 "signature verification failed: {e}"
@@ -1422,7 +1476,7 @@ impl Federation {
         let mut left_out = LeftOut::default();
         for raw in resp.auth_chain {
             match self
-                .verified_event_of_room(origin, raw.get(), room_id, rules)
+                .verified_event_of_room(origin, raw.get(), room_id, rules, "event_auth", None)
                 .await
             {
                 Ok(p) => chain.push(p),
@@ -1496,9 +1550,13 @@ impl Federation {
         raw: &str,
         room_id: &RoomId,
         rules: &RoomVersionRules,
+        delivery: &'static str,
+        version: Option<&RoomVersionId>,
     ) -> Result<Pdu> {
         let obj = asaroton_core::canonical::from_str(raw)?;
-        let pdu = self.parse_and_verify(origin, obj, rules).await?;
+        let pdu = self
+            .parse_and_verify_from(origin, obj, rules, delivery, version)
+            .await?;
         if pdu.room_id() != room_id {
             return Err(Error::Rejected(format!(
                 "{} is an event of another room",
@@ -1520,7 +1578,9 @@ impl Federation {
             .send(origin, get_event::v1::Request::new(event_id.to_owned()))
             .await?;
         let obj = asaroton_core::canonical::from_str(resp.pdu.get())?;
-        let pdu = self.parse_and_verify(origin, obj, rules).await?;
+        let pdu = self
+            .parse_and_verify_from(origin, obj, rules, "event", None)
+            .await?;
         if pdu.event_id() != event_id {
             return Err(Error::Protocol(format!(
                 "{origin} returned {} for {event_id}",
@@ -1589,7 +1649,14 @@ impl Federation {
             let mut left_out = LeftOut::default();
             for raw in resp.events {
                 match self
-                    .verified_event_of_room(origin, raw.get(), room_id, rules)
+                    .verified_event_of_room(
+                        origin,
+                        raw.get(),
+                        room_id,
+                        rules,
+                        "get_missing_events",
+                        None,
+                    )
                     .await
                 {
                     Ok(p) if !fetched.contains_key(p.event_id()) => {
@@ -2305,4 +2372,65 @@ pub fn room_version_of_create(create: &CanonicalJsonObject) -> Option<RoomVersio
         None => Some(RoomVersionId::V1),
         Some(v) => RoomVersionId::try_from(v.as_str()?).ok(),
     }
+}
+
+#[test]
+fn mismatch_diagnostics_keep_private_fields_out_of_logs() {
+    use asaroton_core::{SigningKey, builder::PduBuilder};
+    use ruma::{room_id, server_name, user_id};
+
+    let version = RoomVersionId::V11;
+    let rules = room_version::rules(&version).unwrap();
+    let peer = server_name!("relay.test");
+    let sender = server_name!("author.test");
+    let event = PduBuilder::new(
+        user_id!("@private:author.test").to_owned(),
+        TimelineEventType::from("custom.private"),
+    )
+    .room_id(room_id!("!private:author.test").to_owned())
+    .content(&serde_json::json!({"body":"secret"}))
+    .unwrap()
+    .build(&rules, &SigningKey::generate("test").unwrap(), sender)
+    .unwrap();
+
+    let (reader, writer) = std::io::pipe().unwrap();
+    let log = tracing_subscriber::fmt()
+        .json()
+        .without_time()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(std::sync::Mutex::new(writer))
+        .finish();
+    tracing::subscriber::with_default(log, || {
+        let stripped = redact_mismatch(&event, &rules, peer, "backfill", Some(&version)).unwrap();
+        assert_eq!(stripped.content().get(), "{}");
+        redact_mismatch(&stripped, &rules, peer, "backfill", Some(&version)).unwrap();
+        redact_mismatch(&event, &rules, peer, "event", None).unwrap();
+        redact_mismatch(&event, &rules, sender, "incoming", Some(&version)).unwrap();
+    });
+    let text = std::io::read_to_string(reader).unwrap();
+    for field in [
+        "secret",
+        "private",
+        "relay.test",
+        "author.test",
+        event.event_id().as_str(),
+    ] {
+        assert!(!text.contains(field));
+    }
+    let rows: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0]["level"], "WARN");
+    let fields = &rows[0]["fields"];
+    assert_eq!(fields["room_version"], "11");
+    assert_eq!(fields["delivery"], "backfill");
+    assert_eq!(fields["event_type"], "other");
+    assert_eq!(fields["forwarded"], true);
+    assert!(fields["peer"].is_u64());
+    assert_eq!(rows[1]["level"], "DEBUG");
+    assert_eq!(rows[2]["fields"]["peer"], fields["peer"]);
+    assert!(rows[2]["fields"].get("room_version").is_none());
+    assert_eq!(rows[3]["fields"]["forwarded"], false);
 }

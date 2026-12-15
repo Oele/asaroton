@@ -42,3 +42,4 @@ async-trait.workspace = true
 rustls.workspace = true
 sqlx.workspace = true
 tokio-rustls.workspace = true
+tracing-subscriber.workspace = true

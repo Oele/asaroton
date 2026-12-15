@@ -213,13 +213,8 @@ fn signature_from_wrong_key_fails() {
 
 #[test]
 fn redaction_keeps_event_id_and_strips_content() {
-    for version in [
-        RoomVersionId::V1,
-        RoomVersionId::V6,
-        RoomVersionId::V11,
-        RoomVersionId::V12,
-    ] {
-        let room = build_room(&version);
+    for version in &asaroton_core::SUPPORTED_ROOM_VERSIONS {
+        let room = build_room(version);
         let msg = room
             .events
             .values()
@@ -232,14 +227,29 @@ fn redaction_keeps_event_id_and_strips_content() {
             "room version {version}"
         );
         assert_eq!(redacted.content().get(), "{}");
-        // Signatures are computed over the redacted form, so they survive redaction; the
-        // content hash covers the full content, so it no longer matches.
+
+        // A changed body and an already redacted copy both retain valid signatures.
+        // Only the changed copy still has content to strip on a hash mismatch.
+        let mut raw = msg.to_federation_json();
+        let content = raw.get_mut("content").unwrap().as_object_mut().unwrap();
+        content.insert("body".into(), "changed".into());
+        let changed = Pdu::from_canonical(raw, &room.rules).unwrap();
         let keys = room.key.public_key_map(server_name!("example.org"));
-        let verified = signing::verify_event(&keys, redacted.raw(), &room.rules).unwrap();
-        assert_eq!(verified, Verified::Signatures, "room version {version}");
-        // Such a copy is told apart from content that does not match its hash.
-        assert!(!redaction::is_redacted_form(msg, &room.rules).unwrap());
-        assert!(redaction::is_redacted_form(&redacted, &room.rules).unwrap());
+        for (pdu, expected, already_redacted) in [
+            (msg, Verified::All, false),
+            (&redacted, Verified::Signatures, true),
+            (&changed, Verified::Signatures, false),
+        ] {
+            let verified = signing::verify_event(&keys, pdu.raw(), &room.rules).unwrap();
+            assert_eq!(verified, expected, "room version {version}");
+            assert_eq!(
+                redaction::is_redacted_form(pdu, &room.rules).unwrap(),
+                already_redacted,
+                "room version {version}"
+            );
+            let stripped = redaction::redact_pdu(pdu, &room.rules, None).unwrap();
+            assert_eq!(stripped.raw(), redacted.raw(), "room version {version}");
+        }
 
         // Power levels keep their allowed keys.
         let pl = room

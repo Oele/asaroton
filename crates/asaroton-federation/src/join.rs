@@ -316,7 +316,9 @@ impl Federation {
         let join = match &room_state.event {
             Some(raw) => {
                 let obj = asaroton_core::canonical::from_str(raw.get())?;
-                let signed = self.parse_and_verify(server, obj, rules).await?;
+                let signed = self
+                    .parse_and_verify_from(server, obj, rules, "join_response", Some(version))
+                    .await?;
                 if expected_joins.is_some()
                     && (signed.event_id() != join.event_id()
                         || signed.room_id() != room_id
@@ -337,7 +339,7 @@ impl Federation {
         let mut auth_chain: Vec<Pdu> = Vec::new();
         for raw in &room_state.auth_chain {
             if let Some(p) = self
-                .join_response_event(server, room_id, raw.get(), rules)
+                .join_response_event(server, room_id, raw.get(), rules, "join_auth", version)
                 .await
             {
                 auth_chain.push(p);
@@ -346,7 +348,7 @@ impl Federation {
         let mut state_events: Vec<Pdu> = Vec::new();
         for raw in &room_state.state {
             if let Some(p) = self
-                .join_response_event(server, room_id, raw.get(), rules)
+                .join_response_event(server, room_id, raw.get(), rules, "join_state", version)
                 .await
             {
                 state_events.push(p);
@@ -387,6 +389,8 @@ impl Federation {
         room_id: &RoomId,
         raw: &str,
         rules: &RoomVersionRules,
+        delivery: &'static str,
+        version: &RoomVersionId,
     ) -> Option<Pdu> {
         let obj = match asaroton_core::canonical::from_str(raw) {
             Ok(obj) => obj,
@@ -398,7 +402,10 @@ impl Federation {
         let described = Pdu::from_canonical(obj.clone(), rules)
             .ok()
             .map(|p| format!("{} ({} from {})", p.event_id(), p.event_type(), p.sender()));
-        match self.parse_and_verify(server, obj, rules).await {
+        match self
+            .parse_and_verify_from(server, obj, rules, delivery, Some(version))
+            .await
+        {
             // An event of another room has no place in this room's state (tracker #142).
             Ok(pdu) if pdu.room_id() != room_id => {
                 tracing::warn!(
@@ -1059,7 +1066,9 @@ impl Federation {
             Error::Rejected("This homeserver has no local record of the room.".into())
         })?;
         let rules = room_version::rules(&room.room_version)?;
-        let pdu = self.parse_and_verify(origin, raw, &rules).await?;
+        let pdu = self
+            .parse_and_verify_from(origin, raw, &rules, "send_knock", Some(&room.room_version))
+            .await?;
         let membership = serde_json::from_str::<Value>(pdu.content().get())
             .ok()
             .and_then(|c| {
@@ -1130,7 +1139,13 @@ impl Federation {
         let resp = self.client.send(invitee.server_name(), req).await?;
         let obj = asaroton_core::canonical::from_str(resp.event.get())?;
         let signed = self
-            .parse_and_verify(invitee.server_name(), obj, &rules)
+            .parse_and_verify_from(
+                invitee.server_name(),
+                obj,
+                &rules,
+                "invite_response",
+                Some(room_version),
+            )
             .await?;
         if signed.event_id() != pdu.event_id() {
             return Err(Error::Protocol(
@@ -1261,7 +1276,13 @@ impl Federation {
             )?;
         }
         let pdu = self
-            .parse_and_verify(origin, raw_signed.clone(), &rules)
+            .parse_and_verify_from(
+                origin,
+                raw_signed.clone(),
+                &rules,
+                "send_join",
+                Some(&room.room_version),
+            )
             .await?;
         if pdu.event_type() != &TimelineEventType::RoomMember
             || pdu.state_key() != Some(pdu.sender().as_str())
@@ -1392,7 +1413,9 @@ impl Federation {
                 Error::Rejected("This homeserver has no local record of the room.".into())
             })?;
         let rules = room_version::rules(&room.room_version)?;
-        let pdu = self.parse_and_verify(origin, raw, &rules).await?;
+        let pdu = self
+            .parse_and_verify_from(origin, raw, &rules, "send_leave", Some(&room.room_version))
+            .await?;
         // Everything that needs no one else before the room's policy server is asked (tracker
         // #154): an event for another room than the one named got that far.
         if pdu.event_type() != &TimelineEventType::RoomMember
@@ -1437,7 +1460,9 @@ impl Federation {
             status: http::StatusCode::BAD_REQUEST,
             body: json!({ "errcode": "M_UNSUPPORTED_ROOM_VERSION", "error": "unsupported room version" }).to_string(),
         })?;
-        let pdu = self.parse_and_verify(origin, raw.clone(), &rules).await?;
+        let pdu = self
+            .parse_and_verify_from(origin, raw.clone(), &rules, "invite", Some(room_version))
+            .await?;
         let invitee = pdu
             .state_key()
             .and_then(|k| OwnedUserId::try_from(k).ok())

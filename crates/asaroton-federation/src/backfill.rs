@@ -73,7 +73,14 @@ impl Federation {
             let mut left_out = crate::receive::LeftOut::default();
             for raw in resp.pdus {
                 match self
-                    .verified_event_of_room(&server, raw.get(), room_id, &rules)
+                    .verified_event_of_room(
+                        &server,
+                        raw.get(),
+                        room_id,
+                        &rules,
+                        "backfill",
+                        Some(&room.room_version),
+                    )
                     .await
                 {
                     Ok(p) => pdus.push(p),

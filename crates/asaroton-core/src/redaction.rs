@@ -59,7 +59,13 @@ pub fn redact_pdu_because(
 /// A server serves an event it redacted in that form, and its content hash, which covers the
 /// original content, then no longer matches although nothing is wrong with the event.
 pub fn is_redacted_form(pdu: &Pdu, rules: &RoomVersionRules) -> Result<bool> {
+    Ok(redact_and_check_content(pdu, rules)?.1)
+}
+
+/// Return the redacted event and whether its canonical content was already
+/// unchanged by redaction. Receipt can use both results from a single pass.
+pub fn redact_and_check_content(pdu: &Pdu, rules: &RoomVersionRules) -> Result<(Pdu, bool)> {
     let redacted = redact_pdu(pdu, rules, None)?;
-    Ok(redacted.content_as::<serde_json::Value>().ok()
-        == pdu.content_as::<serde_json::Value>().ok())
+    let unchanged = pdu.raw().get("content") == redacted.raw().get("content");
+    Ok((redacted, unchanged))
 }
