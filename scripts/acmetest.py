@@ -19,10 +19,11 @@ ghcr.io/letsencrypt/pebble (pulled when missing). Takes about half a minute.
 
 Usage: scripts/acmetest.py [--keep]     (--keep leaves the work directory, database and container)
 """
-import json, os, shutil, socket, ssl, subprocess, sys, tempfile, time, urllib.request
+import json, os, re, socket, ssl, subprocess, sys, urllib.request
+from contextlib import contextmanager
 
 import fedlab
-from fedlab import check, drop_database, psql, wait_for
+from fedlab import check, wait_for
 
 IMAGE = "ghcr.io/letsencrypt/pebble"
 CONTAINER = f"asaroton-acmelab-{os.getpid()}"
@@ -37,9 +38,24 @@ def docker(*args, check_ok=True):
     return result
 
 
+def configure_pebble(container, work, tls_port):
+    """Direct validations to the lab server and copy out the directory's CA."""
+    config = os.path.join(work, "pebble.json")
+    docker("cp", f"{container}:/test/config/pebble-config.json", config)
+    with open(config) as f:
+        settings = json.load(f)
+    settings["pebble"]["tlsPort"] = tls_port
+    with open(config, "w") as f:
+        json.dump(settings, f)
+    docker("cp", config, f"{container}:/acmelab.json")
+    ca = os.path.join(work, "pebble.minica.pem")
+    docker("cp", f"{container}:/test/certs/pebble.minica.pem", ca)
+    return ca
+
+
+@contextmanager
 def start_pebble(work, tls_port):
-    """Pebble with its validations going to `tls_port` of this machine's loopback for the lab's
-    server name. Returns (directory URL, management URL, path of the CA file for its directory)."""
+    """Yield the directory URL, management URL, CA file and ID of our Pebble container."""
     info = docker("info", "--format", "{{.SecurityOptions}}").stdout
     if "rootless" not in info:
         raise SystemExit("needs a rootless Docker (its containers reach this machine's loopback at 10.0.2.2)")
@@ -50,7 +66,7 @@ def start_pebble(work, tls_port):
     # Retry a RootlessKit "bind: address already in use" with fresh ports.
     for attempt in range(3):
         directory_port, management_port = fedlab.free_port(), fedlab.free_port()
-        docker(
+        container = docker(
             "create", "--name", CONTAINER,
             "-p", f"127.0.0.1:{directory_port}:14000", "-p", f"127.0.0.1:{management_port}:15000",
             # The lab's server name, as Pebble's validation looks it up, is this machine.
@@ -58,25 +74,31 @@ def start_pebble(work, tls_port):
             # Validate at once, and refuse no nonces at random: the test is about Asaroton.
             "-e", "PEBBLE_VA_NOSLEEP=1", "-e", "PEBBLE_WFE_NONCEREJECT=0",
             IMAGE, "-config", "/acmelab.json",
-        )
-        config = os.path.join(work, "pebble.json")
-        docker("cp", f"{CONTAINER}:/test/config/pebble-config.json", config)
-        with open(config) as f:
-            settings = json.load(f)
-        settings["pebble"]["tlsPort"] = tls_port
-        with open(config, "w") as f:
-            json.dump(settings, f)
-        docker("cp", config, f"{CONTAINER}:/acmelab.json")
-        ca = os.path.join(work, "pebble.minica.pem")
-        docker("cp", f"{CONTAINER}:/test/certs/pebble.minica.pem", ca)
-        started = docker("start", CONTAINER, check_ok=False)
-        if started.returncode == 0:
-            break
-        if "address already in use" not in started.stderr or attempt == 2:
-            raise RuntimeError(f"docker start failed: {started.stderr.strip()}")
-        print(f"a port was taken before Docker bound it ({directory_port}, {management_port}); new ports")
-        docker("rm", "-f", CONTAINER, check_ok=False)
-    directory = f"https://127.0.0.1:{directory_port}/dir"
+        ).stdout.strip()
+        if not re.fullmatch(r"[0-9a-f]{64}", container):
+            raise RuntimeError(f"docker create did not return a full container ID. Check whether {CONTAINER} remains.")
+        retry = False
+        try:
+            ca = configure_pebble(container, work, tls_port)
+            started = docker("start", container, check_ok=False)
+            if started.returncode:
+                if "address already in use" not in started.stderr or attempt == 2:
+                    raise RuntimeError(f"docker start failed: {started.stderr.strip()}")
+                print(f"A port was taken before Docker bound it ({directory_port}, {management_port}). Retrying.")
+                retry = True
+                continue
+            directory = f"https://127.0.0.1:{directory_port}/dir"
+            wait_for_pebble(container, directory, ca)
+            yield directory, f"https://127.0.0.1:{management_port}", ca, container
+            return
+        finally:
+            if not retry and (fedlab.KEEP or fedlab.failures):
+                print("kept container:", container)
+            else:
+                docker("rm", "-f", container)
+
+
+def wait_for_pebble(container, directory, ca):
     context = ssl.create_default_context(cafile=ca)
 
     def up():
@@ -87,8 +109,7 @@ def start_pebble(work, tls_port):
             return False
 
     if not wait_for(up, 30, 0.2):
-        raise SystemExit(f"Pebble did not come up: {docker('logs', CONTAINER, check_ok=False).stdout[-2000:]}")
-    return directory, f"https://127.0.0.1:{management_port}", ca
+        raise SystemExit(f"Pebble did not come up: {docker('logs', container, check_ok=False).stdout[-2000:]}")
 
 
 def pebble_root(management, ca):
@@ -97,9 +118,9 @@ def pebble_root(management, ca):
     return urllib.request.urlopen(f"{management}/roots/0", timeout=5, context=context).read().decode()
 
 
-def issued():
+def issued(container):
     """How many certificates Pebble has issued."""
-    return docker("logs", CONTAINER, check_ok=False).stdout.count("Issued certificate")
+    return docker("logs", container, check_ok=False).stdout.count("Issued certificate")
 
 
 def handshake(hs, root, alpn):
@@ -123,27 +144,16 @@ def handshake(hs, root, alpn):
 def main():
     if not os.path.exists(fedlab.BINARY):
         raise SystemExit(f"{fedlab.BINARY} missing: run cargo build first")
-    work = tempfile.mkdtemp(prefix="acmelab-")
-    hs = fedlab.Homeserver(work, [fedlab.Peer("unused")], client_listener="acme = true\n")
-    try:
-        directory, management, ca = start_pebble(work, hs.client_port)
-        hs.extra_config = f'[acme]\ndirectory_url = "{directory}"\nextra_ca_certs = ["{ca}"]\ncontact = ["admin@{fedlab.SERVER_NAME}"]\n'
-        psql(f"CREATE DATABASE {fedlab.DATABASE}")
-        hs.start()
-        run(hs, work, management, ca)
-    finally:
-        hs.stop()
-        if fedlab.KEEP or fedlab.failures:
-            print(f"kept: {work}, database {fedlab.DATABASE} and container {CONTAINER}")
-        else:
-            docker("rm", "-f", CONTAINER, check_ok=False)
-            drop_database(fedlab.DATABASE)
-            shutil.rmtree(work, ignore_errors=True)
+    with fedlab.single_server([fedlab.Peer("unused")], keep_on_failure=True, client_listener="acme = true\n") as hs:
+        with start_pebble(hs.work, hs.client_port) as (directory, management, ca, container):
+            hs.extra_config = f'[acme]\ndirectory_url = "{directory}"\nextra_ca_certs = ["{ca}"]\ncontact = ["admin@{fedlab.SERVER_NAME}"]\n'
+            hs.start()
+            run(hs, hs.work, management, ca, container)
     print("\nFAILED" if fedlab.failures else "\nall passed")
     sys.exit(1 if fedlab.failures else 0)
 
 
-def run(hs, work, management, ca):
+def run(hs, work, management, ca, container):
     check(bool(hs.log_lines("listening (https, certificate from ACME)")), "the client listener serves with a certificate from ACME")
     root = pebble_root(management, ca)
     der, agreed, _ = handshake(hs, root, ["h2", "http/1.1"])
@@ -151,7 +161,7 @@ def run(hs, work, management, ca):
     _, agreed, answer = handshake(hs, root, ["http/1.1"])
     check(agreed == "http/1.1" and answer is not None and " 200 " in answer.split("\r\n")[0] and '"versions"' in answer, "HTTP/1.1 too, and the client API answers over the checked connection")
     check(bool(hs.log_lines("answered the certificate authority's validation")), "Pebble's TLS-ALPN-01 validation was answered on the listener")
-    check(bool(hs.log_lines("ACME: serving a new certificate")) and issued() == 1, f"one certificate issued ({issued()})")
+    check(bool(hs.log_lines("ACME: serving a new certificate")) and issued(container) == 1, f"one certificate issued ({issued(container)})")
 
     cache = os.path.join(work, "data", "acme")
     names = sorted(os.listdir(cache)) if os.path.isdir(cache) else []
@@ -161,7 +171,7 @@ def run(hs, work, management, ca):
     hs.stop()
     hs.start()
     again, _, _ = handshake(hs, root, ["h2", "http/1.1"])
-    check(again == der and issued() == 1, f"after a restart the same certificate is served, without asking again ({issued()} issued)")
+    check(again == der and issued(container) == 1, f"after a restart the same certificate is served, without asking again ({issued(container)} issued)")
     check(bool(hs.log_lines("ACME: serving the certificate obtained before")), "the log says it was taken from the cache")
 
 

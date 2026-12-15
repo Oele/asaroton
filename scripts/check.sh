@@ -23,6 +23,7 @@ python3 -I tests/deploy/test_sqlite_backup.py
 python3 -I tests/deploy/test_deploy_retries.py
 python3 -I tests/deploy/test_deploy_soak.py
 python3 -I tests/deploy/test_deploy_status.py
+python3 -I tests/fedlab/test_acme_setup.py
 python3 -I tests/fedlab/test_pair_setup.py
 python3 -I tests/fedlab/test_ports.py
 python3 -I tests/fedlab/test_remote_leave_interrupt.py
