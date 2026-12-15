@@ -11,6 +11,7 @@ that sends to its users:
   * the same for a message from another server (`m.direct_to_device`);
   * a device that is signed out takes its waiting messages with it;
   * bob's device gets what was meant for it, in order.
+  * retrying a remote message that matched no devices cannot reach a later login.
 
 Needs what scripts/fedlab.py needs. Takes about ten seconds.
 
@@ -52,12 +53,18 @@ def run(hs, peers):
     send({"*": {"marker": "local-all"}})
     check(sorted(d for d, m in waiting() if m == "local-all") == sorted([dev1, dev2]), f"a message to all devices reaches each of them ({waiting()})")
 
-    edu = {"edu_type": "m.direct_to_device", "content": {
-        "sender": f"@carol:{remote.name}", "type": "m.test.marker", "message_id": uuid.uuid4().hex,
-        "messages": {bob: {dev1: {"marker": "remote-1"}, "GHOSTDEVICE": {"marker": "remote-ghost"}}},
-    }}
-    st, r = remote.fed(hs.fed, "PUT", f"/_matrix/federation/v1/send/{uuid.uuid4().hex}", {"origin": remote.name, "origin_server_ts": int(time.time() * 1000), "pdus": [], "edus": [edu]})
-    assert st == 200, (st, r)
+    def receive(message_id, messages):
+        edu = {"edu_type": "m.direct_to_device", "content": {
+            "sender": f"@carol:{remote.name}", "type": "m.test.marker", "message_id": message_id,
+            "messages": {bob: messages},
+        }}
+        # A fresh transaction each time exercises deduplication by the EDU's message ID.
+        st, r = remote.fed(hs.fed, "PUT", f"/_matrix/federation/v1/send/{uuid.uuid4().hex}", {
+            "origin": remote.name, "origin_server_ts": int(time.time() * 1000), "pdus": [], "edus": [edu],
+        })
+        assert st == 200, (st, r)
+
+    receive(uuid.uuid4().hex, {dev1: {"marker": "remote-1"}, "GHOSTDEVICE": {"marker": "remote-ghost"}})
     markers = [m for _, m in waiting()]
     check("remote-1" in markers and "remote-ghost" not in markers, f"from another server too: kept for the real device only ({waiting()})")
 
@@ -71,6 +78,28 @@ def run(hs, peers):
     assert st == 200, r
     got = [e["content"].get("marker") for e in r.get("to_device", {}).get("events", [])]
     check(got == ["local-1", "local-all", "remote-1"], f"bob's device gets what was meant for it, in order ({got})")
+
+    # First target the signed-out device, then all devices after the last logout.
+    named = (uuid.uuid4().hex, {dev2: {"marker": "old-named"}})
+    wildcard = (uuid.uuid4().hex, {"*": {"marker": "old-all"}})
+    receive(*named)
+    st, r = hs.req("POST", "/_matrix/client/v3/logout", {}, b1)
+    assert st == 200, r
+    receive(*wildcard)
+    check(waiting() == [], "neither remote message left a waiting copy")
+
+    st, r = hs.req("POST", "/_matrix/client/v3/login", {
+        "type": "m.login.password", "identifier": {"type": "m.id.user", "user": "bob"},
+        "password": "pwpwpwpw", "device_id": dev2,
+    })
+    assert st == 200 and r["device_id"] == dev2
+    receive(*named)
+    receive(*wildcard)
+    check(waiting() == [], f"retries leave the new login alone ({waiting()})")
+    receive(uuid.uuid4().hex, {dev2: {"marker": "fresh-named"}})
+    receive(uuid.uuid4().hex, {"*": {"marker": "fresh-all"}})
+    check(waiting() == [(dev2, "fresh-named"), (dev2, "fresh-all")],
+          f"both fresh messages reach the new login once ({waiting()})")
 
 
 if __name__ == "__main__":

@@ -649,7 +649,7 @@ impl Services {
         let mut rows = Vec::new();
         let mut recipients = Vec::new();
         for (user, per_device) in messages {
-            if !self.is_local(user) {
+            if !self.is_local(user) || per_device.is_empty() {
                 continue;
             }
             for (d, content) in self.to_device_targets(user, per_device).await? {
@@ -657,10 +657,11 @@ impl Services {
             }
             recipients.push(user.clone());
         }
-        if rows.is_empty() {
-            // Nothing to take in, and so nothing to take in twice.
+        if recipients.is_empty() {
             return Ok(true);
         }
+        // Claim the ID even if no devices matched. A later login must not
+        // receive the old message when the sending server retries it.
         let Some(newest) = self
             .store
             .add_remote_to_device_messages(origin, message_id, sender, event_type, rows)
@@ -668,7 +669,7 @@ impl Services {
         else {
             return Ok(false);
         };
-        if !recipients.is_empty() {
+        if newest > 0 {
             self.wake_when_reportable(
                 asaroton_store::SyncStream::ToDevice,
                 newest,

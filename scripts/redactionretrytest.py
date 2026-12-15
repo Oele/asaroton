@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""A redaction retry belongs to the original request path across restarts.
+
+The target is in the body for /send/m.room.redaction and in the path for
+/redact. Alice uses the same transaction ID on all three redaction paths.
+
+Usage: scripts/redactionretrytest.py [--keep] (requires scripts/fedlab.py)
+"""
+from urllib.parse import quote
+
+from fedlab import check, run_lab
+
+API = "/_matrix/client/v3"
+
+
+def run(hs, peers):
+    _, token = hs.register("alice")
+
+    def request(method, path, body=None):
+        status, response = hs.req(method, API + path, body, token)
+        if status != 200:
+            raise AssertionError(f"{method} {path} returned {status} ({response.get('errcode')})")
+        return response
+
+    room_id = request("POST", "/createRoom", {})["room_id"]
+    room = "/rooms/" + quote(room_id, safe="")
+
+    def put(path, content):
+        return request("PUT", room + path, content)["event_id"]
+
+    def event(event_id):
+        return request("GET", room + "/event/" + quote(event_id, safe=""))
+
+    first, second = [put("/send/m.room.message/" + name, {"msgtype": "m.text", "body": name})
+                     for name in ("first", "second")]
+    send = "/send/m.room.redaction/shared"
+    original = put(send, {"redacts": first})
+    hs.stop()
+    hs.start()
+
+    check(put(send, {"redacts": second}) == original, "a changed body returns the original redaction ID")
+    check(event(first)["content"] == {}, "the first message was redacted")
+    check(event(second)["content"].get("body") == "second", "the retry left the second message intact")
+
+    def direct(target):
+        return put("/redact/" + quote(target, safe="") + "/shared", {"reason": "direct"})
+
+    one, two = direct(first), direct(second)
+    check(one != original, "/redact and /send are independent for the same target")
+    check(two not in (original, one), "a different /redact target has its own transaction")
+    check((direct(first), direct(second)) == (one, two), "each /redact retry returns its original ID")
+    check(event(second)["content"] == {}, "the direct redaction removed the second message")
+
+    page = request("GET", room + "/messages?dir=b&limit=20")
+    redactions = [e for e in page["chunk"] if e["type"] == "m.room.redaction"]
+    check(sorted(e["event_id"] for e in redactions) == sorted([original, one, two]),
+          "the timeline has exactly the three redactions")
+    check(all(e.get("unsigned", {}).get("transaction_id") == "shared" for e in redactions),
+          "each redaction echoes the sending device's transaction ID")
+
+    request("POST", room + "/leave", {})
+    status, reply = hs.req("PUT", API + room + send, {"redacts": first}, token)
+    check(status == 200 and reply.get("event_id") == original,
+          f"the completed /send still returns its ID after leaving the room (HTTP {status})")
+
+
+if __name__ == "__main__":
+    run_lab([], run)

@@ -94,30 +94,44 @@ impl Services {
                 .acknowledge_without_delivery(sender, device_id, &txn_key)
                 .await;
         }
-        // A redaction sent through the generic endpoint (v1.18) is a redaction.
-        if event_type == "m.room.redaction" {
+        // On /send the redaction target is part of the body. A retry must
+        // use this path's transaction key even if the body has changed.
+        let ev = if event_type == "m.room.redaction" {
             let target = content
                 .get("redacts")
                 .and_then(Value::as_str)
                 .and_then(|t| ruma::OwnedEventId::try_from(t).ok())
                 .ok_or_else(|| Error::bad_json("Missing `redacts` in redaction content."))?;
             let reason = content.get("reason").and_then(Value::as_str);
-            return self
-                .redact(room_id, sender, device_id, txn_id, &target, reason)
-                .await;
-        }
-        let mut ev = LocalEvent::new(room_id.to_owned(), sender.to_owned(), event_type.to_owned())
-            .content(&content)?;
-        ev.origin_server_ts = origin_server_ts;
-        ev.sticky = sticky;
+            self.redaction_event(room_id, sender, &target, reason)
+                .await?
+        } else {
+            let mut ev =
+                LocalEvent::new(room_id.to_owned(), sender.to_owned(), event_type.to_owned())
+                    .content(&content)?;
+            ev.origin_server_ts = origin_server_ts;
+            ev.sticky = sticky;
+            ev
+        };
+        self.send_with_txn(ev, device_id, txn_id, &txn_key).await
+    }
+
+    /// The caller holds the turn for this endpoint's transaction key.
+    async fn send_with_txn(
+        &self,
+        mut ev: LocalEvent,
+        device_id: Option<&DeviceId>,
+        txn_id: &str,
+        txn_key: &str,
+    ) -> Result<OwnedEventId> {
         ev.echo_txn = device_id.map(|d| (d.to_owned(), txn_id.to_owned()));
         let stored = self.send_local_event(ev).await?;
         let saved = self
             .store
             .set_txn_event(
-                sender,
+                stored.pdu.sender(),
                 device_id,
-                &txn_key,
+                txn_key,
                 stored.pdu.event_id(),
                 Some(txn_id),
             )
@@ -243,12 +257,25 @@ impl Services {
             return Ok(existing);
         }
         self.require_joined(room_id, sender).await?;
-        let ctx = self.room_context(room_id).await?;
         if self.store.is_shadow_banned(sender).await? {
             return self
                 .acknowledge_without_delivery(sender, device_id, &txn_key)
                 .await;
         }
+        let ev = self
+            .redaction_event(room_id, sender, target, reason)
+            .await?;
+        self.send_with_txn(ev, device_id, txn_id, &txn_key).await
+    }
+
+    async fn redaction_event(
+        &self,
+        room_id: &RoomId,
+        sender: &UserId,
+        target: &EventId,
+        reason: Option<&str>,
+    ) -> Result<LocalEvent> {
+        let ctx = self.room_context(room_id).await?;
         let target_ev = self.store.get_event(target).await?;
         let own = target_ev.as_ref().is_some_and(|t| t.pdu.sender() == sender);
         if !own && !power::can(&ctx.state, sender, "redact", &ctx.rules) {
@@ -267,21 +294,7 @@ impl Services {
         )
         .content(&Value::Object(content))?;
         ev.redacts = Some(target.to_owned());
-        ev.echo_txn = device_id.map(|d| (d.to_owned(), txn_id.to_owned()));
-        let stored = self.send_local_event(ev).await?;
-        let saved = self
-            .store
-            .set_txn_event(
-                sender,
-                device_id,
-                &txn_key,
-                stored.pdu.event_id(),
-                Some(txn_id),
-            )
-            .await;
-        self.sent_txn_saved(stored.pdu.event_id());
-        saved?;
-        Ok(stored.pdu.event_id().to_owned())
+        Ok(ev)
     }
 
     /// Error unless the user is joined.
