@@ -3030,8 +3030,11 @@ async fn client_to_device_claim_covers_the_entire_batch(pool: PgPool) {
         store.create_device(alice, device, None).await.unwrap();
     }
     let key = "to_device:one";
-    let send = |device, key, messages| {
-        store.add_client_to_device_messages(alice, device, key, "m.test", messages)
+    let server = server_name!("remote.example");
+    let edu = json!({"edu_type": "m.direct_to_device", "content": {"message_id": "first"}});
+    let outgoing = || [(server.to_owned(), edu.clone())].into();
+    let send = |device, messages, edus| {
+        store.add_client_to_device_messages(alice, device, key, "m.test", messages, edus)
     };
     let batch = || {
         vec![
@@ -3039,7 +3042,7 @@ async fn client_to_device_claim_covers_the_entire_batch(pool: PgPool) {
             (alice.to_owned(), b.to_owned(), json!({"n": 2})),
         ]
     };
-    let retry = || send(Some(a), Some(key), batch());
+    let retry = || send(Some(a), batch(), outgoing());
     let (left, right) = tokio::join!(retry(), retry());
     let results = [left.unwrap(), right.unwrap()];
     assert_eq!(results.iter().flatten().count(), 1);
@@ -3065,11 +3068,20 @@ async fn client_to_device_claim_covers_the_entire_batch(pool: PgPool) {
     );
 
     // A second sending device can consume the same key with an empty delivery.
-    assert_eq!(send(Some(b), Some(key), vec![]).await.unwrap(), Some(0));
-    assert_eq!(send(Some(b), Some(key), batch()).await.unwrap(), None);
+    assert_eq!(
+        send(Some(b), vec![], std::collections::BTreeMap::new())
+            .await
+            .unwrap(),
+        Some(0)
+    );
+    assert_eq!(send(Some(b), batch(), outgoing()).await.unwrap(), None);
     assert_eq!(store.max_to_device_stream_id().await.unwrap(), newest);
-    // A mixed send leaves its key to the caller.
-    assert!(send(Some(a), None, batch()).await.unwrap().unwrap() > newest);
+    let queued: Vec<(String, serde_json::Value)> =
+        sqlx::query_as("SELECT destination, edu_json FROM federation_outbox WHERE kind = 'edu'")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(queued, [(server.to_string(), edu)]);
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM event_txn_ids")
             .fetch_one(&pool)

@@ -1,7 +1,9 @@
 //! Device and cross-signing keys, per-device messaging, and notification destinations.
 
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
-use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, ServerName, UserId};
+use ruma::{DeviceId, OwnedDeviceId, OwnedServerName, OwnedUserId, ServerName, UserId};
 use serde_json::Value;
 use sqlx::{Row, types::Json};
 
@@ -235,12 +237,13 @@ impl E2eeStore for SqliteStore {
         &self,
         sender: &UserId,
         device_id: Option<&DeviceId>,
-        txn_key: Option<&str>,
+        txn_key: &str,
         event_type: &str,
         messages: Vec<(OwnedUserId, OwnedDeviceId, Value)>,
+        outgoing: BTreeMap<OwnedServerName, Value>,
     ) -> Result<Option<i64>> {
         SqliteStore::add_client_to_device_messages(
-            self, sender, device_id, txn_key, event_type, messages,
+            self, sender, device_id, txn_key, event_type, messages, outgoing,
         )
         .await
     }

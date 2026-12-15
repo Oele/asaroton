@@ -1,6 +1,8 @@
 //! End-to-end encryption storage shared by sync, federation and device management.
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
-use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, ServerName, UserId};
+use ruma::{DeviceId, OwnedDeviceId, OwnedServerName, OwnedUserId, ServerName, UserId};
 use serde_json::Value;
 
 use super::MySqlStore;
@@ -163,12 +165,15 @@ impl E2eeStore for MySqlStore {
         &self,
         sender: &UserId,
         device_id: Option<&DeviceId>,
-        txn_key: Option<&str>,
+        txn_key: &str,
         event_type: &str,
         messages: Vec<(OwnedUserId, OwnedDeviceId, Value)>,
+        outgoing: BTreeMap<OwnedServerName, Value>,
     ) -> Result<Option<i64>> {
-        Self::add_client_to_device_messages(self, sender, device_id, txn_key, event_type, messages)
-            .await
+        Self::add_client_to_device_messages(
+            self, sender, device_id, txn_key, event_type, messages, outgoing,
+        )
+        .await
     }
 
     async fn add_remote_to_device_messages(

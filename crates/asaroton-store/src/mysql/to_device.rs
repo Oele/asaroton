@@ -1,10 +1,12 @@
 //! Local device inboxes and idempotent client and federation delivery.
 
-use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, ServerName, UserId};
+use std::collections::BTreeMap;
+
+use ruma::{DeviceId, OwnedDeviceId, OwnedServerName, OwnedUserId, ServerName, UserId};
 use serde_json::Value;
 use sqlx::{MySql, QueryBuilder, Transaction, types::Json};
 
-use super::{MySqlStore, streams, transactions};
+use super::{MySqlStore, federation, streams, transactions};
 use crate::{Error, Result, SyncStream, ToDeviceMessage, Ts, now_ts};
 
 #[cfg(test)]
@@ -83,29 +85,26 @@ async fn deliver_chunk(
         .ok_or_else(|| Error::Refused("to_device stream exhausted".into()))
 }
 
-async fn commit_batch(
-    mut tx: Transaction<'_, MySql>,
+async fn write_batch(
+    tx: &mut Transaction<'_, MySql>,
     start: i64,
     sender: &UserId,
     event_type: &str,
     messages: &[(OwnedUserId, OwnedDeviceId, Value)],
     now: Ts,
-) -> Result<Option<i64>> {
+) -> Result<i64> {
     let mut cursor = start;
     for chunk in messages.chunks(DELIVERY_CHUNK) {
-        cursor = deliver_chunk(&mut tx, cursor, chunk, sender, event_type, now).await?;
+        cursor = deliver_chunk(tx, cursor, chunk, sender, event_type, now).await?;
     }
-    let newest = if cursor == start {
-        0
-    } else {
-        sqlx::query("UPDATE sync_stream_positions SET position=? WHERE name='to_device'")
-            .bind(cursor)
-            .execute(&mut *tx)
-            .await?;
-        cursor
-    };
-    tx.commit().await?;
-    Ok(Some(newest))
+    if cursor == start {
+        return Ok(0);
+    }
+    sqlx::query("UPDATE sync_stream_positions SET position=? WHERE name='to_device'")
+        .bind(cursor)
+        .execute(&mut **tx)
+        .await?;
+    Ok(cursor)
 }
 
 impl MySqlStore {
@@ -143,19 +142,26 @@ impl MySqlStore {
         &self,
         sender: &UserId,
         device_id: Option<&DeviceId>,
-        txn_key: Option<&str>,
+        txn_key: &str,
         event_type: &str,
         messages: Vec<(OwnedUserId, OwnedDeviceId, Value)>,
+        outgoing: BTreeMap<OwnedServerName, Value>,
     ) -> Result<Option<i64>> {
         let mut tx = self.pool.begin().await?;
-        let start = streams::lock(&mut tx, SyncStream::ToDevice).await?;
-        if let Some(key) = txn_key
-            && !transactions::claim_to_device(&mut tx, sender, device_id, key).await?
-        {
+        if !transactions::claim_to_device(&mut tx, sender, device_id, txn_key).await? {
             tx.rollback().await?;
             return Ok(None);
         }
-        commit_batch(tx, start, sender, event_type, &messages, now_ts()).await
+        let now = now_ts();
+        let newest = if messages.is_empty() {
+            0
+        } else {
+            let start = streams::lock(&mut tx, SyncStream::ToDevice).await?;
+            write_batch(&mut tx, start, sender, event_type, &messages, now).await?
+        };
+        federation::enqueue_device_edus(&mut tx, outgoing, now).await?;
+        tx.commit().await?;
+        Ok(Some(newest))
     }
 
     pub async fn add_remote_to_device_messages(
@@ -198,7 +204,9 @@ impl MySqlStore {
             .bind(now)
             .execute(&mut *tx)
             .await?;
-        commit_batch(tx, start, sender, event_type, &messages, now).await
+        let newest = write_batch(&mut tx, start, sender, event_type, &messages, now).await?;
+        tx.commit().await?;
+        Ok(Some(newest))
     }
 
     pub async fn prune_received_to_device(&self, before: Ts) -> Result<u64> {

@@ -311,6 +311,7 @@ starts a temporary server and exercises room creation.
 | `scripts/todevicetest.py` | To-device messages all arrive, however many are waiting, over both sync flavours |
 | `scripts/todeviceretrytest.py` | Two sending devices can use the same transaction ID. Retrying after a restart delivers no extra copies, even to a newly added device. |
 | `scripts/todeviceatomictest.py` | A failed local inbox or transaction write leaves both inboxes empty. Retrying delivers one copy per device. |
+| `scripts/todeviceoutboxtest.py` | A failed federation queue write rolls back the local inbox and both outgoing messages. Retrying queues one message per allowed destination. |
 | `scripts/todevicekepttest.py` | Local and remote messages reach existing devices and leave the inbox at logout. Retrying remote messages that matched no named device or no devices for `*` leaves a later login's inbox empty. |
 | `scripts/crossroomtest.py` | An event cannot pull in another room's events by naming them: prev or auth events of another room are refused, and nothing of a private room comes back through state, state_ids, backfill or event_auth of another room, also from links stored before the fix |
 | `scripts/devicelisttest.py` | Device lists as other servers see them: cross-signing signatures, prev_id, one stream ID per device |

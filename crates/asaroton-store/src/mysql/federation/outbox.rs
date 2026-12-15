@@ -1,6 +1,6 @@
 use ruma::{EventId, OwnedEventId, OwnedServerName, ServerName};
 use serde_json::Value;
-use sqlx::types::Json;
+use sqlx::{MySqlConnection, types::Json};
 
 use super::{MySqlStore, lock_server};
 use crate::{Error, OutboxItem, OutboxKind, Result, Ts, now_ts};
@@ -33,9 +33,44 @@ fn replacement_key(edu: &Value) -> Result<Option<Vec<u8>>> {
         .transpose()?)
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Payload<'a> {
     Pdu(&'a EventId),
     Edu(&'a Value),
+}
+
+pub(super) async fn insert(
+    conn: &mut MySqlConnection,
+    destination: i64,
+    payload: Payload<'_>,
+    subject: Option<&[u8]>,
+    now: Ts,
+) -> Result<()> {
+    let (event, edu, edu_type) = match payload {
+        Payload::Pdu(event) => (Some(event.as_str().as_bytes()), None, None),
+        Payload::Edu(edu) => (
+            None,
+            Some(Json(edu)),
+            edu.get("edu_type")
+                .and_then(Value::as_str)
+                .map(str::as_bytes),
+        ),
+    };
+    // Give every update a fresh ID. A delayed ACK of an older transaction
+    // cannot delete the replacement that still needs to be delivered.
+    sqlx::query(
+        "INSERT INTO federation_outbox
+        (destination_pk,event_id,edu_json,edu_type,replacement_key,created_ts) VALUES (?,?,?,?,?,?)",
+    )
+    .bind(destination)
+    .bind(event)
+    .bind(edu)
+    .bind(edu_type)
+    .bind(subject)
+    .bind(now)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 pub(super) async fn enqueue(
@@ -46,16 +81,9 @@ pub(super) async fn enqueue(
     if destinations.is_empty() {
         return Ok(());
     }
-    let (event, edu, edu_type, subject) = match payload {
-        Payload::Pdu(event) => (Some(event.as_str().as_bytes()), None, None, None),
-        Payload::Edu(edu) => (
-            None,
-            Some(Json(edu)),
-            edu.get("edu_type")
-                .and_then(Value::as_str)
-                .map(str::as_bytes),
-            replacement_key(edu)?,
-        ),
+    let subject = match payload {
+        Payload::Pdu(_) => None,
+        Payload::Edu(edu) => replacement_key(edu)?,
     };
     // Lock overlapping fan-outs in the same order. No snapshot read occurs
     // before acquiring all their locks, so each replacement sees the last commit.
@@ -85,20 +113,7 @@ pub(super) async fn enqueue(
                     .await?;
             }
         }
-        // Give every update a fresh ID. A delayed ACK of an older transaction
-        // cannot delete the replacement that still needs to be delivered.
-        sqlx::query(
-            "INSERT INTO federation_outbox
-            (destination_pk,event_id,edu_json,edu_type,replacement_key,created_ts) VALUES (?,?,?,?,?,?)",
-        )
-        .bind(destination)
-        .bind(event)
-        .bind(edu.as_ref())
-        .bind(edu_type)
-        .bind(subject.as_deref())
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
+        insert(&mut tx, destination, payload, subject.as_deref(), now).await?;
     }
     tx.commit().await?;
     Ok(())

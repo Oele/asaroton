@@ -111,7 +111,7 @@ impl SenderHandle {
         }
     }
 
-    fn notify(&self, fed: &Arc<Federation>, destination: &ServerName, urgent: bool) {
+    pub(super) fn notify(&self, fed: &Arc<Federation>, destination: &ServerName, urgent: bool) {
         // Also covers pending work from an earlier configuration and admin retries.
         if !fed.services.config.allows_federation_with(destination) {
             return;

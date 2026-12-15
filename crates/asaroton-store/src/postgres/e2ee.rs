@@ -1,5 +1,7 @@
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
-use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, ServerName, UserId};
+use ruma::{DeviceId, OwnedDeviceId, OwnedServerName, OwnedUserId, ServerName, UserId};
 use sqlx::{PgConnection, Row};
 
 use super::{
@@ -122,7 +124,6 @@ async fn write_device_keys(
 enum ToDeviceClaim {
     Client { device: String, key: String },
     Remote { origin: String, message_id: String },
-    Deferred,
 }
 
 impl PostgresStore {
@@ -132,6 +133,7 @@ impl PostgresStore {
         sender: &UserId,
         event_type: &str,
         messages: Vec<(OwnedUserId, OwnedDeviceId, serde_json::Value)>,
+        outgoing: BTreeMap<OwnedServerName, serde_json::Value>,
     ) -> Result<Option<i64>> {
         let sender = sender.to_string();
         let event_type = event_type.to_owned();
@@ -169,7 +171,6 @@ impl PostgresStore {
                     .execute(&mut *tx)
                     .await?
                     .rows_affected() == 1,
-                    ToDeviceClaim::Deferred => true,
                 };
                 if !fresh {
                     tx.rollback().await?;
@@ -195,6 +196,20 @@ impl PostgresStore {
                 .bind(contents)
                 .fetch_one(&mut *tx)
                 .await?;
+                if !outgoing.is_empty() {
+                    let (servers, edus): (Vec<_>, Vec<_>) = outgoing.into_iter()
+                        .map(|(server, edu)| (server.to_string(), edu))
+                        .unzip();
+                    sqlx::query(
+                        "INSERT INTO federation_outbox (destination, kind, edu_json, created_ts)
+                         SELECT d, 'edu', e, $3 FROM UNNEST($1::text[], $2::jsonb[]) AS batch(d, e)",
+                    )
+                    .bind(servers)
+                    .bind(edus)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?;
+                }
                 tx.commit().await?;
                 // Zero means the transaction committed without advancing the stream.
                 Ok(Some(newest.unwrap_or_default()))
@@ -584,15 +599,16 @@ impl E2eeStore for PostgresStore {
         &self,
         sender: &UserId,
         device_id: Option<&DeviceId>,
-        txn_key: Option<&str>,
+        txn_key: &str,
         event_type: &str,
         messages: Vec<(OwnedUserId, OwnedDeviceId, serde_json::Value)>,
+        outgoing: BTreeMap<OwnedServerName, serde_json::Value>,
     ) -> Result<Option<i64>> {
-        let claim = txn_key.map_or(ToDeviceClaim::Deferred, |key| ToDeviceClaim::Client {
+        let claim = ToDeviceClaim::Client {
             device: device_id.map_or("", DeviceId::as_str).to_owned(),
-            key: key.to_owned(),
-        });
-        self.deliver_to_devices(claim, sender, event_type, messages)
+            key: txn_key.to_owned(),
+        };
+        self.deliver_to_devices(claim, sender, event_type, messages, outgoing)
             .await
     }
 
@@ -608,7 +624,7 @@ impl E2eeStore for PostgresStore {
             origin: origin.to_string(),
             message_id: message_id.to_owned(),
         };
-        self.deliver_to_devices(claim, sender, event_type, messages)
+        self.deliver_to_devices(claim, sender, event_type, messages, BTreeMap::new())
             .await
     }
 

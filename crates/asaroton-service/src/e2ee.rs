@@ -593,6 +593,9 @@ impl Services {
         if !self.store.is_shadow_banned(sender).await? {
             for (user, per_device) in messages {
                 if !self.is_local(user) {
+                    if !self.config.allows_federation_with(user.server_name()) {
+                        continue;
+                    }
                     let entry = by_server.entry(user.server_name().to_owned()).or_default();
                     let devices: serde_json::Map<String, Value> = per_device
                         .iter()
@@ -609,46 +612,38 @@ impl Services {
                 });
             }
         }
-        let local_only = by_server.is_empty();
-        if local_only || !rows.is_empty() {
-            let Some(newest) = self
-                .store
-                .add_client_to_device_messages(
-                    sender,
-                    device_id,
-                    local_only.then_some(txn_key),
-                    event_type,
-                    rows,
-                )
-                .await?
-            else {
-                return Ok(());
-            };
-            if newest > 0 {
-                self.wake_when_reportable(asaroton_store::SyncStream::ToDevice, newest, recipients);
-            }
-        }
-        if local_only {
-            return Ok(());
-        }
-        // Leave the ID available until all remote sends have been scheduled.
-        for (server, msgs) in by_server {
-            self.send_edu_to(
-                vec![server],
-                json!({
+        let destinations: Vec<_> = by_server.keys().cloned().collect();
+        let outgoing = by_server
+            .into_iter()
+            .map(|(server, msgs)| {
+                let edu = json!({
                     "edu_type": "m.direct_to_device",
                     "content": {
                         "sender": sender, "type": event_type,
                         "message_id": asaroton_auth::token::generate_session_id(),
                         "messages": msgs,
                     },
-                }),
-            );
+                });
+                (server, edu)
+            })
+            .collect();
+        let Some(newest) = self
+            .store
+            .add_client_to_device_messages(sender, device_id, txn_key, event_type, rows, outgoing)
+            .await?
+        else {
+            return Ok(());
+        };
+        // Both readers and federation workers must see the committed batch.
+        if newest > 0 {
+            self.wake_when_reportable(asaroton_store::SyncStream::ToDevice, newest, recipients);
         }
-        let marker: ruma::OwnedEventId = "$to_device".try_into().unwrap_or_else(|_| unreachable!());
-        self.store
-            .set_txn_event(sender, device_id, txn_key, &marker, None)
-            .await?;
+        if !destinations.is_empty() {
+            let hooks = self.federation();
+            for server in destinations {
+                hooks.wake_to_device(&server);
+            }
+        }
         Ok(())
     }
 

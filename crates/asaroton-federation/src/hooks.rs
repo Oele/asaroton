@@ -73,6 +73,10 @@ impl FederationHooks for Hooks {
         self.0.queue_edu(destinations, edu).await;
     }
 
+    fn wake_to_device(&self, destination: &ruma::ServerName) {
+        self.0.sender.notify(&self.0, destination, true);
+    }
+
     async fn remote_join(
         &self,
         user_id: &UserId,

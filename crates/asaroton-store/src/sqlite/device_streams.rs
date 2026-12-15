@@ -1,6 +1,8 @@
 //! E2EE device-list changes and per-device inboxes used by incremental sync.
 
-use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, ServerName, UserId};
+use std::collections::BTreeMap;
+
+use ruma::{DeviceId, OwnedDeviceId, OwnedServerName, OwnedUserId, ServerName, UserId};
 use serde_json::Value;
 use sqlx::{Sqlite, Transaction, types::Json};
 
@@ -137,36 +139,34 @@ impl SqliteStore {
         Ok(at)
     }
 
-    /// Local-only sends claim the client transaction in the same commit as the inboxes.
-    /// Mixed sends leave that claim to the caller after remote dispatch.
+    /// Record the client transaction, local inboxes and federation outbox together.
     pub async fn add_client_to_device_messages(
         &self,
         sender: &UserId,
         device_id: Option<&DeviceId>,
-        txn_key: Option<&str>,
+        txn_key: &str,
         event_type: &str,
         messages: Vec<(OwnedUserId, OwnedDeviceId, Value)>,
+        outgoing: BTreeMap<OwnedServerName, Value>,
     ) -> Result<Option<i64>> {
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let now = now_ts();
-        if let Some(key) = txn_key {
-            let claimed = sqlx::query(
-                "INSERT INTO event_txn_ids (user_id, device_id, txn_id, event_id, created_ts)
-                 VALUES (?, ?, ?, '$to_device', ?) ON CONFLICT DO NOTHING",
-            )
-            .bind(sender.as_str())
-            .bind(device_id.map_or("", DeviceId::as_str))
-            .bind(key)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-            if claimed == 0 {
-                tx.rollback().await?;
-                return Ok(None);
-            }
+        let claimed = sqlx::query(
+            "INSERT INTO event_txn_ids (user_id, device_id, txn_id, event_id, created_ts)
+             VALUES (?, ?, ?, '$to_device', ?) ON CONFLICT DO NOTHING",
+        )
+        .bind(sender.as_str())
+        .bind(device_id.map_or("", DeviceId::as_str))
+        .bind(txn_key)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if claimed == 0 {
+            tx.rollback().await?;
+            return Ok(None);
         }
-        Self::commit_device_messages(tx, sender, event_type, messages, now).await
+        Self::commit_device_messages(tx, sender, event_type, messages, outgoing, now).await
     }
 
     /// Claim the origin's EDU ID and publish its entire recipient list in one transaction.
@@ -195,7 +195,7 @@ impl SqliteStore {
             tx.rollback().await?;
             return Ok(None);
         }
-        Self::commit_device_messages(tx, sender, event_type, messages, now).await
+        Self::commit_device_messages(tx, sender, event_type, messages, BTreeMap::new(), now).await
     }
 
     async fn commit_device_messages(
@@ -203,6 +203,7 @@ impl SqliteStore {
         sender: &UserId,
         event_type: &str,
         messages: Vec<(OwnedUserId, OwnedDeviceId, Value)>,
+        outgoing: BTreeMap<OwnedServerName, Value>,
         now: Ts,
     ) -> Result<Option<i64>> {
         // Number only the surviving recipients in input order. The writer owns the
@@ -233,6 +234,17 @@ impl SqliteStore {
             .fetch_one(&mut *tx)
             .await?
         };
+        if !outgoing.is_empty() {
+            // Each destination has its own complete EDU. Keep every message in order.
+            sqlx::query(
+                "INSERT INTO federation_outbox (destination, kind, edu_json, created_ts)
+                 SELECT key, 'edu', value, ? FROM json_each(?)",
+            )
+            .bind(now)
+            .bind(Json(outgoing))
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
         Ok(Some(newest))
     }

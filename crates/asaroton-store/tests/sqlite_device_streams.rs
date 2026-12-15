@@ -2,11 +2,15 @@
 #![cfg(feature = "sqlite")]
 #![allow(clippy::unwrap_used)]
 
+use std::collections::BTreeMap;
+
 use asaroton_store::{
-    NewUser, Result, RoomStore, ToDeviceMessage,
+    FederationStore, NewUser, OutboxKind, Result, RoomStore, ToDeviceMessage,
     sqlite::{MIGRATOR, SqliteStore},
 };
-use ruma::{DeviceId, OwnedDeviceId, UserId, device_id, event_id, server_name, user_id};
+use ruma::{
+    DeviceId, OwnedDeviceId, OwnedServerName, UserId, device_id, event_id, server_name, user_id,
+};
 use serde_json::{Value, json};
 use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 use tempfile::{TempDir, tempdir};
@@ -108,7 +112,7 @@ async fn client_batch_rolls_back_with_its_marker_and_concurrent_retries_deliver_
     .execute(&mut conn)
     .await?;
     let error = a
-        .add_client_to_device_messages(alice, phone, Some(key), "m.test", batch())
+        .add_client_to_device_messages(alice, phone, key, "m.test", batch(), BTreeMap::new())
         .await
         .unwrap_err();
     assert!(error.to_string().contains("queue interrupted"), "{error}");
@@ -120,8 +124,8 @@ async fn client_batch_rolls_back_with_its_marker_and_concurrent_retries_deliver_
         .await?;
 
     let (one, two) = tokio::join!(
-        a.add_client_to_device_messages(alice, phone, Some(key), "m.test", batch()),
-        b.add_client_to_device_messages(alice, phone, Some(key), "m.test", batch()),
+        a.add_client_to_device_messages(alice, phone, key, "m.test", batch(), BTreeMap::new()),
+        b.add_client_to_device_messages(alice, phone, key, "m.test", batch(), BTreeMap::new()),
     );
     let mut results = [one?, two?];
     results.sort_unstable();
@@ -135,43 +139,109 @@ async fn client_batch_rolls_back_with_its_marker_and_concurrent_retries_deliver_
     Ok(())
 }
 
+fn outgoing_edus() -> BTreeMap<OwnedServerName, Value> {
+    [
+        server_name!("one.example"),
+        server_name!("two.example:8448"),
+    ]
+    .into_iter()
+    .map(|server| {
+        let recipient = format!("@bob:{server}");
+        let edu = json!({
+            "edu_type": "m.direct_to_device",
+            "content": {
+                "sender": "@alice:local.test", "type": "m.test", "message_id": server,
+                "messages": { (recipient): {"*": {"text": "☀", "nested": [true, null]}} }
+            }
+        });
+        (server.to_owned(), edu)
+    })
+    .collect()
+}
+
+async fn check_outgoing(db: &SqliteStore) -> Result<()> {
+    let expected = outgoing_edus();
+    assert_eq!(
+        db.outbox_destinations().await?,
+        expected.keys().cloned().collect::<Vec<_>>()
+    );
+    for (server, edu) in expected {
+        let items = db.outbox_for(&server, 0, 10, &[]).await?;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, OutboxKind::Edu(edu));
+    }
+    Ok(())
+}
+
 #[tokio::test]
-async fn mixed_batches_defer_the_marker_and_empty_local_batches_claim_it_per_device() -> Result<()>
-{
+async fn outbox_failure_rolls_back_both_destinations_local_delivery_and_claim() -> Result<()> {
     let (_dir, url, db) = open().await;
     let alice = user_id!("@alice:local.test");
     let device = device_id!("A");
     seed_devices(&db, alice, &[device]).await?;
-    let row = || vec![(alice.to_owned(), device.to_owned(), json!(1))];
-    assert_eq!(
-        db.add_client_to_device_messages(alice, None, None, "m.test", row())
-            .await?,
-        Some(1)
-    );
+    let key = "to_device:mixed";
+    let send = || {
+        db.add_client_to_device_messages(
+            alice,
+            Some(device),
+            key,
+            "m.test",
+            vec![(alice.to_owned(), device.to_owned(), json!(1))],
+            outgoing_edus(),
+        )
+    };
     let mut conn = SqliteConnection::connect(&url).await?;
-    let markers: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM event_txn_ids")
-        .fetch_one(&mut conn)
-        .await?;
-    assert_eq!(markers, 0);
-
-    let key = Some("to_device:empty");
+    sqlx::query(
+        "CREATE TRIGGER reject_outgoing AFTER INSERT ON federation_outbox
+         WHEN (SELECT COUNT(*) FROM federation_outbox) = 2
+         BEGIN SELECT RAISE(ABORT, 'outbox interrupted'); END",
+    )
+    .execute(&mut conn)
+    .await?;
+    let error = send().await.unwrap_err();
+    assert!(error.to_string().contains("outbox interrupted"), "{error}");
     assert_eq!(
-        db.add_client_to_device_messages(alice, None, key, "m.test", vec![])
+        db.outbox_destinations().await?,
+        Vec::<OwnedServerName>::new()
+    );
+    assert_eq!(stored_devices(&url).await?, Vec::<String>::new());
+    assert_eq!(db.get_txn_event(alice, Some(device), key).await?, None);
+    assert_eq!(db.stream_positions().await?.to_device, 0);
+    sqlx::query("DROP TRIGGER reject_outgoing")
+        .execute(&mut conn)
+        .await?;
+
+    assert_eq!(send().await?, Some(1));
+    assert_eq!(send().await?, None);
+    assert_eq!(stored_devices(&url).await?, ["A"]);
+    assert_eq!(db.stream_positions().await?.to_device, 1);
+    check_outgoing(&db).await
+}
+
+#[tokio::test]
+async fn empty_and_remote_only_sends_claim_the_key_without_advancing_sync() -> Result<()> {
+    let (_dir, _url, db) = open().await;
+    let alice = user_id!("@alice:local.test");
+    let device = device_id!("A");
+    seed_devices(&db, alice, &[device]).await?;
+    let key = "to_device:empty";
+    assert_eq!(
+        db.add_client_to_device_messages(alice, None, key, "m.test", vec![], BTreeMap::new())
             .await?,
         Some(0)
     );
+    let send = |scope| {
+        db.add_client_to_device_messages(alice, scope, key, "m.test", vec![], outgoing_edus())
+    };
+    assert_eq!(send(None).await?, None);
     assert_eq!(
-        db.add_client_to_device_messages(alice, None, key, "m.test", row())
-            .await?,
-        None
+        db.outbox_destinations().await?,
+        Vec::<OwnedServerName>::new()
     );
-    assert_eq!(
-        db.add_client_to_device_messages(alice, Some(device), key, "m.test", row())
-            .await?,
-        Some(2)
-    );
-    assert_eq!(stored_devices(&url).await?, ["A", "A"]);
-    Ok(())
+    assert_eq!(send(Some(device)).await?, Some(0));
+    assert_eq!(send(Some(device)).await?, None);
+    assert_eq!(db.stream_positions().await?.to_device, 0);
+    check_outgoing(&db).await
 }
 
 #[tokio::test]

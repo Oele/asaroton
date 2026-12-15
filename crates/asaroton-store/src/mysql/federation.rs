@@ -1,5 +1,7 @@
 //! Durable queue, retry state, inbound responses and remote invitation state.
 
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use ruma::{EventId, OwnedServerName, RoomId, ServerName, UserId};
 use serde_json::Value;
@@ -33,6 +35,23 @@ async fn lock_server(conn: &mut MySqlConnection, server: &ServerName) -> Result<
     .fetch_optional(conn)
     .await?
     .ok_or_else(|| Error::Refused("federation server identity digest collision".into()))
+}
+
+/// Each destination receives its own device payload. Take all destination
+/// locks in the same order as ordinary federation fan-out before writing.
+pub(super) async fn enqueue_device_edus(
+    conn: &mut MySqlConnection,
+    outgoing: BTreeMap<OwnedServerName, Value>,
+    now: Ts,
+) -> Result<()> {
+    let mut locked = Vec::with_capacity(outgoing.len());
+    for (name, edu) in outgoing {
+        locked.push((lock_server(conn, &name).await?, edu));
+    }
+    for (destination, edu) in locked {
+        outbox::insert(conn, destination, outbox::Payload::Edu(&edu), None, now).await?;
+    }
+    Ok(())
 }
 
 #[async_trait]
