@@ -363,7 +363,7 @@ starts a temporary server and exercises room creation.
 | `scripts/fedsendertest.py` | The federation sender: order, retries, what a failing destination costs the others |
 | `scripts/fedcontacttest.py` | Contact from a destination ends the backoff towards it, except a delay it asked for |
 | `scripts/fedrechecktest.py` | Events that could not be checked when they came are checked again later |
-| `scripts/fedrelaytest.py` | Events that arrive through a third server |
+| `scripts/fedrelaytest.py` | Events relayed by a third server. Two servers using the same transaction ID get their own original replies after the receiver restarts, without rewriting either stored reply. |
 | `scripts/keyrotationtest.py` | A server that changes its signing key |
 | `scripts/outboundtest.py` | Requests to addresses somebody else chose (previews, pushers, media) reach public addresses only |
 | `scripts/remoteleavetest.py` | Leaving and being removed from rooms on other servers |
