@@ -614,27 +614,43 @@ def signed_event(server, key, key_id, event):
     return "$" + b64(hashlib.sha256(canonical(redacted)).digest(), urlsafe=True), event
 
 
+def _cleanup_lab(servers, works, created_databases, *, keep_on_failure):
+    """Try every stop before removing any storage a server might still use."""
+    stopped = False
+    try:
+        # ExitStack runs every callback even if a previous one raises.
+        with ExitStack() as stopping:
+            for hs in reversed(servers):
+                stopping.callback(hs.stop)
+        stopped = True
+    finally:
+        if not stopped or KEEP or (keep_on_failure and failures):
+            if works:
+                print("kept:", *works)
+            if created_databases:
+                print("kept databases:", *created_databases)
+        else:
+            with ExitStack() as cleanup:
+                for work in reversed(works):
+                    cleanup.callback(shutil.rmtree, work, ignore_errors=True)
+                for database in reversed(created_databases):
+                    cleanup.callback(drop_database, database)
+
+
 @contextmanager
 def single_server(peers, *, keep_on_failure=False, **config):
     """Own one lab server, its work directory and the database this run creates."""
     work = tempfile.mkdtemp(prefix="fedlab-")
-    created_database = False
+    servers = []
+    created_databases = []
     try:
         hs = Homeserver(work, peers, database=DATABASE, **config)
         psql(f"CREATE DATABASE {DATABASE}")
-        created_database = True
-        try:
-            yield hs
-        finally:
-            hs.stop()
+        created_databases.append(DATABASE)
+        servers.append(hs)
+        yield hs
     finally:
-        if KEEP or (keep_on_failure and failures):
-            resources = f"{work} and database {DATABASE}" if created_database else work
-            print(f"kept: {resources}")
-        else:
-            if created_database:
-                drop_database(DATABASE)
-            shutil.rmtree(work, ignore_errors=True)
+        _cleanup_lab(servers, [work], created_databases, keep_on_failure=keep_on_failure)
 
 
 def serve_url():
@@ -694,18 +710,7 @@ def run_pair(scenario, hs1_config="", hs2_config="", *, hs1_peers=(), sqlite_pri
             hs.start()
         scenario(hs1, hs2)
     finally:
-        for hs in servers:
-            hs.stop()
-        if KEEP or failures:
-            if works:
-                print("kept:", *works)
-            if created_databases:
-                print("kept databases:", *created_databases)
-        else:
-            for database in created_databases:
-                drop_database(database)
-            for work in works:
-                shutil.rmtree(work, ignore_errors=True)
+        _cleanup_lab(servers, works, created_databases, keep_on_failure=True)
     print("\nFAILED" if failures else "\nall passed")
     sys.exit(1 if failures else 0)
 

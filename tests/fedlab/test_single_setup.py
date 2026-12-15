@@ -34,6 +34,11 @@ class SingleSetup(unittest.TestCase):
     def run_lab(self):
         fedlab.run_lab(["peer"], self.scenario)
 
+    def run_exit_cleanup(self):
+        self.at_exit.assert_called_once()
+        cleanup, *args = self.at_exit.call_args.args
+        cleanup(*args, **self.at_exit.call_args.kwargs)
+
     def check_database_collision(self, run, keep=False):
         sql = "CREATE DATABASE single_lab_db"
         error = subprocess.CalledProcessError(1, ["psql", "-c", sql])
@@ -84,9 +89,37 @@ class SingleSetup(unittest.TestCase):
         self.create.assert_called_once_with("CREATE DATABASE single_lab_db")
         self.drop.assert_not_called()
         self.assertTrue(list(self.work.iterdir()))
-        self.at_exit.assert_called_once()
-        cleanup, *args = self.at_exit.call_args.args
-        cleanup(*args, **self.at_exit.call_args.kwargs)
+        self.run_exit_cleanup()
+        self.hs.stop.assert_called_once()
+        self.drop.assert_called_once_with("single_lab_db")
+        self.assertEqual(list(self.work.iterdir()), [])
+
+    def check_failed_stop(self, run):
+        error = RuntimeError("stop failed")
+        self.hs.stop.side_effect = error
+        output = io.StringIO()
+        with redirect_stdout(output), self.assertRaises(RuntimeError) as raised:
+            run()
+        self.assertIs(raised.exception, error)
+        self.hs.stop.assert_called_once()
+        self.drop.assert_not_called()
+        directory, = self.work.iterdir()
+        self.assertIn(str(directory), output.getvalue())
+        self.assertIn("single_lab_db", output.getvalue())
+
+    def test_run_lab_keeps_resources_on_stop_failure(self):
+        self.check_failed_stop(self.run_lab)
+
+    def test_serve_url_keeps_resources_on_stop_failure_at_exit(self):
+        self.assertEqual(fedlab.serve_url(), self.hs.url)
+        self.check_failed_stop(self.run_exit_cleanup)
+
+    def test_drop_failure_still_removes_work_directory(self):
+        error = subprocess.CalledProcessError(1, ["dropdb", "single_lab_db"])
+        self.drop.side_effect = error
+        with redirect_stdout(io.StringIO()), self.assertRaises(subprocess.CalledProcessError) as raised:
+            self.run_lab()
+        self.assertIs(raised.exception, error)
         self.hs.stop.assert_called_once()
         self.drop.assert_called_once_with("single_lab_db")
         self.assertEqual(list(self.work.iterdir()), [])

@@ -1,4 +1,4 @@
-"""Check which resources a two-server lab owns when database creation fails."""
+"""Check resource ownership during two-server lab setup and teardown."""
 import io
 import subprocess
 import sys
@@ -48,6 +48,44 @@ class PairSetup(unittest.TestCase):
     def test_existing_second_database(self):
         self.fail_create(2)
         self.drop.assert_called_once_with("pair_hs1")
+        self.assertEqual(list(self.work.iterdir()), [])
+
+    def test_stop_error_still_stops_both_and_reports_owned_resources(self):
+        for index, primary_url in ((0, None), (1, None), (0, "mysql://localhost/sync_primary")):
+            with self.subTest(index=index, primary_url=primary_url):
+                scenario = Mock()
+                output = io.StringIO()
+                error = RuntimeError("stop failed")
+                results = [None, None]
+                results[index] = error
+                with (
+                    patch.object(fedlab.Homeserver, "stop", autospec=True, side_effect=results) as stop,
+                    redirect_stdout(output),
+                    self.assertRaises(RuntimeError) as raised,
+                ):
+                    fedlab.run_pair(scenario, primary_storage_url=primary_url)
+                self.assertIs(raised.exception, error)
+                first, peer = scenario.call_args.args
+                self.assertEqual(stop.call_args_list, [call(first), call(peer)])
+                self.drop.assert_not_called()
+                report = output.getvalue()
+                for hs in (first, peer):
+                    self.assertTrue(Path(hs.work).is_dir())
+                    self.assertIn(str(hs.work), report)
+                self.assertIn("pair_hs2", report)
+                if primary_url is None:
+                    self.assertIn("pair_hs1", report)
+                else:
+                    self.assertNotIn("pair_hs1", report)
+                    self.assertNotIn(primary_url, report)
+
+    def test_drop_error_still_drops_peer_and_removes_work(self):
+        error = OSError("could not launch psql")
+        self.drop.side_effect = [error, None]
+        with self.assertRaises(OSError) as raised:
+            fedlab.run_pair(Mock())
+        self.assertIs(raised.exception, error)
+        self.assertEqual(self.drop.call_args_list, [call("pair_hs1"), call("pair_hs2")])
         self.assertEqual(list(self.work.iterdir()), [])
 
     def test_sqlite_primary_owns_its_file_and_only_creates_the_postgres_peer(self):
