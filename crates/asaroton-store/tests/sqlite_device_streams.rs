@@ -107,12 +107,12 @@ async fn client_batch_rolls_back_with_its_marker_and_concurrent_retries_deliver_
     )
     .execute(&mut conn)
     .await?;
-    assert!(
-        a.add_client_to_device_messages(alice, phone, Some(key), "m.test", batch())
-            .await
-            .is_err()
-    );
-    assert!(stored_devices(&url).await?.is_empty());
+    let error = a
+        .add_client_to_device_messages(alice, phone, Some(key), "m.test", batch())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("queue interrupted"), "{error}");
+    assert_eq!(stored_devices(&url).await?, Vec::<String>::new());
     assert_eq!(b.get_txn_event(alice, phone, key).await?, None);
     assert_eq!(b.stream_positions().await?.to_device, 0);
     sqlx::query("DROP TRIGGER reject_publish")
