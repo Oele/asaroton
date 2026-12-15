@@ -6,6 +6,21 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 REPO=$PWD
 COMPLEMENT_DIR=${COMPLEMENT_DIR:-$HOME/src/complement}
+
+# An isolated retry can name the package that contained the test in the full run.
+# Keep the normal package set when the launcher cannot identify a unique match.
+valid_retry_package() {
+    local LC_ALL=C
+    [[ $1 =~ ^\./tests(/[a-zA-Z0-9_-]+)*$ ]]
+}
+retry_package=${ASAROTON_COMPLEMENT_RETRY_PACKAGE:-}
+if [[ -n $retry_package ]]; then
+    if ! valid_retry_package "$retry_package" || [[ ${COMPLEMENT_ENABLE_DIRTY_RUNS:-} != 0 ]]; then
+        echo "ASAROTON_COMPLEMENT_RETRY_PACKAGE requires one package in ./tests and COMPLEMENT_ENABLE_DIRTY_RUNS=0" >&2
+        exit 2
+    fi
+fi
+
 # One image tag per checkout (the directory's name), so that runs from two worktrees, or the
 # nightly run beside a daytime one, never test each other's build under a shared tag.
 CHECKOUT_TAG=$(printf %s "${REPO##*/}" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9_.-' '-' | cut -c1-100)
@@ -76,4 +91,4 @@ if [ -z "${COMPLEMENT_ALL:-}" ]; then
   ' "$REPO/tests/complement/expected-failures.txt" | paste -sd'|')
   [ -n "$PATTERN" ] && SKIP=(-skip "$PATTERN")
 fi
-exec go test -count=1 -v -timeout "${COMPLEMENT_TIMEOUT:-90m}" "${SKIP[@]}" ./tests/... "$@"
+exec go test -count=1 -v -timeout "${COMPLEMENT_TIMEOUT:-90m}" "${SKIP[@]}" "${retry_package:-./tests/...}" "$@"
