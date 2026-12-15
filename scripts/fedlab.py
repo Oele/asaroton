@@ -131,9 +131,11 @@ class Peer:
     policy server, 404 M_UNRECOGNIZED like any other unknown endpoint. "sign": signs with
     `policy_key`, a key of its own apart from the server key. "refuse": answers
     `policy_refusal` with `policy_refusal_status` (400). "wrong": a well-formed signature by some other key. "hang": answers
-    only after `policy_hang` seconds."""
+    only after `policy_hang` seconds.
 
-    def __init__(self, label):
+    `make_server(handler)` can select a listener before the serving thread starts."""
+
+    def __init__(self, label, *, make_server=None):
         self.label = label
         self.key = SigningKey.generate()
         # The server its requests are signed for: the lab's homeserver, unless a test with
@@ -211,7 +213,7 @@ class Peer:
 
             do_POST = do_PUT
 
-        self.httpd = lab_http_server(Handler)
+        self.httpd = (make_server or lab_http_server)(Handler)
         self.httpd.daemon_threads = True
         self.port = self.httpd.server_address[1]
         self.name = f"127.0.0.1:{self.port}"
@@ -675,11 +677,13 @@ def serve_url():
 
 
 def run_pair(scenario, hs1_config="", hs2_config="", *, hs1_peers=(), sqlite_primary=False,
-             primary_storage_url=None):
+             primary_storage_url=None, configure=None):
     """Start two homeservers that federate with each other over plain HTTP, each with its own
     database, run `scenario(hs1, hs2)`, clean up and exit with the result. Their server names
     are `127.0.0.1:<federation port>`; `hsN_config` is appended to that server's
     configuration. HS1 may also federate with the mock servers in `hs1_peers`.
+    `configure(hs1, hs2)` can add peers that depend on the assigned server names
+    before either server starts.
     With sqlite_primary, HS1 uses a private SQLite file. With primary_storage_url, the
     caller owns HS1's database and its cleanup. HS2 always uses PostgreSQL."""
     if sqlite_primary and primary_storage_url is not None:
@@ -706,6 +710,8 @@ def run_pair(scenario, hs1_config="", hs2_config="", *, hs1_peers=(), sqlite_pri
         hs1, hs2 = servers
         hs1.peers = [hs2, *hs1_peers]
         hs2.peers = [hs1]
+        if configure is not None:
+            configure(hs1, hs2)
         for hs in servers:
             hs.start()
         scenario(hs1, hs2)

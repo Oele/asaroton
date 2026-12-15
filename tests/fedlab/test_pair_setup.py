@@ -9,23 +9,25 @@ from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-# The lab's mock peers need PyNaCl for signing. Database setup uses no peers.
+# No messages are signed during lab setup.
 with patch.dict(sys.modules, {"nacl.signing": Mock()}):
     import fedlab
 
 
-class PairSetup(unittest.TestCase):
+class PairLab(unittest.TestCase):
     def setUp(self):
         self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(tempfile, "tempdir", str(self.work)))
         self.enterContext(patch.object(fedlab, "BINARY", __file__))
         self.enterContext(patch.object(fedlab, "DATABASE", "pair"))
         self.enterContext(patch.object(fedlab, "KEEP", False))
-        self.enterContext(patch.object(fedlab, "free_port", return_value=25000))
-        self.start = self.enterContext(patch.object(fedlab.Homeserver, "start"))
+        self.enterContext(patch.object(fedlab, "free_port", side_effect=range(25000, 26000)))
+        self.start = self.enterContext(patch.object(fedlab.Homeserver, "start", autospec=True))
         self.create = self.enterContext(patch.object(fedlab, "psql"))
         self.drop = self.enterContext(patch.object(fedlab, "drop_database"))
 
+
+class PairSetup(PairLab):
     def fail_create(self, index):
         statements = [f"CREATE DATABASE pair_hs{n}" for n in range(1, index + 1)]
         error = subprocess.CalledProcessError(1, ["psql", "-c", statements[-1]])
@@ -126,6 +128,82 @@ class PairSetup(unittest.TestCase):
         self.assertTrue(kept)
         for directory in kept:
             self.assertIn(str(directory), output)
+
+
+class BackfillSetup(PairLab):
+    def setUp(self):
+        super().setUp()
+        self.stop = self.enterContext(patch.object(fedlab.Homeserver, "stop", autospec=True))
+        self.listen = self.enterContext(patch.object(fedlab, "lab_http_server"))
+        self.listen.return_value.server_address = ("127.0.0.1", 20000)
+        self.thread = self.enterContext(patch.object(fedlab.threading, "Thread"))
+        # Import after patching so direct imports get the same fakes.
+        with patch.dict(sys.modules, {"fedlab": fedlab}):
+            sys.modules.pop("backfillordertest", None)
+            import backfillordertest
+        self.main = backfillordertest.main
+        self.run_scenario = self.enterContext(patch.object(backfillordertest, "run"))
+
+    def assert_cleaned(self, databases):
+        self.assertCountEqual(self.drop.call_args_list, [call(db) for db in databases])
+        self.assertEqual(list(self.work.iterdir()), [])
+
+    def test_existing_second_database(self):
+        error = subprocess.CalledProcessError(1, ["psql"])
+        self.create.side_effect = [None, error]
+        with self.assertRaises(subprocess.CalledProcessError) as raised:
+            self.main()
+        self.assertIs(raised.exception, error)
+        self.assertEqual(self.create.call_args_list,
+                         [call("CREATE DATABASE pair_hs1"), call("CREATE DATABASE pair_hs2")])
+        self.start.assert_not_called()
+        self.run_scenario.assert_not_called()
+        self.assert_cleaned(["pair_hs1"])
+
+    def test_peer_setup_failure(self):
+        self.listen.side_effect = OSError("mock listener failed")
+        with self.assertRaises(OSError):
+            self.main()
+        self.start.assert_not_called()
+        self.run_scenario.assert_not_called()
+        self.assert_cleaned(["pair_hs1", "pair_hs2"])
+
+    def test_both_servers_start_with_the_same_mock(self):
+        unused = Mock(server_address=("127.0.0.1", 30000))
+        chosen = self.listen.return_value
+        self.listen.side_effect = [unused, chosen]
+        started = []
+        self.start.side_effect = lambda hs: started.append((hs, list(hs.peers)))
+
+        def verify(first, second):
+            bad = second.peers[-1]
+            self.assertCountEqual(started, [(first, [second, bad]), (second, [first, bad])])
+            self.assertEqual(bad.destination, second.name)
+            self.assertIs(bad.httpd, chosen)
+            self.assertLess(bad.name, second.name)
+
+        self.run_scenario.side_effect = verify
+        with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as exit_status:
+            self.main()
+        self.assertEqual(exit_status.exception.code, 0)
+        self.run_scenario.assert_called_once()
+        unused.server_close.assert_called_once_with()
+        self.thread.assert_called_once_with(target=chosen.serve_forever, daemon=True)
+        self.thread.return_value.start.assert_called_once_with()
+        self.assertCountEqual(self.stop.call_args_list, [call(hs) for hs, _ in started])
+        self.assert_cleaned(["pair_hs1", "pair_hs2"])
+
+    def test_no_earlier_name_uses_last_listener(self):
+        listeners = [Mock(server_address=("127.0.0.1", port)) for port in range(30000, 30051)]
+        self.listen.side_effect = listeners
+        with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as exit_status:
+            self.main()
+        self.assertEqual(exit_status.exception.code, 0)
+        for unused in listeners[:-1]:
+            unused.server_close.assert_called_once_with()
+        self.thread.assert_called_once_with(target=listeners[-1].serve_forever, daemon=True)
+        self.run_scenario.assert_called_once()
+        self.assert_cleaned(["pair_hs1", "pair_hs2"])
 
 
 if __name__ == "__main__":

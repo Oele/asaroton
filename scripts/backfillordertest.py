@@ -20,51 +20,40 @@ Needs what scripts/fedlab.py needs. Takes about twenty seconds.
 
 Usage: scripts/backfillordertest.py [--keep]     (--keep leaves the work directories and databases)
 """
-import re, shutil, sys, tempfile, time, urllib.parse
+import re, time, urllib.parse
 
 import fedlab
-from fedlab import DATABASE, Homeserver, Peer, check, psql, signed_event
+from fedlab import Peer, check, signed_event
 
 q = urllib.parse.quote
 
 
 def main():
-    works = [tempfile.mkdtemp(prefix=f"fedlab-hs{n}-") for n in (1, 2)]
-    hs1 = Homeserver(works[0], [], server_name=None, database=f"{DATABASE}_hs1")
-    hs2 = Homeserver(works[1], [hs1], server_name=None, database=f"{DATABASE}_hs2")
-    # A mock whose name sorts before hs2's, so that the old order asks it first.
-    bad = Peer("bad")
-    for _ in range(50):
-        if bad.name < hs2.name:
-            break
-        bad = Peer("bad")
+    fedlab.run_pair(run, configure=configure)
+
+
+def configure(hs1, hs2):
+    def make_server(handler):
+        # Prefer a name that the old order would ask first. Only the chosen
+        # listener needs a serving thread.
+        for _ in range(50):
+            server = fedlab.lab_http_server(handler)
+            host, port = server.server_address
+            if f"{host}:{port}" < hs2.name:
+                return server
+            server.server_close()
+        return fedlab.lab_http_server(handler)
+
+    bad = Peer("bad", make_server=make_server)
     if bad.name > hs2.name:
-        # The new order does not depend on it; only the old one would not ask `bad` first.
-        print(f"note: no mock port sorts before hs2's ({hs2.name}); the old order would ask hs2 first")
+        print(f"No mock port sorted before {hs2.name}. The old order would ask hs2 first.")
     bad.destination = hs2.name
-    hs1.peers = [hs2, bad]
-    hs2.peers = [hs1, bad]
-    for hs in (hs1, hs2):
-        psql(f"CREATE DATABASE {hs.database}")
-    try:
-        hs1.start()
-        hs2.start()
-        run(hs1, hs2, bad)
-    finally:
-        for hs in (hs1, hs2):
-            hs.stop()
-        if fedlab.KEEP or fedlab.failures:
-            print(f"kept: {' '.join(works)} and databases {hs1.database} {hs2.database}")
-        else:
-            for hs in (hs1, hs2):
-                fedlab.drop_database(hs.database)
-            for work in works:
-                shutil.rmtree(work, ignore_errors=True)
-    print("\nFAILED" if fedlab.failures else "\nall passed")
-    sys.exit(1 if fedlab.failures else 0)
+    hs1.peers.append(bad)
+    hs2.peers.append(bad)
 
 
-def run(hs1, hs2, bad):
+def run(hs1, hs2):
+    bad = hs2.peers[-1]
     alice, a = hs2.register("alice")
     st, r = hs2.req("POST", "/_matrix/client/v3/createRoom", {"preset": "public_chat", "room_version": "11"}, a)
     assert st == 200, r
