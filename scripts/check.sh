@@ -25,6 +25,7 @@ python3 -I tests/deploy/test_deploy_soak.py
 python3 -I tests/deploy/test_deploy_status.py
 python3 -I tests/fedlab/test_pair_setup.py
 python3 -I tests/fedlab/test_ports.py
+python3 -I tests/fedlab/test_remote_leave_interrupt.py
 python3 -I tests/fedlab/test_single_setup.py
 python3 -I tests/loadtest/test_arguments.py
 python3 -I tests/migration/test_compare_synapse.py

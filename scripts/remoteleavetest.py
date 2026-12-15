@@ -21,6 +21,34 @@ from nacl.signing import VerifyKey
 from fedlab import KEPT_TOP, SERVER_NAME, SHARED_SECRET, canonical, check, free_port, run_lab, signed_event
 
 
+def run_interrupted(command, ready, *, timeout=60):
+    """Interrupt the child once ready, sharing one deadline across both waits."""
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
+        interrupted = False
+        try:
+            while True:
+                if not interrupted and ready():
+                    child.send_signal(signal.SIGINT)
+                    interrupted = True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                # Drain both pipes while waiting for the mock servers. A verbose
+                # child could otherwise block on output before sending a leave.
+                try:
+                    out, err = child.communicate(timeout=remaining if interrupted else min(0.02, remaining))
+                except subprocess.TimeoutExpired:
+                    if interrupted:
+                        raise
+                    continue
+                return subprocess.CompletedProcess(command, child.returncode, out, err)
+        finally:
+            # Popen's context manager closes the pipes and waits for the child.
+            if child.poll() is None:
+                child.kill()
+
+
 def run(hs, peers):
     mock, silent = peers["mock"], peers["silent"]
     spam, spam_token = hs.register("spam")
@@ -65,6 +93,7 @@ def run(hs, peers):
     # was working on at a time.
     big_room = f"!big:{mock.name}"
     at_work, most_at_work, taken = collections.Counter(), collections.Counter(), collections.Counter()
+    left_users = []
     counting = threading.Lock()
 
     def slow_make_leave(peer):
@@ -83,6 +112,7 @@ def run(hs, peers):
             with counting:
                 at_work[peer.name] -= 1
                 taken[peer.name] += 1
+                left_users.append(body["state_key"])
             handler.answer(200, {})
         return serve
 
@@ -233,21 +263,28 @@ def run(hs, peers):
     cut = os.path.join(work, "cut.tsv")
     with open(cut, "w") as f:
         f.write("".join(f"{big_room}\t{user}\t{mock.name},{silent.name}\n" for user in users))
-    already = sum(taken.values())
-    running = subprocess.Popen([sys.executable, script, cut, "--config", os.path.join(work, "asaroton.toml"), "--pace", "0", "--parallel", "4"],
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    while sum(taken.values()) < already + 2 and running.poll() is None:
-        time.sleep(0.02)
-    running.send_signal(signal.SIGINT)
-    out, err = running.communicate(timeout=60)
+    already = len(left_users)
+
+    def two_leaves_sent():
+        with counting:
+            return len(left_users) >= already + 2
+
+    interrupted = run_interrupted([sys.executable, script, cut, "--config", os.path.join(work, "asaroton.toml"),
+                                   "--pace", "0", "--parallel", "4"], two_leaves_sent)
     time.sleep(0.5)
-    sent = sum(taken.values()) - already
+    sent_users = left_users[already:]
+    sent = len(sent_users)
     rows = recorded(cut)
-    check(running.returncode != 0 and "interrupted" in err and 2 <= sent < 12, f"an interrupted run stops before the end ({running.returncode}, {sent} of 12 leaves sent, {err.strip()[-80:]})")
-    check(len(rows) == sent and all(row[2] == "left" for row in rows), f"and every leave that was sent is on record ({len(rows)} recorded, {sent} sent)")
+    check(interrupted.returncode != 0 and "interrupted" in interrupted.stderr and 2 <= sent < 12,
+          f"an interrupted run stops before the end ({interrupted.returncode}, {sent} of 12 leaves sent, {interrupted.stderr.strip()[-80:]})")
+    check(sorted(row[:3] for row in rows) == sorted([big_room, user, "left"] for user in sent_users),
+          f"and every leave that was sent is on record ({len(rows)} recorded, {sent} sent)")
     resumed = run_script(cut, "--parallel", "4")
     check(resumed.returncode == 0 and f"{sent} done already, {12 - sent} to go" in resumed.stdout and f"left: {12 - sent}," in resumed.stdout,
           f"so that the next run does the rest and no more ({resumed.stdout.strip().splitlines()[:1]} {resumed.stdout.strip().splitlines()[-1:]})")
+    check(sorted(left_users[already:]) == sorted(users)
+          and sorted(row[:3] for row in recorded(cut)) == sorted([big_room, user, "left"] for user in users),
+          "after resuming, each membership was sent and recorded exactly once")
 
     print("-- events that still arrive for such a room")
     _, stray = signed_event(mock.name, mock.key, "ed25519:k1", {
