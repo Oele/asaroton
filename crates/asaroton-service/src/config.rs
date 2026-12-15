@@ -149,6 +149,30 @@ pub enum SmtpTls {
     Tls,
 }
 
+/// Which other homeservers' room members may publish media and data on this SFU.
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(untagged, expecting = "a boolean or an array of Matrix server names")]
+pub enum RemotePublishers {
+    Enabled(bool),
+    Servers(std::collections::BTreeSet<OwnedServerName>),
+}
+
+impl Default for RemotePublishers {
+    fn default() -> Self {
+        // Existing calls can rely on a single SFU shared by all participants.
+        Self::Enabled(true)
+    }
+}
+
+impl RemotePublishers {
+    pub fn allows(&self, server: &ruma::ServerName) -> bool {
+        match self {
+            Self::Enabled(enabled) => *enabled,
+            Self::Servers(servers) => servers.contains(server),
+        }
+    }
+}
+
 /// A `LiveKit` SFU operated for this server.
 #[derive(Clone)]
 pub struct LivekitSettings {
@@ -158,8 +182,7 @@ pub struct LivekitSettings {
     pub api_url: String,
     pub api_key: String,
     pub api_secret: String,
-    /// Whether users of other homeservers may publish media on this SFU.
-    pub remote_can_publish: bool,
+    pub remote_can_publish: RemotePublishers,
     /// The port to put into the SFU's `turns:` URLs in place of the 443 it always advertises;
     /// `None` leaves them alone. Applied by the signalling proxy (`rtc::signal`).
     pub advertised_turn_port: Option<u16>,

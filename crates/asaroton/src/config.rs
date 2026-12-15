@@ -555,9 +555,9 @@ pub struct LivekitConfig {
     /// An API key and secret from `LiveKit`'s `keys` configuration.
     pub api_key: String,
     pub api_secret: String,
-    /// Let users of other homeservers publish media on this SFU (they can always subscribe).
-    #[serde(default = "default_true")]
-    pub remote_can_publish: bool,
+    /// Remote room members can subscribe even when their server may not publish.
+    #[serde(default)]
+    pub remote_can_publish: asaroton_service::config::RemotePublishers,
     /// How `livekit-server` itself should listen; only used by `asaroton livekit-config`.
     #[serde(default)]
     pub sfu: SfuConfig,
@@ -1232,6 +1232,37 @@ pub struct AppservicesConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn remote_publishers_accept_booleans_or_exact_matrix_server_names() {
+        let parse = |option: &str| {
+            toml::from_str::<super::LivekitConfig>(&format!(
+                "api_key = 'key'\napi_secret = 'secret'\n{option}"
+            ))
+        };
+        let server = ruma::server_name!("calls.example.org:8448");
+        for option in ["", "remote_can_publish = true"] {
+            assert!(parse(option).unwrap().remote_can_publish.allows(server));
+        }
+        for option in ["remote_can_publish = false", "remote_can_publish = []"] {
+            assert!(!parse(option).unwrap().remote_can_publish.allows(server));
+        }
+        let policy = parse("remote_can_publish = ['example.org', 'calls.example.org:8448']")
+            .unwrap()
+            .remote_can_publish;
+        assert!(policy.allows(server));
+        assert!(policy.allows(ruma::server_name!("example.org")));
+        assert!(!policy.allows(ruma::server_name!("calls.example.org")));
+        assert!(!policy.allows(ruma::server_name!("calls.example.org:443")));
+        for invalid in [
+            "'true'",
+            "['https://example.org']",
+            "['example.org', false]",
+            "['*']",
+        ] {
+            assert!(parse(&format!("remote_can_publish = {invalid}")).is_err());
+        }
+    }
+
     #[test]
     fn oidc_provider_issuers_are_exact_and_client_secrets_stay_out_of_diagnostics() {
         let provider = r#"id = "upstream", label = "Example login", issuer = "https://id.example.org/Realm/", client_id = "homeserver", client_secret = "test-only-private-value""#;

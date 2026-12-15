@@ -937,7 +937,7 @@ TURN server and the connections' ICE; Musivum's other DEBUG lines stay out. (Its
 # in_process = true                          # the SFU inside asaroton: no livekit-server
 api_key = "APIabc123"                        # from `livekit-server generate-keys`, or any pair of random strings
 api_secret = "the-secret-from-livekit-server-generate-keys"
-# remote_can_publish = true                  # users of other servers may publish here
+# remote_can_publish = ["north.example.org", "south.example.org:8448"]
 
 [rtc.livekit.turn]                           # media relay over TLS for clients without UDP
 # domain = "matrix.example.org"              # defaults to the host of public_base_url
@@ -946,6 +946,17 @@ api_secret = "the-secret-from-livekit-server-generate-keys"
 # key_file = "/etc/livekit/tls/privkey.pem"
 # allow_peer_cidrs = ["10.0.0.5/32"]         # the SFU's own address, only when it is private (NAT)
 ```
+
+Omitting `remote_can_publish` or setting it to `true` lets remote room members publish
+media and data on this SFU. To allow only selected homeservers to publish here,
+uncomment the array above and list their exact Matrix server names, including the port
+when it is part of the name. Unlisted remote participants can only subscribe.
+Set `remote_can_publish = false` or use an empty array (`[]`) to apply that restriction
+to all remote participants.
+Local publishing rights and room membership checks stay the same.
+
+Upgrade Asaroton before using an array. Before rolling back to a version that only
+accepts a boolean, replace the array with `false` or `true`.
 
 ```sh
 asaroton --config /etc/asaroton/asaroton.toml livekit-config > /etc/livekit/livekit.yaml

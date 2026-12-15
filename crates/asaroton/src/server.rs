@@ -346,7 +346,7 @@ pub(super) fn service_config(
                 } else {
                     lk.api_secret.clone()
                 },
-                remote_can_publish: lk.remote_can_publish,
+                remote_can_publish: lk.remote_can_publish.clone(),
                 advertised_turn_port: lk.advertised_turn_port(),
             }),
         software_version: env!("CARGO_PKG_VERSION").to_owned(),

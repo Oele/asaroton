@@ -470,7 +470,7 @@ impl Services {
             &req.room_id,
             &lk_room,
             &identity,
-            settings.remote_can_publish,
+            settings.remote_can_publish.allows(origin),
         )
         .await
     }
@@ -574,7 +574,7 @@ impl Services {
                 &req.room,
                 &lk_room,
                 &identity,
-                local || settings.remote_can_publish,
+                local || settings.remote_can_publish.allows(user.server_name()),
             )
             .await?;
         if let Some(delay_id) = &req.delay_id {
@@ -608,7 +608,7 @@ impl Services {
                 &req.room_id,
                 &lk_room,
                 &identity,
-                local || settings.remote_can_publish,
+                local || settings.remote_can_publish.allows(user.server_name()),
             )
             .await?;
         if let Some(delay_id) = &req.delay_id {

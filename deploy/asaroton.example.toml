@@ -139,7 +139,9 @@ mode = "word"
 # api_secret = "the-secret-from-livekit-server-generate-keys"
 # url = "wss://livekit.example.org"         # only if the SFU's WebSocket is exposed separately
 # api_url = "http://127.0.0.1:7880"         # defaults to the SFU listener below
-# remote_can_publish = true                 # users of other servers may publish here
+# Remote room members may publish media and data on this SFU by default (true).
+# Use false or [] for subscription only, or list exact Matrix server names to allow publishing.
+# remote_can_publish = ["north.example.org", "south.example.org:8448"]
 # [rtc.livekit.sfu]                         # listeners written into livekit.yaml
 # bind = "127.0.0.1"
 # port = 7880
