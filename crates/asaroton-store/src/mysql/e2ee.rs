@@ -195,6 +195,13 @@ impl E2eeStore for MySqlStore {
         Self::delete_to_device_messages_up_to(self, user_id, device_id, up_to).await
     }
 
+    async fn replace_dehydrated_device(
+        &self,
+        upload: crate::DehydratedDeviceUpload,
+    ) -> Result<Option<crate::DehydratedDeviceChange>> {
+        Self::replace_dehydrated_device(self, upload).await
+    }
+
     async fn set_dehydrated_device(
         &self,
         user_id: &UserId,

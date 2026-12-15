@@ -883,7 +883,25 @@ impl Services {
         self.device_was_deleted(user_id, device_id).await
     }
 
-    async fn device_was_deleted(&self, user_id: &UserId, device_id: &DeviceId) -> Result<()> {
+    pub(crate) async fn device_was_deleted(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+    ) -> Result<()> {
+        // A failure removing local settings must not suppress the device-list change.
+        let settings = self
+            .delete_device_notification_settings(user_id, device_id)
+            .await;
+        self.notify_device_list_change(user_id, Some(device_id))
+            .await?;
+        settings
+    }
+
+    async fn delete_device_notification_settings(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+    ) -> Result<()> {
         // The device's local notification settings go with it (MSC3890).
         for ty in [
             format!("m.local_notification_settings.{device_id}"),
@@ -899,7 +917,6 @@ impl Services {
                 );
             }
         }
-        self.notify_device_list_change(user_id, Some(device_id))
-            .await
+        Ok(())
     }
 }

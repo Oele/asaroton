@@ -1183,6 +1183,14 @@ pub trait E2eeStore: Send + Sync {
     ) -> Result<()>;
     async fn max_to_device_stream_id(&self) -> Result<i64>;
 
+    /// Store the device, encrypted data and all keys together. Retire a different old
+    /// device and its inbox in the same transaction. Refreshing the same ID keeps its
+    /// inbox. Return None without changes if a regular device owns the requested ID.
+    async fn replace_dehydrated_device(
+        &self,
+        upload: DehydratedDeviceUpload,
+    ) -> Result<Option<DehydratedDeviceChange>>;
+
     /// Makes `device_id`, which has to exist, the user's dehydrated device (MSC3814), in the
     /// place of any other.
     async fn set_dehydrated_device(

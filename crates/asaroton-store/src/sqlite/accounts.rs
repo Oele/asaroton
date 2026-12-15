@@ -218,19 +218,8 @@ impl SqliteStore {
         device: &DeviceId,
         display_name: Option<&str>,
     ) -> Result<Device> {
-        let row: DeviceRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO devices (user_id, device_id, display_name, created_ts)
-             VALUES (?, ?, ?, ?) ON CONFLICT (user_id, device_id) DO UPDATE
-             SET display_name = COALESCE(excluded.display_name, devices.display_name)
-             RETURNING {DEVICE_COLUMNS}"
-        )))
-        .bind(user.as_str())
-        .bind(device.as_str())
-        .bind(display_name)
-        .bind(now_ts())
-        .fetch_one(&self.writer)
-        .await?;
-        row.try_into()
+        let mut conn = self.writer.acquire().await?;
+        create_device(&mut conn, user, device, display_name).await
     }
 
     pub async fn update_device(
@@ -370,12 +359,7 @@ impl SqliteStore {
 
     pub async fn delete_device(&self, user: &UserId, device: &DeviceId) -> Result<()> {
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
-        revoke_device_tokens(&mut tx, user, device).await?;
-        sqlx::query("DELETE FROM devices WHERE user_id = ? AND device_id = ?")
-            .bind(user.as_str())
-            .bind(device.as_str())
-            .execute(&mut *tx)
-            .await?;
+        delete_device(&mut tx, user, device).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -435,4 +419,39 @@ pub(super) async fn revoke_predecessor(
         revoked.extend(tokens);
     }
     Ok(revoked)
+}
+
+pub(super) async fn create_device(
+    conn: &mut sqlx::SqliteConnection,
+    user: &UserId,
+    device: &DeviceId,
+    display_name: Option<&str>,
+) -> Result<Device> {
+    let row: DeviceRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO devices (user_id, device_id, display_name, created_ts)
+         VALUES (?, ?, ?, ?) ON CONFLICT (user_id, device_id) DO UPDATE
+         SET display_name = COALESCE(excluded.display_name, devices.display_name)
+         RETURNING {DEVICE_COLUMNS}"
+    )))
+    .bind(user.as_str())
+    .bind(device.as_str())
+    .bind(display_name)
+    .bind(now_ts())
+    .fetch_one(conn)
+    .await?;
+    row.try_into()
+}
+
+pub(super) async fn delete_device(
+    conn: &mut sqlx::SqliteConnection,
+    user: &UserId,
+    device: &DeviceId,
+) -> Result<()> {
+    revoke_device_tokens(conn, user, device).await?;
+    sqlx::query("DELETE FROM devices WHERE user_id = ? AND device_id = ?")
+        .bind(user.as_str())
+        .bind(device.as_str())
+        .execute(conn)
+        .await?;
+    Ok(())
 }

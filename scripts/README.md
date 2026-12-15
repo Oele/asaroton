@@ -314,7 +314,7 @@ starts a temporary server and exercises room creation.
 | `scripts/droppedrequesttest.py` | Interrupted writes leave no open transactions or duplicate deliveries. Concurrent retries of a federation transaction get identical replies, store the answer once and deliver the to-device message once. |
 | `scripts/refreshtest.py` | A refresh whose answer is lost does not end the session: the old refresh token is good until the new pair is used |
 | `scripts/stoptest.py` | A server that is told to stop answers who waits, finishes the writes and leaves no message to be sent twice |
-| `scripts/dehydratedtest.py` | Dehydrated devices (MSC3814): others see the device and send it keys, its owner reads them out page by page, replacing and deleting |
+| `scripts/dehydratedtest.py` | Dehydrated devices (MSC3814). Check paged delivery, rollback on rejected uploads and late storage failures, same-ID refresh, replacement, immediate key claims and deletion. |
 | `scripts/closedservertest.py` | A server with federation disabled still calls push gateways and feeds application services |
 | `scripts/privatefederationtest.py` | Two servers and two signed peers check private federation, mixed rooms, removing a partner, the optional client endpoint and standalone operation |
 | `scripts/pushlagtest.py` | A push gateway that never answers holds up nobody else's pushes; they arrive at once and in order |

@@ -97,7 +97,7 @@ impl MySqlStore {
         device: &DeviceId,
         keys: &[OneTimeKeyRow],
     ) -> Result<()> {
-        self.upload_keys(user, device, keys, false).await
+        self.upload_keys(user, device, keys, &[]).await
     }
 
     /// Replace each supplied algorithm's fallback key and mark it unused.
@@ -107,7 +107,7 @@ impl MySqlStore {
         device: &DeviceId,
         keys: &[OneTimeKeyRow],
     ) -> Result<()> {
-        self.upload_keys(user, device, keys, true).await
+        self.upload_keys(user, device, &[], keys).await
     }
 
     async fn upload_keys(
@@ -115,19 +115,35 @@ impl MySqlStore {
         user: &UserId,
         device: &DeviceId,
         keys: &[OneTimeKeyRow],
-        fallback: bool,
+        fallback: &[OneTimeKeyRow],
     ) -> Result<()> {
-        // Take all scope locks in algorithm order. Stable sorting preserves the
-        // caller's order when one batch contains several keys for one algorithm.
-        let mut keys: Vec<_> = keys.iter().collect();
-        keys.sort_by(|a, b| a.algorithm.cmp(&b.algorithm));
         let mut tx = self.pool.begin().await?;
-        for group in keys.chunk_by(|a, b| a.algorithm == b.algorithm) {
-            let scope = lock_scope(&mut tx, user, device, &group[0].algorithm, true)
+        Self::upload_keys_in(&mut tx, user, device, keys, fallback).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(super) async fn upload_keys_in(
+        tx: &mut Transaction<'_, MySql>,
+        user: &UserId,
+        device: &DeviceId,
+        keys: &[OneTimeKeyRow],
+        fallback: &[OneTimeKeyRow],
+    ) -> Result<()> {
+        // Lock each algorithm once, in the same order even when a replacement
+        // uploads both kinds of key. Stable sorting preserves the caller's order.
+        let mut batch: Vec<_> = keys
+            .iter()
+            .map(|key| (key, false))
+            .chain(fallback.iter().map(|key| (key, true)))
+            .collect();
+        batch.sort_by(|(a, _), (b, _)| a.algorithm.cmp(&b.algorithm));
+        for group in batch.chunk_by(|(a, _), (b, _)| a.algorithm == b.algorithm) {
+            let scope = lock_scope(tx, user, device, &group[0].0.algorithm, true)
                 .await?
                 .ok_or_else(|| Error::Corrupt("missing one-time key scope after upload".into()))?;
-            for key in group {
-                if fallback {
+            for &(key, is_fallback) in group {
+                if is_fallback {
                     sqlx::query(
                         "INSERT INTO fallback_keys (scope_id, key_id, key_json, used) VALUES (?, ?, ?, FALSE) AS incoming
                          ON DUPLICATE KEY UPDATE key_id = incoming.key_id, key_json = incoming.key_json, used = FALSE",
@@ -135,14 +151,13 @@ impl MySqlStore {
                     .bind(scope)
                     .bind(key.key_id.as_bytes())
                     .bind(Json(&key.key))
-                    .execute(&mut *tx)
+                    .execute(&mut **tx)
                     .await?;
                 } else {
-                    insert_one_time_key(&mut tx, scope, key).await?;
+                    insert_one_time_key(tx, scope, key).await?;
                 }
             }
         }
-        tx.commit().await?;
         Ok(())
     }
 

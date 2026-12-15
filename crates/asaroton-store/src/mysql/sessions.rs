@@ -15,6 +15,7 @@ use crate::{
 
 mod devices;
 mod oauth;
+pub(super) use devices::upsert as upsert_device;
 pub(super) use oauth::trusted_client;
 
 const DEVICE_SELECT: &str =
@@ -289,21 +290,32 @@ impl MySqlStore {
     pub async fn delete_device(&self, user: &UserId, device: &DeviceId) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         if let Some(id) = lock_account_id(&mut tx, user).await? {
-            revoke_device_tokens(&mut tx, id, device).await?;
-            let key = device.as_str().as_bytes();
-            sqlx::query(
-                "DELETE FROM devices
-             WHERE user_pk = ? AND device_hash = UNHEX(SHA2(?, 256)) AND device_id = ?",
-            )
-            .bind(id)
-            .bind(key)
-            .bind(key)
-            .execute(&mut *tx)
-            .await?;
+            delete_device_in(&mut tx, id, device).await?;
         }
         tx.commit().await?;
         Ok(())
     }
+}
+
+/// The caller holds the account lock. The inbox and dehydrated data
+/// reference this device incarnation and are deleted by the foreign keys.
+pub(super) async fn delete_device_in(
+    tx: &mut Transaction<'_, MySql>,
+    owner: i64,
+    device: &DeviceId,
+) -> Result<()> {
+    revoke_device_tokens(tx, owner, device).await?;
+    let key = device.as_str().as_bytes();
+    sqlx::query(
+        "DELETE FROM devices
+         WHERE user_pk = ? AND device_hash = UNHEX(SHA2(?, 256)) AND device_id = ?",
+    )
+    .bind(owner)
+    .bind(key)
+    .bind(key)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 async fn revoke_device_tokens(

@@ -13,10 +13,11 @@
 
 use std::collections::BTreeMap;
 
+use asaroton_store::DehydratedDeviceUpload;
 use ruma::{DeviceId, OwnedDeviceId, UserId};
 use serde_json::{Value, json};
 
-use crate::{Error, Result, Services};
+use crate::{Error, Result, Services, e2ee::prepare_key_upload};
 
 /// To-device messages in one answer of [`Services::dehydrated_device_events`].
 const EVENTS_PER_ANSWER: usize = 100;
@@ -38,41 +39,47 @@ impl Services {
         one_time_keys: &BTreeMap<String, Value>,
         fallback_keys: &BTreeMap<String, Value>,
     ) -> Result<()> {
-        // One at a time for a user: two that replace the device at once would each leave
-        // theirs behind.
-        let _turn = self.txn_turn(user_id, None, "dehydrated_device").await;
-        let old = self.store.dehydrated_device(user_id).await?;
-        let replaces_itself = old.as_ref().is_some_and(|(id, _)| id == device_id);
-        if !replaces_itself && self.store.get_device(user_id, device_id).await?.is_some() {
-            // Otherwise a client could turn a device that someone is signed in on into one
-            // whose to-device messages anybody with the account can read out.
-            return Err(Error::invalid_param(
-                "This device ID belongs to a device that is in use.",
-            ));
-        }
-        if let Some((old, _)) = old
-            && !replaces_itself
-        {
-            self.store
-                .delete_to_device_messages_up_to(user_id, &old, i64::MAX)
-                .await?;
-            self.delete_device_fully(user_id, &old).await?;
-        }
-        self.store
-            .create_device(user_id, device_id, display_name)
-            .await?;
-        self.store
-            .set_dehydrated_device(user_id, device_id, device_data)
-            .await?;
-        // Publishes the device: from here on senders share room keys with it.
-        self.upload_keys(
+        let (one_time_keys, fallback_keys) = prepare_key_upload(
             user_id,
             device_id,
-            Some(device_keys),
+            Some(&device_keys),
             one_time_keys,
             fallback_keys,
-        )
-        .await?;
+        )?;
+        let upload = DehydratedDeviceUpload {
+            user_id: user_id.to_owned(),
+            device_id: device_id.to_owned(),
+            display_name: display_name.map(str::to_owned),
+            device_data: device_data.clone(),
+            device_keys,
+            one_time_keys,
+            fallback_keys,
+        };
+        // Keep uploads, deletions and their announcements in order for this user.
+        let _turn = self.txn_turn(user_id, None, "dehydrated_device").await;
+        let change = self
+            .store
+            .replace_dehydrated_device(upload)
+            .await?
+            .ok_or_else(|| {
+                Error::invalid_param("This device ID belongs to a device that is in use.")
+            })?;
+
+        // The replacement has committed. A failed announcement must not make the
+        // client believe the previous device is still available.
+        if let Some(old) = change.removed {
+            self.auth.forget_user(user_id);
+            if let Err(e) = self.device_was_deleted(user_id, &old).await {
+                tracing::warn!(%user_id, device_id = %old, error = %e, "could not announce old dehydrated device removal");
+            }
+        }
+        if change.keys_changed
+            && let Err(e) = self
+                .notify_device_list_change(user_id, Some(device_id))
+                .await
+        {
+            tracing::warn!(%user_id, %device_id, error = %e, "could not announce dehydrated device keys");
+        }
         Ok(())
     }
 

@@ -3,9 +3,12 @@
 #![cfg(feature = "sqlite")]
 #![allow(clippy::unwrap_used)]
 
-use asaroton_store::{E2eeStore, NewUser, OneTimeKeyRow, Pusher, Result, sqlite::SqliteStore};
-use ruma::{UserId, device_id, user_id};
+use asaroton_store::{
+    DehydratedDeviceUpload, E2eeStore, NewUser, OneTimeKeyRow, Pusher, Result, sqlite::SqliteStore,
+};
+use ruma::{DeviceId, UserId, device_id, user_id};
 use serde_json::json;
+use sqlx::{Connection, SqliteConnection};
 
 async fn database() -> (tempfile::TempDir, String, SqliteStore) {
     let dir = tempfile::tempdir().unwrap();
@@ -139,6 +142,147 @@ async fn device_deletion_removes_device_keys_and_dehydration_but_preserves_cross
     assert_eq!(
         e2ee.get_cross_signing_key(alice, "master").await?,
         Some(master)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn replacing_a_dehydrated_device_commits_the_inbox_and_keys_together() -> Result<()> {
+    let (_dir, url, db) = database().await;
+    let alice = user_id!("@alice:example.org");
+    let phone = device_id!("PHONE");
+    let a = device_id!("A");
+    let b = device_id!("B");
+    db.create_user(NewUser {
+        user_id: alice.to_owned(),
+        password_hash: None,
+        display_name: None,
+        is_admin: false,
+        is_guest: false,
+        appservice_id: None,
+    })
+    .await?;
+    db.create_device(alice, phone, Some("Phone")).await?;
+    let algorithm = "signed_curve25519";
+    let key = |id: &str| OneTimeKeyRow {
+        algorithm: algorithm.to_owned(),
+        key_id: id.to_owned(),
+        key: json!({"key":id}),
+    };
+    let upload = |device: &DeviceId, id: &str| DehydratedDeviceUpload {
+        user_id: alice.to_owned(),
+        device_id: device.to_owned(),
+        display_name: Some(id.to_owned()),
+        device_data: json!({"encrypted":id}),
+        device_keys: json!({"device_id":device,"keys":{"test":id}}),
+        one_time_keys: vec![key(id)],
+        fallback_keys: vec![key(&format!("{id}-fallback"))],
+    };
+    let first = db
+        .replace_dehydrated_device(upload(a, "first"))
+        .await?
+        .unwrap();
+    assert!(first.keys_changed && first.removed.is_none());
+    let msg = json!({"body":"waiting"});
+    let at = db
+        .add_to_device_message(alice, a, alice, "m.room.encrypted", &msg)
+        .await?;
+    let mut refresh = upload(a, "first");
+    refresh.device_data = json!({"encrypted":"refreshed"});
+    let same = db.replace_dehydrated_device(refresh).await?.unwrap();
+    assert!(!same.keys_changed && same.removed.is_none());
+
+    assert!(
+        db.replace_dehydrated_device(upload(phone, "conflict"))
+            .await?
+            .is_none()
+    );
+    assert_eq!(
+        db.get_device(alice, phone)
+            .await?
+            .unwrap()
+            .display_name
+            .as_deref(),
+        Some("Phone")
+    );
+    let mut observer = SqliteConnection::connect(&url).await?;
+    sqlx::query(
+        "CREATE TRIGGER reject_device_key BEFORE INSERT ON device_keys
+         BEGIN SELECT RAISE(ABORT, 'device key interrupted'); END",
+    )
+    .execute(&mut observer)
+    .await?;
+    for id in [a, b] {
+        let result = db.replace_dehydrated_device(upload(id, "failed")).await;
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("device key interrupted")
+        );
+        assert_eq!(
+            db.dehydrated_device(alice).await?,
+            Some((a.to_owned(), json!({"encrypted":"refreshed"})))
+        );
+        assert_eq!(
+            db.get_device(alice, a)
+                .await?
+                .unwrap()
+                .display_name
+                .as_deref(),
+            Some("first")
+        );
+        assert!(db.get_device(alice, b).await?.is_none());
+        assert_eq!(
+            db.all_device_keys(alice).await?,
+            [(a.to_owned(), upload(a, "first").device_keys)]
+        );
+        assert_eq!(
+            db.count_one_time_keys(alice, a).await?,
+            [(algorithm.to_owned(), 1)]
+        );
+        assert_eq!(db.claim_one_time_key(alice, b, algorithm).await?, None);
+        let inbox = db.to_device_messages(alice, a, 0, at, 5).await?;
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].content, msg);
+    }
+    sqlx::query("DROP TRIGGER reject_device_key")
+        .execute(&mut observer)
+        .await?;
+    assert_eq!(
+        db.claim_one_time_key(alice, a, algorithm).await?,
+        Some(key("first"))
+    );
+    assert_eq!(
+        db.claim_one_time_key(alice, a, algorithm).await?,
+        Some(key("first-fallback"))
+    );
+
+    let changed = db
+        .replace_dehydrated_device(upload(b, "second"))
+        .await?
+        .unwrap();
+    assert_eq!(changed.removed.as_deref(), Some(a));
+    assert!(changed.keys_changed);
+    assert!(db.get_device(alice, a).await?.is_none());
+    assert_eq!(db.to_device_messages(alice, a, 0, at, 5).await?, []);
+    assert_eq!(db.get_device_keys(alice, a).await?, None);
+    assert_eq!(db.claim_one_time_key(alice, a, algorithm).await?, None);
+    assert_eq!(
+        db.dehydrated_device(alice).await?,
+        Some((b.to_owned(), upload(b, "second").device_data))
+    );
+    assert_eq!(
+        db.get_device_keys(alice, b).await?,
+        Some(upload(b, "second").device_keys)
+    );
+    assert_eq!(
+        db.claim_one_time_key(alice, b, algorithm).await?,
+        Some(key("second"))
+    );
+    assert_eq!(
+        db.claim_one_time_key(alice, b, algorithm).await?,
+        Some(key("second-fallback"))
     );
     Ok(())
 }

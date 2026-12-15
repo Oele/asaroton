@@ -1,9 +1,9 @@
-use ruma::{UserId, device_id, user_id};
+use ruma::{DeviceId, UserId, device_id, user_id};
 use serde_json::{Value, json};
 use sqlx::{Connection, MySqlConnection};
 
 use super::MySqlStore;
-use crate::{E2eeStore, NewUser, Pusher};
+use crate::{DehydratedDeviceUpload, E2eeStore, NewUser, OneTimeKeyRow, Pusher};
 
 fn destination(user: &UserId, key: &str, token: Option<&str>) -> Pusher {
     Pusher {
@@ -162,6 +162,151 @@ async fn write(db: &MySqlStore) {
     );
 }
 
+fn upload(device: &DeviceId, data: &str) -> DehydratedDeviceUpload {
+    let key = |id: &str| OneTimeKeyRow {
+        algorithm: "alg".into(),
+        key_id: id.into(),
+        key: json!([device.as_str(), id]),
+    };
+    DehydratedDeviceUpload {
+        user_id: user_id!("@recovery:local.test").to_owned(),
+        device_id: device.to_owned(),
+        display_name: Some(data.into()),
+        device_data: json!({"encrypted":data}),
+        device_keys: json!({"device_id":device.as_str()}),
+        one_time_keys: vec![key("once")],
+        fallback_keys: vec![key("fallback")],
+    }
+}
+
+async fn check_replacement(db: &MySqlStore) {
+    let store: &dyn E2eeStore = db;
+    let user = user_id!("@recovery:local.test");
+    let old = device_id!("OLD");
+    let new = device_id!("NEW");
+    let live = device_id!("LIVE");
+    db.create_user(NewUser {
+        user_id: user.to_owned(),
+        password_hash: None,
+        display_name: None,
+        is_admin: false,
+        is_guest: false,
+        appservice_id: None,
+    })
+    .await
+    .unwrap();
+    db.create_device(user, live, None).await.unwrap();
+    let first = store
+        .replace_dehydrated_device(upload(old, "first"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(first.keys_changed && first.removed.is_none());
+    let last = store
+        .add_to_device_message(user, old, user, "m.room.encrypted", &encrypted())
+        .await
+        .unwrap();
+    let same = store
+        .replace_dehydrated_device(upload(old, "second"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!same.keys_changed && same.removed.is_none());
+    assert!(
+        store
+            .replace_dehydrated_device(upload(live, "conflict"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Reject the final write, after the replacement has already staged its
+    // encrypted data, one-time key and fallback key.
+    sqlx::raw_sql(
+        "CREATE TRIGGER reject_device_key BEFORE INSERT ON device_keys FOR EACH ROW
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture rollback'",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    for target in [old, new] {
+        let mut rejected = upload(target, "rejected");
+        rejected.device_keys = json!({"changed": true});
+        rejected.one_time_keys[0].key_id = "rejected".into();
+        rejected.fallback_keys[0].key = json!("rejected");
+        let err = store.replace_dehydrated_device(rejected).await.unwrap_err();
+        assert!(err.to_string().contains("fixture rollback"), "{err}");
+    }
+    sqlx::raw_sql("DROP TRIGGER reject_device_key")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let saved = upload(old, "second");
+    assert_eq!(
+        store.dehydrated_device(user).await.unwrap(),
+        Some((old.to_owned(), saved.device_data))
+    );
+    assert_eq!(
+        store.get_device_keys(user, old).await.unwrap(),
+        Some(saved.device_keys)
+    );
+    assert_eq!(
+        store.count_one_time_keys(user, old).await.unwrap(),
+        [("alg".to_owned(), 1)]
+    );
+    let inbox = store
+        .to_device_messages(user, old, 0, last, 8)
+        .await
+        .unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].content, encrypted());
+    assert!(db.get_device(user, new).await.unwrap().is_none());
+    assert!(
+        store
+            .claim_one_time_key(user, new, "alg")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let change = store
+        .replace_dehydrated_device(upload(new, "third"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(change.removed.as_deref(), Some(old));
+    assert!(change.keys_changed);
+    assert_eq!(
+        store.get_device_keys(user, new).await.unwrap(),
+        Some(upload(new, "third").device_keys)
+    );
+    assert!(db.get_device(user, old).await.unwrap().is_none());
+    assert!(store.get_device_keys(user, old).await.unwrap().is_none());
+    assert!(
+        store
+            .claim_one_time_key(user, old, "alg")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM to_device_messages WHERE stream_id=?")
+            .bind(last)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap(),
+        0
+    );
+    for id in ["once", "fallback"] {
+        let key = store
+            .claim_one_time_key(user, new, "alg")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(key.key, json!(["NEW", id]));
+    }
+}
+
 async fn verify(db: &MySqlStore) {
     let store: &dyn E2eeStore = db;
     let user = user_id!("@owner:local.test");
@@ -187,7 +332,7 @@ async fn verify(db: &MySqlStore) {
             streams.device_lists,
             streams.account_data
         ),
-        (2, 1, 1)
+        (3, 1, 1)
     );
     assert_eq!(
         store.get_push_rules(user).await.unwrap(),
@@ -233,6 +378,7 @@ async fn sync_inbox_and_device_settings_survive_reopen() {
             assert_eq!((db.as_str(), tables), ("asaroton_device_settings_test", 0));
             let writer = MySqlStore::connect(&url, 2).await.unwrap();
             write(&writer).await;
+            check_replacement(&writer).await;
             writer.close().await;
         }
         _ => panic!("unexpected restore flag"),

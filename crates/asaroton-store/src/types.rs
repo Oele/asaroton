@@ -663,6 +663,32 @@ pub struct OneTimeKeyRow {
     pub key: serde_json::Value,
 }
 
+/// A validated device and its keys, ready to publish together (MSC3814).
+pub struct DehydratedDeviceUpload {
+    pub user_id: OwnedUserId,
+    pub device_id: OwnedDeviceId,
+    pub display_name: Option<String>,
+    pub device_data: serde_json::Value,
+    pub device_keys: serde_json::Value,
+    pub one_time_keys: Vec<OneTimeKeyRow>,
+    pub fallback_keys: Vec<OneTimeKeyRow>,
+}
+
+impl std::fmt::Debug for DehydratedDeviceUpload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DehydratedDeviceUpload")
+            .field("device_id", &self.device_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Device-list notifications due after a successful upload.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DehydratedDeviceChange {
+    pub removed: Option<OwnedDeviceId>,
+    pub keys_changed: bool,
+}
+
 /// A to-device message waiting for a device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToDeviceMessage {

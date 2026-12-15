@@ -9,7 +9,7 @@ use crate::{
 
 /// The owner row is already locked. Verify the complete identity before
 /// reusing its digest's row, and retain all device keys and timestamps.
-pub(super) async fn upsert(
+pub(in crate::mysql) async fn upsert(
     tx: &mut Transaction<'_, MySql>,
     owner: i64,
     device: &DeviceId,

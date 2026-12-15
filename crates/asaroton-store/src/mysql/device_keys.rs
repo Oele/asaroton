@@ -1,13 +1,13 @@
 //! Signed local and federated device keys. Identifiers need no local account row.
 use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
 use serde_json::Value;
-use sqlx::{AssertSqlSafe, types::Json};
+use sqlx::{AssertSqlSafe, MySql, Transaction, types::Json};
 
 use super::MySqlStore;
 use crate::{Error, Result, now_ts};
 
 #[derive(Clone, Copy)]
-enum SignedKeys {
+pub(super) enum SignedKeys {
     Device,
     CrossSigning,
 }
@@ -41,10 +41,22 @@ impl SignedKeys {
     }
 
     async fn set(self, store: &MySqlStore, user: &UserId, key: &str, value: &Value) -> Result<()> {
+        let mut tx = store.pool.begin().await?;
+        self.set_in(&mut tx, user, key, value).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(super) async fn set_in(
+        self,
+        tx: &mut Transaction<'_, MySql>,
+        user: &UserId,
+        key: &str,
+        value: &Value,
+    ) -> Result<()> {
         let (table, name, hash) = self.columns();
         let user = user.as_str().as_bytes();
         let key = key.as_bytes();
-        let mut tx = store.pool.begin().await?;
         // A duplicate digest locks the existing row. Update it only when the
         // complete identity matches; report any collision before committing.
         let same_identity =
@@ -59,7 +71,7 @@ impl SignedKeys {
             .bind(key)
             .bind(Json(value))
             .bind(now_ts())
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         let exact = format!(
             "SELECT user_id=? AND {name}=? FROM {table}
@@ -70,14 +82,13 @@ impl SignedKeys {
             .bind(key)
             .bind(user)
             .bind(key)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
         if !same {
             return Err(Error::Refused(
                 "signed key identity digest collision".into(),
             ));
         }
-        tx.commit().await?;
         Ok(())
     }
 }
@@ -118,9 +129,19 @@ impl MySqlStore {
     }
 
     pub async fn delete_device_keys(&self, user: &UserId, device: &DeviceId) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        Self::delete_device_keys_in(&mut tx, user, device).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(super) async fn delete_device_keys_in(
+        tx: &mut Transaction<'_, MySql>,
+        user: &UserId,
+        device: &DeviceId,
+    ) -> Result<()> {
         let user = user.as_str().as_bytes();
         let device = device.as_str().as_bytes();
-        let mut tx = self.pool.begin().await?;
         sqlx::query(
             "DELETE FROM device_keys WHERE user_hash=UNHEX(SHA2(?,256)) AND device_hash=UNHEX(SHA2(?,256))
              AND user_id=? AND device_id=?",
@@ -129,7 +150,7 @@ impl MySqlStore {
         .bind(device)
         .bind(user)
         .bind(device)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         // The scopes serialize uploads/claims. Their foreign keys cascade to both
         // the one-time and fallback rows, including devices with no signed key.
@@ -141,9 +162,8 @@ impl MySqlStore {
         .bind(device)
         .bind(user)
         .bind(device)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-        tx.commit().await?;
         Ok(())
     }
 

@@ -1,12 +1,121 @@
 //! Dehydrated devices and notification destinations.
 use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
 use serde_json::Value;
-use sqlx::{Row, types::Json};
+use sqlx::{MySql, Row, Transaction, types::Json};
 
-use super::{MySqlStore, accounts::lock_account_id};
-use crate::{Error, Pusher, Result, now_ts};
+use super::{MySqlStore, accounts::lock_account_id, device_keys::SignedKeys, sessions};
+use crate::{DehydratedDeviceChange, DehydratedDeviceUpload, Error, Pusher, Result, now_ts};
+
+async fn device_pk(
+    tx: &mut Transaction<'_, MySql>,
+    owner: i64,
+    device: &DeviceId,
+) -> Result<Option<i64>> {
+    let device_id = device.as_str().as_bytes();
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM devices WHERE user_pk=? AND device_hash=UNHEX(SHA2(?,256))
+             AND device_id=? FOR UPDATE",
+    )
+    .bind(owner)
+    .bind(device_id)
+    .bind(device_id)
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+
+async fn save_dehydrated_data(
+    tx: &mut Transaction<'_, MySql>,
+    owner: i64,
+    device: &DeviceId,
+    data: &Value,
+) -> Result<()> {
+    let device_pk = device_pk(tx, owner, device)
+        .await?
+        .ok_or(Error::NotFound("device"))?;
+    sqlx::query(
+        "INSERT INTO dehydrated_devices (user_pk,device_pk,device_data,created_ts)
+             VALUES (?,?,?,?) AS new ON DUPLICATE KEY UPDATE device_pk=new.device_pk,
+             device_data=new.device_data,created_ts=new.created_ts",
+    )
+    .bind(owner)
+    .bind(device_pk)
+    .bind(Json(data))
+    .bind(now_ts())
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
 
 impl MySqlStore {
+    pub async fn replace_dehydrated_device(
+        &self,
+        upload: DehydratedDeviceUpload,
+    ) -> Result<Option<DehydratedDeviceChange>> {
+        let user = &upload.user_id;
+        let device = &upload.device_id;
+        let mut tx = self.pool.begin().await?;
+        // Serialise with device creation and deletion, even on first upload.
+        let owner = lock_account_id(&mut tx, user)
+            .await?
+            .ok_or(Error::NotFound("user"))?;
+        let old: Option<(String, Option<Json<Value>>)> = sqlx::query_as(
+            "SELECT CONVERT(d.device_id USING utf8mb4),k.key_json FROM dehydrated_devices h
+             JOIN devices d ON d.id=h.device_pk AND d.user_pk=h.user_pk
+             LEFT JOIN device_keys k ON k.user_hash=UNHEX(SHA2(?,256)) AND k.user_id=?
+                AND k.device_hash=d.device_hash AND k.device_id=d.device_id
+             WHERE h.user_pk=? FOR UPDATE",
+        )
+        .bind(user.as_str().as_bytes())
+        .bind(user.as_str().as_bytes())
+        .bind(owner)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let (removed, keys_changed) = match old {
+            Some((id, keys)) if id == device.as_str() => {
+                (None, keys.is_none_or(|key| key.0 != upload.device_keys))
+            }
+            previous => {
+                if device_pk(&mut tx, owner, device).await?.is_some() {
+                    tx.rollback().await?;
+                    return Ok(None);
+                }
+                (previous.map(|(id, _)| OwnedDeviceId::from(id)), true)
+            }
+        };
+        if let Some(previous) = &removed {
+            sessions::delete_device_in(&mut tx, owner, previous).await?;
+            Self::delete_device_keys_in(&mut tx, user, previous).await?;
+        }
+        sessions::upsert_device(
+            &mut tx,
+            owner,
+            device,
+            upload.display_name.as_deref(),
+            None,
+            now_ts(),
+        )
+        .await?;
+        save_dehydrated_data(&mut tx, owner, device, &upload.device_data).await?;
+        Self::upload_keys_in(
+            &mut tx,
+            user,
+            device,
+            &upload.one_time_keys,
+            &upload.fallback_keys,
+        )
+        .await?;
+        if keys_changed {
+            SignedKeys::Device
+                .set_in(&mut tx, user, device.as_str(), &upload.device_keys)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(Some(DehydratedDeviceChange {
+            removed,
+            keys_changed,
+        }))
+    }
+
     pub async fn set_dehydrated_device(
         &self,
         user: &UserId,
@@ -17,28 +126,7 @@ impl MySqlStore {
         let owner = lock_account_id(&mut tx, user)
             .await?
             .ok_or(Error::NotFound("device"))?;
-        let device_id = device.as_str().as_bytes();
-        let device_pk: i64 = sqlx::query_scalar(
-            "SELECT id FROM devices WHERE user_pk=? AND device_hash=UNHEX(SHA2(?,256))
-             AND device_id=? FOR SHARE",
-        )
-        .bind(owner)
-        .bind(device_id)
-        .bind(device_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(Error::NotFound("device"))?;
-        sqlx::query(
-            "INSERT INTO dehydrated_devices (user_pk,device_pk,device_data,created_ts)
-             VALUES (?,?,?,?) AS new ON DUPLICATE KEY UPDATE device_pk=new.device_pk,
-             device_data=new.device_data,created_ts=new.created_ts",
-        )
-        .bind(owner)
-        .bind(device_pk)
-        .bind(Json(data))
-        .bind(now_ts())
-        .execute(&mut *tx)
-        .await?;
+        save_dehydrated_data(&mut tx, owner, device, data).await?;
         tx.commit().await?;
         Ok(())
     }

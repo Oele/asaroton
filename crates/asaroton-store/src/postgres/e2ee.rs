@@ -1,12 +1,123 @@
 use async_trait::async_trait;
 use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, ServerName, UserId};
-use sqlx::Row;
+use sqlx::{PgConnection, Row};
 
-use super::PostgresStore;
+use super::{
+    PostgresStore,
+    users::{insert_device, remove_device},
+};
 use crate::SyncStream as Stream;
 use crate::{
-    E2eeStore, Error, OneTimeKeyRow, Pusher, Result, ToDeviceMessage, Ts, now_ts, parse_ids,
+    DehydratedDeviceChange, DehydratedDeviceUpload, E2eeStore, Error, OneTimeKeyRow, Pusher,
+    Result, ToDeviceMessage, Ts, now_ts, parse_ids,
 };
+
+async fn remove_device_keys(
+    conn: &mut PgConnection,
+    user_id: &UserId,
+    device_id: &DeviceId,
+) -> Result<()> {
+    for table in ["device_keys", "one_time_keys", "fallback_keys"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {table} WHERE user_id = $1 AND device_id = $2"
+        )))
+        .bind(user_id.as_str())
+        .bind(device_id.as_str())
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn insert_one_time_keys(
+    conn: &mut PgConnection,
+    user_id: &UserId,
+    device_id: &DeviceId,
+    keys: &[OneTimeKeyRow],
+) -> Result<()> {
+    for k in keys {
+        sqlx::query(
+            "INSERT INTO one_time_keys (user_id, device_id, algorithm, key_id, key_json, created_ts)
+             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+        )
+        .bind(user_id.as_str())
+        .bind(device_id.as_str())
+        .bind(&k.algorithm)
+        .bind(&k.key_id)
+        .bind(&k.key)
+        .bind(now_ts())
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn write_fallback_keys(
+    conn: &mut PgConnection,
+    user_id: &UserId,
+    device_id: &DeviceId,
+    keys: &[OneTimeKeyRow],
+) -> Result<()> {
+    for k in keys {
+        sqlx::query(
+            "INSERT INTO fallback_keys (user_id, device_id, algorithm, key_id, key_json, used)
+             VALUES ($1, $2, $3, $4, $5, FALSE)
+             ON CONFLICT (user_id, device_id, algorithm) DO UPDATE SET key_id = EXCLUDED.key_id,
+                key_json = EXCLUDED.key_json, used = FALSE",
+        )
+        .bind(user_id.as_str())
+        .bind(device_id.as_str())
+        .bind(&k.algorithm)
+        .bind(&k.key_id)
+        .bind(&k.key)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn write_dehydrated_device(
+    conn: &mut PgConnection,
+    user_id: &UserId,
+    device_id: &DeviceId,
+    device_data: &serde_json::Value,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO dehydrated_devices (user_id, device_id, device_data, created_ts)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (user_id) DO UPDATE SET device_id = EXCLUDED.device_id,
+            device_data = EXCLUDED.device_data, created_ts = EXCLUDED.created_ts",
+    )
+    .bind(user_id.as_str())
+    .bind(device_id.as_str())
+    .bind(device_data)
+    .bind(now_ts())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+async fn write_device_keys(
+    conn: &mut PgConnection,
+    user_id: &UserId,
+    device_id: &DeviceId,
+    keys: &serde_json::Value,
+    force_update: bool,
+) -> Result<bool> {
+    let written = sqlx::query(
+        "INSERT INTO device_keys (user_id, device_id, key_json, updated_ts) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (user_id, device_id) DO UPDATE SET key_json = EXCLUDED.key_json, updated_ts = EXCLUDED.updated_ts
+         WHERE $5 OR device_keys.key_json IS DISTINCT FROM EXCLUDED.key_json",
+    )
+    .bind(user_id.as_str())
+    .bind(device_id.as_str())
+    .bind(keys)
+    .bind(now_ts())
+    .bind(force_update)
+    .execute(conn)
+    .await?;
+    Ok(written.rows_affected() != 0)
+}
 
 #[async_trait]
 impl E2eeStore for PostgresStore {
@@ -16,16 +127,8 @@ impl E2eeStore for PostgresStore {
         device_id: &DeviceId,
         keys: &serde_json::Value,
     ) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO device_keys (user_id, device_id, key_json, updated_ts) VALUES ($1, $2, $3, $4)
-             ON CONFLICT (user_id, device_id) DO UPDATE SET key_json = EXCLUDED.key_json, updated_ts = EXCLUDED.updated_ts",
-        )
-        .bind(user_id.as_str())
-        .bind(device_id.as_str())
-        .bind(keys)
-        .bind(now_ts())
-        .execute(&self.pool)
-        .await?;
+        let mut conn = self.pool.acquire().await?;
+        write_device_keys(&mut conn, user_id, device_id, keys, true).await?;
         Ok(())
     }
 
@@ -66,15 +169,7 @@ impl E2eeStore for PostgresStore {
 
     async fn delete_device_keys(&self, user_id: &UserId, device_id: &DeviceId) -> Result<()> {
         let mut tx = self.begin().await?;
-        for table in ["device_keys", "one_time_keys", "fallback_keys"] {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "DELETE FROM {table} WHERE user_id = $1 AND device_id = $2"
-            )))
-            .bind(user_id.as_str())
-            .bind(device_id.as_str())
-            .execute(&mut *tx)
-            .await?;
-        }
+        remove_device_keys(&mut tx, user_id, device_id).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -86,20 +181,7 @@ impl E2eeStore for PostgresStore {
         keys: &[OneTimeKeyRow],
     ) -> Result<()> {
         let mut tx = self.begin().await?;
-        for k in keys {
-            sqlx::query(
-                "INSERT INTO one_time_keys (user_id, device_id, algorithm, key_id, key_json, created_ts)
-                 VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
-            )
-            .bind(user_id.as_str())
-            .bind(device_id.as_str())
-            .bind(&k.algorithm)
-            .bind(&k.key_id)
-            .bind(&k.key)
-            .bind(now_ts())
-            .execute(&mut *tx)
-            .await?;
-        }
+        insert_one_time_keys(&mut tx, user_id, device_id, keys).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -174,21 +256,7 @@ impl E2eeStore for PostgresStore {
         keys: &[OneTimeKeyRow],
     ) -> Result<()> {
         let mut tx = self.begin().await?;
-        for k in keys {
-            sqlx::query(
-                "INSERT INTO fallback_keys (user_id, device_id, algorithm, key_id, key_json, used)
-                 VALUES ($1, $2, $3, $4, $5, FALSE)
-                 ON CONFLICT (user_id, device_id, algorithm) DO UPDATE SET key_id = EXCLUDED.key_id,
-                    key_json = EXCLUDED.key_json, used = FALSE",
-            )
-            .bind(user_id.as_str())
-            .bind(device_id.as_str())
-            .bind(&k.algorithm)
-            .bind(&k.key_id)
-            .bind(&k.key)
-            .execute(&mut *tx)
-            .await?;
-        }
+        write_fallback_keys(&mut tx, user_id, device_id, keys).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -545,25 +613,56 @@ impl E2eeStore for PostgresStore {
         Ok(())
     }
 
+    async fn replace_dehydrated_device(
+        &self,
+        upload: DehydratedDeviceUpload,
+    ) -> Result<Option<DehydratedDeviceChange>> {
+        let user = &upload.user_id;
+        let device = &upload.device_id;
+        let mut tx = self.begin().await?;
+        // Lock the account first, as session issuance and revocation do. This
+        // also serializes two first uploads when there is no device yet.
+        sqlx::query("SELECT 1 FROM users WHERE user_id = $1 FOR NO KEY UPDATE")
+            .bind(user.as_str())
+            .fetch_one(&mut *tx)
+            .await?;
+        let previous = sqlx::query_scalar::<_, String>(
+            "SELECT device_id FROM dehydrated_devices WHERE user_id = $1 FOR UPDATE",
+        )
+        .bind(user.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let same = previous.as_deref() == Some(device.as_str());
+        // The insert itself must reject a collision with a regular device.
+        if !insert_device(&mut tx, user, device, upload.display_name.as_deref(), same).await? {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let removed = previous.filter(|_| !same).map(OwnedDeviceId::from);
+        if let Some(old) = &removed {
+            remove_device(&mut tx, user, old).await?;
+            remove_device_keys(&mut tx, user, old).await?;
+        }
+        write_dehydrated_device(&mut tx, user, device, &upload.device_data).await?;
+        insert_one_time_keys(&mut tx, user, device, &upload.one_time_keys).await?;
+        write_fallback_keys(&mut tx, user, device, &upload.fallback_keys).await?;
+        let keys_changed =
+            write_device_keys(&mut tx, user, device, &upload.device_keys, !same).await?;
+        tx.commit().await?;
+        Ok(Some(DehydratedDeviceChange {
+            removed,
+            keys_changed,
+        }))
+    }
+
     async fn set_dehydrated_device(
         &self,
         user_id: &UserId,
         device_id: &DeviceId,
         device_data: &serde_json::Value,
     ) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO dehydrated_devices (user_id, device_id, device_data, created_ts)
-             VALUES ($1, $2, $3, $4)
-             ON CONFLICT (user_id) DO UPDATE SET device_id = EXCLUDED.device_id,
-                device_data = EXCLUDED.device_data, created_ts = EXCLUDED.created_ts",
-        )
-        .bind(user_id.as_str())
-        .bind(device_id.as_str())
-        .bind(device_data)
-        .bind(now_ts())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        let mut conn = self.pool.acquire().await?;
+        write_dehydrated_device(&mut conn, user_id, device_id, device_data).await
     }
 
     async fn dehydrated_device(

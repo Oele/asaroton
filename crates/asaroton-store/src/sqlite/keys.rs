@@ -13,21 +13,7 @@ impl SqliteStore {
         keys: &[OneTimeKeyRow],
     ) -> Result<()> {
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
-        for key in keys {
-            sqlx::query(
-                "INSERT INTO one_time_keys (user_id, device_id, algorithm, key_id, key_json, created_ts)
-                 VALUES (?, ?, ?, ?, ?, ?)
-                 ON CONFLICT (user_id, device_id, algorithm, key_id) DO NOTHING",
-            )
-            .bind(user_id.as_str())
-            .bind(device_id.as_str())
-            .bind(&key.algorithm)
-            .bind(&key.key_id)
-            .bind(Json(&key.key))
-            .bind(now_ts())
-            .execute(&mut *tx)
-            .await?;
-        }
+        add_one_time_keys(&mut tx, user_id, device_id, keys).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -71,21 +57,7 @@ impl SqliteStore {
         keys: &[OneTimeKeyRow],
     ) -> Result<()> {
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
-        for key in keys {
-            sqlx::query(
-                "INSERT INTO fallback_keys (user_id, device_id, algorithm, key_id, key_json, used)
-                 VALUES (?, ?, ?, ?, ?, FALSE)
-                 ON CONFLICT (user_id, device_id, algorithm) DO UPDATE SET
-                    key_id = excluded.key_id, key_json = excluded.key_json, used = FALSE",
-            )
-            .bind(user_id.as_str())
-            .bind(device_id.as_str())
-            .bind(&key.algorithm)
-            .bind(&key.key_id)
-            .bind(Json(&key.key))
-            .execute(&mut *tx)
-            .await?;
-        }
+        set_fallback_keys(&mut tx, user_id, device_id, keys).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -129,4 +101,52 @@ impl SqliteStore {
             key,
         }))
     }
+}
+
+pub(super) async fn add_one_time_keys(
+    conn: &mut sqlx::SqliteConnection,
+    user_id: &UserId,
+    device_id: &DeviceId,
+    keys: &[OneTimeKeyRow],
+) -> Result<()> {
+    for key in keys {
+        sqlx::query(
+            "INSERT INTO one_time_keys (user_id, device_id, algorithm, key_id, key_json, created_ts)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT (user_id, device_id, algorithm, key_id) DO NOTHING",
+        )
+        .bind(user_id.as_str())
+        .bind(device_id.as_str())
+        .bind(&key.algorithm)
+        .bind(&key.key_id)
+        .bind(Json(&key.key))
+        .bind(now_ts())
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn set_fallback_keys(
+    conn: &mut sqlx::SqliteConnection,
+    user_id: &UserId,
+    device_id: &DeviceId,
+    keys: &[OneTimeKeyRow],
+) -> Result<()> {
+    for key in keys {
+        sqlx::query(
+            "INSERT INTO fallback_keys (user_id, device_id, algorithm, key_id, key_json, used)
+             VALUES (?, ?, ?, ?, ?, FALSE)
+             ON CONFLICT (user_id, device_id, algorithm) DO UPDATE SET
+                key_id = excluded.key_id, key_json = excluded.key_json, used = FALSE",
+        )
+        .bind(user_id.as_str())
+        .bind(device_id.as_str())
+        .bind(&key.algorithm)
+        .bind(&key.key_id)
+        .bind(Json(&key.key))
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
 }

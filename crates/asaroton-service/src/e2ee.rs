@@ -103,11 +103,47 @@ fn one_time_keys_refusal(keys: &BTreeMap<String, Value>) -> Option<String> {
     None
 }
 
-fn split_key_id(id: &str) -> Result<(String, String)> {
-    let (alg, name) = id
-        .split_once(':')
-        .ok_or_else(|| Error::bad_json(format!("invalid key id {id}")))?;
-    Ok((alg.to_owned(), name.to_owned()))
+fn key_rows(keys: &BTreeMap<String, Value>) -> Result<Vec<OneTimeKeyRow>> {
+    keys.iter()
+        .map(|(id, key)| {
+            let (algorithm, key_id) = id
+                .split_once(':')
+                .ok_or_else(|| Error::bad_json(format!("invalid key id {id}")))?;
+            Ok(OneTimeKeyRow {
+                algorithm: algorithm.to_owned(),
+                key_id: key_id.to_owned(),
+                key: key.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Validate both sets of key IDs before the first write, including for MSC3814.
+pub(crate) fn prepare_key_upload(
+    user_id: &UserId,
+    device_id: &DeviceId,
+    device_keys: Option<&Value>,
+    one_time_keys: &BTreeMap<String, Value>,
+    fallback_keys: &BTreeMap<String, Value>,
+) -> Result<(Vec<OneTimeKeyRow>, Vec<OneTimeKeyRow>)> {
+    if let Some(dk) = device_keys {
+        let uid = dk.get("user_id").and_then(|v| v.as_str());
+        let did = dk.get("device_id").and_then(|v| v.as_str());
+        if uid != Some(user_id.as_str()) || did != Some(device_id.as_str()) {
+            return Err(Error::invalid_param(
+                "Device keys do not belong to the authenticated device.",
+            ));
+        }
+        if let Some(why) = device_keys_refusal(dk) {
+            return Err(Error::bad_json(why));
+        }
+    }
+    if let Some(why) =
+        one_time_keys_refusal(one_time_keys).or_else(|| one_time_keys_refusal(fallback_keys))
+    {
+        return Err(Error::bad_json(why));
+    }
+    Ok((key_rows(one_time_keys)?, key_rows(fallback_keys)?))
 }
 
 impl Services {
@@ -120,57 +156,25 @@ impl Services {
         one_time_keys: &BTreeMap<String, Value>,
         fallback_keys: &BTreeMap<String, Value>,
     ) -> Result<BTreeMap<String, u64>> {
-        if let Some(dk) = &device_keys {
-            let uid = dk.get("user_id").and_then(|v| v.as_str());
-            let did = dk.get("device_id").and_then(|v| v.as_str());
-            if uid != Some(user_id.as_str()) || did != Some(device_id.as_str()) {
-                return Err(Error::invalid_param(
-                    "Device keys do not belong to the authenticated device.",
-                ));
-            }
-            if let Some(why) = device_keys_refusal(dk) {
-                return Err(Error::bad_json(why));
-            }
-        }
-        if let Some(why) =
-            one_time_keys_refusal(one_time_keys).or_else(|| one_time_keys_refusal(fallback_keys))
-        {
-            return Err(Error::bad_json(why));
-        }
+        let (one_time_keys, fallback_keys) = prepare_key_upload(
+            user_id,
+            device_id,
+            device_keys.as_ref(),
+            one_time_keys,
+            fallback_keys,
+        )?;
         // One-time and fallback keys go in before the device keys. Storing the device keys
         // is what makes the device visible to others, and whoever sees it will try to claim
         // a one-time key at once: with none there yet they cannot set up a session, and the
         // message they were about to send stays unreadable on the new device.
         if !one_time_keys.is_empty() {
-            let rows = one_time_keys
-                .iter()
-                .map(|(id, key)| {
-                    let (algorithm, key_id) = split_key_id(id)?;
-                    Ok(OneTimeKeyRow {
-                        algorithm,
-                        key_id,
-                        key: key.clone(),
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
             self.store
-                .add_one_time_keys(user_id, device_id, &rows)
+                .add_one_time_keys(user_id, device_id, &one_time_keys)
                 .await?;
         }
         if !fallback_keys.is_empty() {
-            let rows = fallback_keys
-                .iter()
-                .map(|(id, key)| {
-                    let (algorithm, key_id) = split_key_id(id)?;
-                    Ok(OneTimeKeyRow {
-                        algorithm,
-                        key_id,
-                        key: key.clone(),
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
             self.store
-                .set_fallback_keys(user_id, device_id, &rows)
+                .set_fallback_keys(user_id, device_id, &fallback_keys)
                 .await?;
         }
         // The counts as the upload left them, read before the device keys make the device

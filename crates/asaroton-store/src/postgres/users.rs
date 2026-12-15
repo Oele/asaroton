@@ -190,6 +190,49 @@ async fn insert_user(conn: &mut PgConnection, user: NewUser) -> Result<User> {
     })
 }
 
+pub(super) async fn insert_device(
+    conn: &mut PgConnection,
+    user_id: &UserId,
+    device_id: &DeviceId,
+    display_name: Option<&str>,
+    allow_existing: bool,
+) -> Result<bool> {
+    let written = sqlx::query(
+        "INSERT INTO devices (user_id, device_id, display_name, created_ts) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (user_id, device_id) DO UPDATE
+         SET display_name = COALESCE(EXCLUDED.display_name, devices.display_name)
+         WHERE $5",
+    )
+    .bind(user_id.as_str())
+    .bind(device_id.as_str())
+    .bind(display_name)
+    .bind(now_ts())
+    .bind(allow_existing)
+    .execute(conn)
+    .await?;
+    Ok(written.rows_affected() != 0)
+}
+
+pub(super) async fn remove_device(
+    conn: &mut PgConnection,
+    user_id: &UserId,
+    device_id: &DeviceId,
+) -> Result<()> {
+    let _ = delete_device_tokens(conn, user_id, device_id).await?;
+    sqlx::query("DELETE FROM devices WHERE user_id = $1 AND device_id = $2")
+        .bind(user_id.as_str())
+        .bind(device_id.as_str())
+        .execute(&mut *conn)
+        .await?;
+    // Nothing fetches them any more, so nothing would delete them (tracker #138).
+    sqlx::query("DELETE FROM to_device_messages WHERE user_id = $1 AND device_id = $2")
+        .bind(user_id.as_str())
+        .bind(device_id.as_str())
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 #[async_trait]
 impl UserStore for PostgresStore {
     async fn account_rates(&self) -> Result<Vec<(String, i64, i64)>> {
@@ -881,17 +924,9 @@ impl UserStore for PostgresStore {
         device_id: &DeviceId,
         display_name: Option<&str>,
     ) -> Result<Device> {
-        let now = now_ts();
-        sqlx::query(
-            "INSERT INTO devices (user_id, device_id, display_name, created_ts) VALUES ($1, $2, $3, $4)
-             ON CONFLICT (user_id, device_id) DO UPDATE SET display_name = COALESCE(EXCLUDED.display_name, devices.display_name)",
-        )
-        .bind(user_id.as_str())
-        .bind(device_id.as_str())
-        .bind(display_name)
-        .bind(now)
-        .execute(&self.pool)
-        .await?;
+        let mut conn = self.pool.acquire().await?;
+        insert_device(&mut conn, user_id, device_id, display_name, true).await?;
+        drop(conn);
         self.get_device(user_id, device_id)
             .await?
             .ok_or(Error::NotFound("device"))
@@ -962,18 +997,7 @@ impl UserStore for PostgresStore {
 
     async fn delete_device(&self, user_id: &UserId, device_id: &DeviceId) -> Result<()> {
         let mut tx = self.begin().await?;
-        let _ = delete_device_tokens(&mut tx, user_id, device_id).await?;
-        sqlx::query("DELETE FROM devices WHERE user_id = $1 AND device_id = $2")
-            .bind(user_id.as_str())
-            .bind(device_id.as_str())
-            .execute(&mut *tx)
-            .await?;
-        // Nothing fetches them any more, so nothing would delete them (tracker #138).
-        sqlx::query("DELETE FROM to_device_messages WHERE user_id = $1 AND device_id = $2")
-            .bind(user_id.as_str())
-            .bind(device_id.as_str())
-            .execute(&mut *tx)
-            .await?;
+        remove_device(&mut tx, user_id, device_id).await?;
         tx.commit().await?;
         Ok(())
     }

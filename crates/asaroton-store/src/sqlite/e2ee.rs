@@ -5,8 +5,11 @@ use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, ServerName, UserId};
 use serde_json::Value;
 use sqlx::{Row, types::Json};
 
-use super::SqliteStore;
-use crate::{E2eeStore, Error, OneTimeKeyRow, Pusher, Result, ToDeviceMessage, Ts, now_ts};
+use super::{SqliteStore, accounts, keys};
+use crate::{
+    DehydratedDeviceChange, DehydratedDeviceUpload, E2eeStore, Error, OneTimeKeyRow, Pusher,
+    Result, ToDeviceMessage, Ts, now_ts,
+};
 
 fn decode_user(value: String) -> Result<OwnedUserId> {
     OwnedUserId::try_from(value).map_err(|e| Error::Corrupt(e.to_string()))
@@ -20,17 +23,8 @@ impl E2eeStore for SqliteStore {
         device_id: &DeviceId,
         keys: &Value,
     ) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO device_keys (user_id, device_id, key_json, updated_ts) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (user_id, device_id) DO UPDATE SET key_json = EXCLUDED.key_json, updated_ts = EXCLUDED.updated_ts",
-        )
-        .bind(user_id.as_str())
-        .bind(device_id.as_str())
-        .bind(Json(keys))
-        .bind(now_ts())
-        .execute(&self.writer)
-        .await?;
-        Ok(())
+        let mut conn = self.writer.acquire().await?;
+        set_device_keys(&mut conn, user_id, device_id, keys).await
     }
 
     async fn get_device_keys(
@@ -64,15 +58,7 @@ impl E2eeStore for SqliteStore {
 
     async fn delete_device_keys(&self, user_id: &UserId, device_id: &DeviceId) -> Result<()> {
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
-        for table in ["device_keys", "one_time_keys", "fallback_keys"] {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "DELETE FROM {table} WHERE user_id = ?1 AND device_id = ?2"
-            )))
-            .bind(user_id.as_str())
-            .bind(device_id.as_str())
-            .execute(&mut *tx)
-            .await?;
-        }
+        delete_device_keys(&mut tx, user_id, device_id).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -283,25 +269,68 @@ impl E2eeStore for SqliteStore {
         SqliteStore::delete_to_device_messages_up_to(self, user_id, device_id, up_to).await
     }
 
+    async fn replace_dehydrated_device(
+        &self,
+        upload: DehydratedDeviceUpload,
+    ) -> Result<Option<DehydratedDeviceChange>> {
+        let user = &upload.user_id;
+        let device = &upload.device_id;
+        // Reserve the writer before checking whether a normal session owns the ID.
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
+        let current: Option<(String, Option<Json<Value>>)> = sqlx::query_as(
+            "SELECT d.device_id, k.key_json FROM dehydrated_devices d
+             LEFT JOIN device_keys k USING (user_id, device_id)
+             WHERE d.user_id = ?",
+        )
+        .bind(user.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let (removed, keys_changed) = match current {
+            Some((id, keys)) if id == device.as_str() => {
+                (None, keys.is_none_or(|keys| keys.0 != upload.device_keys))
+            }
+            previous => {
+                let in_use: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM devices WHERE user_id = ? AND device_id = ?)",
+                )
+                .bind(user.as_str())
+                .bind(device.as_str())
+                .fetch_one(&mut *tx)
+                .await?;
+                if in_use {
+                    tx.rollback().await?;
+                    return Ok(None);
+                }
+                (previous.map(|(id, _)| OwnedDeviceId::from(id)), true)
+            }
+        };
+        if let Some(old) = &removed {
+            // The device deletion trigger clears the inbox in this transaction.
+            accounts::delete_device(&mut tx, user, old).await?;
+            delete_device_keys(&mut tx, user, old).await?;
+        }
+        accounts::create_device(&mut tx, user, device, upload.display_name.as_deref()).await?;
+        set_dehydrated_device(&mut tx, user, device, &upload.device_data).await?;
+        keys::add_one_time_keys(&mut tx, user, device, &upload.one_time_keys).await?;
+        keys::set_fallback_keys(&mut tx, user, device, &upload.fallback_keys).await?;
+        if keys_changed {
+            set_device_keys(&mut tx, user, device, &upload.device_keys).await?;
+        }
+        tx.commit().await?;
+        Ok(Some(DehydratedDeviceChange {
+            removed,
+            keys_changed,
+        }))
+    }
+
     async fn set_dehydrated_device(
         &self,
         user_id: &UserId,
         device_id: &DeviceId,
         device_data: &Value,
     ) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO dehydrated_devices (user_id, device_id, device_data, created_ts)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (user_id) DO UPDATE SET device_id = EXCLUDED.device_id,
-                device_data = EXCLUDED.device_data, created_ts = EXCLUDED.created_ts",
-        )
-        .bind(user_id.as_str())
-        .bind(device_id.as_str())
-        .bind(Json(device_data))
-        .bind(now_ts())
-        .execute(&self.writer)
-        .await?;
-        Ok(())
+        let mut conn = self.writer.acquire().await?;
+        set_dehydrated_device(&mut conn, user_id, device_id, device_data).await
     }
 
     async fn dehydrated_device(&self, user_id: &UserId) -> Result<Option<(OwnedDeviceId, Value)>> {
@@ -415,4 +444,61 @@ impl E2eeStore for SqliteStore {
             })
             .collect()
     }
+}
+
+async fn set_device_keys(
+    conn: &mut sqlx::SqliteConnection,
+    user_id: &UserId,
+    device_id: &DeviceId,
+    keys: &Value,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO device_keys (user_id, device_id, key_json, updated_ts) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (user_id, device_id) DO UPDATE SET key_json = EXCLUDED.key_json, updated_ts = EXCLUDED.updated_ts",
+    )
+    .bind(user_id.as_str())
+    .bind(device_id.as_str())
+    .bind(Json(keys))
+    .bind(now_ts())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+async fn delete_device_keys(
+    conn: &mut sqlx::SqliteConnection,
+    user_id: &UserId,
+    device_id: &DeviceId,
+) -> Result<()> {
+    for table in ["device_keys", "one_time_keys", "fallback_keys"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {table} WHERE user_id = ?1 AND device_id = ?2"
+        )))
+        .bind(user_id.as_str())
+        .bind(device_id.as_str())
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn set_dehydrated_device(
+    conn: &mut sqlx::SqliteConnection,
+    user_id: &UserId,
+    device_id: &DeviceId,
+    device_data: &Value,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO dehydrated_devices (user_id, device_id, device_data, created_ts)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (user_id) DO UPDATE SET device_id = EXCLUDED.device_id,
+            device_data = EXCLUDED.device_data, created_ts = EXCLUDED.created_ts",
+    )
+    .bind(user_id.as_str())
+    .bind(device_id.as_str())
+    .bind(Json(device_data))
+    .bind(now_ts())
+    .execute(conn)
+    .await?;
+    Ok(())
 }
