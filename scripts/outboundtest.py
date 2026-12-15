@@ -16,9 +16,9 @@ Needs what scripts/fedlab.py needs. Takes about ten seconds.
 Usage: scripts/outboundtest.py [--keep]
 """
 import json, re, threading, time, urllib.error, urllib.parse, urllib.request, uuid
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
-from fedlab import check, run_lab, wait_for
+from fedlab import check, lab_http_server, run_lab, wait_for
 
 
 class Listener:
@@ -59,7 +59,7 @@ class Listener:
                 me.hits.append(("POST", self.path, json.loads(body or b"{}")))
                 self.reply(200, b'{"rejected": []}', "application/json")
 
-        self.httpd = ThreadingHTTPServer((address, 0), Handler)
+        self.httpd = lab_http_server(Handler, address)
         self.httpd.daemon_threads = True
         self.port = self.httpd.server_address[1]
         self.internal_port = internal_port or self.port

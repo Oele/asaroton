@@ -6,7 +6,7 @@ import sys
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 with patch.dict(sys.modules, {"nacl.signing": Mock()}):
@@ -30,6 +30,20 @@ class LabPorts(unittest.TestCase):
         self.choose.side_effect = [21000, 21000, 21001]
         self.assertEqual(fedlab.free_port(), 21000)
         self.assertEqual(fedlab.free_port(), 21001)
+
+    def test_http_server_retries_on_the_requested_address(self):
+        first, busy, retry = fedlab.LAB_PORTS[:3]
+        handler, local, other = Mock(), Mock(), Mock()
+        with (patch.object(fedlab, "free_port", side_effect=[first, busy, retry]),
+              patch.object(fedlab, "ThreadingHTTPServer") as server):
+            server.side_effect = [local, OSError(errno.EADDRINUSE, "busy"), other]
+            self.assertIs(fedlab.lab_http_server(handler), local)
+            self.assertIs(fedlab.lab_http_server(handler, "127.0.0.2"), other)
+        self.assertEqual(server.call_args_list, [
+            call(("127.0.0.1", first), handler),
+            call(("127.0.0.2", busy), handler),
+            call(("127.0.0.2", retry), handler),
+        ])
 
     def test_busy_port_can_be_used_once_it_becomes_available(self):
         self.choose.side_effect = [21000, 21001, 21000]

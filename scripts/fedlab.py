@@ -95,6 +95,11 @@ def on_lab_port(make):
     raise SystemExit("could not listen on a lab port")
 
 
+def lab_http_server(handler, address="127.0.0.1"):
+    """Bind a mock HTTP server on the requested loopback address in the lab port range."""
+    return on_lab_port(lambda port: ThreadingHTTPServer((address, port), handler))
+
+
 # For a lab server whose client listener has TLS: its certificate is the test's own (self-signed,
 # or from a test CA), so the lab's own requests do not check it. Tests check it themselves.
 UNCHECKED_TLS = ssl.create_default_context()
@@ -206,7 +211,7 @@ class Peer:
 
             do_POST = do_PUT
 
-        self.httpd = on_lab_port(lambda port: ThreadingHTTPServer(("127.0.0.1", port), Handler))
+        self.httpd = lab_http_server(Handler)
         self.httpd.daemon_threads = True
         self.port = self.httpd.server_address[1]
         self.name = f"127.0.0.1:{self.port}"

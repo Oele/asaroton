@@ -6,11 +6,11 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import quote
 
-from fedlab import Homeserver
+from fedlab import Homeserver, lab_http_server
 from roomadminfedtest import admin, ok
 from storage_upgrade_backends import storage_fixture
 
@@ -119,7 +119,7 @@ def main():
     parser.add_argument('binary',type=Path)
     parser.add_argument('--base-binary',type=Path)
     args=parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix='asaroton-feature-') as name, ThreadingHTTPServer(('127.0.0.1',0), Gateway) as gateway:
+    with tempfile.TemporaryDirectory(prefix='asaroton-feature-') as name, lab_http_server(Gateway) as gateway:
         gateway.arrived=threading.Condition()
         gateway.receipts={}
         worker=threading.Thread(target=gateway.serve_forever)

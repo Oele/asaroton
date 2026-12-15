@@ -7,14 +7,14 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qs, quote
 
 from nacl.signing import SigningKey
 
 from devicelisttest import cross_signing_key
-from fedlab import Homeserver
+from fedlab import Homeserver, lab_http_server
 from roomadminfedtest import admin, ok
 from storage_upgrade_backends import storage_fixture
 
@@ -118,13 +118,13 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="asaroton-master-grant-") as directory:
         work = Path(directory)
-        with storage_fixture(args.backend, work) as db, ThreadingHTTPServer(("127.0.0.1", 0), Introspection) as provider:
+        with storage_fixture(args.backend, work) as db, lab_http_server(Introspection) as provider:
             provider.credential = secrets.token_urlsafe()
             provider.tokens = {}
-            thread = threading.Thread(target=provider.serve_forever)
-            thread.start()
             server = Homeserver(directory, [], server_name="reset.test", federation_extra="disabled = true")
             server.storage_url = db.source_url
+            thread = threading.Thread(target=provider.serve_forever)
+            thread.start()
             try:
                 exercise(server, provider, args.binary.resolve())
             finally:
