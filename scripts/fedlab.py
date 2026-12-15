@@ -7,7 +7,7 @@ against a running one (`serve_url`).
 Used by scripts/fedsendertest.py and scripts/remotemediatest.py. Needs target/debug/asaroton
 (cargo build), the development database role (DATABASE_URL as in scripts/check.sh) and PyNaCl.
 """
-import base64, collections, hashlib, json, os, random, re, shutil, socket, ssl, subprocess, sys, tempfile
+import atexit, base64, collections, errno, hashlib, json, os, random, re, shutil, socket, ssl, subprocess, sys, tempfile
 import threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -54,18 +54,32 @@ _assigned_ports = set()
 
 
 def free_port():
-    """A currently free lab port that this process has not handed out before."""
+    """Choose a free port once per process, coordinating parallel labs on Linux."""
     for _ in range(500):
         port = random.randrange(LAB_PORTS.start, LAB_PORTS.stop)
-        with socket.socket() as s:
-            try:
-                s.bind(("127.0.0.1", port))
-            except OSError:
-                continue
-            # Keep the socket bound while recording the choice, even for concurrent callers.
-            if port in _assigned_ports:
-                continue
-            _assigned_ports.add(port)
+        with ExitStack() as reservation:
+            if sys.platform == "linux":
+                # Claim the number before even probing TCP. Another lab may be starting
+                # or restarting its server right now. An abstract Unix socket keeps TCP
+                # available to that server and disappears even if the lab is killed.
+                claim = reservation.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
+                try:
+                    claim.bind(f"\0asaroton-fedlab-{port}")
+                except OSError as exc:
+                    if exc.errno == errno.EADDRINUSE:
+                        continue
+                    raise
+            with socket.socket() as s:
+                try:
+                    s.bind(("127.0.0.1", port))
+                except OSError:
+                    continue
+                # Record the choice while bound for concurrent callers on other platforms.
+                if port in _assigned_ports:
+                    continue
+                _assigned_ports.add(port)
+            if sys.platform == "linux":
+                atexit.register(reservation.pop_all().close)
             return port
     raise SystemExit(f"no free port in {LAB_PORTS.start}-{LAB_PORTS.stop - 1}")
 
@@ -73,8 +87,9 @@ def free_port():
 def on_lab_port(make):
     """`make(port)`, on a port in LAB_PORTS: another one when that one was taken meanwhile."""
     for _ in range(50):
+        port = free_port()
         try:
-            return make(free_port())
+            return make(port)
         except OSError:
             continue
     raise SystemExit("could not listen on a lab port")
@@ -436,11 +451,9 @@ filter = "info,asaroton=debug,ruma_state_res=warn"
         started = time.monotonic()
 
         def ours():
-            # The client port answers for this process only once its log says it listens there:
-            # free_port() hands out a port that is free at that moment, and a lab test running
-            # alongside can bind it first. Then this server exits, and /versions on the port is
-            # the other test's server (2026-12-11: outboundtest registered "alice" there and
-            # got M_USER_IN_USE).
+            # A process outside fedlab can still bind the TCP port first. Check this
+            # server's own listening message before trusting /versions. On 2026-12-11
+            # outboundtest tried to register "alice" on another server and got M_USER_IN_USE.
             try:
                 with open(self.log, "rb") as f:
                     f.seek(offset)
@@ -625,8 +638,6 @@ def serve_url():
     as that argument, so the script's other arguments keep their places. The throwaway
     server is stopped, and its work directory and database removed, when the script exits;
     `--keep` keeps them."""
-    import atexit
-
     args = [a for a in sys.argv[1:] if a != "--keep"]
     if args and args[0].startswith(("http://", "https://")):
         sys.argv[1:] = args

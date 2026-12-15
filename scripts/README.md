@@ -257,6 +257,10 @@ Install PyNaCl in your Python environment (for example, `python3 -m pip install 
 in an active virtual environment). From the repository root, `scripts/createroomtest.py`
 starts a temporary server and exercises room creation.
 
+On Linux, parallel labs reserve each port chosen by `fedlab.free_port()` until the lab
+process exits. The reservation uses an abstract Unix socket so the server can bind and
+rebind its TCP port. Programs outside the lab can still claim the TCP port independently.
+
 | Script | What it checks |
 |---|---|
 | `python3 scripts/roomadminfedtest.py` | A homeserver administrator can appoint a room administrator through a sufficiently privileged local member. Two homeservers check the resulting room state and refusal cases in room versions 11 and 12. |

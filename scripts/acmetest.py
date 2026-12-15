@@ -46,9 +46,8 @@ def start_pebble(work, tls_port):
     if docker("image", "inspect", IMAGE, check_ok=False).returncode != 0:
         print(f"pulling {IMAGE}")
         docker("pull", IMAGE)
-    # free_port() only finds a port free at that moment: a lab test running alongside can bind it
-    # before Docker does (seen 2026-12-10: "bind: address already in use" from RootlessKit). Such
-    # a start is retried with fresh ports; any other failure is not.
+    # Processes outside fedlab can still bind a chosen port before Docker does.
+    # Retry a RootlessKit "bind: address already in use" with fresh ports.
     for attempt in range(3):
         directory_port, management_port = fedlab.free_port(), fedlab.free_port()
         docker(
