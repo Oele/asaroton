@@ -219,7 +219,45 @@ fn with_new_defaults(mut stored: Ruleset, defaults: &Ruleset) -> Ruleset {
     stored
 }
 
+/// The inputs to a user's push rules that can change without any room event.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UnreadRules {
+    pub stream_id: i64,
+    pub subscriptions: i64,
+}
+
+fn uses_thread_subscriptions(rules: &Ruleset) -> bool {
+    rules
+        .override_
+        .iter()
+        .chain(&rules.postcontent)
+        .chain(&rules.underride)
+        .filter(|rule| rule.enabled)
+        .flat_map(|rule| &rule.conditions)
+        .any(|c| matches!(c, PushCondition::ThreadSubscription(_)))
+}
+
 impl Services {
+    /// Share a version across all rooms in a sync or badge calculation. The default
+    /// rules never consult subscriptions. For custom rules include unsubscriptions
+    /// too, and stop at the settled position so a later write cannot mask a gap.
+    pub(crate) async fn unread_rules(&self, user: &UserId, upto: i64) -> Result<UnreadRules> {
+        let rules = self.cached_push_rules(user).await?;
+        let subscriptions = if uses_thread_subscriptions(&rules.0) {
+            self.store
+                .thread_subscription_changes(user, None, upto.checked_add(1), 1, false)
+                .await?
+                .first()
+                .map_or(0, |row| row.stream_id)
+        } else {
+            0
+        };
+        Ok(UnreadRules {
+            stream_id: rules.1,
+            subscriptions,
+        })
+    }
+
     /// The user's push ruleset, creating the server defaults on first access.
     pub async fn push_rules(&self, user_id: &UserId) -> Result<Ruleset> {
         Ok(self.cached_push_rules(user_id).await?.0.clone())
@@ -333,6 +371,23 @@ mod tests {
         let ids = ids(rules);
         let at = |id: &str| ids.iter().position(|r| *r == id).unwrap();
         at(first) + 1 == at(second)
+    }
+
+    #[test]
+    fn only_enabled_subscription_conditions_need_the_subscription_stream() {
+        let mut rules = default_ruleset(user_id!("@kiln:example.org"));
+        assert!(!uses_thread_subscriptions(&rules));
+        let mut rule: ConditionalPushRule = serde_json::from_value(serde_json::json!({
+            "rule_id": "mute-unsubscribed", "default": false, "enabled": false,
+            "conditions": [{"kind": "io.element.msc4306.thread_subscription", "subscribed": false}],
+            "actions": [],
+        }))
+        .unwrap();
+        rules.override_.insert(rule.clone());
+        assert!(!uses_thread_subscriptions(&rules));
+        rule.enabled = true;
+        rules.override_.replace(rule);
+        assert!(uses_thread_subscriptions(&rules));
     }
 
     #[test]

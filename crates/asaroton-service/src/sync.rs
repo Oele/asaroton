@@ -18,7 +18,7 @@ use ruma::{
 use serde_json::{Value, json};
 
 use crate::{
-    Error, Notification, Result, Services, notifier, presence::presence_event,
+    Error, Notification, Result, Services, notifier, presence::presence_event, push::UnreadRules,
     rooms::timeline::sent_by_ignored,
 };
 
@@ -527,7 +527,8 @@ impl Services {
         let ad_since = since.map_or(0, |s| s.account_data);
         let mut room_data: HashMap<OwnedRoomId, Vec<Value>> = HashMap::new();
         // Global account data, including push rules which live in their own table.
-        let pr_stream = self.push_rules_stream_id(user).await?;
+        let rules = self.unread_rules(user, now.thread_subscriptions).await?;
+        let pr_stream = rules.stream_id;
         let rules_changed = pr_stream > ad_since && pr_stream <= now.account_data;
         if since.is_none() || rules_changed {
             out.account_data
@@ -558,6 +559,29 @@ impl Services {
                 None => out.account_data.push(ev),
                 Some(room_id) => room_data.entry(room_id).or_default().push(ev),
             }
+        }
+
+        // A subscription-dependent rule can change counts in an otherwise idle room.
+        // Only look up affected rooms when this user's subscription version advanced.
+        // If a single page cannot cover the delta, refresh all rather than losing rooms.
+        let mut subscription_rooms = HashSet::new();
+        if let Some(s) = since
+            && !req.full_state
+            && !refresh_all_counts
+            && rules.subscriptions > s.thread_subscriptions
+        {
+            let changes = self
+                .thread_subscription_changes(
+                    user,
+                    Some(s.thread_subscriptions),
+                    now.thread_subscriptions.checked_add(1),
+                    1000,
+                    false,
+                )
+                .await?;
+            refresh_all_counts = changes.prev_batch.is_some();
+            subscription_rooms.extend(changes.subscribed.into_keys());
+            subscription_rooms.extend(changes.unsubscribed.into_keys());
         }
 
         let ignored = self.ignore_list(user).await?;
@@ -591,7 +615,9 @@ impl Services {
                 MembershipState::Join => {
                     let full = req.full_state || since.is_none() || changed_in_window;
                     let data = room_data.remove(&m.room_id).unwrap_or_default();
-                    let refresh_counts = refresh_all_counts || !data.is_empty();
+                    let refresh_counts = refresh_all_counts
+                        || !data.is_empty()
+                        || subscription_rooms.contains(&m.room_id);
                     if changed_in_window && since.is_some() {
                         newly_joined.push(m.room_id.clone());
                     }
@@ -614,6 +640,7 @@ impl Services {
                             None,
                             changed_in_window && since.is_some(),
                             &ignored,
+                            rules,
                             refresh_counts,
                         )
                         .await?
@@ -650,6 +677,7 @@ impl Services {
                             Some(m.stream_ordering),
                             false,
                             &ignored,
+                            rules,
                             false,
                         )
                         .await?
@@ -821,6 +849,7 @@ impl Services {
         leave_at: Option<i64>,
         newly_joined: bool,
         ignored: &IgnoreList,
+        rules: UnreadRules,
         refresh_counts: bool,
     ) -> Result<Option<RoomSync>> {
         let user = &req.user_id;
@@ -1105,7 +1134,7 @@ impl Services {
             }
             // Unread notification counts.
             match self
-                .unread_counts_for_sync(room_id, user, upper, ignored)
+                .unread_counts_for_sync(room_id, user, upper, ignored, rules)
                 .await
             {
                 Ok(counts) => {

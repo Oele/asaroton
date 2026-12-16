@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use crate::{
     Error, Result, Services,
     notifier::{self, Notification},
+    push::UnreadRules,
     rooms::timeline::{StreamToken, sent_by_ignored},
     sync::{IgnoreList, SyncToken, receipts_content},
 };
@@ -1461,6 +1462,10 @@ impl Services {
         let no_one = HashSet::new();
 
         // Rooms.
+        let rules = match req.dialect {
+            Dialect::Unstable => self.unread_rules(user, now.thread_subscriptions).await?,
+            Dialect::V4 => UnreadRules::default(),
+        };
         let mut rooms: BTreeMap<OwnedRoomId, RoomResult> = BTreeMap::new();
         let mut tracks: HashMap<OwnedRoomId, RoomTrack> =
             base.map(|b| b.rooms.clone()).unwrap_or_default();
@@ -1479,6 +1484,7 @@ impl Services {
                     now,
                     since,
                     &ignored,
+                    rules,
                     direct.contains(room_id),
                     bump,
                     latest.get(room_id).copied(),
@@ -2254,6 +2260,7 @@ impl Services {
         now: SyncToken,
         since: Option<SyncToken>,
         ignored: &IgnoreList,
+        rules: UnreadRules,
         is_dm: bool,
         bump: i64,
         newest: Option<i64>,
@@ -2681,7 +2688,7 @@ impl Services {
         // `/v4/sync` sends no notification counts (open question 9 of the v4 plan).
         if req.dialect == Dialect::Unstable {
             match self
-                .unread_counts_for_sync(room_id, user, upper, ignored)
+                .unread_counts_for_sync(room_id, user, upper, ignored, rules)
                 .await
             {
                 Ok(c) => {

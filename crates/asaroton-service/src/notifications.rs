@@ -18,7 +18,7 @@ use ruma::{
 };
 use serde_json::Value;
 
-use crate::{Result, Services, sync::IgnoreList};
+use crate::{Result, Services, push::UnreadRules, sync::IgnoreList};
 
 /// The actions of a user's push rules for an event. Where evaluating them panics (ruma's regex
 /// builder gives up on a long keyword pattern: rules from before the limits of tracker #145),
@@ -117,7 +117,7 @@ struct UnreadCacheEntry {
     unthreaded: Option<StreamOrdering>,
     main: Option<StreamOrdering>,
     threads: BTreeMap<String, StreamOrdering>,
-    rules_stream: i64,
+    rules: UnreadRules,
     ignore_stream: i64,
     counted_upto: StreamOrdering,
     counts: UnreadCounts,
@@ -181,7 +181,11 @@ impl Services {
         upto: StreamOrdering,
     ) -> Result<UnreadCounts> {
         let ignored = self.ignore_list(user).await?;
-        self.unread_counts_for_sync(room_id, user, upto, &ignored)
+        let positions = self.store.stream_positions().await?;
+        let rules = self
+            .unread_rules(user, positions.thread_subscriptions)
+            .await?;
+        self.unread_counts_for_sync(room_id, user, upto, &ignored, rules)
             .await
     }
 
@@ -192,6 +196,7 @@ impl Services {
         user: &UserId,
         upto: StreamOrdering,
         ignored: &IgnoreList,
+        rules: UnreadRules,
     ) -> Result<UnreadCounts> {
         let mut marks = ReadMarks::default();
         for r in self.store.user_receipts(room_id, user).await? {
@@ -211,8 +216,17 @@ impl Services {
         } else {
             None
         };
-        self.unread_counts_from(room_id, user, upto, marks, member_since, None, ignored)
-            .await
+        self.unread_counts_from(
+            room_id,
+            user,
+            upto,
+            marks,
+            member_since,
+            None,
+            ignored,
+            rules,
+        )
+        .await
     }
 
     /// The unread notifications across every room the user is in: the badge count of a push.
@@ -223,7 +237,11 @@ impl Services {
         // Up to the position below which every event is written, as sync counts: the highest
         // visible one can lie above events still being written, and the counts cached up to it
         // never took those in, here or in sync (tracker #158).
-        let upto = self.store.stream_positions().await?.events;
+        let positions = self.store.stream_positions().await?;
+        let upto = positions.events;
+        let rules = self
+            .unread_rules(user, positions.thread_subscriptions)
+            .await?;
         let ignored = self.ignore_list(user).await?;
         let joined: Vec<(OwnedRoomId, StreamOrdering)> = self
             .store
@@ -252,6 +270,7 @@ impl Services {
                     Some(member_since),
                     newest,
                     &ignored,
+                    rules,
                 )
                 .await
             {
@@ -296,6 +315,7 @@ impl Services {
         member_since: Option<StreamOrdering>,
         newest: Option<StreamOrdering>,
         ignored: &IgnoreList,
+        rules: UnreadRules,
     ) -> Result<UnreadCounts> {
         let floor = marks.floor(member_since);
         let ReadMarks {
@@ -307,7 +327,6 @@ impl Services {
             return Ok(UnreadCounts::default());
         }
         // Resume from the cached counts when nothing they depend on has changed.
-        let rules_stream = self.push_rules_stream_id(user).await?;
         let generation = self.unread_cache.generation(room_id);
         let key = (room_id.to_owned(), user.to_owned());
         let cached = self
@@ -320,7 +339,7 @@ impl Services {
                     && c.unthreaded == unthreaded
                     && c.main == main
                     && c.threads == threads
-                    && c.rules_stream == rules_stream
+                    && c.rules == rules
                     && c.ignore_stream == ignored.stream_id
                     && c.counted_upto <= upto
             })
@@ -401,7 +420,7 @@ impl Services {
                     unthreaded,
                     main,
                     threads: threads.clone(),
-                    rules_stream,
+                    rules,
                     ignore_stream: ignored.stream_id,
                     counted_upto: upto,
                     counts: counts.clone(),
