@@ -17,7 +17,10 @@ use ruma::{
 };
 use serde_json::{Value, json};
 
-use crate::{Error, Notification, Result, Services, notifier, presence::presence_event};
+use crate::{
+    Error, Notification, Result, Services, notifier, presence::presence_event,
+    rooms::timeline::sent_by_ignored,
+};
 
 /// The most to-device messages one classic sync answer carries.
 const TO_DEVICE_PER_ANSWER: usize = 100;
@@ -519,9 +522,19 @@ impl Services {
         }
         let memberships = kept;
 
-        let ignored = self.ignored_users(user).await?;
-        // Incremental syncs: rooms with nothing new (no events, receipts or typing) are not
-        // visited at all; two set queries decide that for every joined room at once.
+        // A change to the ignore list can change unread counts even in an idle
+        // room. Use the account data delta so deleting the list counts too.
+        let ad_since = since.map_or(0, |s| s.account_data);
+        let account_data = self.store.account_data_since(user, ad_since).await?;
+        let ignore_changed = since.is_some()
+            && account_data.iter().any(|ad| {
+                ad.room_id.is_none()
+                    && ad.data_type == "m.ignored_user_list"
+                    && ad.stream_id <= now.account_data
+            });
+        let ignored = self.ignore_list(user).await?;
+        // When the ignore list is unchanged, two set queries let incremental
+        // syncs skip rooms with no events, receipts or typing.
         let joined_ids: Vec<OwnedRoomId> = memberships
             .iter()
             .filter(|m| m.membership == MembershipState::Join)
@@ -529,7 +542,7 @@ impl Services {
             .collect();
         let (active_events, active_receipts): (HashSet<OwnedRoomId>, HashSet<OwnedRoomId>) =
             match since {
-                Some(s) if !req.full_state => (
+                Some(s) if !req.full_state && !ignore_changed => (
                     self.store
                         .rooms_with_events_in_range(&joined_ids, s.events, now.events)
                         .await?
@@ -555,6 +568,7 @@ impl Services {
                     }
                     if let Some(s) = since
                         && !full
+                        && !ignore_changed
                         && !active_events.contains(&m.room_id)
                         && !active_receipts.contains(&m.room_id)
                         && !self.typing.changed_since(&m.room_id, s.typing)
@@ -571,13 +585,16 @@ impl Services {
                             None,
                             changed_in_window && since.is_some(),
                             &ignored,
+                            ignore_changed,
                         )
                         .await?
                     {
                         out.join.insert(m.room_id.clone(), room);
                     }
                 }
-                MembershipState::Invite if changed_in_window && !ignored.contains(&m.sender) => {
+                MembershipState::Invite
+                    if changed_in_window && !ignored.users.contains(&m.sender) =>
+                {
                     out.invite.insert(
                         m.room_id.clone(),
                         self.stripped_state(&m.room_id, Some(user)).await?,
@@ -603,6 +620,7 @@ impl Services {
                             Some(m.stream_ordering),
                             false,
                             &ignored,
+                            false,
                         )
                         .await?
                     {
@@ -614,13 +632,12 @@ impl Services {
         }
 
         // Global account data, including push rules which live in their own table.
-        let ad_since = since.map_or(0, |s| s.account_data);
         let pr_stream = self.push_rules_stream_id(user).await?;
         if since.is_none() || (pr_stream > ad_since && pr_stream <= now.account_data) {
             out.account_data
                 .push(json!({ "type": "m.push_rules", "content": self.push_rules_account_data(user).await? }));
         }
-        for ad in self.store.account_data_since(user, ad_since).await? {
+        for ad in account_data {
             if ad.stream_id > now.account_data || (since.is_none() && ad.is_deleted()) {
                 continue;
             }
@@ -808,7 +825,8 @@ impl Services {
         full_state: bool,
         leave_at: Option<i64>,
         newly_joined: bool,
-        ignored: &HashSet<OwnedUserId>,
+        ignored: &IgnoreList,
+        ignore_changed: bool,
     ) -> Result<Option<RoomSync>> {
         let user = &req.user_id;
         let filter = &req.filter;
@@ -841,9 +859,7 @@ impl Services {
                 .await?;
             exhausted = candidates.len() < want;
             for ev in candidates {
-                if filter.timeline_allows(&ev)
-                    && (ev.pdu.is_state() || !ignored.contains(ev.pdu.sender()))
-                {
+                if filter.timeline_allows(&ev) && !sent_by_ignored(&ev, &ignored.users) {
                     events.push(ev);
                     if events.len() > limit {
                         break;
@@ -876,9 +892,7 @@ impl Services {
                     exhausted = true;
                     break;
                 }
-                if filter.timeline_allows(&ev)
-                    && (ev.pdu.is_state() || !ignored.contains(ev.pdu.sender()))
-                {
+                if filter.timeline_allows(&ev) && !sent_by_ignored(&ev, &ignored.users) {
                     events.push(ev);
                     if events.len() > limit {
                         break;
@@ -902,7 +916,7 @@ impl Services {
         // History visibility: under `invited` or `joined` a member does not see what was said
         // before they were invited or joined. Done before the timeline's start is taken, so
         // state carried by a hidden event still reaches the client through the state block.
-        let mut events = self.filter_visible(room_id, user, events).await?;
+        let mut events = self.filter_history_visible(room_id, user, events).await?;
         let timeline_start = events.first().map(|e| e.stream_ordering);
         room.limited = limited || newly_joined;
         if let Some(oldest) = events.iter().map(|e| e.stream_ordering).min() {
@@ -961,7 +975,7 @@ impl Services {
                 _ => i64::MIN,
             };
             room.sticky = self
-                .sticky_for_sync(room_id, user, after, upper, &room.timeline, ignored)
+                .sticky_for_sync(room_id, user, after, upper, &room.timeline, &ignored.users)
                 .await?;
         }
 
@@ -1086,6 +1100,7 @@ impl Services {
             // summary queries (most rooms are idle most of the time).
             if since.is_some()
                 && !full_state
+                && !ignore_changed
                 && room.timeline.is_empty()
                 && room.sticky.is_empty()
                 && room.state.is_empty()
@@ -1094,7 +1109,10 @@ impl Services {
                 return Ok(None);
             }
             // Unread notification counts.
-            match self.unread_counts(room_id, user, upper).await {
+            match self
+                .unread_counts_for_sync(room_id, user, upper, ignored)
+                .await
+            {
                 Ok(counts) => {
                     if filter.unread_thread_notifications {
                         room.unread_notifications = counts.main.notification_count;
@@ -1149,6 +1167,7 @@ impl Services {
 
         let nothing_new = since.is_some()
             && !full_state
+            && !ignore_changed
             && leave_at.is_none()
             && room.timeline.is_empty()
             && room.sticky.is_empty()
@@ -1380,17 +1399,28 @@ impl Services {
     }
 }
 
+/// The ignore list and its version from a single account data read.
+#[derive(Default)]
+pub(crate) struct IgnoreList {
+    pub users: HashSet<OwnedUserId>,
+    pub stream_id: i64,
+}
+
 impl Services {
     /// The users listed in the user's `m.ignored_user_list` account data.
     pub async fn ignored_users(&self, user: &UserId) -> Result<HashSet<OwnedUserId>> {
+        Ok(self.ignore_list(user).await?.users)
+    }
+
+    pub(crate) async fn ignore_list(&self, user: &UserId) -> Result<IgnoreList> {
         let Some(data) = self
             .store
             .get_account_data(user, None, "m.ignored_user_list")
             .await?
         else {
-            return Ok(HashSet::new());
+            return Ok(IgnoreList::default());
         };
-        Ok(data
+        let users = data
             .content
             .get("ignored_users")
             .and_then(Value::as_object)
@@ -1399,7 +1429,11 @@ impl Services {
                     .filter_map(|k| OwnedUserId::try_from(k.as_str()).ok())
                     .collect()
             })
-            .unwrap_or_default())
+            .unwrap_or_default();
+        Ok(IgnoreList {
+            users,
+            stream_id: data.stream_id,
+        })
     }
 }
 

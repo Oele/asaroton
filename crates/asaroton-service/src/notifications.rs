@@ -14,7 +14,7 @@ use ruma::{
 };
 use serde_json::Value;
 
-use crate::{Result, Services};
+use crate::{Result, Services, rooms::timeline::sent_by_ignored, sync::IgnoreList};
 
 /// The actions of a user's push rules for an event. Where evaluating them panics (ruma's regex
 /// builder gives up on a long keyword pattern: rules from before the limits of tracker #145),
@@ -77,6 +77,7 @@ pub struct UnreadCacheEntry {
     main: Option<StreamOrdering>,
     threads: BTreeMap<String, StreamOrdering>,
     rules_stream: i64,
+    ignore_stream: i64,
     counted_upto: StreamOrdering,
     counts: UnreadCounts,
 }
@@ -138,6 +139,19 @@ impl Services {
         user: &UserId,
         upto: StreamOrdering,
     ) -> Result<UnreadCounts> {
+        let ignored = self.ignore_list(user).await?;
+        self.unread_counts_for_sync(room_id, user, upto, &ignored)
+            .await
+    }
+
+    /// Use the same ignore list as the timeline, shared across every room in this sync.
+    pub(crate) async fn unread_counts_for_sync(
+        &self,
+        room_id: &RoomId,
+        user: &UserId,
+        upto: StreamOrdering,
+        ignored: &IgnoreList,
+    ) -> Result<UnreadCounts> {
         let mut marks = ReadMarks::default();
         for r in self.store.user_receipts(room_id, user).await? {
             if !matches!(r.receipt_type.as_str(), "m.read" | "m.read.private") {
@@ -156,7 +170,7 @@ impl Services {
         } else {
             None
         };
-        self.unread_counts_from(room_id, user, upto, marks, member_since, None)
+        self.unread_counts_from(room_id, user, upto, marks, member_since, None, ignored)
             .await
     }
 
@@ -169,6 +183,7 @@ impl Services {
         // visible one can lie above events still being written, and the counts cached up to it
         // never took those in, here or in sync (tracker #158).
         let upto = self.store.stream_positions().await?.events;
+        let ignored = self.ignore_list(user).await?;
         let joined: Vec<(OwnedRoomId, StreamOrdering)> = self
             .store
             .memberships_for_user(user)
@@ -188,7 +203,15 @@ impl Services {
             let marks = marks.remove(&room_id).unwrap_or_default();
             let newest = newest.get(&room_id).copied();
             match self
-                .unread_counts_from(&room_id, user, upto, marks, Some(member_since), newest)
+                .unread_counts_from(
+                    &room_id,
+                    user,
+                    upto,
+                    marks,
+                    Some(member_since),
+                    newest,
+                    &ignored,
+                )
                 .await
             {
                 Ok(c) => total += c.total.notification_count,
@@ -201,6 +224,7 @@ impl Services {
     /// [`Services::unread_counts`] from the user's read positions in the room, the position
     /// of their membership (when they have no room-wide receipt) and, when known, the
     /// room's newest event (no event after the cached counts means nothing to read).
+    #[allow(clippy::too_many_arguments)]
     async fn unread_counts_from(
         &self,
         room_id: &RoomId,
@@ -209,6 +233,7 @@ impl Services {
         marks: ReadMarks,
         member_since: Option<StreamOrdering>,
         newest: Option<StreamOrdering>,
+        ignored: &IgnoreList,
     ) -> Result<UnreadCounts> {
         let floor = marks.floor(member_since);
         let ReadMarks {
@@ -231,6 +256,7 @@ impl Services {
                     && c.main == main
                     && c.threads == threads
                     && c.rules_stream == rules_stream
+                    && c.ignore_stream == ignored.stream_id
                     && c.counted_upto <= upto
             })
             .map(|c| c.clone());
@@ -267,6 +293,7 @@ impl Services {
                     main,
                     threads: threads.clone(),
                     rules_stream,
+                    ignore_stream: ignored.stream_id,
                     counted_upto: upto,
                     counts: counts.clone(),
                 },
@@ -304,6 +331,9 @@ impl Services {
                     .total
                     .highlight_count
                     .saturating_sub(cleared.highlight_count);
+                continue;
+            }
+            if sent_by_ignored(&ev, &ignored.users) {
                 continue;
             }
             let pos = ev.stream_ordering;

@@ -753,8 +753,8 @@ impl Services {
     }
 
     /// Keep only the events `user` may see: those the room's history visibility allows, and
-    /// none sent by a user `user` ignores (state events aside, see `sent_by_ignored`). Sync,
-    /// sliding sync, `/messages` and `/context` all come through here. The events of erased
+    /// none sent by a user `user` ignores (state events aside, see `sent_by_ignored`).
+    /// Used by `/messages` and `/context` among others. The events of erased
     /// accounts are kept as they are: they become redacted copies where events are rendered
     /// for the client (`client_events`, see [`crate::erasure`]), which every path shares.
     pub async fn filter_visible(
@@ -763,22 +763,34 @@ impl Services {
         user: &UserId,
         events: Vec<StoredEvent>,
     ) -> Result<Vec<StoredEvent>> {
-        let events = if events.is_empty() {
-            events
-        } else {
-            let ignored = self.ignored_users(user).await?;
-            events
-                .into_iter()
-                .filter(|e| !sent_by_ignored(e, &ignored))
-                .collect()
-        };
+        if events.is_empty() {
+            return Ok(events);
+        }
+        let ignored = self.ignored_users(user).await?;
+        let events = events
+            .into_iter()
+            .filter(|e| !sent_by_ignored(e, &ignored))
+            .collect();
+        self.filter_history_visible(room_id, user, events).await
+    }
+
+    /// Apply history visibility after the caller has filtered ignored senders.
+    /// Both sync APIs do that before pagination with the list used for counts.
+    pub(crate) async fn filter_history_visible(
+        &self,
+        room_id: &RoomId,
+        user: &UserId,
+        events: Vec<StoredEvent>,
+    ) -> Result<Vec<StoredEvent>> {
+        if events.is_empty() {
+            return Ok(events);
+        }
         let currently_joined = self.is_joined(room_id, user).await?;
         // A joined user sees everything under `shared` or `world_readable`. When every
         // visibility change inside the slice keeps it that open, one lookup at the first
         // event settles the whole slice.
         let open = |hv: &str| matches!(hv, "shared" | "world_readable");
         if currently_joined
-            && !events.is_empty()
             && events
                 .iter()
                 .filter(|e| e.pdu.event_type() == &TimelineEventType::RoomHistoryVisibility)

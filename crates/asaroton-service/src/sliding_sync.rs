@@ -26,8 +26,8 @@ use serde_json::{Value, json};
 use crate::{
     Error, Result, Services,
     notifier::{self, Notification},
-    rooms::timeline::StreamToken,
-    sync::{SyncToken, receipts_content},
+    rooms::timeline::{StreamToken, sent_by_ignored},
+    sync::{IgnoreList, SyncToken, receipts_content},
 };
 
 /// Event types whose arrival moves a room up the list (`bump_stamp`).
@@ -1298,7 +1298,7 @@ impl Services {
         // connection when it does come, and is then sent in full.
         let unfinished = self.rooms_in_the_making.under_way(user);
         memberships.retain(|m| !unfinished.iter().any(|u| u.room_id == m.room_id));
-        let ignored = self.ignored_users(user).await?;
+        let ignored = self.ignore_list(user).await?;
         let direct = self.direct_rooms(user).await?;
 
         // Kicks and bans: whether each put the user out as a member (not a ban of someone who
@@ -1354,7 +1354,7 @@ impl Services {
                 // A pending knock is in the lists too (as Synapse has it), as stripped state:
                 // the knocker sees the room they asked to join, and later its answer.
                 MembershipState::Join | MembershipState::Knock => true,
-                MembershipState::Invite => !ignored.contains(&m.sender),
+                MembershipState::Invite => !ignored.users.contains(&m.sender),
                 // "Rooms the user has been kicked or banned from will always be included"
                 // (MSC4186, Lists), when they were in it: otherwise a user who joins and is
                 // put out before an answer sent the room as joined is never told. A room the
@@ -1453,7 +1453,7 @@ impl Services {
         // Sticky events first: their senders count for the rooms' lazily loaded members.
         let sticky = match &req.extensions.sticky {
             Some(s) => Some(
-                self.sticky_pick(user, s, &selections, base, now, &ignored)
+                self.sticky_pick(user, s, &selections, base, now, &ignored.users)
                     .await?,
             ),
             None => None,
@@ -2253,7 +2253,7 @@ impl Services {
         track: Option<&RoomTrack>,
         now: SyncToken,
         since: Option<SyncToken>,
-        ignored: &HashSet<OwnedUserId>,
+        ignored: &IgnoreList,
         is_dm: bool,
         bump: i64,
         newest: Option<i64>,
@@ -2401,7 +2401,7 @@ impl Services {
                 {
                     break;
                 }
-                if ev.pdu.is_state() || !ignored.contains(ev.pdu.sender()) {
+                if !sent_by_ignored(&ev, &ignored.users) {
                     events.push(ev);
                 }
             }
@@ -2416,7 +2416,7 @@ impl Services {
             }
             // History visibility: under `invited` or `joined` a member does not see what was
             // said before they were invited or joined.
-            events = self.filter_visible(room_id, user, events).await?;
+            events = self.filter_history_visible(room_id, user, events).await?;
             // A leave stored as an outlier is not in the timeline query's result.
             if left
                 && !events.iter().any(|e| {
@@ -2680,7 +2680,10 @@ impl Services {
         }
         // `/v4/sync` sends no notification counts (open question 9 of the v4 plan).
         if req.dialect == Dialect::Unstable {
-            match self.unread_counts(room_id, user, upper).await {
+            match self
+                .unread_counts_for_sync(room_id, user, upper, ignored)
+                .await
+            {
                 Ok(c) => {
                     out.notification_count = c.total.notification_count;
                     out.highlight_count = c.total.highlight_count;
