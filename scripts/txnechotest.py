@@ -8,7 +8,7 @@ against the lab, once in three runs).
 
 Ada's first device waits in a sync (classic `/sync`, then sliding sync) while the same device
 sends a message; the sync must answer with the event and her transaction ID. Each kind runs
-ROUNDS times, to give the race its chance. Then her second device must see the same events
+ROUNDS times, to give the race its chance. Then her second device must see the last five messages
 without a transaction ID (it did not send them), and a redaction sent with a transaction ID
 comes back with it too.
 
@@ -19,19 +19,22 @@ Usage: scripts/txnechotest.py [--keep]
 import threading
 import urllib.parse
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 from fedlab import check, run_lab
 
 SLIDING = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"
 ROUNDS = 40
 WAIT_MS = 10000
+TIMELINE_LIMIT = 5
 
 
 def run(hs, peers):
     ada, a = hs.register("ada")
     st, r = hs.req("POST", "/_matrix/client/v3/login", {"type": "m.login.password", "identifier": {"type": "m.id.user", "user": "ada"}, "password": "pwpwpwpw"})
-    assert st == 200, r
+    assert st == 200 and r["user_id"] == ada
     a2 = r["access_token"]
+    assert a2 != a
     st, r = hs.req("POST", "/_matrix/client/v3/createRoom", {"name": "echo"}, a)
     assert st == 200, r
     room = r["room_id"]
@@ -50,69 +53,85 @@ def run(hs, peers):
         return r["next_batch"], events
 
     def sliding(pos, token, conn):
-        body = {"conn_id": conn, "lists": {"all": {"ranges": [[0, 5]], "timeline_limit": 5, "required_state": []}}}
+        body = {"conn_id": conn, "lists": {"all": {"ranges": [[0, 5]], "timeline_limit": TIMELINE_LIMIT, "required_state": []}}}
         st, r = hs.req("POST", f"{SLIDING}?timeout={WAIT_MS}" + (f"&pos={pos}" if pos else ""), body, token)
         assert st == 200, r
         return r["pos"], r.get("rooms", {}).get(room, {}).get("timeline", [])
 
+    sent = set()
+
+    def echo(poll, pos, submit, txn, event_type):
+        """Check the response to this send before advancing to the next one."""
+        started = threading.Event()
+
+        def wait():
+            started.set()
+            return poll(pos)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            response = pool.submit(wait)
+            started.wait()
+            event_id = submit()
+            pos, events = response.result()
+        matches = [e for e in events if e.get("event_id") == event_id]
+        if not matches:
+            # The poll can wake for another reason or finish before the send.
+            pos, events = poll(pos)
+            matches = [e for e in events if e.get("event_id") == event_id]
+
+        problem = None
+        if not isinstance(event_id, str) or not event_id:
+            problem = "invalid event ID"
+        elif event_id in sent:
+            problem = "reused event ID"
+        elif len(matches) != 1:
+            problem = f"{len(matches)} copies"
+        elif matches[0].get("sender") != ada or matches[0].get("type") != event_type:
+            problem = "wrong sender or event type"
+        elif matches[0].get("unsigned", {}).get("transaction_id") != txn:
+            problem = "missing or wrong transaction ID"
+        sent.add(event_id)
+        return pos, event_id, problem
+
     def race(kind, poll):
-        """Send while a sync of the sending device waits; count events that came back
-        without (or with the wrong) transaction ID."""
         pos, _ = poll(None)
-        wrong, seen = [], 0
+        ids, problems = [], []
         for i in range(ROUNDS):
             txn = f"{kind}-{i}-{uuid.uuid4().hex[:8]}"
-            got = {}
-
-            def wait(p=pos):
-                got["r"] = poll(p)
-
-            t = threading.Thread(target=wait)
-            t.start()
-            # The sync is in flight before the send; it may still be computing its first
-            # answer, which then simply has nothing new.
-            event_id = send(txn, f"{kind} {i}")
-            t.join()
-            pos, events = got["r"]
-            mine = [e for e in events if e.get("event_id") == event_id]
-            if not mine:
-                # Woken by something else or answered before the send: catch up once.
-                pos, events = poll(pos)
-                mine = [e for e in events if e.get("event_id") == event_id]
-            for e in mine:
-                seen += 1
-                if e.get("unsigned", {}).get("transaction_id") != txn:
-                    wrong.append((i, e.get("unsigned", {}).get("transaction_id")))
-        check(seen == ROUNDS and not wrong,
-              f"{kind}: all {ROUNDS} own events came back with their transaction ID (seen {seen}, without or wrong: {wrong[:5]})")
+            pos, event_id, problem = echo(poll, pos, lambda: send(txn, f"{kind} {i}"), txn, "m.room.message")
+            ids.append(event_id)
+            if problem:
+                problems.append((i, problem))
+        detail = f", first errors by round: {problems[:5]}" if problems else ""
+        check(not problems, f"{kind}: one echo with the right transaction ID per send ({ROUNDS} rounds{detail})")
+        return ids
 
     race("classic", lambda p: classic(p, a))
-    race("sliding", lambda p: sliding(p, a, "echo"))
+    messages = race("sliding", lambda p: sliding(p, a, "echo"))
 
     # Ada's second device did not send them: no transaction ID there.
     _, events = sliding(None, a2, "other")
-    own = [e for e in events if e.get("sender") == ada and e.get("type") == "m.room.message"]
-    check(own and all("transaction_id" not in e.get("unsigned", {}) for e in own),
-          f"the other device of the sender gets no transaction ID ({len(own)} events)")
+    expected = messages[-TIMELINE_LIMIT:]
+    check([e.get("event_id") for e in events] == expected
+          and all(e.get("sender") == ada and e.get("type") == "m.room.message"
+                  and "transaction_id" not in e.get("unsigned", {}) for e in events),
+          f"the other device gets the last {len(expected)} messages in order without transaction IDs")
 
     # A redaction sent with a transaction ID echoes it as well.
     pos, _ = sliding(None, a, "redact")
     target = send(f"target-{uuid.uuid4().hex[:8]}", "to be redacted")
+    assert target not in sent
+    sent.add(target)
     pos, _ = sliding(pos, a, "redact")
     txn = f"redact-{uuid.uuid4().hex[:8]}"
-    got = {}
-    t = threading.Thread(target=lambda: got.setdefault("r", sliding(pos, a, "redact")))
-    t.start()
-    st, r = hs.req("PUT", f"/_matrix/client/v3/rooms/{q}/redact/{urllib.parse.quote(target)}/{txn}", {"reason": "test"}, a)
-    assert st == 200, r
-    t.join()
-    pos, events = got["r"]
-    red = [e for e in events if e.get("event_id") == r["event_id"]]
-    if not red:
-        pos, events = sliding(pos, a, "redact")
-        red = [e for e in events if e.get("event_id") == r["event_id"]]
-    check(red and red[0].get("unsigned", {}).get("transaction_id") == txn,
-          f"a redaction comes back with its transaction ID ({red[0].get('unsigned') if red else 'not seen'})")
+
+    def redact():
+        st, r = hs.req("PUT", f"/_matrix/client/v3/rooms/{q}/redact/{urllib.parse.quote(target)}/{txn}", {"reason": "test"}, a)
+        assert st == 200, r
+        return r["event_id"]
+
+    _, _, problem = echo(lambda p: sliding(p, a, "redact"), pos, redact, txn, "m.room.redaction")
+    check(problem is None, f"one redaction echo with its transaction ID ({problem or 'matched'})")
 
 
 if __name__ == "__main__":
