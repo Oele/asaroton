@@ -54,8 +54,19 @@ pub struct UnreadCounts {
     pub threads: BTreeMap<OwnedEventId, Counts>,
 }
 
-/// How many events after the user's read position are considered.
+/// How many of the newest events after the user's read position are considered per scan.
 const MAX_SCANNED: usize = 2000;
+
+/// Process the newest window in chronological order so a user's own sends clear only
+/// earlier notifications. A gap after a cached count could hide such a send.
+fn unread_window<T>(mut newest_first: Vec<T>, counts: &mut UnreadCounts) -> Vec<T> {
+    if newest_first.len() > MAX_SCANNED {
+        *counts = UnreadCounts::default();
+        newest_first.truncate(MAX_SCANNED);
+    }
+    newest_first.reverse();
+    newest_first
+}
 
 /// Counts already computed for a (room, user), so a sync only evaluates the events that
 /// arrived since the previous one.
@@ -110,13 +121,12 @@ impl ReadMarks {
         }
     }
 
-    /// The oldest read position, below which nothing counts.
-    fn floor(&self) -> Option<StreamOrdering> {
-        [self.unthreaded, self.main]
-            .into_iter()
-            .flatten()
-            .chain(self.threads.values().copied())
-            .min()
+    /// Only an unthreaded receipt covers the whole room. Even the earliest scoped
+    /// receipt can be newer than unread events on another timeline.
+    fn floor(&self, member_since: Option<StreamOrdering>) -> StreamOrdering {
+        self.unthreaded
+            .or_else(|| member_since.map(|s| s.saturating_sub(1)))
+            .unwrap_or(0)
     }
 }
 
@@ -138,7 +148,7 @@ impl Services {
             };
             marks.add(r.thread_id.as_deref(), ev.stream_ordering);
         }
-        let member_since = if marks.floor().is_none() {
+        let member_since = if marks.unthreaded.is_none() {
             self.store
                 .get_membership(room_id, user)
                 .await?
@@ -189,7 +199,7 @@ impl Services {
     }
 
     /// [`Services::unread_counts`] from the user's read positions in the room, the position
-    /// of their membership (which counts when they have no receipt) and, when known, the
+    /// of their membership (when they have no room-wide receipt) and, when known, the
     /// room's newest event (no event after the cached counts means nothing to read).
     async fn unread_counts_from(
         &self,
@@ -200,10 +210,7 @@ impl Services {
         member_since: Option<StreamOrdering>,
         newest: Option<StreamOrdering>,
     ) -> Result<UnreadCounts> {
-        let floor = marks
-            .floor()
-            .or_else(|| member_since.map(|s| s.saturating_sub(1)))
-            .unwrap_or(0);
+        let floor = marks.floor(member_since);
         let ReadMarks {
             unthreaded,
             main,
@@ -234,9 +241,19 @@ impl Services {
         let events = if start >= upto || newest.is_some_and(|n| n <= start) {
             Vec::new()
         } else {
-            self.store
-                .room_events_in_range(room_id, start, Some(upto), Direction::Forwards, MAX_SCANNED)
-                .await?
+            // A scoped receipt can leave the floor far back in the room. Read
+            // (start, upto] from the newest end before caching through upto.
+            let newest = self
+                .store
+                .room_events_in_range(
+                    room_id,
+                    upto.saturating_add(1),
+                    Some(start + 1),
+                    Direction::Backwards,
+                    MAX_SCANNED + 1,
+                )
+                .await?;
+            unread_window(newest, &mut out)
         };
         let remember = |counts: &UnreadCounts| {
             if self.unread_cache.len() > 200_000 {
@@ -443,5 +460,41 @@ impl Services {
             tweaks.insert(name.to_owned(), value);
         }
         Some(tweaks)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_receipts_never_move_the_room_floor() {
+        let mut marks = ReadMarks::default();
+        marks.add(Some("main"), 21);
+        assert_eq!(marks.floor(Some(10)), 9);
+        marks.add(Some("$thread"), 30);
+        assert_eq!(marks.floor(Some(10)), 9);
+        assert_eq!(marks.floor(None), 0);
+
+        marks.add(None, 15);
+        assert_eq!(marks.floor(Some(10)), 15);
+        marks.add(None, 40);
+        marks.add(None, 35);
+        assert_eq!(marks.floor(None), 40);
+    }
+
+    #[test]
+    fn newest_window_preserves_cached_counts_only_without_a_gap() {
+        let mut counts = UnreadCounts::default();
+        counts.total.notification_count = 1;
+        let contiguous = (1..=MAX_SCANNED).rev().collect();
+        let events = unread_window(contiguous, &mut counts);
+        assert!(events.into_iter().eq(1..=MAX_SCANNED));
+        assert_eq!(counts.total.notification_count, 1);
+
+        let overflow = (1..=MAX_SCANNED + 1).rev().collect();
+        let events = unread_window(overflow, &mut counts);
+        assert!(events.into_iter().eq(2..=MAX_SCANNED + 1));
+        assert_eq!(counts.total.notification_count, 0);
     }
 }
