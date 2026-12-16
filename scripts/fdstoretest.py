@@ -19,6 +19,8 @@ about half a minute.
 Usage: scripts/fdstoretest.py [--keep]     (--keep leaves the work directory and database)
 """
 import os, subprocess, threading, time, urllib.request
+from concurrent.futures import ThreadPoolExecutor, wait
+from http.client import HTTPException
 
 from fedlab import BINARY, check, run_lab, wait_for
 
@@ -41,28 +43,45 @@ def answered(url):
     try:
         with urllib.request.urlopen(url + "/_matrix/client/versions", timeout=30) as r:
             return r.status == 200
-    except Exception:
+    except (OSError, HTTPException):
         return False
 
 
 def restart_under_load(hs, unit):
     """Restarts the unit while asking every 50 ms; returns (answered, refused) counts."""
-    results, stop = [], threading.Event()
+    restarting = threading.Event()
+    sampled = threading.Event()
 
-    def ask():
-        while not stop.is_set():
-            threading.Thread(target=lambda: results.append(answered(hs.url))).start()
-            time.sleep(0.05)
+    def restart():
+        time.sleep(0.3)
+        restarting.set()
+        try:
+            done = systemctl("restart", unit)
+        finally:
+            restarting.clear()
+        assert done.returncode == 0, done.stderr
+        if not wait_for(lambda: answered(hs.url), 30, 0.2):
+            raise AssertionError(f"{unit} did not become ready after restart")
+        time.sleep(0.3)
 
-    asking = threading.Thread(target=ask)
-    asking.start()
-    time.sleep(0.3)
-    systemctl("restart", unit)
-    wait_for(lambda: answered(hs.url), 30, 0.2)
-    time.sleep(0.3)
-    stop.set()
-    asking.join()
-    time.sleep(1)  # the last requests come back
+    def probe():
+        if restarting.is_set():
+            sampled.set()
+        return answered(hs.url)
+
+    # Allow probes to block on the preserved socket during the one-second startup delay.
+    # Queuing them until the server is back would hide the gap being tested.
+    probes = []
+    max_pending = 64
+    with ThreadPoolExecutor(max_pending + 1) as pool:
+        task = pool.submit(restart)
+        while not task.done():
+            assert sum(not p.done() for p in probes) < max_pending, "restart probes could not keep up"
+            probes.append(pool.submit(probe))
+            wait([task], timeout=0.05)
+        task.result()
+        results = [p.result() for p in probes]
+    assert sampled.is_set(), "no requests started during the restart"
     return results.count(True), results.count(False)
 
 
@@ -90,7 +109,8 @@ def run(hs, peers):
         run_unit(hs, unit, [])
         ok, refused = restart_under_load(hs, unit)
         check(refused > 0, f"without the settings, requests during a restart are refused ({refused} of {ok + refused})")
-        systemctl("stop", unit)
+        stopped = systemctl("stop", unit)
+        assert stopped.returncode == 0, stopped.stderr
 
         # With them.
         before = len(hs.log_lines("gave systemd the listening socket"))
@@ -104,7 +124,8 @@ def run(hs, peers):
         check(len(after) == 2 and all("socket from systemd" in line for line in after), f"the next process serves on the sockets systemd kept ({[line.split('how=')[-1].strip() for line in after]})")
 
         # A stop is a stop.
-        systemctl("stop", unit)
+        stopped = systemctl("stop", unit)
+        assert stopped.returncode == 0, stopped.stderr
         time.sleep(0.5)
         check(not answered(hs.url), "after systemctl stop the port is closed, so nothing starts it again")
     finally:
