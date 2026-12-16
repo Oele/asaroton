@@ -526,13 +526,15 @@ impl Services {
         // A settings-only delta still needs a real summary and unread counts.
         let ad_since = since.map_or(0, |s| s.account_data);
         let mut room_data: HashMap<OwnedRoomId, Vec<Value>> = HashMap::new();
-        let mut ignore_changed = false;
         // Global account data, including push rules which live in their own table.
         let pr_stream = self.push_rules_stream_id(user).await?;
-        if since.is_none() || (pr_stream > ad_since && pr_stream <= now.account_data) {
+        let rules_changed = pr_stream > ad_since && pr_stream <= now.account_data;
+        if since.is_none() || rules_changed {
             out.account_data
                 .push(json!({ "type": "m.push_rules", "content": self.push_rules_account_data(user).await? }));
         }
+        // Both push rules and the ignore list can change unread counts in idle rooms.
+        let mut refresh_all_counts = since.is_some() && rules_changed;
         for ad in self.store.account_data_since(user, ad_since).await? {
             if ad.stream_id > now.account_data || (since.is_none() && ad.is_deleted()) {
                 continue;
@@ -548,9 +550,8 @@ impl Services {
                     .max(ad_since);
                 continue;
             }
-            // Deleting the global ignore list also changes counts in idle rooms.
             if since.is_some() && ad.room_id.is_none() && ad.data_type == "m.ignored_user_list" {
-                ignore_changed = true;
+                refresh_all_counts = true;
             }
             let ev = json!({ "type": ad.data_type, "content": ad.content });
             match ad.room_id {
@@ -560,8 +561,7 @@ impl Services {
         }
 
         let ignored = self.ignore_list(user).await?;
-        // When the ignore list is unchanged, two set queries let incremental
-        // syncs skip rooms with no events, receipts or typing.
+        // Skip the activity queries when every joined room needs counts.
         let joined_ids: Vec<OwnedRoomId> = memberships
             .iter()
             .filter(|m| m.membership == MembershipState::Join)
@@ -569,7 +569,7 @@ impl Services {
             .collect();
         let (active_events, active_receipts): (HashSet<OwnedRoomId>, HashSet<OwnedRoomId>) =
             match since {
-                Some(s) if !req.full_state && !ignore_changed => (
+                Some(s) if !req.full_state && !refresh_all_counts => (
                     self.store
                         .rooms_with_events_in_range(&joined_ids, s.events, now.events)
                         .await?
@@ -591,7 +591,7 @@ impl Services {
                 MembershipState::Join => {
                     let full = req.full_state || since.is_none() || changed_in_window;
                     let data = room_data.remove(&m.room_id).unwrap_or_default();
-                    let refresh_counts = ignore_changed || !data.is_empty();
+                    let refresh_counts = refresh_all_counts || !data.is_empty();
                     if changed_in_window && since.is_some() {
                         newly_joined.push(m.room_id.clone());
                     }
