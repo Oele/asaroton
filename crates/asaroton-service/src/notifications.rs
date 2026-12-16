@@ -10,8 +10,8 @@ use asaroton_store::{Direction, StreamOrdering};
 use dashmap::DashMap;
 use ruma::{
     OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
-    events::StateEventType,
     events::room::member::MembershipState,
+    events::{StateEventType, TimelineEventType},
     push::{Action, HighlightTweakValue, PushConditionPowerLevelsCtx, PushConditionRoomCtx, Tweak},
     room_version_rules::RoomPowerLevelsRules,
     serde::Raw,
@@ -338,14 +338,34 @@ impl Services {
                 },
             );
         };
-        if events.is_empty() {
+        // A room-wide receipt can survive a leave and rejoin. Discard both
+        // cached counts and events from before the latest real join, including
+        // thread replies sent while the user was away. A profile change also
+        // says "join", but does not start a new membership. Without a room-wide
+        // receipt the scan already starts at the current membership event.
+        let mut pending = events.as_slice();
+        if unthreaded.is_some() {
+            let mut before = HashMap::new();
+            for (i, ev) in events.iter().enumerate().rev() {
+                if ev.pdu.event_type() == &TimelineEventType::RoomMember
+                    && ev.pdu.state_key() == Some(user.as_str())
+                    && asaroton_core::policy::is_join(ev.pdu.content())
+                    && self.membership_before(user, ev, &mut before).await? != "join"
+                {
+                    out = UnreadCounts::default();
+                    pending = &events[i + 1..];
+                    break;
+                }
+            }
+        }
+        if pending.is_empty() {
             remember(&out);
             return Ok(out);
         }
 
         let (ruleset, push_ctx) = self.push_rule_context(room_id, user).await?;
 
-        for ev in events {
+        for ev in pending {
             // A redacted message cannot notify. Its sender still read the
             // original timeline by replying, even if a moderator removed it.
             if ev.redacted && ev.pdu.sender() != user {
