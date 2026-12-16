@@ -21,7 +21,8 @@ Needs what scripts/fedlab.py needs. Takes about a minute.
 
 Usage: scripts/fedsendertest.py [--keep]     (--keep leaves the work directory and database)
 """
-import threading, time, urllib.parse, uuid
+import time, urllib.parse, uuid
+from concurrent.futures import ThreadPoolExecutor
 
 from fedlab import check, run_lab, wait_for
 
@@ -54,16 +55,40 @@ def typing_by_user(reqs):
 
 
 def typing_storm(hs, token, room_id, user_id, seconds, every):
-    """Flip the typing state back and forth, ending on 'not typing'. Returns the flip count."""
-    flips, end = 0, time.time() + seconds
-    while time.time() < end:
-        hs.typing(token, room_id, user_id, flips % 2 == 0)
-        flips += 1
+    """Record when each typing change succeeds, ending on 'not typing'."""
+    changes = []
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        hs.typing(token, room_id, user_id, len(changes) % 2 == 0)
+        changes.append(time.monotonic())
         time.sleep(every)
-    if flips % 2 == 1:
+    if len(changes) % 2:
         hs.typing(token, room_id, user_id, False)
-        flips += 1
-    return flips
+        changes.append(time.monotonic())
+    return changes
+
+
+def send_during_typing(hs, token, room_id, alice, remote_user):
+    """Time both sends and verify the typing client kept making progress."""
+    with ThreadPoolExecutor(1) as pool:
+        storm = pool.submit(typing_storm, hs, token, room_id, alice, 3.0, 0.1)
+        time.sleep(1.45)
+        before_event = time.monotonic()
+        sent_event = hs.message(token, room_id, "prompt")
+        after_event = time.monotonic()
+        time.sleep(0.6)
+        before_device = time.monotonic()
+        # The mock destination timestamps incoming transactions with time.time().
+        sent_device = time.time()
+        st, reply = hs.req("PUT", f"/_matrix/client/v3/sendToDevice/m.test.marker/{uuid.uuid4().hex}",
+                           {"messages": {remote_user: {"*": {"marker": "prompt"}}}}, token)
+        after_device = time.monotonic()
+        assert st == 200, (st, reply)
+        changes = storm.result()
+    assert changes and changes[0] < before_event, "no typing change before the event"
+    assert any(after_event < t < before_device for t in changes), "no typing change between sends"
+    assert changes[-1] > after_device, "no typing change after the to-device message"
+    return sent_event, sent_device
 
 
 def same_transaction(reqs, what):
@@ -204,7 +229,7 @@ def run(hs, peers):
     time.sleep(2.5)  # let the traffic of the join itself pass
 
     start = room.count()
-    flips = typing_storm(hs, token, room_id, alice, 2.0, 0.1)
+    flips = len(typing_storm(hs, token, room_id, alice, 2.0, 0.1))
     time.sleep(3)
     r = room.requests(start)
     only = [x for x in r if edu_only(x)]
@@ -240,15 +265,7 @@ def run(hs, peers):
 
     # Events and to-device messages are not held back, even in the middle of a burst.
     start = room.count()
-    storm = threading.Thread(target=typing_storm, args=(hs, token, room_id, alice, 3.0, 0.1))
-    storm.start()
-    time.sleep(1.45)
-    sent_event = hs.message(token, room_id, "prompt")
-    time.sleep(0.6)
-    sent_device = time.time()
-    st, _ = hs.req("PUT", f"/_matrix/client/v3/sendToDevice/m.test.marker/{uuid.uuid4().hex}", {"messages": {remote_user: {"*": {"marker": "prompt"}}}}, token)
-    assert st == 200
-    storm.join()
+    sent_event, sent_device = send_during_typing(hs, token, room_id, alice, remote_user)
     time.sleep(2.5)
     r = room.requests(start)
     with_event = [x for x in r if any(pdu.get("content", {}).get("body") == "prompt" for pdu in x["body"].get("pdus", []))]
@@ -262,7 +279,7 @@ def run(hs, peers):
     hs.start("max_edu_transactions_per_minute = 6")
     time.sleep(1)
     start = room.count()
-    flips = typing_storm(hs, token, room_id, alice, 12.0, 0.2)
+    flips = len(typing_storm(hs, token, room_id, alice, 12.0, 0.2))
     time.sleep(1.5)
     only = [x for x in room.requests(start) if edu_only(x)]
     check(3 <= len(only) <= 5, f"under a ceiling of 6 a minute, {flips} typing changes in 12 s make {len(only)} transactions")
