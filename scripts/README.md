@@ -328,6 +328,7 @@ rebind its TCP port. Programs outside the lab can still claim the TCP port indep
 | `scripts/closedservertest.py` | A server with federation disabled still calls push gateways and feeds application services |
 | `scripts/privatefederationtest.py` | Two servers and two signed peers check private federation, mixed rooms, removing a partner, the optional client endpoint and standalone operation |
 | `scripts/pushlagtest.py` | A push gateway that never answers holds up nobody else's pushes; they arrive at once and in order |
+| `scripts/redactpushtest.py` | Pause the push worker in a disposable PostgreSQL lab, then redact a message before the worker reads it. Check that the gateway receives only the surrounding messages and that both badges agree with sync. |
 | `scripts/publicroomstest.py` | The room directory: `server=` fetches another server's over federation (signed-in users only), a search looks at every room before paging and stays fast with thousands of public rooms, federation GET lists and POST searches |
 | `scripts/presencetest.py` | A sync with `set_presence=offline` is no activity: a user who keeps their presence to themselves does not show as "last active just now"; an ordinary sync brings them back online |
 | `scripts/statustest.py` | A status of one's own (MSC4426, unstable `org.matrix.msc4426.status`): set, read, cleared; text over 256 or emoji over 32 bytes is M_TOO_LARGE, emoji of several graphemes fit; `m.status` stays free-form while the MSC is open |

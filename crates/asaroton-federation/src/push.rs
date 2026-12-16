@@ -453,6 +453,11 @@ async fn pushes_for_event(
     ev: asaroton_store::StoredEvent,
     with_pushers: &HashSet<OwnedUserId>,
 ) -> ServiceResult<Vec<Push>> {
+    // A redaction can land before either worker reads the original event.
+    // A rule matching only its type would still wake the device for it.
+    if ev.redacted {
+        return Ok(Vec::new());
+    }
     let mut out = Vec::new();
     let mut recipients: Vec<OwnedUserId> = services
         .store
