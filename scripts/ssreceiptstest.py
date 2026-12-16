@@ -44,7 +44,11 @@ def run(hs, peers):
         assert st == 200, r
 
     def sync(extension, pos=None, *, token=a, expect_empty=False):
-        body = {"conn_id": "room-list", "lists": {"all_rooms": {"ranges": [[0, 10]], "timeline_limit": 1, "required_state": []}}, "extensions": {"receipts": extension}}
+        # Initial receipts on this endpoint cover only events in the timeline.
+        # Show Ben the receipt target. Ada must get updates outside her one-event window.
+        limit = len(WORDS) if token == b else 1
+        listing = {"ranges": [[0, 10]], "timeline_limit": limit, "required_state": []}
+        body = {"conn_id": "room-list", "lists": {"all_rooms": listing}, "extensions": {"receipts": extension}}
         st, r = hs.req("POST", f"{SLIDING}?timeout=0" + (f"&pos={pos}" if pos else ""), body, token)
         assert st == 200, r
         marks = []
