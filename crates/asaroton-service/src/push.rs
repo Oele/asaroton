@@ -249,7 +249,7 @@ pub(crate) struct UnreadRoomState {
 }
 
 impl UnreadRoomState {
-    pub fn requires_rescan(&self, current: &Self, rules: &Ruleset) -> bool {
+    pub(crate) fn requires_rescan(&self, current: &Self, rules: &Ruleset) -> bool {
         use std::ops::RangeBounds;
 
         self != current
