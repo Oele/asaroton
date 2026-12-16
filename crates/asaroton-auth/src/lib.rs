@@ -147,12 +147,33 @@ fn live_oauth_admin_session(
     Ok(state)
 }
 
-/// Resolves access tokens to senders.
 /// How long a validated token is trusted without going back to the store.
 const CACHE_TTL: Duration = Duration::from_secs(30);
 /// How often a device's last-seen timestamp is written.
 const TOUCH_INTERVAL: Duration = Duration::from_secs(60);
 
+type DeviceKey = (OwnedUserId, OwnedDeviceId);
+type DeviceTouches = dashmap::DashMap<DeviceKey, Instant>;
+
+/// Reserve one background write per device per interval. Most requests only need a read lock.
+fn reserve_touch(touched: &DeviceTouches, key: DeviceKey, now: Instant) -> bool {
+    let recent = |last: Instant| now.duration_since(last) < TOUCH_INTERVAL;
+    if touched.get(&key).is_some_and(|last| recent(*last)) {
+        return false;
+    }
+    // Another request may have reserved this device since our lookup. Recheck under
+    // the entry lock and release it before the caller can scan the map for old keys.
+    let entry = touched.entry(key);
+    if let dashmap::mapref::entry::Entry::Occupied(last) = &entry
+        && recent(*last.get())
+    {
+        return false;
+    }
+    entry.insert(now);
+    true
+}
+
+/// Resolves access tokens to senders.
 #[derive(Clone)]
 pub struct Authenticator {
     store: DynStore,
@@ -166,8 +187,8 @@ pub struct Authenticator {
     /// Counts the `forget_*` calls. A lookup that a forget overtook may have read the account
     /// as it was before the change (a lock, say): it answers its request but is not cached.
     generation: Arc<AtomicU64>,
-    /// When each device's last-seen timestamp was last written.
-    touched: Arc<dashmap::DashMap<(OwnedUserId, OwnedDeviceId), Instant>>,
+    /// When each device's last-seen write was last scheduled.
+    touched: Arc<DeviceTouches>,
 }
 
 impl std::fmt::Debug for Authenticator {
@@ -207,14 +228,9 @@ impl Authenticator {
     fn touch(&self, user_id: &OwnedUserId, device_id: &OwnedDeviceId) {
         let now = Instant::now();
         let key = (user_id.clone(), device_id.clone());
-        if self
-            .touched
-            .get(&key)
-            .is_some_and(|t| now.duration_since(*t) < TOUCH_INTERVAL)
-        {
+        if !reserve_touch(&self.touched, key, now) {
             return;
         }
-        self.touched.insert(key, now);
         if self.touched.len() > 100_000 {
             self.touched
                 .retain(|_, t| now.duration_since(*t) < TOUCH_INTERVAL);
@@ -532,6 +548,9 @@ pub struct AppserviceToken {
     pub id: String,
     pub user_id: OwnedUserId,
 }
+
+#[cfg(test)]
+mod touch_tests;
 
 #[cfg(test)]
 mod tests {
