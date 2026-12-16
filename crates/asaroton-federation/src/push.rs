@@ -19,7 +19,7 @@ use std::{
 use asaroton_service::{Notification, Result as ServiceResult, Services};
 use asaroton_store::{Pusher, StoredEvent};
 use futures::StreamExt;
-use ruma::{OwnedRoomId, OwnedUserId, RoomId, events::StateEventType};
+use ruma::{EventId, OwnedRoomId, OwnedUserId, RoomId, events::StateEventType};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 
@@ -466,12 +466,23 @@ async fn pushes_for_event(
         .into_iter()
         .map(|m| m.user_id)
         .collect();
-    // The user an invitation is for is not in the room yet, but is the one to wake for it
-    // (`.m.rule.invite_for_me`), as Synapse does.
-    if let Some(invitee) = invitee_of(&ev.pdu)
-        && !recipients.contains(&invitee)
-    {
-        recipients.push(invitee);
+    // The invitee may already have joined by the time the worker catches up.
+    // Check them separately, leaving other members' custom rules alone.
+    if let Some(invitee) = invitee_of(&ev.pdu) {
+        recipients.retain(|user| user != &invitee);
+        if services.is_local(&invitee) && with_pushers.contains(&invitee) {
+            let current = services.store.get_membership(room_id, &invitee).await?;
+            if invite_is_pending(
+                ev.event_id(),
+                ev.stream_ordering,
+                ev.outlier,
+                current
+                    .as_ref()
+                    .map(|m| (m.event_id.as_ref(), m.stream_ordering)),
+            ) {
+                recipients.push(invitee);
+            }
+        }
     }
     for user_id in recipients {
         if !services.is_local(&user_id)
@@ -521,6 +532,22 @@ async fn pushes_for_event(
         out.extend(pushers.into_iter().map(|p| (p, Arc::clone(&notification))));
     }
     Ok(out)
+}
+
+/// A second invitation after a decline has its own event ID. A federated
+/// `/invite` can arrive as an outlier before it enters current state in a
+/// room we already participate in. Only a newer membership supersedes it.
+fn invite_is_pending(
+    invite_id: &EventId,
+    at: i64,
+    outlier: bool,
+    current: Option<(&EventId, i64)>,
+) -> bool {
+    match current {
+        Some((id, _)) if id == invite_id => true,
+        Some((_, position)) => outlier && position < at,
+        None => outlier,
+    }
 }
 
 /// The user a membership event invites, if it is an invitation.
@@ -687,7 +714,20 @@ async fn bounded_answer(mut resp: reqwest::Response) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Claims, PerKeyQueues};
+    use super::{Claims, PerKeyQueues, invite_is_pending};
+
+    #[test]
+    fn only_a_federated_invite_can_precede_its_membership_update() {
+        let invite = ruma::event_id!("$invite");
+        let other = ruma::event_id!("$other");
+        for outlier in [false, true] {
+            let pending = |current| invite_is_pending(invite, 10, outlier, current);
+            assert!(pending(Some((invite, 10))));
+            assert!(!pending(Some((other, 11))));
+            assert_eq!(pending(Some((other, 9))), outlier);
+            assert_eq!(pending(None), outlier);
+        }
+    }
 
     #[test]
     fn an_event_of_a_catch_up_is_pushed_once() {
