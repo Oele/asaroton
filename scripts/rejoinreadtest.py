@@ -51,9 +51,14 @@ def exercise(hs, ada, reader, writer, kind):
 
     root = send("thread root")
     read(root)
-    before = classic(CLASSIC, root)
-    receipts = [e["content"] for e in before.get("ephemeral", {}).get("events", []) if e["type"] == "m.receipt"]
-    check(any(ada in r.get(root, {}).get(kind, {}) for r in receipts), f"{kind} on the root before leaving")
+
+    def receipt_seen():
+        # The receipt stream can lag behind the event stream.
+        before = classic(CLASSIC, root)
+        return any(ada in e["content"].get(root, {}).get(kind, {})
+                   for e in before.get("ephemeral", {}).get("events", []) if e["type"] == "m.receipt")
+
+    check(wait_for(receipt_seen, 10), f"{kind} on the root before leaving")
 
     earlier = send("before Ada leaves", root)
     warm = classic(THREADED, earlier)
