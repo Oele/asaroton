@@ -38,22 +38,28 @@ WHOLE = {"m.room.create", "m.room.power_levels", "m.room.join_rules", "m.room.hi
 ENCRYPTION = {"type": "m.room.encryption", "state_key": "", "content": {"algorithm": "m.megolm.v1.aes-sha2"}}
 
 
-def run(hs, peers):
-    def create(token, body):
-        return hs.req("POST", "/_matrix/client/v3/createRoom", body, token)
+def create(hs, token, body):
+    return hs.req("POST", "/_matrix/client/v3/createRoom", body, token)
 
-    def login(user):
-        st, r = hs.req("POST", "/_matrix/client/v3/login", {"type": "m.login.password", "identifier": {"type": "m.id.user", "user": user}, "password": "pwpwpwpw"})
-        assert st == 200, r
-        return r["access_token"]
 
+def login(hs, user):
+    st, r = hs.req("POST", "/_matrix/client/v3/login", {"type": "m.login.password", "identifier": {"type": "m.id.user", "user": user}, "password": "pwpwpwpw"})
+    assert st == 200, r
+    return r["access_token"]
+
+
+def encrypted(n, **extra):
+    return {"preset": "private_chat", "name": f"Room {n}", "topic": "Whole or not at all", "initial_state": [ENCRYPTION], **extra}
+
+
+def simultaneous_rooms(hs):
     print("-- rooms asked for at the same moment")
     for version in ("12", "11"):
         _, token = hs.register(f"twins{version}")
         answers = []
         with ThreadPoolExecutor(AT_ONCE) as pool:
             for _ in range(ROUNDS):
-                answers += list(pool.map(lambda _: create(token, {"preset": "private_chat", "room_version": version}), range(AT_ONCE)))
+                answers += list(pool.map(lambda _: create(hs, token, {"preset": "private_chat", "room_version": version}), range(AT_ONCE)))
         refused = [(st, r.get("errcode")) for st, r in answers if st != 200]
         rooms = {r["room_id"] for st, r in answers if st == 200}
         check(not refused, f"room version {version}: all {len(answers)} requests are answered with a room ({len(refused)} were not: {sorted(set(refused))})")
@@ -61,12 +67,11 @@ def run(hs, peers):
         st, joined = hs.req("GET", "/_matrix/client/v3/joined_rooms", None, token)
         check(st == 200 and set(joined.get("joined_rooms", [])) == rooms, f"room version {version}: the creator is in exactly those rooms ({len(joined.get('joined_rooms', []))})")
 
-    def encrypted(n, **extra):
-        return {"preset": "private_chat", "name": f"Room {n}", "topic": "Whole or not at all", "initial_state": [ENCRYPTION], **extra}
 
+def first_sync(hs):
     def timed_create(token, n):
         started = time.monotonic()
-        st, r = create(token, encrypted(n))
+        st, r = create(hs, token, encrypted(n))
         assert st == 200, r
         return r["room_id"], time.monotonic() - started
 
@@ -95,18 +100,22 @@ def run(hs, peers):
     for number, (label, watch, at_a_time) in enumerate(runs):
         print(f"-- a room is whole when sync first shows it: {label}")
         user, creator = hs.register(f"creator{number}")
-        watcher = login(user)
+        watcher = login(hs, user)
         seen, stop = {}, threading.Event()
-        thread = threading.Thread(target=watch, args=(watcher, seen, stop), daemon=True)
-        thread.start()
-        time.sleep(0.5)
-        with ThreadPoolExecutor(at_a_time) as pool:
-            results = list(pool.map(lambda n: timed_create(creator, n), range(ROOMS)))
-        made, slowest = [room_id for room_id, _ in results], max(took for _, took in results)
-        arrived = wait_for(lambda: all(room_id in seen for room_id in made), 15, 0.1)
-        stop.set()
-        thread.join(10)
-        check(arrived, f"the other device learns of all {ROOMS} rooms ({sum(room_id in seen for room_id in made)})")
+        with ThreadPoolExecutor(at_a_time + 1) as pool:
+            observer = pool.submit(watch, watcher, seen, stop)
+            try:
+                time.sleep(0.5)
+                results = list(pool.map(lambda n: timed_create(creator, n), range(ROOMS)))
+                made = {room_id for room_id, _ in results}
+                slowest = max(took for _, took in results)
+                arrived = wait_for(lambda: observer.done() or made <= seen.keys(), 15, 0.1)
+            finally:
+                stop.set()
+            observer.result()
+        observed = len(made & seen.keys())
+        check(arrived and observed == ROOMS,
+              f"the other device learns of all {ROOMS} distinct rooms ({observed})")
         partial = {room_id: sorted(WHOLE - seen[room_id]) for room_id in made if room_id in seen and not WHOLE <= seen[room_id]}
         missing = sorted({t for types in partial.values() for t in types})
         check(not partial, f"every room is whole in the first answer that mentions it ({len(partial)} of {ROOMS} were not; missing: {missing})")
@@ -116,17 +125,19 @@ def run(hs, peers):
             st, r = hs.req("GET", "/_matrix/client/v3/sync?timeout=0", None, watcher)
             assert st == 200, r
             joined = r.get("rooms", {}).get("join", {})
-            check(set(made) <= set(joined), f"a fresh sync of that device has all {ROOMS} rooms ({len(set(made) & set(joined))})")
+            check(made <= joined.keys(), f"a fresh sync of that device has all {len(made)} rooms ({len(made & joined.keys())})")
 
+
+def busy_sync(hs):
     print("-- other rooms while a room is being created (classic sync)")
     user, creator = hs.register("busy")
-    watcher = login(user)
-    st, r = create(creator, {"preset": "private_chat", "name": "Old room"})
+    watcher = login(hs, user)
+    st, r = create(hs, creator, {"preset": "private_chat", "name": "Old room"})
     assert st == 200, r
     old_room = r["room_id"]
     st, r = hs.req("GET", "/_matrix/client/v3/sync?timeout=0", None, watcher)
     assert st == 200, r
-    since, got, created, stop = r["next_batch"], [], [], threading.Event()
+    since, created, stop = r["next_batch"], [], threading.Event()
     _, host_token = hs.register("host")
     invited_to, invitations = [], {}
     # A timeline long enough for everything that waits behind a room in the making.
@@ -137,27 +148,22 @@ def run(hs, peers):
         while not stop.is_set():
             hs.message(creator, old_room, f"message {n}")
             n += 1
-        got.append(n)
+        return n
 
     def creating():
         while not stop.is_set():
-            st, r = create(creator, encrypted(len(created)))
-            if st != 200:
-                break
+            st, r = create(hs, creator, encrypted(len(created)))
+            assert st == 200, (st, r)
             created.append(r["room_id"])
 
     def inviting():
         # Someone else invites the user into rooms of theirs, all the while.
         while not stop.is_set():
-            st, r = create(host_token, {"preset": "private_chat", "invite": [user]})
-            if st != 200:
-                break
+            st, r = create(hs, host_token, {"preset": "private_chat", "invite": [user]})
+            assert st == 200, (st, r)
             invited_to.append(r["room_id"])
 
-    threads = [threading.Thread(target=t, daemon=True) for t in (chatter, creating, inviting)]
-    for t in threads:
-        t.start()
-    bodies, ends = [], time.monotonic() + 4
+    bodies = []
 
     def read_on():
         nonlocal since
@@ -170,22 +176,34 @@ def run(hs, peers):
         assert not old.get("limited"), "the test's timeline is too short for what waited"
         bodies.extend(e["content"]["body"] for e in old.get("events", []) if e["type"] == "m.room.message")
 
-    # At least 4 s, and on a busy machine until a few rooms were made meanwhile (at most 30 s):
-    # the checks below are about reading while rooms are created, not about how fast that is.
-    while time.monotonic() < ends or (len(created) <= 5 and time.monotonic() < ends + 26):
-        read_on()
-    stop.set()
-    for t in threads:
-        t.join(10)
+    with ThreadPoolExecutor(3) as pool:
+        try:
+            messages = pool.submit(chatter)
+            rooms = pool.submit(creating)
+            invites = pool.submit(inviting)
+            # On a busy machine allow up to 30 s to make enough rooms.
+            ends = time.monotonic() + 4
+            while time.monotonic() < ends or (len(created) <= 5 and time.monotonic() < ends + 26):
+                read_on()
+                if messages.done() or rooms.done() or invites.done():
+                    break
+        finally:
+            stop.set()
+        sent = messages.result()
+        rooms.result()
+        invites.result()
     for _ in range(4):
         read_on()
-    sent = got[0] if got else 0
-    check(len(created) > 5, f"rooms were being created all the while ({len(created)})")
+    distinct = len(set(created))
+    check(distinct == len(created) and distinct > 5,
+          f"distinct rooms were being created all the while ({distinct} of {len(created)})")
     twice = sorted(n for n in invitations.values() if n != 1)
-    check(len(invited_to) > 5 and set(invitations) == set(invited_to) and not twice,
+    check(len(invited_to) > 5 and len(invitations) == len(invited_to) and set(invitations) == set(invited_to) and not twice,
           f"every invitation that arrived meanwhile is reported, and once ({len(invitations)} of {len(invited_to)}; reported more than once: {len(twice)})")
     check(sent > 5 and bodies == [f"message {n}" for n in range(sent)], f"the messages of another room arrive once and in order meanwhile ({len(bodies)} of {sent}, {len(set(bodies))} different)")
 
+
+def failed_creation(hs):
     print("-- a createRoom that fails halfway")
     user, creator = hs.register("failing")
     st, r = hs.req("GET", "/_matrix/client/v3/sync?timeout=0", None, creator)
@@ -193,7 +211,7 @@ def run(hs, peers):
     since = r["next_batch"]
     # In room version 11 the creator's power comes from the power levels. Without any, the
     # power levels event itself is still allowed, and the join rules after it are not.
-    st, r = create(creator, encrypted(0, room_version="11", power_level_content_override={"users": {}}))
+    st, r = create(hs, creator, encrypted(0, room_version="11", power_level_content_override={"users": {}}))
     check(st != 200, f"a room whose creator gives away all power is turned down ({st} {r.get('errcode')})")
     # The create event, the membership and the power levels had been written by then.
     st, r = hs.req("GET", f"/_matrix/client/v3/sync?timeout=0&since={since}", None, creator)
@@ -201,7 +219,7 @@ def run(hs, peers):
     st2, joined = hs.req("GET", "/_matrix/client/v3/joined_rooms", None, creator)
     check(st == 200 and not left_behind and joined.get("joined_rooms") == [],
           f"and nothing of it is left: not over sync, not among the creator's rooms ({len(left_behind)}, {joined.get('joined_rooms')})")
-    st, r = create(creator, encrypted(1, invite=[user.replace("failing", "creator0")]))
+    st, r = create(hs, creator, encrypted(1, invite=[user.replace("failing", "creator0")]))
     check(st == 200, f"the same user can create a room afterwards ({st})")
     invited = hs.req("GET", f"/_matrix/client/v3/rooms/{urllib.parse.quote(r['room_id'])}/members?membership=invite", None, creator)[1]
     check(len(invited.get("chunk", [])) == 1, "and its invitation went out")
@@ -213,7 +231,7 @@ def run(hs, peers):
     guest_id, guest = hs.register("guest")
     # Room version 11 again: the creator invites the guest, then gives away all power, and
     # the topic after that is not theirs to set any more.
-    st, r = create(creator, {"preset": "private_chat", "room_version": "11", "initial_state": [
+    st, r = create(hs, creator, {"preset": "private_chat", "room_version": "11", "initial_state": [
         {"type": "m.room.member", "state_key": guest_id, "content": {"membership": "invite"}},
         {"type": "m.room.power_levels", "state_key": "", "content": {"users": {}}},
         {"type": "m.room.topic", "state_key": "", "content": {"topic": "too late"}}]})
@@ -228,12 +246,14 @@ def run(hs, peers):
 
     print("-- a create event among the initial state")
     _, creator = hs.register("twice")
-    st, r = create(creator, {"preset": "private_chat", "initial_state": [{"type": "m.room.create", "state_key": "", "content": {}}]})
+    st, r = create(hs, creator, {"preset": "private_chat", "initial_state": [{"type": "m.room.create", "state_key": "", "content": {}}]})
     st2, joined = hs.req("GET", "/_matrix/client/v3/joined_rooms", None, creator)
     stray = query("SELECT count(*) FROM events e WHERE e.event_type = 'm.room.create' AND NOT EXISTS (SELECT 1 FROM rooms r WHERE r.room_id = e.room_id)")
     check(st == 400 and joined.get("joined_rooms") == [] and stray == [["0"]],
           f"is refused before anything is written ({st} {r.get('errcode')}; rooms {joined.get('joined_rooms')}; create events without a room: {stray})")
 
+
+def interrupted_creation(hs):
     print("-- a client that hangs up halfway")
     user, creator = hs.register("impatient")
     host, port = hs.url.removeprefix("http://").split(":")
@@ -269,6 +289,14 @@ def run(hs, peers):
             partial[room_id] = sorted(missing)
     check(len(rooms) >= 1, f"rooms come into being although nobody waited for the answer ({len(rooms)} of 12)")
     check(not partial, f"and every one of them is whole ({len(partial)} are not: {sorted({t for m in partial.values() for t in m})})")
+
+
+def run(hs, peers):
+    simultaneous_rooms(hs)
+    first_sync(hs)
+    busy_sync(hs)
+    failed_creation(hs)
+    interrupted_creation(hs)
 
 
 if __name__ == "__main__":

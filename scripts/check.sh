@@ -31,6 +31,8 @@ python3 -I tests/fedlab/test_oauth_sdk_setup.py
 python3 -I tests/fedlab/test_pair_setup.py
 python3 -I tests/fedlab/test_ports.py
 python3 -I tests/fedlab/test_remote_leave_interrupt.py
+python3 -I tests/fedlab/test_room_observer.py
+python3 -I tests/fedlab/test_room_writers.py
 python3 -I tests/fedlab/test_single_setup.py
 python3 -I tests/fedlab/test_ss_account_data.py
 python3 -I tests/loadtest/test_arguments.py
