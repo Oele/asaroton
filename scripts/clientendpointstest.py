@@ -15,6 +15,8 @@
   - A deletion names the event it deletes where every client looks. Up to room version 10
     that is a top-level `redacts`, from 11 on `content.redacts`; Element reads only the
     first, clients on the Rust SDK the second, so a client is given both whatever the room.
+    The recipient also sees the original message replaced by an empty copy that identifies
+    the deletion in both sliding sync and history.
 
 Needs what scripts/fedlab.py needs. Takes a few seconds.
 
@@ -25,6 +27,64 @@ import urllib.parse, uuid
 from fedlab import check, run_lab
 
 ENCRYPTION = {"type": "m.room.encryption", "state_key": "", "content": {"algorithm": "m.megolm.v1.aes-sha2"}}
+
+
+def check_redactions(hs, version, room_id, alice, a, b):
+    """Bob reads Alice's message, then checks the deletion in sync and history."""
+    q = urllib.parse.quote
+    room = f"/_matrix/client/v3/rooms/{q(room_id)}"
+    classic = "/_matrix/client/v3/sync?timeout=0"
+    sliding = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync?timeout=0"
+    label = f"room version {version}"
+
+    def request(method, path, body, token):
+        status, reply = hs.req(method, path, body, token)
+        if status != 200:
+            raise AssertionError(f"{label}, {method} {path}: HTTP {status}")
+        return reply
+
+    def timeline(reply):
+        return reply["rooms"]["join"][room_id]["timeline"]["events"]
+
+    content = {"msgtype": "m.text", "body": "said in haste"}
+    target = request("PUT", f"{room}/send/m.room.message/{uuid.uuid4().hex}", content, a)["event_id"]
+    before = request("GET", classic, None, b)
+    messages = [e for e in timeline(before) if e["type"] == "m.room.message"]
+    check(len(messages) == 1 and messages[0]["event_id"] == target
+          and messages[0]["sender"] == alice and messages[0]["content"] == content,
+          f"{label}, Bob sees Alice's original message before deletion")
+
+    redaction = request("PUT", f"{room}/redact/{q(target)}/{uuid.uuid4().hex}", {"reason": "regret"}, a)["event_id"]
+    check(all(isinstance(i, str) and i for i in (target, redaction)) and target != redaction,
+          f"{label}, the message and its redaction have distinct IDs")
+
+    def matches(event):
+        return (event.get("type") == "m.room.redaction" and event.get("event_id") == redaction
+                and event.get("sender") == alice and event.get("redacts") == target
+                and event.get("content", {}).get("redacts") == target)
+
+    def verify(source, events, *, history):
+        redactions = [e for e in events if e["type"] == "m.room.redaction" or e.get("event_id") == redaction]
+        check(len(redactions) == 1 and matches(redactions[0]),
+              f"{label}, {source} has Alice's redaction with the target in both fields")
+        deleted = [e for e in events if e["type"] == "m.room.message" or e.get("event_id") == target]
+        if not history:
+            check(not deleted, f"{label}, {source} does not replay the message after the sync token")
+            return
+        check(len(deleted) == 1 and deleted[0]["type"] == "m.room.message"
+              and deleted[0].get("event_id") == target and deleted[0].get("sender") == alice
+              and deleted[0].get("content") == {}
+              and matches(deleted[0].get("unsigned", {}).get("redacted_because", {})),
+              f"{label}, {source} has one empty copy of the message linked to that redaction")
+
+    since = q(before["next_batch"], safe="")
+    reply = request("GET", f"{classic}&since={since}", None, b)
+    verify("classic sync", timeline(reply), history=False)
+    body = {"conn_id": uuid.uuid4().hex[:8], "lists": {"all": {"ranges": [[0, 9]], "timeline_limit": 5, "required_state": []}}}
+    reply = request("POST", sliding, body, b)
+    verify("sliding sync", reply["rooms"][room_id]["timeline"], history=True)
+    reply = request("GET", f"{room}/messages?dir=b&limit=5", None, b)
+    verify("/messages", reply["chunk"], history=True)
 
 
 def run(hs, peers):
@@ -83,36 +143,12 @@ def run(hs, peers):
     check(changes(a, after, token_of(a)) == ([], [carol]), f"and in `left` when the user goes again ({changes(a, after, token_of(a))})")
 
     print("-- a deletion, as clients are given it")
-    sliding = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"
     for version in ("12", "10"):
         st, created = hs.req("POST", "/_matrix/client/v3/createRoom", {"preset": "private_chat", "room_version": version, "invite": [bob]}, a)
         assert st == 200, created
         room_id = created["room_id"]
-        room = f"/_matrix/client/v3/rooms/{q(room_id)}"
         act(b, room_id, "join")
-        st, sent = hs.req("PUT", f"{room}/send/m.room.message/{uuid.uuid4().hex}", {"msgtype": "m.text", "body": "said in haste"}, a)
-        assert st == 200, sent
-        target = sent["event_id"]
-        since = token_of(b)
-        st, r = hs.req("PUT", f"{room}/redact/{q(target)}/{uuid.uuid4().hex}", {"reason": "regret"}, a)
-        assert st == 200, r
-
-        def targets(events):
-            return [(e.get("redacts"), e["content"].get("redacts")) for e in events if e["type"] == "m.room.redaction"]
-
-        st, r = hs.req("GET", f"/_matrix/client/v3/sync?timeout=0&since={q(since)}", None, b)
-        got = targets(r.get("rooms", {}).get("join", {}).get(room_id, {}).get("timeline", {}).get("events", []))
-        check(got == [(target, target)], f"room version {version}, classic sync: the target is at the top level and in the content ({got})")
-        body = {"conn_id": uuid.uuid4().hex[:8], "lists": {"all": {"ranges": [[0, 9]], "timeline_limit": 5, "required_state": []}}}
-        st, r = hs.req("POST", f"{sliding}?timeout=0", body, b)
-        got = targets(r.get("rooms", {}).get(room_id, {}).get("timeline", []))
-        check(got == [(target, target)], f"room version {version}, sliding sync: the same ({got})")
-        st, r = hs.req("GET", f"{room}/messages?dir=b&limit=5", None, b)
-        got = targets(r.get("chunk", []))
-        deleted = [e for e in r.get("chunk", []) if e["event_id"] == target]
-        because = deleted[0].get("unsigned", {}).get("redacted_because", {}) if deleted else {}
-        check(got == [(target, target)] and deleted and deleted[0]["content"] == {} and because.get("redacts") == target,
-              f"room version {version}, /messages: the same, and the deleted message says what deleted it ({got}, {because.get('redacts') == target})")
+        check_redactions(hs, version, room_id, alice, a, b)
 
     print("-- a room of version 1 is announced in the log")
     announced = lambda room_id: [l for l in hs.log_lines("a room of version 1 has come to this server") if room_id in l]
