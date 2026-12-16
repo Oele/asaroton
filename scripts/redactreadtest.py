@@ -16,6 +16,26 @@ from fedlab import check, run_lab
 from ownsendreadtest import CLASSIC, SLIDING, THREADED, counts, request, snapshot
 
 
+def verify_counts(hs, token, room, latest, stage, main, threads):
+    """Check thread counts and the corresponding room totals in both sync APIs."""
+    split = snapshot(hs, token, room, latest, THREADED)
+    actual = counts(split["unread_notifications"])
+    by_root = {k: counts(v) for k, v in split.get("unread_thread_notifications", {}).items()}
+    check((actual, by_root) == (main, threads),
+          f"{stage}: main {actual}, threads {by_root}, expected {main} and {threads}")
+
+    total = tuple(sum(column) for column in zip(main, *threads.values()))
+    plain = snapshot(hs, token, room, latest, CLASSIC)
+    combined = counts(plain["unread_notifications"])
+    check(combined == total and "unread_thread_notifications" not in plain,
+          f"{stage}: classic total {combined}, expected {total}")
+
+    sliding = snapshot(hs, token, room, latest, SLIDING)
+    top = counts(sliding)
+    nested = counts(sliding["unread_notifications"])
+    check(top == nested == total, f"{stage}: sliding totals {top} and {nested}, expected {total}")
+
+
 def scenario(hs, peers):
     _, writer = hs.register("bo")
     ada, warm = hs.register("ada")
@@ -44,24 +64,6 @@ def scenario(hs, peers):
               f"{label}: Bo's redaction removed the target content")
         return redaction
 
-    def verify(token, latest, stage, main, threads):
-        split = snapshot(hs, token, room, latest, THREADED)
-        actual = counts(split["unread_notifications"])
-        by_root = {k: counts(v) for k, v in split.get("unread_thread_notifications", {}).items()}
-        check((actual, by_root) == (main, threads),
-              f"{stage}: main {actual}, threads {by_root}, expected {main} and {threads}")
-
-        total = tuple(sum(column) for column in zip(main, *threads.values()))
-        plain = snapshot(hs, token, room, latest, CLASSIC)
-        combined = counts(plain["unread_notifications"])
-        check(combined == total and "unread_thread_notifications" not in plain,
-              f"{stage}: classic total {combined}, expected {total}")
-
-        sliding = snapshot(hs, token, room, latest, SLIDING)
-        top = counts(sliding)
-        nested = counts(sliding["unread_notifications"])
-        check(top == nested == total, f"{stage}: sliding totals {top} and {nested}, expected {total}")
-
     root = send("root", {})
     main = send("main", {})
     reply = send("reply", {
@@ -69,15 +71,15 @@ def scenario(hs, peers):
         "m.relates_to": {"rel_type": "m.thread", "event_id": root, "is_falling_back": True,
                          "m.in_reply_to": {"event_id": root}},
     })
-    verify(warm, reply, "warm cache", (2, 0), {root: (1, 1)})
+    verify_counts(hs, warm, room, reply, "warm cache", (2, 0), {root: (1, 1)})
 
     removed = redact(reply, "thread reply", warm)
-    verify(warm, removed, "after reply redaction, cached", (2, 0), {})
-    verify(first, removed, "after reply redaction, fresh", (2, 0), {})
+    verify_counts(hs, warm, room, removed, "after reply redaction, cached", (2, 0), {})
+    verify_counts(hs, first, room, removed, "after reply redaction, fresh", (2, 0), {})
 
     removed = redact(main, "main message", warm)
-    verify(warm, removed, "after main redaction, cached", (1, 0), {})
-    verify(second, removed, "after main redaction, fresh", (1, 0), {})
+    verify_counts(hs, warm, room, removed, "after main redaction, cached", (1, 0), {})
+    verify_counts(hs, second, room, removed, "after main redaction, fresh", (1, 0), {})
     check(event(root, warm)["content"].get("body") == "root", "the original thread root is intact")
 
     # Zoe joins only this room. Her own reply clears a thread mention but not
@@ -91,22 +93,22 @@ def scenario(hs, peers):
     thread = {"m.relates_to": {"rel_type": "m.thread", "event_id": root, "is_falling_back": True,
                                "m.in_reply_to": {"event_id": root}}}
     mention = send("question", {**thread, "m.mentions": {"user_ids": [zoe]}})
-    verify(reader, mention, "before own thread reply", (1, 0), {root: (1, 1)})
+    verify_counts(hs, reader, room, mention, "before own thread reply", (1, 0), {root: (1, 1)})
 
     # Changing the ignore list for someone outside this room forces a new
     # scan even if the server failed to invalidate its cache on redaction.
     ignore = api + "/user/" + quote(zoe, safe="") + "/account_data/m.ignored_user_list"
 
     def moderate(target, label, main, threads, ignored):
-        verify(reader, target, f"before moderating {label}", main, threads)
+        verify_counts(hs, reader, room, target, f"before moderating {label}", main, threads)
         removed = redact(target, label, reader)
-        verify(reader, removed, f"after moderating {label}", main, threads)
+        verify_counts(hs, reader, room, removed, f"after moderating {label}", main, threads)
         request(hs, "PUT", ignore, {"ignored_users": ignored}, reader)
-        verify(reader, removed, f"after rescanning {label}", main, threads)
+        verify_counts(hs, reader, room, removed, f"after rescanning {label}", main, threads)
 
     moderate(send("answer", thread, reader), "own thread reply", (1, 0), {}, {cy: {}})
     next_reply = send("follow-up", thread)
-    verify(reader, next_reply, "before own main message", (1, 0), {root: (1, 0)})
+    verify_counts(hs, reader, room, next_reply, "before own main message", (1, 0), {root: (1, 0)})
     moderate(send("main answer", {}, reader), "own main message", (0, 0), {root: (1, 0)}, {})
 
 
