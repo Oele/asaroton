@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use asaroton_store::Pusher;
 use ruma::{
-    UserId,
+    OwnedEventId, UserId,
     push::{ConditionalPushRule, EventMatchConditionData, PushCondition, Ruleset, ScalarJsonValue},
 };
 use serde_json::Value;
@@ -240,20 +240,30 @@ fn uses_thread_subscriptions(rules: &Ruleset) -> bool {
     enabled_conditions(rules).any(|c| matches!(c, PushCondition::ThreadSubscription(_)))
 }
 
-/// A join or leave only affects a member-count condition when the old
-/// and new sizes fall on opposite sides of its comparison.
-pub(crate) fn member_count_match_changed(
-    rules: &Ruleset,
-    previous: ruma::UInt,
-    current: ruma::UInt,
-) -> bool {
-    use std::ops::RangeBounds;
+/// Room state used to evaluate earlier unread events. Remember the power
+/// event ID so we don't keep a copy of the users map for every reader.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnreadRoomState {
+    pub member_count: ruma::UInt,
+    pub power_levels: Option<OwnedEventId>,
+}
 
-    previous != current
-        && enabled_conditions(rules).any(|c| {
-            matches!(c, PushCondition::RoomMemberCount(count)
-                if count.is.contains(&previous) != count.is.contains(&current))
-        })
+impl UnreadRoomState {
+    pub fn requires_rescan(&self, current: &Self, rules: &Ruleset) -> bool {
+        use std::ops::RangeBounds;
+
+        self != current
+            && enabled_conditions(rules).any(|condition| match condition {
+                PushCondition::RoomMemberCount(count) => {
+                    count.is.contains(&self.member_count)
+                        != count.is.contains(&current.member_count)
+                }
+                PushCondition::SenderNotificationPermission(_) => {
+                    self.power_levels != current.power_levels
+                }
+                _ => false,
+            })
+    }
 }
 
 impl Services {
@@ -412,8 +422,11 @@ mod tests {
     #[test]
     fn only_crossing_an_enabled_member_count_condition_requires_a_rescan() {
         let mut rules = default_ruleset(user_id!("@kiln:example.org"));
-        let changed =
-            |rules: &Ruleset, a: u32, b: u32| member_count_match_changed(rules, a.into(), b.into());
+        let state = |n: u32| UnreadRoomState {
+            member_count: n.into(),
+            power_levels: None,
+        };
+        let changed = |rules: &Ruleset, a, b| state(a).requires_rescan(&state(b), rules);
         assert!(changed(&rules, 2, 3));
         assert!(!changed(&rules, 3, 4));
         let mut rule: ConditionalPushRule = serde_json::from_value(serde_json::json!({
@@ -430,6 +443,34 @@ mod tests {
         assert!(changed(&rules, 4, 3));
         assert!(!changed(&rules, 4, 5));
         assert!(!changed(&rules, 3, 3));
+    }
+
+    #[test]
+    fn power_changes_only_require_a_rescan_for_enabled_permission_conditions() {
+        let state = |power_levels| UnreadRoomState {
+            member_count: 5u32.into(),
+            power_levels,
+        };
+        let before = state(Some(ruma::owned_event_id!("$before")));
+        let after = state(Some(ruma::owned_event_id!("$after")));
+        let defaults = default_ruleset(user_id!("@kiln:example.org"));
+        assert!(!before.requires_rescan(&before, &defaults));
+        assert!(before.requires_rescan(&after, &defaults));
+        assert!(state(None).requires_rescan(&after, &defaults));
+        assert!(before.requires_rescan(&state(None), &defaults));
+
+        let mut rules = Ruleset::new();
+        let mut rule: ConditionalPushRule = serde_json::from_value(serde_json::json!({
+            "rule_id": "allow-room", "default": false, "enabled": false,
+            "conditions": [{"kind": "sender_notification_permission", "key": "room"}],
+            "actions": ["notify"],
+        }))
+        .unwrap();
+        rules.underride.insert(rule.clone());
+        assert!(!before.requires_rescan(&after, &rules));
+        rule.enabled = true;
+        rules.underride.replace(rule);
+        assert!(before.requires_rescan(&after, &rules));
     }
 
     #[test]

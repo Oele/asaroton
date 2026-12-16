@@ -20,7 +20,7 @@ use serde_json::Value;
 
 use crate::{
     Result, Services,
-    push::{UnreadRules, member_count_match_changed},
+    push::{UnreadRoomState, UnreadRules},
     sync::IgnoreList,
 };
 
@@ -122,7 +122,7 @@ struct UnreadCacheEntry {
     main: Option<StreamOrdering>,
     threads: BTreeMap<String, StreamOrdering>,
     rules: UnreadRules,
-    member_count: Option<ruma::UInt>,
+    room_state: Option<UnreadRoomState>,
     ignore_stream: i64,
     counted_upto: StreamOrdering,
     counts: UnreadCounts,
@@ -349,11 +349,11 @@ impl Services {
                     && c.counted_upto <= upto
             })
             .map(|c| c.clone());
-        let (start, mut out, previous_members) = match cached {
-            Some(c) => (c.counted_upto, c.counts, c.member_count),
+        let (start, mut out, previous_state) = match cached {
+            Some(c) => (c.counted_upto, c.counts, c.room_state),
             None => (floor, UnreadCounts::default(), None),
         };
-        let remember = |counts: &UnreadCounts, member_count| {
+        let remember = |counts: &UnreadCounts, room_state| {
             if self.unread_cache.entries.len() >= MAX_CACHE_ENTRIES {
                 self.unread_cache.entries.clear();
             }
@@ -366,7 +366,7 @@ impl Services {
                     main,
                     threads: threads.clone(),
                     rules,
-                    member_count,
+                    room_state,
                     ignore_stream: ignored.stream_id,
                     counted_upto: upto,
                     counts: counts.clone(),
@@ -389,16 +389,17 @@ impl Services {
                 .await?
         };
         if newest.is_empty() {
-            remember(&out, previous_members);
+            remember(&out, previous_state);
             return Ok(out);
         }
 
-        let (ruleset, push_ctx) = self.push_rule_context(room_id, user).await?;
-        // A fresh scan uses the current room size even for earlier messages.
-        // If a member-count condition changed, complete the same bounded
-        // window behind the delta and evaluate both parts together.
-        if let Some(previous) = previous_members
-            && member_count_match_changed(&ruleset, previous, push_ctx.member_count)
+        let (ruleset, push_ctx, room_state) =
+            self.push_rule_context_with_state(room_id, user).await?;
+        // A fresh scan uses the current room size and notification permissions
+        // even for earlier messages. Complete the same bounded window behind
+        // the delta if a change can affect an enabled rule.
+        if let Some(previous) = previous_state
+            && previous.requires_rescan(&room_state, &ruleset)
         {
             out = UnreadCounts::default();
             if newest.len() < MAX_SCANNED {
@@ -527,7 +528,7 @@ impl Services {
                 Some(root) => add(out.threads.entry(root).or_default()),
             }
         }
-        remember(&out, Some(push_ctx.member_count));
+        remember(&out, Some(room_state));
         Ok(out)
     }
 }
@@ -539,6 +540,15 @@ impl Services {
         room_id: &RoomId,
         user: &UserId,
     ) -> Result<(ruma::push::Ruleset, PushConditionRoomCtx)> {
+        let (ruleset, ctx, _) = self.push_rule_context_with_state(room_id, user).await?;
+        Ok((ruleset, ctx))
+    }
+
+    async fn push_rule_context_with_state(
+        &self,
+        room_id: &RoomId,
+        user: &UserId,
+    ) -> Result<(ruma::push::Ruleset, PushConditionRoomCtx, UnreadRoomState)> {
         // Only the create event, the power levels and the user's own membership matter, so
         // the full room state is not loaded.
         let info = self
@@ -592,7 +602,8 @@ impl Services {
                     .is_some_and(|s| s.subscribed)
             })
         });
-        if let Some(pl) = state.get(&(StateEventType::RoomPowerLevels, String::new()))
+        let power_levels = state.get(&(StateEventType::RoomPowerLevels, String::new()));
+        if let Some(pl) = power_levels
             && let Ok(content) = serde_json::from_str::<
                 ruma::events::room::power_levels::RoomPowerLevelsEventContent,
             >(pl.content().get())
@@ -608,7 +619,11 @@ impl Services {
             ));
         }
         let ruleset = self.push_rules(user).await?;
-        Ok((ruleset, push_ctx))
+        let room_state = UnreadRoomState {
+            member_count: push_ctx.member_count,
+            power_levels: power_levels.map(|pl| pl.event_id().to_owned()),
+        };
+        Ok((ruleset, push_ctx, room_state))
     }
 
     /// Evaluate the user's push rules for one event: `None` when it does not notify,
