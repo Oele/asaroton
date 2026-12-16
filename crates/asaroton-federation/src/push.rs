@@ -459,17 +459,17 @@ async fn pushes_for_event(
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    let mut recipients: Vec<OwnedUserId> = services
+    let mut recipients: Vec<_> = services
         .store
         .members(room_id, Some("join"))
         .await?
         .into_iter()
-        .map(|m| m.user_id)
+        .map(|m| (m.user_id, Some(m.stream_ordering)))
         .collect();
     // The invitee may already have joined by the time the worker catches up.
     // Check them separately, leaving other members' custom rules alone.
     if let Some(invitee) = invitee_of(&ev.pdu) {
-        recipients.retain(|user| user != &invitee);
+        recipients.retain(|(user, _)| user != &invitee);
         if services.is_local(&invitee) && with_pushers.contains(&invitee) {
             let current = services.store.get_membership(room_id, &invitee).await?;
             if invite_is_pending(
@@ -480,11 +480,11 @@ async fn pushes_for_event(
                     .as_ref()
                     .map(|m| (m.event_id.as_ref(), m.stream_ordering)),
             ) {
-                recipients.push(invitee);
+                recipients.push((invitee, None));
             }
         }
     }
-    for user_id in recipients {
+    for (user_id, membership_position) in recipients {
         if !services.is_local(&user_id)
             || user_id == ev.pdu.sender()
             || !with_pushers.contains(&user_id)
@@ -526,6 +526,18 @@ async fn pushes_for_event(
         let Some(tweaks) = services.push_tweaks_for(&ruleset, &ctx, &ev).await else {
             continue;
         };
+        // A delayed worker can see members who joined after this event.
+        // A profile edit also advances the membership position, so check
+        // the earlier membership in that case. An invitee need not be joined.
+        if membership_position.is_some_and(|at| at > ev.stream_ordering)
+            && services
+                .membership_at_events(&user_id, std::slice::from_ref(&ev))
+                .await?
+                .first()
+                .is_none_or(|membership| membership != "join")
+        {
+            continue;
+        }
         let unread = unread_total(services, &user_id).await;
         let notification =
             Arc::new(build_notification(services, room_id, &ev, &user_id, tweaks, unread).await?);
