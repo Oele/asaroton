@@ -409,8 +409,10 @@ LITHOSTROTON_SDK_CHECK=/path/to/lithostroton/target/debug/lithostroton-sdk-check
 ```
 
 Set `ASAROTON_BIN` if your homeserver build is outside `target/debug/asaroton`. The clients
-trust the lab's temporary certificate authority for this run. The lab stops the server
-and removes its database when the checker exits.
+trust the lab's temporary certificate authority for this run. When the checker exits,
+the lab stops the server before removing its database and work directory. If stopping
+the server fails, the lab keeps both and prints their names. Confirm that the server
+has stopped before removing them.
 
 ## Tools
 

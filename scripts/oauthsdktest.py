@@ -4,10 +4,12 @@
 Set LITHOSTROTON_SDK_CHECK to the executable from the pinned Lithostroton checkout.
 Run scripts/oauthsdktest.py with OpenSSL and the usual scripts/fedlab.py prerequisites.
 """
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import ssl
 import subprocess
 import sys
@@ -89,7 +91,9 @@ def main():
         os.environ.pop(key, None)
     os.environ["NO_PROXY"] = os.environ["no_proxy"] = "*"
 
-    with tempfile.TemporaryDirectory(prefix="asaroton-sdk-") as directory:
+    with ExitStack() as cleanup:
+        directory = tempfile.mkdtemp(prefix="asaroton-sdk-")
+        cleanup.callback(shutil.rmtree, directory)
         ca, cert, key = issue_certificate(Path(directory))
         hs = fedlab.Homeserver(
             directory, [], federation_extra="disabled = true",
@@ -106,9 +110,13 @@ def main():
         finally:
             try:
                 hs.stop()
-            finally:
-                if not fedlab.drop_database(hs.database) and sys.exc_info()[0] is None:
-                    raise SystemExit(f"Could not remove the disposable database {hs.database}.")
+            except BaseException:
+                # The server may still need both its files and its database.
+                cleanup.pop_all()
+                print(f"kept: {directory}, database {hs.database}")
+                raise
+            if not fedlab.drop_database(hs.database) and sys.exc_info()[0] is None:
+                raise SystemExit(f"Could not remove the disposable database {hs.database}.")
 
 
 if __name__ == "__main__":
