@@ -522,16 +522,43 @@ impl Services {
         }
         let memberships = kept;
 
-        // A change to the ignore list can change unread counts even in an idle
-        // room. Use the account data delta so deleting the list counts too.
+        // Group room account data before deciding which rooms have changed.
+        // A settings-only delta still needs a real summary and unread counts.
         let ad_since = since.map_or(0, |s| s.account_data);
-        let account_data = self.store.account_data_since(user, ad_since).await?;
-        let ignore_changed = since.is_some()
-            && account_data.iter().any(|ad| {
-                ad.room_id.is_none()
-                    && ad.data_type == "m.ignored_user_list"
-                    && ad.stream_id <= now.account_data
-            });
+        let mut room_data: HashMap<OwnedRoomId, Vec<Value>> = HashMap::new();
+        let mut ignore_changed = false;
+        // Global account data, including push rules which live in their own table.
+        let pr_stream = self.push_rules_stream_id(user).await?;
+        if since.is_none() || (pr_stream > ad_since && pr_stream <= now.account_data) {
+            out.account_data
+                .push(json!({ "type": "m.push_rules", "content": self.push_rules_account_data(user).await? }));
+        }
+        for ad in self.store.account_data_since(user, ad_since).await? {
+            if ad.stream_id > now.account_data || (since.is_none() && ad.is_deleted()) {
+                continue;
+            }
+            // Account data of a room that is left to the next answer waits with it: this
+            // answer's position for account data stops short of it. What lies between is
+            // sent again next time, which does no harm: account data replaces itself.
+            if ad.room_id.as_ref().is_some_and(|r| next_time.contains(r)) {
+                out.next_batch.account_data = out
+                    .next_batch
+                    .account_data
+                    .min(ad.stream_id - 1)
+                    .max(ad_since);
+                continue;
+            }
+            // Deleting the global ignore list also changes counts in idle rooms.
+            if since.is_some() && ad.room_id.is_none() && ad.data_type == "m.ignored_user_list" {
+                ignore_changed = true;
+            }
+            let ev = json!({ "type": ad.data_type, "content": ad.content });
+            match ad.room_id {
+                None => out.account_data.push(ev),
+                Some(room_id) => room_data.entry(room_id).or_default().push(ev),
+            }
+        }
+
         let ignored = self.ignore_list(user).await?;
         // When the ignore list is unchanged, two set queries let incremental
         // syncs skip rooms with no events, receipts or typing.
@@ -563,19 +590,21 @@ impl Services {
             match m.membership {
                 MembershipState::Join => {
                     let full = req.full_state || since.is_none() || changed_in_window;
+                    let data = room_data.remove(&m.room_id).unwrap_or_default();
+                    let refresh_counts = ignore_changed || !data.is_empty();
                     if changed_in_window && since.is_some() {
                         newly_joined.push(m.room_id.clone());
                     }
                     if let Some(s) = since
                         && !full
-                        && !ignore_changed
+                        && !refresh_counts
                         && !active_events.contains(&m.room_id)
                         && !active_receipts.contains(&m.room_id)
                         && !self.typing.changed_since(&m.room_id, s.typing)
                     {
                         continue;
                     }
-                    if let Some(room) = self
+                    if let Some(mut room) = self
                         .sync_room(
                             req,
                             &m.room_id,
@@ -585,10 +614,11 @@ impl Services {
                             None,
                             changed_in_window && since.is_some(),
                             &ignored,
-                            ignore_changed,
+                            refresh_counts,
                         )
                         .await?
                     {
+                        room.account_data = data;
                         out.join.insert(m.room_id.clone(), room);
                     }
                 }
@@ -628,41 +658,6 @@ impl Services {
                     }
                 }
                 _ => {}
-            }
-        }
-
-        // Global account data, including push rules which live in their own table.
-        let pr_stream = self.push_rules_stream_id(user).await?;
-        if since.is_none() || (pr_stream > ad_since && pr_stream <= now.account_data) {
-            out.account_data
-                .push(json!({ "type": "m.push_rules", "content": self.push_rules_account_data(user).await? }));
-        }
-        for ad in account_data {
-            if ad.stream_id > now.account_data || (since.is_none() && ad.is_deleted()) {
-                continue;
-            }
-            // Account data of a room that is left to the next answer waits with it: this
-            // answer's position for account data stops short of it. What lies between is
-            // sent again next time, which does no harm: account data replaces itself.
-            if ad.room_id.as_ref().is_some_and(|r| next_time.contains(r)) {
-                out.next_batch.account_data = out
-                    .next_batch
-                    .account_data
-                    .min(ad.stream_id - 1)
-                    .max(ad_since);
-                continue;
-            }
-            let ev = json!({ "type": ad.data_type, "content": ad.content });
-            match ad.room_id {
-                None => out.account_data.push(ev),
-                Some(room_id) => {
-                    if let Some(room) = out.join.get_mut(&room_id) {
-                        room.account_data.push(ev);
-                    } else if joined_ids.contains(&room_id) {
-                        // A joined room with nothing else new still reports its account data.
-                        out.join.entry(room_id).or_default().account_data.push(ev);
-                    }
-                }
             }
         }
 
@@ -826,7 +821,7 @@ impl Services {
         leave_at: Option<i64>,
         newly_joined: bool,
         ignored: &IgnoreList,
-        ignore_changed: bool,
+        refresh_counts: bool,
     ) -> Result<Option<RoomSync>> {
         let user = &req.user_id;
         let filter = &req.filter;
@@ -1100,7 +1095,7 @@ impl Services {
             // summary queries (most rooms are idle most of the time).
             if since.is_some()
                 && !full_state
-                && !ignore_changed
+                && !refresh_counts
                 && room.timeline.is_empty()
                 && room.sticky.is_empty()
                 && room.state.is_empty()
@@ -1167,7 +1162,7 @@ impl Services {
 
         let nothing_new = since.is_some()
             && !full_state
-            && !ignore_changed
+            && !refresh_counts
             && leave_at.is_none()
             && room.timeline.is_empty()
             && room.sticky.is_empty()
