@@ -60,7 +60,7 @@ def raw(method, path, body, token, host):
 
 def cut_off(port, request, after, reset=False):
     """Send a request and hang up `after` seconds later without reading the answer."""
-    s = socket.create_connection(("127.0.0.1", port))
+    s = socket.create_connection(("127.0.0.1", port), timeout=30)
     try:
         s.sendall(request)
         time.sleep(after)
@@ -69,6 +69,12 @@ def cut_off(port, request, after, reset=False):
             s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
     finally:
         s.close()
+
+
+def run_workers(worker):
+    """Collect every result so a worker exception fails the lab."""
+    with ThreadPoolExecutor(max_workers=THREADS) as workers:
+        return list(workers.map(worker, range(THREADS)))
 
 
 def settle():
@@ -155,14 +161,10 @@ def run(hs, peers):
     assert st == 200, r
     pos = r["pos"]  # goes in the query; without it the request starts anew and does not wait
 
-    sent = []
-
-    def request(rnd, who, token):
+    def request(kind, who, token):
         """A request as bytes. Six kinds write, and take the server through a transaction or
         through a statement of its own; the last two wait for news."""
         txn = uuid.uuid4().hex
-        kind = rnd.randrange(8)
-        sent.append(kind)
         return [
             lambda: raw("PUT", f"/_matrix/client/v3/rooms/{q(room)}/send/m.room.message/{txn}", {"msgtype": "m.text", "body": f"storm-{txn}"}, token, host),
             lambda: raw("PUT", f"/_matrix/client/v3/sendToDevice/m.test.marker/{txn}", {"messages": {bob: {"*": {"marker": txn}}}}, token, host),
@@ -177,18 +179,19 @@ def run(hs, peers):
     def storm(seed):
         rnd = random.Random(seed)
         who, token = ((alice, a), (bob, b))[seed % 2]
+        sent = Counter()
         for _ in range(ROUNDS):
-            cut_off(port, request(rnd, who, token), rnd.uniform(0, LONGEST), reset=rnd.random() < 0.5)
+            kind = rnd.randrange(8)
+            cut_off(port, request(kind, who, token), rnd.uniform(0, LONGEST), reset=rnd.random() < 0.5)
+            sent[kind] += 1
+        return sent
 
     print(f"-- {THREADS * ROUNDS} requests, each cut off within {LONGEST * 1000:.0f} ms")
-    threads = [threading.Thread(target=storm, args=(n,)) for n in range(THREADS)]
-    started = time.time()
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    took = time.time() - started
-    check(settle(), f"the server works off what it was sent ({len(sent)} requests in {took:.1f} s, quiet {time.time() - started - took:.1f} s later)")
+    started = time.monotonic()
+    sent = sum(run_workers(storm), Counter())
+    finished = time.monotonic()
+    check(sent.total() == THREADS * ROUNDS, f"all {THREADS * ROUNDS} requests were sent ({sent.total()} in {finished - started:.1f} s)")
+    check(settle(), f"the server works off what it was sent (waited {time.monotonic() - finished:.1f} s)")
 
     # A connection that was left inside a transaction stays there. One that is in the middle of
     # a transaction is there for a moment, which is why this asks for a second.
@@ -201,7 +204,7 @@ def run(hs, peers):
 
     # A message that was stored has had all its steps: the note of the transaction ID it
     # answers is the last of them.
-    messages = sent.count(0)
+    messages = sent[0]
     stored = int(query(f"SELECT count(*) FROM events WHERE event_type = 'm.room.message' AND {BODY} LIKE 'storm-%'")[0][0])
     bare = int(query(f"SELECT count(*) FROM events e WHERE event_type = 'm.room.message' AND {BODY} LIKE 'storm-%' AND NOT EXISTS (SELECT 1 FROM event_txn_ids t WHERE t.txn_id = 'event:' || e.event_id)")[0][0])
     check(stored >= messages // 2, f"most of the messages that were cut off are in the room all the same ({stored} of {messages})")
@@ -212,20 +215,22 @@ def run(hs, peers):
     check(st == 200, f"a message sent afterwards is accepted ({st})")
 
     print(f"-- {AGAIN} requests, each cut off and tried again at once with the same transaction ID")
+    rounds, extra = divmod(AGAIN, THREADS)
+    retries = [range(rounds + (seed < extra)) for seed in range(THREADS)]
     # Events to redact, sent beforehand.
     targets = {}
-    for seed in range(THREADS):
-        for n in range(AGAIN // THREADS):
+    for seed, batch in enumerate(retries):
+        for n in batch:
             if n % 4 == 1:
                 st, r = hs.req("PUT", f"/_matrix/client/v3/rooms/{q(room)}/send/m.room.message/target-{seed}-{n}", {"msgtype": "m.text", "body": "to be redacted"}, (a, b)[seed % 2])
                 assert st == 200, r
                 targets[f"again-{seed}-{n}"] = r["event_id"]
-    answers = {}
 
     def again(seed):
         rnd = random.Random(1000 + seed)
         token = (a, b)[seed % 2]
-        for n in range(AGAIN // THREADS):
+        answers = {}
+        for n in retries[seed]:
             txn = f"again-{seed}-{n}"
             method, path, body = [
                 ("PUT", f"/_matrix/client/v3/rooms/{q(room)}/send/m.room.message/{txn}", {"msgtype": "m.text", "body": txn}),
@@ -236,15 +241,14 @@ def run(hs, peers):
             cut_off(port, raw(method, path, body, token, host), rnd.uniform(0, LONGEST))
             st, r = hs.req(method, path, body, token)
             answers[txn] = (n % 4, r.get("event_id") or r.get("delay_id") or "") if st == 200 else (n % 4, f"{st} {r}")
+        return answers
 
-    threads = [threading.Thread(target=again, args=(n,)) for n in range(THREADS)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    settle()
+    answers = {}
+    for batch in run_workers(again):
+        answers.update(batch)
+    check(settle(), "the server works off the retried requests")
     failed = {txn: answer for txn, (_, answer) in answers.items() if " " in answer}
-    check(len(answers) == AGAIN // THREADS * THREADS and not failed, f"every second attempt is answered ({len(failed)} were not: {list(failed.items())[:2]})")
+    check(len(answers) == AGAIN and not failed, f"every second attempt is answered ({len(answers)} of {AGAIN}, {len(failed)} failed: {list(failed.items())[:2]})")
     of = lambda kind: sorted(txn for txn, (k, _) in answers.items() if k == kind)
 
     def once(what, kind, rows, answered=True):
