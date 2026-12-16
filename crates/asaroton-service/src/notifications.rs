@@ -1,11 +1,15 @@
 //! Unread notification counts: push rules evaluated against the events a user has not read
 //! yet, overall and per thread.
 
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use asaroton_store::{Direction, StreamOrdering};
+use dashmap::DashMap;
 use ruma::{
-    OwnedEventId, OwnedRoomId, RoomId, UserId,
+    OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
     events::StateEventType,
     events::room::member::MembershipState,
     push::{Action, HighlightTweakValue, PushConditionPowerLevelsCtx, PushConditionRoomCtx, Tweak},
@@ -68,10 +72,41 @@ fn unread_window<T>(mut newest_first: Vec<T>, counts: &mut UnreadCounts) -> Vec<
     newest_first
 }
 
+const MAX_CACHE_ENTRIES: usize = 200_000;
+
+#[derive(Debug, Default)]
+pub(crate) struct UnreadCache {
+    entries: DashMap<(OwnedRoomId, OwnedUserId), UnreadCacheEntry>,
+    generations: DashMap<OwnedRoomId, Arc<()>>,
+}
+
+impl UnreadCache {
+    // A redaction changes a previously counted event in place. Capture the room's
+    // generation before reading events so even a scan that finishes after invalidation
+    // cannot supply stale counts to a later request.
+    fn generation(&self, room_id: &RoomId) -> Arc<()> {
+        if let Some(current) = self.generations.get(room_id) {
+            return Arc::clone(&current);
+        }
+        if self.generations.len() >= MAX_CACHE_ENTRIES {
+            self.generations.clear();
+        }
+        self.generations
+            .entry(room_id.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    pub(crate) fn invalidate(&self, room_id: &RoomId) {
+        self.generations.remove(room_id);
+    }
+}
+
 /// Counts already computed for a (room, user), so a sync only evaluates the events that
 /// arrived since the previous one.
 #[derive(Clone, Debug)]
-pub struct UnreadCacheEntry {
+struct UnreadCacheEntry {
+    generation: Arc<()>,
     floor: StreamOrdering,
     unthreaded: Option<StreamOrdering>,
     main: Option<StreamOrdering>,
@@ -246,12 +281,15 @@ impl Services {
         }
         // Resume from the cached counts when nothing they depend on has changed.
         let rules_stream = self.push_rules_stream_id(user).await?;
+        let generation = self.unread_cache.generation(room_id);
         let key = (room_id.to_owned(), user.to_owned());
         let cached = self
             .unread_cache
+            .entries
             .get(&key)
             .filter(|c| {
-                c.floor == floor
+                Arc::ptr_eq(&c.generation, &generation)
+                    && c.floor == floor
                     && c.unthreaded == unthreaded
                     && c.main == main
                     && c.threads == threads
@@ -282,12 +320,13 @@ impl Services {
             unread_window(newest, &mut out)
         };
         let remember = |counts: &UnreadCounts| {
-            if self.unread_cache.len() > 200_000 {
-                self.unread_cache.clear();
+            if self.unread_cache.entries.len() >= MAX_CACHE_ENTRIES {
+                self.unread_cache.entries.clear();
             }
-            self.unread_cache.insert(
+            self.unread_cache.entries.insert(
                 key.clone(),
                 UnreadCacheEntry {
+                    generation: generation.clone(),
                     floor,
                     unthreaded,
                     main,
@@ -307,12 +346,12 @@ impl Services {
         let (ruleset, push_ctx) = self.push_rule_context(room_id, user).await?;
 
         for ev in events {
-            let content: Value = serde_json::from_str(ev.pdu.content().get()).unwrap_or_default();
-            let thread_root = content
-                .get("m.relates_to")
-                .filter(|r| r.get("rel_type").and_then(Value::as_str) == Some("m.thread"))
-                .and_then(|r| r.get("event_id").and_then(Value::as_str))
-                .and_then(|id| OwnedEventId::try_from(id).ok());
+            // A redacted message cannot notify. Its sender still read the
+            // original timeline by replying, even if a moderator removed it.
+            if ev.redacted && ev.pdu.sender() != user {
+                continue;
+            }
+            let thread_root = ev.read_thread_root();
             if ev.pdu.sender() == user {
                 // Sending an event moves the user's read position to it ("Marking notifications
                 // as read": "either by using the API or by sending an event"): what came before
@@ -496,6 +535,20 @@ impl Services {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redaction_invalidates_only_one_room() {
+        let cache = UnreadCache::default();
+        let room = ruma::room_id!("!room:example.org");
+        let other = ruma::room_id!("!other:example.org");
+        let previous = cache.generation(room);
+        let unaffected = cache.generation(other);
+        cache.invalidate(room);
+        let current = cache.generation(room);
+        assert!(!Arc::ptr_eq(&previous, &current));
+        assert!(Arc::ptr_eq(&current, &cache.generation(room)));
+        assert!(Arc::ptr_eq(&unaffected, &cache.generation(other)));
+    }
 
     #[test]
     fn scoped_receipts_never_move_the_room_floor() {

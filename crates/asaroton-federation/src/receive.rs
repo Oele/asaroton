@@ -1011,7 +1011,8 @@ impl Federation {
         }
 
         if pdu.event_type() == &ruma::events::TimelineEventType::RoomRedaction && !soft_failed {
-            self.apply_remote_redaction(&room_id, &pdu, rules, &current)
+            services
+                .apply_redaction(&room_id, &pdu, rules, &current)
                 .await?;
         }
         if pdu.event_type() == &ruma::events::TimelineEventType::RoomMember
@@ -2091,35 +2092,6 @@ impl Federation {
         Ok((Some(delta), Some(new_ext)))
     }
 
-    /// Apply a remote redaction if the sender may redact the target.
-    async fn apply_remote_redaction(
-        &self,
-        room_id: &RoomId,
-        redaction: &Pdu,
-        rules: &RoomVersionRules,
-        current: &HashMap<(StateEventType, String), Pdu>,
-    ) -> Result<()> {
-        let Some(target_id) = redaction.redacts() else {
-            return Ok(());
-        };
-        let Some(target) = self.services.store.get_event(target_id).await? else {
-            return Ok(());
-        };
-        if target.pdu.room_id() != room_id || target.redacted {
-            return Ok(());
-        }
-        let allowed = target.pdu.sender() == redaction.sender()
-            || asaroton_service::rooms::power::can(current, redaction.sender(), "redact", rules);
-        if allowed {
-            let redacted = redaction::redact_pdu(&target.pdu, rules, Some(redaction))?;
-            self.services
-                .store
-                .redact_event(target_id, &redacted)
-                .await?;
-        }
-        Ok(())
-    }
-
     // ------------------------------------------------------------------ EDUs
 
     async fn handle_edu(&self, origin: &ServerName, edu: Edu) -> Result<()> {
@@ -2348,6 +2320,7 @@ pub fn stored_from(
         soft_failed: false,
         outlier: false,
         redacted: false,
+        redacted_thread_root: None,
         received_ts: asaroton_store::now_ts(),
     }
 }

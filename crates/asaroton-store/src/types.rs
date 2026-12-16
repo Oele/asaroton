@@ -350,9 +350,11 @@ pub struct StoredEvent {
     pub state_group: Option<StateGroupId>,
     pub soft_failed: bool,
     pub outlier: bool,
-    /// Set once the event has been redacted: the redacted PDU is what `pdu` holds, and this
-    /// is the original.
+    /// Once the event has been redacted, `pdu` holds the redacted copy.
     pub redacted: bool,
+    /// The original thread of a redacted send, solely for its sender's implicit
+    /// read position. Never include it in the event or in relation summaries.
+    pub redacted_thread_root: Option<OwnedEventId>,
     /// When this server received the event (ms; for its own, when it made it).
     pub received_ts: Ts,
 }
@@ -373,6 +375,47 @@ impl StoredEvent {
     pub fn event_id(&self) -> &ruma::EventId {
         self.pdu.event_id()
     }
+
+    /// Which timeline the sender read by sending this event.
+    pub fn read_thread_root(&self) -> Option<OwnedEventId> {
+        if self.redacted {
+            return self.redacted_thread_root.clone();
+        }
+        serde_json::from_str::<ReadContent>(self.pdu.content().get())
+            .ok()?
+            .thread_root()
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ReadContent {
+    #[serde(rename = "m.relates_to")]
+    relation: Option<ReadRelation>,
+}
+
+#[derive(serde::Deserialize)]
+struct ReadRelation {
+    rel_type: String,
+    event_id: OwnedEventId,
+}
+
+impl ReadContent {
+    fn thread_root(self) -> Option<OwnedEventId> {
+        let relation = self.relation?;
+        (relation.rel_type == "m.thread").then_some(relation.event_id)
+    }
+}
+
+/// Recover only the read position from the original JSON already in the store row.
+pub(crate) fn redacted_thread_root(original: &str) -> Option<OwnedEventId> {
+    #[derive(serde::Deserialize)]
+    struct Original {
+        content: ReadContent,
+    }
+    serde_json::from_str::<Original>(original)
+        .ok()?
+        .content
+        .thread_root()
 }
 
 /// Canonical stored JSON after adding a signature, if it was changed. A malformed
@@ -1054,4 +1097,21 @@ pub struct AdminRoomTask {
     pub updated_ms: i64,
     pub outcome: Option<String>,
     pub failure: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redacted_thread_root;
+
+    #[test]
+    fn only_a_thread_reply_preserves_a_thread_read_position() {
+        let reply = r#"{"content":{"m.relates_to":{"rel_type":"m.thread","event_id":"$root"}}}"#;
+        assert_eq!(
+            redacted_thread_root(reply).as_deref(),
+            Some(ruma::event_id!("$root"))
+        );
+        assert!(redacted_thread_root(&reply.replace("m.thread", "m.replace")).is_none());
+        assert!(redacted_thread_root(&reply.replace("$root", "invalid")).is_none());
+        assert!(redacted_thread_root(r#"{"content":{}}"#).is_none());
+    }
 }

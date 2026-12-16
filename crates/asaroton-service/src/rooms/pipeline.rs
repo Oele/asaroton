@@ -531,7 +531,8 @@ impl Services {
 
         // side effects
         if pdu.event_type() == &TimelineEventType::RoomRedaction {
-            self.apply_redaction(ctx, &pdu).await?;
+            self.apply_redaction(&ctx.room_id, &pdu, &ctx.rules, &ctx.state)
+                .await?;
             // The redaction may have changed a state event's content behind the context.
             self.forget_room_context(&ctx.room_id);
         } else {
@@ -551,29 +552,36 @@ impl Services {
             soft_failed: false,
             outlier: false,
             redacted: false,
+            redacted_thread_root: None,
             received_ts: asaroton_store::now_ts(),
         })
     }
 
     /// Apply an accepted redaction event to its target if the sender is allowed to.
-    async fn apply_redaction(&self, ctx: &RoomContext, redaction: &Pdu) -> Result<()> {
+    pub async fn apply_redaction(
+        &self,
+        room_id: &RoomId,
+        redaction: &Pdu,
+        rules: &RoomVersionRules,
+        state: &StatePdus,
+    ) -> Result<()> {
         let Some(target_id) = redaction.redacts() else {
             return Ok(());
         };
         let Some(target) = self.store.get_event(target_id).await? else {
             return Ok(());
         };
-        if target.pdu.room_id() != ctx.room_id || target.redacted {
+        if target.pdu.room_id() != room_id || target.redacted {
             return Ok(());
         }
         let allowed = target.pdu.sender() == redaction.sender()
-            || super::power::can(&ctx.state, redaction.sender(), "redact", &ctx.rules);
+            || super::power::can(state, redaction.sender(), "redact", rules);
         if !allowed {
             return Ok(());
         }
-        let redacted =
-            asaroton_core::redaction::redact_pdu(&target.pdu, &ctx.rules, Some(redaction))?;
+        let redacted = asaroton_core::redaction::redact_pdu(&target.pdu, rules, Some(redaction))?;
         self.store.redact_event(target_id, &redacted).await?;
+        self.unread_cache.invalidate(room_id);
         Ok(())
     }
 }

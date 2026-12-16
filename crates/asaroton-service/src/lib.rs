@@ -114,8 +114,7 @@ pub struct Services {
     /// When a fetch last held the remote media cache to its size, and the bytes fetched since.
     pub remote_media_checked_at: std::sync::Mutex<(Option<std::time::Instant>, u64)>,
     /// Unread counts computed so far per (room, user).
-    pub unread_cache:
-        dashmap::DashMap<(ruma::OwnedRoomId, ruma::OwnedUserId), notifications::UnreadCacheEntry>,
+    unread_cache: notifications::UnreadCache,
     /// Sliding sync connections and what each has been sent.
     pub sliding_sync: sliding_sync::SlidingSyncConnections,
     /// Delayed event scheduling state (MSC4140).
@@ -212,7 +211,7 @@ impl Services {
             remote_media_fetches: dashmap::DashMap::new(),
             remote_media_permits: tokio::sync::Semaphore::new(media::REMOTE_FETCHES_AT_ONCE),
             remote_media_checked_at: std::sync::Mutex::new((None, 0)),
-            unread_cache: dashmap::DashMap::new(),
+            unread_cache: notifications::UnreadCache::default(),
             appservices,
             uia: UiaSessions::default(),
             notifier: Notifier::new(),
