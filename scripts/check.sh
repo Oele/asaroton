@@ -37,6 +37,7 @@ python3 -I tests/fedlab/test_room_observer.py
 python3 -I tests/fedlab/test_room_writers.py
 python3 -I tests/fedlab/test_single_setup.py
 python3 -I tests/fedlab/test_ss_account_data.py
+python3 -I tests/fedlab/test_ss_receipts.py
 python3 -I tests/fedlab/test_stop_workers.py
 python3 -I tests/fedlab/test_txn_echo.py
 python3 -I tests/fedlab/test_typing_burst.py

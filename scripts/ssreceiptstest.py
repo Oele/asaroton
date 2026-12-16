@@ -8,8 +8,8 @@ its lists got no receipts at all, and a reader's mark stayed where the first ans
 it.
 
 Ben reads on in a room while Ada's client has it in a list. Ada's next answer has to carry
-his receipt, and so does the answer to a request from the same position again, as a client
-sends when the answer to its waiting request never reached it.
+his public receipt, and so does a retry from the same position after a lost answer.
+When Ben sends both kinds of receipt for the same event, only he sees the private one.
 
 Needs what scripts/fedlab.py needs. Takes a few seconds.
 
@@ -32,37 +32,51 @@ def run(hs, peers):
     room = r["room_id"]
     st, r = hs.req("POST", f"/_matrix/client/v3/rooms/{q(room)}/join", {}, b)
     assert st == 200, r
-    ids = []
+    ids = {}
     for n, word in enumerate(WORDS):
         st, r = hs.req("PUT", f"/_matrix/client/v3/rooms/{q(room)}/send/m.room.message/t{n}", {"msgtype": "m.text", "body": word}, a)
         assert st == 200, r
-        ids.append(r["event_id"])
+        ids[word] = r["event_id"]
+    assert len(set(ids.values())) == len(WORDS)
 
-    def reads(word):
-        st, r = hs.req("POST", f"/_matrix/client/v3/rooms/{q(room)}/receipt/m.read/{q(ids[WORDS.index(word)])}", {}, b)
+    def reads(word, kind="m.read"):
+        st, r = hs.req("POST", f"/_matrix/client/v3/rooms/{q(room)}/receipt/{kind}/{q(ids[word])}", {}, b)
         assert st == 200, r
 
-    def sync(extension, pos=None):
+    def sync(extension, pos=None, *, token=a, expect_empty=False):
         body = {"conn_id": "room-list", "lists": {"all_rooms": {"ranges": [[0, 10]], "timeline_limit": 1, "required_state": []}}, "extensions": {"receipts": extension}}
-        st, r = hs.req("POST", f"{SLIDING}?timeout=0" + (f"&pos={pos}" if pos else ""), body, a)
+        st, r = hs.req("POST", f"{SLIDING}?timeout=0" + (f"&pos={pos}" if pos else ""), body, token)
         assert st == 200, r
         marks = []
-        for event in r.get("extensions", {}).get("receipts", {}).get("rooms", {}).values():
-            for event_id, kinds in event.get("content", {}).items():
-                if any(ben in users for users in kinds.values()):
-                    marks.append(WORDS[ids.index(event_id)] if event_id in ids else event_id)
+        rooms = r.get("extensions", {}).get("receipts", {}).get("rooms", {})
+        if expect_empty:
+            check(not rooms, f"no receipt rooms outside the requested list ({list(rooms)})")
+        for key, event in rooms.items():
+            if (key, event.get("room_id"), event.get("type")) != (room, room, "m.receipt"):
+                raise AssertionError(f"expected an m.receipt event for {room}, got {key}: {event}")
+            for event_id, kinds in event["content"].items():
+                for kind, users in kinds.items():
+                    if ben in users:
+                        if token != b and kind != "m.read":
+                            raise AssertionError(f"Ada received Ben's {kind} receipt on {event_id}")
+                        marks.append((event_id, kind))
         return r["pos"], marks, body
 
     reads("one")
     for label, extension in (("only `rooms` named", {"enabled": True, "rooms": ["*"]}), ("only `lists` named", {"enabled": True, "lists": ["all_rooms"]}), ("neither named", {"enabled": True})):
         print(f"-- receipts extension with {label}")
         pos, _, _ = sync(extension)
-        pos, _, body = sync(extension, pos)
+        pos, _, _ = sync(extension, pos)
         reads("two")
+        # A missing private receipt would make the visibility check pass vacuously.
+        reads("two", "m.read.private")
+        _, own, _ = sync(extension, token=b)
+        check(sorted(own) == [(ids["two"], "m.read"), (ids["two"], "m.read.private")],
+              f"Ben sees both of his receipts on the same event ({own})")
         _, marks, _ = sync(extension, pos)
-        check(marks == ["two"], f"ben reads on, and ada's next answer carries his receipt ({marks})")
+        check(marks == [(ids["two"], "m.read")], f"Ada sees only Ben's public receipt ({marks})")
         _, marks, _ = sync(extension, pos)
-        check(marks == ["two"], f"asked again from the same position, it carries it again ({marks})")
+        check(marks == [(ids["two"], "m.read")], f"retrying the same position returns only the public receipt ({marks})")
         reads("one")
 
     print("-- the answer to a waiting request is never read")
@@ -76,15 +90,14 @@ def run(hs, peers):
     time.sleep(2)       # the server answers the waiting request now
     conn.sock.close()   # and the client is gone without having read it
     after, marks, _ = sync(extension, pos)
-    check(marks == ["three"], f"asked again from the position the client still has, the receipt is there ({marks})")
+    check(marks == [(ids["three"], "m.read")], f"after a lost answer Ada still gets the public receipt ({marks})")
     reads("four")
     _, marks, _ = sync(extension, after)
-    check(marks == ["four"], f"and the connection goes on from there ({marks})")
+    check(marks == [(ids["four"], "m.read")], f"and the connection goes on from there ({marks})")
     scoped = {"enabled": True, "lists": ["no_such_list"], "rooms": []}
-    pos, _, _ = sync(scoped)
+    pos, _, _ = sync(scoped, expect_empty=True)
     reads("three")
-    _, marks, _ = sync(scoped, pos)
-    check(marks == [], f"an extension that names another list and no rooms gets none ({marks})")
+    sync(scoped, pos, expect_empty=True)
 
 
 if __name__ == "__main__":
