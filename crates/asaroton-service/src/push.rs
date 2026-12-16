@@ -226,7 +226,7 @@ pub(crate) struct UnreadRules {
     pub subscriptions: i64,
 }
 
-fn uses_thread_subscriptions(rules: &Ruleset) -> bool {
+fn enabled_conditions(rules: &Ruleset) -> impl Iterator<Item = &PushCondition> {
     rules
         .override_
         .iter()
@@ -234,7 +234,26 @@ fn uses_thread_subscriptions(rules: &Ruleset) -> bool {
         .chain(&rules.underride)
         .filter(|rule| rule.enabled)
         .flat_map(|rule| &rule.conditions)
-        .any(|c| matches!(c, PushCondition::ThreadSubscription(_)))
+}
+
+fn uses_thread_subscriptions(rules: &Ruleset) -> bool {
+    enabled_conditions(rules).any(|c| matches!(c, PushCondition::ThreadSubscription(_)))
+}
+
+/// A join or leave only affects a member-count condition when the old
+/// and new sizes fall on opposite sides of its comparison.
+pub(crate) fn member_count_match_changed(
+    rules: &Ruleset,
+    previous: ruma::UInt,
+    current: ruma::UInt,
+) -> bool {
+    use std::ops::RangeBounds;
+
+    previous != current
+        && enabled_conditions(rules).any(|c| {
+            matches!(c, PushCondition::RoomMemberCount(count)
+                if count.is.contains(&previous) != count.is.contains(&current))
+        })
 }
 
 impl Services {
@@ -388,6 +407,29 @@ mod tests {
         rule.enabled = true;
         rules.override_.replace(rule);
         assert!(uses_thread_subscriptions(&rules));
+    }
+
+    #[test]
+    fn only_crossing_an_enabled_member_count_condition_requires_a_rescan() {
+        let mut rules = default_ruleset(user_id!("@kiln:example.org"));
+        let changed =
+            |rules: &Ruleset, a: u32, b: u32| member_count_match_changed(rules, a.into(), b.into());
+        assert!(changed(&rules, 2, 3));
+        assert!(!changed(&rules, 3, 4));
+        let mut rule: ConditionalPushRule = serde_json::from_value(serde_json::json!({
+            "rule_id": "mute-small-rooms", "default": false, "enabled": false,
+            "conditions": [{"kind": "room_member_count", "is": "<=3"}],
+            "actions": [],
+        }))
+        .unwrap();
+        rules.override_.insert(rule.clone());
+        assert!(!changed(&rules, 3, 4));
+        rule.enabled = true;
+        rules.override_.replace(rule);
+        assert!(changed(&rules, 3, 4));
+        assert!(changed(&rules, 4, 3));
+        assert!(!changed(&rules, 4, 5));
+        assert!(!changed(&rules, 3, 3));
     }
 
     #[test]

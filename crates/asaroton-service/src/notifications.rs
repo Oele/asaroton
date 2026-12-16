@@ -18,7 +18,11 @@ use ruma::{
 };
 use serde_json::Value;
 
-use crate::{Result, Services, push::UnreadRules, sync::IgnoreList};
+use crate::{
+    Result, Services,
+    push::{UnreadRules, member_count_match_changed},
+    sync::IgnoreList,
+};
 
 /// The actions of a user's push rules for an event. Where evaluating them panics (ruma's regex
 /// builder gives up on a long keyword pattern: rules from before the limits of tracker #145),
@@ -118,6 +122,7 @@ struct UnreadCacheEntry {
     main: Option<StreamOrdering>,
     threads: BTreeMap<String, StreamOrdering>,
     rules: UnreadRules,
+    member_count: Option<ruma::UInt>,
     ignore_stream: i64,
     counted_upto: StreamOrdering,
     counts: UnreadCounts,
@@ -344,71 +349,11 @@ impl Services {
                     && c.counted_upto <= upto
             })
             .map(|c| c.clone());
-        let (start, mut out) = match cached {
-            Some(c) => (c.counted_upto, c.counts),
-            None => (floor, UnreadCounts::default()),
+        let (start, mut out, previous_members) = match cached {
+            Some(c) => (c.counted_upto, c.counts, c.member_count),
+            None => (floor, UnreadCounts::default(), None),
         };
-        let events = if start >= upto || newest.is_some_and(|n| n <= start) {
-            Vec::new()
-        } else {
-            // A scoped receipt can leave the floor far back in the room. Read
-            // (start, upto] from the newest end before caching through upto.
-            let mut newest = self
-                .store
-                .room_events_in_range(
-                    room_id,
-                    upto.saturating_add(1),
-                    Some(start + 1),
-                    Direction::Backwards,
-                    MAX_SCANNED + 1,
-                )
-                .await?;
-            // Without a room-wide receipt the first page starts at the
-            // latest membership event. A profile edit moves that position,
-            // but leaves the user's unread threads intact. Only fetch older
-            // events when this page reached such an edit and still has room.
-            let inspect_from = if unthreaded.is_some() {
-                0
-            } else {
-                newest.len()
-            };
-            if unthreaded.is_none()
-                && newest.len() < MAX_SCANNED
-                && let Some(first) = newest.last()
-                && Some(first.stream_ordering) == member_since
-                && joins(first, user)
-                && self.continues_membership(first, user).await?
-            {
-                let older = self
-                    .store
-                    .room_events_in_range(
-                        room_id,
-                        first.stream_ordering,
-                        Some(1),
-                        Direction::Backwards,
-                        MAX_SCANNED - inspect_from,
-                    )
-                    .await?;
-                newest.extend(older);
-            }
-            // A room-wide receipt may predate a rejoin. The extra page
-            // above may also span several profile edits and a real join.
-            // Discard all earlier counts and never evaluate hidden replies.
-            for (i, ev) in newest
-                .iter()
-                .take(MAX_SCANNED)
-                .enumerate()
-                .skip(inspect_from)
-            {
-                if joins(ev, user) && !self.continues_membership(ev, user).await? {
-                    out = UnreadCounts::default();
-                    newest.truncate(i);
-                    break;
-                }
-            }
-            unread_window(newest, &mut out)
-        };
-        let remember = |counts: &UnreadCounts| {
+        let remember = |counts: &UnreadCounts, member_count| {
             if self.unread_cache.entries.len() >= MAX_CACHE_ENTRIES {
                 self.unread_cache.entries.clear();
             }
@@ -421,20 +366,100 @@ impl Services {
                     main,
                     threads: threads.clone(),
                     rules,
+                    member_count,
                     ignore_stream: ignored.stream_id,
                     counted_upto: upto,
                     counts: counts.clone(),
                 },
             );
         };
-        if events.is_empty() {
-            remember(&out);
+        let mut newest = if start >= upto || newest.is_some_and(|n| n <= start) {
+            Vec::new()
+        } else {
+            // A scoped receipt can leave the floor far back in the room. Read
+            // (start, upto] from the newest end before caching through upto.
+            self.store
+                .room_events_in_range(
+                    room_id,
+                    upto.saturating_add(1),
+                    Some(start + 1),
+                    Direction::Backwards,
+                    MAX_SCANNED + 1,
+                )
+                .await?
+        };
+        if newest.is_empty() {
+            remember(&out, previous_members);
             return Ok(out);
         }
 
         let (ruleset, push_ctx) = self.push_rule_context(room_id, user).await?;
+        // A fresh scan uses the current room size even for earlier messages.
+        // If a member-count condition changed, complete the same bounded
+        // window behind the delta and evaluate both parts together.
+        if let Some(previous) = previous_members
+            && member_count_match_changed(&ruleset, previous, push_ctx.member_count)
+        {
+            out = UnreadCounts::default();
+            if newest.len() < MAX_SCANNED {
+                let older = self
+                    .store
+                    .room_events_in_range(
+                        room_id,
+                        start + 1,
+                        Some(floor + 1),
+                        Direction::Backwards,
+                        MAX_SCANNED - newest.len(),
+                    )
+                    .await?;
+                newest.extend(older);
+            }
+        }
 
-        for ev in events {
+        // Without a room-wide receipt the first page starts at the
+        // latest membership event. A profile edit moves that position,
+        // but leaves the user's unread threads intact. Only fetch older
+        // events when this page reached such an edit and still has room.
+        let inspect_from = if unthreaded.is_some() {
+            0
+        } else {
+            newest.len()
+        };
+        if unthreaded.is_none()
+            && newest.len() < MAX_SCANNED
+            && let Some(first) = newest.last()
+            && Some(first.stream_ordering) == member_since
+            && joins(first, user)
+            && self.continues_membership(first, user).await?
+        {
+            let older = self
+                .store
+                .room_events_in_range(
+                    room_id,
+                    first.stream_ordering,
+                    Some(1),
+                    Direction::Backwards,
+                    MAX_SCANNED - inspect_from,
+                )
+                .await?;
+            newest.extend(older);
+        }
+        // A room-wide receipt may predate a rejoin. The extra page
+        // above may also span several profile edits and a real join.
+        // Discard all earlier counts and never evaluate hidden replies.
+        for (i, ev) in newest
+            .iter()
+            .take(MAX_SCANNED)
+            .enumerate()
+            .skip(inspect_from)
+        {
+            if joins(ev, user) && !self.continues_membership(ev, user).await? {
+                out = UnreadCounts::default();
+                newest.truncate(i);
+                break;
+            }
+        }
+        for ev in unread_window(newest, &mut out) {
             // A redacted message cannot notify. Its sender still read the
             // original timeline by replying, even if a moderator removed it.
             if ev.redacted && ev.pdu.sender() != user {
@@ -502,7 +527,7 @@ impl Services {
                 Some(root) => add(out.threads.entry(root).or_default()),
             }
         }
-        remember(&out);
+        remember(&out, Some(push_ctx.member_count));
         Ok(out)
     }
 }
