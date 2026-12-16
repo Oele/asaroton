@@ -46,6 +46,34 @@ class Mysql:
         return original
 
 
+def _wait_for_mysql(db):
+    """Share one deadline across the entrypoint check, SQL probe and retry delays."""
+    deadline = time.monotonic() + 120
+    message = 'private MySQL service did not become ready in 120 seconds'
+
+    def remaining():
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise RuntimeError(message)
+        return seconds
+
+    try:
+        while True:
+            # The entrypoint runs a temporary server to initialize the data. Wait
+            # for the final mysqld to replace PID 1 before contacting its socket.
+            pid1 = subprocess.check_output([*db.prefix, 'cat', '/proc/1/comm'],
+                                           text=True, timeout=remaining()).strip()
+            if pid1 == 'mysqld':
+                ready = subprocess.run(db.command('mysql', '-e', 'SELECT 1'),
+                                       capture_output=True, timeout=remaining())
+                if ready.returncode == 0:
+                    remaining()  # Process startup can take us past the deadline.
+                    return
+            time.sleep(min(0.5, remaining()))
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(message) from error
+
+
 @contextlib.contextmanager
 def disposable_mysql(work):
     socket_dir = work / 'socket'
@@ -63,18 +91,7 @@ def disposable_mysql(work):
     try:
         prefix = ['docker', 'exec', '-i', container]
         db = Mysql(prefix, socket, socket_dir / 'mysql.sock')
-        # The entrypoint runs a temporary server to initialize the data. Wait
-        # for the final mysqld to replace PID 1 before contacting its socket.
-        deadline = time.monotonic() + 120
-        while time.monotonic() < deadline:
-            pid1 = subprocess.check_output([*prefix, 'cat', '/proc/1/comm'], text=True).strip()
-            if pid1 == 'mysqld':
-                ready = subprocess.run(db.command('mysql', '-e', 'SELECT 1'), capture_output=True)
-                if ready.returncode == 0:
-                    break
-            time.sleep(0.5)
-        else:
-            raise RuntimeError('private MySQL service did not become ready in 120 seconds')
+        _wait_for_mysql(db)
         yield db
     finally:
         subprocess.run(['docker', 'rm', '--force', '--volumes', container], check=True,
