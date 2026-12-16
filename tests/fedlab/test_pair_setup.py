@@ -90,8 +90,14 @@ class PairSetup(PairLab):
         self.assertEqual(self.drop.call_args_list, [call("pair_hs1"), call("pair_hs2")])
         self.assertEqual(list(self.work.iterdir()), [])
 
+    def assert_restore_rejected(self, first):
+        with patch.object(subprocess, "run") as run, self.assertRaises(RuntimeError):
+            first.create_restore_database()
+        run.assert_not_called()
+
     def test_sqlite_primary_owns_its_file_and_only_creates_the_postgres_peer(self):
         def verify(first, peer):
+            self.assert_restore_rejected(first)
             self.assertEqual(first.sqlite_file.parent, Path(first.work))
             self.assertEqual(first.sqlite_file.stat().st_mode & 0o777, 0o600)
             self.assertIsNone(peer.sqlite_file)
@@ -107,6 +113,7 @@ class PairSetup(PairLab):
 
     def test_caller_supplied_primary_only_manages_postgres_for_the_peer(self):
         def verify(first, peer):
+            self.assert_restore_rejected(first)
             self.assertEqual(first.storage_url, "mysql://localhost/sync_primary")
             self.assertIsNone(first.sqlite_file)
             self.assertIsNone(peer.storage_url)
@@ -128,6 +135,89 @@ class PairSetup(PairLab):
         self.assertTrue(kept)
         for directory in kept:
             self.assertIn(str(directory), output)
+
+
+class PostgresRestore(PairLab):
+    databases = ("pair_hs1", "pair_hs2", "pair_hs1_restored")
+
+    def setUp(self):
+        super().setUp()
+        with patch.dict(sys.modules, {"fedlab": fedlab}):
+            import storagesynctest
+        self.lab = storagesynctest.run_postgres
+        self.enterContext(patch.object(fedlab, "ADMIN_DB", "postgresql://localhost/test"))
+        self.enterContext(patch.object(fedlab, "failures", []))
+        self.stop = self.enterContext(patch.object(fedlab.Homeserver, "stop", autospec=True))
+        self.enterContext(patch.object(storagesynctest, "run", self.restart))
+        self.enterContext(patch.object(subprocess, "run", self.postgres))
+        self.output = self.enterContext(redirect_stdout(io.StringIO()))
+        self.fail_at = None
+
+    def restart(self, server, peer, *, restore):
+        server.stop()
+        restore(server)
+        server.start()
+        self.assertEqual(server.database, self.databases[2])
+
+    def postgres(self, command, *, check):
+        self.assertTrue(check)
+        if command[0] == "pg_dump":
+            self.archive = Path(command[command.index("--file") + 1])
+            self.archive.write_bytes(b"dump")
+        elif command[0] == "createdb":
+            self.assertEqual(command, ["createdb", "--maintenance-db", fedlab.ADMIN_DB, self.databases[2]])
+        else:
+            self.assertEqual(command[0], "pg_restore")
+            self.assertEqual(Path(command[-1]), self.archive)
+        if command[0] == self.fail_at:
+            raise subprocess.CalledProcessError(1, command)
+
+    def assert_retained(self):
+        self.drop.assert_not_called()
+        self.assertTrue(self.archive.is_file())
+        self.assertEqual(len(list(self.work.iterdir())), 2)
+        for database in self.databases:
+            self.assertIn(database, self.output.getvalue().split())
+
+    def test_stop_error_keeps_restored_database(self):
+        error = RuntimeError("stop failed after restore")
+        self.stop.side_effect = [None, error, None]
+        with self.assertRaises(RuntimeError) as raised:
+            self.lab()
+        self.assertIs(raised.exception, error)
+        self.assertEqual(self.stop.call_count, 3)
+        self.assert_retained()
+
+    def test_failed_check_keeps_restored_database(self):
+        self.start.side_effect = lambda hs: fedlab.check(hs.database != self.databases[2], "restart fixture")
+        with self.assertRaises(SystemExit) as exited:
+            self.lab()
+        self.assertEqual(exited.exception.code, 1)
+        self.assert_retained()
+
+    def test_keep_reports_all_three_databases(self):
+        with patch.object(fedlab, "KEEP", True), self.assertRaises(SystemExit) as exited:
+            self.lab()
+        self.assertEqual(exited.exception.code, 0)
+        self.assert_retained()
+
+    def test_success_drops_all_three_databases(self):
+        with self.assertRaises(SystemExit) as exited:
+            self.lab()
+        self.assertEqual(exited.exception.code, 0)
+        self.assertCountEqual(self.drop.call_args_list, [call(db) for db in self.databases])
+        self.assertEqual(list(self.work.iterdir()), [])
+
+    def test_failed_restore_drops_only_created_databases(self):
+        for command, owned in (("createdb", self.databases[:2]), ("pg_restore", self.databases)):
+            with self.subTest(command=command):
+                self.fail_at = command
+                self.drop.reset_mock()
+                with self.assertRaises(subprocess.CalledProcessError) as raised:
+                    self.lab()
+                self.assertEqual(raised.exception.cmd[0], command)
+                self.assertCountEqual(self.drop.call_args_list, [call(db) for db in owned])
+                self.assertEqual(list(self.work.iterdir()), [])
 
 
 class BackfillSetup(PairLab):

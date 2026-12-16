@@ -21,7 +21,6 @@ import time
 import urllib.parse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
 from pathlib import Path
 from threading import Barrier, Event
 
@@ -181,23 +180,17 @@ def run(server, peer, *, restore=None):
 
 
 def run_postgres():
-    with ExitStack() as cleanup:
-        def restore(server):
-            archive = Path(server.work) / "before-restart.dump"
-            subprocess.run(["pg_dump", "--format=custom", "--file", archive,
-                            fedlab.database_url(server.database)], check=True)
-            restored = server.database + "_restored"
-            subprocess.run(["createdb", "--maintenance-db", fedlab.ADMIN_DB, restored], check=True)
-            if fedlab.KEEP:
-                print("kept restore database:", restored)
-            else:
-                cleanup.callback(fedlab.drop_database, restored)
-            subprocess.run(["pg_restore", "--single-transaction", "--dbname",
-                            fedlab.database_url(restored), archive], check=True)
-            server.database = restored
-            print(f"Restored a {archive.stat().st_size}-byte dump into a fresh database.")
+    def restore(server):
+        archive = Path(server.work) / "before-restart.dump"
+        subprocess.run(["pg_dump", "--format=custom", "--file", archive,
+                        fedlab.database_url(server.database)], check=True)
+        restored = server.create_restore_database()
+        subprocess.run(["pg_restore", "--single-transaction", "--dbname",
+                        fedlab.database_url(restored), archive], check=True)
+        server.database = restored
+        print(f"Restored a {archive.stat().st_size}-byte dump into a fresh database.")
 
-        fedlab.run_pair(lambda server, peer: run(server, peer, restore=restore))
+    fedlab.run_pair(lambda server, peer: run(server, peer, restore=restore))
 
 
 def restore_sqlite(server):

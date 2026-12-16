@@ -403,12 +403,23 @@ class Homeserver:
         self.fed = f"http://127.0.0.1:{self.fed_port}"
         self.name = server_name or f"127.0.0.1:{self.fed_port}"
         self.database = database
+        self._pair_databases = None
         self.sqlite_file = None
         self.storage_url = None
         self.extra_config = extra_config
         self.peers = peers
         self.log = os.path.join(work, "server.log")
         self.proc = None
+
+    def create_restore_database(self):
+        """Create a fresh PostgreSQL target owned by the same run_pair as the source."""
+        if self._pair_databases is None or self.database not in self._pair_databases:
+            raise RuntimeError("restore requires a PostgreSQL database managed by run_pair")
+        restored = self.database + "_restored"
+        subprocess.run(["createdb", "--maintenance-db", ADMIN_DB, restored], check=True)
+        # A failed restore still leaves a database. A failed create gives us no ownership.
+        self._pair_databases.append(restored)
+        return restored
 
     def start(self, federation_extra=None, *, registration="enabled = true", binary=None, rate_limits="enabled = false"):
         """Start the disposable server with the given lines in its registration table."""
@@ -707,6 +718,7 @@ def run_pair(scenario, hs1_config="", hs2_config="", *, hs1_peers=(), sqlite_pri
             else:
                 psql(f"CREATE DATABASE {hs.database}")
                 created_databases.append(hs.database)
+                hs._pair_databases = created_databases
         hs1, hs2 = servers
         hs1.peers = [hs2, *hs1_peers]
         hs2.peers = [hs1]
