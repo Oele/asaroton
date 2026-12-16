@@ -14,8 +14,8 @@ Needs what scripts/fedlab.py needs. Takes about half a minute.
 
 Usage: scripts/idlewaketest.py [--keep]
 """
-import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from fedlab import check, run_lab
 
@@ -40,8 +40,10 @@ def run(hs, peers):
 
     def churn(name, times):
         time.sleep(1)
+        first = time.monotonic()
         for _ in range(times):
             login_logout(name)
+        return first, time.monotonic()
 
     def classic(since):
         st, r = hs.req("GET", f"/_matrix/client/v3/sync?since={since}&timeout={WAIT_MS}", None, a)
@@ -55,13 +57,21 @@ def run(hs, peers):
         return r
 
     def timed(call, arg, other, times):
-        t = threading.Thread(target=churn, args=(other, times))
-        t.start()
-        started = time.monotonic()
-        r = call(arg)
-        took = time.monotonic() - started
-        t.join()
-        return r, took
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            worker = pool.submit(churn, other, times)
+            started = time.monotonic()
+            r = call(arg)
+            finished = time.monotonic()
+            first, last = worker.result()
+        # Ben's entire burst must exercise the wait. Cara's change can wake
+        # sync before her logout response reaches the worker.
+        if times > 1:
+            check(started <= first and last <= finished,
+                  f"all {times} device changes fit inside the sync wait "
+                  f"({first - started:.2f} to {last - started:.2f} s of {finished - started:.2f} s)")
+        else:
+            check(started <= first <= finished, "the room mate's device change started while sync was waiting")
+        return r, finished - started
 
     print("-- classic sync")
     st, r = hs.req("GET", "/_matrix/client/v3/sync?timeout=0", None, a)
