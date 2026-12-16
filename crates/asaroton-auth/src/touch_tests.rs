@@ -49,7 +49,7 @@ fn skipped_requests_neither_extend_nor_rewind_the_minute() {
     let start = Instant::now();
     let next = start + Duration::from_secs(60);
     assert!(reserve(start));
-    assert!(!reserve(next - Duration::from_nanos(1)));
+    assert!(!reserve(next.checked_sub(Duration::from_nanos(1)).unwrap()));
     assert!(reserve(next));
     assert!(!reserve(start));
     assert!(!reserve(next));
