@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use asaroton_store::{Direction, StreamOrdering};
+use asaroton_store::{Direction, StoredEvent, StreamOrdering};
 use dashmap::DashMap;
 use ruma::{
     OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
@@ -60,6 +60,12 @@ pub struct UnreadCounts {
 
 /// How many of the newest events after the user's read position are considered per scan.
 const MAX_SCANNED: usize = 2000;
+
+fn joins(ev: &StoredEvent, user: &UserId) -> bool {
+    ev.pdu.event_type() == &TimelineEventType::RoomMember
+        && ev.pdu.state_key() == Some(user.as_str())
+        && asaroton_core::policy::is_join(ev.pdu.content())
+}
 
 /// Process the newest window in chronological order so a user's own sends clear only
 /// earlier notifications. A gap after a cached count could hide such a send.
@@ -256,6 +262,27 @@ impl Services {
         Ok(total)
     }
 
+    /// Only cross an edit if the previous join belongs to the same live
+    /// timeline. A missing or outlying join cannot stop the scan further back.
+    async fn continues_membership(&self, ev: &StoredEvent, user: &UserId) -> Result<bool> {
+        let Some(group) = self.store.state_group_before(ev.event_id()).await? else {
+            return Ok(false);
+        };
+        let key = [(StateEventType::RoomMember, user.to_string())];
+        let previous = self.store.state_at_group_filtered(group, &key).await?;
+        let Some(member) = previous.first() else {
+            return Ok(false);
+        };
+        let Some(prev) = self.store.get_event(&member.event_id).await? else {
+            return Ok(false);
+        };
+        Ok(!prev.outlier
+            && !prev.soft_failed
+            && prev.pdu.room_id() == ev.pdu.room_id()
+            && (1..ev.stream_ordering).contains(&prev.stream_ordering)
+            && joins(&prev, user))
+    }
+
     /// [`Services::unread_counts`] from the user's read positions in the room, the position
     /// of their membership (when they have no room-wide receipt) and, when known, the
     /// room's newest event (no event after the cached counts means nothing to read).
@@ -307,7 +334,7 @@ impl Services {
         } else {
             // A scoped receipt can leave the floor far back in the room. Read
             // (start, upto] from the newest end before caching through upto.
-            let newest = self
+            let mut newest = self
                 .store
                 .room_events_in_range(
                     room_id,
@@ -317,6 +344,49 @@ impl Services {
                     MAX_SCANNED + 1,
                 )
                 .await?;
+            // Without a room-wide receipt the first page starts at the
+            // latest membership event. A profile edit moves that position,
+            // but leaves the user's unread threads intact. Only fetch older
+            // events when this page reached such an edit and still has room.
+            let inspect_from = if unthreaded.is_some() {
+                0
+            } else {
+                newest.len()
+            };
+            if unthreaded.is_none()
+                && newest.len() < MAX_SCANNED
+                && let Some(first) = newest.last()
+                && Some(first.stream_ordering) == member_since
+                && joins(first, user)
+                && self.continues_membership(first, user).await?
+            {
+                let older = self
+                    .store
+                    .room_events_in_range(
+                        room_id,
+                        first.stream_ordering,
+                        Some(1),
+                        Direction::Backwards,
+                        MAX_SCANNED - inspect_from,
+                    )
+                    .await?;
+                newest.extend(older);
+            }
+            // A room-wide receipt may predate a rejoin. The extra page
+            // above may also span several profile edits and a real join.
+            // Discard all earlier counts and never evaluate hidden replies.
+            for (i, ev) in newest
+                .iter()
+                .take(MAX_SCANNED)
+                .enumerate()
+                .skip(inspect_from)
+            {
+                if joins(ev, user) && !self.continues_membership(ev, user).await? {
+                    out = UnreadCounts::default();
+                    newest.truncate(i);
+                    break;
+                }
+            }
             unread_window(newest, &mut out)
         };
         let remember = |counts: &UnreadCounts| {
@@ -338,34 +408,14 @@ impl Services {
                 },
             );
         };
-        // A room-wide receipt can survive a leave and rejoin. Discard both
-        // cached counts and events from before the latest real join, including
-        // thread replies sent while the user was away. A profile change also
-        // says "join", but does not start a new membership. Without a room-wide
-        // receipt the scan already starts at the current membership event.
-        let mut pending = events.as_slice();
-        if unthreaded.is_some() {
-            let mut before = HashMap::new();
-            for (i, ev) in events.iter().enumerate().rev() {
-                if ev.pdu.event_type() == &TimelineEventType::RoomMember
-                    && ev.pdu.state_key() == Some(user.as_str())
-                    && asaroton_core::policy::is_join(ev.pdu.content())
-                    && self.membership_before(user, ev, &mut before).await? != "join"
-                {
-                    out = UnreadCounts::default();
-                    pending = &events[i + 1..];
-                    break;
-                }
-            }
-        }
-        if pending.is_empty() {
+        if events.is_empty() {
             remember(&out);
             return Ok(out);
         }
 
         let (ruleset, push_ctx) = self.push_rule_context(room_id, user).await?;
 
-        for ev in pending {
+        for ev in events {
             // A redacted message cannot notify. Its sender still read the
             // original timeline by replying, even if a moderator removed it.
             if ev.redacted && ev.pdu.sender() != user {
