@@ -46,6 +46,23 @@ async fn actions_of<'a>(
     }
 }
 
+/// None when the rule does not notify. The last highlight tweak wins,
+/// just as only the last value of each tweak reaches the push gateway.
+fn notification_highlight(actions: &[Action]) -> Option<bool> {
+    let mut notify = false;
+    let mut highlight = false;
+    for action in actions {
+        match action {
+            Action::Notify => notify = true,
+            Action::SetTweak(Tweak::Highlight(value)) => {
+                highlight = *value == HighlightTweakValue::Yes;
+            }
+            _ => {}
+        }
+    }
+    notify.then_some(highlight)
+}
+
 /// Notification and highlight counts.
 #[derive(Debug, Clone, Default)]
 pub struct Counts {
@@ -508,16 +525,9 @@ impl Services {
             };
             let raw: Raw<Value> = Raw::from_json(raw);
             let actions = actions_of(&ruleset, &raw, &push_ctx).await;
-            let notify = actions.iter().any(|a| matches!(a, Action::Notify));
-            if !notify {
+            let Some(highlight) = notification_highlight(actions) else {
                 continue;
-            }
-            let highlight = actions.iter().any(|a| {
-                matches!(
-                    a,
-                    Action::SetTweak(Tweak::Highlight(HighlightTweakValue::Yes))
-                )
-            });
+            };
             let add = |c: &mut Counts| {
                 c.notification_count += 1;
                 if highlight {
@@ -647,17 +657,17 @@ impl Services {
         let raw = serde_json::value::to_raw_value(&ev.pdu.to_client_json()).ok()?;
         let raw: Raw<Value> = Raw::from_json(raw);
         let actions = actions_of(ruleset, &raw, push_ctx).await;
-        if !actions.iter().any(|a| matches!(a, Action::Notify)) {
-            return None;
-        }
+        let highlight = notification_highlight(actions)?;
         let mut tweaks = serde_json::Map::new();
-        tweaks.insert("highlight".to_owned(), Value::Bool(false));
+        tweaks.insert("highlight".to_owned(), Value::Bool(highlight));
         for action in actions {
             let Action::SetTweak(tweak) = action else {
                 continue;
             };
-            // A tweak serialises as `{"set_tweak": NAME, "value": VALUE}`; a highlight
-            // without a value is a highlight.
+            if matches!(tweak, Tweak::Highlight(_)) {
+                continue;
+            }
+            // A tweak serialises as `{"set_tweak": NAME, "value": VALUE}`.
             let Ok(Value::Object(t)) = serde_json::to_value(tweak) else {
                 continue;
             };
@@ -674,6 +684,25 @@ impl Services {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_notifications_use_the_last_highlight_tweak() {
+        use ruma::push::SoundTweakValue;
+
+        let on = Action::SetTweak(Tweak::Highlight(HighlightTweakValue::Yes));
+        let off = Action::SetTweak(Tweak::Highlight(HighlightTweakValue::No));
+        let sound = Action::SetTweak(Tweak::Sound(SoundTweakValue::Default));
+        assert_eq!(notification_highlight(std::slice::from_ref(&on)), None);
+        assert_eq!(notification_highlight(&[Action::Notify]), Some(false));
+        assert_eq!(
+            notification_highlight(&[Action::Notify, on.clone(), off.clone(), sound]),
+            Some(false)
+        );
+        assert_eq!(
+            notification_highlight(&[off, on, Action::Notify]),
+            Some(true)
+        );
+    }
 
     #[test]
     fn redaction_invalidates_only_one_room() {
