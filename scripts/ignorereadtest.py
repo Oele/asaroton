@@ -19,6 +19,10 @@ from ownsendreadtest import CLASSIC, SLIDING, THREADED, counts, request
 
 
 def scenario(hs, peers):
+    with_gateway(hs, exercise)
+
+
+def with_gateway(hs, exercise):
     pushed = {}
     arrived = threading.Condition()
 
@@ -51,6 +55,13 @@ def scenario(hs, peers):
             worker.join()
 
 
+def wait_push(pushed, arrived, event):
+    with arrived:
+        if not arrived.wait_for(lambda: event in pushed, timeout=10):
+            raise AssertionError(f"no push for {event} within 10 seconds")
+        return pushed[event]
+
+
 def exercise(hs, port, pushed, arrived):
     alice, a = hs.register("alice")
     bob, b = hs.register("bob")
@@ -78,10 +89,7 @@ def exercise(hs, port, pushed, arrived):
         return event
 
     def badge(event, sender, expected):
-        with arrived:
-            if not arrived.wait_for(lambda: event in pushed, timeout=10):
-                raise AssertionError(f"no push for {event} within 10 seconds")
-            notice = pushed[event]
+        notice = wait_push(pushed, arrived, event)
         devices = [(d["app_id"], d["pushkey"]) for d in notice["devices"]]
         actual = notice["counts"]["unread"]
         check(notice["room_id"] == room and notice["sender"] == sender and devices == [("test.ignore", "alice-key")]
