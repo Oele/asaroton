@@ -284,7 +284,7 @@ rebind its TCP port. Programs outside the lab can still claim the TCP port indep
 | `scripts/syncaccesstest.py [URL]` | Sync shows a user only what they may read: knocks, bans, declined invites, history visibility |
 | `scripts/syncwaketest.py [URL]` | A waiting sync wakes for an invitation or a room created on another device |
 | `scripts/ssleaveracetest.py [URL] [TRIALS]` | A leave or ban that commits while a sliding sync answer is built still reaches the client as the user's own membership in `required_state`; kicked and banned rooms stay in the lists (MSC4186); a self-left room does not |
-| `scripts/ssresubscribetest.py [URL]` | A room subscribed again after a `limited` list answer gets its latest events at once, as an expanded timeline; without a gap nothing old is sent again |
+| `scripts/ssresubscribetest.py [URL]` | Reopen a room with and without missed messages. Check message identity, recover older messages beyond the expanded timeline and verify that nothing is replayed when there is no gap. |
 | `scripts/invitedreadtest.py` | Someone who is only invited reads a room's state and members (`/state`, `/members`) only where its history is visible to the invited (`invited` or `world_readable`); joined members always |
 | `scripts/invitestatetest.py` | The stripped state another server sends with an invite reaches the invitee only in the spec's form: no entries without a sender or with a non-object content, none over 16 KiB, one per type and state key, at most 50 |
 | `scripts/joinhistorytest.py` | After joining a room over federation whose newest event was a state event, the joiner still pages back through the history before the join (two Asaroton servers) |

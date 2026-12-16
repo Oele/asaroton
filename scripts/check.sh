@@ -41,6 +41,7 @@ python3 -I tests/fedlab/test_ss_account_data.py
 python3 -I tests/fedlab/test_ss_prev_batch.py
 python3 -I tests/fedlab/test_ss_receipts.py
 python3 -I tests/fedlab/test_ss_restart.py
+python3 -I tests/fedlab/test_ss_resubscribe.py
 python3 -I tests/fedlab/test_stop_workers.py
 python3 -I tests/fedlab/test_to_device_pages.py
 python3 -I tests/fedlab/test_txn_echo.py
