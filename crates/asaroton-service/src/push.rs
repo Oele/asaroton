@@ -6,7 +6,10 @@ use std::sync::Arc;
 use asaroton_store::Pusher;
 use ruma::{
     OwnedEventId, UserId,
-    push::{ConditionalPushRule, EventMatchConditionData, PushCondition, Ruleset, ScalarJsonValue},
+    push::{
+        ConditionalPushRule, EventMatchConditionData, PushCondition, PushConditionRoomCtx, Ruleset,
+        ScalarJsonValue,
+    },
 };
 use serde_json::Value;
 
@@ -244,16 +247,41 @@ fn uses_thread_subscriptions(rules: &Ruleset) -> bool {
 /// event ID so we don't keep a copy of the users map for every reader.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UnreadRoomState {
-    pub member_count: ruma::UInt,
-    pub power_levels: Option<OwnedEventId>,
+    member_count: ruma::UInt,
+    power_levels: Option<OwnedEventId>,
+    display_name_hash: Option<Arc<[u8; 32]>>,
 }
 
 impl UnreadRoomState {
+    pub(crate) fn new(
+        rules: &Ruleset,
+        ctx: &PushConditionRoomCtx,
+        power_levels: Option<OwnedEventId>,
+    ) -> Self {
+        use sha2::{Digest, Sha256};
+
+        // Legacy rules can match the reader's current name in older replies.
+        // Track the effective name, including the localpart fallback, without
+        // retaining arbitrary profile strings or reacting to avatar changes.
+        #[allow(deprecated)]
+        let uses_name =
+            enabled_conditions(rules).any(|c| matches!(c, PushCondition::ContainsDisplayName));
+        Self {
+            member_count: ctx.member_count,
+            power_levels,
+            display_name_hash: uses_name
+                .then(|| Arc::new(Sha256::digest(ctx.user_display_name.as_bytes()).into())),
+        }
+    }
+
     pub(crate) fn requires_rescan(&self, current: &Self, rules: &Ruleset) -> bool {
         use std::ops::RangeBounds;
 
-        self != current
-            && enabled_conditions(rules).any(|condition| match condition {
+        if self == current {
+            return false;
+        }
+        self.display_name_hash != current.display_name_hash
+            || enabled_conditions(rules).any(|condition| match condition {
                 PushCondition::RoomMemberCount(count) => {
                     count.is.contains(&self.member_count)
                         != count.is.contains(&current.member_count)
@@ -425,6 +453,7 @@ mod tests {
         let state = |n: u32| UnreadRoomState {
             member_count: n.into(),
             power_levels: None,
+            display_name_hash: None,
         };
         let changed = |rules: &Ruleset, a, b| state(a).requires_rescan(&state(b), rules);
         assert!(changed(&rules, 2, 3));
@@ -450,6 +479,7 @@ mod tests {
         let state = |power_levels| UnreadRoomState {
             member_count: 5u32.into(),
             power_levels,
+            display_name_hash: None,
         };
         let before = state(Some(ruma::owned_event_id!("$before")));
         let after = state(Some(ruma::owned_event_id!("$after")));
@@ -471,6 +501,35 @@ mod tests {
         rule.enabled = true;
         rules.underride.replace(rule);
         assert!(before.requires_rescan(&after, &rules));
+    }
+
+    #[test]
+    fn only_enabled_display_name_conditions_depend_on_profile_names() {
+        let state = |rules: &Ruleset, name: &str| {
+            let ctx = PushConditionRoomCtx::new(
+                ruma::owned_room_id!("!room:example.org"),
+                2u32.into(),
+                ruma::owned_user_id!("@ada:example.org"),
+                name.to_owned(),
+            );
+            UnreadRoomState::new(rules, &ctx, None)
+        };
+        let mut rules = Ruleset::new();
+        let mut rule: ConditionalPushRule = serde_json::from_value(serde_json::json!({
+            "rule_id": "mute-name", "default": false, "enabled": false,
+            "conditions": [{"kind": "contains_display_name"}],
+            "actions": [],
+        }))
+        .unwrap();
+        rules.override_.insert(rule.clone());
+        assert!(!state(&rules, "ada").requires_rescan(&state(&rules, "Augusta"), &rules));
+        rule.enabled = true;
+        rules.override_.replace(rule);
+        let before = state(&rules, "ada");
+        let after = state(&rules, "Augusta");
+        assert!(!before.requires_rescan(&state(&rules, "ada"), &rules));
+        assert!(before.requires_rescan(&after, &rules));
+        assert!(after.requires_rescan(&before, &rules));
     }
 
     #[test]

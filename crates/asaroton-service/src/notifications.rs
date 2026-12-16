@@ -393,11 +393,13 @@ impl Services {
             return Ok(out);
         }
 
-        let (ruleset, push_ctx, room_state) =
-            self.push_rule_context_with_state(room_id, user).await?;
-        // A fresh scan uses the current room size and notification permissions
-        // even for earlier messages. Complete the same bounded window behind
-        // the delta if a change can affect an enabled rule.
+        let (ruleset, push_ctx, power_levels) = self
+            .push_rule_context_with_power_event(room_id, user)
+            .await?;
+        let room_state = UnreadRoomState::new(&ruleset, &push_ctx, power_levels);
+        // A fresh scan uses the current room context even for earlier messages.
+        // Complete the same bounded window behind the delta if a change can
+        // affect an enabled rule.
         if let Some(previous) = previous_state
             && previous.requires_rescan(&room_state, &ruleset)
         {
@@ -540,15 +542,21 @@ impl Services {
         room_id: &RoomId,
         user: &UserId,
     ) -> Result<(ruma::push::Ruleset, PushConditionRoomCtx)> {
-        let (ruleset, ctx, _) = self.push_rule_context_with_state(room_id, user).await?;
+        let (ruleset, ctx, _) = self
+            .push_rule_context_with_power_event(room_id, user)
+            .await?;
         Ok((ruleset, ctx))
     }
 
-    async fn push_rule_context_with_state(
+    async fn push_rule_context_with_power_event(
         &self,
         room_id: &RoomId,
         user: &UserId,
-    ) -> Result<(ruma::push::Ruleset, PushConditionRoomCtx, UnreadRoomState)> {
+    ) -> Result<(
+        ruma::push::Ruleset,
+        PushConditionRoomCtx,
+        Option<OwnedEventId>,
+    )> {
         // Only the create event, the power levels and the user's own membership matter, so
         // the full room state is not loaded.
         let info = self
@@ -619,11 +627,11 @@ impl Services {
             ));
         }
         let ruleset = self.push_rules(user).await?;
-        let room_state = UnreadRoomState {
-            member_count: push_ctx.member_count,
-            power_levels: power_levels.map(|pl| pl.event_id().to_owned()),
-        };
-        Ok((ruleset, push_ctx, room_state))
+        Ok((
+            ruleset,
+            push_ctx,
+            power_levels.map(|pl| pl.event_id().to_owned()),
+        ))
     }
 
     /// Evaluate the user's push rules for one event: `None` when it does not notify,
