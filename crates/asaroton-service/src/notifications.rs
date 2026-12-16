@@ -18,7 +18,7 @@ use ruma::{
 };
 use serde_json::Value;
 
-use crate::{Result, Services, rooms::timeline::sent_by_ignored, sync::IgnoreList};
+use crate::{Result, Services, sync::IgnoreList};
 
 /// The actions of a user's push rules for an event. Where evaluating them panics (ruma's regex
 /// builder gives up on a long keyword pattern: rules from before the limits of tracker #145),
@@ -372,7 +372,9 @@ impl Services {
                     .saturating_sub(cleared.highlight_count);
                 continue;
             }
-            if sent_by_ignored(&ev, &ignored.users) {
+            // Sync still shows state changes from ignored senders. Match the
+            // push worker and suppress their notifications for all event types.
+            if ignored.users.contains(ev.pdu.sender()) {
                 continue;
             }
             let pos = ev.stream_ordering;

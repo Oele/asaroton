@@ -2,8 +2,9 @@
 """Check unread counts and push badges when an ignore list changes.
 
 Alice ignores Bob after seeing a mention and a thread reply. Both should
-disappear from the timeline and counts immediately. Only Carol's message
-counts until Alice removes Bob from the list. Nobody sends a read receipt.
+disappear from the timeline and counts immediately. Bob's topic change
+stays visible, but only Carol's message counts until Alice removes Bob
+from the list. Nobody sends a read receipt.
 
 Usage: scripts/ignorereadtest.py [--keep]
 """
@@ -55,9 +56,9 @@ def exercise(hs, port, pushed, arrived):
     bob, b = hs.register("bob")
     carol, c = hs.register("carol")
     api = "/_matrix/client/v3"
-    room = request(hs, "POST", api + "/createRoom", {"preset": "public_chat"}, a)["room_id"]
+    room = request(hs, "POST", api + "/createRoom", {"preset": "public_chat"}, b)["room_id"]
     path = api + "/rooms/" + urllib.parse.quote(room, safe="")
-    for token in (b, c):
+    for token in (a, c):
         request(hs, "POST", path + "/join", {}, token)
     ignore = api + "/user/" + urllib.parse.quote(alice, safe="") + "/account_data/m.ignored_user_list"
     sent = set()
@@ -87,7 +88,9 @@ def exercise(hs, port, pushed, arrived):
               and type(actual) is int and actual == expected,
               f"push for {event} from {sender} to Alice: badge {actual}, expected {expected}")
 
-    def verify(stage, visible, main, threads):
+    topic = {"topic": "New topic", "m.mentions": {"user_ids": [alice]}}
+
+    def verify(stage, visible, main, threads, topic_id=None):
         total = tuple(sum(column) for column in zip(main, *threads.values()))
         for view in (THREADED, CLASSIC, SLIDING):
             if view == SLIDING:
@@ -101,6 +104,12 @@ def exercise(hs, port, pushed, arrived):
             messages = [e["event_id"] for e in timeline if e["type"] == "m.room.message"]
             if messages != visible:
                 raise AssertionError(f"{stage} {view}: saw {messages}, expected {visible}")
+            if topic_id is not None:
+                topics = [e for e in timeline if e["type"] == "m.room.topic"]
+                check(len(topics) == 1 and topics[0]["event_id"] == topic_id
+                      and topics[0]["sender"] == bob and topics[0].get("state_key") == ""
+                      and topics[0]["content"] == topic,
+                      f"{stage} {view}: Bob's topic and mention remain visible as state")
             actual = counts(data["unread_notifications"])
             if view == THREADED:
                 split = {k: counts(v) for k, v in data.get("unread_thread_notifications", {}).items()}
@@ -146,18 +155,23 @@ def exercise(hs, port, pushed, arrived):
         "data": {"url": f"http://127.0.0.1:{port}/_matrix/push/v1/notify"},
     }, a)
     hidden = send(b, "another mention", mention=True)
+    topic_id = request(hs, "PUT", path + "/state/m.room.topic/", topic, b)["event_id"]
+    if not isinstance(topic_id, str) or not topic_id or topic_id in sent:
+        raise AssertionError("invalid or repeated event ID for topic")
+    sent.add(topic_id)
     probe = send(c, "visible message")
     badge(probe, carol, 1)
-    since = verify("while ignored", [root, probe], (1, 0), {})
+    since = verify("while ignored", [root, probe], (1, 0), {}, topic_id)
 
-    change_list(since, {}, (4, 2))
+    change_list(since, {}, (5, 3))
     visible = before + [hidden, probe]
-    verify("unignore without a room event", visible, (3, 2), thread)
+    verify("unignore without a room event", visible, (4, 3), thread, topic_id)
     last = send(b, "visible again")
-    badge(last, bob, 5)
-    verify("after unignore", visible + [last], (4, 2), thread)
+    badge(last, bob, 6)
+    verify("after unignore", visible + [last], (5, 3), thread, topic_id)
     with arrived:
         check(hidden not in pushed, "Bob's ignored mention never reached Alice's gateway")
+        check(topic_id not in pushed, "Bob's ignored topic never reached Alice's gateway")
 
 
 if __name__ == "__main__":
