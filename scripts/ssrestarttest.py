@@ -13,7 +13,8 @@ process takes them back. On a throwaway server, with `/v4/sync`:
     only in memory);
   * the saved files are gone once they were read, so after a crash (SIGKILL: nothing saved) the
     old position gets M_UNKNOWN_POS and the status message is gone, as before, instead of a
-    state that was overtaken meanwhile.
+    state that was overtaken meanwhile. A fresh sync returns the same earlier messages
+    in order, and the next sync delivers only the new message.
 
 Needs what scripts/fedlab.py needs. Takes about ten seconds.
 
@@ -36,89 +37,102 @@ def run(hs, peers):
     q = urllib.parse.quote
     alice, a = hs.register("alice")
     bob, b = hs.register("bob")
-    st, r = hs.req("POST", "/_matrix/client/v3/createRoom", {"preset": "public_chat", "name": "Restarts"}, a)
-    assert st == 200, r
-    room = r["room_id"]
-    st, r = hs.req("POST", f"/_matrix/client/v3/join/{q(room)}", {}, b)
-    assert st == 200, r
 
-    def say(token, n, word):
-        st, r = hs.req("PUT", f"/_matrix/client/v3/rooms/{q(room)}/send/m.room.message/m{n}", {"msgtype": "m.text", "body": word}, token)
-        assert st == 200, r
+    def request(method, path, body, token):
+        status, reply = hs.req(method, path, body, token)
+        if status != 200:
+            raise AssertionError(f"{method} {path}: HTTP {status}")
+        return reply
 
-    def sync(pos=None):
+    room = request("POST", "/_matrix/client/v3/createRoom", {"preset": "public_chat", "name": "Restarts"}, a)["room_id"]
+    request("POST", f"/_matrix/client/v3/join/{q(room)}", {}, b)
+    sent = set()
+
+    def say(user, token, word):
+        path = f"/_matrix/client/v3/rooms/{q(room)}/send/m.room.message/m{len(sent) + 1}"
+        event_id = request("PUT", path, {"msgtype": "m.text", "body": word}, token)["event_id"]
+        if not isinstance(event_id, str) or not event_id or event_id in sent:
+            raise AssertionError(f"invalid or reused event ID for {word}")
+        sent.add(event_id)
+        return event_id, user, word
+
+    def sync(pos):
         body = {
             "conn_id": "main",
             "lists": {"all": {"ranges": [[0, 10]], "timeline_limit": 10, "required_state": []}},
             "extensions": {"typing": {"enabled": True}},
+            "timeout": 0,
         }
-        if pos:
-            body["pos"] = pos  # /v4/sync takes it in the body
-        return hs.req("POST", f"{V4}?timeout=0", body, a)
+        if pos is not None:
+            body["pos"] = pos
+        return hs.req("POST", V4, body, a)
 
-    def messages(answer):
-        return [e["content"].get("body") for e in answer.get("rooms", {}).get(room, {}).get("timeline", []) if e.get("type") == "m.room.message"]
+    positions = set()
 
-    def typing(answer):
-        return answer.get("extensions", {}).get("typing", {}).get("rooms", {}).get(room)
+    def read(pos, expected, phase):
+        status, answer = sync(pos)
+        if status != 200:
+            raise AssertionError(f"{phase}: HTTP {status} {answer.get('errcode')}")
+        next_pos = answer.get("pos")
+        if not isinstance(next_pos, str) or not next_pos or next_pos in positions:
+            raise AssertionError(f"{phase}: missing or repeated sync position")
+        positions.add(next_pos)
+        result = answer.get("rooms", {}).get(room, {})
+        got = [(e.get("event_id"), e.get("sender"), e["content"].get("body"))
+               for e in result.get("timeline", []) if e.get("type") == "m.room.message"]
+        initial = result.get("initial", False)
+        expected_initial = pos is None
+        check(got == expected and initial is expected_initial,
+              f"{phase} returned the expected messages ({got}, initial {initial})")
+        typing = answer.get("extensions", {}).get("typing", {}).get("rooms", {}).get(room)
+        return next_pos, typing
 
-    st, r = hs.req("PUT", f"/_matrix/client/v3/presence/{q(bob)}/status", {"presence": "online", "status_msg": "on leave"}, b)
-    assert st == 200, r
+    presence = f"/_matrix/client/v3/presence/{q(bob)}/status"
+    request("PUT", presence, {"presence": "online", "status_msg": "on leave"}, b)
 
-    def status_msg():
-        st, r = hs.req("GET", f"/_matrix/client/v3/presence/{q(bob)}/status", None, a)
-        return st, r.get("status_msg"), r.get("presence")
-
-    say(a, 1, "before")
-    st, r = sync()
-    assert st == 200, r
-    pos = r["pos"]
+    before = say(alice, a, "before")
+    pos, _ = read(None, [before], "initial sync")
     hs.typing(b, room, bob, True)
-    st, r = sync(pos)
-    assert st == 200, r
-    pos = r["pos"]
-    check(typing(r) == {"user_ids": [bob]}, f"bob types before the restart ({typing(r)})")
+    pos, typing = read(pos, [], "typing update")
+    check(typing == {"user_ids": [bob]}, f"Bob types before the restart ({typing})")
 
-    # ---- an orderly restart: the connection is saved and taken back
+    # An orderly restart saves both snapshots and consumes them on startup.
     hs.stop()
-    saved = os.path.join(hs.work, "data", FILE)
-    check(os.path.exists(saved), "the stopping server saved its connections")
-    if os.path.exists(saved):
-        check(oct(os.stat(saved).st_mode & 0o777) == "0o600", f"readable by the server's user only ({oct(os.stat(saved).st_mode & 0o777)})")
-    presence_saved = os.path.join(hs.work, "data", PRESENCE_FILE)
-    check(os.path.exists(presence_saved), "and its presence")
+    snapshots = [os.path.join(hs.work, "data", name) for name in (FILE, PRESENCE_FILE)]
+    for path in snapshots:
+        check(os.path.exists(path) and os.stat(path).st_mode & 0o777 == 0o600,
+              f"{path} was saved with permissions 0600")
     hs.start()
-    check(not os.path.exists(saved) and not os.path.exists(presence_saved), "the files are gone once they were read")
-    got = status_msg()
-    check(got == (200, "on leave", "online"), f"bob's status message and presence outlast the restart ({got})")
-    lines = hs.log_lines("took back the presence")
-    check(len(lines) == 1 and "users=" in lines[0], f"the server took presence back ({lines})")
-    lines = hs.log_lines("took back the sliding sync connections")
-    check(len(lines) == 1 and "connections=1" in lines[0], f"the server took the connection back ({lines})")
+    check(not any(os.path.exists(path) for path in snapshots), "both snapshots are gone once read")
+    status = request("GET", presence, None, a)
+    check(status.get("status_msg") == "on leave" and status.get("presence") == "online",
+          "Bob's status message and presence outlast the restart")
+    for what, count in (("presence", "users=2"), ("sliding sync connections", "connections=1")):
+        lines = hs.log_lines(f"took back the {what}")
+        check(len(lines) == 1 and count in lines[0].split(), f"restored {what} with {count} ({lines})")
 
-    say(b, 2, "after")
-    st, r = sync(pos)
-    check(st == 200, f"the position from before the restart still works ({st} {r.get('errcode', '')})")
-    if st == 200:
-        got = messages(r)
-        initial = r.get("rooms", {}).get(room, {}).get("initial")
-        check(got == ["after"] and not initial, f"the answer holds what came since, not the room from scratch ({got}, initial {initial})")
-        check(typing(r) == {"user_ids": []}, f"and tells the room nobody types any more ({typing(r)})")
-        pos = r["pos"]
-        st, r = sync(pos)
-        check(st == 200 and typing(r) is None, f"the answer after that says nothing more about typing ({st} {typing(r) if st == 200 else r})")
-        pos = r.get("pos", pos)
+    after = say(bob, b, "after")
+    pos, typing = read(pos, [after], "resumed sync")
+    check(typing == {"user_ids": []}, f"the first update clears typing ({typing})")
+    pos, typing = read(pos, [], "follow-up sync")
+    check(typing is None, f"the next update omits typing ({typing})")
 
-    # ---- a crash: nothing is saved, and the old file is not there to be taken back
+    # A crash leaves no snapshot. Restart the client from scratch after M_UNKNOWN_POS.
     hs.proc.kill()
     hs.proc.wait()
     hs.proc = None
-    check(not os.path.exists(saved), "a killed server saved nothing")
+    check(not any(os.path.exists(path) for path in snapshots), "a killed server saved neither snapshot")
     hs.start()
-    st, r = sync(pos)
-    check(st == 400 and r.get("errcode") == "M_UNKNOWN_POS", f"after a crash the old position is unknown, as before ({st} {r.get('errcode')})")
-    got = status_msg()
-    check(got[1] is None, f"and the status message is gone, as before ({got})")
+    st, reply = sync(pos)
+    check(st == 400 and reply.get("errcode") == "M_UNKNOWN_POS",
+          f"after a crash the old position is unknown ({st} {reply.get('errcode')})")
+    status = request("GET", presence, None, a)
+    check(status.get("presence") == "offline" and status.get("status_msg") is None,
+          "Bob is offline without the old status message")
+
+    pos, _ = read(None, [before, after], "fresh sync after the crash")
+    reconnected = say(bob, b, "reconnected")
+    read(pos, [reconnected], "incremental sync after reconnecting")
 
 
 if __name__ == "__main__":
