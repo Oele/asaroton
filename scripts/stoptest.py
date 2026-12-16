@@ -21,7 +21,9 @@ Needs what scripts/fedlab.py needs. Takes about half a minute.
 
 Usage: scripts/stoptest.py [--keep]
 """
-import json, random, signal, socket, threading, time, urllib.parse, urllib.request
+import json, random, signal, socket, subprocess, threading, time, urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+from http.client import IncompleteRead
 
 from fedlab import check, query, run_lab
 
@@ -79,22 +81,15 @@ def run(hs, peers):
         st, r = hs.req("POST", f"{SLIDING}?timeout=0", sliding, c)
         assert st == 200, r
         pos = r["pos"]
-        stopped_at = [None]
-        waiting = {}
+        stopped_at = None
+        before = len(answered)
 
-        def wait(name, method, path, body):
-            asked = time.time()
-            try:
-                st, _ = hs.req(method, path, body, c)
-            except Exception as e:  # cut off: no answer at all
-                st = type(e).__name__
-            now = time.time()
-            waiting[name] = (st, now - asked, now - stopped_at[0] if stopped_at[0] else -1)
+        def wait(method, path, body):
+            asked = time.monotonic()
+            st, _ = hs.req(method, path, body, c)
+            now = time.monotonic()
+            return st, now - asked, now - stopped_at if stopped_at is not None else -1
 
-        waiters = [
-            threading.Thread(target=wait, args=("sync", "GET", f"/_matrix/client/v3/sync?timeout=25000&since={q(since)}", None)),
-            threading.Thread(target=wait, args=("sliding sync", "POST", f"{SLIDING}?timeout=25000&pos={pos}", sliding)),
-        ]
         going = threading.Event()
         going.set()
 
@@ -110,35 +105,44 @@ def run(hs, peers):
                     with lock:
                         unanswered.add(txn)
                     if not cut_off(hs.client_port, "PUT", send(txn), content(txn), token, rng.uniform(0, 0.004)):
+                        assert stopped_at is not None, f"{txn} could not be sent before shutdown"
                         return
                     continue
                 try:
                     st, r = hs.req("PUT", send(txn), content(txn), token)
-                except Exception:
+                except (OSError, IncompleteRead):
+                    # The server may close a connection as it stops accepting work.
+                    if stopped_at is None:
+                        raise
                     with lock:
                         unanswered.add(txn)
                     return
-                assert st == 200, (st, r)
+                assert st == 200, (txn, st, r)
                 with lock:
                     answered[txn] = r["event_id"]
 
-        writers = [threading.Thread(target=write, args=(rnd * 100 + n,)) for n in range(WRITERS)]
-        for t in waiters + writers:
-            t.start()
-        time.sleep(random.Random(rnd).uniform(0.6, 1.0))
-        proc = hs.proc
-        stopped_at[0] = time.time()
-        proc.send_signal(signal.SIGTERM)
-        try:
-            exits.append(proc.wait(30))
-        except Exception:
-            proc.kill()
-            exits.append("killed after 30 s")
-        took.append(time.time() - stopped_at[0])
-        going.clear()
-        for t in waiters + writers:
-            t.join(40)
-        waits.append(dict(waiting))
+        with ThreadPoolExecutor(WRITERS + 2) as pool:
+            sync = pool.submit(wait, "GET", f"/_matrix/client/v3/sync?timeout=25000&since={q(since)}", None)
+            sliding_sync = pool.submit(wait, "POST", f"{SLIDING}?timeout=25000&pos={pos}", sliding)
+            try:
+                writers = [pool.submit(write, rnd * 100 + n) for n in range(WRITERS)]
+                time.sleep(random.Random(rnd).uniform(0.6, 1.0))
+                proc = hs.proc
+                stopped_at = time.monotonic()
+                proc.send_signal(signal.SIGTERM)
+                try:
+                    exits.append(proc.wait(30))
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                    exits.append("killed after 30 s")
+                took.append(time.monotonic() - stopped_at)
+            finally:
+                going.clear()
+            for writer in writers:
+                writer.result()
+            waits.append({"sync": sync.result(), "sliding sync": sliding_sync.result()})
+        assert len(answered) > before, f"no acknowledged writes in round {rnd}"
         said.append(len(hs.log_lines("stopped: every request was finished")))
         hs.proc = None
         hs.start()
@@ -148,7 +152,7 @@ def run(hs, peers):
     check(max(took) < 2, f"well within its time limit of five seconds (the longest took {max(took):.2f} s)")
     check(said == list(range(1, ROUNDS + 1)), f"and says each time that every request was finished ({said})")
     for name in ("sync", "sliding sync"):
-        got = [w.get(name, ("no answer", 0, 0)) for w in waits]
+        got = [w[name] for w in waits]
         check(all(st == 200 for st, _, _ in got), f"a {name} that waits is answered, not cut off ({[st for st, _, _ in got]})")
         check(all(waited > 0.5 and 0 <= after < 2 for _, waited, after in got),
               f"having waited until the stop, within two seconds of it ({', '.join(f'{waited:.2f}/{after:.3f}' for _, waited, after in got)})")
@@ -180,4 +184,5 @@ def run(hs, peers):
     print(f"   ({before} of them had been stored by the first attempt, {len(again) - before} had not)")
 
 
-run_lab(["peer"], run)
+if __name__ == "__main__":
+    run_lab(["peer"], run)
