@@ -212,6 +212,38 @@ impl MySqlStore {
         Ok(())
     }
 
+    pub async fn delete_pusher_if_unchanged(&self, p: &Pusher) -> Result<bool> {
+        let owner = p.user_id.as_str().as_bytes();
+        // Compare text byte for byte even under a case-insensitive database collation.
+        let result = sqlx::query(
+            "DELETE FROM pushers WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=?
+             AND app_hash=UNHEX(SHA2(?,256)) AND app_id=?
+             AND pushkey_hash=UNHEX(SHA2(?,256)) AND pushkey=?
+             AND kind=? AND CAST(app_display_name AS BINARY)=? AND CAST(device_display_name AS BINARY)=?
+             AND CAST(profile_tag AS BINARY) <=> ? AND CAST(lang AS BINARY)=?
+             AND CAST(data AS BINARY)=? AND access_token <=> ?
+             AND pusher_enabled=? AND CAST(pusher_device_id AS BINARY) <=> ?",
+        )
+        .bind(owner)
+        .bind(owner)
+        .bind(p.app_id.as_bytes())
+        .bind(p.app_id.as_bytes())
+        .bind(p.pushkey.as_bytes())
+        .bind(p.pushkey.as_bytes())
+        .bind(p.kind.as_bytes())
+        .bind(p.app_display_name.as_bytes())
+        .bind(p.device_display_name.as_bytes())
+        .bind(p.profile_tag.as_deref().map(str::as_bytes))
+        .bind(p.lang.as_bytes())
+        .bind(Json(&p.data))
+        .bind(p.access_token.as_deref().map(str::as_bytes))
+        .bind(p.enabled)
+        .bind(p.device_id.as_deref().map(str::as_bytes))
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     pub async fn delete_pushers_except_token(
         &self,
         user: &UserId,

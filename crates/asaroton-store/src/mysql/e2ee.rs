@@ -260,6 +260,10 @@ impl E2eeStore for MySqlStore {
         Self::delete_pusher(self, user_id, app_id, pushkey).await
     }
 
+    async fn delete_pusher_if_unchanged(&self, p: &Pusher) -> Result<bool> {
+        Self::delete_pusher_if_unchanged(self, p).await
+    }
+
     async fn users_with_pushers(&self) -> Result<Vec<OwnedUserId>> {
         Self::users_with_pushers(self).await
     }

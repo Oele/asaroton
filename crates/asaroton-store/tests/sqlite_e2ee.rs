@@ -329,6 +329,14 @@ async fn sync_reads_the_committed_key_changes_inbox_and_account_data_position() 
     Ok(())
 }
 
+include!("fixtures/pusher_rejection.rs");
+
+#[tokio::test]
+async fn gateway_rejection_only_removes_the_unchanged_pusher() -> Result<()> {
+    let (_dir, _url, db) = database().await;
+    check_pusher_rejection(&db).await
+}
+
 #[tokio::test]
 async fn pusher_changes_preserve_other_users_and_respect_the_issuing_token() -> Result<()> {
     let (_dir, url, db) = database().await;

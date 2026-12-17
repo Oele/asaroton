@@ -423,6 +423,30 @@ impl E2eeStore for SqliteStore {
         Ok(())
     }
 
+    async fn delete_pusher_if_unchanged(&self, p: &Pusher) -> Result<bool> {
+        let result = sqlx::query(
+            "DELETE FROM pushers WHERE user_id = ?1 AND app_id = ?2 AND pushkey = ?3
+             AND kind = ?4 AND app_display_name = ?5 AND device_display_name = ?6
+             AND profile_tag IS ?7 AND lang = ?8 AND data = ?9
+             AND access_token IS ?10 AND pusher_enabled = ?11 AND pusher_device_id IS ?12",
+        )
+        .bind(p.user_id.as_str())
+        .bind(&p.app_id)
+        .bind(&p.pushkey)
+        .bind(&p.kind)
+        .bind(&p.app_display_name)
+        .bind(&p.device_display_name)
+        .bind(&p.profile_tag)
+        .bind(&p.lang)
+        .bind(Json(&p.data))
+        .bind(&p.access_token)
+        .bind(p.enabled)
+        .bind(&p.device_id)
+        .execute(&self.writer)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     async fn users_with_pushers(&self) -> Result<Vec<OwnedUserId>> {
         let ids: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT user_id FROM pushers WHERE kind = 'http' AND pusher_enabled",

@@ -328,6 +328,7 @@ rebind its TCP port. Programs outside the lab can still claim the TCP port indep
 | `scripts/closedservertest.py` | A server with federation disabled still calls push gateways and feeds application services |
 | `scripts/privatefederationtest.py` | Two servers and two signed peers check private federation, mixed rooms, removing a partner, the optional client endpoint and standalone operation |
 | `scripts/pushlagtest.py` | One gateway returns 503 and holds the retry open. Check that the other receives all six messages in order within two seconds of each send. Release the retry and verify delivery order and device keys at both gateways. |
+| `scripts/rejectpushtest.py` | Move a pusher to another gateway while a request is in flight. A rejection from the old gateway must spare the new registration. A rejection from the current gateway must remove it. |
 | `scripts/redactpushtest.py` | Pause the push worker in a disposable PostgreSQL lab, then redact a message before the worker reads it. Check that the gateway receives only the surrounding messages and that both badges agree with sync. |
 | `scripts/publicroomstest.py` | The room directory: `server=` fetches another server's over federation (signed-in users only), a search looks at every room before paging and stays fast with thousands of public rooms, federation GET lists and POST searches |
 | `scripts/presencetest.py` | A sync with `set_presence=offline` is no activity: a user who keeps their presence to themselves does not show as "last active just now"; an ordinary sync brings them back online |

@@ -3,7 +3,10 @@ use serde_json::{Value, json};
 use sqlx::{Connection, MySqlConnection};
 
 use super::MySqlStore;
+use crate as asaroton_store;
 use crate::{DehydratedDeviceUpload, E2eeStore, NewUser, OneTimeKeyRow, Pusher};
+
+include!("../../../tests/fixtures/pusher_rejection.rs");
 
 fn destination(user: &UserId, key: &str, token: Option<&str>) -> Pusher {
     Pusher {
@@ -377,6 +380,7 @@ async fn sync_inbox_and_device_settings_survive_reopen() {
         Err(std::env::VarError::NotPresent) => {
             assert_eq!((db.as_str(), tables), ("asaroton_device_settings_test", 0));
             let writer = MySqlStore::connect(&url, 2).await.unwrap();
+            check_pusher_rejection(&writer).await.unwrap();
             write(&writer).await;
             check_replacement(&writer).await;
             writer.close().await;

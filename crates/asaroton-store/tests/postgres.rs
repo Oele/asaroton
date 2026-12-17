@@ -2723,6 +2723,15 @@ async fn concurrent_filter_creations_preserve_each_filter(pool: PgPool) {
     assert_eq!(store.get_filter(alice, 150).await.unwrap(), Some(json!({})));
 }
 
+include!("fixtures/pusher_rejection.rs");
+
+#[sqlx::test(migrations = "./migrations")]
+async fn gateway_rejection_only_removes_the_unchanged_pusher(pool: PgPool) {
+    check_pusher_rejection(&PostgresStore::from_pool(pool))
+        .await
+        .unwrap();
+}
+
 include!("fixtures/signing_keys.rs");
 
 #[sqlx::test(migrations = "./migrations")]

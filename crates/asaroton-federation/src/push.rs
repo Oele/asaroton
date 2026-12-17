@@ -627,7 +627,7 @@ async fn build_notification(
     Ok(n)
 }
 
-/// POST the notification to one pusher's gateway; a rejected pushkey removes the pusher.
+/// POST the notification to one pusher's gateway. Its reply applies to that registration.
 async fn deliver(services: &Services, outbound: &Outbound, pusher: &Pusher, notification: &Value) {
     let Some(url) = pusher.data.get("url").and_then(Value::as_str) else {
         return;
@@ -682,11 +682,21 @@ async fn deliver(services: &Services, outbound: &Outbound, pusher: &Pusher, noti
                     .and_then(|r| serde_json::from_value(r).ok())
                     .unwrap_or_default();
                 if rejected.contains(&pusher.pushkey) {
-                    tracing::info!(user = %pusher.user_id, app = %pusher.app_id, "push gateway rejected pushkey; removing pusher");
-                    let _ = services
-                        .store
-                        .delete_pusher(&pusher.user_id, &pusher.app_id, &pusher.pushkey)
-                        .await;
+                    // A client can move the same pushkey to another gateway during this POST.
+                    match services.store.delete_pusher_if_unchanged(pusher).await {
+                        Ok(true) => {
+                            services
+                                .pushers_generation
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            tracing::info!(user = %pusher.user_id, app = %pusher.app_id, "removed rejected pusher");
+                        }
+                        Ok(false) => {
+                            tracing::debug!(user = %pusher.user_id, app = %pusher.app_id, "ignored stale push gateway rejection");
+                        }
+                        Err(error) => {
+                            tracing::warn!(user = %pusher.user_id, app = %pusher.app_id, %error, "could not remove rejected pusher");
+                        }
+                    }
                 }
                 return;
             }
