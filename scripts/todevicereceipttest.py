@@ -52,8 +52,8 @@ def run(sender, receiver):
     def transactions():
         return set(sql(receiver, "SELECT transaction_id FROM federation_received_transactions"))
 
-    # Fail every attempt until shutdown. The worker keeps resending the first
-    # batch, so a slow machine cannot accidentally acknowledge it before restart.
+    # Fail every receipt write until shutdown so even a slow run leaves the
+    # first batch in the queue for the restarted sender.
     sql(sender, f"""
         CREATE SEQUENCE lab_receipt;
         CREATE FUNCTION lab_fail_receipt() RETURNS trigger LANGUAGE plpgsql AS $$

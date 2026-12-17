@@ -857,6 +857,7 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
 
         match verdict {
             Verdict::Delivered => {
+                let accepted_at = now_ts();
                 let rejected = reply
                     .as_ref()
                     .map(|r| rejected_pdus(&r.body))
@@ -865,19 +866,19 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                     tracing::warn!(%destination, %event_id, %reason, "remote rejected PDU");
                 }
                 let rooms = acknowledged_rooms(&batch.positions, &rejected);
-                if let Err(error) = store
-                    .acknowledge_transaction(&destination, &batch.ids, &rooms, now_ts())
+                // The destination has accepted the transaction. Retry only the
+                // local receipt, with the original time and room checkpoints.
+                while let Err(error) = store
+                    .acknowledge_transaction(&destination, &batch.ids, &rooms, accepted_at)
                     .await
                 {
                     tracing::error!(%destination, %txn_id, %error, "saving transaction receipt");
-                    pending = Some(batch);
                     tokio::time::sleep(STORE_RETRY).await;
-                    continue;
                 }
                 tracing::debug!(%destination, pdu_count, edu_count, edu_types = %batch.edu_types.join(","), %txn_id, "transaction sent");
                 if let Some(since) = state.failure_ts {
                     let down_for = Duration::from_millis(
-                        u64::try_from(now_ts().saturating_sub(since)).unwrap_or_default(),
+                        u64::try_from(accepted_at.saturating_sub(since)).unwrap_or_default(),
                     );
                     tracing::info!(%destination, down_for = ?Duration::from_secs(down_for.as_secs()), "the destination answers again");
                 }

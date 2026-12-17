@@ -412,7 +412,7 @@ rebind its TCP port. Programs outside the lab can still claim the TCP port indep
 | `scripts/responselimittest.py` | An answer from another server is read only up to its limit (64 MiB for a profile query): announced larger, it is refused; streamed without a length, it is cut off; a small one still comes through |
 | `scripts/remoteerrortest.py` | An error answer from another server costs little however large: a 24 MiB one is read only to 64 KiB (it took 922 MB of memory), no log line over 4 KiB, ordinary remote errors still reach the client as they were. |
 | `scripts/fedsendertest.py` | The federation sender: order, retries, what a failing destination costs the others |
-| `scripts/fedretrytest.py` | Federation queue recovery after a failed startup scan, retry state read or write, or deletion of refused or vanished items |
+| `scripts/fedretrytest.py` | Federation queue recovery after a failed startup scan, retry state read or write, receipt write, or deletion of refused or vanished items |
 | `scripts/fedcontacttest.py` | Contact from a destination ends the backoff towards it, except a delay it asked for |
 | `scripts/fedrechecktest.py` | Events that could not be checked when they came are checked again later |
 | `scripts/fedrelaytest.py` | Events relayed by a third server. Two servers using the same transaction ID get their own original replies after the receiver restarts, without rewriting either stored reply. |

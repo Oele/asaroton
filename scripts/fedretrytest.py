@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Local database failures must not shorten a retry delay, strand a message
-or resend a refused transaction.
+or resend a transaction after a definite answer.
 
 Simulate read and write failures in the disposable PostgreSQL database owned
 by run_lab. The sender must drain the queue on its own after recovery.
@@ -22,12 +22,16 @@ def fail_first_delete(peer):
         DROP TRIGGER IF EXISTS lab_delete ON federation_outbox;
         DROP FUNCTION IF EXISTS lab_fail_delete();
         DROP SEQUENCE IF EXISTS lab_delete;
+        DROP TABLE IF EXISTS lab_receipts;
         CREATE SEQUENCE lab_delete;
+        CREATE TABLE lab_receipts (id bigint, delivered bigint);
         CREATE FUNCTION lab_fail_delete() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
             IF nextval('lab_delete') = 1 THEN
                 RAISE EXCEPTION 'lab outbox deletion failed';
             END IF;
+            INSERT INTO lab_receipts SELECT OLD.id, last_successful_ts
+                FROM federation_destinations WHERE destination = OLD.destination;
             RETURN OLD;
         END;
         $$;
@@ -93,25 +97,35 @@ def failed_write(hs, token, peer):
     same_transaction(requests, "write")
 
 
-def failed_discard_delete(hs, token, peer):
-    peer.script.append((400, {"errcode": "M_BAD_JSON", "error": "mock"}))
+def failed_batch_delete(hs, token, peer, *, accepted):
+    marker = "accepted" if accepted else "rejected"
+    if not accepted:
+        peer.script.append((400, {"errcode": "M_BAD_JSON", "error": "mock"}))
     fail_first_delete(peer)
-    hs.to_device(token, peer, "rejected")
+    hs.to_device(token, peer, marker)
     check(wait_for(lambda: query("SELECT is_called FROM lab_delete") == [["t"]], 5),
-          "discard: the first attempt to delete the refused transaction failed")
+          f"{peer.label}: the first attempt to delete the {marker} transaction failed")
+    seen = int(time.time() * 1000)
     first = queued(peer)
     hs.to_device(token, peer, "later")
     rows = queued(peer)
     check(len(first) == 1 and len(rows) == 2 and first[0] in rows and peer.count() == 1,
-          "discard: the later message joins the queue before the local retry")
+          f"{peer.label}: the later message joins the queue before the local retry")
 
-    check(wait_for(lambda: not queued(peer), 15, 0.25), "discard: the queue drains without another enqueue")
+    check(wait_for(lambda: not queued(peer), 15, 0.25), f"{peer.label}: the queue drains without another enqueue")
     requests = peer.requests()
     got = [markers(r) for r in requests]
-    check(got == [["rejected"], ["later"]] and requests[0]["txn"] != requests[1]["txn"],
-          f"discard: only the later message goes out in a new transaction after the refusal ({got})")
-    check(any(f"destination={peer.name}" in line for line in hs.log_lines("deleting federation outbox items")),
-          "discard: the sender reports the local deletion error")
+    check(got == [[marker], ["later"]] and requests[0]["txn"] != requests[1]["txn"],
+          f"{peer.label}: only the later message goes out in a new transaction ({got})")
+    operation = "saving transaction receipt" if accepted else "deleting federation outbox items"
+    check(any(f"destination={peer.name}" in line for line in hs.log_lines(operation)),
+          f"{peer.label}: the sender reports the local error")
+    if accepted and requests and first:
+        # The second receipt overwrites the first one in federation_destinations.
+        # Inspect the timestamp recorded at deletion of the original row.
+        start = int(requests[0]["t"] * 1000)
+        check(query(f"SELECT id FROM lab_receipts WHERE delivered BETWEEN {start} AND {seen}") == first,
+              "receipt: the first receipt keeps its original delivery time")
 
 
 def failed_empty_delete(hs, peer):
@@ -170,10 +184,11 @@ def run(hs, peers):
     _, token = hs.register("alice")
     failed_read(hs, token, peers["read"])
     failed_write(hs, token, peers["write"])
-    failed_discard_delete(hs, token, peers["discard"])
+    failed_batch_delete(hs, token, peers["discard"], accepted=False)
+    failed_batch_delete(hs, token, peers["receipt"], accepted=True)
     failed_empty_delete(hs, peers["empty"])
     failed_startup_scan(hs, token, peers["startup"])
 
 
 if __name__ == "__main__":
-    run_lab(["read", "write", "discard", "empty", "startup"], run)
+    run_lab(["read", "write", "discard", "receipt", "empty", "startup"], run)
