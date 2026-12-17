@@ -401,15 +401,13 @@ fn transaction_id(rows: &[(i64, Ts)]) -> OwnedTransactionId {
 }
 
 /// Read the next transaction's worth of a destination's queue: at most `cap` items, events
-/// before EDUs.
-async fn next_items(
-    fed: &Federation,
+/// before EDUs. Only an empty queue puts the worker to sleep until the next enqueue.
+async fn next_batch(
+    store: &dyn asaroton_store::Store,
     destination: &ServerName,
     cap: usize,
-) -> asaroton_store::Result<Vec<OutboxItem>> {
-    let mut items = fed
-        .services
-        .store
+) -> asaroton_store::Result<Option<Batch>> {
+    let mut items = store
         .outbox_for(
             destination,
             MAX_PDUS.min(cap),
@@ -418,11 +416,19 @@ async fn next_items(
         )
         .await?;
     items.truncate(cap);
-    Ok(items)
+    if items.is_empty() {
+        return Ok(None);
+    }
+    build_batch(store, items).await.map(Some)
 }
 
 /// Turn queued items into a transaction.
-async fn build_batch(fed: &Federation, items: Vec<OutboxItem>) -> Batch {
+async fn build_batch(
+    store: &dyn asaroton_store::EventStore,
+    items: Vec<OutboxItem>,
+) -> asaroton_store::Result<Batch> {
+    use asaroton_store::Error;
+
     let mut pdus = Vec::new();
     let mut positions = Vec::new();
     let mut edus = Vec::new();
@@ -433,7 +439,7 @@ async fn build_batch(fed: &Federation, items: Vec<OutboxItem>) -> Batch {
         match item.kind {
             OutboxKind::Pdu(event_id) => {
                 urgent = true;
-                match fed.services.store.get_event(&event_id).await {
+                match store.get_event(&event_id).await {
                     Ok(Some(ev)) => {
                         let json =
                             asaroton_core::canonical::to_json_value(ev.pdu.to_federation_json());
@@ -447,7 +453,13 @@ async fn build_batch(fed: &Federation, items: Vec<OutboxItem>) -> Batch {
                         }
                     }
                     Ok(None) => tracing::warn!(%event_id, "queued event vanished"),
-                    Err(e) => tracing::error!(error = %e, "loading queued event"),
+                    // A broken event must not hold up the whole destination. A failed
+                    // query, though, tells us nothing about the event. Retry the whole
+                    // read before assigning a transaction ID or settling any row.
+                    Err(e @ (Error::Corrupt(_) | Error::Core(_) | Error::Json(_))) => {
+                        tracing::error!(%event_id, error = %e, "decoding queued event");
+                    }
+                    Err(e) => return Err(e),
                 }
             }
             OutboxKind::Edu(json) => {
@@ -462,7 +474,7 @@ async fn build_batch(fed: &Federation, items: Vec<OutboxItem>) -> Batch {
         }
         rows.push((item.id, item.created_ts));
     }
-    Batch {
+    Ok(Batch {
         txn_id: transaction_id(&rows),
         origin_server_ts: MilliSecondsSinceUnixEpoch::now(),
         ids: rows.into_iter().map(|(id, _)| id).collect(),
@@ -472,7 +484,7 @@ async fn build_batch(fed: &Federation, items: Vec<OutboxItem>) -> Batch {
         edu_types,
         urgent,
         built: Instant::now(),
-    }
+    })
 }
 
 /// What to do with a batch once the destination has answered.
@@ -750,22 +762,21 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
         {
             Some(batch) => batch,
             None => {
-                let items = match next_items(&fed, &destination, cap).await {
-                    Ok(items) => items,
+                let batch = match next_batch(store.as_ref(), &destination, cap).await {
+                    Ok(Some(batch)) => batch,
+                    Ok(None) => {
+                        pace.idle();
+                        wake.any.notified().await;
+                        continue;
+                    }
                     Err(e) => {
                         tracing::error!(error = %e, %destination, "outbox read failed");
                         tokio::time::sleep(Duration::from_secs(5)).await;
                         continue;
                     }
                 };
-                if items.is_empty() {
-                    pace.idle();
-                    wake.any.notified().await;
-                    continue;
-                }
-                let batch = build_batch(&fed, items).await;
                 if batch.is_empty() {
-                    // Nothing sendable in these rows (their events are gone).
+                    // All selected events are gone or malformed.
                     let _ = store.delete_outbox_items(&batch.ids).await;
                     continue;
                 }
@@ -911,6 +922,42 @@ pub fn servers_except_self(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+    async fn a_failed_event_read_is_not_a_vanished_event(pool: sqlx::PgPool) {
+        let store = asaroton_store::PostgresStore::from_pool(pool);
+        let row = |id, kind| OutboxItem {
+            id,
+            destination: ruma::owned_server_name!("peer.example"),
+            kind,
+            created_ts: 1,
+        };
+        let pdu = row(1, OutboxKind::Pdu(ruma::owned_event_id!("$queued")));
+        let edu = row(
+            2,
+            OutboxKind::Edu(serde_json::json!({"edu_type": "m.typing", "content": {}})),
+        );
+        let single = vec![pdu.clone()];
+        let mixed = vec![pdu, edu];
+
+        // A successful lookup found no event. Its row can be cleaned up.
+        let empty = build_batch(&store, single.clone()).await.unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(empty.ids, [1]);
+        let partial = build_batch(&store, mixed.clone()).await.unwrap();
+        assert_eq!(partial.edus.len(), 1);
+        assert_eq!(partial.ids, [1, 2]);
+
+        // If the pool closes after selecting the rows, neither deleting an
+        // empty batch nor sending just the EDU is safe.
+        store.pool().close().await;
+        for items in [single, mixed] {
+            assert!(matches!(
+                build_batch(&store, items).await,
+                Err(asaroton_store::Error::Database(sqlx::Error::PoolClosed))
+            ));
+        }
+    }
 
     fn reply(status: u16, retry_after: Option<u64>, body: &str) -> TransactionReply {
         TransactionReply {
