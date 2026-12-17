@@ -2915,6 +2915,135 @@ async fn queued_presence_and_typing_edus_are_replaced(pool: PgPool) {
     );
 }
 
+#[sqlx::test(migrations = "./migrations")]
+async fn queued_typing_replacement_is_atomic_and_survives_old_acks(pool: PgPool) {
+    use asaroton_store::{FederationStore, OutboxKind};
+
+    let store = PostgresStore::from_pool(pool.clone());
+    let dest = [
+        server_name!("one.test").to_owned(),
+        server_name!("two.test").to_owned(),
+    ];
+    let typing = |active: bool| {
+        json!({"edu_type": "m.typing", "content": {
+            "room_id": "!r:local.test", "user_id": "@a:local.test", "typing": active
+        }})
+    };
+    store.enqueue_edu(&dest, &typing(true)).await.unwrap();
+    let mut previous = Vec::new();
+    for server in &dest {
+        let rows = store.outbox_for(server, 0, 10, &[]).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        previous.push(rows);
+    }
+
+    // NOT VALID leaves the queued rows intact but rejects a new row for two.test.
+    sqlx::query(
+        "ALTER TABLE federation_outbox ADD CONSTRAINT fail_second
+         CHECK (destination <> 'two.test') NOT VALID",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let stopped = typing(false);
+    assert!(store.enqueue_edu(&dest, &stopped).await.is_err());
+    for (server, expected) in dest.iter().zip(&previous) {
+        assert_eq!(
+            &store.outbox_for(server, 0, 10, &[]).await.unwrap(),
+            expected
+        );
+    }
+
+    sqlx::query("ALTER TABLE federation_outbox DROP CONSTRAINT fail_second")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let repeated = [dest[0].clone(), dest[1].clone(), dest[0].clone()];
+    store.enqueue_edu(&repeated, &stopped).await.unwrap();
+    let old_ids = previous.iter().map(|rows| rows[0].id).collect::<Vec<_>>();
+    store.delete_outbox_items(&old_ids).await.unwrap();
+    for server in &dest {
+        let rows = store.outbox_for(server, 0, 10, &[]).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!old_ids.contains(&rows[0].id));
+        assert_eq!(rows[0].kind, OutboxKind::Edu(stopped.clone()));
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn queued_presence_batches_and_single_updates_do_not_replace_each_other(pool: PgPool) {
+    use asaroton_store::{FederationStore, OutboxKind};
+
+    let store = PostgresStore::from_pool(pool);
+    let dest = [
+        server_name!("one.test").to_owned(),
+        server_name!("two.test").to_owned(),
+    ];
+    let update = |user: &str, state: &str| json!({"user_id": user, "presence": state});
+    let presence =
+        |push: Vec<serde_json::Value>| json!({"edu_type": "m.presence", "content": {"push": push}});
+    let old = presence(vec![update("@a:local.test", "online")]);
+    let batch = presence(vec![
+        update("@a:local.test", "unavailable"),
+        update("@b:local.test", "online"),
+    ]);
+    let new = presence(vec![update("@a:local.test", "offline")]);
+    store.enqueue_edu(&dest, &old).await.unwrap();
+    store.enqueue_edu(&dest, &batch).await.unwrap();
+    store.enqueue_edu(&dest[..1], &new).await.unwrap();
+
+    for (server, expected) in dest.iter().zip([[&batch, &new], [&old, &batch]]) {
+        let rows = store.outbox_for(server, 0, 10, &[]).await.unwrap();
+        let queued: Vec<_> = rows.into_iter().map(|row| row.kind).collect();
+        assert_eq!(queued, expected.map(|edu| OutboxKind::Edu(edu.clone())));
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn queued_presence_replacements_serialize_across_destinations(pool: PgPool) {
+    use asaroton_store::{FederationStore, OutboxKind};
+
+    let store = PostgresStore::from_pool(pool.clone());
+    let dest = [
+        server_name!("one.test").to_owned(),
+        server_name!("two.test").to_owned(),
+    ];
+    let reversed = [dest[1].clone(), dest[0].clone()];
+    let presence = |state: &str| {
+        json!({"edu_type": "m.presence", "content": {
+            "push": [{"user_id": "@a:local.test", "presence": state}]
+        }})
+    };
+    store.enqueue_edu(&dest, &presence("online")).await.unwrap();
+
+    // Both calls must start before either can finish deleting the previous rows.
+    // Two DELETEs using the same snapshot would miss each other's inserts.
+    let mut gate = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM federation_outbox FOR UPDATE")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let away = presence("unavailable");
+    let offline = presence("offline");
+    let mut first = store.enqueue_edu(&dest, &away);
+    tokio::select! {
+        r = &mut first => panic!("first replacement finished before release: {r:?}"),
+        () = until(&pool, LOCK_WAITERS, 1) => {}
+    }
+    let mut second = store.enqueue_edu(&reversed, &offline);
+    tokio::select! {
+        r = &mut second => panic!("second replacement finished before release: {r:?}"),
+        () = until(&pool, LOCK_WAITERS, 2) => {}
+    }
+    gate.rollback().await.unwrap();
+    tokio::try_join!(first, second).unwrap();
+    for server in &dest {
+        let rows = store.outbox_for(server, 0, 10, &[]).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, OutboxKind::Edu(offline.clone()));
+    }
+}
+
 /// The service expands a wildcard before delivery. A device can disappear between the two.
 #[sqlx::test(migrations = "./migrations")]
 async fn to_device_delivery_skips_a_removed_target_and_keeps_its_sibling(pool: PgPool) {

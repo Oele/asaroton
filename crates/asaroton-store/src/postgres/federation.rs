@@ -38,54 +38,64 @@ impl FederationStore for PostgresStore {
         if destinations.is_empty() {
             return Ok(());
         }
-        // Presence and typing describe a current state: a newer update about the same user (for
-        // typing: the same user in the same room) makes a queued older one worthless, so replace
-        // it instead of queueing behind it. Without this a user whose presence changed quickly
-        // could pile up an unbounded number of updates per destination. Only the same user's
-        // update is replaced: one user's "stopped typing" must survive another user in the room
-        // starting to type.
-        let edu_type = edu.get("edu_type").and_then(|t| t.as_str());
-        let text = |path: &str| edu.pointer(path).and_then(|v| v.as_str());
-        let same_subject: Option<Vec<(&str, &str)>> = match edu_type {
-            Some("m.presence") => {
-                text("/content/push/0/user_id").map(|user| vec![("/content/push/0/user_id", user)])
-            }
-            Some("m.typing") => text("/content/room_id")
-                .zip(text("/content/user_id"))
-                .map(|(room, user)| vec![("/content/room_id", room), ("/content/user_id", user)]),
-            _ => None,
-        };
-        if let (Some(edu_type), Some(subject)) = (edu_type, same_subject) {
-            let (paths, values): (Vec<Vec<String>>, Vec<&str>) = subject
-                .into_iter()
-                .map(|(path, value)| (json_path(path), value))
-                .unzip();
-            let second = paths.len() > 1;
-            sqlx::query(
-                "DELETE FROM federation_outbox
-                 WHERE destination = ANY($1) AND kind = 'edu'
-                   AND edu_json->>'edu_type' = $2 AND edu_json #>> $3 = $4
-                   AND (NOT $5 OR edu_json #>> $6 = $7)",
-            )
-            .bind(strings(destinations))
-            .bind(edu_type)
-            .bind(&paths[0])
-            .bind(values[0])
-            .bind(second)
-            .bind(paths.get(1).cloned().unwrap_or_default())
-            .bind(values.get(1).copied().unwrap_or_default())
-            .execute(&self.pool)
-            .await?;
+        let subject = replacement_subject(edu);
+        let mut destinations = strings(destinations);
+        if subject.is_some() {
+            destinations.sort_unstable();
+            destinations.dedup();
         }
-        sqlx::query(
+        let insert = sqlx::query(
             "INSERT INTO federation_outbox (destination, kind, edu_json, created_ts)
              SELECT d, 'edu', $2, $3 FROM UNNEST($1::text[]) AS d",
         )
-        .bind(strings(destinations))
+        .bind(&destinations)
         .bind(edu)
-        .bind(now_ts())
-        .execute(&self.pool)
+        .bind(now_ts());
+        let Some((user, room)) = subject else {
+            insert.execute(&self.pool).await?;
+            return Ok(());
+        };
+
+        // Serialize overlapping fan-outs even if there is no previous row to lock.
+        // Take one lock per subject, independent of destination order. A separate
+        // DELETE gets a fresh snapshot after a concurrent replacement commits.
+        let mut tx = self.begin().await?;
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtextextended(
+                 'outbox_status:' || jsonb_build_array($1::text, $2::text)::text, 0))",
+        )
+        .bind(user)
+        .bind(room)
+        .execute(&mut *tx)
         .await?;
+        let delete = if let Some(room) = room {
+            sqlx::query(
+                "DELETE FROM federation_outbox
+                 WHERE destination = ANY($1) AND kind = 'edu'
+                   AND edu_json->>'edu_type' = 'm.typing'
+                   AND edu_json #> '{content,user_id}' = to_jsonb($2::text)
+                   AND edu_json #> '{content,room_id}' = to_jsonb($3::text)",
+            )
+            .bind(&destinations)
+            .bind(user)
+            .bind(room)
+        } else {
+            sqlx::query(
+                "DELETE FROM federation_outbox
+                 WHERE destination = ANY($1) AND kind = 'edu'
+                   AND edu_json->>'edu_type' = 'm.presence'
+                   AND edu_json #> '{content,push,0,user_id}' = to_jsonb($2::text)
+                   AND CASE WHEN jsonb_typeof(edu_json #> '{content,push}') = 'array'
+                            THEN jsonb_array_length(edu_json #> '{content,push}') = 1
+                            ELSE false END",
+            )
+            .bind(&destinations)
+            .bind(user)
+        };
+        delete.execute(&mut *tx).await?;
+        // A fresh ID keeps an ACK for the previous update from consuming this one.
+        insert.execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -344,13 +354,23 @@ impl FederationStore for PostgresStore {
     }
 }
 
-/// A JSON pointer (`/content/push/0/user_id`) as the `text[]` path PostgreSQL's `#>>` takes.
-fn json_path(pointer: &str) -> Vec<String> {
-    pointer
-        .split('/')
-        .filter(|p| !p.is_empty())
-        .map(str::to_owned)
-        .collect()
+/// Presence replaces only single-user presence. Typing also requires the same room.
+/// A batch can include other users whose queued updates must survive.
+fn replacement_subject(edu: &serde_json::Value) -> Option<(&str, Option<&str>)> {
+    let content = edu.get("content")?;
+    match edu.get("edu_type")?.as_str()? {
+        "m.typing" => Some((
+            content.get("user_id")?.as_str()?,
+            Some(content.get("room_id")?.as_str()?),
+        )),
+        "m.presence" => {
+            let [update] = content.get("push")?.as_array()?.as_slice() else {
+                return None;
+            };
+            Some((update.get("user_id")?.as_str()?, None))
+        }
+        _ => None,
+    }
 }
 
 /// Whether any string or object key in the JSON holds a NUL character, which jsonb rejects.
