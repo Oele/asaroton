@@ -16,6 +16,8 @@ up to an hour. Against mock destination servers:
   * "restart" fails three times and refuses the fourth try (the message is dropped, the
     backoff stays); after a restart of the homeserver it contacts us before anything new is
     queued: the next message goes out at once.
+  * "header" and "body" ask for a 10 s delay via Retry-After or retry_after_ms. After the
+    same restart, contact must not bring either queued transaction forward.
 
 Needs what scripts/fedlab.py needs. Takes about a minute.
 
@@ -24,7 +26,7 @@ Usage: scripts/fedcontacttest.py [--keep]     (--keep leaves the work directory 
 import time, urllib.parse
 
 from fedlab import check, query, run_lab, wait_for
-from fedsendertest import markers, same_transaction
+from fedsendertest import markers, same_transaction, wait_for_delivery
 
 FAIL = (500, {"errcode": "M_UNKNOWN", "error": "mock: down"})
 
@@ -65,7 +67,7 @@ def contact(hs, peer, user_id, deadline):
 
 
 def main():
-    run_lab(["back", "quiet", "asked", "oneway", "restart"], run)
+    run_lab(["back", "quiet", "asked", "oneway", "restart", "header", "body"], run)
 
 
 def run(hs, peers):
@@ -135,28 +137,43 @@ def run(hs, peers):
     refused = peer.requests()
     same_transaction(refused, "restart")
     check(markers(refused[0]) == ["restart-1"], "restart: the first message was refused")
+
+    # Leave two pending transactions with explicit delays at the same restart.
+    p["header"].script.append((429, limit, {"Retry-After": "10"}))
+    p["body"].script.append((503, {"errcode": "M_UNKNOWN", "error": "busy", "retry_after_ms": 10000}))
+    delayed = [p["header"], p["body"]]
+    for dest in delayed:
+        hs.to_device(token, dest, dest.label)
+    deadlines = {dest: saved_backoff(dest, 1, 10, timeout=5) for dest in delayed}
     hs.stop()
     hs.start()
+    for dest, until in deadlines.items():
+        check(saved_backoff(dest, 1, 10, timeout=5) == until, f"{dest.label}: the original deadline survives")
+        contact(hs, dest, alice, until)
+
     check(saved_backoff(peer, 4, 16, queued=0, timeout=5) == deadline, "restart: the original deadline survives")
     contact(hs, peer, alice, deadline)
     started = time.time()
     hs.to_device(token, peer, "restart-2")
     check(deadline - started > 4, f"restart: sent during the original backoff ({deadline - started:.1f} s left)")
 
-    def delivered():
-        return peer.count() >= 5 and query(f"""
-            SELECT last_successful_ts FROM federation_destinations
-            WHERE destination = '{peer.name}' AND last_successful_ts IS NOT NULL AND retry_interval_ms = 0
-            AND NOT EXISTS (SELECT 1 FROM federation_outbox WHERE destination = '{peer.name}')""")
-
-    check(bool(wait_for(delivered, 25, 0.2)), "restart: the queue drains and the backoff clears")
-    r = peer.requests()
+    r = wait_for_delivery(peer, 5)
     check(len(r) == 5, f"restart: one more request ({len(r)} requests total)")
     if len(r) >= 5:
         check(markers(r[4]) == ["restart-2"] and r[4]["txn"] != refused[0]["txn"],
               "restart: only the new message arrives in a fresh transaction")
         gap = r[4]["t"] - started
         check(0 <= gap < 3, f"restart: the new message goes out at once ({gap:.1f} s)")
+
+    for dest, until in deadlines.items():
+        r = wait_for_delivery(dest, 2)
+        check(len(r) == 2, f"{dest.label}: one retry after restart ({len(r)} requests total)")
+        if len(r) >= 2:
+            gap = r[1]["t"] - r[0]["t"]
+            check(r[1]["t"] >= until, f"{dest.label}: contact respects the requested 10 s delay ({gap:.1f} s)")
+            # A restart rebuilds the request with a new origin_server_ts.
+            check(r[1]["txn"] == r[0]["txn"] and markers(r[0]) == markers(r[1]) == [dest.label],
+                  f"{dest.label}: the retry keeps the original transaction ID and message")
 
 
 if __name__ == "__main__":

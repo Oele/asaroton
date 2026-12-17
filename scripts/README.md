@@ -411,9 +411,9 @@ rebind its TCP port. Programs outside the lab can still claim the TCP port indep
 | `scripts/outliervisibilitytest.py` | `/event` of an event whose state is not known (an outlier) goes out redacted where history visibility may forbid it, as other events do; the create event and the asking server's own memberships come whole |
 | `scripts/responselimittest.py` | An answer from another server is read only up to its limit (64 MiB for a profile query): announced larger, it is refused; streamed without a length, it is cut off; a small one still comes through |
 | `scripts/remoteerrortest.py` | An error answer from another server costs little however large: a 24 MiB one is read only to 64 KiB (it took 922 MB of memory), no log line over 4 KiB, ordinary remote errors still reach the client as they were. |
-| `scripts/fedsendertest.py` | The federation sender: order, retries, what a failing destination costs the others |
+| `scripts/fedsendertest.py` | Checks federation queue order, overlapping messages, transaction identity across a restart, and progress at other destinations while one fails. |
 | `scripts/fedretrytest.py` | Federation queue recovery after a failed startup scan, retry state read or write, receipt write, or deletion of refused or vanished items. Checks per-room progress when a peer accepts only part of a transaction and the first local receipt write fails. |
-| `scripts/fedcontacttest.py` | Checks when contact from a destination shortens a saved retry delay, when Retry-After or a recent contact prevents it, and which message arrives after a refusal and restart. |
+| `scripts/fedcontacttest.py` | Checks when contact from a destination shortens a saved retry delay, how `Retry-After` and `retry_after_ms` hold across a restart, and which message arrives after a refusal and restart. |
 | `scripts/fedrechecktest.py` | Events that could not be checked when they came are checked again later |
 | `scripts/fedrelaytest.py` | Events relayed by a third server. Two servers using the same transaction ID get their own original replies after the receiver restarts, without rewriting either stored reply. |
 | `scripts/keyrotationtest.py` | A server that changes its signing key |

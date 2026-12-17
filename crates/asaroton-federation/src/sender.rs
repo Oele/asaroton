@@ -590,6 +590,37 @@ fn failure_kind(error: &str, txn_id: &str) -> String {
     kind
 }
 
+// The stored retry interval is the longer of our backoff and the peer's
+// request. Contact may shorten only our part. Keep the peer's deadline
+// with the failure that set it, so it survives restart and is cleared by
+// the same receipt or admin reset. Plain failure kinds remain readable.
+const RETRY_AFTER_PREFIX: &str = "retry-after-v1 ";
+
+fn stored_failure(kind: String, now: Ts, requested: Option<Duration>) -> String {
+    let Some(delay) = requested.filter(|d| !d.is_zero()) else {
+        return kind;
+    };
+    let ms = i64::try_from(delay.min(MAX_RETRY).as_millis()).unwrap_or(i64::MAX);
+    let until = now.saturating_add(ms);
+    format!("{RETRY_AFTER_PREFIX}{until} {kind}")
+}
+
+/// Only the kind participates in warning suppression. The absolute deadline
+/// must belong to this retry interval, and is never restarted on a read.
+fn previous_failure(state: &DestinationState) -> (Option<&str>, Option<Ts>) {
+    let stored = state.last_failure.as_deref();
+    if let Some(record) = stored.and_then(|s| s.strip_prefix(RETRY_AFTER_PREFIX))
+        && let Some((timestamp, kind)) = record.split_once(' ')
+        && let Ok(until) = timestamp.parse::<Ts>()
+        && let Some(start) = state.retry_last_ts
+        && start < until
+        && until <= start.saturating_add(state.retry_interval_ms)
+    {
+        return (Some(kind), Some(until));
+    }
+    (stored, None)
+}
+
 /// Whether a failed transaction is worth a warning. A destination that stays down would
 /// otherwise warn every hour for as long as it is gone (most of the warnings on a host were
 /// such repeats, hiding the rest), so the warnings are: the first failure, the backoff
@@ -741,9 +772,7 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
     // Items per transaction; smaller after the destination called one too large.
     let mut cap = MAX_ITEMS;
     let mut pace = Pace::new(Instant::now());
-    // Until when the destination asked us to stay away, and when its contact last ended a
-    // backoff.
-    let mut asked_until: Option<Ts> = None;
+    // When contact last ended a backoff in this worker.
     let mut contact_reset: Option<Instant> = None;
     loop {
         // The store returns the default for a new destination. A read failure
@@ -756,6 +785,7 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                 continue;
             }
         };
+        let (last_kind, asked_until) = previous_failure(&state);
         let now = now_ts();
         if let Some(wait) = backoff_left(&state, now) {
             let opens_in = contact_opens_in(asked_until, contact_reset, now, Instant::now());
@@ -882,7 +912,6 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                     );
                     tracing::info!(%destination, down_for = ?Duration::from_secs(down_for.as_secs()), "the destination answers again");
                 }
-                asked_until = None;
                 cap = cap.saturating_mul(2).min(MAX_ITEMS);
             }
             Verdict::Split if batch.ids.len() > 1 => {
@@ -897,16 +926,8 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                 let action = if discard { "discard" } else { "retry" };
                 let error = problem.as_deref().unwrap_or_default();
                 let kind = failure_kind(error, txn_id.as_str());
-                let news = failure_is_news(
-                    discard && !refused,
-                    &state,
-                    next,
-                    state.last_failure.as_deref(),
-                    &kind,
-                );
+                let news = failure_is_news(discard && !refused, &state, next, last_kind, &kind);
                 let now = now_ts();
-                asked_until = requested
-                    .map(|d| now.saturating_add(i64::try_from(d.as_millis()).unwrap_or(i64::MAX)));
                 // Save the delay before making another attempt. The deadline stays
                 // relative to the original failure even if the write needs retries.
                 let failed = DestinationState {
@@ -914,7 +935,7 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                     retry_last_ts: Some(now),
                     retry_interval_ms: i64::try_from(next.as_millis()).unwrap_or(i64::MAX),
                     last_successful_ts: state.last_successful_ts,
-                    last_failure: Some(kind),
+                    last_failure: Some(stored_failure(kind, now, requested)),
                 };
                 while let Err(error) = store.set_destination_state(&destination, &failed).await {
                     tracing::error!(%destination, %error, "saving federation retry state");
@@ -1259,6 +1280,60 @@ mod tests {
         let saved = store.destination_state(peer).await.unwrap();
         assert_eq!(saved, state);
         assert_eq!(saved.last_failure.as_deref(), Some("temporary failure"));
+    }
+
+    #[test]
+    fn a_requested_delay_can_end_before_our_own_backoff() {
+        let kind = "peer.test answered 503: busy 雪";
+        let failed = 1_800_000_000_000;
+        let request = Some(Duration::from_millis(4500));
+        let next = next_retry(8000, request);
+        let state = DestinationState {
+            retry_last_ts: Some(failed),
+            failure_ts: Some(failed - 8000),
+            retry_interval_ms: 16_000,
+            last_failure: Some(stored_failure(kind.into(), failed, request)),
+            ..DestinationState::default()
+        };
+        let (previous, until) = previous_failure(&state);
+        assert_eq!(previous, Some(kind));
+        assert!(!failure_is_news(false, &state, next, previous, kind));
+        assert_eq!(until, Some(failed + 4500));
+        let elapsed = failed + 4500;
+        assert_eq!(
+            backoff_left(&state, elapsed),
+            Some(Duration::from_millis(11_500))
+        );
+        assert_eq!(
+            contact_opens_in(until, None, elapsed, Instant::now()),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn stored_delays_are_bounded_and_plain_failures_keep_their_kind() {
+        let kind = "peer.test answered 429: busy";
+        let mut state = DestinationState {
+            retry_last_ts: Some(100),
+            retry_interval_ms: 3_600_000,
+            last_failure: Some(stored_failure(kind.into(), 100, Some(Duration::MAX))),
+            ..DestinationState::default()
+        };
+        assert_eq!(previous_failure(&state), (Some(kind), Some(3_600_100)));
+        for requested in [None, Some(Duration::ZERO)] {
+            state.last_failure = Some(stored_failure(kind.into(), 100, requested));
+            assert_eq!(state.last_failure.as_deref(), Some(kind));
+            assert_eq!(previous_failure(&state), (Some(kind), None));
+        }
+        for invalid in [
+            "retry-after-v1 bad kind",
+            "retry-after-v1 99 kind",
+            "retry-after-v1 3600101 kind",
+        ] {
+            state.last_failure = Some(invalid.into());
+            assert_eq!(previous_failure(&state), (Some(invalid), None));
+        }
+        assert_eq!(previous_failure(&DestinationState::default()), (None, None));
     }
 
     #[test]

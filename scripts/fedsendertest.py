@@ -21,10 +21,10 @@ Needs what scripts/fedlab.py needs. Takes about a minute.
 
 Usage: scripts/fedsendertest.py [--keep]     (--keep leaves the work directory and database)
 """
-import time, urllib.parse, uuid
+import json, time, urllib.parse, uuid
 from concurrent.futures import ThreadPoolExecutor
 
-from fedlab import check, run_lab, wait_for
+from fedlab import check, query, run_lab, wait_for
 
 def markers(req):
     """The test markers in a received transaction's to-device EDUs."""
@@ -96,6 +96,33 @@ def same_transaction(reqs, what):
     check(len({r["raw"] for r in reqs}) == 1, f"{what}: every attempt carries the same body")
 
 
+def pending_rows(peer):
+    rows = query(f"""SELECT o.id, o.edu_json, d.retry_last_ts + d.retry_interval_ms
+                     FROM federation_outbox o JOIN federation_destinations d USING (destination)
+                     WHERE o.destination = '{peer.name}' AND d.retry_interval_ms = 5000
+                     ORDER BY o.id""")
+    return [(row_id, json.loads(edu), int(deadline) / 1000) for row_id, edu, deadline in rows]
+
+
+def first_failure(hs, peer):
+    # The mock records the request before replying. The warning follows the saved failure.
+    warning = f"transaction failed destination={peer.name}"
+    assert wait_for(lambda: hs.log_lines(warning), 8), warning
+    rows = pending_rows(peer)
+    assert len(rows) == 1 and peer.count() == 1, (peer.label, rows, peer.count())
+    return rows[0]
+
+
+def wait_for_delivery(peer, attempts):
+    def delivered():
+        return peer.count() >= attempts and query(f"""
+            SELECT last_successful_ts FROM federation_destinations
+            WHERE destination = '{peer.name}' AND last_successful_ts IS NOT NULL AND retry_interval_ms = 0
+            AND NOT EXISTS (SELECT 1 FROM federation_outbox WHERE destination = '{peer.name}')""")
+
+    check(bool(wait_for(delivered, 25, 0.2)), f"{peer.label}: the receipt clears the backoff and the queue")
+    return peer.requests()
+
 
 def main():
     labels = ["limited", "busy", "silent", "nokey", "notfound", "down", "denied", "malformed", "small", "queued", "restart", "room"]
@@ -116,21 +143,29 @@ def run(hs, peers):
     p["denied"].script += [(403, {"errcode": "M_FORBIDDEN", "error": "Federation denied with sender.test"})]
     p["malformed"].script += [(400, {"errcode": "M_BAD_JSON", "error": "mock"})]
     p["small"].script += [(403, {"errcode": "M_FORBIDDEN", "error": "mock"}), (413, b"too large", None, "text/plain")]
-    p["queued"].script += [(503, {"errcode": "M_UNKNOWN", "error": "mock"})]
+    # Leave enough time to observe the pending rows before the first retry.
+    unavailable = (503, {"errcode": "M_UNKNOWN", "error": "mock"}, {"Retry-After": "5"})
+    p["queued"].script += [unavailable]
     p["down"].script += [(503, {"errcode": "M_UNKNOWN", "error": "down"})] * 2
     for label in ["limited", "busy", "silent", "nokey", "notfound", "down", "denied", "malformed", "small", "queued"]:
         hs.to_device(token, p[label], f"{label}-1")
 
-    # While "queued" backs off, more arrives for it: the retry must not change.
-    wait_for(lambda: p["queued"].count() >= 1, 5)
-    hs.to_device(token, p["queued"], "queued-2")
     # While "small" backs off after its discard, two more arrive and make one batch.
     wait_for(lambda: p["small"].count() >= 1, 5)
     hs.to_device(token, p["small"], "small-2")
     hs.to_device(token, p["small"], "small-3")
 
-    # First retries come after 2 s (3 s where the destination asked), a wrongly scheduled
-    # second retry would come 4 s after that.
+    # While "queued" backs off, more arrives for it: the retry must not change.
+    peer = p["queued"]
+    first = first_failure(hs, peer)
+    _, _, queued_until = first
+    hs.to_device(token, peer, "queued-2")
+    pending = pending_rows(peer)
+    check(len(pending) == 2 and pending[0] == first and peer.count() == 1
+          and time.time() < queued_until,
+          "queued: both rows coexist during the first backoff")
+
+    # Allow for the ordinary 2 s and 4 s waits and the requested 3 s and 5 s waits.
     time.sleep(8.5)
 
     r = p["limited"].requests()
@@ -197,28 +232,37 @@ def run(hs, peers):
     check(got == [["small-1"], ["small-2", "small-3"], ["small-2"], ["small-3"]], f"413: the batch is sent again in smaller parts ({got})")
     check(len({x["txn"] for x in r}) == len(r), "413: each part is a transaction of its own")
 
-    r = p["queued"].requests()
+    r = wait_for_delivery(p["queued"], 3)
     got = [markers(x) for x in r]
     check(got == [["queued-1"], ["queued-1"], ["queued-2"]], f"a retry is not changed by what was queued meanwhile ({got})")
     same_transaction(r[:2], "queued meanwhile")
+    check(len(r) == 3 and r[1]["t"] >= queued_until and r[2]["txn"] != r[0]["txn"]
+          and [req["body"]["edus"] for req in r[1:]] == [[edu] for _, edu, _ in pending],
+          "queued: the retry and the next transaction each carry their own queued message")
 
     # ---- a restart between attempts keeps the transaction ID, and does not make the same
     # failure news again
-    p["restart"].script += [(503, {"errcode": "M_UNKNOWN", "error": "mock"})] * 2
-    hs.to_device(token, p["restart"], "restart-1")
-    wait_for(lambda: p["restart"].count() >= 1, 5)
-    # The warning is logged once the failure is saved: stopping before it would test a
-    # restart before the failure, not after it.
-    wait_for(lambda: hs.log_lines(f"transaction failed destination={p['restart'].name}"), 5)
+    peer = p["restart"]
+    peer.script += [unavailable] * 2
+    hs.to_device(token, peer, "restart-1")
+    first = first_failure(hs, peer)
+    _, original, retry_at = first
     hs.stop()
+    check(peer.count() == 1 and pending_rows(peer) == [first],
+          "restart: the first failure and its pending row survive shutdown before either retry")
     hs.start()
-    wait_for(lambda: p["restart"].count() >= 3, 15)
-    r = p["restart"].requests()
-    check(len(r) == 3 and len({x["txn"] for x in r}) == 1 and markers(r[2]) == ["restart-1"], f"restart: the retries after a restart carry the same transaction ID ({len(r)} requests)")
-    lines = hs.log_lines(f"transaction failed destination={p['restart'].name}")
+
+    r = wait_for_delivery(peer, 3)
+    check(len(r) == 3 and len({x["txn"] for x in r}) == 1 and r[1]["t"] >= retry_at,
+          f"restart: the retries respect the saved deadline and keep the transaction ID ({len(r)} requests)")
+    # A rebuilt transaction can have a new origin_server_ts. Its EDUs must be unchanged.
+    check(len(r) == 3 and markers(r[0]) == ["restart-1"]
+          and all(req["body"]["edus"] == [original] for req in r),
+          "restart: each attempt carries the complete original to-device message")
+    same_transaction(r[1:], "restart: attempts after startup")
+    lines = hs.log_lines(f"transaction failed destination={peer.name}")
     levels = [next((lv for lv in ("WARN", "DEBUG") if f" {lv} " in line), "?") for line in lines]
     check(levels == ["WARN", "DEBUG"], f"restart: the same failure after a restart is not a second warning ({levels})")
-    time.sleep(1)
 
     # ---- pacing, with a mock server that is a member of a room
     room = p["room"]
