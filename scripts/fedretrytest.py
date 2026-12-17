@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""A local database failure must not shorten a federation retry delay.
+"""Local database failures must not shorten a retry delay or strand a queued message.
 
 Simulate read and write failures in the disposable PostgreSQL database owned
-by run_lab. Neither worker gets another message to wake it after recovery.
+by run_lab. No peer gets another message to wake the sender after recovery.
 """
 import time
 
@@ -70,11 +70,44 @@ def failed_write(hs, token, peer):
     same_transaction(requests, "write")
 
 
+def failed_startup_scan(hs, token, peer):
+    # Keep a real to-device message queued until the first server stops.
+    now = int(time.time() * 1000)
+    query(f"""INSERT INTO federation_destinations (destination, failure_ts, retry_last_ts, retry_interval_ms)
+              VALUES ('{peer.name}', {now}, {now}, 60000)""")
+    hs.to_device(token, peer, "startup")
+    hs.stop()
+    rows = queued(peer)
+    check(len(rows) == 1 and peer.count() == 0, "startup: the marker is queued before the restart")
+
+    # Remove the delay, but make the startup query for destinations fail.
+    error = "could not read federation outbox"
+    previous = len(hs.log_lines(error))
+    query(f"""
+        UPDATE federation_destinations SET retry_interval_ms = 0 WHERE destination = '{peer.name}';
+        ALTER TABLE federation_outbox RENAME COLUMN destination TO lab_hidden;
+    """)
+    try:
+        hs.start()
+        check(wait_for(lambda: len(hs.log_lines(error)) > previous, 5),
+              "startup: the restarted sender reports the failed scan")
+        retained = query(f"SELECT id FROM federation_outbox WHERE lab_hidden = '{peer.name}'")
+        check(retained == rows and peer.count() == 0, "startup: the same row survives the failed scan")
+    finally:
+        query("ALTER TABLE federation_outbox RENAME COLUMN lab_hidden TO destination")
+
+    check(wait_for(lambda: not queued(peer), 15, 0.25), "startup: the queue drains after recovery")
+    requests = peer.requests()
+    check(len(requests) == 1 and markers(requests[0]) == ["startup"],
+          "startup: the marker arrives once without another enqueue or restart")
+
+
 def run(hs, peers):
     _, token = hs.register("alice")
     failed_read(hs, token, peers["read"])
     failed_write(hs, token, peers["write"])
+    failed_startup_scan(hs, token, peers["startup"])
 
 
 if __name__ == "__main__":
-    run_lab(["read", "write"], run)
+    run_lab(["read", "write", "startup"], run)

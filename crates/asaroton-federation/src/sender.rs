@@ -193,13 +193,18 @@ impl SenderHandle {
 /// Start workers for every destination that already has queued items.
 pub fn start(fed: Arc<Federation>) {
     tokio::spawn(async move {
-        match fed.services.store.outbox_destinations().await {
-            Ok(dests) => {
-                for d in dests {
-                    fed.sender.notify(&fed, &d, false);
+        // A quiet destination may never get another enqueue to wake its worker.
+        let destinations = loop {
+            match fed.services.store.outbox_destinations().await {
+                Ok(destinations) => break destinations,
+                Err(error) => {
+                    tracing::error!(%error, "could not read federation outbox");
+                    tokio::time::sleep(STORE_RETRY).await;
                 }
             }
-            Err(e) => tracing::error!(error = %e, "could not read federation outbox"),
+        };
+        for destination in destinations {
+            fed.sender.notify(&fed, &destination, false);
         }
     });
 }
