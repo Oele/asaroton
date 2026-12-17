@@ -15,7 +15,7 @@ Needs what scripts/fedlab.py needs. Takes about ten seconds.
 
 Usage: scripts/outboundtest.py [--keep]
 """
-import json, re, threading, time, urllib.error, urllib.parse, urllib.request, uuid
+import json, re, threading, urllib.error, urllib.parse, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler
 
 from fedlab import check, lab_http_server, run_lab, wait_for
@@ -108,11 +108,15 @@ def run(hs, peers):
         st, r = hs.req("POST", "/_matrix/client/v3/pushers/set", {"kind": "http", "app_id": "test.outbound", "pushkey": key, "app_display_name": "test", "device_display_name": "test", "lang": "en", "data": {"url": gateway + "/_matrix/push/v1/notify"}}, btok)
         assert st == 200, r
 
-    pusher(internal.url, "internal-key")
+    internal_key = "internal-key"
+    pusher(internal.url, internal_key)
     hs.message(atok, room_id, "first")
-    time.sleep(3)
-    refused = hs.log_lines("not pushing to this gateway")
+    warning = "not pushing to this gateway"
+    wait_for(lambda: hs.log_lines(warning), 10)
+    refused = hs.log_lines(warning)
     check(bool(refused) and all("is not a public address" in line for line in refused), "a pusher on the internal service is skipped, with a log line")
+    check(bool(refused) and all(internal.url not in line and internal_key not in line for line in refused),
+          "the refusal warning omits the gateway URL and pushkey")
     pusher(outside.url, "outside-key")
     hs.message(atok, room_id, "second")
     wait_for(lambda: any(h[0] == "POST" for h in outside.hits), 10)

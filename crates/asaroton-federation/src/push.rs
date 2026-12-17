@@ -646,9 +646,13 @@ async fn deliver(
     };
     // The gateway URL is the user's choice: it may only lead to a public address (or one
     // the operator exempted).
-    let Ok(target) = outbound.parse(url) else {
-        tracing::warn!(user = %pusher.user_id, app = %pusher.app_id, "invalid push gateway address");
-        return;
+    let target = match outbound.parse(url) {
+        Ok(target) => target,
+        Err(error) => {
+            // The parser reports the reason without the potentially sensitive gateway URL.
+            tracing::warn!(user = %pusher.user_id, app = %pusher.app_id, %error, "not pushing to this gateway");
+            return;
+        }
     };
     let format = pusher.data.get("format").and_then(Value::as_str);
     let mut n = notification.body.clone();
