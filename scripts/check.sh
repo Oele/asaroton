@@ -41,6 +41,7 @@ python3 -I tests/fedlab/test_push_lag.py
 python3 -I tests/fedlab/test_remote_leave_interrupt.py
 python3 -I tests/fedlab/test_room_observer.py
 python3 -I tests/fedlab/test_room_writers.py
+python3 -I tests/fedlab/test_sender_restart.py
 python3 -I tests/fedlab/test_single_setup.py
 python3 -I tests/fedlab/test_ss_account_data.py
 python3 -I tests/fedlab/test_ss_invite.py

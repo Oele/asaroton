@@ -7,7 +7,8 @@ servers, and checks what those servers receive:
   * a retry carries the same transaction ID and the same contents, also when more was queued
     in the meantime and also across a restart;
   * rate limits, lost answers, 401, 404 and 5xx keep the batch; 400 and 403 discard it;
-  * a destination's Retry-After is honoured, and `{}` counts as an acceptance;
+  * a destination's Retry-After is honoured, repeated failures double the delay across a
+    restart, and acceptance (including `{}`) clears the queue and the saved failure;
   * a batch the destination calls too large is split. If one item is still too large,
     only that item is discarded and the next one is delivered after the requested delay;
   * transactions with only EDUs are coalesced, spaced and held under the ceiling, while
@@ -137,15 +138,52 @@ def first_failure(hs, peer):
     return rows[0]
 
 
-def wait_for_delivery(peer, attempts):
+def wait_for_delivery(peer, attempts, timeout=25):
     def delivered():
-        return peer.count() >= attempts and query(f"""
+        if peer.count() < attempts:
+            return False
+        received_ms = int(peer.requests()[attempts - 1]["t"] * 1000)
+        return query(f"""
             SELECT last_successful_ts FROM federation_destinations
-            WHERE destination = '{peer.name}' AND last_successful_ts IS NOT NULL AND retry_interval_ms = 0
+            WHERE destination = '{peer.name}' AND last_successful_ts >= {received_ms}
+            AND failure_ts IS NULL AND retry_last_ts IS NULL AND retry_interval_ms = 0 AND last_failure IS NULL
             AND NOT EXISTS (SELECT 1 FROM federation_outbox WHERE destination = '{peer.name}')""")
 
-    check(bool(wait_for(delivered, 25, 0.2)), f"{peer.label}: the receipt clears the backoff and the queue")
+    check(bool(wait_for(delivered, timeout, 0.2)), f"{peer.label}: the receipt clears the backoff and the queue")
     return peer.requests()
+
+
+def check_restart_retries(peer, first):
+    # The mock sees the second request before the sender saves its failure.
+    # Capture the doubled interval before the next receipt clears it.
+    rows = []
+
+    def saved():
+        nonlocal rows
+        if peer.count() < 2:
+            return False
+        rows = pending_rows(peer, 10)
+        return bool(rows) or peer.count() > 2
+
+    assert wait_for(saved, 15, 0.1) and len(rows) == 1, ("missing 10 s backoff", peer.count(), rows)
+    check(rows[0][:2] == first[:2], "restart: the second failure keeps the original row and message")
+    _, original, retry_at = first
+    second_at = rows[0][2]
+    r = wait_for_delivery(peer, 3)
+    check(len(r) == 3 and len({x["txn"] for x in r}) == 1,
+          f"restart: both retries keep the transaction ID ({len(r)} requests)")
+    # The database stores milliseconds. A stale start time could shorten either interval.
+    if len(r) == 3:
+        for i, seconds, deadline in ((0, 5, retry_at), (1, 10, second_at)):
+            received, retried = r[i]["t"], r[i + 1]["t"]
+            check(round(deadline * 1000) >= int(received * 1000) + seconds * 1000 and retried >= deadline,
+                  f"restart: retry {i + 1} respects the saved {seconds} s delay "
+                  f"(due after {deadline - received:.3f} s, received after {retried - received:.3f} s)")
+    # A rebuilt transaction can have a new origin_server_ts. Its EDUs must be unchanged.
+    check(len(r) == 3 and markers(r[0]) == ["restart-1"]
+          and all(req["body"]["edus"] == [original] for req in r),
+          "restart: each attempt carries the complete original to-device message")
+    same_transaction(r[1:], "restart: attempts after startup")
 
 
 def queue_pair(hs, token, peer, *, reject_first):
@@ -249,30 +287,29 @@ def run(hs, peers):
     check_split(hs, p["oversized"], oversized, reject_first=True)
     check_split(hs, p["small"], small, reject_first=False)
 
-    r = p["limited"].requests()
+    r = wait_for_delivery(p["limited"], 2)
     check(len(r) == 2, f"429: retried once and then delivered ({len(r)} requests)")
     same_transaction(r, "429")
     if len(r) >= 2:
         gap = r[1]["t"] - r[0]["t"]
         check(2.9 <= gap < 4.5, f"429: Retry-After of 3 s honoured over the 2 s default ({gap:.1f} s)")
     hs.to_device(token, p["limited"], "limited-2")
-    wait_for(lambda: p["limited"].count() >= 3, 5)
-    r = p["limited"].requests()
+    r = wait_for_delivery(p["limited"], 3, timeout=5)
     check(len(r) == 3 and markers(r[2]) == ["limited-2"] and r[2]["txn"] != r[0]["txn"], "429: the next message is a new transaction with only that message")
 
-    r = p["busy"].requests()
+    r = wait_for_delivery(p["busy"], 2)
     check(len(r) == 2, f"503 then 200 with an empty object: accepted, not sent a third time ({len(r)} requests)")
     same_transaction(r, "503")
 
-    r = p["silent"].requests()
+    r = wait_for_delivery(p["silent"], 2)
     check(len(r) == 2, f"no answer: retried once and then delivered ({len(r)} requests)")
     same_transaction(r, "no answer")
 
-    r = p["nokey"].requests()
+    r = wait_for_delivery(p["nokey"], 2)
     check(len(r) == 2 and markers(r[-1]) == ["nokey-1"], f"401: kept and delivered on retry ({len(r)} requests)")
     same_transaction(r, "401")
 
-    r = p["notfound"].requests()
+    r = wait_for_delivery(p["notfound"], 2)
     check(len(r) == 2 and markers(r[-1]) == ["notfound-1"], f"404: kept and delivered on retry ({len(r)} requests)")
     same_transaction(r, "404")
     lines = hs.log_lines(f"transaction failed destination={p['notfound'].name}")
@@ -280,6 +317,9 @@ def run(hs, peers):
 
     # Only news about a failing destination is a warning: the second failure with the same
     # error is logged at debug level, and the destination answering again at info.
+    r = wait_for_delivery(p["down"], 3)
+    check(len(r) == 3 and markers(r[-1]) == ["down-1"], "503 twice: the third attempt delivers the message")
+    same_transaction(r, "503 twice")
     lines = hs.log_lines(f"transaction failed destination={p['down'].name}")
     levels = [next((lv for lv in ("WARN", "DEBUG") if f" {lv} " in line), "?") for line in lines]
     check(levels == ["WARN", "DEBUG"], f"the same failure again is not a second warning ({levels})")
@@ -299,8 +339,7 @@ def run(hs, peers):
         r = p[label].requests()
         check(len(r) == 2 and markers(r[1]) == [f"{label}-2"] and r[1]["txn"] != r[0]["txn"], f"{status}: the batch was discarded; the next message arrives alone")
         hs.to_device(token, p[label], f"{label}-3")
-        wait_for(lambda: p[label].count() >= 3, 10)
-        r = p[label].requests()
+        r = wait_for_delivery(p[label], 3, timeout=10)
         check(len(r) == 3 and markers(r[2]) == [f"{label}-3"], f"{status}: discarded again; the third message arrives alone")
         lines = hs.log_lines(f"transaction failed destination={p[label].name}")
         levels = [next((lv for lv in ("WARN", "DEBUG") if f" {lv} " in line), "?") for line in lines]
@@ -322,20 +361,12 @@ def run(hs, peers):
     peer.script += [unavailable] * 2
     hs.to_device(token, peer, "restart-1")
     first = first_failure(hs, peer)
-    _, original, retry_at = first
     hs.stop()
     check(peer.count() == 1 and pending_rows(peer) == [first],
           "restart: the first failure and its pending row survive shutdown before either retry")
     hs.start()
 
-    r = wait_for_delivery(peer, 3)
-    check(len(r) == 3 and len({x["txn"] for x in r}) == 1 and r[1]["t"] >= retry_at,
-          f"restart: the retries respect the saved deadline and keep the transaction ID ({len(r)} requests)")
-    # A rebuilt transaction can have a new origin_server_ts. Its EDUs must be unchanged.
-    check(len(r) == 3 and markers(r[0]) == ["restart-1"]
-          and all(req["body"]["edus"] == [original] for req in r),
-          "restart: each attempt carries the complete original to-device message")
-    same_transaction(r[1:], "restart: attempts after startup")
+    check_restart_retries(peer, first)
     lines = hs.log_lines(f"transaction failed destination={peer.name}")
     levels = [next((lv for lv in ("WARN", "DEBUG") if f" {lv} " in line), "?") for line in lines]
     check(levels == ["WARN", "DEBUG"], f"restart: the same failure after a restart is not a second warning ({levels})")
