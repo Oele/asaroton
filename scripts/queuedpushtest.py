@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Moving a pusher, switching its format, logging out, redacting messages, leaving a room,
+"""Moving or disabling a pusher, switching its format, logging out, redacting messages, leaving a room,
 locking an account or ignoring a sender stops stale pushes.
 Changing a display name preserves queued pushes in a room the user stays in.
 
@@ -16,18 +16,23 @@ from ownsendreadtest import request
 from pushlagtest import check_batch, gateway
 from roomadminfedtest import admin
 
+ENABLED = "org.matrix.msc3881.enabled"
+DEVICE = "org.matrix.msc3881.device_id"
+
 
 def run(hs, peers):
+    _, operator = admin(hs)
     exercise(hs, "move", "alice", "bob")
     exercise(hs, "redact", "carol", "dave")
     exercise(hs, "leave", "eve", "frank")
-    exercise(hs, "lock", "grace", "henry")
+    exercise(hs, "lock", "grace", "henry", operator=operator)
     exercise(hs, "ignore", "iris", "jack")
     exercise(hs, "format", "leo", "maya")
     exercise(hs, "logout", "nora", "otto")
+    exercise(hs, "disable", "paul", "quinn", operator=operator)
 
 
-def exercise(hs, change, author, member):
+def exercise(hs, change, author, member, *, operator=None):
     sender, writer = hs.register(author)
     recipient, reader = hs.register(member)
     prefix = "" if change == "move" else change + "-"
@@ -50,8 +55,10 @@ def exercise(hs, change, author, member):
     fresh_room = joined_room() if change == "leave" else room
     path = f"{api}/rooms/{quote(room, safe='')}"
     if change == "lock":
-        _, operator = admin(hs)
         lock_path = "/_matrix/client/v1/admin/lock/" + quote(recipient, safe="")
+    elif change == "disable":
+        features = "/_synapse/admin/v1/experimental_features/" + quote(recipient, safe="")
+        request(hs, "PUT", features, {"features": {"msc3881": True}}, operator)
 
     def login():
         return request(hs, "POST", api + "/login", {
@@ -67,23 +74,27 @@ def exercise(hs, change, author, member):
         return status == 401 and error.get("errcode") == "M_UNKNOWN_TOKEN"
 
     other = reader
-    if change == "logout":
+    if change in ("logout", "disable"):
         other = login()
-        a = request(hs, "GET", api + "/account/whoami", token=reader)
-        b = request(hs, "GET", api + "/account/whoami", token=other)
-        check(a["user_id"] == b["user_id"] == recipient and a["device_id"] != b["device_id"],
-              "the phone and witness belong to different sessions of the same reader")
+        primary = request(hs, "GET", api + "/account/whoami", token=reader)
+        secondary = request(hs, "GET", api + "/account/whoami", token=other)
+        check(primary["user_id"] == secondary["user_id"] == recipient
+              and primary["device_id"] != secondary["device_id"],
+              f"the {change} phone and witness belong to different sessions of the same reader")
 
-    def register(key, port, *, token=reader, id_only=False):
+    def register(key, port, *, token=reader, id_only=False, enabled=None):
         data = {"url": f"http://127.0.0.1:{port}/_matrix/push/v1/notify"}
         if change == "format":
             data["tag"] = key
         if id_only:
             data["format"] = "event_id_only"
-        request(hs, "POST", api + "/pushers/set", {
+        body = {
             "app_id": "test.lag", "pushkey": key, "kind": "http", "app_display_name": "Test",
             "device_display_name": key, "lang": "en", "data": data,
-        }, token)
+        }
+        if enabled is not None:
+            body[ENABLED] = enabled
+        request(hs, "POST", api + "/pushers/set", body, token)
 
     def send(txn, target=room, token=writer):
         url = f"{api}/rooms/{quote(target, safe='')}/send/m.room.message/{txn}"
@@ -169,6 +180,30 @@ def exercise(hs, change, author, member):
                     received.wait_for(lambda: len(old) >= 3, timeout=4)
                     check(ids(old) == [first], "neither the retry nor the queued push reached the locked account")
                 request(hs, "PUT", lock_path, {"locked": False}, operator)
+            elif change == "disable":
+                def set_phone_enabled(enabled):
+                    register(phone, original, enabled=enabled)
+                    rows = request(hs, "GET", api + "/pushers", token=reader)["pushers"]
+                    by_key = {p["pushkey"]: p for p in rows}
+                    check(len(rows) == 2 and set(by_key) == {phone, second}
+                          and by_key[phone].get(DEVICE) == primary["device_id"]
+                          and by_key[phone].get(ENABLED) is enabled
+                          and by_key[second].get(DEVICE) == secondary["device_id"]
+                          and by_key[second].get(ENABLED) is True,
+                          f"phone enabled={enabled} and witness enabled on their original devices")
+
+                set_phone_enabled(False)
+                disabled = send("disabled")
+                expected.append(disabled)
+                with received:
+                    check(received.wait_for(lambda: ids(witness) == expected, timeout=5) and not expired.is_set(),
+                          "the witness received the message sent while the phone was disabled before the 503")
+                release.set()
+                # Keep the registration disabled through the one-second retry delay.
+                with received:
+                    received.wait_for(lambda: len(old) > 1, timeout=4)
+                    check(ids(old) == [first], "the disabled phone received no further requests")
+                set_phone_enabled(True)
             elif change == "ignore":
                 ignore = f"{api}/user/{quote(recipient, safe='')}/account_data/m.ignored_user_list"
                 request(hs, "PUT", ignore, {"ignored_users": {sender: {}}}, reader)
@@ -251,10 +286,10 @@ def exercise(hs, change, author, member):
         request(hs, "POST", api + "/logout/all", {}, other)
         check(logged_out(other), "logout/all ended the witness session")
         check(pushers(login()) == [], "a new login saw neither pusher after logout/all")
-    elif change == "lock":
-        check(not expired.is_set(), "the lock gateway stayed open until release")
-        check_batch("Lock gateway", old, [first, fresh], phone, room, sender)
-        check_batch("Lock witness", witness, [first, queued, fresh], second, room, sender)
+    elif change in ("lock", "disable"):
+        check(not expired.is_set(), f"the {change} gateway stayed open until release")
+        check_batch(f"{change.title()} gateway", old, [first, fresh], phone, room, sender)
+        check_batch(f"{change.title()} witness", witness, [*expected, fresh], second, room, sender)
     elif change == "redact":
         # The redactions themselves are separate events with their own push rules.
         def messages(log):
