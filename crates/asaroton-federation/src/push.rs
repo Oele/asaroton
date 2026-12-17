@@ -681,8 +681,8 @@ async fn deliver(
     }
     let mut data = pusher.data.clone();
     if let Some(o) = data.as_object_mut() {
+        // The gateway receives the chosen format and any client-specific data.
         o.remove("url");
-        o.remove("format");
     }
     n["devices"] = json!([{
         "app_id": pusher.app_id,

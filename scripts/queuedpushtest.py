@@ -216,10 +216,14 @@ def exercise(hs, change, author, member):
                 return False
             if change == "format":
                 device = devices[0]
-                if (device.get("data") != {"tag": key}
+                compact = key == phone and n.get("event_id") == fresh
+                data = {"tag": key}
+                if compact:
+                    data["format"] = "event_id_only"
+                if (device.get("data") != data
                         or device.get("tweaks") != {"highlight": False, "sound": "default"}):
                     return False
-                if key == phone and n.get("event_id") == fresh:
+                if compact:
                     return (set(n) == {"event_id", "room_id", "counts", "devices"}
                             and n["room_id"] == room and n["counts"] == {"unread": 3})
             content = n.get("content", {})
