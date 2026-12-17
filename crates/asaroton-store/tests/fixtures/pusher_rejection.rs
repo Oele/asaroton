@@ -1,7 +1,47 @@
-async fn check_pusher_rejection(
-    store: &dyn asaroton_store::E2eeStore,
-) -> asaroton_store::Result<()> {
+async fn check_pusher_rejection(store: &dyn asaroton_store::Store) -> asaroton_store::Result<()> {
     type Change = (&'static str, fn(&mut asaroton_store::Pusher));
+
+    let room = ruma::room_id!("!push-rejection:example.org");
+    let sender = user_id!("@push-sender:example.org");
+    let version = ruma::RoomVersionId::V10;
+    let rules = asaroton_core::room_version::rules(&version)?;
+    assert!(
+        store
+            .create_room(asaroton_store::RoomInfo {
+                room_id: room.to_owned(),
+                room_version: version,
+                creator: Some(sender.to_owned()),
+                is_public: false,
+                created_ts: 1,
+            })
+            .await?
+    );
+    let message = asaroton_core::builder::PduBuilder::new(
+        sender.to_owned(),
+        ruma::events::TimelineEventType::RoomMessage,
+    )
+    .room_id(room.to_owned())
+    .content(&json!({"msgtype":"m.text","body":"queued notification"}))?
+    .build(
+        &rules,
+        &asaroton_core::SigningKey::from_seed(&[0x25; 32], "push")?,
+        ruma::server_name!("example.org"),
+    )?;
+    let id = message.event_id();
+    store
+        .persist_event(asaroton_store::PersistEvent {
+            pdu: message.clone(),
+            state: asaroton_store::EventState::New {
+                prev: None,
+                delta: vec![],
+            },
+            current_state_delta: None,
+            forward_extremities: None,
+            soft_failed: false,
+            backfilled: false,
+            stream_ordering: None,
+        })
+        .await?;
 
     let user = user_id!("@push-rejection:example.org");
     let sent = asaroton_store::Pusher {
@@ -34,21 +74,21 @@ async fn check_pusher_rejection(
         ("language", |p| p.lang = "en".into()),
     ];
     for (field, change) in changes {
-        assert!(!store.pusher_is_current(&sent).await?, "{field}");
+        assert!(!store.push_is_current(&sent, id).await?, "{field}");
         store.set_pusher(sent.clone()).await?;
-        assert!(store.pusher_is_current(&sent).await?, "{field}");
+        assert!(store.push_is_current(&sent, id).await?, "{field}");
         let mut current = sent.clone();
         change(&mut current);
         store.set_pusher(current.clone()).await?;
-        assert!(!store.pusher_is_current(&sent).await?, "{field}");
-        assert!(store.pusher_is_current(&current).await?, "{field}");
+        assert!(!store.push_is_current(&sent, id).await?, "{field}");
+        assert!(store.push_is_current(&current, id).await?, "{field}");
         assert!(!store.delete_pusher_if_unchanged(&sent).await?, "{field}");
         assert!(
             store.pushers(user).await? == std::slice::from_ref(&current),
             "{field}"
         );
         assert!(store.delete_pusher_if_unchanged(&current).await?, "{field}");
-        assert!(!store.pusher_is_current(&current).await?, "{field}");
+        assert!(!store.push_is_current(&current, id).await?, "{field}");
         assert!(store.pushers(user).await?.is_empty());
     }
 
@@ -59,10 +99,10 @@ async fn check_pusher_rejection(
     let mut other_app = sent.clone();
     other_app.app_id = "org.example.other".into();
     for other in [&other_key, &other_app] {
-        assert!(!store.pusher_is_current(other).await?);
+        assert!(!store.push_is_current(other, id).await?);
         store.set_pusher(other.clone()).await?;
-        assert!(store.pusher_is_current(other).await?);
-        assert!(store.pusher_is_current(&sent).await?);
+        assert!(store.push_is_current(other, id).await?);
+        assert!(store.push_is_current(&sent, id).await?);
     }
 
     // If two replies reject an unchanged registration, only one removes it.
@@ -72,11 +112,24 @@ async fn check_pusher_rejection(
     );
     assert_ne!(a?, b?);
     assert!(!store.delete_pusher_if_unchanged(&sent).await?);
-    assert!(!store.pusher_is_current(&sent).await?);
+    assert!(!store.push_is_current(&sent, id).await?);
     for other in [&other_key, &other_app] {
-        assert!(store.pusher_is_current(other).await?);
+        assert!(store.push_is_current(other, id).await?);
         assert!(store.delete_pusher_if_unchanged(other).await?);
     }
+
+    // Keep the registration fixed while only the event's availability changes.
+    store.set_pusher(sent.clone()).await?;
+    assert!(
+        !store
+            .push_is_current(&sent, ruma::event_id!("$missing"))
+            .await?
+    );
+    assert!(store.push_is_current(&sent, id).await?);
+    let redacted = asaroton_core::redaction::redact_pdu(&message, &rules, None)?;
+    store.redact_event(id, &redacted).await?;
+    assert!(!store.push_is_current(&sent, id).await?);
+    assert!(store.delete_pusher_if_unchanged(&sent).await?);
     assert!(store.pushers(user).await?.is_empty());
     Ok(())
 }

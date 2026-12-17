@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
-use ruma::{DeviceId, OwnedDeviceId, OwnedServerName, OwnedUserId, ServerName, UserId};
+use ruma::{DeviceId, EventId, OwnedDeviceId, OwnedServerName, OwnedUserId, ServerName, UserId};
 use sqlx::{PgConnection, Row, postgres::PgRow};
 
 use super::{
@@ -837,15 +837,17 @@ impl E2eeStore for PostgresStore {
         Ok(())
     }
 
-    async fn pusher_is_current(&self, p: &Pusher) -> Result<bool> {
+    async fn push_is_current(&self, p: &Pusher, event_id: &EventId) -> Result<bool> {
         let current = sqlx::query(
             "SELECT user_id, app_id, pushkey, kind, app_display_name, device_display_name,
                     profile_tag, lang, data, access_token, pusher_enabled, pusher_device_id
-             FROM pushers WHERE user_id = $1 AND app_id = $2 AND pushkey = $3",
+             FROM pushers WHERE user_id = $1 AND app_id = $2 AND pushkey = $3
+             AND EXISTS (SELECT 1 FROM events WHERE event_id = $4 AND original_json IS NULL)",
         )
         .bind(p.user_id.as_str())
         .bind(&p.app_id)
         .bind(&p.pushkey)
+        .bind(event_id.as_str())
         .fetch_optional(&self.pool)
         .await?
         .as_ref()

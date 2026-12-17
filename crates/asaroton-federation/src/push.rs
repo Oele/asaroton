@@ -19,7 +19,7 @@ use std::{
 use asaroton_service::{Notification, Result as ServiceResult, Services};
 use asaroton_store::{Pusher, StoredEvent};
 use futures::StreamExt;
-use ruma::{EventId, OwnedRoomId, OwnedUserId, RoomId, events::StateEventType};
+use ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, events::StateEventType};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 
@@ -84,9 +84,14 @@ impl<K: Eq + Hash + Clone, J> PerKeyQueues<K, J> {
 /// A pusher, as its queue knows it.
 type PusherKey = (OwnedUserId, String, String);
 
-/// What a pusher's queue holds: the pusher as it was when the notification was made, and the
-/// notification.
-type PushJob = (Arc<Pusher>, Arc<Value>);
+/// Keep the stable event ID even if an outlier gets a new stream position.
+struct QueuedNotification {
+    event_id: OwnedEventId,
+    body: Value,
+}
+
+/// Keep the registration as it was when this notification was made.
+type PushJob = (Arc<Pusher>, Arc<QueuedNotification>);
 
 /// The users who have a pusher. Most users have none; the set is kept here rather than queried
 /// per member per event, read again when a pusher is set or removed, and every few seconds for
@@ -127,7 +132,7 @@ const PARALLEL: usize = 8;
 const SEEN_WINDOW: usize = 2048;
 
 /// A pusher's notification, ready for its queue.
-type Push = (Pusher, Arc<Value>);
+type Push = (Pusher, Arc<QueuedNotification>);
 
 /// What the live worker and the catch-up share: the per-pusher queues and how to fill them.
 #[derive(Clone)]
@@ -586,7 +591,7 @@ async fn build_notification(
     user: &ruma::UserId,
     tweaks: serde_json::Map<String, Value>,
     unread: u64,
-) -> ServiceResult<Value> {
+) -> ServiceResult<QueuedNotification> {
     let content: Value = serde_json::from_str(ev.pdu.content().get()).unwrap_or_default();
     let (sender_name, _) = services.member_profile(room_id, ev.pdu.sender()).await?;
     let room_name = services
@@ -602,7 +607,6 @@ async fn build_notification(
     // save power, which would make a phone ring late.
     let alert = tweaks.get("highlight") == Some(&Value::Bool(true)) || tweaks.contains_key("sound");
     let mut n = json!({
-        "event_id": ev.pdu.event_id(),
         "room_id": room_id,
         "type": ev.pdu.event_type(),
         "sender": ev.pdu.sender(),
@@ -624,25 +628,31 @@ async fn build_notification(
         n["state_key"] = json!(key);
     }
     n["tweaks"] = Value::Object(tweaks);
-    Ok(n)
+    Ok(QueuedNotification {
+        event_id: ev.event_id().to_owned(),
+        body: n,
+    })
 }
 
 /// POST the notification to one pusher's gateway. Its reply applies to that registration.
-async fn deliver(services: &Services, outbound: &Outbound, pusher: &Pusher, notification: &Value) {
+async fn deliver(
+    services: &Services,
+    outbound: &Outbound,
+    pusher: &Pusher,
+    notification: &QueuedNotification,
+) {
     let Some(url) = pusher.data.get("url").and_then(Value::as_str) else {
         return;
     };
     // The gateway URL is the user's choice: it may only lead to a public address (or one
     // the operator exempted).
-    let target = match outbound.parse(url) {
-        Ok(target) => target,
-        Err(_) => {
-            tracing::warn!(user = %pusher.user_id, app = %pusher.app_id, "invalid push gateway address");
-            return;
-        }
+    let Ok(target) = outbound.parse(url) else {
+        tracing::warn!(user = %pusher.user_id, app = %pusher.app_id, "invalid push gateway address");
+        return;
     };
     let format = pusher.data.get("format").and_then(Value::as_str);
-    let mut n = notification.clone();
+    let mut n = notification.body.clone();
+    n["event_id"] = json!(notification.event_id);
     // The tweaks go to the device whatever the format: an `event_id_only` push rings too.
     let tweaks = n
         .as_object_mut()
@@ -668,9 +678,13 @@ async fn deliver(services: &Services, outbound: &Outbound, pusher: &Pusher, noti
     let body = json!({ "notification": n });
     let mut delay = Duration::from_secs(1);
     for attempt in 0..3 {
-        // A job can outlive its registration in the queue or during backoff. Discard
-        // just that job. The next one may already belong to the replacement.
-        let response = match services.store.pusher_is_current(pusher).await {
+        // The event may have been redacted or the registration replaced while this
+        // job was queued or backing off. Discard only the affected notification.
+        let response = match services
+            .store
+            .push_is_current(pusher, &notification.event_id)
+            .await
+        {
             Ok(false) => return,
             Ok(true) => Some(
                 outbound
@@ -715,7 +729,7 @@ async fn deliver(services: &Services, outbound: &Outbound, pusher: &Pusher, noti
                 tracing::debug!(user = %pusher.user_id, app = %pusher.app_id, attempt, "push gateway unreachable");
             }
             None => {
-                tracing::warn!(user = %pusher.user_id, app = %pusher.app_id, attempt, "could not verify pusher before delivery");
+                tracing::warn!(user = %pusher.user_id, app = %pusher.app_id, attempt, "could not verify push before delivery");
             }
         }
         tokio::time::sleep(delay).await;

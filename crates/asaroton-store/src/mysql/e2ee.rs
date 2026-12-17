@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
-use ruma::{DeviceId, OwnedDeviceId, OwnedServerName, OwnedUserId, ServerName, UserId};
+use ruma::{DeviceId, EventId, OwnedDeviceId, OwnedServerName, OwnedUserId, ServerName, UserId};
 use serde_json::Value;
 
 use super::MySqlStore;
@@ -264,8 +264,8 @@ impl E2eeStore for MySqlStore {
         Self::delete_pusher_if_unchanged(self, p).await
     }
 
-    async fn pusher_is_current(&self, p: &Pusher) -> Result<bool> {
-        Self::pusher_is_current(self, p).await
+    async fn push_is_current(&self, p: &Pusher, event_id: &EventId) -> Result<bool> {
+        Self::push_is_current(self, p, event_id).await
     }
 
     async fn users_with_pushers(&self) -> Result<Vec<OwnedUserId>> {

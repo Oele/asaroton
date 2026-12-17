@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
-use ruma::{DeviceId, OwnedDeviceId, OwnedServerName, OwnedUserId, ServerName, UserId};
+use ruma::{DeviceId, EventId, OwnedDeviceId, OwnedServerName, OwnedUserId, ServerName, UserId};
 use serde_json::Value;
 use sqlx::{Row, sqlite::SqliteRow, types::Json};
 
@@ -486,13 +486,15 @@ impl E2eeStore for SqliteStore {
             .collect()
     }
 
-    async fn pusher_is_current(&self, p: &Pusher) -> Result<bool> {
+    async fn push_is_current(&self, p: &Pusher, event_id: &EventId) -> Result<bool> {
         let current = sqlx::query(
-            "SELECT * FROM pushers WHERE user_id = ?1 AND app_id = ?2 AND pushkey = ?3",
+            "SELECT * FROM pushers WHERE user_id = ?1 AND app_id = ?2 AND pushkey = ?3
+             AND EXISTS (SELECT 1 FROM events WHERE event_id = ?4 AND original_json IS NULL)",
         )
         .bind(p.user_id.as_str())
         .bind(&p.app_id)
         .bind(&p.pushkey)
+        .bind(event_id.as_str())
         .fetch_optional(&self.readers)
         .await?
         .as_ref()

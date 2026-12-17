@@ -1,5 +1,5 @@
 //! Dehydrated devices and notification destinations.
-use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
+use ruma::{DeviceId, EventId, OwnedDeviceId, OwnedUserId, UserId};
 use serde_json::Value;
 use sqlx::{MySql, Row, Transaction, mysql::MySqlRow, types::Json};
 
@@ -296,15 +296,18 @@ impl MySqlStore {
         rows.iter().map(|row| decode_pusher(row, user)).collect()
     }
 
-    pub async fn pusher_is_current(&self, p: &Pusher) -> Result<bool> {
+    pub async fn push_is_current(&self, p: &Pusher, event_id: &EventId) -> Result<bool> {
         let owner = p.user_id.as_str().as_bytes();
+        let event = event_id.as_str().as_bytes();
         let row = sqlx::query(
             "SELECT CONVERT(app_id USING utf8mb4) AS app_id, CONVERT(pushkey USING utf8mb4) AS pushkey,
              CONVERT(kind USING utf8mb4) AS kind,app_display_name,device_display_name,profile_tag,lang,data,
              CONVERT(access_token USING utf8mb4) AS access_token,pusher_enabled,pusher_device_id FROM pushers
              WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=?
              AND app_hash=UNHEX(SHA2(?,256)) AND app_id=?
-             AND pushkey_hash=UNHEX(SHA2(?,256)) AND pushkey=?",
+             AND pushkey_hash=UNHEX(SHA2(?,256)) AND pushkey=?
+             AND EXISTS (SELECT 1 FROM events WHERE event_hash=UNHEX(SHA2(?,256))
+                         AND event_id=? AND original_json IS NULL)",
         )
         .bind(owner)
         .bind(owner)
@@ -312,6 +315,8 @@ impl MySqlStore {
         .bind(p.app_id.as_bytes())
         .bind(p.pushkey.as_bytes())
         .bind(p.pushkey.as_bytes())
+        .bind(event)
+        .bind(event)
         .fetch_optional(&self.pool)
         .await?;
         let Some(row) = row else {
