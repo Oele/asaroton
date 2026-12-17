@@ -35,6 +35,7 @@ python3 -I tests/fedlab/test_own_send_read.py
 python3 -I tests/fedlab/test_pair_setup.py
 python3 -I tests/fedlab/test_ports.py
 python3 -I tests/fedlab/test_push_catchup.py
+python3 -I tests/fedlab/test_push_lag.py
 python3 -I tests/fedlab/test_remote_leave_interrupt.py
 python3 -I tests/fedlab/test_room_observer.py
 python3 -I tests/fedlab/test_room_writers.py
