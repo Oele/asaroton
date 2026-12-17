@@ -264,8 +264,13 @@ impl E2eeStore for MySqlStore {
         Self::delete_pusher_if_unchanged(self, p).await
     }
 
-    async fn push_is_current(&self, p: &Pusher, event_id: &EventId) -> Result<bool> {
-        Self::push_is_current(self, p, event_id).await
+    async fn push_is_current(
+        &self,
+        p: &Pusher,
+        event_id: &EventId,
+        recipient: crate::PushRecipient,
+    ) -> Result<bool> {
+        Self::push_is_current(self, p, event_id, recipient).await
     }
 
     async fn users_with_pushers(&self) -> Result<Vec<OwnedUserId>> {

@@ -17,7 +17,7 @@ use std::{
 };
 
 use asaroton_service::{Notification, Result as ServiceResult, Services};
-use asaroton_store::{Pusher, StoredEvent};
+use asaroton_store::{PushRecipient, Pusher, StoredEvent};
 use futures::StreamExt;
 use ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, events::StateEventType};
 use serde_json::{Value, json};
@@ -87,14 +87,8 @@ type PusherKey = (OwnedUserId, String, String);
 /// Keep the stable event ID even if an outlier gets a new stream position.
 struct QueuedNotification {
     event_id: OwnedEventId,
-    recipient: QueuedRecipient,
+    invite: Option<Box<QueuedInvite>>,
     body: Value,
-}
-
-/// Keep eligibility independent of the gateway's payload format.
-enum QueuedRecipient {
-    Member(OwnedRoomId),
-    Invitee(Box<QueuedInvite>),
 }
 
 struct QueuedInvite {
@@ -126,24 +120,28 @@ impl QueuedInvite {
 }
 
 impl QueuedNotification {
-    async fn is_current(&self, services: &Services, pusher: &Pusher) -> ServiceResult<bool> {
-        // Selection already checked membership at the event. A profile
-        // change since then is fine, but the recipient must still be joined.
-        let eligible = match &self.recipient {
-            QueuedRecipient::Member(room) => services.is_joined(room, &pusher.user_id).await?,
-            QueuedRecipient::Invitee(invite) => {
-                invite
-                    .pending(services, &pusher.user_id, &self.event_id)
-                    .await?
+    async fn is_current(
+        &self,
+        services: &Services,
+        pusher: &Pusher,
+    ) -> asaroton_store::Result<bool> {
+        let recipient = if let Some(invite) = &self.invite {
+            if !invite
+                .pending(services, &pusher.user_id, &self.event_id)
+                .await?
+            {
+                return Ok(false);
             }
+            PushRecipient::Invitee
+        } else {
+            // Selection checked membership at the event. Recheck the current
+            // membership together with the event and the registration.
+            PushRecipient::Joined
         };
-        if !eligible {
-            return Ok(false);
-        }
-        Ok(services
+        services
             .store
-            .push_is_current(pusher, &self.event_id)
-            .await?)
+            .push_is_current(pusher, &self.event_id, recipient)
+            .await
     }
 }
 
@@ -606,9 +604,9 @@ async fn pushes_for_event(
         let unread = unread_total(services, &user_id).await;
         let notification = Arc::new(QueuedNotification {
             event_id: ev.event_id().to_owned(),
-            recipient: match recipient {
-                Recipient::Invitee(invite) => QueuedRecipient::Invitee(invite),
-                Recipient::JoinedAt(_) => QueuedRecipient::Member(room_id.to_owned()),
+            invite: match recipient {
+                Recipient::Invitee(invite) => Some(invite),
+                Recipient::JoinedAt(_) => None,
             },
             body: build_notification(services, room_id, &ev, &user_id, tweaks, unread).await?,
         });

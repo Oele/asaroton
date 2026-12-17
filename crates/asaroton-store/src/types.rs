@@ -741,6 +741,15 @@ pub struct ToDeviceMessage {
     pub content: serde_json::Value,
 }
 
+/// Membership requirement at push delivery time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PushRecipient {
+    /// The recipient must still be joined to the event's room.
+    Joined,
+    /// The caller checks that the invitation is still pending.
+    Invitee,
+}
+
 /// A pusher.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pusher {

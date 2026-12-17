@@ -296,7 +296,12 @@ impl MySqlStore {
         rows.iter().map(|row| decode_pusher(row, user)).collect()
     }
 
-    pub async fn push_is_current(&self, p: &Pusher, event_id: &EventId) -> Result<bool> {
+    pub async fn push_is_current(
+        &self,
+        p: &Pusher,
+        event_id: &EventId,
+        recipient: crate::PushRecipient,
+    ) -> Result<bool> {
         let owner = p.user_id.as_str().as_bytes();
         let event = event_id.as_str().as_bytes();
         let row = sqlx::query(
@@ -306,8 +311,15 @@ impl MySqlStore {
              WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=?
              AND app_hash=UNHEX(SHA2(?,256)) AND app_id=?
              AND pushkey_hash=UNHEX(SHA2(?,256)) AND pushkey=?
-             AND EXISTS (SELECT 1 FROM events WHERE event_hash=UNHEX(SHA2(?,256))
-                         AND event_id=? AND original_json IS NULL)",
+             AND EXISTS (
+                 SELECT 1 FROM events e WHERE e.event_hash=UNHEX(SHA2(?,256))
+                 AND e.event_id=? AND e.original_json IS NULL
+                 AND (? OR EXISTS (
+                     SELECT 1 FROM room_memberships m WHERE m.room_pk=e.room_pk
+                     AND m.user_hash=UNHEX(SHA2(?,256)) AND m.user_id=?
+                     AND CAST(m.membership AS BINARY)=_binary'join'
+                 ))
+             )",
         )
         .bind(owner)
         .bind(owner)
@@ -317,6 +329,9 @@ impl MySqlStore {
         .bind(p.pushkey.as_bytes())
         .bind(event)
         .bind(event)
+        .bind(recipient == crate::PushRecipient::Invitee)
+        .bind(owner)
+        .bind(owner)
         .fetch_optional(&self.pool)
         .await?;
         let Some(row) = row else {

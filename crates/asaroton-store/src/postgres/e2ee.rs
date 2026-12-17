@@ -837,17 +837,29 @@ impl E2eeStore for PostgresStore {
         Ok(())
     }
 
-    async fn push_is_current(&self, p: &Pusher, event_id: &EventId) -> Result<bool> {
+    async fn push_is_current(
+        &self,
+        p: &Pusher,
+        event_id: &EventId,
+        recipient: crate::PushRecipient,
+    ) -> Result<bool> {
         let current = sqlx::query(
             "SELECT user_id, app_id, pushkey, kind, app_display_name, device_display_name,
                     profile_tag, lang, data, access_token, pusher_enabled, pusher_device_id
              FROM pushers WHERE user_id = $1 AND app_id = $2 AND pushkey = $3
-             AND EXISTS (SELECT 1 FROM events WHERE event_id = $4 AND original_json IS NULL)",
+             AND EXISTS (
+                 SELECT 1 FROM events e WHERE e.event_id = $4 AND e.original_json IS NULL
+                 AND ($5 OR EXISTS (
+                     SELECT 1 FROM room_memberships m
+                     WHERE m.room_id = e.room_id AND m.user_id = $1 AND m.membership = 'join'
+                 ))
+             )",
         )
         .bind(p.user_id.as_str())
         .bind(&p.app_id)
         .bind(&p.pushkey)
         .bind(event_id.as_str())
+        .bind(recipient == crate::PushRecipient::Invitee)
         .fetch_optional(&self.pool)
         .await?
         .as_ref()

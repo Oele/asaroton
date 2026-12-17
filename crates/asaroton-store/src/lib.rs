@@ -1225,9 +1225,16 @@ pub trait E2eeStore: Send + Sync {
     async fn set_push_rules(&self, user_id: &UserId, ruleset: &serde_json::Value) -> Result<i64>;
     async fn set_pusher(&self, pusher: Pusher) -> Result<()>;
     async fn delete_pusher(&self, user_id: &UserId, app_id: &str, pushkey: &str) -> Result<()>;
-    /// Does this exact registration still exist and is the event still present
-    /// and unredacted? Check both in the same snapshot before each delivery.
-    async fn push_is_current(&self, p: &Pusher, event_id: &EventId) -> Result<bool>;
+    /// Check the exact registration and the presence of the unredacted event
+    /// before each delivery. For a joined recipient, check membership in the
+    /// event's room in the same snapshot. For an invitee, the caller checks
+    /// the pending invitation separately.
+    async fn push_is_current(
+        &self,
+        p: &Pusher,
+        event_id: &EventId,
+        recipient: PushRecipient,
+    ) -> Result<bool>;
     /// Atomically remove a rejected pusher only if it still matches the registration
     /// used for delivery. Return false if the registration changed or disappeared.
     async fn delete_pusher_if_unchanged(&self, p: &Pusher) -> Result<bool>;
