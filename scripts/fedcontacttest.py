@@ -11,6 +11,8 @@ up to an hour. Against mock destination servers:
   * "oneway" reaches us but we cannot reach it: the try its contact brings forward fails, and
     the interval doubles from where it was (32 s), it does not start over at 2 s; a second
     contact soon after does not bring the next try forward;
+  * "resumed" makes its second contact after the homeserver restarts. The same 32 s
+    deadline still holds and the original transaction arrives;
   * "asked" answers 429 with Retry-After 12; a signed request from it does not bring the
     retry forward;
   * "restart" fails three times and refuses the fourth try (the message is dropped, the
@@ -66,8 +68,18 @@ def contact(hs, peer, user_id, deadline):
     return started
 
 
+def fail_early_retry(hs, peer, user_id):
+    """Contact during the 16 s wait brings forward a fifth attempt, which fails too."""
+    deadline = saved_backoff(peer, 4, 16)
+    contacted = contact(hs, peer, user_id, deadline)
+    doubled_until = saved_backoff(peer, 5, 32, timeout=5)
+    gap = peer.requests()[4]["t"] - contacted
+    check(0 <= gap < 5, f"{peer.label}: its contact brings a try forward ({gap:.1f} s)")
+    return doubled_until
+
+
 def main():
-    run_lab(["back", "quiet", "asked", "oneway", "restart", "header", "body"], run)
+    run_lab(["back", "quiet", "asked", "oneway", "resumed", "restart", "header", "body"], run)
 
 
 def run(hs, peers):
@@ -97,12 +109,15 @@ def run(hs, peers):
         check(r[4]["txn"] == r[0]["txn"], "back: the retry is the same transaction")
 
     # "oneway" contacts us in its 16 s wait; the early try fails too.
-    deadline = saved_backoff(p["oneway"], 4, 16)
-    contacted = contact(hs, p["oneway"], alice, deadline)
-    doubled_until = saved_backoff(p["oneway"], 5, 32, timeout=5)
-    gap = p["oneway"].requests()[4]["t"] - contacted
-    check(0 <= gap < 5, f"oneway: its contact brings a try forward ({gap:.1f} s)")
+    doubled_until = fail_early_retry(hs, p["oneway"], alice)
     contact(hs, p["oneway"], alice, doubled_until)
+
+    # Stagger the two 32 s waits so that "oneway" finishes before the restart
+    # while "resumed" still has about 14 s left for its second contact.
+    resumed = p["resumed"]
+    resumed.script += [FAIL] * 5
+    hs.to_device(token, resumed, "resumed-1")
+    resumed_until = fail_early_retry(hs, resumed, alice)
 
     wait_for(lambda: p["quiet"].count() >= 5, 25)
     r = p["quiet"].requests()
@@ -118,6 +133,11 @@ def run(hs, peers):
         gap = r[1]["t"] - r[0]["t"]
         check(r[1]["t"] >= asked_until, f"asked: contact does not cut short the Retry-After of 12 s ({gap:.1f} s)")
 
+    # Let the refusal build up its own backoff while "oneway" finishes.
+    peer = p["restart"]
+    peer.script += [FAIL] * 3 + [(400, {"errcode": "M_BAD_JSON", "error": "mock"})]
+    hs.to_device(token, peer, "restart-1")
+
     wait_for(lambda: p["oneway"].count() >= 6, 40)
     r = p["oneway"].requests()
     check(len(r) == 6, f"oneway: delivered on the sixth try ({len(r)} requests)")
@@ -126,13 +146,10 @@ def run(hs, peers):
         check(r[5]["t"] >= doubled_until, f"oneway: the second contact respects the 32 s backoff ({gap:.1f} s)")
 
     lines = hs.log_lines("the destination contacted us")
-    names = sorted(peer for peer in ("back", "oneway") for line in lines if p[peer].name in line)
+    names = sorted(label for label in ("back", "oneway") for line in lines if p[label].name in line)
     check(names == ["back", "oneway"], f"one log line each for back and oneway ({len(lines)} lines: {names})")
 
     # ---- contact that comes before the worker exists: after a restart, with nothing queued
-    peer = p["restart"]
-    peer.script += [FAIL] * 3 + [(400, {"errcode": "M_BAD_JSON", "error": "mock"})]
-    hs.to_device(token, peer, "restart-1")
     deadline = saved_backoff(peer, 4, 16, queued=0)
     refused = peer.requests()
     same_transaction(refused, "restart")
@@ -150,6 +167,9 @@ def run(hs, peers):
     for dest, until in deadlines.items():
         check(saved_backoff(dest, 1, 10, timeout=5) == until, f"{dest.label}: the original deadline survives")
         contact(hs, dest, alice, until)
+
+    check(saved_backoff(resumed, 5, 32, timeout=5) == resumed_until, "resumed: the original deadline survives")
+    contact(hs, resumed, alice, resumed_until)
 
     check(saved_backoff(peer, 4, 16, queued=0, timeout=5) == deadline, "restart: the original deadline survives")
     contact(hs, peer, alice, deadline)
@@ -174,6 +194,15 @@ def run(hs, peers):
             # A restart rebuilds the request with a new origin_server_ts.
             check(r[1]["txn"] == r[0]["txn"] and markers(r[0]) == markers(r[1]) == [dest.label],
                   f"{dest.label}: the retry keeps the original transaction ID and message")
+
+    r = wait_for_delivery(resumed, 6)
+    check(len(r) == 6, f"resumed: one retry after restart ({len(r)} requests total)")
+    if len(r) >= 6:
+        gap = r[5]["t"] - r[4]["t"]
+        check(r[5]["t"] >= resumed_until, f"resumed: the second contact respects the 32 s backoff ({gap:.1f} s)")
+        check(markers(r[0]) == ["resumed-1"] and len({req["txn"] for req in r}) == 1
+              and all(req["body"]["edus"] == r[0]["body"]["edus"] for req in r),
+              "resumed: every attempt carries the original transaction ID and message")
 
 
 if __name__ == "__main__":

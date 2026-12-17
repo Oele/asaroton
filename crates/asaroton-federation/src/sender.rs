@@ -621,6 +621,49 @@ fn previous_failure(state: &DestinationState) -> (Option<&str>, Option<Ts>) {
     (stored, None)
 }
 
+// A failed early attempt can leave several ordinary retries inside the
+// ten-minute window. Carry the remaining spacing through those failures.
+// Keep Retry-After outermost so older readers still honor the peer's delay.
+const CONTACT_PREFIX: &str = "contact-v1 ";
+
+fn store_contact_limit(
+    kind: String,
+    allowed_at: Option<Instant>,
+    now: Ts,
+    clock: Instant,
+) -> String {
+    let Some(left) = allowed_at.and_then(|at| at.checked_duration_since(clock)) else {
+        return kind;
+    };
+    if left.is_zero() {
+        return kind;
+    }
+    let ms = left
+        .min(CONTACT_RESET_SPACING)
+        .as_nanos()
+        .div_ceil(1_000_000);
+    let ms = i64::try_from(ms).unwrap_or(i64::MAX);
+    let until = now.saturating_add(ms);
+    format!("{CONTACT_PREFIX}{until} {kind}")
+}
+
+fn restore_contact_limit(
+    stored: Option<&str>,
+    now: Ts,
+    clock: Instant,
+) -> (Option<&str>, Option<Instant>) {
+    if let Some(record) = stored.and_then(|s| s.strip_prefix(CONTACT_PREFIX))
+        && let Some((timestamp, kind)) = record.split_once(' ')
+        && let Ok(until) = timestamp.parse::<Ts>()
+    {
+        let left = u64::try_from(until.saturating_sub(now)).unwrap_or_default();
+        let limit =
+            (left > 0).then(|| clock + Duration::from_millis(left).min(CONTACT_RESET_SPACING));
+        return (Some(kind), limit);
+    }
+    (stored, None)
+}
+
 /// Whether a failed transaction is worth a warning. A destination that stays down would
 /// otherwise warn every hour for as long as it is gone (most of the warnings on a host were
 /// such repeats, hiding the rest), so the warnings are: the first failure, the backoff
@@ -661,16 +704,16 @@ fn next_retry(previous_ms: i64, requested: Option<Duration>) -> Duration {
 /// contact ended one.
 fn contact_opens_in(
     asked_until: Option<Ts>,
-    last_reset: Option<Instant>,
+    allowed_at: Option<Instant>,
     now: Ts,
     now_instant: Instant,
 ) -> Duration {
     let asked = asked_until
-        .and_then(|until| u64::try_from(until - now).ok())
+        .and_then(|until| u64::try_from(until.saturating_sub(now)).ok())
         .map(Duration::from_millis)
         .unwrap_or_default();
-    let spacing = last_reset
-        .map(|at| CONTACT_RESET_SPACING.saturating_sub(now_instant.saturating_duration_since(at)))
+    let spacing = allowed_at
+        .map(|at| at.saturating_duration_since(now_instant))
         .unwrap_or_default();
     asked.max(spacing)
 }
@@ -772,8 +815,8 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
     // Items per transaction; smaller after the destination called one too large.
     let mut cap = MAX_ITEMS;
     let mut pace = Pace::new(Instant::now());
-    // When contact last ended a backoff in this worker.
-    let mut contact_reset: Option<Instant> = None;
+    // Once restored, keep using the monotonic clock even if wall time changes.
+    let mut contact_allowed_at = None;
     loop {
         // The store returns the default for a new destination. A read failure
         // leaves its deadline unknown, even when we already have a pending batch.
@@ -787,8 +830,11 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
         };
         let (last_kind, asked_until) = previous_failure(&state);
         let now = now_ts();
+        let clock = Instant::now();
+        let (last_kind, restored) = restore_contact_limit(last_kind, now, clock);
+        contact_allowed_at = contact_allowed_at.or(restored);
         if let Some(wait) = backoff_left(&state, now) {
-            let opens_in = contact_opens_in(asked_until, contact_reset, now, Instant::now());
+            let opens_in = contact_opens_in(asked_until, contact_allowed_at, now, clock);
             let ended = opens_in.is_zero() && {
                 wake.backing_off.store(true, Ordering::SeqCst);
                 contacted_since_failure(fed.sender.last_contact(&destination), &state)
@@ -799,7 +845,7 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                 // one extra try per CONTACT_RESET_SPACING, not a backoff started over.
                 wake.backing_off.store(false, Ordering::SeqCst);
                 tracing::info!(%destination, backoff_left = ?wait, "the destination contacted us; trying it now instead of after the backoff");
-                contact_reset = Some(Instant::now());
+                contact_allowed_at = Some(Instant::now() + CONTACT_RESET_SPACING);
             } else {
                 let wait = if opens_in.is_zero() {
                     wait
@@ -927,7 +973,9 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                 let error = problem.as_deref().unwrap_or_default();
                 let kind = failure_kind(error, txn_id.as_str());
                 let news = failure_is_news(discard && !refused, &state, next, last_kind, &kind);
+                let clock = Instant::now();
                 let now = now_ts();
+                let kind = store_contact_limit(kind, contact_allowed_at, now, clock);
                 // Save the delay before making another attempt. The deadline stays
                 // relative to the original failure even if the write needs retries.
                 let failed = DestinationState {
@@ -1337,6 +1385,74 @@ mod tests {
     }
 
     #[test]
+    fn a_restart_and_a_timed_retry_keep_the_original_contact_limit() {
+        let kind = "peer.test answered 503: busy";
+        let clock = Instant::now();
+        let allowed_at = clock + CONTACT_RESET_SPACING;
+        // The early attempt took two seconds. The peer asks for ten more.
+        let saved = store_contact_limit(
+            kind.into(),
+            Some(allowed_at),
+            2000,
+            clock + Duration::from_secs(2),
+        );
+        let state = DestinationState {
+            failure_ts: Some(0),
+            retry_last_ts: Some(2000),
+            retry_interval_ms: 32_000,
+            last_failure: Some(stored_failure(saved, 2000, Some(Duration::from_secs(10)))),
+            ..DestinationState::default()
+        };
+        let (stored, requested) = previous_failure(&state);
+        assert_eq!(requested, Some(12_000));
+        let restart = clock + Duration::from_secs(20);
+        let (previous, restored) = restore_contact_limit(stored, 20_000, restart);
+        assert_eq!(previous, Some(kind));
+        assert!(!failure_is_news(
+            false,
+            &state,
+            next_retry(32_000, None),
+            previous,
+            kind
+        ));
+        assert_eq!(restored, Some(allowed_at));
+        assert_eq!(
+            contact_opens_in(requested, restored, 20_000, restart),
+            Duration::from_secs(580)
+        );
+        assert_eq!(backoff_left(&state, 34_000), None);
+
+        // An ordinary retry fails. A second restart must not start another ten minutes.
+        let retry = clock + Duration::from_secs(34);
+        let saved = store_contact_limit(kind.into(), restored, 34_000, retry);
+        assert_eq!(
+            restore_contact_limit(Some(&saved), 34_000, retry),
+            (Some(kind), restored)
+        );
+        assert_eq!(
+            restore_contact_limit(Some(&saved), 600_000, allowed_at),
+            (Some(kind), None)
+        );
+        assert_eq!(
+            store_contact_limit(kind.into(), restored, 600_000, allowed_at),
+            kind
+        );
+    }
+
+    #[test]
+    fn restoring_contact_spacing_is_bounded_and_accepts_plain_failures() {
+        let clock = Instant::now();
+        for plain in [None, Some("timed out"), Some("contact-v1 bad kind")] {
+            assert_eq!(restore_contact_limit(plain, 100, clock), (plain, None));
+        }
+        let future = format!("{CONTACT_PREFIX}{} busy", Ts::MAX);
+        assert_eq!(
+            restore_contact_limit(Some(&future), -100, clock),
+            (Some("busy"), Some(clock + CONTACT_RESET_SPACING))
+        );
+    }
+
+    #[test]
     fn contact_waits_for_a_requested_delay_and_the_spacing() {
         let start = Instant::now();
         let later = |d: Duration| start.checked_add(d).unwrap();
@@ -1352,19 +1468,20 @@ mod tests {
             Duration::ZERO
         );
         // Contact ended a backoff a minute ago: nine minutes to go.
+        let allowed_at = Some(later(CONTACT_RESET_SPACING));
         assert_eq!(
-            contact_opens_in(None, Some(start), 50_000, later(Duration::from_mins(1))),
+            contact_opens_in(None, allowed_at, 50_000, later(Duration::from_mins(1))),
             Duration::from_mins(9)
         );
         assert_eq!(
-            contact_opens_in(None, Some(start), 50_000, later(CONTACT_RESET_SPACING)),
+            contact_opens_in(None, allowed_at, 50_000, later(CONTACT_RESET_SPACING)),
             Duration::ZERO
         );
         // Both: the longer one counts.
         assert_eq!(
             contact_opens_in(
                 Some(60_000),
-                Some(start),
+                allowed_at,
                 50_000,
                 later(Duration::from_mins(9))
             ),
