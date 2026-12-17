@@ -87,9 +87,14 @@ type PusherKey = (OwnedUserId, String, String);
 /// Keep the stable event ID even if an outlier gets a new stream position.
 struct QueuedNotification {
     event_id: OwnedEventId,
-    /// Only for the invitee, independent of the gateway's payload format.
-    invite: Option<Box<QueuedInvite>>,
+    recipient: QueuedRecipient,
     body: Value,
+}
+
+/// Keep eligibility independent of the gateway's payload format.
+enum QueuedRecipient {
+    Member(OwnedRoomId),
+    Invitee(Box<QueuedInvite>),
 }
 
 struct QueuedInvite {
@@ -121,19 +126,24 @@ impl QueuedInvite {
 }
 
 impl QueuedNotification {
-    async fn is_current(
-        &self,
-        services: &Services,
-        pusher: &Pusher,
-    ) -> asaroton_store::Result<bool> {
-        if let Some(invite) = &self.invite
-            && !invite
-                .pending(services, &pusher.user_id, &self.event_id)
-                .await?
-        {
+    async fn is_current(&self, services: &Services, pusher: &Pusher) -> ServiceResult<bool> {
+        // Selection already checked membership at the event. A profile
+        // change since then is fine, but the recipient must still be joined.
+        let eligible = match &self.recipient {
+            QueuedRecipient::Member(room) => services.is_joined(room, &pusher.user_id).await?,
+            QueuedRecipient::Invitee(invite) => {
+                invite
+                    .pending(services, &pusher.user_id, &self.event_id)
+                    .await?
+            }
+        };
+        if !eligible {
             return Ok(false);
         }
-        services.store.push_is_current(pusher, &self.event_id).await
+        Ok(services
+            .store
+            .push_is_current(pusher, &self.event_id)
+            .await?)
     }
 }
 
@@ -596,9 +606,9 @@ async fn pushes_for_event(
         let unread = unread_total(services, &user_id).await;
         let notification = Arc::new(QueuedNotification {
             event_id: ev.event_id().to_owned(),
-            invite: match recipient {
-                Recipient::Invitee(invite) => Some(invite),
-                Recipient::JoinedAt(_) => None,
+            recipient: match recipient {
+                Recipient::Invitee(invite) => QueuedRecipient::Invitee(invite),
+                Recipient::JoinedAt(_) => QueuedRecipient::Member(room_id.to_owned()),
             },
             body: build_notification(services, room_id, &ev, &user_id, tweaks, unread).await?,
         });
@@ -735,8 +745,8 @@ async fn deliver(
     let body = json!({ "notification": n });
     let mut delay = Duration::from_secs(1);
     for attempt in 0..3 {
-        // An invitation can be answered, an event redacted or a registration
-        // replaced while this job is queued or backing off.
+        // Membership, the event or the registration can change while
+        // this job is queued or backing off.
         let response = match notification.is_current(services, pusher).await {
             Ok(false) => return,
             Ok(true) => Some(

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Moving a pusher or redacting messages must stop obsolete retries and queued pushes.
+"""Moving a pusher, redacting messages or leaving a room stops stale pushes.
 
 Usage: scripts/queuedpushtest.py [--keep]
 """
@@ -15,17 +15,26 @@ from pushlagtest import check_batch, gateway
 
 
 def run(hs, peers):
-    exercise(hs, redact=False)
-    exercise(hs, redact=True)
+    exercise(hs, "move", "alice", "bob")
+    exercise(hs, "redact", "carol", "dave")
+    exercise(hs, "leave", "eve", "frank")
 
 
-def exercise(hs, *, redact):
-    sender, writer = hs.register("carol" if redact else "alice")
-    recipient, reader = hs.register("dave" if redact else "bob")
-    phone, second = ("redact-phone", "redact-witness") if redact else ("phone", "witness")
+def exercise(hs, change, author, member):
+    sender, writer = hs.register(author)
+    recipient, reader = hs.register(member)
+    prefix = "" if change == "move" else change + "-"
+    phone, second = prefix + "phone", prefix + "witness"
     api = "/_matrix/client/v3"
-    room = request(hs, "POST", api + "/createRoom", {"preset": "private_chat", "invite": [recipient]}, writer)["room_id"]
-    request(hs, "POST", api + "/join/" + quote(room, safe=""), {}, reader)
+
+    def joined_room():
+        body = {"preset": "private_chat", "invite": [recipient]}
+        rid = request(hs, "POST", api + "/createRoom", body, writer)["room_id"]
+        request(hs, "POST", api + "/join/" + quote(rid, safe=""), {}, reader)
+        return rid
+
+    room = joined_room()
+    fresh_room = joined_room() if change == "leave" else room
     path = f"{api}/rooms/{quote(room, safe='')}"
 
     def register(key, port):
@@ -35,8 +44,8 @@ def exercise(hs, *, redact):
             "data": {"url": f"http://127.0.0.1:{port}/_matrix/push/v1/notify"},
         }, reader)
 
-    def send(txn):
-        url = f"{path}/send/m.room.message/{txn}"
+    def send(txn, target=room):
+        url = f"{api}/rooms/{quote(target, safe='')}/send/m.room.message/{txn}"
         return request(hs, "PUT", url, {"msgtype": "m.text", "body": txn}, writer)["event_id"]
 
     received = threading.Condition()
@@ -60,7 +69,7 @@ def exercise(hs, *, redact):
         return [notice.get("event_id") for notice, _ in log]
 
     with (gateway(partial(record, old)) as original,
-          (nullcontext() if redact else gateway(partial(record, new))) as replacement,
+          (gateway(partial(record, new)) if change == "move" else nullcontext()) as replacement,
           gateway(partial(record, witness)) as observer):
         register(phone, original)
         register(second, observer)
@@ -73,15 +82,15 @@ def exercise(hs, *, redact):
             # The worker selects both pushers together for each event.
             with received:
                 ready = received.wait_for(lambda: ids(witness) == [first, queued], timeout=5)
-                label = "the redaction witness" if redact else "the witness"
+                label = {"move": "the witness", "redact": "the redaction witness", "leave": "the leave witness"}[change]
                 check(ready and ids(old) == [first] and not expired.is_set(),
                       f"{label} saw both messages while the first POST was open")
                 if not ready:
                     return
-                if redact:
+                if change == "redact":
                     check([n.get("content", {}).get("body") for n, _ in witness] == ["first", "queued"],
                           "the witness received both original bodies before redaction")
-            if redact:
+            if change == "redact":
                 for name, event in (("first", first), ("queued", queued)):
                     target = quote(event, safe="")
                     url = f"{path}/redact/{target}/remove-{name}"
@@ -91,18 +100,42 @@ def exercise(hs, *, redact):
                     cause = data.get("unsigned", {}).get("redacted_because", {})
                     check(data.get("content") == {} and cause.get("event_id") == removal and not expired.is_set(),
                           f"the {name} message was redacted before the gateway returned 503")
+            elif change == "leave":
+                request(hs, "POST", path + "/leave", {}, reader)
+                joined = request(hs, "GET", api + "/joined_rooms", token=reader)["joined_rooms"]
+                check(room not in joined and fresh_room in joined and not expired.is_set(),
+                      "the reader left the first room and stayed in the second before the 503")
             else:
                 register(phone, replacement)
-            fresh = send("fresh")
+            fresh = send("fresh", fresh_room)
         finally:
             release.set()
 
         # A fresh delivery on the same queue settles all earlier attempts.
-        destination = old if redact else new
+        destination = new if change == "move" else old
         with received:
             received.wait_for(lambda: fresh in ids(destination) and fresh in ids(witness), timeout=6)
 
-    if redact:
+    if change == "leave":
+        sent = {first: (room, "first"), queued: (room, "queued"), fresh: (fresh_room, "fresh")}
+
+        def verify(label, log, expected, key):
+            actual = ids(log)
+            detail = f"{len(actual)} requests in order" if actual == expected else f"expected {expected}, got {actual}"
+            check(actual == expected, f"{label} delivery sequence, {detail}")
+            correct = all(
+                n.get("sender") == sender and n.get("type") == "m.room.message"
+                and n.get("content", {}).get("msgtype") == "m.text"
+                and (n.get("room_id"), n.get("content", {}).get("body")) == sent.get(n.get("event_id"))
+                and [(d.get("app_id"), d.get("pushkey")) for d in n.get("devices", [])] == [("test.lag", key)]
+                for n, _ in log
+            )
+            check(bool(log) and correct, f"{label} received the right room, sender, message and device on every request")
+
+        check(not expired.is_set(), "the leave gateway stayed open until release")
+        verify("Leave gateway", old, [first, fresh], phone)
+        verify("Leave witness", witness, [first, queued, fresh], second)
+    elif change == "redact":
         # The redactions themselves are separate events with their own push rules.
         def messages(log):
             return [(n, at) for n, at in log if n.get("event_id") not in removals]
