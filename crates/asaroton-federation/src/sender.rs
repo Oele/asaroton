@@ -720,6 +720,19 @@ fn one_line(body: &[u8]) -> String {
     line
 }
 
+/// Retry only the local deletion. Reading the queue again could put a refused
+/// item in a new transaction or spin on an empty batch of vanished events.
+async fn discard_items(
+    store: &dyn asaroton_store::FederationStore,
+    destination: &ServerName,
+    ids: &[i64],
+) {
+    while let Err(error) = store.delete_outbox_items(ids).await {
+        tracing::error!(%destination, %error, items = ids.len(), "deleting federation outbox items");
+        tokio::time::sleep(STORE_RETRY).await;
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wake>) {
     let store = &fed.services.store;
@@ -793,7 +806,7 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                 };
                 if batch.is_empty() {
                     // All selected events are gone or malformed.
-                    let _ = store.delete_outbox_items(&batch.ids).await;
+                    discard_items(store.as_ref(), &destination, &batch.ids).await;
                     continue;
                 }
                 if !batch.urgent {
@@ -914,7 +927,7 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                     tracing::debug!(%destination, error, retry_in = ?next, action, pdu_count, edu_count, %txn_id, "transaction failed");
                 }
                 if discard {
-                    let _ = store.delete_outbox_items(&batch.ids).await;
+                    discard_items(store.as_ref(), &destination, &batch.ids).await;
                 } else {
                     pending = Some(batch);
                 }

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Local database failures must not shorten a retry delay or strand a queued message.
+"""Local database failures must not shorten a retry delay, strand a message
+or resend a refused transaction.
 
 Simulate read and write failures in the disposable PostgreSQL database owned
-by run_lab. No peer gets another message to wake the sender after recovery.
+by run_lab. The sender must drain the queue on its own after recovery.
 """
 import time
 
@@ -12,6 +13,28 @@ from fedsendertest import markers, same_transaction
 
 def queued(peer):
     return query(f"SELECT id FROM federation_outbox WHERE destination = '{peer.name}'")
+
+
+def fail_first_delete(peer):
+    # A sequence keeps its advance when the DELETE rolls back. Reset the
+    # fixture for each case and leave other destinations alone.
+    query(f"""
+        DROP TRIGGER IF EXISTS lab_delete ON federation_outbox;
+        DROP FUNCTION IF EXISTS lab_fail_delete();
+        DROP SEQUENCE IF EXISTS lab_delete;
+        CREATE SEQUENCE lab_delete;
+        CREATE FUNCTION lab_fail_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF nextval('lab_delete') = 1 THEN
+                RAISE EXCEPTION 'lab outbox deletion failed';
+            END IF;
+            RETURN OLD;
+        END;
+        $$;
+        CREATE TRIGGER lab_delete BEFORE DELETE ON federation_outbox
+            FOR EACH ROW WHEN (OLD.destination = '{peer.name}')
+            EXECUTE FUNCTION lab_fail_delete();
+    """)
 
 
 def observe_failure(hs, peer, operation, sent):
@@ -70,6 +93,47 @@ def failed_write(hs, token, peer):
     same_transaction(requests, "write")
 
 
+def failed_discard_delete(hs, token, peer):
+    peer.script.append((400, {"errcode": "M_BAD_JSON", "error": "mock"}))
+    fail_first_delete(peer)
+    hs.to_device(token, peer, "rejected")
+    check(wait_for(lambda: query("SELECT is_called FROM lab_delete") == [["t"]], 5),
+          "discard: the first attempt to delete the refused transaction failed")
+    first = queued(peer)
+    hs.to_device(token, peer, "later")
+    rows = queued(peer)
+    check(len(first) == 1 and len(rows) == 2 and first[0] in rows and peer.count() == 1,
+          "discard: the later message joins the queue before the local retry")
+
+    check(wait_for(lambda: not queued(peer), 15, 0.25), "discard: the queue drains without another enqueue")
+    requests = peer.requests()
+    got = [markers(r) for r in requests]
+    check(got == [["rejected"], ["later"]] and requests[0]["txn"] != requests[1]["txn"],
+          f"discard: only the later message goes out in a new transaction after the refusal ({got})")
+    check(any(f"destination={peer.name}" in line for line in hs.log_lines("deleting federation outbox items")),
+          "discard: the sender reports the local deletion error")
+
+
+def failed_empty_delete(hs, peer):
+    # Start with a PDU whose event no longer exists. No new enqueue wakes this peer.
+    hs.stop()
+    fail_first_delete(peer)
+    query(f"""INSERT INTO federation_outbox (destination, kind, event_id, created_ts)
+              VALUES ('{peer.name}', 'pdu', '$vanished', {int(time.time() * 1000)})""")
+    started = time.monotonic()
+    hs.start()
+    check(wait_for(lambda: not queued(peer), 15, 0.25), "empty: the queue drains after recovery")
+    elapsed = time.monotonic() - started
+    [[attempts]] = query("SELECT last_value FROM lab_delete")
+    reads = [line for line in hs.log_lines("queued event vanished") if "event_id=$vanished" in line]
+    check(attempts == "2" and len(reads) == 1 and elapsed >= 5,
+          f"empty: retry only the deletion ({attempts} delete attempts, {len(reads)} event reads in {elapsed:.2f} s)")
+    check(any(f"destination={peer.name}" in line for line in hs.log_lines("deleting federation outbox items")),
+          "empty: the sender reports the local deletion failure")
+    state = query(f"SELECT failure_ts FROM federation_destinations WHERE destination = '{peer.name}'")
+    check(peer.count() == 0 and not state, "empty: no transaction or failure recorded for the peer")
+
+
 def failed_startup_scan(hs, token, peer):
     # Keep a real to-device message queued until the first server stops.
     now = int(time.time() * 1000)
@@ -106,8 +170,10 @@ def run(hs, peers):
     _, token = hs.register("alice")
     failed_read(hs, token, peers["read"])
     failed_write(hs, token, peers["write"])
+    failed_discard_delete(hs, token, peers["discard"])
+    failed_empty_delete(hs, peers["empty"])
     failed_startup_scan(hs, token, peers["startup"])
 
 
 if __name__ == "__main__":
-    run_lab(["read", "write", "startup"], run)
+    run_lab(["read", "write", "discard", "empty", "startup"], run)
