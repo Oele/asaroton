@@ -1,7 +1,7 @@
 # Scripts
 
-Run the commands below from the repository root. `check.sh` is the one to run before every
-commit; the rest are tests that need a running server, tools for an operator, or both.
+Run the commands below from the repository root. Run `scripts/check.sh` before every
+commit. For storage changes, also run [the SQLite and MySQL lints](#checks).
 
 ## SQLite and MySQL storage pilots
 
@@ -225,6 +225,18 @@ rustup component add rustfmt clippy
 cargo install cargo-nextest --locked
 ```
 
+For storage changes, including shared test fixtures, also run both pilot lints.
+The default workspace check uses PostgreSQL. SQLite and MySQL each compile
+their own test targets and can report different warnings. With the CI toolchain
+and Clippy installed, run the following from the repository root.
+
+```sh
+RUSTUP_TOOLCHAIN=1.99.1 scripts/check-storage-lints.sh
+```
+
+This runs the two CI lint commands separately and stops at the first failure.
+Pass `sqlite` or `mysql` to repeat just one. These lints need no running database.
+
 The store tests create and remove databases for individual tests. On a fresh **local
 development** PostgreSQL instance (15 or newer, with `pg_trgm` available), run the
 following SQL as a PostgreSQL administrator:
@@ -242,6 +254,7 @@ connection before running the checks. The tests use the dependency versions in
 | Script | What it does |
 |---|---|
 | `scripts/check.sh` | Checks the dependency pins, formatting and Clippy, then runs the workspace tests with cargo-nextest against PostgreSQL |
+| `scripts/check-storage-lints.sh [sqlite\|mysql]` | Runs Clippy on all server and store targets for both pilots in turn, or for the selected pilot |
 | `scripts/complement.sh [go test args]` | Builds the image in `tests/complement/` and runs the [Complement](https://github.com/matrix-org/complement) conformance suite; needs Docker, Go and a checkout of Complement in `~/src/complement` (or `COMPLEMENT_DIR`) |
 | `scripts/fuzz.sh` | Runs the fuzz targets under `fuzz/` (nightly toolchain) |
 
