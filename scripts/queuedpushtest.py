@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Moving, disabling or removing a pusher or switching its format stops stale pushes.
-So does logging out, redacting messages, leaving a room, locking an account or ignoring a sender.
+Transferring the same key to another session preserves only fresh deliveries.
+Logging out, redacting messages, leaving a room, locking an account or ignoring a sender also stops stale pushes.
 Changing a display name preserves queued pushes in a room the user stays in.
 
 Usage: scripts/queuedpushtest.py [--keep]
@@ -31,6 +32,7 @@ def run(hs, peers):
     exercise(hs, "logout", "nora", "otto")
     exercise(hs, "disable", "paul", "quinn", operator=operator)
     exercise(hs, "remove", "rose", "sam")
+    exercise(hs, "handover", "tina", "uma", operator=operator)
 
 
 def exercise(hs, change, author, member, *, operator=None):
@@ -57,7 +59,7 @@ def exercise(hs, change, author, member, *, operator=None):
     path = f"{api}/rooms/{quote(room, safe='')}"
     if change == "lock":
         lock_path = "/_matrix/client/v1/admin/lock/" + quote(recipient, safe="")
-    elif change == "disable":
+    elif change in ("disable", "handover"):
         features = "/_synapse/admin/v1/experimental_features/" + quote(recipient, safe="")
         request(hs, "PUT", features, {"features": {"msc3881": True}}, operator)
 
@@ -75,7 +77,7 @@ def exercise(hs, change, author, member, *, operator=None):
         return status == 401 and error.get("errcode") == "M_UNKNOWN_TOKEN"
 
     other = reader
-    if change in ("logout", "disable"):
+    if change in ("logout", "disable", "handover"):
         other = login()
         primary = request(hs, "GET", api + "/account/whoami", token=reader)
         secondary = request(hs, "GET", api + "/account/whoami", token=other)
@@ -120,6 +122,16 @@ def exercise(hs, change, author, member, *, operator=None):
 
     def ids(log):
         return [notice.get("event_id") for notice, _ in log]
+
+    def check_devices(phone_device, label, *, enabled=True):
+        rows = request(hs, "GET", api + "/pushers", token=other)["pushers"]
+        by_key = {p["pushkey"]: p for p in rows}
+        check(len(rows) == 2 and set(by_key) == {phone, second}
+              and all(p["app_id"] == "test.lag" for p in rows)
+              and by_key[phone].get(DEVICE) == phone_device
+              and by_key[phone].get(ENABLED) is enabled
+              and by_key[second].get(DEVICE) == secondary["device_id"]
+              and by_key[second].get(ENABLED) is True, label)
 
     replace = change in ("move", "logout", "remove")
     with (gateway(partial(record, old)) as original,
@@ -181,17 +193,20 @@ def exercise(hs, change, author, member, *, operator=None):
                     received.wait_for(lambda: len(old) >= 3, timeout=4)
                     check(ids(old) == [first], "neither the retry nor the queued push reached the locked account")
                 request(hs, "PUT", lock_path, {"locked": False}, operator)
+            elif change == "handover":
+                # Only the session changes. Even the gateway URL stays the same.
+                check_devices(primary["device_id"], "the phone and witness started on separate devices")
+                register(phone, original, token=other)
+                check_devices(secondary["device_id"], "the second session took over the phone before logout")
+                request(hs, "POST", api + "/logout", {}, reader)
+                check(logged_out(reader) and not expired.is_set(), "the original session ended before the 503")
+                check_devices(secondary["device_id"], "both registrations survived the original session's logout")
             elif change == "disable":
                 def set_phone_enabled(enabled):
                     register(phone, original, enabled=enabled)
-                    rows = request(hs, "GET", api + "/pushers", token=reader)["pushers"]
-                    by_key = {p["pushkey"]: p for p in rows}
-                    check(len(rows) == 2 and set(by_key) == {phone, second}
-                          and by_key[phone].get(DEVICE) == primary["device_id"]
-                          and by_key[phone].get(ENABLED) is enabled
-                          and by_key[second].get(DEVICE) == secondary["device_id"]
-                          and by_key[second].get(ENABLED) is True,
-                          f"phone enabled={enabled} and witness enabled on their original devices")
+                    check_devices(primary["device_id"],
+                                  f"phone enabled={enabled} and witness enabled on their original devices",
+                                  enabled=enabled)
 
                 set_phone_enabled(False)
                 disabled = send("disabled")
@@ -295,7 +310,7 @@ def exercise(hs, change, author, member, *, operator=None):
             request(hs, "POST", api + "/logout/all", {}, other)
             check(logged_out(other), "logout/all ended the witness session")
             check(pushers(login()) == [], "a new login saw neither pusher after logout/all")
-    elif change in ("lock", "disable"):
+    elif change in ("lock", "disable", "handover"):
         check(not expired.is_set(), f"the {change} gateway stayed open until release")
         check_batch(f"{change.title()} gateway", old, [first, fresh], phone, room, sender)
         check_batch(f"{change.title()} witness", witness, [*expected, fresh], second, room, sender)
