@@ -357,7 +357,7 @@ async fn check_pusher_rejection(store: &dyn asaroton_store::Store) -> asaroton_s
             !store.push_is_current(&current, id, Joined).await?,
             "{field}"
         );
-        assert!(store.pushers(user).await?.is_empty());
+        assert_eq!(store.pushers(user).await?, Vec::new(), "{field}");
     }
 
     // A user can have several keys for one app, or reuse a key in another app.
@@ -405,6 +405,6 @@ async fn check_pusher_rejection(store: &dyn asaroton_store::Store) -> asaroton_s
         assert!(!store.push_is_current(&sent, id, recipient).await?);
     }
     assert!(store.delete_pusher_if_unchanged(&sent).await?);
-    assert!(store.pushers(user).await?.is_empty());
+    assert_eq!(store.pushers(user).await?, Vec::new());
     Ok(())
 }
