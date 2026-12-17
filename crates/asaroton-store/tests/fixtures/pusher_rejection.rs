@@ -61,14 +61,20 @@ async fn check_pusher_rejection(store: &dyn asaroton_store::Store) -> asaroton_s
         access_token: None,
     };
 
-    // An invite can arrive before any local membership exists. For members,
-    // only a current join by this recipient in this event's room counts.
+    let invite = |stream_ordering, outlier| Invitee {
+        stream_ordering,
+        outlier,
+    };
+    let mut first_invite = None;
     store.set_pusher(sent.clone()).await?;
     assert!(!store.push_is_current(&sent, id, Joined).await?);
-    assert!(store.push_is_current(&sent, id, Invitee).await?);
+    assert!(store.push_is_current(&sent, id, invite(0, true)).await?);
+    assert!(!store.push_is_current(&sent, id, invite(0, false)).await?);
     for (target, member, membership, name, expected) in [
         (room, sender, "join", "Sender", false),
         (other_room, user, "join", "Elsewhere", false),
+        (room, user, "invite", "Invited", false),
+        (room, user, "invite", "Replacement", false),
         (room, user, "JOIN", "Wrong case", false),
         (room, user, "join", "First", true),
         (room, user, "join", "Renamed", true),
@@ -85,7 +91,7 @@ async fn check_pusher_rejection(store: &dyn asaroton_store::Store) -> asaroton_s
         .build(&rules, &signer, ruma::server_name!("example.org"))?;
         let (ty, key) = pdu.state_tuple().unwrap();
         let delta = vec![((ty, key.to_owned()), pdu.event_id().to_owned())];
-        store
+        let persisted = store
             .persist_event(asaroton_store::PersistEvent {
                 pdu,
                 state: asaroton_store::EventState::New {
@@ -107,6 +113,42 @@ async fn check_pusher_rejection(store: &dyn asaroton_store::Store) -> asaroton_s
             expected,
             "{name}"
         );
+        if target != room || member != user {
+            // Only an outlier may precede the recipient's first membership.
+            assert!(store.push_is_current(&sent, id, invite(0, true)).await?);
+            assert!(!store.push_is_current(&sent, id, invite(0, false)).await?);
+        }
+        if membership != "invite" {
+            continue;
+        }
+        let Some(old) = &first_invite else {
+            first_invite = Some(persisted.event_id);
+            continue;
+        };
+        let at = persisted.stream_ordering;
+        let current = &persisted.event_id;
+        for outlier in [false, true] {
+            // Promotion can change the position without changing the invite ID.
+            for queued in [at - 1, at] {
+                let recipient = invite(queued, outlier);
+                assert!(store.push_is_current(&sent, current, recipient).await?);
+            }
+            // A different invite supersedes all but strictly newer outliers.
+            for (queued, pending) in [(at - 1, false), (at, false), (at + 1, outlier)] {
+                let recipient = invite(queued, outlier);
+                assert_eq!(
+                    store.push_is_current(&sent, old, recipient).await?,
+                    pending,
+                    "{recipient:?} against replacement at {at}"
+                );
+            }
+        }
+        let mut changed = sent.clone();
+        changed.lang = "en".into();
+        store.set_pusher(changed).await?;
+        let recipient = invite(at, false);
+        assert!(!store.push_is_current(&sent, current, recipient).await?);
+        store.set_pusher(sent.clone()).await?;
     }
     assert!(store.delete_pusher_if_unchanged(&sent).await?);
 
@@ -177,7 +219,8 @@ async fn check_pusher_rejection(store: &dyn asaroton_store::Store) -> asaroton_s
 
     // Keep the registration fixed while only the event's availability changes.
     store.set_pusher(sent.clone()).await?;
-    for recipient in [Joined, Invitee] {
+    let recipients = [Joined, invite(i64::MAX, true)];
+    for recipient in recipients {
         assert!(
             !store
                 .push_is_current(&sent, ruma::event_id!("$missing"), recipient)
@@ -187,7 +230,7 @@ async fn check_pusher_rejection(store: &dyn asaroton_store::Store) -> asaroton_s
     }
     let redacted = asaroton_core::redaction::redact_pdu(&message, &rules, None)?;
     store.redact_event(id, &redacted).await?;
-    for recipient in [Joined, Invitee] {
+    for recipient in recipients {
         assert!(!store.push_is_current(&sent, id, recipient).await?);
     }
     assert!(store.delete_pusher_if_unchanged(&sent).await?);

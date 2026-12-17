@@ -87,62 +87,8 @@ type PusherKey = (OwnedUserId, String, String);
 /// Keep the stable event ID even if an outlier gets a new stream position.
 struct QueuedNotification {
     event_id: OwnedEventId,
-    invite: Option<Box<QueuedInvite>>,
+    recipient: PushRecipient,
     body: Value,
-}
-
-struct QueuedInvite {
-    room_id: OwnedRoomId,
-    stream_ordering: i64,
-    outlier: bool,
-}
-
-impl QueuedInvite {
-    async fn pending(
-        &self,
-        services: &Services,
-        invitee: &ruma::UserId,
-        event_id: &EventId,
-    ) -> asaroton_store::Result<bool> {
-        let current = services
-            .store
-            .get_membership(&self.room_id, invitee)
-            .await?;
-        Ok(invite_is_pending(
-            event_id,
-            self.stream_ordering,
-            self.outlier,
-            current
-                .as_ref()
-                .map(|m| (m.event_id.as_ref(), m.stream_ordering)),
-        ))
-    }
-}
-
-impl QueuedNotification {
-    async fn is_current(
-        &self,
-        services: &Services,
-        pusher: &Pusher,
-    ) -> asaroton_store::Result<bool> {
-        let recipient = if let Some(invite) = &self.invite {
-            if !invite
-                .pending(services, &pusher.user_id, &self.event_id)
-                .await?
-            {
-                return Ok(false);
-            }
-            PushRecipient::Invitee
-        } else {
-            // Selection checked membership at the event. Recheck the current
-            // membership together with the event and the registration.
-            PushRecipient::Joined
-        };
-        services
-            .store
-            .push_is_current(pusher, &self.event_id, recipient)
-            .await
-    }
 }
 
 /// Keep the registration as it was when this notification was made.
@@ -513,10 +459,9 @@ async fn pushes_for_event(
     ev: asaroton_store::StoredEvent,
     with_pushers: &HashSet<OwnedUserId>,
 ) -> ServiceResult<Vec<Push>> {
-    // Keep the extra invitation data off the common path for joined members.
     enum Recipient {
         JoinedAt(i64),
-        Invitee(Box<QueuedInvite>),
+        Invitee,
     }
 
     // A redaction can land before either worker reads the original event.
@@ -537,13 +482,16 @@ async fn pushes_for_event(
     if let Some(invitee) = invitee_of(&ev.pdu) {
         recipients.retain(|(user, _)| user != &invitee);
         if services.is_local(&invitee) && with_pushers.contains(&invitee) {
-            let invite = QueuedInvite {
-                room_id: room_id.to_owned(),
-                stream_ordering: ev.stream_ordering,
-                outlier: ev.outlier,
-            };
-            if invite.pending(services, &invitee, ev.event_id()).await? {
-                recipients.push((invitee, Recipient::Invitee(Box::new(invite))));
+            let current = services.store.get_membership(room_id, &invitee).await?;
+            if invite_is_pending(
+                ev.event_id(),
+                ev.stream_ordering,
+                ev.outlier,
+                current
+                    .as_ref()
+                    .map(|m| (m.event_id.as_ref(), m.stream_ordering)),
+            ) {
+                recipients.push((invitee, Recipient::Invitee));
             }
         }
     }
@@ -604,9 +552,12 @@ async fn pushes_for_event(
         let unread = unread_total(services, &user_id).await;
         let notification = Arc::new(QueuedNotification {
             event_id: ev.event_id().to_owned(),
-            invite: match recipient {
-                Recipient::Invitee(invite) => Some(invite),
-                Recipient::JoinedAt(_) => None,
+            recipient: match recipient {
+                Recipient::Invitee => PushRecipient::Invitee {
+                    stream_ordering: ev.stream_ordering,
+                    outlier: ev.outlier,
+                },
+                Recipient::JoinedAt(_) => PushRecipient::Joined,
             },
             body: build_notification(services, room_id, &ev, &user_id, tweaks, unread).await?,
         });
@@ -745,7 +696,11 @@ async fn deliver(
     for attempt in 0..3 {
         // Membership, the event or the registration can change while
         // this job is queued or backing off.
-        let response = match notification.is_current(services, pusher).await {
+        let response = match services
+            .store
+            .push_is_current(pusher, &notification.event_id, notification.recipient)
+            .await
+        {
             Ok(false) => return,
             Ok(true) => Some(
                 outbound

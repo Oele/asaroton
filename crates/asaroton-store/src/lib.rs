@@ -1225,10 +1225,10 @@ pub trait E2eeStore: Send + Sync {
     async fn set_push_rules(&self, user_id: &UserId, ruleset: &serde_json::Value) -> Result<i64>;
     async fn set_pusher(&self, pusher: Pusher) -> Result<()>;
     async fn delete_pusher(&self, user_id: &UserId, app_id: &str, pushkey: &str) -> Result<()>;
-    /// Check the exact registration and the presence of the unredacted event
-    /// before each delivery. For a joined recipient, check membership in the
-    /// event's room in the same snapshot. For an invitee, the caller checks
-    /// the pending invitation separately.
+    /// Check the exact registration, unredacted event and recipient's room
+    /// membership in one snapshot before each delivery. An invitation must
+    /// match the current membership event, except that a queued outlier also
+    /// qualifies if membership is absent or strictly older.
     async fn push_is_current(
         &self,
         p: &Pusher,

@@ -746,8 +746,25 @@ pub struct ToDeviceMessage {
 pub enum PushRecipient {
     /// The recipient must still be joined to the event's room.
     Joined,
-    /// The caller checks that the invitation is still pending.
-    Invitee,
+    /// The invitation must still be pending. Use its position and outlier
+    /// status at selection time, since promotion can change both.
+    Invitee {
+        stream_ordering: StreamOrdering,
+        outlier: bool,
+    },
+}
+
+impl PushRecipient {
+    /// Only a queued outlier can precede its projection into room membership.
+    pub(crate) fn outlier_position(self) -> Option<StreamOrdering> {
+        match self {
+            Self::Invitee {
+                stream_ordering,
+                outlier: true,
+            } => Some(stream_ordering),
+            _ => None,
+        }
+    }
 }
 
 /// A pusher.

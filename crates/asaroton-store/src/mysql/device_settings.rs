@@ -312,13 +312,14 @@ impl MySqlStore {
              AND app_hash=UNHEX(SHA2(?,256)) AND app_id=?
              AND pushkey_hash=UNHEX(SHA2(?,256)) AND pushkey=?
              AND EXISTS (
-                 SELECT 1 FROM events e WHERE e.event_hash=UNHEX(SHA2(?,256))
-                 AND e.event_id=? AND e.original_json IS NULL
-                 AND (? OR EXISTS (
-                     SELECT 1 FROM room_memberships m WHERE m.room_pk=e.room_pk
+                 SELECT 1 FROM events e
+                 LEFT JOIN room_memberships m ON m.room_pk=e.room_pk
                      AND m.user_hash=UNHEX(SHA2(?,256)) AND m.user_id=?
-                     AND CAST(m.membership AS BINARY)=_binary'join'
-                 ))
+                 WHERE e.event_hash=UNHEX(SHA2(?,256)) AND e.event_id=? AND e.original_json IS NULL
+                 AND CASE WHEN ? THEN CAST(m.membership AS BINARY)=_binary'join'
+                          ELSE m.event_pk=e.id OR
+                               (? IS NOT NULL AND (m.event_pk IS NULL OR m.stream_ordering < ?))
+                     END
              )",
         )
         .bind(owner)
@@ -327,11 +328,13 @@ impl MySqlStore {
         .bind(p.app_id.as_bytes())
         .bind(p.pushkey.as_bytes())
         .bind(p.pushkey.as_bytes())
-        .bind(event)
-        .bind(event)
-        .bind(recipient == crate::PushRecipient::Invitee)
         .bind(owner)
         .bind(owner)
+        .bind(event)
+        .bind(event)
+        .bind(recipient == crate::PushRecipient::Joined)
+        .bind(recipient.outlier_position())
+        .bind(recipient.outlier_position())
         .fetch_optional(&self.pool)
         .await?;
         let Some(row) = row else {

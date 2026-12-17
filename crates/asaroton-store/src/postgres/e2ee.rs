@@ -848,18 +848,21 @@ impl E2eeStore for PostgresStore {
                     profile_tag, lang, data, access_token, pusher_enabled, pusher_device_id
              FROM pushers WHERE user_id = $1 AND app_id = $2 AND pushkey = $3
              AND EXISTS (
-                 SELECT 1 FROM events e WHERE e.event_id = $4 AND e.original_json IS NULL
-                 AND ($5 OR EXISTS (
-                     SELECT 1 FROM room_memberships m
-                     WHERE m.room_id = e.room_id AND m.user_id = $1 AND m.membership = 'join'
-                 ))
+                 SELECT 1 FROM events e
+                 LEFT JOIN room_memberships m ON m.room_id = e.room_id AND m.user_id = $1
+                 WHERE e.event_id = $4 AND e.original_json IS NULL
+                 AND CASE WHEN $5 THEN m.membership = 'join'
+                          ELSE m.event_id = e.event_id OR
+                               ($6::bigint IS NOT NULL AND (m.event_id IS NULL OR m.stream_ordering < $6))
+                     END
              )",
         )
         .bind(p.user_id.as_str())
         .bind(&p.app_id)
         .bind(&p.pushkey)
         .bind(event_id.as_str())
-        .bind(recipient == crate::PushRecipient::Invitee)
+        .bind(recipient == crate::PushRecipient::Joined)
+        .bind(recipient.outlier_position())
         .fetch_optional(&self.pool)
         .await?
         .as_ref()
