@@ -8,7 +8,8 @@ servers, and checks what those servers receive:
     in the meantime and also across a restart;
   * rate limits, lost answers, 401, 404 and 5xx keep the batch; 400 and 403 discard it;
   * a destination's Retry-After is honoured, and `{}` counts as an acceptance;
-  * a batch the destination calls too large is sent again in smaller parts;
+  * a batch the destination calls too large is split. If one item is still too large,
+    only that item is discarded and the next one is delivered after the requested delay;
   * transactions with only EDUs are coalesced, spaced and held under the ceiling, while
     events and to-device messages go out at once;
   * passing the ceiling is logged as an error;
@@ -96,10 +97,10 @@ def same_transaction(reqs, what):
     check(len({r["raw"] for r in reqs}) == 1, f"{what}: every attempt carries the same body")
 
 
-def pending_rows(peer):
+def pending_rows(peer, seconds=5):
     rows = query(f"""SELECT o.id, o.edu_json, d.retry_last_ts + d.retry_interval_ms
                      FROM federation_outbox o JOIN federation_destinations d USING (destination)
-                     WHERE o.destination = '{peer.name}' AND d.retry_interval_ms = 5000
+                     WHERE o.destination = '{peer.name}' AND d.retry_interval_ms = {seconds * 1000}
                      ORDER BY o.id""")
     return [(row_id, json.loads(edu), int(deadline) / 1000) for row_id, edu, deadline in rows]
 
@@ -124,8 +125,68 @@ def wait_for_delivery(peer, attempts):
     return peer.requests()
 
 
+def queue_pair(hs, token, peer, *, reject_first):
+    # A refused warm-up leaves an empty queue with enough backoff to enqueue a pair.
+    peer.script += [(403, {"errcode": "M_FORBIDDEN"}, {"Retry-After": "3"}),
+                    (413, b"too large", None, "text/plain")]
+    if reject_first:
+        peer.script.append((413, b"still too large", {"Retry-After": "7"}, "text/plain"))
+    hs.to_device(token, peer, f"{peer.label}-1")
+
+    def discarded():
+        return peer.count() == 1 and query(f"""
+            SELECT retry_last_ts FROM federation_destinations
+            WHERE destination = '{peer.name}' AND retry_interval_ms = 3000
+            AND NOT EXISTS (SELECT 1 FROM federation_outbox WHERE destination = '{peer.name}')""")
+
+    assert wait_for(discarded, 5, 0.1), peer.label
+    for i in (2, 3):
+        hs.to_device(token, peer, f"{peer.label}-{i}")
+    pair = pending_rows(peer, 3)
+    assert len(pair) == 2 and time.time() < pair[0][2] and peer.count() == 1, (peer.label, pair)
+    return pair
+
+
+def check_split(hs, peer, pair, *, reject_first):
+    if reject_first:
+        # A saved failure alone can precede deletion. Wait for the surviving row.
+        remaining = None
+
+        def discarded():
+            nonlocal remaining
+            if peer.count() != 3:
+                return False
+            rows = pending_rows(peer, 7)
+            if len(rows) != 1:
+                return False
+            [remaining] = rows
+            return True
+
+        assert wait_for(discarded, 8, 0.1), "413: expected one row during the saved 7 s backoff"
+        check(remaining[:2] == pair[1][:2], "413: only the second row survives the single-item refusal")
+
+    r = wait_for_delivery(peer, 4)
+    if len(r) != 4:
+        check(False, f"{peer.label}: expected four requests, got {len(r)}")
+        return
+    first, second = [row[1] for row in pair]
+    check(markers(r[0]) == [f"{peer.label}-1"] and markers(r[1]) == [f"{peer.label}-2", f"{peer.label}-3"]
+          and [req["body"]["edus"] for req in r[1:]] == [[first, second], [first], [second]],
+          f"{peer.label}: the pair and both parts carry their exact queued messages")
+    check(len({req["txn"] for req in r}) == 4, f"{peer.label}: each batch has its own transaction ID")
+    check(r[1]["t"] >= pair[0][2], f"{peer.label}: the pair respects the initial retry deadline")
+    failures = hs.log_lines(f"transaction failed destination={peer.name}")
+    if reject_first:
+        check(len(failures) == 2 and "answered 413 " in failures[1] and 'action="discard"' in failures[1]
+              and f"txn_id={r[2]['txn']}" in failures[1], "413: the sender discards the oversized item")
+        check(r[3]["t"] >= remaining[2], "413: the second item respects the single-item retry deadline")
+    else:
+        check(len(failures) == 1, "413: both parts succeed after the split")
+
+
 def main():
-    labels = ["limited", "busy", "silent", "nokey", "notfound", "down", "denied", "malformed", "small", "queued", "restart", "room"]
+    labels = ["limited", "busy", "silent", "nokey", "notfound", "down", "denied", "malformed",
+              "small", "oversized", "queued", "restart", "room"]
     run_lab(labels, run)
 
 
@@ -142,18 +203,12 @@ def run(hs, peers):
     p["notfound"].script += [(404, b"<html>\n  <body>Not Found</body>\n</html>\n", None, "text/html")]
     p["denied"].script += [(403, {"errcode": "M_FORBIDDEN", "error": "Federation denied with sender.test"})]
     p["malformed"].script += [(400, {"errcode": "M_BAD_JSON", "error": "mock"})]
-    p["small"].script += [(403, {"errcode": "M_FORBIDDEN", "error": "mock"}), (413, b"too large", None, "text/plain")]
     # Leave enough time to observe the pending rows before the first retry.
     unavailable = (503, {"errcode": "M_UNKNOWN", "error": "mock"}, {"Retry-After": "5"})
     p["queued"].script += [unavailable]
     p["down"].script += [(503, {"errcode": "M_UNKNOWN", "error": "down"})] * 2
-    for label in ["limited", "busy", "silent", "nokey", "notfound", "down", "denied", "malformed", "small", "queued"]:
+    for label in ["limited", "busy", "silent", "nokey", "notfound", "down", "denied", "malformed", "queued"]:
         hs.to_device(token, p[label], f"{label}-1")
-
-    # While "small" backs off after its discard, two more arrive and make one batch.
-    wait_for(lambda: p["small"].count() >= 1, 5)
-    hs.to_device(token, p["small"], "small-2")
-    hs.to_device(token, p["small"], "small-3")
 
     # While "queued" backs off, more arrives for it: the retry must not change.
     peer = p["queued"]
@@ -165,8 +220,11 @@ def run(hs, peers):
           and time.time() < queued_until,
           "queued: both rows coexist during the first backoff")
 
-    # Allow for the ordinary 2 s and 4 s waits and the requested 3 s and 5 s waits.
-    time.sleep(8.5)
+    # Both splits run alongside the other destinations' retries.
+    small = queue_pair(hs, token, p["small"], reject_first=False)
+    oversized = queue_pair(hs, token, p["oversized"], reject_first=True)
+    check_split(hs, p["oversized"], oversized, reject_first=True)
+    check_split(hs, p["small"], small, reject_first=False)
 
     r = p["limited"].requests()
     check(len(r) == 2, f"429: retried once and then delivered ({len(r)} requests)")
@@ -226,11 +284,6 @@ def run(hs, peers):
         check(len(lines) == 2 and all('action="discard"' in line for line in lines), f"{status}: logged as discards ({len(lines)})")
         want = ["WARN", "DEBUG"] if status == 403 else ["WARN", "WARN"]
         check(levels == want, f"{status}: levels {levels}, want {want}")
-
-    r = p["small"].requests()
-    got = [markers(x) for x in r]
-    check(got == [["small-1"], ["small-2", "small-3"], ["small-2"], ["small-3"]], f"413: the batch is sent again in smaller parts ({got})")
-    check(len({x["txn"] for x in r}) == len(r), "413: each part is a transaction of its own")
 
     r = wait_for_delivery(p["queued"], 3)
     got = [markers(x) for x in r]
