@@ -45,6 +45,8 @@ const MAX_EDUS: usize = 100;
 const MAX_ITEMS: usize = MAX_PDUS + MAX_EDUS;
 const MIN_RETRY: Duration = Duration::from_secs(2);
 const MAX_RETRY: Duration = Duration::from_hours(1);
+/// A local storage failure does not change the destination's retry interval.
+const STORE_RETRY: Duration = Duration::from_secs(5);
 /// Contact from a destination brings its next try forward at most once in this time, so a
 /// server that can reach us while we cannot reach it is not tried much more often than the
 /// backoff says.
@@ -723,10 +725,16 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
     let mut asked_until: Option<Ts> = None;
     let mut contact_reset: Option<Instant> = None;
     loop {
-        let state = store
-            .destination_state(&destination)
-            .await
-            .unwrap_or_default();
+        // The store returns the default for a new destination. A read failure
+        // leaves its deadline unknown, even when we already have a pending batch.
+        let state = match store.destination_state(&destination).await {
+            Ok(state) => state,
+            Err(error) => {
+                tracing::error!(%destination, %error, "reading federation retry state");
+                tokio::time::sleep(STORE_RETRY).await;
+                continue;
+            }
+        };
         let now = now_ts();
         if let Some(wait) = backoff_left(&state, now) {
             let opens_in = contact_opens_in(asked_until, contact_reset, now, Instant::now());
@@ -771,7 +779,7 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                     }
                     Err(e) => {
                         tracing::error!(error = %e, %destination, "outbox read failed");
-                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        tokio::time::sleep(STORE_RETRY).await;
                         continue;
                     }
                 };
@@ -842,7 +850,7 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                 {
                     tracing::error!(%destination, %txn_id, %error, "saving transaction receipt");
                     pending = Some(batch);
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    tokio::time::sleep(STORE_RETRY).await;
                     continue;
                 }
                 tracing::debug!(%destination, pdu_count, edu_count, edu_types = %batch.edu_types.join(","), %txn_id, "transaction sent");
@@ -877,18 +885,19 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                 let now = now_ts();
                 asked_until = requested
                     .map(|d| now.saturating_add(i64::try_from(d.as_millis()).unwrap_or(i64::MAX)));
-                let _ = store
-                    .set_destination_state(
-                        &destination,
-                        &DestinationState {
-                            failure_ts: state.failure_ts.or(Some(now)),
-                            retry_last_ts: Some(now),
-                            retry_interval_ms: i64::try_from(next.as_millis()).unwrap_or(i64::MAX),
-                            last_successful_ts: state.last_successful_ts,
-                            last_failure: Some(kind),
-                        },
-                    )
-                    .await;
+                // Save the delay before making another attempt. The deadline stays
+                // relative to the original failure even if the write needs retries.
+                let failed = DestinationState {
+                    failure_ts: state.failure_ts.or(Some(now)),
+                    retry_last_ts: Some(now),
+                    retry_interval_ms: i64::try_from(next.as_millis()).unwrap_or(i64::MAX),
+                    last_successful_ts: state.last_successful_ts,
+                    last_failure: Some(kind),
+                };
+                while let Err(error) = store.set_destination_state(&destination, &failed).await {
+                    tracing::error!(%destination, %error, "saving federation retry state");
+                    tokio::time::sleep(STORE_RETRY).await;
+                }
                 // Logged once the failure is saved: a restart right after the warning then
                 // knows it was given, and the same failure again stays at debug.
                 if news {
