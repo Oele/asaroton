@@ -224,6 +224,14 @@ pub(super) async fn remove_device(
         .bind(device_id.as_str())
         .execute(&mut *conn)
         .await?;
+    // Take the device lock before removing its pushers, in the same order as set_pusher.
+    sqlx::query(
+        "DELETE FROM pushers WHERE user_id = $1 AND pusher_device_id = $2 AND kind = 'http'",
+    )
+    .bind(user_id.as_str())
+    .bind(device_id.as_str())
+    .execute(&mut *conn)
+    .await?;
     // Nothing fetches them any more, so nothing would delete them (tracker #138).
     sqlx::query("DELETE FROM to_device_messages WHERE user_id = $1 AND device_id = $2")
         .bind(user_id.as_str())

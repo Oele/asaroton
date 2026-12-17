@@ -54,6 +54,88 @@ async fn check_push_lock(
     store.set_suspended(user, false).await
 }
 
+async fn check_device_pusher_removal(
+    store: &dyn asaroton_store::Store,
+    unbound: &asaroton_store::Pusher,
+    event: &ruma::EventId,
+) -> asaroton_store::Result<()> {
+    use asaroton_store::{PushRecipient::Joined, Pusher};
+
+    let user = &unbound.user_id;
+    let other = user_id!("@other-push:example.org");
+    let phone = ruma::device_id!("PHONE");
+    let tablet = ruma::device_id!("phone");
+    let spaced = ruma::device_id!("PHONE ");
+    store
+        .create_user(asaroton_store::NewUser {
+            user_id: other.to_owned(),
+            password_hash: None,
+            display_name: None,
+            is_admin: false,
+            is_guest: false,
+            appservice_id: None,
+        })
+        .await?;
+    for device in [phone, tablet, spaced] {
+        store.create_device(user, device, None).await?;
+    }
+    store.create_device(other, phone, None).await?;
+    let bound = |key: &str, device: &ruma::DeviceId| Pusher {
+        pushkey: key.into(),
+        device_id: Some(device.to_string()),
+        access_token: Some("already-revoked".into()),
+        ..unbound.clone()
+    };
+    let active = bound("active", phone);
+    let disabled = Pusher {
+        enabled: false,
+        ..bound("disabled", phone)
+    };
+    let mail = Pusher {
+        kind: "email".into(),
+        ..bound("mail", phone)
+    };
+    let unrelated = Pusher {
+        user_id: other.to_owned(),
+        ..active.clone()
+    };
+    let moved = bound("moved", tablet);
+    let trailing = bound("trailing", spaced);
+    for p in [&active, &disabled, &mail, &unrelated, &trailing] {
+        store.set_pusher(p.clone()).await?;
+    }
+    // The same app and key moved to a different device before logout.
+    store.set_pusher(bound("moved", phone)).await?;
+    store.set_pusher(moved.clone()).await?;
+    assert!(store.push_is_current(&active, event, Joined).await?);
+    assert!(store.pushers(user).await?.contains(&disabled));
+    store.delete_device(user, phone).await?;
+    // A write authenticated before deletion must neither revive the phone
+    // nor replace a registration that has already moved to another device.
+    for late in [active.clone(), bound("moved", phone)] {
+        assert!(matches!(
+            store.set_pusher(late).await,
+            Err(asaroton_store::Error::NotFound("device"))
+        ));
+    }
+    assert!(!store.push_is_current(&active, event, Joined).await?);
+    let remaining = store.pushers(user).await?;
+    assert_eq!(remaining.len(), 4);
+    assert!(remaining.contains(&mail));
+    for survivor in [unbound, &moved, &trailing] {
+        assert!(remaining.contains(survivor));
+        assert!(store.push_is_current(survivor, event, Joined).await?);
+    }
+    assert_eq!(
+        store.pushers(other).await?,
+        std::slice::from_ref(&unrelated)
+    );
+    for p in [&moved, &trailing, &unrelated, &mail] {
+        assert!(store.delete_pusher_if_unchanged(p).await?);
+    }
+    Ok(())
+}
+
 async fn check_pusher_rejection(store: &dyn asaroton_store::Store) -> asaroton_store::Result<()> {
     use asaroton_store::PushRecipient::{Invitee, Joined};
 
@@ -236,6 +318,9 @@ async fn check_pusher_rejection(store: &dyn asaroton_store::Store) -> asaroton_s
     check_push_ignore(store, &sent, id, Joined, sender).await?;
     assert!(store.delete_pusher_if_unchanged(&sent).await?);
 
+    store
+        .create_device(user, ruma::device_id!("TABLET"), None)
+        .await?;
     // The same key can be registered again before the gateway answers.
     // Vary one field at a time so no other comparison can hide a missing one.
     let changes: &[Change] = &[
@@ -301,8 +386,10 @@ async fn check_pusher_rejection(store: &dyn asaroton_store::Store) -> asaroton_s
         assert!(store.delete_pusher_if_unchanged(other).await?);
     }
 
-    // Keep the registration fixed while only the event's availability changes.
     store.set_pusher(sent.clone()).await?;
+    check_device_pusher_removal(store, &sent, id).await?;
+
+    // Keep the registration fixed while only the event's availability changes.
     let recipients = [Joined, invite(i64::MAX, true)];
     for recipient in recipients {
         assert!(

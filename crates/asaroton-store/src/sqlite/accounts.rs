@@ -451,6 +451,11 @@ pub(super) async fn delete_device(
     sqlx::query("DELETE FROM devices WHERE user_id = ? AND device_id = ?")
         .bind(user.as_str())
         .bind(device.as_str())
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("DELETE FROM pushers WHERE user_id = ? AND pusher_device_id = ? AND kind = 'http'")
+        .bind(user.as_str())
+        .bind(device.as_str())
         .execute(conn)
         .await?;
     Ok(())

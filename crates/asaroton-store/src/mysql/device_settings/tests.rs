@@ -329,9 +329,13 @@ async fn verify(db: &MySqlStore) {
             ..destination(other, "mail", None)
         }]
     );
+    // The device and both registrations (including the disabled one) stay gone.
+    let recipient = user_id!("@push-rejection:example.org");
+    assert!(db.get_device(recipient, phone).await.unwrap().is_none());
+    assert!(store.pushers(recipient).await.unwrap().is_empty());
     // The push rules immediately follow the deletion of the global ignore list.
     let ignore = db
-        .account_data_since(user_id!("@push-rejection:example.org"), 0)
+        .account_data_since(recipient, 0)
         .await
         .unwrap()
         .pop()

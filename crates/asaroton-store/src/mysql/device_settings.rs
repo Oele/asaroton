@@ -165,6 +165,16 @@ impl MySqlStore {
 
     pub async fn set_pusher(&self, pusher: Pusher) -> Result<()> {
         let mut tx = self.pool.begin().await?;
+        if pusher.kind == "http"
+            && let Some(device) = pusher.device_id.as_deref()
+        {
+            let id = lock_account_id(&mut tx, &pusher.user_id)
+                .await?
+                .ok_or(Error::NotFound("device"))?;
+            device_pk(&mut tx, id, device.into())
+                .await?
+                .ok_or(Error::NotFound("device"))?;
+        }
         let owner = pusher.user_id.as_str().as_bytes();
         let app = pusher.app_id.as_bytes();
         let key = pusher.pushkey.as_bytes();

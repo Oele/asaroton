@@ -789,9 +789,14 @@ impl E2eeStore for PostgresStore {
     }
 
     async fn set_pusher(&self, p: Pusher) -> Result<()> {
-        sqlx::query(
+        // Hold the device through the upsert so a concurrent logout removes the
+        // registration or wins the lock first and leaves nothing to insert.
+        let written = sqlx::query(
             "INSERT INTO pushers (user_id, app_id, pushkey, kind, app_display_name, device_display_name, profile_tag, lang, data, created_ts, access_token, pusher_enabled, pusher_device_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13
+             WHERE $4 <> 'http' OR $13::text IS NULL OR EXISTS (
+                 SELECT 1 FROM devices WHERE user_id = $1 AND device_id = $13 FOR KEY SHARE
+             )
              ON CONFLICT (user_id, app_id, pushkey) DO UPDATE SET kind = EXCLUDED.kind, app_display_name = EXCLUDED.app_display_name,
                 device_display_name = EXCLUDED.device_display_name, profile_tag = EXCLUDED.profile_tag, lang = EXCLUDED.lang,
                 data = EXCLUDED.data, access_token = EXCLUDED.access_token, pusher_enabled = EXCLUDED.pusher_enabled, pusher_device_id = EXCLUDED.pusher_device_id",
@@ -811,6 +816,9 @@ impl E2eeStore for PostgresStore {
         .bind(&p.device_id)
         .execute(&self.pool)
         .await?;
+        if written.rows_affected() == 0 {
+            return Err(Error::NotFound("device"));
+        }
         Ok(())
     }
 

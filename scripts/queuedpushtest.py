@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Moving a pusher, switching its format, redacting messages, leaving a room,
+"""Moving a pusher, switching its format, logging out, redacting messages, leaving a room,
 locking an account or ignoring a sender stops stale pushes.
 Changing a display name preserves queued pushes in a room the user stays in.
 
@@ -24,6 +24,7 @@ def run(hs, peers):
     exercise(hs, "lock", "grace", "henry")
     exercise(hs, "ignore", "iris", "jack")
     exercise(hs, "format", "leo", "maya")
+    exercise(hs, "logout", "nora", "otto")
 
 
 def exercise(hs, change, author, member):
@@ -52,7 +53,28 @@ def exercise(hs, change, author, member):
         _, operator = admin(hs)
         lock_path = "/_matrix/client/v1/admin/lock/" + quote(recipient, safe="")
 
-    def register(key, port, *, id_only=False):
+    def login():
+        return request(hs, "POST", api + "/login", {
+            "type": "m.login.password", "identifier": {"type": "m.id.user", "user": member}, "password": "pwpwpwpw",
+        })["access_token"]
+
+    def pushers(token):
+        rows = request(hs, "GET", api + "/pushers", token=token)["pushers"]
+        return sorted((p["app_id"], p["pushkey"]) for p in rows)
+
+    def logged_out(token):
+        status, error = hs.req("GET", api + "/account/whoami", None, token)
+        return status == 401 and error.get("errcode") == "M_UNKNOWN_TOKEN"
+
+    other = reader
+    if change == "logout":
+        other = login()
+        a = request(hs, "GET", api + "/account/whoami", token=reader)
+        b = request(hs, "GET", api + "/account/whoami", token=other)
+        check(a["user_id"] == b["user_id"] == recipient and a["device_id"] != b["device_id"],
+              "the phone and witness belong to different sessions of the same reader")
+
+    def register(key, port, *, token=reader, id_only=False):
         data = {"url": f"http://127.0.0.1:{port}/_matrix/push/v1/notify"}
         if change == "format":
             data["tag"] = key
@@ -61,7 +83,7 @@ def exercise(hs, change, author, member):
         request(hs, "POST", api + "/pushers/set", {
             "app_id": "test.lag", "pushkey": key, "kind": "http", "app_display_name": "Test",
             "device_display_name": key, "lang": "en", "data": data,
-        }, reader)
+        }, token)
 
     def send(txn, target=room, token=writer):
         url = f"{api}/rooms/{quote(target, safe='')}/send/m.room.message/{txn}"
@@ -87,11 +109,12 @@ def exercise(hs, change, author, member):
     def ids(log):
         return [notice.get("event_id") for notice, _ in log]
 
+    replace = change in ("move", "logout")
     with (gateway(partial(record, old)) as original,
-          (gateway(partial(record, new)) if change == "move" else nullcontext()) as replacement,
+          (gateway(partial(record, new)) if replace else nullcontext()) as replacement,
           gateway(partial(record, witness)) as observer):
         register(phone, original)
-        register(second, observer)
+        register(second, observer, token=other)
         try:
             first = send("first")
             with received:
@@ -156,6 +179,20 @@ def exercise(hs, change, author, member):
             elif change == "format":
                 # Only the payload format changes. Even the gateway URL stays the same.
                 register(phone, original, id_only=True)
+            elif change == "logout":
+                request(hs, "POST", api + "/logout", {}, reader)
+                check(logged_out(reader) and not expired.is_set(), "the phone session ended before the 503")
+                check(pushers(other) == [("test.lag", second)], "only the witness pusher remained after logout")
+                after = send("after-logout")
+                with received:
+                    check(received.wait_for(lambda: after in ids(witness), timeout=5) and not expired.is_set(),
+                          "the witness received a new message after logout while the phone POST was still open")
+                release.set()
+                # Leave the key unregistered through the one-second retry delay.
+                # Replacing it too soon would hide a stale registration.
+                with received:
+                    received.wait_for(lambda: len(old) >= 4, timeout=3)
+                register(phone, replacement, token=other)
             else:
                 register(phone, replacement)
             fresh = send("fresh", fresh_room, fresh_writer)
@@ -163,7 +200,7 @@ def exercise(hs, change, author, member):
             release.set()
 
         # A fresh delivery on the same queue settles all earlier attempts.
-        destination = new if change == "move" else old
+        destination = new if replace else old
         with received:
             received.wait_for(lambda: fresh in ids(destination) and fresh in ids(witness), timeout=6)
 
@@ -202,6 +239,14 @@ def exercise(hs, change, author, member):
         delivered = [first, before_rename, fresh] if change == "leave" else [first, fresh]
         verify(f"{change.title()} gateway", old, delivered, phone)
         verify(f"{change.title()} witness", witness, [*expected, fresh], second)
+    elif change == "logout":
+        check(not expired.is_set(), "the phone request stayed open until release")
+        check_batch("Logged-out phone", old, [first], phone, room, sender)
+        check_batch("Reused key on the other device", new, [fresh], phone, room, sender)
+        check_batch("Logout witness", witness, [first, queued, after, fresh], second, room, sender)
+        request(hs, "POST", api + "/logout/all", {}, other)
+        check(logged_out(other), "logout/all ended the witness session")
+        check(pushers(login()) == [], "a new login saw neither pusher after logout/all")
     elif change == "lock":
         check(not expired.is_set(), "the lock gateway stayed open until release")
         check_batch("Lock gateway", old, [first, fresh], phone, room, sender)

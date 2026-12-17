@@ -259,7 +259,7 @@ pub trait UserStore:
         ip: Option<&str>,
         user_agent: Option<&str>,
     ) -> Result<()>;
-    /// Delete the device and every token bound to it.
+    /// Delete the device, its tokens and its HTTP pushers in the same transaction.
     async fn delete_device(&self, user_id: &UserId, device_id: &DeviceId) -> Result<()>;
 
     async fn create_access_token(&self, token: AccessToken) -> Result<()>;
@@ -1223,6 +1223,8 @@ pub trait E2eeStore: Send + Sync {
     async fn get_push_rules(&self, user_id: &UserId) -> Result<Option<(serde_json::Value, i64)>>;
     /// Store the ruleset and return the account-data stream id it was published at.
     async fn set_push_rules(&self, user_id: &UserId, ruleset: &serde_json::Value) -> Result<i64>;
+    /// A device-bound HTTP registration requires the device to exist at write time.
+    /// A delayed write after device deletion must not recreate its pusher.
     async fn set_pusher(&self, pusher: Pusher) -> Result<()>;
     async fn delete_pusher(&self, user_id: &UserId, app_id: &str, pushkey: &str) -> Result<()>;
     /// Before each delivery, check the account lock, exact registration,

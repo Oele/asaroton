@@ -315,6 +315,14 @@ pub(super) async fn delete_device_in(
     .bind(key)
     .execute(&mut **tx)
     .await?;
+    sqlx::query(
+        "DELETE p FROM pushers p JOIN users u ON u.user_hash=p.user_hash AND u.user_id=p.user_id
+         WHERE u.id=? AND CAST(p.pusher_device_id AS BINARY)=? AND p.kind=_binary'http'",
+    )
+    .bind(owner)
+    .bind(key)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
