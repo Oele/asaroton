@@ -23,16 +23,45 @@ Usage: scripts/fedcontacttest.py [--keep]     (--keep leaves the work directory 
 """
 import time, urllib.parse
 
-from fedlab import check, run_lab, wait_for
+from fedlab import check, query, run_lab, wait_for
+from fedsendertest import markers, same_transaction
 
 FAIL = (500, {"errcode": "M_UNKNOWN", "error": "mock: down"})
 
 
-def contact(hs, peer, user_id):
+def saved_backoff(peer, attempts, seconds, *, queued=1, timeout=25):
+    # The mock counts a request before it replies. Wait for the sender to save
+    # the failure and, for a refusal, to remove the original outbox row too.
+    deadline = None
+
+    def ready():
+        nonlocal deadline
+        if peer.count() < attempts:
+            return False
+        rows = query(f"""SELECT retry_last_ts, retry_interval_ms FROM federation_destinations
+                         WHERE destination = '{peer.name}' AND retry_last_ts IS NOT NULL
+                         AND retry_interval_ms = {seconds * 1000}
+                         AND (SELECT count(*) FROM federation_outbox
+                              WHERE destination = '{peer.name}') = {queued}""")
+        if not rows:
+            return False
+        failed, interval = map(int, rows[0])
+        deadline = (failed + interval) / 1000
+        # A contact in the same millisecond does not count as a later request.
+        return int(time.time() * 1000) > failed
+
+    assert wait_for(ready, timeout, 0.2), (peer.label, attempts, seconds, queued, peer.count())
+    assert peer.count() == attempts, (peer.label, attempts, peer.count())
+    return deadline
+
+
+def contact(hs, peer, user_id, deadline):
     """A signed request from the mock server, as a server that came back would make."""
+    started = time.time()
+    check(deadline - started > 4, f"{peer.label}: contact during backoff ({deadline - started:.1f} s left)")
     st, r = peer.fed(hs.fed, "GET", f"/_matrix/federation/v1/query/profile?user_id={urllib.parse.quote(user_id)}")
     check(st == 200, f"{peer.label}: its signed request is answered ({st} {r})")
-    return time.time()
+    return started
 
 
 def main():
@@ -51,25 +80,27 @@ def run(hs, peers):
         hs.to_device(token, p[label], f"{label}-1")
 
     # "asked" contacts us while the delay it asked for runs.
-    wait_for(lambda: p["asked"].count() >= 1, 5)
-    contact(hs, p["asked"], alice)
+    asked_until = saved_backoff(p["asked"], 1, 12, timeout=5)
+    contact(hs, p["asked"], alice, asked_until)
 
     # "back" contacts us early in its 16 s wait.
-    check(wait_for(lambda: p["back"].count() >= 4, 25), f"back: failed four times ({p['back'].count()} requests)")
-    contacted = contact(hs, p["back"], alice)
+    deadline = saved_backoff(p["back"], 4, 16)
+    contacted = contact(hs, p["back"], alice, deadline)
     wait_for(lambda: p["back"].count() >= 5, 20)
     r = p["back"].requests()
     check(len(r) == 5, f"back: delivered on the fifth try ({len(r)} requests)")
     if len(r) >= 5:
-        check(r[4]["t"] - contacted < 3, f"back: the retry follows the contact at once ({r[4]['t'] - contacted:.1f} s), not after the 16 s backoff")
+        gap = r[4]["t"] - contacted
+        check(0 <= gap < 3, f"back: the retry follows the contact at once ({gap:.1f} s)")
         check(r[4]["txn"] == r[0]["txn"], "back: the retry is the same transaction")
 
     # "oneway" contacts us in its 16 s wait; the early try fails too.
-    check(wait_for(lambda: p["oneway"].count() >= 4, 25), f"oneway: failed four times ({p['oneway'].count()} requests)")
-    contacted = contact(hs, p["oneway"], alice)
-    check(wait_for(lambda: p["oneway"].count() >= 5, 5), "oneway: its contact brings a try forward")
-    time.sleep(2)
-    contact(hs, p["oneway"], alice)
+    deadline = saved_backoff(p["oneway"], 4, 16)
+    contacted = contact(hs, p["oneway"], alice, deadline)
+    doubled_until = saved_backoff(p["oneway"], 5, 32, timeout=5)
+    gap = p["oneway"].requests()[4]["t"] - contacted
+    check(0 <= gap < 5, f"oneway: its contact brings a try forward ({gap:.1f} s)")
+    contact(hs, p["oneway"], alice, doubled_until)
 
     wait_for(lambda: p["quiet"].count() >= 5, 25)
     r = p["quiet"].requests()
@@ -83,35 +114,49 @@ def run(hs, peers):
     check(len(r) == 2, f"asked: delivered on the second try ({len(r)} requests)")
     if len(r) >= 2:
         gap = r[1]["t"] - r[0]["t"]
-        check(gap >= 11.5, f"asked: contact does not cut short the Retry-After of 12 s ({gap:.1f} s)")
+        check(r[1]["t"] >= asked_until, f"asked: contact does not cut short the Retry-After of 12 s ({gap:.1f} s)")
 
     wait_for(lambda: p["oneway"].count() >= 6, 40)
     r = p["oneway"].requests()
     check(len(r) == 6, f"oneway: delivered on the sixth try ({len(r)} requests)")
     if len(r) >= 6:
         gap = r[5]["t"] - r[4]["t"]
-        check(gap >= 30, f"oneway: after the early try failed, the interval doubled to 32 s ({gap:.1f} s), it did not start over")
+        check(r[5]["t"] >= doubled_until, f"oneway: the second contact respects the 32 s backoff ({gap:.1f} s)")
 
     lines = hs.log_lines("the destination contacted us")
     names = sorted(peer for peer in ("back", "oneway") for line in lines if p[peer].name in line)
     check(names == ["back", "oneway"], f"one log line each for back and oneway ({len(lines)} lines: {names})")
 
     # ---- contact that comes before the worker exists: after a restart, with nothing queued
-    p["restart"].script += [FAIL] * 3 + [(400, {"errcode": "M_BAD_JSON", "error": "mock"})]
-    hs.to_device(token, p["restart"], "restart-1")
-    check(wait_for(lambda: p["restart"].count() >= 4, 25), f"restart: tried four times ({p['restart'].count()} requests)")
-    refused = time.time()
+    peer = p["restart"]
+    peer.script += [FAIL] * 3 + [(400, {"errcode": "M_BAD_JSON", "error": "mock"})]
+    hs.to_device(token, peer, "restart-1")
+    deadline = saved_backoff(peer, 4, 16, queued=0)
+    refused = peer.requests()
+    same_transaction(refused, "restart")
+    check(markers(refused[0]) == ["restart-1"], "restart: the first message was refused")
     hs.stop()
     hs.start()
-    contact(hs, p["restart"], alice)
-    queued = hs.to_device(token, p["restart"], "restart-2")
-    backoff_ends = refused + 16
-    check(queued < backoff_ends - 4, f"restart: queued while the 16 s backoff still runs ({backoff_ends - queued:.1f} s left)")
-    wait_for(lambda: p["restart"].count() >= 5, 25)
-    r = p["restart"].requests()
-    check(len(r) == 5, f"restart: the new message arrives ({len(r)} requests)")
+    check(saved_backoff(peer, 4, 16, queued=0, timeout=5) == deadline, "restart: the original deadline survives")
+    contact(hs, peer, alice, deadline)
+    started = time.time()
+    hs.to_device(token, peer, "restart-2")
+    check(deadline - started > 4, f"restart: sent during the original backoff ({deadline - started:.1f} s left)")
+
+    def delivered():
+        return peer.count() >= 5 and query(f"""
+            SELECT last_successful_ts FROM federation_destinations
+            WHERE destination = '{peer.name}' AND last_successful_ts IS NOT NULL AND retry_interval_ms = 0
+            AND NOT EXISTS (SELECT 1 FROM federation_outbox WHERE destination = '{peer.name}')""")
+
+    check(bool(wait_for(delivered, 25, 0.2)), "restart: the queue drains and the backoff clears")
+    r = peer.requests()
+    check(len(r) == 5, f"restart: one more request ({len(r)} requests total)")
     if len(r) >= 5:
-        check(r[4]["t"] - queued < 3, f"restart: it goes out at once ({r[4]['t'] - queued:.1f} s after queueing)")
+        check(markers(r[4]) == ["restart-2"] and r[4]["txn"] != refused[0]["txn"],
+              "restart: only the new message arrives in a fresh transaction")
+        gap = r[4]["t"] - started
+        check(0 <= gap < 3, f"restart: the new message goes out at once ({gap:.1f} s)")
 
 
 if __name__ == "__main__":
