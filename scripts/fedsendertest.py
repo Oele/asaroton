@@ -27,6 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from fedlab import check, query, run_lab, wait_for
 
+
 def markers(req):
     """The test markers in a received transaction's to-device EDUs."""
     out = []
@@ -35,6 +36,27 @@ def markers(req):
             for devices in edu["content"]["messages"].values():
                 out += [c.get("marker") for c in devices.values()]
     return out
+
+
+def event_arrivals(reqs):
+    return [(pdu.get("content", {}).get("body"), req["t"])
+            for req in reqs for pdu in req["body"].get("pdus", [])]
+
+
+def device_arrivals(reqs):
+    return [(marker, req["t"]) for req in reqs for marker in markers(req)]
+
+
+def delivered_on_time(sent, arrivals, limit):
+    """Each distinct test message must arrive once, within its own time limit."""
+    return (len(arrivals) == len(sent) and {marker for marker, _ in arrivals} == sent.keys()
+            and all(0 <= arrived - sent[marker] < limit for marker, arrived in arrivals))
+
+
+def check_delivery(sent, arrivals, limit, what):
+    timings = [f"{marker} {arrived - sent[marker]:.3f} s" if marker in sent else f"unexpected {marker!r}"
+               for marker, arrived in arrivals]
+    check(delivered_on_time(sent, arrivals, limit), f"{what} ({', '.join(timings) or 'nothing arrived'})")
 
 
 def edu_only(req):
@@ -75,11 +97,12 @@ def send_during_typing(hs, token, room_id, alice, remote_user):
         storm = pool.submit(typing_storm, hs, token, room_id, alice, 3.0, 0.1)
         time.sleep(1.45)
         before_event = time.monotonic()
-        sent_event = hs.message(token, room_id, "prompt")
+        # Use the mock's wall clock for both sends. Delivery can precede the client response.
+        sent_event = time.time()
+        hs.message(token, room_id, "prompt")
         after_event = time.monotonic()
         time.sleep(0.6)
         before_device = time.monotonic()
-        # The mock destination timestamps incoming transactions with time.time().
         sent_device = time.time()
         st, reply = hs.req("PUT", f"/_matrix/client/v3/sendToDevice/m.test.marker/{uuid.uuid4().hex}",
                            {"messages": {remote_user: {"*": {"marker": "prompt"}}}}, token)
@@ -365,10 +388,8 @@ def run(hs, peers):
     sent_event, sent_device = send_during_typing(hs, token, room_id, alice, remote_user)
     time.sleep(2.5)
     r = room.requests(start)
-    with_event = [x for x in r if any(pdu.get("content", {}).get("body") == "prompt" for pdu in x["body"].get("pdus", []))]
-    with_device = [x for x in r if "prompt" in markers(x)]
-    check(len(with_event) == 1 and with_event[0]["t"] - sent_event < 0.5, "an event goes out at once during a typing burst" + (f" ({with_event[0]['t'] - sent_event:.2f} s)" if with_event else ""))
-    check(len(with_device) == 1 and with_device[0]["t"] - sent_device < 0.5, "a to-device message goes out at once during a typing burst" + (f" ({with_device[0]['t'] - sent_device:.2f} s)" if with_device else ""))
+    check_delivery({"prompt": sent_event}, event_arrivals(r), 0.5, "an event goes out at once during a typing burst")
+    check_delivery({"prompt": sent_device}, device_arrivals(r), 0.5, "a to-device message goes out at once during a typing burst")
     check(not hs.log_lines("outbound federation is unusually busy"), "no alarm under the default ceiling")
 
     # ---- the ceiling over all destinations: 6 a minute means 3 at once, then one per 10 s
@@ -383,14 +404,14 @@ def run(hs, peers):
     start = room.count()
     # Spaced out, so that each message is a transaction of its own and the minute's total
     # passes the ceiling whatever the batching.
-    sent = []
+    sent = {}
     for i in range(5):
-        sent.append(hs.message(token, room_id, f"ceiling {i}"))
+        marker = f"ceiling {i}"
+        sent[marker] = time.time()
+        hs.message(token, room_id, marker)
         time.sleep(0.3)
-    wait_for(lambda: sum(len(x["body"].get("pdus", [])) for x in room.requests(start)) >= 5, 5)
-    r = room.requests(start)
-    delivered = sum(len(x["body"].get("pdus", [])) for x in r)
-    check(delivered == 5 and r[-1]["t"] - sent[-1] < 1, "events are not subject to the ceiling")
+    wait_for(lambda: len(event_arrivals(room.requests(start))) >= len(sent), 5)
+    check_delivery(sent, event_arrivals(room.requests(start)), 1, "events are not subject to the ceiling")
     alarms = hs.log_lines("outbound federation is unusually busy")
     check(len(alarms) == 1 and " ERROR " in alarms[0], f"passing the ceiling is logged as an error, once ({len(alarms)} lines)")
 
