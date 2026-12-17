@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Moving a pusher, redacting messages or leaving a room stops stale pushes.
+"""Moving a pusher, redacting messages, leaving a room or locking an account stops stale pushes.
 Changing a display name preserves queued pushes in a room the user stays in.
 
 Usage: scripts/queuedpushtest.py [--keep]
@@ -13,12 +13,14 @@ from urllib.parse import quote
 from fedlab import check, run_lab
 from ownsendreadtest import request
 from pushlagtest import check_batch, gateway
+from roomadminfedtest import admin
 
 
 def run(hs, peers):
     exercise(hs, "move", "alice", "bob")
     exercise(hs, "redact", "carol", "dave")
     exercise(hs, "leave", "eve", "frank")
+    exercise(hs, "lock", "grace", "henry")
 
 
 def exercise(hs, change, author, member):
@@ -37,6 +39,9 @@ def exercise(hs, change, author, member):
     room = joined_room()
     fresh_room = joined_room() if change == "leave" else room
     path = f"{api}/rooms/{quote(room, safe='')}"
+    if change == "lock":
+        _, operator = admin(hs)
+        lock_path = "/_matrix/client/v1/admin/lock/" + quote(recipient, safe="")
 
     def register(key, port):
         request(hs, "POST", api + "/pushers/set", {
@@ -87,7 +92,7 @@ def exercise(hs, change, author, member):
             # The worker selects both pushers together for each event.
             with received:
                 ready = received.wait_for(lambda: ids(witness) == expected, timeout=5)
-                label = {"move": "the witness", "redact": "the redaction witness", "leave": "the leave witness"}[change]
+                label = "the witness" if change == "move" else f"the {change} witness"
                 check(ready and ids(old) == [first] and not expired.is_set(),
                       f"{label} saw all {len(expected)} messages while the first POST was open")
                 if not ready:
@@ -116,6 +121,18 @@ def exercise(hs, change, author, member):
                 current = request(hs, "GET", state, token=reader)
                 check(current.get("membership") == "join" and current.get("displayname") == "Franklin"
                       and not expired.is_set(), "the second room showed the new display name before the 503")
+            elif change == "lock":
+                request(hs, "PUT", lock_path, {"locked": True}, operator)
+                status, error = hs.req("GET", api + "/account/whoami", None, reader)
+                check(status == 401 and error.get("errcode") == "M_USER_LOCKED" and not expired.is_set(),
+                      "the reader's session was locked before the 503")
+                release.set()
+                # No push can mark the end of the queue while locked. Allow the
+                # one-second retry delay, then check both queues through unlock.
+                with received:
+                    received.wait_for(lambda: len(old) >= 3, timeout=4)
+                    check(ids(old) == [first], "neither the retry nor the queued push reached the locked account")
+                request(hs, "PUT", lock_path, {"locked": False}, operator)
             else:
                 register(phone, replacement)
             fresh = send("fresh", fresh_room)
@@ -147,6 +164,10 @@ def exercise(hs, change, author, member):
         check(not expired.is_set(), "the leave gateway stayed open until release")
         verify("Leave gateway", old, [first, before_rename, fresh], phone)
         verify("Leave witness", witness, [first, queued, before_rename, fresh], second)
+    elif change == "lock":
+        check(not expired.is_set(), "the lock gateway stayed open until release")
+        check_batch("Lock gateway", old, [first, fresh], phone, room, sender)
+        check_batch("Lock witness", witness, [first, queued, fresh], second, room, sender)
     elif change == "redact":
         # The redactions themselves are separate events with their own push rules.
         def messages(log):

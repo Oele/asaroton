@@ -1,3 +1,23 @@
+async fn check_push_lock(
+    store: &dyn asaroton_store::Store,
+    sent: &asaroton_store::Pusher,
+    event: &ruma::EventId,
+    recipient: asaroton_store::PushRecipient,
+) -> asaroton_store::Result<()> {
+    let user = &sent.user_id;
+    assert!(store.push_is_current(sent, event, recipient).await?);
+    store.set_locked(user, true).await?;
+    assert!(!store.push_is_current(sent, event, recipient).await?);
+    assert_eq!(store.pushers(user).await?, std::slice::from_ref(sent));
+    store.set_locked(user, false).await?;
+    assert!(store.push_is_current(sent, event, recipient).await?);
+
+    // Suspended users can still read messages.
+    store.set_suspended(user, true).await?;
+    assert!(store.push_is_current(sent, event, recipient).await?);
+    store.set_suspended(user, false).await
+}
+
 async fn check_pusher_rejection(store: &dyn asaroton_store::Store) -> asaroton_store::Result<()> {
     use asaroton_store::PushRecipient::{Invitee, Joined};
 
@@ -46,6 +66,16 @@ async fn check_pusher_rejection(store: &dyn asaroton_store::Store) -> asaroton_s
         .await?;
 
     let user = user_id!("@push-rejection:example.org");
+    store
+        .create_user(asaroton_store::NewUser {
+            user_id: user.to_owned(),
+            password_hash: None,
+            display_name: None,
+            is_admin: false,
+            is_guest: false,
+            appservice_id: None,
+        })
+        .await?;
     let sent = asaroton_store::Pusher {
         enabled: true,
         device_id: None,
@@ -122,6 +152,8 @@ async fn check_pusher_rejection(store: &dyn asaroton_store::Store) -> asaroton_s
             continue;
         }
         let Some(old) = &first_invite else {
+            let recipient = invite(persisted.stream_ordering, false);
+            check_push_lock(store, &sent, &persisted.event_id, recipient).await?;
             first_invite = Some(persisted.event_id);
             continue;
         };
@@ -150,6 +182,7 @@ async fn check_pusher_rejection(store: &dyn asaroton_store::Store) -> asaroton_s
         assert!(!store.push_is_current(&sent, current, recipient).await?);
         store.set_pusher(sent.clone()).await?;
     }
+    check_push_lock(store, &sent, id, Joined).await?;
     assert!(store.delete_pusher_if_unchanged(&sent).await?);
 
     // The same key can be registered again before the gateway answers.

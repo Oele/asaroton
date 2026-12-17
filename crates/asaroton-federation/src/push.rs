@@ -694,8 +694,8 @@ async fn deliver(
     let body = json!({ "notification": n });
     let mut delay = Duration::from_secs(1);
     for attempt in 0..3 {
-        // Membership, the event or the registration can change while
-        // this job is queued or backing off.
+        // The account can be locked and membership, the event or the
+        // registration can change while this job is queued or backing off.
         let response = match services
             .store
             .push_is_current(pusher, &notification.event_id, notification.recipient)

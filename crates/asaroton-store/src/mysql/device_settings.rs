@@ -311,6 +311,10 @@ impl MySqlStore {
              WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=?
              AND app_hash=UNHEX(SHA2(?,256)) AND app_id=?
              AND pushkey_hash=UNHEX(SHA2(?,256)) AND pushkey=?
+             AND NOT EXISTS (
+                 SELECT 1 FROM users u WHERE u.user_hash=pushers.user_hash
+                 AND u.user_id=pushers.user_id AND u.is_locked
+             )
              AND EXISTS (
                  SELECT 1 FROM events e
                  LEFT JOIN room_memberships m ON m.room_pk=e.room_pk
