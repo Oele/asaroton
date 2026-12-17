@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Moving a pusher, redacting messages or leaving a room stops stale pushes.
+Changing a display name preserves queued pushes in a room the user stays in.
 
 Usage: scripts/queuedpushtest.py [--keep]
 """
@@ -79,12 +80,16 @@ def exercise(hs, change, author, member):
                 if not received.wait_for(lambda: first in ids(old), timeout=5):
                     raise AssertionError("the original gateway never received the first message")
             queued = send("queued")
+            expected = [first, queued]
+            if change == "leave":
+                before_rename = send("before-rename", fresh_room)
+                expected.append(before_rename)
             # The worker selects both pushers together for each event.
             with received:
-                ready = received.wait_for(lambda: ids(witness) == [first, queued], timeout=5)
+                ready = received.wait_for(lambda: ids(witness) == expected, timeout=5)
                 label = {"move": "the witness", "redact": "the redaction witness", "leave": "the leave witness"}[change]
                 check(ready and ids(old) == [first] and not expired.is_set(),
-                      f"{label} saw both messages while the first POST was open")
+                      f"{label} saw all {len(expected)} messages while the first POST was open")
                 if not ready:
                     return
                 if change == "redact":
@@ -105,6 +110,12 @@ def exercise(hs, change, author, member):
                 joined = request(hs, "GET", api + "/joined_rooms", token=reader)["joined_rooms"]
                 check(room not in joined and fresh_room in joined and not expired.is_set(),
                       "the reader left the first room and stayed in the second before the 503")
+                user = quote(recipient, safe="")
+                request(hs, "PUT", f"{api}/profile/{user}/displayname", {"displayname": "Franklin"}, reader)
+                state = f"{api}/rooms/{quote(fresh_room, safe='')}/state/m.room.member/{user}"
+                current = request(hs, "GET", state, token=reader)
+                check(current.get("membership") == "join" and current.get("displayname") == "Franklin"
+                      and not expired.is_set(), "the second room showed the new display name before the 503")
             else:
                 register(phone, replacement)
             fresh = send("fresh", fresh_room)
@@ -117,7 +128,8 @@ def exercise(hs, change, author, member):
             received.wait_for(lambda: fresh in ids(destination) and fresh in ids(witness), timeout=6)
 
     if change == "leave":
-        sent = {first: (room, "first"), queued: (room, "queued"), fresh: (fresh_room, "fresh")}
+        sent = {first: (room, "first"), queued: (room, "queued"),
+                before_rename: (fresh_room, "before-rename"), fresh: (fresh_room, "fresh")}
 
         def verify(label, log, expected, key):
             actual = ids(log)
@@ -133,8 +145,8 @@ def exercise(hs, change, author, member):
             check(bool(log) and correct, f"{label} received the right room, sender, message and device on every request")
 
         check(not expired.is_set(), "the leave gateway stayed open until release")
-        verify("Leave gateway", old, [first, fresh], phone)
-        verify("Leave witness", witness, [first, queued, fresh], second)
+        verify("Leave gateway", old, [first, before_rename, fresh], phone)
+        verify("Leave witness", witness, [first, queued, before_rename, fresh], second)
     elif change == "redact":
         # The redactions themselves are separate events with their own push rules.
         def messages(log):
