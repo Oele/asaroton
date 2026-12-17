@@ -1,3 +1,39 @@
+async fn check_push_ignore(
+    store: &dyn asaroton_store::Store,
+    sent: &asaroton_store::Pusher,
+    event: &ruma::EventId,
+    recipient: asaroton_store::PushRecipient,
+    sender: &ruma::UserId,
+) -> asaroton_store::Result<()> {
+    let user = &sent.user_id;
+    let kind = "m.ignored_user_list";
+    assert!(store.push_is_current(sent, event, recipient).await?);
+    // Only keys in the ignored_users object count, irrespective of their value.
+    for (ignored, deliver) in [
+        (json!([sender]), true),
+        (json!(sender), true),
+        (
+            json!({"@push.sender:example.net": {}, "@push.Sender:example.org": {}}),
+            true,
+        ),
+        (json!({(sender.as_str()): {}}), false),
+        (json!({}), true),
+        (json!({(sender.as_str()): null}), false),
+    ] {
+        store
+            .set_account_data(user, None, kind, &json!({"ignored_users": ignored}))
+            .await?;
+        assert_eq!(
+            store.push_is_current(sent, event, recipient).await?,
+            deliver,
+            "{recipient:?} with ignored_users {ignored}"
+        );
+    }
+    assert!(store.delete_account_data(user, None, kind).await?.is_some());
+    assert!(store.push_is_current(sent, event, recipient).await?);
+    Ok(())
+}
+
 async fn check_push_lock(
     store: &dyn asaroton_store::Store,
     sent: &asaroton_store::Pusher,
@@ -25,7 +61,7 @@ async fn check_pusher_rejection(store: &dyn asaroton_store::Store) -> asaroton_s
 
     let room = ruma::room_id!("!push-rejection:example.org");
     let other_room = ruma::room_id!("!other:example.org");
-    let sender = user_id!("@push-sender:example.org");
+    let sender = user_id!("@push.sender:example.org");
     let version = ruma::RoomVersionId::V10;
     let rules = asaroton_core::room_version::rules(&version)?;
     let signer = asaroton_core::SigningKey::from_seed(&[0x25; 32], "push")?;
@@ -100,6 +136,14 @@ async fn check_pusher_rejection(store: &dyn asaroton_store::Store) -> asaroton_s
     assert!(!store.push_is_current(&sent, id, Joined).await?);
     assert!(store.push_is_current(&sent, id, invite(0, true)).await?);
     assert!(!store.push_is_current(&sent, id, invite(0, false)).await?);
+    // Neither room-specific data nor another user's global list affects this recipient.
+    let ignored = json!({"ignored_users": {(sender.as_str()): {}}});
+    store
+        .set_account_data(user, Some(room), "m.ignored_user_list", &ignored)
+        .await?;
+    store
+        .set_account_data(sender, None, "m.ignored_user_list", &ignored)
+        .await?;
     for (target, member, membership, name, expected) in [
         (room, sender, "join", "Sender", false),
         (other_room, user, "join", "Elsewhere", false),
@@ -111,8 +155,13 @@ async fn check_pusher_rejection(store: &dyn asaroton_store::Store) -> asaroton_s
         (room, user, "leave", "Left", false),
         (room, user, "join", "Returned", true),
     ] {
+        let author = if membership == "invite" {
+            sender
+        } else {
+            member
+        };
         let pdu = asaroton_core::builder::PduBuilder::new(
-            member.to_owned(),
+            author.to_owned(),
             ruma::events::TimelineEventType::RoomMember,
         )
         .room_id(target.to_owned())
@@ -154,6 +203,7 @@ async fn check_pusher_rejection(store: &dyn asaroton_store::Store) -> asaroton_s
         let Some(old) = &first_invite else {
             let recipient = invite(persisted.stream_ordering, false);
             check_push_lock(store, &sent, &persisted.event_id, recipient).await?;
+            check_push_ignore(store, &sent, &persisted.event_id, recipient, sender).await?;
             first_invite = Some(persisted.event_id);
             continue;
         };
@@ -183,6 +233,7 @@ async fn check_pusher_rejection(store: &dyn asaroton_store::Store) -> asaroton_s
         store.set_pusher(sent.clone()).await?;
     }
     check_push_lock(store, &sent, id, Joined).await?;
+    check_push_ignore(store, &sent, id, Joined, sender).await?;
     assert!(store.delete_pusher_if_unchanged(&sent).await?);
 
     // The same key can be registered again before the gateway answers.

@@ -320,6 +320,13 @@ impl MySqlStore {
                  LEFT JOIN room_memberships m ON m.room_pk=e.room_pk
                      AND m.user_hash=UNHEX(SHA2(?,256)) AND m.user_id=?
                  WHERE e.event_hash=UNHEX(SHA2(?,256)) AND e.event_id=? AND e.original_json IS NULL
+                 AND NOT EXISTS (
+                     SELECT 1 FROM account_data a
+                     WHERE a.user_id=pushers.user_id AND a.room_id=_binary''
+                     AND a.data_type=_binary'm.ignored_user_list'
+                     AND JSON_CONTAINS(JSON_KEYS(a.content, '$.ignored_users'),
+                                       JSON_QUOTE(CONVERT(e.sender USING utf8mb4)))
+                 )
                  AND CASE WHEN ? THEN CAST(m.membership AS BINARY)=_binary'join'
                           ELSE m.event_pk=e.id OR
                                (? IS NOT NULL AND (m.event_pk IS NULL OR m.stream_ordering < ?))

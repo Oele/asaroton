@@ -852,6 +852,12 @@ impl E2eeStore for PostgresStore {
                  SELECT 1 FROM events e
                  LEFT JOIN room_memberships m ON m.room_id = e.room_id AND m.user_id = $1
                  WHERE e.event_id = $4 AND e.original_json IS NULL
+                 AND NOT EXISTS (
+                     SELECT 1 FROM account_data a
+                     WHERE a.user_id = $1 AND a.room_id = '' AND a.data_type = 'm.ignored_user_list'
+                     AND jsonb_typeof(a.content -> 'ignored_users') = 'object'
+                     AND (a.content -> 'ignored_users') ? e.sender
+                 )
                  AND CASE WHEN $5 THEN m.membership = 'join'
                           ELSE m.event_id = e.event_id OR
                                ($6::bigint IS NOT NULL AND (m.event_id IS NULL OR m.stream_ordering < $6))

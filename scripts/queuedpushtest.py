@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Moving a pusher, redacting messages, leaving a room or locking an account stops stale pushes.
+"""Moving a pusher, redacting messages, leaving a room, locking an account or ignoring a sender
+stops stale pushes.
 Changing a display name preserves queued pushes in a room the user stays in.
 
 Usage: scripts/queuedpushtest.py [--keep]
@@ -21,6 +22,7 @@ def run(hs, peers):
     exercise(hs, "redact", "carol", "dave")
     exercise(hs, "leave", "eve", "frank")
     exercise(hs, "lock", "grace", "henry")
+    exercise(hs, "ignore", "iris", "jack")
 
 
 def exercise(hs, change, author, member):
@@ -29,11 +31,17 @@ def exercise(hs, change, author, member):
     prefix = "" if change == "move" else change + "-"
     phone, second = prefix + "phone", prefix + "witness"
     api = "/_matrix/client/v3"
+    invitees = {recipient: reader}
+    fresh_sender, fresh_writer = sender, writer
+    if change == "ignore":
+        fresh_sender, fresh_writer = hs.register("kate")
+        invitees[fresh_sender] = fresh_writer
 
     def joined_room():
-        body = {"preset": "private_chat", "invite": [recipient]}
+        body = {"preset": "private_chat", "invite": list(invitees)}
         rid = request(hs, "POST", api + "/createRoom", body, writer)["room_id"]
-        request(hs, "POST", api + "/join/" + quote(rid, safe=""), {}, reader)
+        for token in invitees.values():
+            request(hs, "POST", api + "/join/" + quote(rid, safe=""), {}, token)
         return rid
 
     room = joined_room()
@@ -50,9 +58,9 @@ def exercise(hs, change, author, member):
             "data": {"url": f"http://127.0.0.1:{port}/_matrix/push/v1/notify"},
         }, reader)
 
-    def send(txn, target=room):
+    def send(txn, target=room, token=writer):
         url = f"{api}/rooms/{quote(target, safe='')}/send/m.room.message/{txn}"
-        return request(hs, "PUT", url, {"msgtype": "m.text", "body": txn}, writer)["event_id"]
+        return request(hs, "PUT", url, {"msgtype": "m.text", "body": txn}, token)["event_id"]
 
     received = threading.Condition()
     release = threading.Event()
@@ -133,9 +141,16 @@ def exercise(hs, change, author, member):
                     received.wait_for(lambda: len(old) >= 3, timeout=4)
                     check(ids(old) == [first], "neither the retry nor the queued push reached the locked account")
                 request(hs, "PUT", lock_path, {"locked": False}, operator)
+            elif change == "ignore":
+                ignore = f"{api}/user/{quote(recipient, safe='')}/account_data/m.ignored_user_list"
+                request(hs, "PUT", ignore, {"ignored_users": {sender: {}}}, reader)
+                for event in (first, queued):
+                    status, _ = hs.req("GET", f"{path}/event/{quote(event, safe='')}", None, reader)
+                    check(status == 404 and not expired.is_set(),
+                          f"the reader could no longer see {event} before the 503")
             else:
                 register(phone, replacement)
-            fresh = send("fresh", fresh_room)
+            fresh = send("fresh", fresh_room, fresh_writer)
         finally:
             release.set()
 
@@ -144,26 +159,28 @@ def exercise(hs, change, author, member):
         with received:
             received.wait_for(lambda: fresh in ids(destination) and fresh in ids(witness), timeout=6)
 
-    if change == "leave":
-        sent = {first: (room, "first"), queued: (room, "queued"),
-                before_rename: (fresh_room, "before-rename"), fresh: (fresh_room, "fresh")}
+    if change in ("leave", "ignore"):
+        sent = {first: (room, sender, "first"), queued: (room, sender, "queued"),
+                fresh: (fresh_room, fresh_sender, "fresh")}
+        if change == "leave":
+            sent[before_rename] = (fresh_room, sender, "before-rename")
 
         def verify(label, log, expected, key):
             actual = ids(log)
             detail = f"{len(actual)} requests in order" if actual == expected else f"expected {expected}, got {actual}"
             check(actual == expected, f"{label} delivery sequence, {detail}")
             correct = all(
-                n.get("sender") == sender and n.get("type") == "m.room.message"
-                and n.get("content", {}).get("msgtype") == "m.text"
-                and (n.get("room_id"), n.get("content", {}).get("body")) == sent.get(n.get("event_id"))
+                n.get("type") == "m.room.message" and n.get("content", {}).get("msgtype") == "m.text"
+                and (n.get("room_id"), n.get("sender"), n.get("content", {}).get("body")) == sent.get(n.get("event_id"))
                 and [(d.get("app_id"), d.get("pushkey")) for d in n.get("devices", [])] == [("test.lag", key)]
                 for n, _ in log
             )
             check(bool(log) and correct, f"{label} received the right room, sender, message and device on every request")
 
-        check(not expired.is_set(), "the leave gateway stayed open until release")
-        verify("Leave gateway", old, [first, before_rename, fresh], phone)
-        verify("Leave witness", witness, [first, queued, before_rename, fresh], second)
+        check(not expired.is_set(), f"the {change} gateway stayed open until release")
+        delivered = [first, before_rename, fresh] if change == "leave" else [first, fresh]
+        verify(f"{change.title()} gateway", old, delivered, phone)
+        verify(f"{change.title()} witness", witness, [*expected, fresh], second)
     elif change == "lock":
         check(not expired.is_set(), "the lock gateway stayed open until release")
         check_batch("Lock gateway", old, [first, fresh], phone, room, sender)

@@ -4,7 +4,7 @@ use sqlx::{Connection, MySqlConnection};
 
 use super::MySqlStore;
 use crate as asaroton_store;
-use crate::{DehydratedDeviceUpload, E2eeStore, NewUser, OneTimeKeyRow, Pusher};
+use crate::{AccountDataStore, DehydratedDeviceUpload, E2eeStore, NewUser, OneTimeKeyRow, Pusher};
 
 include!("../../../tests/fixtures/pusher_rejection.rs");
 
@@ -156,12 +156,13 @@ async fn write(db: &MySqlStore) {
         .delete_to_device_messages_up_to(user, phone, at)
         .await
         .unwrap();
+    let previous = db.max_account_data_stream_id().await.unwrap();
     assert_eq!(
         store
             .set_push_rules(user, &json!({"global":{}}))
             .await
             .unwrap(),
-        1
+        previous + 1
     );
 }
 
@@ -328,6 +329,15 @@ async fn verify(db: &MySqlStore) {
             ..destination(other, "mail", None)
         }]
     );
+    // The push rules immediately follow the deletion of the global ignore list.
+    let ignore = db
+        .account_data_since(user_id!("@push-rejection:example.org"), 0)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(ignore.data_type, "m.ignored_user_list");
+    assert!(ignore.room_id.is_none() && ignore.is_deleted());
     let streams = db.stream_positions().await.unwrap();
     assert_eq!(
         (
@@ -335,11 +345,11 @@ async fn verify(db: &MySqlStore) {
             streams.device_lists,
             streams.account_data
         ),
-        (3, 1, 1)
+        (3, 1, ignore.stream_id + 1)
     );
     assert_eq!(
         store.get_push_rules(user).await.unwrap(),
-        Some((json!({"global":{}}), 1))
+        Some((json!({"global":{}}), streams.account_data))
     );
     assert_eq!(
         store
