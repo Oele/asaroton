@@ -572,6 +572,9 @@ fn failure_kind(error: &str, txn_id: &str) -> String {
         rest = after;
     }
     kind.push_str(rest);
+    // PostgreSQL text cannot store NUL. Keep the retry state writable even
+    // when the diagnostic contains one.
+    kind.retain(|c| c != '\0');
     if kind.len() > FAILURE_KIND_MAX {
         let mut end = FAILURE_KIND_MAX;
         while !kind.is_char_boundary(end) {
@@ -1218,6 +1221,25 @@ mod tests {
         // The same page again is the same kind, so not news.
         assert_eq!(failure_kind(&page, ""), kind);
         assert_eq!(failure_kind("short", ""), "short");
+    }
+
+    #[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+    async fn retry_state_round_trips_with_a_nul_in_the_diagnostic(pool: sqlx::PgPool) {
+        use asaroton_store::FederationStore as _;
+
+        let store = asaroton_store::PostgresStore::from_pool(pool);
+        let peer = ruma::server_name!("peer.example");
+        let state = DestinationState {
+            failure_ts: Some(100),
+            retry_last_ts: Some(100),
+            retry_interval_ms: 10_000,
+            last_failure: Some(failure_kind("temporary\0 failure", "")),
+            ..DestinationState::default()
+        };
+        store.set_destination_state(peer, &state).await.unwrap();
+        let saved = store.destination_state(peer).await.unwrap();
+        assert_eq!(saved, state);
+        assert_eq!(saved.last_failure.as_deref(), Some("temporary failure"));
     }
 
     #[test]
