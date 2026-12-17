@@ -2,7 +2,7 @@
 """Exercise remote-destination admin operations while a disposable peer delays delivery."""
 from urllib.parse import quote
 
-from fedlab import run_lab, wait_for
+from fedlab import query, run_lab, wait_for
 from roomadminfedtest import API, admin, ok
 
 
@@ -23,45 +23,66 @@ def run(server, peers):
 
     room = ok(server, "POST", API + "/createRoom", {"preset":"public_chat", "room_version":"11"}, ordinary)["room_id"]
     remote.join(server.fed, room, "friend")
-    server.message(ordinary, room, "First delivery")
+
+    def send(txn, body):
+        path = API + "/rooms/" + quote(room, safe="") + "/send/m.room.message/" + txn
+        event_id = ok(server, "PUT", path, {"msgtype":"m.text", "body":body}, ordinary)["event_id"]
+        [[position]] = query(f"SELECT stream_ordering FROM events WHERE event_id = '{event_id}'")
+        return event_id, int(position)
+
+    def status():
+        return ok(server, "GET", target, token=operator)
+
     def room_entries():
         status, response = server.req("GET", target + "/rooms", token=operator)
         return response.get("rooms", []) if status == 200 else []
-    def delivered_first_message():
-        return any(event.get("content", {}).get("body") == "First delivery"
-                   for request in remote.requests() for event in request["body"].get("pdus", []))
-    assert wait_for(delivered_first_message, 8)
-    assert wait_for(room_entries, 8)
+
+    def at_checkpoint(position):
+        return (room_entries() == [{"room_id":room, "stream_ordering":position}]
+                and status()["last_successful_stream_ordering"] == position)
+
+    _, first = send("test-first", "First delivery")
+    assert wait_for(lambda: at_checkpoint(first), 8)
+    assert any(event.get("content", {}).get("body") == "First delivery"
+               for request in remote.requests() for event in request["body"].get("pdus", []))
     retry_after = (429, {"errcode":"M_LIMIT_EXCEEDED", "error":"Test cooldown"}, {"Retry-After":"120"})
     remote.script.append(retry_after)
-    server.message(ordinary, room, "Accepted after an operator advances the retry")
-    def status():
-        return ok(server, "GET", target, token=operator)
+    _, accepted = send("test-retry", "Accepted after an operator advances the retry")
     assert wait_for(lambda: status()["retry_interval"] >= 120_000, 6)
     previous = status()
+    assert first < accepted and at_checkpoint(first)
     attempt = remote.requests()[-1]
     result = ok(server, "GET", BASE + "?destination=" + quote(remote.name, safe="") +
                 "&order_by=retry_interval&dir=b&limit=1", token=operator)
     assert result["total"] == 1 and result["destinations"][0] == previous
     assert ok(server, "POST", reset, {}, operator) == {}
-    assert wait_for(lambda: status()["last_successful_stream_ordering"] > previous["last_successful_stream_ordering"], 8)
+    assert wait_for(lambda: at_checkpoint(accepted), 8)
     sent = remote.requests()
     assert sum(entry["txn"] == attempt["txn"] and entry["raw"] == attempt["raw"] for entry in sent) == 2
     new_status = status()
     assert new_status["retry_interval"] == new_status["retry_last_ts"] == 0
     assert new_status["failure_ts"] is None
-    assert room_entries() == [{"room_id":room, "stream_ordering":new_status["last_successful_stream_ordering"]}]
     assert server.req("POST", reset, {}, operator)[0] == 400
     assert server.req("GET", BASE + "?from=-1", token=operator)[0] == 400
     # Reject only the PDU, while acknowledging the containing transaction at the transport layer.
     remote.script.append(retry_after)
-    send_path = API + "/rooms/" + quote(room, safe="") + "/send/m.room.message/test-rejection"
-    rejected = ok(server, "PUT", send_path, {"msgtype":"m.text", "body":"Peer declines this event"}, ordinary)["event_id"]
+    rejected, position = send("test-rejection", "Peer declines this event")
+    assert position > accepted
     assert wait_for(lambda: status()["retry_interval"] >= 120_000, 6)
+
+    def rejection_pending():
+        return query(f"""SELECT id FROM federation_outbox WHERE destination = '{remote.name}'
+                         AND kind = 'pdu' AND event_id = '{rejected}'""")
+
+    assert rejection_pending()
     remote.script.append((200, {"pdus":{rejected:{"error":"local fixture policy"}}}))
     ok(server, "POST", reset, {}, operator)
-    assert wait_for(lambda: bool(server.log_lines("remote rejected PDU")), 6)
-    assert status()["last_successful_stream_ordering"] == new_status["last_successful_stream_ordering"]
+    # The warning precedes commit. The receipt removes this PDU and updates checkpoints atomically.
+    assert wait_for(lambda: not rejection_pending(), 6)
+    assert any(f"destination={remote.name}" in line and f"event_id={rejected}" in line
+               for line in server.log_lines("remote rejected PDU"))
+    assert at_checkpoint(accepted)
+
     tasks = "/_synapse/admin/v1/scheduled_tasks"
     assert server.req("GET", tasks, token=ordinary)[0] == 403
     local = ok(server, "POST", API + "/createRoom", {}, ordinary)["room_id"]

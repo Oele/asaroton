@@ -9,6 +9,7 @@ import time
 
 from fedlab import check, query, run_lab, wait_for
 from fedsendertest import markers, same_transaction
+from roomadminfedtest import API, ok, room_path
 
 
 def queued(peer):
@@ -128,6 +129,53 @@ def failed_batch_delete(hs, token, peer, *, accepted):
               "receipt: the first receipt keeps its original delivery time")
 
 
+def failed_room_receipt(hs, token, peer):
+    mixed, other, refused = [
+        ok(hs, "POST", API + "/createRoom", {"room_version": "11"}, token)["room_id"]
+        for _ in range(3)
+    ]
+    messages = [(mixed, "first"), (other, "independent"), (mixed, "middle"),
+                (mixed, "latest"), (mixed, "declined"), (refused, "none")]
+    events = {}
+    for room, marker in messages:
+        path = room_path(room) + "/send/m.room.message/" + marker
+        events[marker] = ok(hs, "PUT", path, {"msgtype": "m.text", "body": marker}, token)["event_id"]
+
+    # Queue only these real PDUs together before the startup scan, without join traffic.
+    hs.stop()
+    fail_first_delete(peer)
+    now = int(time.time() * 1000)
+    # The highest accepted position in the mixed room is neither first nor last.
+    order = ["first", "independent", "latest", "middle", "declined", "none"]
+    for marker in order:
+        query(f"""INSERT INTO federation_outbox (destination, kind, event_id, created_ts)
+                  VALUES ('{peer.name}', 'pdu', '{events[marker]}', {now})""")
+    rows = sorted(queued(peer))
+    peer.script.append((200, {"pdus": {
+        events["declined"]: {"error": "local fixture policy"},
+        events["none"]: {"error": "local fixture policy"},
+    }}))
+
+    def checkpoints():
+        return sorted(query(f"""SELECT room_id, stream_ordering FROM federation_delivered_rooms
+                                WHERE destination = '{peer.name}'"""))
+
+    hs.start()
+    check(wait_for(lambda: any(f"destination={peer.name}" in line
+                               for line in hs.log_lines("saving transaction receipt")), 5),
+          "rooms: the sender reports the failed receipt write")
+    check(len(rows) == len(messages) and sorted(queued(peer)) == rows and not checkpoints(),
+          "rooms: the failed write leaves every row queued and no room progress")
+    check(wait_for(lambda: not queued(peer), 15, 0.25), "rooms: the local retry drains the batch")
+    batches = [[pdu["content"]["body"] for pdu in r["body"]["pdus"]] for r in peer.requests()]
+    check(batches == [order], f"rooms: one mixed transaction ({batches})")
+    expected = sorted(query(f"""SELECT room_id, stream_ordering FROM events
+                               WHERE event_id IN ('{events["latest"]}', '{events["independent"]}')"""))
+    actual = checkpoints()
+    check(len(expected) == 2 and actual == expected,
+          f"rooms: only the highest accepted position per room survives ({actual}, expected {expected})")
+
+
 def failed_empty_delete(hs, peer):
     # Start with a PDU whose event no longer exists. No new enqueue wakes this peer.
     hs.stop()
@@ -186,9 +234,10 @@ def run(hs, peers):
     failed_write(hs, token, peers["write"])
     failed_batch_delete(hs, token, peers["discard"], accepted=False)
     failed_batch_delete(hs, token, peers["receipt"], accepted=True)
+    failed_room_receipt(hs, token, peers["rooms"])
     failed_empty_delete(hs, peers["empty"])
     failed_startup_scan(hs, token, peers["startup"])
 
 
 if __name__ == "__main__":
-    run_lab(["read", "write", "discard", "receipt", "empty", "startup"], run)
+    run_lab(["read", "write", "discard", "receipt", "rooms", "empty", "startup"], run)

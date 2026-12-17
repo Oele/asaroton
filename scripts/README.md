@@ -281,7 +281,7 @@ rebind its TCP port. Programs outside the lab can still claim the TCP port indep
 | `scripts/admintaskownertest.py BACKEND BINARY` | Tests two live homeservers with shared and copied data directories, a worker crash, retained legacy reservations, and recovery without repeating a room shutdown. |
 | `scripts/adminbackgroundtest.py BACKEND BINARY` | Tests maintenance pause, restart, duplicate submissions and actual changes to the database's planner statistics and directory. `BACKEND` is `postgres`, `sqlite` or `mysql`. |
 | `scripts/adminresigntest.py BACKEND BINARY` | Rotates a local signing key between two disposable homeservers, checks the added and original signatures and the saved checkpoint, and confirms that the remote message stays intact. |
-| `scripts/adminroomstest.py`, `scripts/adminredactiontest.py`, `scripts/federationadmintest.py` | On disposable homeservers, check local admission, room shutdown, filtered history, actor-authorized redaction, and retransmission after a federation retry reset. |
+| `scripts/adminroomstest.py`, `scripts/adminredactiontest.py`, `scripts/federationadmintest.py` | On disposable homeservers, check local admission, room shutdown, filtered history, actor-authorized redaction, retransmission after a federation retry reset, and room and destination progress after a peer rejects an event. |
 | `scripts/adminaccountstest.py`, `scripts/adminregistrationtest.py` | Exercise account search and expiry, device revocation and invitation quotas through real client sessions. |
 | `scripts/adminmediatest.py BACKEND BINARY`, `scripts/adminexperimentaltest.py BACKEND BINARY` | Verify media moderation, report storage, and per-device notification delivery. Both accept `--base-binary PREVIOUS` to populate the previous schema before the upgrade. |
 | `scripts/adminnoticetest.py BINARY` | Check notice transaction replay protection and the audience of configured announcements. |
@@ -412,7 +412,7 @@ rebind its TCP port. Programs outside the lab can still claim the TCP port indep
 | `scripts/responselimittest.py` | An answer from another server is read only up to its limit (64 MiB for a profile query): announced larger, it is refused; streamed without a length, it is cut off; a small one still comes through |
 | `scripts/remoteerrortest.py` | An error answer from another server costs little however large: a 24 MiB one is read only to 64 KiB (it took 922 MB of memory), no log line over 4 KiB, ordinary remote errors still reach the client as they were. |
 | `scripts/fedsendertest.py` | The federation sender: order, retries, what a failing destination costs the others |
-| `scripts/fedretrytest.py` | Federation queue recovery after a failed startup scan, retry state read or write, receipt write, or deletion of refused or vanished items |
+| `scripts/fedretrytest.py` | Federation queue recovery after a failed startup scan, retry state read or write, receipt write, or deletion of refused or vanished items. Checks per-room progress when a peer accepts only part of a transaction and the first local receipt write fails. |
 | `scripts/fedcontacttest.py` | Contact from a destination ends the backoff towards it, except a delay it asked for |
 | `scripts/fedrechecktest.py` | Events that could not be checked when they came are checked again later |
 | `scripts/fedrelaytest.py` | Events relayed by a third server. Two servers using the same transaction ID get their own original replies after the receiver restarts, without rewriting either stored reply. |
