@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Moving or disabling a pusher, switching its format, logging out, redacting messages, leaving a room,
-locking an account or ignoring a sender stops stale pushes.
+"""Moving, disabling or removing a pusher or switching its format stops stale pushes.
+So does logging out, redacting messages, leaving a room, locking an account or ignoring a sender.
 Changing a display name preserves queued pushes in a room the user stays in.
 
 Usage: scripts/queuedpushtest.py [--keep]
@@ -30,6 +30,7 @@ def run(hs, peers):
     exercise(hs, "format", "leo", "maya")
     exercise(hs, "logout", "nora", "otto")
     exercise(hs, "disable", "paul", "quinn", operator=operator)
+    exercise(hs, "remove", "rose", "sam")
 
 
 def exercise(hs, change, author, member, *, operator=None):
@@ -120,7 +121,7 @@ def exercise(hs, change, author, member, *, operator=None):
     def ids(log):
         return [notice.get("event_id") for notice, _ in log]
 
-    replace = change in ("move", "logout")
+    replace = change in ("move", "logout", "remove")
     with (gateway(partial(record, old)) as original,
           (gateway(partial(record, new)) if replace else nullcontext()) as replacement,
           gateway(partial(record, witness)) as observer):
@@ -214,14 +215,20 @@ def exercise(hs, change, author, member, *, operator=None):
             elif change == "format":
                 # Only the payload format changes. Even the gateway URL stays the same.
                 register(phone, original, id_only=True)
-            elif change == "logout":
-                request(hs, "POST", api + "/logout", {}, reader)
-                check(logged_out(reader) and not expired.is_set(), "the phone session ended before the 503")
-                check(pushers(other) == [("test.lag", second)], "only the witness pusher remained after logout")
-                after = send("after-logout")
+            elif change in ("logout", "remove"):
+                if change == "logout":
+                    request(hs, "POST", api + "/logout", {}, reader)
+                    check(logged_out(reader) and not expired.is_set(), "the phone session ended before the 503")
+                else:
+                    # Same app and session for both keys. Remove just one without logging out.
+                    request(hs, "POST", api + "/pushers/set",
+                            {"app_id": "test.lag", "pushkey": phone, "kind": None}, reader)
+                action = "logout" if change == "logout" else "key removal"
+                check(pushers(other) == [("test.lag", second)], f"only the witness pusher remained after {action}")
+                after = send(f"after-{change}")
                 with received:
                     check(received.wait_for(lambda: after in ids(witness), timeout=5) and not expired.is_set(),
-                          "the witness received a new message after logout while the phone POST was still open")
+                          f"the witness received a new message after {action} while the phone POST was still open")
                 release.set()
                 # Leave the key unregistered through the one-second retry delay.
                 # Replacing it too soon would hide a stale registration.
@@ -278,14 +285,16 @@ def exercise(hs, change, author, member, *, operator=None):
         delivered = [first, before_rename, fresh] if change == "leave" else [first, fresh]
         verify(f"{change.title()} gateway", old, delivered, phone)
         verify(f"{change.title()} witness", witness, [*expected, fresh], second)
-    elif change == "logout":
-        check(not expired.is_set(), "the phone request stayed open until release")
-        check_batch("Logged-out phone", old, [first], phone, room, sender)
-        check_batch("Reused key on the other device", new, [fresh], phone, room, sender)
-        check_batch("Logout witness", witness, [first, queued, after, fresh], second, room, sender)
-        request(hs, "POST", api + "/logout/all", {}, other)
-        check(logged_out(other), "logout/all ended the witness session")
-        check(pushers(login()) == [], "a new login saw neither pusher after logout/all")
+    elif change in ("logout", "remove"):
+        check(not expired.is_set(), f"the phone POST stayed open through {action}")
+        check_batch("Logged-out phone" if change == "logout" else "Removed key", old, [first], phone, room, sender)
+        device = "other" if change == "logout" else "same"
+        check_batch(f"Reused key on the {device} device", new, [fresh], phone, room, sender)
+        check_batch(f"{change.title()} witness", witness, [first, queued, after, fresh], second, room, sender)
+        if change == "logout":
+            request(hs, "POST", api + "/logout/all", {}, other)
+            check(logged_out(other), "logout/all ended the witness session")
+            check(pushers(login()) == [], "a new login saw neither pusher after logout/all")
     elif change in ("lock", "disable"):
         check(not expired.is_set(), f"the {change} gateway stayed open until release")
         check_batch(f"{change.title()} gateway", old, [first, fresh], phone, room, sender)
