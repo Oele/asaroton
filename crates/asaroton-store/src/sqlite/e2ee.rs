@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use async_trait::async_trait;
 use ruma::{DeviceId, OwnedDeviceId, OwnedServerName, OwnedUserId, ServerName, UserId};
 use serde_json::Value;
-use sqlx::{Row, types::Json};
+use sqlx::{Row, sqlite::SqliteRow, types::Json};
 
 use super::{SqliteStore, accounts, keys};
 use crate::{
@@ -15,6 +15,23 @@ use crate::{
 
 fn decode_user(value: String) -> Result<OwnedUserId> {
     OwnedUserId::try_from(value).map_err(|e| Error::Corrupt(e.to_string()))
+}
+
+fn pusher_from_row(r: &SqliteRow) -> Result<Pusher> {
+    Ok(Pusher {
+        enabled: r.try_get("pusher_enabled")?,
+        device_id: r.try_get("pusher_device_id")?,
+        user_id: decode_user(r.try_get("user_id")?)?,
+        app_id: r.try_get("app_id")?,
+        pushkey: r.try_get("pushkey")?,
+        kind: r.try_get("kind")?,
+        app_display_name: r.try_get("app_display_name")?,
+        device_display_name: r.try_get("device_display_name")?,
+        profile_tag: r.try_get("profile_tag")?,
+        lang: r.try_get("lang")?,
+        data: r.try_get::<Json<Value>, _>("data")?.0,
+        access_token: r.try_get("access_token")?,
+    })
 }
 
 #[async_trait]
@@ -460,30 +477,28 @@ impl E2eeStore for SqliteStore {
     }
 
     async fn pushers(&self, user_id: &UserId) -> Result<Vec<Pusher>> {
-        let rows = sqlx::query(
-            "SELECT app_id, pushkey, kind, app_display_name, device_display_name, profile_tag, lang, data, access_token, pusher_enabled, pusher_device_id FROM pushers WHERE user_id = ?1",
-        )
-        .bind(user_id.as_str())
-        .fetch_all(&self.readers)
-        .await?;
-        rows.into_iter()
-            .map(|r| {
-                Ok(Pusher {
-                    enabled: r.try_get("pusher_enabled")?,
-                    device_id: r.try_get("pusher_device_id")?,
-                    user_id: user_id.to_owned(),
-                    app_id: r.try_get("app_id")?,
-                    pushkey: r.try_get("pushkey")?,
-                    kind: r.try_get("kind")?,
-                    app_display_name: r.try_get("app_display_name")?,
-                    device_display_name: r.try_get("device_display_name")?,
-                    profile_tag: r.try_get("profile_tag")?,
-                    lang: r.try_get("lang")?,
-                    data: r.try_get::<Json<Value>, _>("data")?.0,
-                    access_token: r.try_get("access_token")?,
-                })
-            })
+        sqlx::query("SELECT * FROM pushers WHERE user_id = ?1")
+            .bind(user_id.as_str())
+            .fetch_all(&self.readers)
+            .await?
+            .iter()
+            .map(pusher_from_row)
             .collect()
+    }
+
+    async fn pusher_is_current(&self, p: &Pusher) -> Result<bool> {
+        let current = sqlx::query(
+            "SELECT * FROM pushers WHERE user_id = ?1 AND app_id = ?2 AND pushkey = ?3",
+        )
+        .bind(p.user_id.as_str())
+        .bind(&p.app_id)
+        .bind(&p.pushkey)
+        .fetch_optional(&self.readers)
+        .await?
+        .as_ref()
+        .map(pusher_from_row)
+        .transpose()?;
+        Ok(current.as_ref() == Some(p))
     }
 }
 

@@ -636,8 +636,8 @@ async fn deliver(services: &Services, outbound: &Outbound, pusher: &Pusher, noti
     // the operator exempted).
     let target = match outbound.parse(url) {
         Ok(target) => target,
-        Err(e) => {
-            tracing::warn!(user = %pusher.user_id, app = %pusher.app_id, url, error = %e, "not pushing to this gateway");
+        Err(_) => {
+            tracing::warn!(user = %pusher.user_id, app = %pusher.app_id, "invalid push gateway address");
             return;
         }
     };
@@ -668,13 +668,21 @@ async fn deliver(services: &Services, outbound: &Outbound, pusher: &Pusher, noti
     let body = json!({ "notification": n });
     let mut delay = Duration::from_secs(1);
     for attempt in 0..3 {
-        match outbound
-            .request(reqwest::Method::POST, target.clone())
-            .json(&body)
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => {
+        // A job can outlive its registration in the queue or during backoff. Discard
+        // just that job. The next one may already belong to the replacement.
+        let response = match services.store.pusher_is_current(pusher).await {
+            Ok(false) => return,
+            Ok(true) => Some(
+                outbound
+                    .request(reqwest::Method::POST, target.clone())
+                    .json(&body)
+                    .send()
+                    .await,
+            ),
+            Err(_) => None,
+        };
+        match response {
+            Some(Ok(resp)) if resp.status().is_success() => {
                 let rejected: Vec<String> = bounded_answer(resp)
                     .await
                     .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
@@ -700,11 +708,14 @@ async fn deliver(services: &Services, outbound: &Outbound, pusher: &Pusher, noti
                 }
                 return;
             }
-            Ok(resp) => {
-                tracing::debug!(url, status = %resp.status(), attempt, "push gateway error");
+            Some(Ok(resp)) => {
+                tracing::debug!(user = %pusher.user_id, app = %pusher.app_id, status = %resp.status(), attempt, "push gateway error");
             }
-            Err(e) => {
-                tracing::debug!(url, error = %e, attempt, "push gateway unreachable");
+            Some(Err(_)) => {
+                tracing::debug!(user = %pusher.user_id, app = %pusher.app_id, attempt, "push gateway unreachable");
+            }
+            None => {
+                tracing::warn!(user = %pusher.user_id, app = %pusher.app_id, attempt, "could not verify pusher before delivery");
             }
         }
         tokio::time::sleep(delay).await;

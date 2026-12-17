@@ -1,7 +1,7 @@
 //! Dehydrated devices and notification destinations.
 use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
 use serde_json::Value;
-use sqlx::{MySql, Row, Transaction, types::Json};
+use sqlx::{MySql, Row, Transaction, mysql::MySqlRow, types::Json};
 
 use super::{MySqlStore, accounts::lock_account_id, device_keys::SignedKeys, sessions};
 use crate::{DehydratedDeviceChange, DehydratedDeviceUpload, Error, Pusher, Result, now_ts};
@@ -44,6 +44,23 @@ async fn save_dehydrated_data(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+fn decode_pusher(row: &MySqlRow, user: &UserId) -> Result<Pusher> {
+    Ok(Pusher {
+        enabled: row.try_get("pusher_enabled")?,
+        device_id: row.try_get("pusher_device_id")?,
+        user_id: user.to_owned(),
+        app_id: row.try_get("app_id")?,
+        pushkey: row.try_get("pushkey")?,
+        kind: row.try_get("kind")?,
+        app_display_name: row.try_get("app_display_name")?,
+        device_display_name: row.try_get("device_display_name")?,
+        profile_tag: row.try_get("profile_tag")?,
+        lang: row.try_get("lang")?,
+        data: row.try_get::<Json<Value>, _>("data")?.0,
+        access_token: row.try_get("access_token")?,
+    })
 }
 
 impl MySqlStore {
@@ -276,24 +293,31 @@ impl MySqlStore {
         .bind(owner)
         .fetch_all(&self.pool)
         .await?;
-        rows.into_iter()
-            .map(|r| {
-                Ok(Pusher {
-                    enabled: r.try_get("pusher_enabled")?,
-                    device_id: r.try_get("pusher_device_id")?,
-                    user_id: user.to_owned(),
-                    app_id: r.try_get("app_id")?,
-                    pushkey: r.try_get("pushkey")?,
-                    kind: r.try_get("kind")?,
-                    app_display_name: r.try_get("app_display_name")?,
-                    device_display_name: r.try_get("device_display_name")?,
-                    profile_tag: r.try_get("profile_tag")?,
-                    lang: r.try_get("lang")?,
-                    data: r.try_get::<Json<Value>, _>("data")?.0,
-                    access_token: r.try_get("access_token")?,
-                })
-            })
-            .collect()
+        rows.iter().map(|row| decode_pusher(row, user)).collect()
+    }
+
+    pub async fn pusher_is_current(&self, p: &Pusher) -> Result<bool> {
+        let owner = p.user_id.as_str().as_bytes();
+        let row = sqlx::query(
+            "SELECT CONVERT(app_id USING utf8mb4) AS app_id, CONVERT(pushkey USING utf8mb4) AS pushkey,
+             CONVERT(kind USING utf8mb4) AS kind,app_display_name,device_display_name,profile_tag,lang,data,
+             CONVERT(access_token USING utf8mb4) AS access_token,pusher_enabled,pusher_device_id FROM pushers
+             WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=?
+             AND app_hash=UNHEX(SHA2(?,256)) AND app_id=?
+             AND pushkey_hash=UNHEX(SHA2(?,256)) AND pushkey=?",
+        )
+        .bind(owner)
+        .bind(owner)
+        .bind(p.app_id.as_bytes())
+        .bind(p.app_id.as_bytes())
+        .bind(p.pushkey.as_bytes())
+        .bind(p.pushkey.as_bytes())
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        Ok(decode_pusher(&row, &p.user_id)? == *p)
     }
 
     pub async fn users_with_pushers(&self) -> Result<Vec<OwnedUserId>> {

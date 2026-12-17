@@ -1225,6 +1225,8 @@ pub trait E2eeStore: Send + Sync {
     async fn set_push_rules(&self, user_id: &UserId, ruleset: &serde_json::Value) -> Result<i64>;
     async fn set_pusher(&self, pusher: Pusher) -> Result<()>;
     async fn delete_pusher(&self, user_id: &UserId, app_id: &str, pushkey: &str) -> Result<()>;
+    /// Does this exact registration still exist? Queued deliveries may outlive it.
+    async fn pusher_is_current(&self, p: &Pusher) -> Result<bool>;
     /// Atomically remove a rejected pusher only if it still matches the registration
     /// used for delivery. Return false if the registration changed or disappeared.
     async fn delete_pusher_if_unchanged(&self, p: &Pusher) -> Result<bool>;

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use ruma::{DeviceId, OwnedDeviceId, OwnedServerName, OwnedUserId, ServerName, UserId};
-use sqlx::{PgConnection, Row};
+use sqlx::{PgConnection, Row, postgres::PgRow};
 
 use super::{
     PostgresStore,
@@ -837,6 +837,23 @@ impl E2eeStore for PostgresStore {
         Ok(())
     }
 
+    async fn pusher_is_current(&self, p: &Pusher) -> Result<bool> {
+        let current = sqlx::query(
+            "SELECT user_id, app_id, pushkey, kind, app_display_name, device_display_name,
+                    profile_tag, lang, data, access_token, pusher_enabled, pusher_device_id
+             FROM pushers WHERE user_id = $1 AND app_id = $2 AND pushkey = $3",
+        )
+        .bind(p.user_id.as_str())
+        .bind(&p.app_id)
+        .bind(&p.pushkey)
+        .fetch_optional(&self.pool)
+        .await?
+        .as_ref()
+        .map(pusher_from_row)
+        .transpose()?;
+        Ok(current.as_ref() == Some(p))
+    }
+
     async fn delete_pusher_if_unchanged(&self, p: &Pusher) -> Result<bool> {
         let result = sqlx::query(
             "DELETE FROM pushers WHERE user_id = $1 AND app_id = $2 AND pushkey = $3
@@ -881,24 +898,24 @@ impl E2eeStore for PostgresStore {
         .bind(user_id.as_str())
         .fetch_all(&self.pool)
         .await?;
-        rows.into_iter()
-            .map(|r| {
-                Ok(Pusher {
-                    enabled: r.try_get("pusher_enabled")?,
-                    device_id: r.try_get("pusher_device_id")?,
-                    user_id: OwnedUserId::try_from(r.get::<String, _>("user_id"))
-                        .map_err(|e| Error::Corrupt(e.to_string()))?,
-                    app_id: r.get("app_id"),
-                    pushkey: r.get("pushkey"),
-                    kind: r.get("kind"),
-                    app_display_name: r.get("app_display_name"),
-                    device_display_name: r.get("device_display_name"),
-                    profile_tag: r.get("profile_tag"),
-                    lang: r.get("lang"),
-                    data: r.get("data"),
-                    access_token: r.get("access_token"),
-                })
-            })
-            .collect()
+        rows.iter().map(pusher_from_row).collect()
     }
+}
+
+fn pusher_from_row(r: &PgRow) -> Result<Pusher> {
+    Ok(Pusher {
+        enabled: r.try_get("pusher_enabled")?,
+        device_id: r.try_get("pusher_device_id")?,
+        user_id: OwnedUserId::try_from(r.try_get::<String, _>("user_id")?)
+            .map_err(|e| Error::Corrupt(e.to_string()))?,
+        app_id: r.try_get("app_id")?,
+        pushkey: r.try_get("pushkey")?,
+        kind: r.try_get("kind")?,
+        app_display_name: r.try_get("app_display_name")?,
+        device_display_name: r.try_get("device_display_name")?,
+        profile_tag: r.try_get("profile_tag")?,
+        lang: r.try_get("lang")?,
+        data: r.try_get("data")?,
+        access_token: r.try_get("access_token")?,
+    })
 }
