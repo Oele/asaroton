@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Moving a pusher, redacting messages, leaving a room, locking an account or ignoring a sender
-stops stale pushes.
+"""Moving a pusher, switching its format, redacting messages, leaving a room,
+locking an account or ignoring a sender stops stale pushes.
 Changing a display name preserves queued pushes in a room the user stays in.
 
 Usage: scripts/queuedpushtest.py [--keep]
@@ -23,6 +23,7 @@ def run(hs, peers):
     exercise(hs, "leave", "eve", "frank")
     exercise(hs, "lock", "grace", "henry")
     exercise(hs, "ignore", "iris", "jack")
+    exercise(hs, "format", "leo", "maya")
 
 
 def exercise(hs, change, author, member):
@@ -51,11 +52,15 @@ def exercise(hs, change, author, member):
         _, operator = admin(hs)
         lock_path = "/_matrix/client/v1/admin/lock/" + quote(recipient, safe="")
 
-    def register(key, port):
+    def register(key, port, *, id_only=False):
+        data = {"url": f"http://127.0.0.1:{port}/_matrix/push/v1/notify"}
+        if change == "format":
+            data["tag"] = key
+        if id_only:
+            data["format"] = "event_id_only"
         request(hs, "POST", api + "/pushers/set", {
             "app_id": "test.lag", "pushkey": key, "kind": "http", "app_display_name": "Test",
-            "device_display_name": key, "lang": "en",
-            "data": {"url": f"http://127.0.0.1:{port}/_matrix/push/v1/notify"},
+            "device_display_name": key, "lang": "en", "data": data,
         }, reader)
 
     def send(txn, target=room, token=writer):
@@ -148,6 +153,9 @@ def exercise(hs, change, author, member):
                     status, _ = hs.req("GET", f"{path}/event/{quote(event, safe='')}", None, reader)
                     check(status == 404 and not expired.is_set(),
                           f"the reader could no longer see {event} before the 503")
+            elif change == "format":
+                # Only the payload format changes. Even the gateway URL stays the same.
+                register(phone, original, id_only=True)
             else:
                 register(phone, replacement)
             fresh = send("fresh", fresh_room, fresh_writer)
@@ -159,23 +167,36 @@ def exercise(hs, change, author, member):
         with received:
             received.wait_for(lambda: fresh in ids(destination) and fresh in ids(witness), timeout=6)
 
-    if change in ("leave", "ignore"):
+    if change in ("leave", "ignore", "format"):
         sent = {first: (room, sender, "first"), queued: (room, sender, "queued"),
                 fresh: (fresh_room, fresh_sender, "fresh")}
         if change == "leave":
             sent[before_rename] = (fresh_room, sender, "before-rename")
 
+        def matches(n, key):
+            devices = n.get("devices", [])
+            if [(d.get("app_id"), d.get("pushkey")) for d in devices] != [("test.lag", key)]:
+                return False
+            if change == "format":
+                device = devices[0]
+                if (device.get("data") != {"tag": key}
+                        or device.get("tweaks") != {"highlight": False, "sound": "default"}):
+                    return False
+                if key == phone and n.get("event_id") == fresh:
+                    return (set(n) == {"event_id", "room_id", "counts", "devices"}
+                            and n["room_id"] == room and n["counts"] == {"unread": 3})
+            content = n.get("content", {})
+            return (n.get("type") == "m.room.message" and content.get("msgtype") == "m.text"
+                    and (n.get("room_id"), n.get("sender"), content.get("body")) == sent.get(n.get("event_id")))
+
         def verify(label, log, expected, key):
             actual = ids(log)
             detail = f"{len(actual)} requests in order" if actual == expected else f"expected {expected}, got {actual}"
             check(actual == expected, f"{label} delivery sequence, {detail}")
-            correct = all(
-                n.get("type") == "m.room.message" and n.get("content", {}).get("msgtype") == "m.text"
-                and (n.get("room_id"), n.get("sender"), n.get("content", {}).get("body")) == sent.get(n.get("event_id"))
-                and [(d.get("app_id"), d.get("pushkey")) for d in n.get("devices", [])] == [("test.lag", key)]
-                for n, _ in log
-            )
-            check(bool(log) and correct, f"{label} received the right room, sender, message and device on every request")
+            correct = all(matches(n, key) for n, _ in log)
+            fields = ("format, device data and tweaks" if change == "format"
+                      else "room, sender, message and device")
+            check(bool(log) and correct, f"{label} received the right {fields} on every request")
 
         check(not expired.is_set(), f"the {change} gateway stayed open until release")
         delivered = [first, before_rename, fresh] if change == "leave" else [first, fresh]
