@@ -230,7 +230,7 @@ def run(hs, peers):
     check(len(rows) == 4 and absent + ": unreachable" in rows[0][4] and mock.name + ": room-unknown" in rows[0][4],
           f"a room is not called gone while a server that may still have it was not heard ({rows[0][3:] if rows else None})")
     check(len(rows) == 4 and "not asked" not in rows[2][4] and "not asked" in rows[3][4] and "could not be reached: " + absent in ran.stdout,
-          "after three tries in a row the server is no longer asked")
+          f"after three tries in a row the server is no longer asked ({[row[0].split(':')[0] + ' ' + row[4][-40:] for row in rows]})")
     check(len(templates) == asked + 1, f"the mock was asked once in that run ({len(templates) - asked})")
     again = run_script(unsettled, "--dry-run")
     check("0 done already, 4 to go" in again.stdout, "and a later run tries the failed ones again")

@@ -244,8 +244,6 @@ def run(hs, peers):
     check(wait_for(lambda: said in pushed, 10, 0.2), "before the lock, Bob's message is pushed to Alice")
     early_openid = openid(a)
     check(userinfo(early_openid) == (200, {"sub": alice}), "an OpenID token vouches for Alice before")
-    st, r = send(a, room, {"msgtype": "m.text", "body": "alice locked out"}, query_string=f"{DELAY}=2500")
-    locked_delayed = ok(st, r, "delayed message")["delay_id"]
     oauth = oauth_sign_in("MODOAUTH1")
     check(oauth is not None and whoami(oauth["access_token"])[0] == 200, "Alice also signs in through OAuth (lithostroton)")
     st, r = login("alice")
@@ -253,6 +251,10 @@ def run(hs, peers):
     st, r = login("alice", refresh=True)
     refresh_token = ok(st, r, "refreshable session")["refresh_token"]
     ok(*sync(a), "sync before")
+    # Scheduled just before the lock: with the sign-ins above in between, a busy machine took longer
+    # than the delay and the message went out before the lock (2026-12-18).
+    st, r = send(a, room, {"msgtype": "m.text", "body": "alice locked out"}, query_string=f"{DELAY}=4000")
+    locked_delayed = ok(st, r, "delayed message")["delay_id"]
     st, r = hs.req("PUT", LOCK + q(alice), {"locked": True}, adm)
     check(st == 200 and r == {"locked": True}, f"admin PUT lock ({st} {r})")
     said = ok(*text(b, room, "bob, during the lock"), "bob")["event_id"]

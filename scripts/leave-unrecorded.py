@@ -254,6 +254,7 @@ def main():
     fatal = None
     with open(done_path, "a") as record, concurrent.futures.ThreadPoolExecutor(max(1, args.parallel)) as pool:
         futures = {pool.submit(settle, membership): membership for membership in todo}
+        place = {future: n for n, future in enumerate(futures)}
         waiting = set(futures)
         while waiting:
             try:
@@ -269,7 +270,9 @@ def main():
                     future.cancel()
                 print("interrupted: waiting for the leaves that are under way", flush=True)
                 continue
-            for future in finished:
+            # wait() hands back a set: record what finished together in the order listed, so that
+            # with one membership at a time the record follows the order they were worked on.
+            for future in sorted(finished, key=place.__getitem__):
                 if future.cancelled():
                     continue
                 room, user, _ = futures[future]
