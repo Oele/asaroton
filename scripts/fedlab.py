@@ -44,12 +44,14 @@ def unb64(text):
     return base64.b64decode(text + "=" * (-len(text) % 4))
 
 
-# Lab ports come from below the kernel's ephemeral range (32768 and up), where Docker publishes
-# Complement's containers: the check runs and the nightly run the lab and Complement side by
-# side, and a lab server on an ephemeral port made Docker's bind of that port fail, which broke
-# every later test of that Complement deployment (2026-12-03/04, "RootlessKit
-# PortManager.AddPort(): listen tcp4 0.0.0.0:34750: bind: address already in use").
-LAB_PORTS = range(20000, 32000)
+# Lab ports stay out of the range where Docker publishes Complement's containers: the check runs
+# and the nightly run the lab and Complement side by side, and a lab server on a port Docker then
+# chose made Docker's bind of that port fail, which broke every later test of that Complement
+# deployment (2026-12-03/04, "RootlessKit PortManager.AddPort(): listen tcp4 0.0.0.0:34750: bind:
+# address already in use"). Docker published from the kernel's ephemeral range (32768 and up)
+# until 2026-12-18; since then it publishes from 20000-29999 (the agents' dockerd sets that range
+# in its namespace, tracker #333), so the lab takes 10000-19999.
+LAB_PORTS = range(10000, 20000)
 _assigned_ports = set()
 
 
