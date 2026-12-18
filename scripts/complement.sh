@@ -91,6 +91,10 @@ fi
 # "permission denied", so each user gets a directory of their own.
 export TMPDIR=${COMPLEMENT_TMPDIR:-${XDG_CACHE_HOME:-$HOME/.cache}/asaroton-complement/tmp}
 mkdir -p "$TMPDIR"
+# Each test binary runs with a directory of its own below it (scripts/complement-test-exec.sh),
+# because the package binaries run side by side would otherwise overwrite each other's certificate
+# and key (#434). Remove those of earlier runs: no other run is going (the lock above).
+rm -rf -- "$TMPDIR"/pkg.*
 
 # Tests that fail by decision are skipped, so that every failure of a run is a real one and a
 # clean run exits 0. Each name becomes an anchored pattern, level by level for subtests;
@@ -109,4 +113,5 @@ if [ -z "${COMPLEMENT_ALL:-}" ]; then
   ' "$REPO/tests/complement/expected-failures.txt" | paste -sd'|')
   [ -n "$PATTERN" ] && SKIP=(-skip "$PATTERN")
 fi
-exec go test -count=1 -v -timeout "${COMPLEMENT_TIMEOUT:-90m}" "${SKIP[@]}" "${retry_package:-./tests/...}" "$@"
+# go splits the -exec value into words but keeps a quoted one whole, as a checkout path may hold a space.
+exec go test -count=1 -v -timeout "${COMPLEMENT_TIMEOUT:-90m}" -exec "'$REPO/scripts/complement-test-exec.sh'" "${SKIP[@]}" "${retry_package:-./tests/...}" "$@"

@@ -13,6 +13,7 @@ FILTER = ["-p", "1", "-run", "^TestJoin$"]
 class RetryPackage(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = root
         self.env = {"HOME": str(root), "COMPLEMENT_DIR": str(root), "PATH": f"{root}:{os.defpath}"}
         self.lock = root / "lock"
         self.calls = root / "calls"
@@ -44,7 +45,8 @@ class RetryPackage(unittest.TestCase):
         self.assertIn("docker", calls)
         self.assertEqual(calls[-1], "go")
         self.assertEqual(result.stdout.splitlines()[1:], [
-            "test", "-count=1", "-v", "-timeout", "90m", "-skip", "^TestExcluded$/^Sub$", expected, *FILTER,
+            "test", "-count=1", "-v", "-timeout", "90m", "-exec", f"'{self.root}/scripts/complement-test-exec.sh'",
+            "-skip", "^TestExcluded$/^Sub$", expected, *FILTER,
         ])
 
     def test_default_and_empty_selection_keep_all_packages(self):

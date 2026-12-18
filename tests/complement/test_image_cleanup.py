@@ -58,7 +58,8 @@ class ImageCleanup(unittest.TestCase):
         result, calls = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.removed(calls), ["complement-asaroton:wt40", "complement-asaroton:deadlines432"])
-        self.assertEqual(calls[-1], "go test -count=1 -v -timeout 90m ./tests/... -run ^TestJoin$")
+        self.assertEqual(calls[-1], f"go test -count=1 -v -timeout 90m -exec '{self.root}/scripts/complement-test-exec.sh' "
+                                    "./tests/... -run ^TestJoin$")
         # The images go before the build cache is pruned, which they would otherwise hold.
         self.assertLess(calls.index("docker rmi complement-asaroton:deadlines432"),
                         next(i for i, c in enumerate(calls) if c.startswith("docker builder prune")))

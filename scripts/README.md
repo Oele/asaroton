@@ -255,7 +255,7 @@ connection before running the checks. The tests use the dependency versions in
 |---|---|
 | `scripts/check.sh` | Checks the dependency pins, formatting and Clippy, then runs the workspace tests with cargo-nextest against PostgreSQL |
 | `scripts/check-storage-lints.sh [sqlite\|mysql]` | Runs Clippy on all server and store targets for both pilots in turn, or for the selected pilot |
-| `scripts/complement.sh [go test args]` | Builds the image in `tests/complement/` and runs the [Complement](https://github.com/matrix-org/complement) conformance suite; needs Docker, Go and a checkout of Complement in `~/src/complement` (or `COMPLEMENT_DIR`). The image is tagged with the checkout's directory name; each run removes the `complement-asaroton` tags of checkouts the repository no longer has (`git worktree list`) |
+| `scripts/complement.sh [go test args]` | Builds the image in `tests/complement/` and runs the [Complement](https://github.com/matrix-org/complement) conformance suite; needs Docker, Go and a checkout of Complement in `~/src/complement` (or `COMPLEMENT_DIR`). The image is tagged with the checkout's directory name; each run removes the `complement-asaroton` tags of checkouts the repository no longer has (`git worktree list`). Each test binary runs through `scripts/complement-test-exec.sh` with a `TMPDIR` of its own, so that packages run side by side do not overwrite each other's federation certificate |
 | `scripts/fuzz.sh` | Runs the fuzz targets under `fuzz/` (nightly toolchain) |
 
 ## End-to-end tests
