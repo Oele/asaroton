@@ -23,7 +23,10 @@ fi
 
 # One image tag per checkout (the directory's name), so that runs from two worktrees, or the
 # nightly run beside a daytime one, never test each other's build under a shared tag.
-CHECKOUT_TAG=$(printf %s "${REPO##*/}" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9_.-' '-' | cut -c1-100)
+checkout_tag() {
+    printf %s "${1##*/}" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9_.-' '-' | cut -c1-100
+}
+CHECKOUT_TAG=$(checkout_tag "$REPO")
 IMAGE=${IMAGE:-complement-asaroton:${CHECKOUT_TAG:-latest}}
 # Docker and Complement's Docker client find a rootless daemon through DOCKER_HOST, which a
 # login shell sets but cron does not: without it both go to /var/run/docker.sock and are
@@ -52,6 +55,21 @@ docker network ls --format '{{.ID}} {{.Name}}' | awk '$2 ~ /^complement_/ { prin
 
 DOCKER_BUILDKIT=1 docker build -q -t "$IMAGE" -f tests/complement/Dockerfile . >/dev/null
 echo "built $IMAGE"
+# The images of checkouts that are gone: nothing removed their tags, so after a few weeks of
+# worktrees 136 of them held about 60 GB on the disk that also holds the live database, and the
+# builder prune below could not shrink a cache that those images still referenced (2026-12-18).
+# Keep this run's tag and the tag of every checkout the repository still has (the nightly and
+# weekly runs use worktrees of it too); remove the other complement-asaroton tags. When the list
+# of checkouts cannot be read, remove nothing.
+if [[ $IMAGE == complement-asaroton:* ]] && checkouts=$(git -C "$REPO" worktree list --porcelain 2>/dev/null) \
+    && [[ -n $checkouts ]]; then
+    keep=$(sed -n 's/^worktree //p' <<<"$checkouts" | while IFS= read -r path; do checkout_tag "$path"; echo; done)
+    docker images complement-asaroton --format '{{.Tag}}' | while IFS= read -r tag; do
+        [[ $tag == "${IMAGE#*:}" ]] && continue
+        grep -qxF -- "$tag" <<<"$keep" && continue
+        docker rmi "complement-asaroton:$tag" >/dev/null 2>&1 || echo "complement.sh: could not remove complement-asaroton:$tag" >&2
+    done || echo "complement.sh: removing images of old checkouts failed" >&2
+fi
 # Every build leaves the image before it untagged and adds to BuildKit's cache, which BuildKit
 # did not keep down by itself: 18 GB in a day on a disk that also holds the live database
 # (issue #44). Keep the most recently used 10 GB of the cache (the cargo target mount, about

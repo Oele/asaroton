@@ -16,6 +16,7 @@ export DATABASE_URL="${DATABASE_URL:-postgres://asaroton:asaroton@localhost/asar
 python3 -I scripts/check-patches.py
 python3 -I tests/ci/test_storage_lints.py
 python3 -I tests/complement/test_retry_package.py
+python3 -I tests/complement/test_image_cleanup.py
 python3 -I tests/packaging/test_notices.py
 python3 -I tests/deploy/test_check_logs.py
 python3 -I tests/deploy/test_release_isolation.py
