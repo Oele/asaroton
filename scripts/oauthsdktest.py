@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Run Lithostroton's Matrix SDK and OAuth device-grant checks on a disposable HTTPS homeserver.
 
-Set LITHOSTROTON_SDK_CHECK to the executable from the pinned Lithostroton checkout.
+Set LITHOSTROTON_SDK_CHECK to the executable from the pinned Lithostroton checkout. With
+LITHOSTROTON_SDK_QR=1 it also signs in with a QR code (the checker built with the cargo feature
+`qr`, from Lithostroton 9cd0c46 on): two matrix-sdk clients over MSC4388 and MSC4108, both ways
+round, each new device cross-signed by the existing one. That gives the account cross-signing
+keys, which is why the account here is a fresh disposable one.
 Run scripts/oauthsdktest.py with OpenSSL and the usual scripts/fedlab.py prerequisites.
 """
 from contextlib import ExitStack
@@ -65,11 +69,13 @@ def check_sdk(hs, sdk, ca):
 
     env = dict(os.environ, SSL_CERT_FILE=str(ca), RUST_LOG="warn")
     env.pop("SSL_CERT_DIR", None)
+    qr = os.environ.get("LITHOSTROTON_SDK_QR") == "1"
+    limit = 600 if qr else 180
     try:
-        result = subprocess.run([sdk, "--homeserver", hs.url, "--user", username, "--password", password],
-                                env=env, timeout=180)
+        result = subprocess.run([sdk, "--homeserver", hs.url, "--user", username, "--password", password,
+                                 *(["--qr"] if qr else [])], env=env, timeout=limit)
     except subprocess.TimeoutExpired:
-        raise SystemExit("SDK smoke test exceeded 180 seconds.") from None
+        raise SystemExit(f"SDK smoke test exceeded {limit} seconds.") from None
     if result.returncode:
         raise SystemExit(f"SDK smoke test exited with status {result.returncode}.")
 
