@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """What Matrix v1.20 asks of a server beyond sticky and delayed events (they have their own tests).
 
+- `/versions` lists v1.20 (2026-12-17), and still `org.matrix.msc4354` for matrix-js-sdk.
 - `m.preview_url` capability (MSC4452): `enabled` true by default. With `[media] url_previews =
   false` it says false, and `/media/preview_url` (v1 and the legacy v3) answers 403
   `M_FORBIDDEN`.
@@ -25,6 +26,9 @@ def run(hs, peers):
     bob, b = hs.register("bob")
     carol, c = hs.register("carol")
 
+    st, r = hs.req("GET", "/_matrix/client/versions")
+    check("v1.20" in r.get("versions", []) and r.get("unstable_features", {}).get("org.matrix.msc4354") is True,
+          f"/versions lists v1.20, and still the MSC4354 flag matrix-js-sdk looks for ({r.get('versions', [])[-2:]})")
     st, r = hs.req("GET", "/_matrix/client/v3/capabilities", None, a)
     check(r.get("capabilities", {}).get("m.preview_url") == {"enabled": True},
           f"m.preview_url is enabled by default ({r.get('capabilities', {}).get('m.preview_url')})")

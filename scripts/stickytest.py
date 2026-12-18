@@ -14,7 +14,8 @@
   delayed `/send` (`?org.matrix.msc4140.delay=`). The event it becomes carries the marker.
 - An event without a sticky duration has neither marker nor field.
 
-Stage B, `/sync` v3 (the joined room's `msc4354_sticky` section, the name matrix-js-sdk reads):
+Stage B, `/sync` v3 (the joined room's `sticky` section, v1.20, and the same events under
+`msc4354_sticky`, the name matrix-js-sdk reads):
 - A user who joins a room whose history visibility is `joined` gets the unexpired sticky events
   sent before they joined in their first sync of the room, and may fetch them with `/event`,
   while the plain messages from before stay hidden. Expired ones and those of ignored users are
@@ -226,6 +227,8 @@ def sync_part(hs, a):
 
     batch, joined = sync(c, limit=2, lazy=True)
     sticky = ids(joined.get("msc4354_sticky", {}))
+    check(joined.get("sticky") == joined.get("msc4354_sticky"),
+          f"the spec's sticky section carries the same events ({ids(joined.get('sticky', {}))})")
     timeline = ids(joined.get("timeline", {}))
     check(sticky == [before_sticky],
           f"carol's first sync: the sticky event from before she joined, nothing else ({sticky})")
@@ -247,7 +250,7 @@ def sync_part(hs, a):
     for i in range(3):
         send(a, f"more {i}")
     batch2, joined = sync(c, since=batch, limit=2)
-    check(ids(joined.get("msc4354_sticky", {})) == [hidden] and joined.get("timeline", {}).get("limited"),
+    check(ids(joined.get("msc4354_sticky", {})) == [hidden] == ids(joined.get("sticky", {})) and joined.get("timeline", {}).get("limited"),
           f"incremental, limited timeline: the sticky event comes in the section ({ids(joined.get('msc4354_sticky', {}))})")
     shown = send(a, "sticky and in the timeline", 600000)
     batch3, joined = sync(c, since=batch2, limit=10)
