@@ -284,27 +284,35 @@ impl Services {
             }
             out.push(v);
         }
-        // `prev_content`: within an ascending slice of one room, the previous content of a
-        // state key is whatever the slice last set it to; only the first occurrence of each key
-        // needs the state lookup.
-        let ascending = events.len() > 1
-            && events
-                .windows(2)
-                .all(|w| w[0].stream_ordering >= 0 && w[0].stream_ordering < w[1].stream_ordering)
-            && events
-                .windows(2)
-                .all(|w| w[0].pdu.room_id() == w[1].pdu.room_id());
-        let mut last_seen: std::collections::HashMap<
-            (ruma::events::StateEventType, String),
-            PrevState,
-        > = std::collections::HashMap::new();
-        // A contiguous ascending slice gets the first occurrences' previous contents from the
-        // state before its first event, in one lookup.
+        // `prev_content`: within a contiguous slice of one room, the previous content of a
+        // state key is what the slice set it to last before the event; only the oldest
+        // occurrence of each key needs the state before the slice, one lookup for them all.
+        // The slice can come oldest first (`/sync`, `/messages` forwards) or newest first (a
+        // `/messages` page backwards, which took one lookup per state event: seconds for a page
+        // of call memberships under load); it is walked oldest first either way.
+        let count = events.len();
+        let one_room = events
+            .windows(2)
+            .all(|w| w[0].pdu.room_id() == w[1].pdu.room_id());
+        let rising = events
+            .windows(2)
+            .all(|w| w[0].stream_ordering >= 0 && w[0].stream_ordering < w[1].stream_ordering);
+        let falling = events
+            .windows(2)
+            .all(|w| w[1].stream_ordering >= 0 && w[0].stream_ordering > w[1].stream_ordering);
+        let oldest_first: Vec<usize> = if falling && !rising {
+            (0..count).rev().collect()
+        } else {
+            (0..count).collect()
+        };
+        // The state before the slice, for the keys it sets; `None` when the slice is not one
+        // contiguous run of the room (a filter left events out), where what the slice set a key
+        // to last may not be what came before an event, so each event is looked up on its own.
         let mut before_slice = None;
-        if ascending {
+        if count > 1 && one_room && (rising || falling) {
             let mut first_keys: Vec<(ruma::events::StateEventType, String)> = Vec::new();
-            for e in events {
-                if let Some((ty, key)) = e.pdu.state_tuple() {
+            for &i in &oldest_first {
+                if let Some((ty, key)) = events[i].pdu.state_tuple() {
                     let slot = (ty, key.to_owned());
                     if !first_keys.contains(&slot) {
                         first_keys.push(slot);
@@ -312,23 +320,29 @@ impl Services {
                 }
             }
             if !first_keys.is_empty() {
-                before_slice = self.state_contents_before(events, &first_keys).await?;
+                let oldest = &events[oldest_first[0]];
+                let newest = &events[oldest_first[count - 1]];
+                before_slice = self
+                    .state_contents_before(oldest, newest, count, &first_keys)
+                    .await?;
             }
         }
-        for (v, e) in out.iter_mut().zip(events) {
+        let mut last_seen: std::collections::HashMap<
+            (ruma::events::StateEventType, String),
+            PrevState,
+        > = std::collections::HashMap::new();
+        for &i in &oldest_first {
+            let e = &events[i];
             let Some((ty, key)) = e.pdu.state_tuple() else {
                 continue;
             };
             let slot = (ty.clone(), key.to_owned());
-            let prev = match last_seen.get(&slot).filter(|_| ascending) {
-                Some(p) => Some(p.clone()),
-                None => match &before_slice {
-                    Some(map) if ascending => map.get(&slot).cloned(),
-                    _ => self.previous_state_content(e, &ty, key).await?,
-                },
+            let prev = match &before_slice {
+                Some(before) => last_seen.get(&slot).or_else(|| before.get(&slot)).cloned(),
+                None => self.previous_state_content(e, &ty, key).await?,
             };
             if let Some((prev, sender, prev_id)) = prev
-                && let Some(u) = v
+                && let Some(u) = out[i]
                     .as_object_mut()
                     .and_then(|o| o.get_mut("unsigned"))
                     .and_then(Value::as_object_mut)
@@ -367,22 +381,24 @@ impl Services {
 }
 
 impl Services {
-    /// The contents of the given state keys as of the state before a contiguous ascending
-    /// slice; `None` (so callers fall back to per-event lookups) when the slice has gaps.
+    /// The contents of the given state keys as of the state before a slice of `len` events
+    /// from `first` (the oldest) to `last` (the newest); `None` (so callers fall back to
+    /// per-event lookups) when the slice has gaps.
     async fn state_contents_before(
         &self,
-        events: &[StoredEvent],
+        first: &StoredEvent,
+        last: &StoredEvent,
+        len: usize,
         keys: &[(ruma::events::StateEventType, String)],
     ) -> Result<Option<std::collections::HashMap<(ruma::events::StateEventType, String), PrevState>>>
     {
         let mut out = std::collections::HashMap::new();
-        let (first, last) = (&events[0], &events[events.len() - 1]);
         let room_id = first.pdu.room_id();
         let count = self
             .store
             .room_event_count_in_range(room_id, first.stream_ordering, last.stream_ordering)
             .await?;
-        if usize::try_from(count).ok() != Some(events.len()) {
+        if usize::try_from(count).ok() != Some(len) {
             return Ok(None);
         }
         let Some(group) = self.store.state_group_before(first.event_id()).await? else {
