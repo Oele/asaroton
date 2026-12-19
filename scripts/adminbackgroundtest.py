@@ -119,15 +119,20 @@ def scenario(backend, old_binary, candidate, directory):
         member_query=" FROM room_memberships WHERE user_id='@reader:feature.test'"
         def fingerprint():
             return [run_sql(backend,fixture,'new','SELECT '+c+member_query) for c in stable_columns]
+        # The repaired projection is read from the database: the directory lists a local user
+        # under the profile's name and picture, not the member event's (#435).
+        def projection(column):
+            return run_sql(backend,fixture,'new','SELECT '+column+member_query+" AND membership='join'")
         # Exercise retention of a nondefault flag on this synthetic row. Search visibility
         # in this test comes from the observer's own joined-room list.
         run_sql(backend,fixture,'new',"UPDATE room_memberships SET forgotten=TRUE WHERE user_id='@reader:feature.test'")
         signed_identity=fingerprint()
         update_profile('Stale projection')
         run_sql(backend,fixture,'new',"UPDATE room_memberships SET avatar_url='mxc://feature.test/stale' WHERE user_id='@reader:feature.test'")
+        assert projection('display_name')=='Stale projection'
         with serve(directory/'hs',restored,candidate) as s:
             search=lambda term:ok(s,'POST',API+'/user_directory/search',{'search_term':term},observer)['results']
-            assert [r['user_id'] for r in search('Stale projection')]==[reader] and not search('Visible Reader')
+            assert not search('Stale projection')
             ok(s,'POST',BASE+'start_job',{'job_name':DIRECTORY},operator)
             fixed=wait_for(lambda:job(s,operator,DIRECTORY),lambda v:v['phase'] in ['complete','failed'])
             assert fixed['phase']=='complete' and fixed['repaired']==1 and fixed['mismatches']==0, fixed
@@ -135,6 +140,8 @@ def scenario(backend, old_binary, candidate, directory):
             visible=search('Visible Reader')
             assert len(visible)==1 and visible[0]['user_id']==reader and not visible[0].get('avatar_url')
             assert signed_identity==fingerprint()
+        assert projection('display_name')=='Visible Reader', projection('display_name')
+        assert projection('avatar_url') in ('', 'None', 'NULL'), projection('avatar_url')
         run_sql(backend,fixture,'new',"UPDATE room_memberships SET forgotten=FALSE WHERE user_id='@reader:feature.test'")
         update_profile('Stale once more')
         with serve(directory/'hs',restored,candidate) as s:
@@ -151,6 +158,8 @@ def scenario(backend, old_binary, candidate, directory):
             assert settled['phase']=='complete' and settled['mismatches']==0
             found=ok(s,'POST',API+'/user_directory/search',{'search_term':'New current identity'},observer)['results']
             assert len(found)==1 and found[0]['user_id']==reader
+        # The repair never put the older name back over the newer one.
+        assert projection('display_name')=='New current identity', projection('display_name')
         # A conflicting membership status requires more than a profile repair.
         run_sql(backend,fixture,'new',"UPDATE room_memberships SET membership='leave' WHERE user_id='@reader:feature.test'")
         with serve(directory/'hs',restored,candidate) as s:
