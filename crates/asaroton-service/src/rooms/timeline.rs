@@ -169,7 +169,11 @@ impl Services {
                 .unwrap_or("");
             let reason = content.get("reason").and_then(|r| r.as_str());
             let ev = match (membership, target == sender) {
-                ("join", true) => self.join_local_room(room_id, sender, reason).await?,
+                // The client's content counts: a name or picture for this room only.
+                ("join", true) => {
+                    let own = content.as_object().cloned().unwrap_or_default();
+                    self.set_own_join(room_id, sender, reason, &own).await?
+                }
                 ("leave", true) => {
                     self.leave_room(room_id, sender, reason)
                         .await?

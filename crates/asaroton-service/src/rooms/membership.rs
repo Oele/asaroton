@@ -16,6 +16,9 @@ use crate::{
     },
 };
 
+/// Join event fields a client cannot set: the server puts them in (or not) itself.
+const SERVER_SET_JOIN_FIELDS: &[&str] = &["join_authorised_via_users_server", "third_party_invite"];
+
 impl Services {
     pub async fn check_room_admission(&self, room_id: &RoomId) -> Result<()> {
         if self.store.room_admission_closed(room_id).await? {
@@ -65,13 +68,40 @@ impl Services {
     }
 
     /// Join a room this server is already in. `extra` holds additional client-supplied
-    /// membership content (anything but the protected fields).
+    /// membership content (anything but the protected fields); it adds to the profile's
+    /// name and picture, never replaces them. Joining again changes nothing.
     pub async fn join_local_room_with(
         &self,
         room_id: &RoomId,
         user: &UserId,
         reason: Option<&str>,
         extra: Option<&serde_json::Map<String, Value>>,
+    ) -> Result<StoredEvent> {
+        self.join_local(room_id, user, reason, extra, false).await
+    }
+
+    /// A local user setting its own join event (`PUT /state/m.room.member/{own ID}`): what
+    /// the client sends wins over the profile, so a name or picture for this room only
+    /// stays, and a member already joined gets a new join event when the content differs
+    /// from the current one (the same content returns the current event).
+    pub async fn set_own_join(
+        &self,
+        room_id: &RoomId,
+        user: &UserId,
+        reason: Option<&str>,
+        content: &serde_json::Map<String, Value>,
+    ) -> Result<StoredEvent> {
+        self.join_local(room_id, user, reason, Some(content), true)
+            .await
+    }
+
+    async fn join_local(
+        &self,
+        room_id: &RoomId,
+        user: &UserId,
+        reason: Option<&str>,
+        extra: Option<&serde_json::Map<String, Value>>,
+        client_content_wins: bool,
     ) -> Result<StoredEvent> {
         let _guard = self.lock_room(room_id).await;
         let mut ctx = self.room_context(room_id).await?;
@@ -81,31 +111,35 @@ impl Services {
             return Err(Error::forbidden("You are banned from this room."));
         }
         if current == Some(MembershipState::Join) {
-            // Idempotent: return the existing join event.
             let id = ctx
                 .get(StateEventType::RoomMember, user.as_str())
                 .map(|p| p.event_id().to_owned());
             if let Some(id) = id
                 && let Some(ev) = self.store.get_event(&id).await?
             {
-                return Ok(ev);
+                if !client_content_wins {
+                    return Ok(ev);
+                }
+                // The same content again is the same event. The fields only the server sets
+                // are left out on both sides: a client that copies the current event (to
+                // change its name in this room, say) cannot set them.
+                let wanted = self.join_content(user, reason, extra, true).await?;
+                let mut have =
+                    serde_json::from_str::<Value>(ev.pdu.content().get()).unwrap_or_default();
+                if let Some(have) = have.as_object_mut() {
+                    have.retain(|k, _| !SERVER_SET_JOIN_FIELDS.contains(&k.as_str()));
+                }
+                if have == wanted {
+                    return Ok(ev);
+                }
             }
         }
 
         self.check_room_admission(room_id).await?;
         self.check_federation_members(room_id).await?;
-        let mut content = self.member_content_for(user, "join", reason).await?;
-        if let Some(extra) = extra {
-            for (k, v) in extra {
-                if !matches!(
-                    k.as_str(),
-                    "membership" | "join_authorised_via_users_server" | "third_party_invite"
-                ) && content.get(k).is_none()
-                {
-                    content[k] = v.clone();
-                }
-            }
-        }
+        let mut content = self
+            .join_content(user, reason, extra, client_content_wins)
+            .await?;
         let join_rule = join_rule(&ctx);
         let already_allowed = matches!(
             current,
@@ -149,6 +183,28 @@ impl Services {
             .await?;
         self.after_user_joined(user, room_id).await;
         Ok(ev)
+    }
+
+    /// A join event's content: the profile's name and picture and the reason, with the
+    /// client's own fields added (or, when `client_content_wins`, put in place of the
+    /// profile's), but never the fields only the server sets.
+    async fn join_content(
+        &self,
+        user: &UserId,
+        reason: Option<&str>,
+        extra: Option<&serde_json::Map<String, Value>>,
+        client_content_wins: bool,
+    ) -> Result<Value> {
+        let mut content = self.member_content_for(user, "join", reason).await?;
+        for (k, v) in extra.into_iter().flatten() {
+            if k != "membership"
+                && !SERVER_SET_JOIN_FIELDS.contains(&k.as_str())
+                && (client_content_wins || content.get(k).is_none())
+            {
+                content[k] = v.clone();
+            }
+        }
+        Ok(content)
     }
 
     /// Housekeeping once a local user has joined a room: push rules for an upgraded room's
