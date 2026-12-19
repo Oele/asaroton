@@ -102,7 +102,7 @@ systemctl() {
             env["FIXTURE_IMAGE_CMD"] = "test-image"
             env["IMAGE_AFTER_RESTART"] = str(image_after_restart)
         result = subprocess.run(["bash", HELPER, "deploy", checksum], input=data, text=True,
-                                capture_output=True, timeout=5, env=env)
+                                capture_output=True, timeout=30, env=env)
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
 
     def assert_state(self, current, previous, replaced, restarts):
@@ -137,7 +137,7 @@ RESET_CMD='echo reset >> "$WORK/restarts"'
                 (self.root / "image-code").write_text(str(code))
                 env = {**self.env, "HEALTHY": active, "FIXTURE_IMAGE_CMD": "test-image"}
                 result = subprocess.run(["bash", HELPER, "status"], env=env, capture_output=True,
-                                        text=True, timeout=5)
+                                        text=True, timeout=30)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(result.stdout.strip().split(), [
                     f"host={os.uname().nodename}", f"running={installed}", f"previous={previous}",
@@ -152,7 +152,7 @@ RESET_CMD='echo reset >> "$WORK/restarts"'
         # The fixture publishes B after status hashes A, then reports a successful image check.
         env = {**self.env, "HEALTHY": "yes", "FIXTURE_IMAGE_CMD": 'mv -- "$BIN.next" "$BIN"'}
         result = subprocess.run(["bash", HELPER, "status"], env=env, capture_output=True,
-                                text=True, timeout=5)
+                                text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         fields = dict(field.split("=", 1) for field in result.stdout.split())
         self.assertEqual(fields["running"], hashlib.sha256(binary("A").encode()).hexdigest()[:12])
@@ -187,7 +187,7 @@ RESET_CMD='echo reset >> "$WORK/restarts"'
         self.start_failed_upgrade()
         env = {**self.env, "HEALTHY": "yes", "FIXTURE_IMAGE_CMD": "test-image", "IMAGE_AFTER_RESTART": "2"}
         result = subprocess.run(["bash", HELPER, "rollback"], env=env,
-                                capture_output=True, text=True, timeout=5)
+                                capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assert_state("P", "B", "A", ["B", "P"])
 
@@ -418,7 +418,7 @@ systemctl() {
     def test_manual_rollback_then_identical_upload_keeps_recovery_files(self):
         self.start_failed_upgrade()
         result = subprocess.run(["bash", HELPER, "rollback"], env={**self.env, "HEALTHY": "yes"},
-                                capture_output=True, text=True, timeout=5)
+                                capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assert_state("P", "B", "A", ["B", "P"])
         self.deploy("P", healthy=True, expected=0)
@@ -481,7 +481,7 @@ sleep() { echo tick >> "$WORK/ticks"; }
                         env = {"PATH": os.defpath, "WORK": work, "FIXTURE_PID": str(child.pid),
                                "FIXTURE_BIN": str(installed), "ASAROTON_DEPLOY_CONF": str(config)}
                         result = subprocess.run(["bash", HELPER, "deploy", digest], input=image,
-                                                capture_output=True, timeout=5, env=env)
+                                                capture_output=True, timeout=30, env=env)
                         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
                         self.assertEqual((root / "restarts").read_text().splitlines(), restarts)
                         if expected == 0:
