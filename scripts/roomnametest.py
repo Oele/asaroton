@@ -7,6 +7,8 @@
   name, found by Smaltino's iOS test on 2026-12-19.)
 - The same content again, and a copy of the current event's content, return that event.
 - A plain `/join` again changes nothing; the room keeps the name.
+- The user directory lists and finds Bob under the profile's name, not the room's, also for
+  Alice, who shares the room (Complement's TestRoomSpecificUsername*).
 - `{"membership": "join"}` alone is a new join event with the profile's name again.
 
 Needs what scripts/fedlab.py needs. Takes a few seconds.
@@ -63,6 +65,14 @@ def run(hs, peers):
     st, after = hs.req("GET", member + "?format=event", None, a)
     check(after.get("event_id") == renamed and after.get("content", {}).get("displayname") == name,
           f"a plain /join again changes nothing ({after.get('event_id')}, {after.get('content')})")
+
+    # The user directory keeps to the profile, also for someone who shares the room.
+    search = API + "/user_directory/search"
+    st, r = hs.req("POST", search, {"search_term": profile_name}, a)
+    found = [(u["user_id"], u.get("display_name")) for u in r.get("results", [])]
+    check(found == [(bob, profile_name)], f"the directory finds Bob under the profile's name ({found})")
+    st, r = hs.req("POST", search, {"search_term": "Zebedeus"}, a)
+    check(st == 200 and r.get("results") == [], f"... and not under the room's name ({r})")
 
     st, r = hs.req("PUT", member, {"membership": "join"}, b)
     reset = r.get("event_id")

@@ -587,11 +587,25 @@ pub async fn search_users(
             if m.user_id == sender.user_id || !seen.insert(m.user_id.clone()) {
                 continue;
             }
-            let name = m.display_name.clone().unwrap_or_default().to_lowercase();
+            // A local user is listed (and found) under the profile's name and picture, the
+            // ones meant for everyone: a member event can carry a name for one room only,
+            // which the directory must not show to the others in that room or anywhere else
+            // (Complement's TestRoomSpecificUsername*). Of a remote user only the member
+            // events are known.
+            let profile = if services.is_local(&m.user_id) {
+                services.store.get_user(&m.user_id).await?
+            } else {
+                None
+            };
+            let (display_name, avatar_url) = match profile {
+                Some(user) => (user.display_name, user.avatar_url),
+                None => (m.display_name, m.avatar_url),
+            };
+            let name = display_name.clone().unwrap_or_default().to_lowercase();
             if m.user_id.as_str().to_lowercase().contains(&term) || name.contains(&term) {
                 let mut u = search_users::v3::User::new(m.user_id.clone());
-                u.display_name = m.display_name;
-                u.avatar_url = m.avatar_url.map(ruma::OwnedMxcUri::from);
+                u.display_name = display_name;
+                u.avatar_url = avatar_url.map(ruma::OwnedMxcUri::from);
                 results.push(u);
                 if results.len() > limit {
                     break 'outer;
