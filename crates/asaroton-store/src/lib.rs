@@ -443,6 +443,22 @@ pub trait RoomStore: Send + Sync {
         user_id: &UserId,
         device_id: Option<&DeviceId>,
     ) -> Result<Option<String>>;
+    /// `get_event_txn_id` for several events at once: those of `event_ids` that have a
+    /// transaction ID for this user and device, with it.
+    async fn get_event_txn_ids(
+        &self,
+        event_ids: &[OwnedEventId],
+        user_id: &UserId,
+        device_id: Option<&DeviceId>,
+    ) -> Result<std::collections::HashMap<OwnedEventId, String>> {
+        let mut out = std::collections::HashMap::new();
+        for event_id in event_ids {
+            if let Some(txn) = self.get_event_txn_id(event_id, user_id, device_id).await? {
+                out.insert(event_id.clone(), txn);
+            }
+        }
+        Ok(out)
+    }
 
     /// Receipts.
     async fn set_receipt(&self, receipt: Receipt) -> Result<i64>;

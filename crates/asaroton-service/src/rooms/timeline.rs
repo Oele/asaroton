@@ -832,56 +832,17 @@ impl Services {
         events: &[StoredEvent],
     ) -> Result<Vec<String>> {
         let mut cache: HashMap<asaroton_store::StateGroupId, String> = HashMap::new();
-        let mut out = Vec::with_capacity(events.len());
-        // A slice of one room's live timeline in ascending order: look the membership up once
-        // for the first event and carry it forward, applying the user's own membership events
-        // in between (fetched in one query). Anything else takes the per-event path.
-        let ascending = events.len() > 1
-            && events
-                .windows(2)
-                .all(|w| w[0].stream_ordering >= 0 && w[0].stream_ordering < w[1].stream_ordering)
-            && events
-                .windows(2)
-                .all(|w| w[0].pdu.room_id() == w[1].pdu.room_id());
-        if ascending {
-            let room_id = events[0].pdu.room_id();
-            let first = &events[0];
-            let mut current = self.membership_before(user, first, &mut cache).await?;
-            let own: Vec<StoredEvent> = self
-                .store
-                .room_events_in_range(
-                    room_id,
-                    first.stream_ordering - 1,
-                    Some(events[events.len() - 1].stream_ordering),
-                    asaroton_store::Direction::Forwards,
-                    5000,
-                )
-                .await?
-                .into_iter()
-                .filter(|e| {
-                    e.pdu.event_type() == &TimelineEventType::RoomMember
-                        && e.pdu.state_key() == Some(user.as_str())
-                })
-                .collect();
-            let mut own_iter = own.iter().peekable();
-            for ev in events {
-                while let Some(o) = own_iter.peek() {
-                    if o.stream_ordering < ev.stream_ordering {
-                        current = membership_of(o);
-                        own_iter.next();
-                    } else {
-                        break;
-                    }
-                }
-                if ev.pdu.event_type() == &TimelineEventType::RoomMember
-                    && ev.pdu.state_key() == Some(user.as_str())
-                {
-                    current = membership_of(ev);
-                }
-                out.push(current.clone());
-            }
+        // A slice of one room's live timeline, oldest first or newest first (a backward
+        // `/messages` page): look the membership up once for the oldest event and carry it
+        // forward, applying the user's own membership events in between (fetched in one
+        // query). Anything else, or a range too long for that query, takes the per-event path.
+        if let Some(out) = self
+            .membership_along_timeline(user, events, &mut cache)
+            .await?
+        {
             return Ok(out);
         }
+        let mut out = Vec::with_capacity(events.len());
         for ev in events {
             if ev.pdu.event_type() == &TimelineEventType::RoomMember
                 && ev.pdu.state_key() == Some(user.as_str())
@@ -915,6 +876,82 @@ impl Services {
             out.push(m);
         }
         Ok(out)
+    }
+
+    /// `membership_at_events` for a slice of one room's live timeline in stream order, either
+    /// way round; `None` when the slice is not one, or when the user's own membership events
+    /// in its range cannot be read in one go.
+    async fn membership_along_timeline(
+        &self,
+        user: &UserId,
+        events: &[StoredEvent],
+        cache: &mut HashMap<asaroton_store::StateGroupId, String>,
+    ) -> Result<Option<Vec<String>>> {
+        const RANGE_LIMIT: usize = 5000;
+        if events.len() < 2
+            || !events
+                .windows(2)
+                .all(|w| w[0].pdu.room_id() == w[1].pdu.room_id())
+        {
+            return Ok(None);
+        }
+        let rising = events
+            .windows(2)
+            .all(|w| w[0].stream_ordering >= 0 && w[0].stream_ordering < w[1].stream_ordering);
+        let falling = events
+            .windows(2)
+            .all(|w| w[1].stream_ordering >= 0 && w[0].stream_ordering > w[1].stream_ordering);
+        if !rising && !falling {
+            return Ok(None);
+        }
+        let oldest_first: Vec<usize> = if rising {
+            (0..events.len()).collect()
+        } else {
+            (0..events.len()).rev().collect()
+        };
+        let first = &events[oldest_first[0]];
+        let last = &events[oldest_first[oldest_first.len() - 1]];
+        let in_range = self
+            .store
+            .room_events_in_range(
+                first.pdu.room_id(),
+                first.stream_ordering - 1,
+                Some(last.stream_ordering),
+                asaroton_store::Direction::Forwards,
+                RANGE_LIMIT,
+            )
+            .await?;
+        if in_range.len() >= RANGE_LIMIT {
+            return Ok(None);
+        }
+        let own: Vec<StoredEvent> = in_range
+            .into_iter()
+            .filter(|e| {
+                e.pdu.event_type() == &TimelineEventType::RoomMember
+                    && e.pdu.state_key() == Some(user.as_str())
+            })
+            .collect();
+        let mut current = self.membership_before(user, first, cache).await?;
+        let mut own_iter = own.iter().peekable();
+        let mut out = vec![String::new(); events.len()];
+        for i in oldest_first {
+            let ev = &events[i];
+            while let Some(o) = own_iter.peek() {
+                if o.stream_ordering < ev.stream_ordering {
+                    current = membership_of(o);
+                    own_iter.next();
+                } else {
+                    break;
+                }
+            }
+            if ev.pdu.event_type() == &TimelineEventType::RoomMember
+                && ev.pdu.state_key() == Some(user.as_str())
+            {
+                current = membership_of(ev);
+            }
+            out[i].clone_from(&current);
+        }
+        Ok(Some(out))
     }
 
     /// The user's membership in the state before `ev` (`leave` when unknown).

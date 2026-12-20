@@ -963,16 +963,13 @@ impl Services {
             .collect();
         room.delay_ids = self.store.delay_ids_for_events(user, &own).await?;
         if let Some(device_id) = &req.device_id {
-            for ev in &events {
-                if ev.pdu.sender() == user
-                    && !room.delay_ids.contains_key(ev.pdu.event_id())
-                    && let Some(txn) = self
-                        .event_txn_id(ev.pdu.event_id(), user, device_id)
-                        .await?
-                {
-                    room.txn_ids.insert(ev.pdu.event_id().to_owned(), txn);
-                }
-            }
+            let without_delay: Vec<OwnedEventId> = own
+                .iter()
+                .filter(|id| !room.delay_ids.contains_key(*id))
+                .cloned()
+                .collect();
+            room.txn_ids
+                .extend(self.event_txn_ids(&without_delay, user, device_id).await?);
         }
         // Our own leave (or a kick/rejection) of a room we never had state for is an outlier,
         // which the timeline query skips; the client still needs to see it.

@@ -1809,6 +1809,19 @@ async fn add_txn_ids(
         .store
         .delay_ids_for_events(&sender.user_id, &own)
         .await?;
+    let txn_ids = match &sender.device_id {
+        Some(device_id) => {
+            let without_delay: Vec<ruma::OwnedEventId> = own
+                .iter()
+                .filter(|id| !delay_ids.contains_key(*id))
+                .cloned()
+                .collect();
+            services
+                .event_txn_ids(&without_delay, &sender.user_id, device_id)
+                .await?
+        }
+        None => std::collections::HashMap::new(),
+    };
     for (ev, v) in events.iter().zip(values.iter_mut()) {
         if ev.pdu.sender() != sender.user_id {
             continue;
@@ -1819,10 +1832,7 @@ async fn add_txn_ids(
             }
             continue;
         }
-        if let Some(device_id) = &sender.device_id
-            && let Some(txn) = services
-                .event_txn_id(ev.pdu.event_id(), &sender.user_id, device_id)
-                .await?
+        if let Some(txn) = txn_ids.get(ev.pdu.event_id())
             && let Some(u) = v.get_mut("unsigned").and_then(Value::as_object_mut)
         {
             u.insert("transaction_id".into(), serde_json::json!(txn));

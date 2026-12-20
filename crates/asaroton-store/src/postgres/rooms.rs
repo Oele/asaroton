@@ -620,6 +620,36 @@ impl RoomStore for PostgresStore {
         Ok(row.map(|r| r.get::<String, _>(0)))
     }
 
+    async fn get_event_txn_ids(
+        &self,
+        event_ids: &[OwnedEventId],
+        user_id: &UserId,
+        device_id: Option<&ruma::DeviceId>,
+    ) -> Result<std::collections::HashMap<OwnedEventId, String>> {
+        if event_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let keys: Vec<String> = event_ids.iter().map(|e| format!("event:{e}")).collect();
+        let rows = sqlx::query(
+            "SELECT txn_id, event_id FROM event_txn_ids WHERE user_id = $1 AND device_id = $2 AND txn_id = ANY($3)",
+        )
+        .bind(user_id.as_str())
+        .bind(device_id.map_or("", ruma::DeviceId::as_str))
+        .bind(&keys)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = std::collections::HashMap::with_capacity(rows.len());
+        for r in rows {
+            let key: String = r.get(0);
+            if let Some(id) = key.strip_prefix("event:")
+                && let Ok(id) = OwnedEventId::try_from(id)
+            {
+                out.insert(id, r.get::<String, _>(1));
+            }
+        }
+        Ok(out)
+    }
+
     async fn set_receipt(&self, receipt: crate::Receipt) -> Result<i64> {
         let position = self
             .write_to_stream(Stream::Receipts, move |conn| {

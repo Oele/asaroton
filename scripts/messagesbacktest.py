@@ -13,6 +13,12 @@ each state event, seconds for a page of 30 call memberships under load (Smaltino
 - A page with a `senders` filter leaves Bob's events out: Alice's events still name Bob's, the
   ones the page skips, as what they replaced, in both directions.
 - A page that starts in the middle (`limit`, then `end` as `from`) agrees with the whole page.
+- `unsigned.transaction_id` on a page backwards: on each of the reader's own messages, the
+  transaction ID it was sent with; on no one else's.
+- `unsigned.membership` on pages backwards, as Carol, who joins, leaves and joins again in
+  between: each event has Carol's membership before it (her own membership events their new
+  one), also on a filtered page and on two pages. Like the state before, this is now worked
+  out once for the page instead of once for each state event.
 
 Needs what scripts/fedlab.py needs. Takes a few seconds.
 
@@ -50,9 +56,11 @@ def run(hs, peers):
     set_state("left", 0, alice, a)
     set_state("right", 0, bob, b)
     sent = [0]
+    txns = {}  # event_id -> (sender, transaction ID)
     def say(body, token):
         sent[0] += 1
         st, r = hs.req("PUT", f"{path}/send/m.room.message/m{sent[0]}", {"msgtype": "m.text", "body": body}, token)
+        txns[r["event_id"]] = (alice if token == a else bob if token == b else None, f"m{sent[0]}")
         return r["event_id"]
     start_marker = say("page starts", a)
     page_first = {key: len(events) for key, events in history.items()}
@@ -116,6 +124,60 @@ def run(hs, peers):
     first = page("b", 7)
     rest = page("b", 100, frm=first["end"])
     verify("two pages backwards, the second from the first's end", ours(first["chunk"]) + ours(rest["chunk"]))
+
+    def txn_of(event):
+        return event.get("unsigned", {}).get("transaction_id")
+    mine = [e for e in backward["chunk"] if txns.get(e["event_id"], (None,))[0] == alice]
+    others = [e for e in backward["chunk"] if e["sender"] != alice and txn_of(e) is not None]
+    check(mine and all(txn_of(e) == txns[e["event_id"]][1] for e in mine) and not others,
+          f"backwards: Alice's {len(mine)} messages carry their transaction IDs, no one else's events do")
+
+    # Carol joins, leaves and joins again, with state and messages in between.
+    carol, c = hs.register("carol")
+    say("before Carol", a)
+    for n in range(3):
+        st, _ = hs.req("POST", path + "/join", {}, c)
+        check(st == 200, f"Carol joins ({n + 1})")
+        set_state("left", 100 + 2 * n, alice, a)
+        say(f"Carol in ({n + 1})", b)
+        if n < 2:
+            st, _ = hs.req("POST", path + "/leave", {}, c)
+            check(st == 200, f"Carol leaves ({n + 1})")
+            set_state("right", 101 + 2 * n, bob, b)
+            say(f"Carol out ({n + 1})", a)
+    say("after Carol", a)
+
+    def carol_page(direction, limit, filt=None, frm=None):
+        query = {"dir": direction, "limit": str(limit)}
+        if filt is not None:
+            query["filter"] = json.dumps(filt)
+        if frm is not None:
+            query["from"] = frm
+        st, r = hs.req("GET", f"{path}/messages?{urllib.parse.urlencode(query)}", None, c)
+        check(st == 200, f"/messages as Carol {query} answers ({st})")
+        return r
+
+    # What Carol's membership was before each event, worked out from the whole room forwards.
+    whole = carol_page("f", 500)["chunk"]
+    want, current = {}, "leave"
+    for e in whole:
+        if e["type"] == "m.room.member" and e.get("state_key") == carol:
+            current = e["content"]["membership"]
+        want[e["event_id"]] = current
+    check({"join", "leave"} <= set(want.values()), "Carol's membership changes inside the room's history")
+
+    def memberships(label, chunk):
+        wrong = [(e["event_id"], e["type"], e.get("unsigned", {}).get("membership"), want.get(e["event_id"]))
+                 for e in chunk if e.get("unsigned", {}).get("membership") != want.get(e["event_id"])]
+        check(chunk and not wrong, f"{label}: {len(chunk)} events, each with Carol's membership at it ({wrong[:2]})")
+
+    memberships("as Carol, the whole room forwards", whole)
+    memberships("as Carol, the whole room backwards", carol_page("b", 500)["chunk"])
+    memberships("as Carol, Alice's events backwards", carol_page("b", 500, {"senders": [alice]})["chunk"])
+    memberships("as Carol, state events backwards", carol_page("b", 500, {"types": [TYPE, "m.room.member"]})["chunk"])
+    head = carol_page("b", 9)
+    tail = carol_page("b", 500, frm=head["end"])
+    memberships("as Carol, two pages backwards", head["chunk"] + tail["chunk"])
 
 
 if __name__ == "__main__":

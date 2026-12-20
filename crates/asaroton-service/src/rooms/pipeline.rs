@@ -337,21 +337,33 @@ impl Services {
         self.sending_txns.remove(event_id);
     }
 
-    /// The client transaction ID to echo in `unsigned` for one of the user's own events, to
-    /// the device that sent it: from the event being sent right now, or from the store.
-    pub async fn event_txn_id(
+    /// The client transaction IDs to echo in `unsigned` for some of the user's own events, to
+    /// the device that sent them: from an event being sent right now, or from the store. Only
+    /// events with a transaction ID for this device are in the answer.
+    pub async fn event_txn_ids(
         &self,
-        event_id: &ruma::EventId,
+        event_ids: &[ruma::OwnedEventId],
         user: &ruma::UserId,
         device: &ruma::DeviceId,
-    ) -> Result<Option<String>> {
-        if let Some(s) = self.sending_txns.get(event_id) {
-            return Ok((s.user == user && s.device == device).then(|| s.txn.clone()));
+    ) -> Result<HashMap<ruma::OwnedEventId, String>> {
+        let mut out = HashMap::new();
+        let mut stored = Vec::new();
+        for event_id in event_ids {
+            match self.sending_txns.get(event_id) {
+                Some(s) => {
+                    if s.user == user && s.device == device {
+                        out.insert(event_id.clone(), s.txn.clone());
+                    }
+                }
+                None => stored.push(event_id.clone()),
+            }
         }
-        Ok(self
-            .store
-            .get_event_txn_id(event_id, user, Some(device))
-            .await?)
+        out.extend(
+            self.store
+                .get_event_txn_ids(&stored, user, Some(device))
+                .await?,
+        );
+        Ok(out)
     }
 
     /// Build and authorise an event against the context without persisting it.
