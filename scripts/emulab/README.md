@@ -91,6 +91,25 @@ When finished, `adb emu kill` stops the selected emulator. Stop the lab adb serv
 `adb kill-server`. Keep any results you need private, then discard the temporary lab
 directory and its test credentials.
 
+## Turn the camera and screen share off and on
+
+`TOGGLE` makes a web peer click Element Call's camera or screen-share button at set seconds
+after joining, and `SAMPLE_S` samples the videos more often. Run it on one peer of a call
+with two or three others, which sample every 5 s too:
+
+```sh
+SAMPLE_S=5 TOGGLE=camera-off@30,camera-on@60,screen-on@90,screen-off@120 \
+    python "$emulab_scripts/webcall.py" USER PASSWORD ROOM_ID 200
+```
+
+Each sample lists the peer's video elements as `[V|h]WIDTHxHEIGHT/FRAMES/TRACK`. When the
+camera goes off, the other peers' tile for it turns hidden with no track (`h0x0/0/none`)
+within a few seconds, and a new live one appears when it comes back. A screen share adds a
+1920x1080 video while it runs. A tile that stays visible with a frame count that stops
+rising means the SFU did not tell the others that the track ended. Headless Chromium shares
+a generated screen; pass `CHROME_ARGS="--auto-select-desktop-capture-source=Entire\ screen"`
+if it asks which one.
+
 ## Test the TURN relay
 
 For this optional check, configure the lab SFU for TURN over TLS with a certificate for

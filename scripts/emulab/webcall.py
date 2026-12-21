@@ -4,7 +4,13 @@ and stay in it, reporting the video elements it renders.
 usage: webcall.py USER PASS ROOM_ID [SECONDS]
        webcall.py --lab [SECONDS]  (read the web account and room from lab.json)
 Environment: ELEMENT_WEB (default http://localhost:8089), EMULAB_OUT (screenshots and
-web-console.log, default .). Needs `pip install playwright && playwright install chromium`.
+web-console.log, default .), SAMPLE_S (seconds between video samples, default 15) and TOGGLE,
+a list of in-call actions at seconds after joining, e.g.
+"camera-off@30,camera-on@60,screen-on@90,screen-off@120": the peer clicks Element Call's
+camera or screen-share button then. Every sample lists each video element as
+[V|h]WIDTHxHEIGHT/FRAMES/TRACK (V visible, h hidden; TRACK live, ended, muted or none), so an
+observer shows when another peer's camera or screen share appears and goes.
+Needs `pip install playwright && playwright install chromium`.
 """
 import os, shlex, sys, time, json
 from playwright.sync_api import sync_playwright
@@ -23,6 +29,19 @@ stay = int(duration[0]) if duration else 180
 BASE = os.environ.get("ELEMENT_WEB", "http://localhost:8089")
 OUT = os.environ.get("EMULAB_OUT", ".")
 log = open(f"{OUT}/web-console.log", "a")
+
+# TOGGLE actions and the Element Call button each one clicks (camera and screen share toggle).
+TOGGLE_BUTTONS = {"camera-off": "incall_videomute", "camera-on": "incall_videomute",
+                  "screen-on": "incall_screenshare", "screen-off": "incall_screenshare"}
+# One entry per video element: [V|h]WIDTHxHEIGHT/FRAMES/TRACK. The frame count shows whether it
+# is live; h (hidden) with track none is how a tile looks once its camera is unpublished.
+VIDEO_SAMPLE = """Array.from(document.querySelectorAll('video')).map(v => {
+    const r = v.getBoundingClientRect(), st = getComputedStyle(v);
+    const shown = r.width > 2 && r.height > 2 && st.visibility !== 'hidden' && st.display !== 'none';
+    const t = v.srcObject && v.srcObject.getVideoTracks ? v.srcObject.getVideoTracks()[0] : null;
+    const frames = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality().totalVideoFrames : '?';
+    return `${shown ? 'V' : 'h'}${v.videoWidth}x${v.videoHeight}/${frames}/${t ? t.readyState + (t.muted ? '-muted' : '') : 'none'}`;
+}).join(',')"""
 
 def note(msg):
     line = f"{time.strftime('%H:%M:%S')} {msg}"
@@ -140,17 +159,53 @@ with sync_playwright() as p:
                     pass
         time.sleep(2)
     page.screenshot(path=f"{OUT}/web-call-start.png")
+    sample_every = int(os.environ.get("SAMPLE_S", "15"))
+    plan = sorted((int(at), act) for act, _, at in
+                  (item.partition("@") for item in os.environ.get("TOGGLE", "").split(",") if item))
+    for _, act in plan:
+        if act not in TOGGLE_BUTTONS:
+            raise SystemExit(f"TOGGLE: unknown action {act!r}; known: {', '.join(TOGGLE_BUTTONS)}")
+
+    def call_frames():
+        return [fr for fr in page.frames if fr != page.main_frame]
+
+    def toggle(act):
+        testid = TOGGLE_BUTTONS[act]
+        for fr in call_frames():
+            button = fr.locator(f"button[data-testid='{testid}']").first
+            try:
+                if not button.count():
+                    continue
+                # The button's visible name is a tooltip it points at with aria-labelledby.
+                label = button.evaluate("b => (document.getElementById(b.getAttribute('aria-labelledby')) || {}).textContent || ''")
+                button.click(timeout=5000)
+                note(f"action {act}: clicked {testid} ({label})")
+                return
+            except Exception as e:
+                note(f"action {act}: {testid} failed: {e}")
+                return
+        note(f"action {act}: no {testid} button in the call")
+
+    # Tick at the sampling interval, or every 5 s while actions are due, and do each thing when
+    # its time has come: actions, samples, and a screenshot every 15 s.
+    tick = min(sample_every, 5) if plan else sample_every
     t0 = time.time()
+    next_sample, next_shot = sample_every, 15
     while time.time() - t0 < stay:
-        time.sleep(15)
-        page.screenshot(path=f"{OUT}/web-call-{int(time.time()-t0):03d}.png")
-        for fr in page.frames:
-            if fr != page.main_frame:
-                try:
-                    # WIDTHxHEIGHT/FRAMES for each video: the frame count shows whether it is live
-                    n = fr.evaluate("Array.from(document.querySelectorAll('video')).map(v=>`${v.videoWidth}x${v.videoHeight}/${v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality().totalVideoFrames : '?'}`).join(',')")
-                    note(f"videos in frame {fr.url[:40]}: {n}")
-                except Exception as e:
-                    note(f"eval failed: {e}")
+        time.sleep(tick)
+        elapsed = int(time.time() - t0)
+        while plan and plan[0][0] <= elapsed:
+            toggle(plan.pop(0)[1])
+        if elapsed >= next_shot:
+            next_shot += 15
+            page.screenshot(path=f"{OUT}/web-call-{elapsed:03d}.png")
+        if elapsed < next_sample:
+            continue
+        next_sample += sample_every
+        for fr in call_frames():
+            try:
+                note(f"videos in frame {fr.url[:40]} t+{elapsed:03d}: {fr.evaluate(VIDEO_SAMPLE)}")
+            except Exception as e:
+                note(f"eval failed: {e}")
     note("leaving")
     browser.close()
