@@ -11,6 +11,11 @@ it.
 The lab: Alice publishes three rooms and keeps a fourth private; a mock server has a directory
 of its own.
 
+The text a search looks at is filled once at startup, in the background, not by the first
+search: in a directory of tens of thousands of rooms that took under a minute on a busy disk,
+and other searches waited for it (Smaltino's lab, 2026-12-21). After a restart the log says it
+was loaded, with the number of public rooms, and a search finds what it found before.
+
 Needs what scripts/fedlab.py needs. Takes about ten seconds.
 
 Usage: scripts/publicroomstest.py [--keep]
@@ -169,6 +174,19 @@ def run(hs, peers):
     check(search("garden") == {workshop}, "a room taken out of the directory is no longer found")
     shed = create({"preset": "public_chat", "visibility": "public", "name": "Garden shed"})
     check(search("garden") == {workshop, shed}, "a new public room is found at once")
+
+    st, r = hs.req("GET", "/_matrix/client/v3/publicRooms?limit=1")
+    public = r["total_room_count_estimate"]
+    loaded_before = len(hs.log_lines("room directory text loaded"))
+    hs.stop()
+    hs.start()
+    deadline = time.time() + 30
+    while time.time() < deadline and len(hs.log_lines("room directory text loaded")) <= loaded_before:
+        time.sleep(0.2)
+    loaded = hs.log_lines("room directory text loaded")[loaded_before:]
+    check(len(loaded) == 1 and f"rooms={public}" in loaded[0],
+          f"after a restart the text of the {public} public rooms is loaded before any search ({loaded[-1:]})")
+    check(search("garden") == {workshop, shed}, "after the restart a search finds the same rooms")
 
 
 if __name__ == "__main__":

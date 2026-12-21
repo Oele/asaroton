@@ -156,24 +156,33 @@ impl RoomStore for PostgresStore {
         rooms: Option<&[OwnedRoomId]>,
     ) -> Result<Vec<PublicRoomText>> {
         // The event JSON is parsed here rather than with a jsonb cast, which a NUL character
-        // in any of these events would turn into an error for the whole search.
-        let rows = sqlx::query(
-            "SELECT r.room_id, c.event_type, e.json
+        // in any of these events would turn into an error for the whole search. Two
+        // statements, not one with "$1 IS NULL OR": once PostgreSQL plans that one
+        // generically, a refresh of a few rooms scans every room.
+        const SELECT: &str = "SELECT r.room_id, c.event_type, e.json
                FROM rooms r
                LEFT JOIN current_state_events c
                  ON c.room_id = r.room_id AND c.state_key = ''
                 AND c.event_type IN ('m.room.name', 'm.room.topic', 'm.room.canonical_alias')
                LEFT JOIN events e ON e.event_id = c.event_id
-              WHERE r.is_public AND ($1::text[] IS NULL OR r.room_id = ANY($1))
-              ORDER BY r.created_ts, r.room_id",
-        )
-        .bind(rooms.map(|r| {
-            r.iter()
-                .map(|id| id.as_str().to_owned())
-                .collect::<Vec<_>>()
-        }))
-        .fetch_all(&self.pool)
-        .await?;
+              WHERE r.is_public";
+        const ORDER: &str = " ORDER BY r.created_ts, r.room_id";
+        let rows = match rooms {
+            None => {
+                sqlx::query(sqlx::AssertSqlSafe(format!("{SELECT}{ORDER}")))
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+            Some(rooms) => {
+                let ids: Vec<&str> = rooms.iter().map(|id| id.as_str()).collect();
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "{SELECT} AND r.room_id = ANY($1){ORDER}"
+                )))
+                .bind(ids)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
         let mut out: Vec<PublicRoomText> = Vec::new();
         for row in rows {
             let room_id: String = row.get(0);

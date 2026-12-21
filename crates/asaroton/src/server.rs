@@ -613,6 +613,7 @@ pub async fn serve(
     asaroton_service::presence::start_worker(Arc::clone(&services));
     asaroton_service::typing::start_worker(Arc::clone(&services));
     asaroton_service::rtc::delegation::start_worker(Arc::clone(&services));
+    asaroton_service::directory::start_warmup(Arc::clone(&services));
     if federation.is_some() {
         reannounce_signed_devices_once(Arc::clone(&services), &config.data_dir);
     }

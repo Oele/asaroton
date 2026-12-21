@@ -2,8 +2,14 @@
 //! room, kept in memory. Each search first brings it up to date from what changed since the
 //! previous one (rooms with new state events or redactions, rooms that became public or stopped
 //! being public), so a search among thousands of public rooms reads only the changes.
+//!
+//! Filling it the first time reads the name, topic and alias events of every public room: one
+//! read per event, under a minute for tens of thousands of rooms on a busy disk (a lab that
+//! kept every test's rooms). [`start_warmup`] does that in the background at startup, so that
+//! no search pays for it, nor waits on the lock while another one does.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use asaroton_store::PublicRoomText;
 use ruma::OwnedRoomId;
@@ -25,7 +31,39 @@ struct Snapshot {
     rooms: Vec<PublicRoomText>,
 }
 
+/// Fill the directory text in the background, once, at startup.
+pub fn start_warmup(services: Arc<Services>) {
+    tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        match services.warm_directory_text().await {
+            Ok(Some(rooms)) => tracing::info!(
+                rooms,
+                ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "room directory text loaded"
+            ),
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "loading the room directory text failed; the first search loads it");
+            }
+        }
+    });
+}
+
 impl Services {
+    /// Fill the directory text unless a search already did: the number of public rooms read,
+    /// `None` when there was nothing to do.
+    async fn warm_directory_text(&self) -> Result<Option<usize>> {
+        let mut guard = self.directory_text.snapshot.lock().await;
+        if guard.is_some() {
+            return Ok(None);
+        }
+        let now = self.store.stream_positions().await?.events;
+        let rooms = self.store.public_rooms_text(None).await?;
+        let count = rooms.len();
+        *guard = Some(Snapshot { upto: now, rooms });
+        Ok(Some(count))
+    }
+
     /// The public rooms whose name, topic or canonical alias contains `term` (in lower case),
     /// in directory order.
     pub async fn public_rooms_matching(&self, term: &str) -> Result<Vec<OwnedRoomId>> {
