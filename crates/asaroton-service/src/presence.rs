@@ -532,10 +532,11 @@ impl Services {
     }
 
     /// Repeats the presence of the given users (online or unavailable, nothing changed) to the
-    /// servers sharing a room with them: one EDU per server with all of its users in it.
+    /// servers sharing a room with them: each server gets one EDU with all of its users in it,
+    /// and servers that get the same users share one queueing (see [`group_pings`]).
     async fn ping_presence(&self, users: Vec<OwnedUserId>) {
         let now = now_ts();
-        let mut per_server: HashMap<OwnedServerName, Vec<Value>> = HashMap::new();
+        let mut pings = Vec::new();
         for user in users {
             let Some(entry) = self.presence.get(&user) else {
                 continue;
@@ -547,13 +548,18 @@ impl Services {
                     continue;
                 }
             };
-            let update = presence_update(&user, &entry, now);
-            for server in servers {
-                per_server.entry(server).or_default().push(update.clone());
-            }
+            pings.push((presence_update(&user, &entry, now), servers));
         }
-        for (server, updates) in per_server {
-            self.send_presence_edus(&[server], &updates);
+        let (users, groups) = (pings.len(), group_pings(&pings));
+        let servers: usize = groups.iter().map(|(servers, _)| servers.len()).sum();
+        tracing::info!(
+            users,
+            servers,
+            queueings = groups.len(),
+            "presence repeated to other servers"
+        );
+        for (servers, updates) in groups {
+            self.send_presence_edus(&servers, &updates);
         }
     }
 
@@ -604,6 +610,43 @@ impl Services {
             );
         }
     }
+}
+
+/// Groups presence repeats by the servers that get exactly the same users: each user's update
+/// with the servers it goes to in, each set of updates with all the servers it goes to out.
+///
+/// Queueing an EDU for one server at a time made a user who is the only one present here for
+/// many servers (usual on a server with few users) start one task per server, every 25 minutes.
+/// All of those replace the same user's previous presence in the outbox, so they waited on one
+/// lock in turn, each holding a database connection meanwhile: on Dec 21 a repeat to 92
+/// servers kept the pool busy for seconds and other requests waited up to 4.6 s for a
+/// connection (tracker #412).
+fn group_pings(pings: &[(Value, Vec<OwnedServerName>)]) -> Vec<(Vec<OwnedServerName>, Vec<Value>)> {
+    let mut per_server: HashMap<OwnedServerName, Vec<usize>> = HashMap::new();
+    for (i, (_, servers)) in pings.iter().enumerate() {
+        for server in servers {
+            let users = per_server.entry(server.clone()).or_default();
+            if users.last() != Some(&i) {
+                users.push(i);
+            }
+        }
+    }
+    let mut per_users: HashMap<Vec<usize>, Vec<OwnedServerName>> = HashMap::new();
+    for (server, users) in per_server {
+        per_users.entry(users).or_default().push(server);
+    }
+    let mut groups: Vec<(Vec<OwnedServerName>, Vec<Value>)> = per_users
+        .into_iter()
+        .map(|(users, mut servers)| {
+            servers.sort_unstable();
+            (
+                servers,
+                users.into_iter().map(|i| pings[i].0.clone()).collect(),
+            )
+        })
+        .collect();
+    groups.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    groups
 }
 
 /// One entry of an `m.presence` EDU's `push` list.
@@ -831,6 +874,82 @@ mod tests {
         let mut due = map.pings_due_at(start + 60_000 + FEDERATION_PING_INTERVAL_MS, local);
         due.sort();
         assert_eq!(due, vec![ada, bob]);
+    }
+
+    #[test]
+    fn a_ping_to_many_servers_is_queued_once_per_set_of_users() {
+        let server = |name: &str| OwnedServerName::try_from(name).unwrap();
+        let ping = |user: &str, servers: &[&str]| {
+            (
+                json!({ "user_id": user }),
+                servers.iter().map(|s| server(s)).collect::<Vec<_>>(),
+            )
+        };
+        // Alice alone on 92 servers: one queueing for all of them, not 92.
+        let many: Vec<String> = (0..92).map(|i| format!("s{i}.example")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let groups = group_pings(&[ping("@alice:here", &many)]);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].0.len(), 92);
+        assert_eq!(groups[0].1, vec![json!({ "user_id": "@alice:here" })]);
+
+        // Alice on a, b and c, Bob on b and c, Carol on c: each server still gets all of its
+        // users, servers with the same users share a queueing.
+        let groups = group_pings(&[
+            ping(
+                "@alice:here",
+                &["a.example", "b.example", "c.example", "d.example"],
+            ),
+            ping("@bob:here", &["b.example", "c.example"]),
+            ping("@carol:here", &["c.example"]),
+        ]);
+        let users = |values: &[Value]| -> Vec<String> {
+            values
+                .iter()
+                .map(|v| v["user_id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let got: Vec<(Vec<String>, Vec<String>)> = groups
+            .iter()
+            .map(|(servers, updates)| {
+                (
+                    servers.iter().map(ToString::to_string).collect(),
+                    users(updates),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    vec!["a.example".into(), "d.example".into()],
+                    vec!["@alice:here".into()]
+                ),
+                (
+                    vec!["b.example".into()],
+                    vec!["@alice:here".into(), "@bob:here".into()]
+                ),
+                (
+                    vec!["c.example".into()],
+                    vec![
+                        "@alice:here".into(),
+                        "@bob:here".into(),
+                        "@carol:here".into()
+                    ]
+                ),
+            ]
+        );
+
+        // A server listed twice for a user gets the user once.
+        let groups = group_pings(&[ping("@alice:here", &["a.example", "a.example"])]);
+        assert_eq!(
+            groups,
+            vec![(
+                vec![server("a.example")],
+                vec![json!({ "user_id": "@alice:here" })]
+            )]
+        );
+        assert_eq!(group_pings(&[]), Vec::new());
     }
 
     #[test]
