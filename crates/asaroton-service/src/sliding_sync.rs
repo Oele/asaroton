@@ -782,7 +782,10 @@ impl SlidingSyncConnections {
             None => self.conns.entry(key.clone()).or_default(),
             // A position of a connection that is not there (expired, dropped, never made)
             // makes none.
-            Some(_) => self.conns.get_mut(key).ok_or_else(unknown_pos)?,
+            Some(_) => self
+                .conns
+                .get_mut(key)
+                .ok_or_else(|| unknown_pos("no such connection"))?,
         };
         let conn = &mut *entry;
         conn.requests += 1;
@@ -799,16 +802,17 @@ impl SlidingSyncConnections {
                 Ok((None, request, conn.nonce.clone()))
             }
             Some(p) => {
-                let (nonce, seq) = parse_pos(p).ok_or_else(unknown_pos)?;
+                let (nonce, seq) = parse_pos(p).ok_or_else(|| unknown_pos("not a position"))?;
                 if conn.nonce.is_empty() || nonce != conn.nonce {
-                    return Err(unknown_pos());
+                    // A request without a position on this connection started it over.
+                    return Err(unknown_pos("the connection was started over"));
                 }
                 if conn.pending.as_ref().is_some_and(|s| s.seq == seq) {
                     conn.confirmed = conn.pending.take();
                 } else if conn.confirmed.as_ref().is_some_and(|s| s.seq == seq) {
                     conn.pending = None;
                 } else {
-                    return Err(unknown_pos());
+                    return Err(unknown_pos("older than the last two answers"));
                 }
                 Ok((conn.confirmed.clone(), request, conn.nonce.clone()))
             }
@@ -863,11 +867,16 @@ fn to_device_since(since: Option<&str>, now: i64) -> Result<i64> {
         })
 }
 
-fn unknown_pos() -> Error {
+/// `M_UNKNOWN_POS`, saying `why` the position is not taken. The request log keeps this text
+/// for `M_UNKNOWN_POS` (and only for it), so that a run of them can be traced to its cause: a
+/// connection that is gone (expired, dropped to keep within the limits, or never made), one that
+/// a request without a position started over (two processes of one client on one connection),
+/// or a position older than the last two answers.
+fn unknown_pos(why: &str) -> Error {
     Error::matrix(
         ruma::api::error::ErrorKind::UnknownPos,
         http::StatusCode::BAD_REQUEST,
-        "Unknown or expired sliding sync position.",
+        format!("Unknown or expired sliding sync position: {why}."),
     )
 }
 
@@ -3416,7 +3425,7 @@ mod tests {
         let key = conn_key("@a:x.test", "D", "c");
         conns.expire_on(&key, &Error::invalid_param("not this one"));
         assert!(conns.resolve(&key, Some(&pos)).is_ok());
-        conns.expire_on(&key, &unknown_pos());
+        conns.expire_on(&key, &unknown_pos("test"));
         assert!(conns.resolve(&key, Some(&pos)).is_err());
     }
 

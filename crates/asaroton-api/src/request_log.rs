@@ -9,7 +9,8 @@
 //! the query string, which can carry an access token), `status`, `ms` (until the answer's head
 //! was sent: a sync that waits for news counts its wait), `bytes` (the body's announced
 //! length), `user` and `device` of a signed-in client or `server` of a signed federation
-//! request, `errcode` of an error answer, `agent` (the client's user agent, shortened), and
+//! request, `errcode` of an error answer, `detail` (the error text, for `M_UNKNOWN_POS` only:
+//! it says why a sync position was not taken), `agent` (the client's user agent, shortened), and
 //! `client` (its address) only when `logging.request_client_address` is on. For browser
 //! requests, `origin` identifies the web app by scheme, host and port. The format is
 //! documented in docs/deployment.md, "The request log"; the watch job reads it.
@@ -174,10 +175,10 @@ async fn log_request(app: &AppState, mut req: Request, next: Next, route: String
 
     let response = next.run(req).await;
     let status = response.status();
-    let (response, errcode) = if status.is_client_error() || status.is_server_error() {
+    let (response, errcode, detail) = if status.is_client_error() || status.is_server_error() {
         with_errcode(response).await
     } else {
-        (response, None)
+        (response, None, None)
     };
     let bytes = body_length(&response);
     let ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -197,6 +198,7 @@ async fn log_request(app: &AppState, mut req: Request, next: Next, route: String
         device = device.as_ref().map(tracing::field::display),
         server = server.as_ref().map(tracing::field::display),
         errcode = errcode.as_deref().map(tracing::field::display),
+        detail = detail.as_deref(),
         agent = agent.as_deref(),
         client = client.as_deref().map(tracing::field::display),
         origin = origin.as_deref(),
@@ -241,7 +243,7 @@ fn web_origin(headers: &HeaderMap) -> Option<String> {
 
 /// The Matrix error code of an error answer, read from its JSON body; the answer itself goes
 /// on unchanged. Bodies that are not JSON (or not small) are left alone.
-async fn with_errcode(response: Response) -> (Response, Option<String>) {
+async fn with_errcode(response: Response) -> (Response, Option<String>, Option<String>) {
     let is_json = response
         .headers()
         .get(http::header::CONTENT_TYPE)
@@ -249,19 +251,34 @@ async fn with_errcode(response: Response) -> (Response, Option<String>) {
         .is_some_and(|v| v.starts_with("application/json"));
     let small = body_length(&response).is_some_and(|len| len <= 64 * 1024);
     if !(is_json && small) {
-        return (response, None);
+        return (response, None, None);
     }
     let (parts, body) = response.into_parts();
     match axum::body::to_bytes(body, 64 * 1024).await {
         Ok(bytes) => {
-            let errcode = serde_json::from_slice::<serde_json::Value>(&bytes)
-                .ok()
-                .and_then(|v| v.get("errcode")?.as_str().map(shortened));
-            (Response::from_parts(parts, Body::from(bytes)), errcode)
+            let error = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+            let (errcode, detail) = error.as_ref().map_or((None, None), error_fields);
+            (
+                Response::from_parts(parts, Body::from(bytes)),
+                errcode,
+                detail,
+            )
         }
         // The body broke off while it was read: the client gets the same.
-        Err(_) => (Response::from_parts(parts, Body::empty()), None),
+        Err(_) => (Response::from_parts(parts, Body::empty()), None, None),
     }
+}
+
+/// The `errcode` of an error answer, and its text when the code is one whose text this server
+/// writes itself and that says nothing of the request's content: `M_UNKNOWN_POS`, whose text
+/// tells which of several causes refused a sync position (see the sliding sync connections).
+/// Other texts can quote what was asked (an alias, a user ID) and stay out of the log.
+fn error_fields(error: &serde_json::Value) -> (Option<String>, Option<String>) {
+    let errcode = error.get("errcode").and_then(|c| c.as_str());
+    let detail = errcode
+        .filter(|c| *c == "M_UNKNOWN_POS")
+        .and_then(|_| error.get("error")?.as_str().map(shortened));
+    (errcode.map(shortened), detail)
 }
 
 /// The length of an answer's body, when it is known before it is sent: from `Content-Length`,
@@ -298,6 +315,24 @@ mod tests {
         let server = ServerName::parse("other.example").unwrap();
         who.server(&server);
         assert!(matches!(who.take(), Who::Server(s) if s == server));
+    }
+
+    #[test]
+    fn only_an_unknown_position_keeps_its_text() {
+        let unknown = serde_json::json!({
+            "errcode": "M_UNKNOWN_POS",
+            "error": "Unknown or expired sliding sync position: no such connection."
+        });
+        assert_eq!(
+            error_fields(&unknown),
+            (
+                Some("M_UNKNOWN_POS".to_owned()),
+                Some("Unknown or expired sliding sync position: no such connection.".to_owned())
+            )
+        );
+        let other = serde_json::json!({"errcode": "M_NOT_FOUND", "error": "#secret:example.org"});
+        assert_eq!(error_fields(&other), (Some("M_NOT_FOUND".to_owned()), None));
+        assert_eq!(error_fields(&serde_json::json!({})), (None, None));
     }
 
     #[test]
