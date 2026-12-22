@@ -417,6 +417,7 @@ rebind its TCP port. Programs outside the lab can still claim the TCP port indep
 | `scripts/fedretrytest.py` | Federation queue recovery after a failed startup scan, retry state read or write, receipt write, or deletion of refused or vanished items. Checks per-room progress when a peer accepts only part of a transaction and the first local receipt write fails. |
 | `scripts/fedcontacttest.py` | Checks when contact from a destination shortens a retry delay, how the spacing between early attempts and both forms of `Retry-After` survive a restart, and which message arrives after a refusal and restart. |
 | `scripts/fedrechecktest.py` | Events that could not be checked when they came are checked again later |
+| `scripts/fedthirdpartyinvitetest.py` | An invite posing as a third-party invite with a broken content hash is used in its redacted form, so it needs the sender's server's signature: no unsigned invites in an admin's name in room versions 1-10 (tracker #438) |
 | `scripts/fedrelaytest.py` | Events relayed by a third server. Two servers using the same transaction ID get their own original replies after the receiver restarts, without rewriting either stored reply. |
 | `scripts/keyrotationtest.py` | A server that changes its signing key |
 | `scripts/outboundtest.py` | Requests to addresses somebody else chose (previews, pushers, media) reach public addresses only |

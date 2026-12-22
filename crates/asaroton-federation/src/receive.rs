@@ -636,6 +636,53 @@ impl Federation {
             0
         };
         let mut keys = ruma::signatures::PublicKeyMap::new();
+        self.add_public_keys(&mut keys, &pdu, servers, min_valid, origin)
+            .await?;
+        match signing::verify_event(&keys, pdu.raw(), rules) {
+            Ok(Verified::All) => Ok(pdu),
+            Ok(Verified::Signatures) => {
+                // An event its server redacted comes in its redacted form, whose content no
+                // longer matches the hash of the original: ordinary, for instance when a
+                // client pages back through history. Content beyond what a redaction keeps
+                // that does not match the hash is not, and only that warns.
+                let redacted = redact_mismatch(&pdu, rules, origin, delivery, version)?;
+                // What is used from here on is the redacted form, so the servers that must
+                // have signed are the ones that form names. They can differ from the
+                // received form's: an invite that came from a third-party invite needs no
+                // signature from the sender's server, and redaction in room versions 1-10
+                // drops `third_party_invite`, which leaves an ordinary invite in the name of
+                // whoever the event says sent it. Without this check a server needed only
+                // to break the hash to invite anyone in the name of a room's admin (tracker
+                // #438, the same kind of hole as Synapse's GHSA-85qm-j8xp-c5c8).
+                let servers = signing::required_signing_servers(redacted.raw(), rules)
+                    .map_err(|e| Error::Rejected(format!("cannot determine signing servers: {e}")))?
+                    .into_iter()
+                    .filter(|server| !keys.contains_key(server.as_str()))
+                    .collect::<Vec<_>>();
+                self.add_public_keys(&mut keys, &redacted, servers, min_valid, origin)
+                    .await?;
+                match signing::verify_event(&keys, redacted.raw(), rules) {
+                    Ok(_) => Ok(redacted),
+                    Err(e) => Err(Error::Rejected(format!(
+                        "signature verification failed: {e}"
+                    ))),
+                }
+            }
+            Err(e) => Err(Error::Rejected(format!(
+                "signature verification failed: {e}"
+            ))),
+        }
+    }
+
+    /// Look up the public keys of `servers` that `pdu`'s signatures name, into `keys`.
+    async fn add_public_keys(
+        &self,
+        keys: &mut ruma::signatures::PublicKeyMap,
+        pdu: &Pdu,
+        servers: impl IntoIterator<Item = ruma::OwnedServerName>,
+        min_valid: i64,
+        origin: &ServerName,
+    ) -> Result<()> {
         for server in servers {
             // The keys this event names for the server. Servers change keys; an event from
             // before the change can only be checked with the key of its day. A policy
@@ -671,19 +718,7 @@ impl Federation {
                 })?;
             keys.insert(server.to_string(), set);
         }
-        match signing::verify_event(&keys, pdu.raw(), rules) {
-            Ok(Verified::All) => Ok(pdu),
-            Ok(Verified::Signatures) => {
-                // An event its server redacted comes in its redacted form, whose content no
-                // longer matches the hash of the original: ordinary, for instance when a
-                // client pages back through history. Content beyond what a redaction keeps
-                // that does not match the hash is not, and only that warns.
-                redact_mismatch(&pdu, rules, origin, delivery, version)
-            }
-            Err(e) => Err(Error::Rejected(format!(
-                "signature verification failed: {e}"
-            ))),
-        }
+        Ok(())
     }
 
     /// If `pdu` sets a local, currently invited or knocking user to leave/ban, the new
