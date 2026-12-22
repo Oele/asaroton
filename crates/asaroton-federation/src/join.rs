@@ -865,6 +865,52 @@ impl Federation {
         Err(last_err)
     }
 
+    /// Take in a membership event that another server hands us as a resident server
+    /// (`send_join`, `send_knock`, `send_leave`). Only an event that takes effect may go on to
+    /// be answered and passed to the other servers in the room. One that passes its own auth
+    /// events but fails against the room's current state is soft-failed and stays stored, but
+    /// answering it would give its sender the room's state at whatever point it chose as prev
+    /// events (before an invite was withdrawn, say), and passing it on would carry a
+    /// membership the room does not allow to every other server (tracker #439). The same holds
+    /// for such an event that was already here (sent before over `/send`, or a second time).
+    async fn take_in_resident_membership(
+        &self,
+        origin: &ServerName,
+        room_id: &RoomId,
+        pdu: &Pdu,
+        rules: &RoomVersionRules,
+    ) -> Result<()> {
+        use crate::receive::Outcome;
+        const SOFT_FAILED: &str = "membership event fails against the room's current state";
+        let (_, outcome) = self
+            .handle_incoming_pdu(
+                origin,
+                room_id,
+                pdu.to_federation_json_with_id(rules),
+                false,
+            )
+            .await?;
+        let soft_failed = match outcome {
+            Outcome::Accepted => return Ok(()),
+            Outcome::Rejected(reason) => return Err(Error::Rejected(reason)),
+            Outcome::SoftFailed => true,
+            Outcome::AlreadyKnown => match self.services.store.get_event(pdu.event_id()).await? {
+                Some(known) if known.pdu.rejected() => {
+                    return Err(Error::Rejected(
+                        "membership event was rejected before".into(),
+                    ));
+                }
+                Some(known) => known.soft_failed,
+                None => false,
+            },
+        };
+        if soft_failed {
+            tracing::info!(%origin, %room_id, event_id = %pdu.event_id(), "refused a membership event that fails against the room's current state");
+            return Err(Error::Rejected(SOFT_FAILED.into()));
+        }
+        Ok(())
+    }
+
     /// After a membership event of ours was accepted by a resident server, tell the other
     /// servers in the room about it (resident servers do not forward it for us).
     async fn fan_out_own_event(
@@ -1087,17 +1133,8 @@ impl Federation {
         let pdu = self
             .policy_sign_for_resident_endpoint(origin, room_id, pdu, &rules)
             .await?;
-        if let (_, crate::receive::Outcome::Rejected(reason)) = self
-            .handle_incoming_pdu(
-                origin,
-                room_id,
-                pdu.to_federation_json_with_id(&rules),
-                false,
-            )
-            .await?
-        {
-            return Err(Error::Rejected(reason));
-        }
+        self.take_in_resident_membership(origin, room_id, &pdu, &rules)
+            .await?;
         // Like the reference implementation, the resident server sends the accepted event to
         // the other servers on the origin's behalf (the origin itself already has it).
         self.fan_out_own_event(room_id, pdu.event_id(), origin)
@@ -1295,17 +1332,8 @@ impl Federation {
             .policy_sign_for_resident_endpoint(origin, room_id, pdu, &rules)
             .await?;
 
-        if let (_, crate::receive::Outcome::Rejected(reason)) = self
-            .handle_incoming_pdu(
-                origin,
-                room_id,
-                pdu.to_federation_json_with_id(&rules),
-                false,
-            )
-            .await?
-        {
-            return Err(Error::Rejected(reason));
-        }
+        self.take_in_resident_membership(origin, room_id, &pdu, &rules)
+            .await?;
         self.fan_out_own_event(room_id, pdu.event_id(), origin)
             .await;
 
@@ -1427,17 +1455,8 @@ impl Federation {
         let pdu = self
             .policy_sign_for_resident_endpoint(origin, room_id, pdu, &rules)
             .await?;
-        if let (_, crate::receive::Outcome::Rejected(reason)) = self
-            .handle_incoming_pdu(
-                origin,
-                room_id,
-                pdu.to_federation_json_with_id(&rules),
-                false,
-            )
-            .await?
-        {
-            return Err(Error::Rejected(reason));
-        }
+        self.take_in_resident_membership(origin, room_id, &pdu, &rules)
+            .await?;
         // Like the reference implementation, the resident server sends the accepted event to
         // the other servers on the origin's behalf (the origin itself already has it).
         self.fan_out_own_event(room_id, pdu.event_id(), origin)
@@ -1843,6 +1862,9 @@ fn partial_join_state<'a>(
         .collect();
     (kept, servers)
 }
+
+#[cfg(test)]
+mod resident_tests;
 
 #[cfg(test)]
 mod private_join_tests {
