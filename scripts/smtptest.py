@@ -16,7 +16,7 @@ Usage: scripts/smtptest.py [--keep]
 """
 import email, email.utils, re, socketserver, threading
 
-from fedlab import check, on_lab_port, query, run_lab
+from fedlab import changed, check, on_lab_port, query, run_lab
 
 RECEIVED = []
 REFUSED = {"<refused@example.org>"}
@@ -101,10 +101,10 @@ def run(hs, peers):
 
     # Age just the delivered fixture past the one-minute resend interval.
     proof = "purpose = 'add' AND medium = 'email' AND address = 'ann@example.org'"
-    aged = query("UPDATE threepid_sessions SET created_ts = created_ts - 120000, "
-                 "last_sent_ts = last_sent_ts - 120000, expires_ts = expires_ts - 120000 "
-                 f"WHERE {proof} RETURNING send_attempt")
-    assert aged == [["1"]] and code and delivered.get("sid"), "expected one delivered verification session"
+    aged = changed("UPDATE threepid_sessions SET created_ts = created_ts - 120000, "
+                   "last_sent_ts = last_sent_ts - 120000, expires_ts = expires_ts - 120000 "
+                   f"WHERE {proof} AND send_attempt = 1")
+    assert aged == 1 and code and delivered.get("sid"), "expected one delivered verification session"
     REFUSED.add("<ann@example.org>")
     st, _ = request("ann@example.org", "secret-1", attempt=2)
     check(st == 500 and REJECTIONS[-1:] == ["<ann@example.org>"] and len(RECEIVED) == 1,

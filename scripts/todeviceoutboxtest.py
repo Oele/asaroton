@@ -8,7 +8,7 @@ Usage: scripts/todeviceoutboxtest.py [--keep] (requires scripts/fedlab.py)
 """
 import json
 
-from fedlab import BACKEND, check, query, reject_insert, run_lab, sql_json, wait_for
+from fedlab import BACKEND, base, check, create_trigger, drop_trigger, lab_table, query, reject_insert, run_lab, sql_json, wait_for
 
 API = "/_matrix/client/v3"
 
@@ -22,11 +22,13 @@ def run(hs, peers):
 
     # The sequence survives rollback. The audit rows survive a fast sender's ACK,
     # but roll back with the outbox insert, even if the request has already returned.
-    if BACKEND == "sqlite":
+    if BACKEND != "postgres":
         query("CREATE TABLE lab_queued (destination text, edu text)")
-        query("""CREATE TRIGGER lab_enqueue AFTER INSERT ON federation_outbox
-            WHEN json_extract(NEW.edu_json, '$.edu_type') = 'm.direct_to_device'
-            BEGIN INSERT INTO lab_queued VALUES (NEW.destination, NEW.edu_json); END""")
+        destination = "NEW.destination" if BACKEND == "sqlite" else \
+            f"(SELECT destination FROM {base('federation_destinations')} WHERE id = NEW.destination_pk)"
+        create_trigger("lab_enqueue", "AFTER INSERT", "federation_outbox",
+                       "json_extract(NEW.edu_json, '$.edu_type') = 'm.direct_to_device'",
+                       f"INSERT INTO {lab_table('lab_queued')} VALUES ({destination}, NEW.edu_json)")
     else:
         query("""
         CREATE SEQUENCE lab_attempt;
@@ -93,7 +95,7 @@ def run(hs, peers):
         check(status == 500, f"{case} enqueue failure returns HTTP 500 (got {status})")
         check(wait_for(reached, 5), f"{case} reached the second remote insert")
         if BACKEND != "postgres":
-            query("DROP TRIGGER lab_fail_second")
+            drop_trigger("lab_fail_second", "federation_outbox")
         check(not inbox(), f"{case} failure leaves the local inbox empty")
         check(not marker(), f"{case} failure leaves the transaction ID free")
         check(not queued() and not any(received(peer) for peer in peers.values()),

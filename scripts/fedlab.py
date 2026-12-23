@@ -698,6 +698,46 @@ def query(statement):
     return [line.split("\t") for line in out.splitlines()]
 
 
+def changed(statement):
+    """Runs an INSERT, UPDATE or DELETE on the homeserver's database: how many rows it changed."""
+    if BACKEND == "postgres":
+        out = subprocess.run(["psql", "-At", database_url(DATABASE), "-c", statement], check=True, capture_output=True, text=True).stdout
+        return int(out.split()[-1])
+    if BACKEND == "mysql":
+        return int(query(statement + "; SELECT ROW_COUNT()")[-1][0])
+    import sqlite3
+
+    db = sqlite3.connect(_lab_servers[DATABASE].sqlite_file, timeout=30, isolation_level=None)
+    try:
+        return db.execute(statement).rowcount
+    finally:
+        db.close()
+
+
+def base(table, hs=None):
+    """A table's name for a statement on the table itself: MySQL's `query` works on views, whose
+    joined rows cannot be inserted or deleted (scripts/mysql_rows.py). `hs` is the server
+    whose table is meant, by default that of `query`."""
+    return f"`{hs.database if hs else DATABASE}`.`{table}`" if BACKEND == "mysql" else table
+
+
+def event_key(event_id):
+    """SQL for what the tables call this event: its ID, or its number on MySQL."""
+    if BACKEND == "mysql":
+        return f"(SELECT id FROM {base('events')} WHERE event_id = '{event_id}')"
+    return f"'{event_id}'"
+
+
+def set_current_state(room_id, event_type, state_key, event_id):
+    """Points the room's current state at another event by hand, or, with `event_id` None,
+    takes the entry away. Asserts that the entry was there."""
+    room, event = ("room_pk", "event_pk") if BACKEND == "mysql" else ("room_id", "event_id")
+    room_key = f"(SELECT id FROM {base('rooms')} WHERE room_id = '{room_id}')" if BACKEND == "mysql" else f"'{room_id}'"
+    what = f"UPDATE {base('current_state_events')} SET {event} = {event_key(event_id)}" if event_id else f"DELETE FROM {base('current_state_events')}"
+    count = changed(f"{what} WHERE {room} = {room_key} AND event_type = '{event_type}' AND state_key = '{state_key}'")
+    assert count == 1, f"{count} rows for {event_type} {state_key!r} in the current state of {room_id}"
+
+
 # The text `query` gives for a boolean: psql writes "t" and "f"; SQLite and MySQL keep booleans
 # as the integers 1 and 0. NULL is "" on every backend.
 SQL_TRUE, SQL_FALSE = ("t", "f") if BACKEND == "postgres" else ("1", "0")
@@ -717,15 +757,45 @@ def sql_json(column, *keys):
     return f"(({column})::jsonb #>> '{{{','.join(keys)}}}')"
 
 
+def lab_table(name):
+    """A table that the script itself made with `query`, named for the statement in a trigger."""
+    return f"`{DATABASE}_rows`.`{name}`" if BACKEND == "mysql" else name
+
+
+def create_trigger(name, event, table, when, statement, hs=None):
+    """On SQLite and MySQL: `statement` runs in the transaction of each write to `table`
+    (`event`: "AFTER INSERT") whose row matches the condition `when`. Both see the row as NEW or
+    OLD, with the columns of the table itself. (PostgreSQL needs a function; scripts write it.)"""
+    run = hs.query if hs else query
+    if BACKEND == "sqlite":
+        run(f"CREATE TRIGGER {name} {event} ON {table} WHEN {when} BEGIN {statement}; END")
+        return
+    assert BACKEND == "mysql"
+    run(f"""DELIMITER //
+        CREATE TRIGGER {base(name, hs)} {event} ON {base(table, hs)} FOR EACH ROW
+        BEGIN IF {when} THEN {statement}; END IF; END//""")
+
+
+def drop_trigger(name, table, hs=None):
+    """Removes a trigger that the script made, on any backend."""
+    (hs.query if hs else query)(f"DROP TRIGGER {base(name, hs)}" + (f" ON {table}" if BACKEND == "postgres" else ""))
+
+
+def failure(message):
+    """The statement with which a trigger on SQLite or MySQL fails the write, with `message` in
+    the server's log."""
+    if BACKEND == "mysql":
+        return f"SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '{message}'"
+    return f"SELECT RAISE(ABORT, '{message}')"
+
+
 def reject_insert(name, table, when, nth, message):
-    """On SQLite: trigger `name` fails the transaction that adds the `nth` row matching `when`
-    to `table`, with `message` in the server's log. `when` is SQL with {row} before each
+    """On SQLite and MySQL: trigger `name` fails the transaction that adds the `nth` row matching
+    `when` to `table`, with `message` in the server's log. `when` is SQL with {row} before each
     column. (PostgreSQL scripts write their own trigger, with a sequence to count.)"""
-    assert BACKEND == "sqlite"
-    query(f"""CREATE TRIGGER {name} AFTER INSERT ON {table}
-        WHEN {when.format(row="NEW.")}
-         AND (SELECT count(*) FROM {table} WHERE {when.format(row="")}) = {int(nth)}
-        BEGIN SELECT RAISE(ABORT, '{message}'); END""")
+    create_trigger(name, "AFTER INSERT", table,
+                   f"{when.format(row='NEW.')} AND (SELECT count(*) FROM {base(table)}"
+                   f" WHERE {when.format(row='')}) = {int(nth)}", failure(message))
 
 
 def _sqlite_text(value):
@@ -779,7 +849,7 @@ def _mysql_query(db, name, statement):
     # Batch mode writes NULL as "NULL" and escapes tabs, newlines and backslashes in values.
     done = subprocess.run(
         db.command("mysql", "-N", "-B",
-                   "--init-command=SET SESSION sql_mode = CONCAT(@@sql_mode, ',PIPES_AS_CONCAT')",
+                   "--init-command=SET SESSION sql_mode = CONCAT(@@sql_mode, ',PIPES_AS_CONCAT,NO_BACKSLASH_ESCAPES')",
                    mysql_rows.rows_database(name)),
         input=statement, capture_output=True, text=True, errors="replace")
     if done.returncode:

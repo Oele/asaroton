@@ -9,7 +9,7 @@ Usage: scripts/todevicereceipttest.py [--keep] (requires scripts/fedlab.py)
 """
 from urllib.parse import quote
 
-from fedlab import BACKEND, check, on_postgres, run_pair, sql_json, wait_for
+from fedlab import BACKEND, check, create_trigger, drop_trigger, failure, on_postgres, run_pair, sql_json, wait_for
 
 API = "/_matrix/client/v3"
 KIND = "m.test.receipt"
@@ -50,17 +50,17 @@ def run(sender, receiver):
 
     # Fail every receipt write until shutdown so even a slow run leaves the
     # first batch in the queue for the restarted sender.
-    failure = "lab receipt write failed"
-    sql(sender, f"""
-        CREATE TRIGGER lab_receipt BEFORE DELETE ON federation_outbox
-            WHEN json_extract(OLD.edu_json, '$.content.type') = '{KIND}'
-            BEGIN SELECT RAISE(ABORT, '{failure}'); END
-    """ if BACKEND == "sqlite" else f"""
+    message = "lab receipt write failed"
+    if BACKEND != "postgres":
+        create_trigger("lab_receipt", "BEFORE DELETE", "federation_outbox",
+                       f"json_extract(OLD.edu_json, '$.content.type') = '{KIND}'", failure(message), sender)
+    else:
+        sql(sender, f"""
         CREATE SEQUENCE lab_receipt;
         CREATE FUNCTION lab_fail_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
             PERFORM nextval('lab_receipt');
-            RAISE EXCEPTION '{failure}';
+            RAISE EXCEPTION '{message}';
         END;
         $$;
         CREATE TRIGGER lab_receipt BEFORE DELETE ON federation_outbox
@@ -72,7 +72,7 @@ def run(sender, receiver):
     def tried():
         if BACKEND == "postgres":
             return sql(sender, "SELECT is_called FROM lab_receipt") == ["t"]
-        return bool(sender.log_lines(failure))
+        return bool(sender.log_lines(message))
 
     check(wait_for(tried, 10),
           "the sender tried to record the first receipt")
@@ -91,7 +91,7 @@ def run(sender, receiver):
     batch = queued()
     check(len(set(batch)) == len(batch) == 2 and all(batch) and batch[:1] == first and received() == first,
           "only the first of two pending message IDs has reached the receiver")
-    sql(sender, "DROP TRIGGER lab_receipt" + (" ON federation_outbox" if BACKEND == "postgres" else ""))
+    drop_trigger("lab_receipt", "federation_outbox", sender)
 
     # Watch the first ID specifically. A repeat of the second message must
     # not count. The sequence survives the rollback of a duplicate claim.

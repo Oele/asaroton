@@ -3,8 +3,10 @@
 MySQL refers to users, rooms, events, devices and servers by an internal number, so SQL that a
 lab script writes for `room_id` or `event_id` does not fit its tables. Next to each database this
 makes one with a view per table, under the table's own name, that shows the Matrix IDs again.
-Scripts read there, and write to tables that are the same on every backend; a joined row can be
-updated in the columns of the table itself, but not deleted or inserted.
+Scripts read there, and write to tables that are the same on every backend. A joined row can be
+updated in the columns of the table itself, but not deleted or inserted; the columns that come
+from another table refuse an update, which would change that table (`base` in scripts/fedlab.py
+names a table itself).
 """
 
 USER = "JOIN {db}.users u ON u.id = t.user_pk"
@@ -35,6 +37,10 @@ JOINED = {
     "event_search": (EVENT_ROOM, {
         "event_id": "e.event_id", "room_id": "r.room_id", "stream_ordering": "e.stream_ordering",
         "origin_server_ts": "e.origin_server_ts"}),
+    # The others keep the transaction ID of an event under the ID "event:$event".
+    "event_txn_ids": ("", {
+        "txn_id": "IF(t.is_echo, CONCAT('event:', t.event_id), t.txn_id)",
+        "event_id": "IF(t.is_echo, t.txn_id, t.event_id)"}),
     "events": (ROOM, {"room_id": "r.room_id"}),
     "external_oidc_identities": (USER, {"user_id": "u.user_id"}),
     "fallback_keys": (KEY_SCOPE, {
@@ -82,14 +88,18 @@ def views(name, columns):
     and whether the column is generated."""
     tables = {}
     for table, column, generated in columns:
+        own = tables.setdefault(table, [])
         if not generated and column not in INTERNAL:
-            tables.setdefault(table, []).append(column)
+            own.append(column)
     target = rows_database(name)
     statements = [f"DROP DATABASE IF EXISTS `{target}`", f"CREATE DATABASE `{target}`"]
     for table, own in tables.items():
         join, added = JOINED.get(table, ("", {}))
+        if not own and not added:
+            continue
         shown = [f"t.`{column}`" for column in own if column not in added]
-        shown += [f"{sql} AS `{column}`" for column, sql in added.items()]
+        # An expression, so that an update of it fails instead of renaming a user or an event.
+        shown += [f"COALESCE({sql}) AS `{column}`" for column, sql in added.items()]
         statements.append(f"CREATE VIEW `{target}`.`{table}` AS SELECT {', '.join(shown)}"
                           f" FROM `{name}`.`{table}` t {join.format(db='`' + name + '`')}")
     return ";\n".join(statements) + ";\n"

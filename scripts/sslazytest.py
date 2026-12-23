@@ -29,7 +29,7 @@ Usage: scripts/sslazytest.py [--keep]
 """
 import time, urllib.parse, uuid
 
-from fedlab import check, query, run_lab, signed_event
+from fedlab import check, query, run_lab, set_current_state, signed_event
 
 SLIDING = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"
 STATE = [["m.room.create", ""], ["m.room.encryption", ""], ["m.room.member", "$LAZY"], ["m.room.member", "$ME"],
@@ -245,14 +245,13 @@ def run(hs, peers):
             # current state.) The room's newest event, the message, has had that older
             # membership in its state all along, so "then" and "now" are the same; what
             # differs is what the connection holds.
-            changed = query(f"UPDATE current_state_events SET event_id = '{joined}' WHERE room_id = '{fork_id}' AND event_type = 'm.room.member' AND state_key = '{remote}' RETURNING 1")
-            assert changed, "the state row was not found"
+            set_current_state(fork_id, "m.room.member", remote, joined)
             got = conn.answer()
             held = {e["state_key"]: e["event_id"] for e in got.get("required_state", []) if e["type"] == "m.room.member"}
             check(held.get(remote) == joined, f"{label}: state that falls back to an earlier event is sent ({'the earlier event' if held.get(remote) == joined else held})")
             check(conn.answer() == {}, f"{label}: once")
             # Put back, for what follows.
-            query(f"UPDATE current_state_events SET event_id = '{renamed}' WHERE room_id = '{fork_id}' AND event_type = 'm.room.member' AND state_key = '{remote}' RETURNING 1")
+            set_current_state(fork_id, "m.room.member", remote, renamed)
         # The next answers build on a new name, so the second round starts from this one.
         joined = renamed
         hs.message(a, fork_id, f"Alice ties the ends ({label})")

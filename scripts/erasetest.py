@@ -33,7 +33,7 @@ Usage: scripts/erasetest.py [--keep]
 """
 import json, time, urllib.parse, uuid
 
-from fedlab import check, query, run_lab
+from fedlab import BACKEND, base, check, query, run_lab
 
 q = urllib.parse.quote
 SLIDING = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"
@@ -154,7 +154,9 @@ def run(hs, peers):
     ok(*hs.req("PUT", "/_matrix/client/v3/pushrules/global/override/net.example.rule",
                {"actions": [], "conditions": [{"kind": "event_match", "key": "content.body", "pattern": "secret"}]}, a), "push rule")
     ok(*hs.req("POST", f"/_matrix/client/v3/user/{q(alice)}/filter", {"room": {"timeline": {"limit": 5}}}, a), "filter")
-    query(f"INSERT INTO user_threepids VALUES ('{alice}', 'email', 'alice@example.org', 0, 0)")
+    user = ("user_pk", f"(SELECT id FROM {base('users')} WHERE user_id = '{alice}')") if BACKEND == "mysql" else ("user_id", f"'{alice}'")
+    query(f"INSERT INTO {base('user_threepids')} ({user[0]}, medium, address, validated_at, added_at)"
+          f" VALUES ({user[1]}, 'email', 'alice@example.org', 0, 0)")
     st, r = hs.req("GET", "/_matrix/client/v3/account/3pid", None, a)
     check(st == 200 and len(r.get("threepids", [])) == 1, f"Alice has an email address before ({r})")
 

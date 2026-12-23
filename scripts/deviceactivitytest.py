@@ -10,7 +10,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from fedlab import BACKEND, check, query, run_lab, wait_for
+from fedlab import BACKEND, base, check, create_trigger, lab_table, query, run_lab, wait_for
 
 API = "/_matrix/client/v3"
 
@@ -58,10 +58,13 @@ def run(hs, peers):
     assert len(sessions) == 2 and laptop["user_id"] == users["alice"]
 
     query("CREATE TABLE lab_activity (user_id text, device_id text, seen bigint)")
-    query("""
-        CREATE TRIGGER record_activity AFTER UPDATE OF last_seen_ts ON devices
-        BEGIN INSERT INTO lab_activity VALUES (NEW.user_id, NEW.device_id, NEW.last_seen_ts); END
-    """ if BACKEND == "sqlite" else """
+    if BACKEND != "postgres":
+        user = "NEW.user_id" if BACKEND == "sqlite" else f"(SELECT user_id FROM {base('users')} WHERE id = NEW.user_pk)"
+        same = "IS" if BACKEND == "sqlite" else "<=>"
+        create_trigger("record_activity", "AFTER UPDATE", "devices", f"NOT (NEW.last_seen_ts {same} OLD.last_seen_ts)",
+                       f"INSERT INTO {lab_table('lab_activity')} VALUES ({user}, NEW.device_id, NEW.last_seen_ts)")
+    else:
+        query("""
         CREATE FUNCTION lab_record_activity() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
             INSERT INTO lab_activity VALUES (NEW.user_id, NEW.device_id, NEW.last_seen_ts);

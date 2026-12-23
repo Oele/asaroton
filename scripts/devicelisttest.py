@@ -125,7 +125,7 @@ def run(hs, peers):
     assert st == 200, r
     c2 = r["device_id"]
     # As for a device imported from Synapse: no change of it on record.
-    query(f"DELETE FROM device_list_changes WHERE user_id = '{carol}' AND device_id = '{c2}' RETURNING 1")
+    query(f"DELETE FROM device_list_changes WHERE user_id = '{carol}' AND device_id = '{c2}'")
     c_cs = upload_cross_signing(carol, c_token)
     mark = mock.count()
     st, r = hs.req("POST", f"/_matrix/client/v3/rooms/{q(room_id)}/join", {}, c_token)

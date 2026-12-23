@@ -7,7 +7,7 @@ must each receive exactly one copy of each message.
 
 Usage: scripts/todeviceatomictest.py [--keep] (requires scripts/fedlab.py)
 """
-from fedlab import BACKEND, check, query, reject_insert, run_lab, sql_json
+from fedlab import BACKEND, check, drop_trigger, query, reject_insert, run_lab, sql_json
 
 API = "/_matrix/client/v3"
 
@@ -72,7 +72,7 @@ def run(hs, peers):
                 reached = len(hs.log_lines(message)) > 0
             check(reached, f"the request reached insert {fail_on} on {table}")
         finally:
-            query("DROP TRIGGER lab_reject" + (f" ON {table}" if BACKEND == "postgres" else ""))
+            drop_trigger("lab_reject", table)
 
         check(inbox() == [], f"the {case} failure leaves both inboxes empty for this send")
         check(marker() == [], f"the {case} failure leaves the transaction ID available")

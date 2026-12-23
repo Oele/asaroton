@@ -23,7 +23,7 @@ Usage: scripts/crossroomtest.py [--keep]     (--keep leaves the work directory a
 """
 import time, urllib.parse
 
-from fedlab import check, query, run_lab, signed_event
+from fedlab import BACKEND, base, check, event_key, query, run_lab, signed_event
 
 q = urllib.parse.quote
 
@@ -97,9 +97,12 @@ def run(hs, peers):
     check(st == 200 and r.get("content", {}).get("body") == "an ordinary message", f"and alice sees it ({st})")
 
     # Links stored before the fix: the ordinary event made to look like X and X2 at once.
-    query(f"UPDATE events SET state_group = (SELECT state_group FROM events WHERE event_id = '{secret}') WHERE event_id = '{ok}'")
-    query(f"INSERT INTO event_edges (event_id, prev_event_id) VALUES ('{ok}', '{secret}') ON CONFLICT DO NOTHING")
-    query(f"INSERT INTO event_auth (event_id, auth_event_id) VALUES ('{ok}', '{secret}') ON CONFLICT DO NOTHING")
+    if BACKEND != "mysql":  # whose foreign key keeps an event to the state of its own room
+        [[group]] = query(f"SELECT state_group FROM events WHERE event_id = '{secret}'")
+        query(f"UPDATE events SET state_group = {group} WHERE event_id = '{ok}'")
+    event = "event_pk" if BACKEND == "mysql" else "event_id"
+    query(f"INSERT INTO {base('event_edges')} ({event}, prev_event_id) VALUES ({event_key(ok)}, '{secret}')")
+    query(f"INSERT INTO {base('event_auth')} ({event}, auth_event_id) VALUES ({event_key(ok)}, '{secret}')")
     hs.stop()
     hs.start()
     leaked = leaks(ok)

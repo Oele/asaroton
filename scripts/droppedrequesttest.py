@@ -36,7 +36,7 @@ import json, random, socket, struct, threading, time, urllib.parse, uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
-from fedlab import BACKEND, check, on_postgres, query, run_lab, sql_json, wait_for
+from fedlab import BACKEND, DATABASE, check, create_trigger, lab_table, on_postgres, query, run_lab, sql_json, wait_for
 
 THREADS = 8
 ROUNDS = 600        # requests per thread
@@ -83,14 +83,18 @@ def settle():
     seen = [None]
 
     def quiet():
-        busy = "0"  # only PostgreSQL shows what its connections are doing
+        busy = "0"  # SQLite has no connections to ask
         if BACKEND == "postgres":
             busy = query("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND state = 'active'")[0][0]
+        elif BACKEND == "mysql":
+            busy = query(f"SELECT count(*) FROM information_schema.processlist WHERE db = '{DATABASE}' AND command <> 'Sleep'")[0][0]
         now = (busy, query("SELECT count(*) FROM events")[0][0], query("SELECT count(*) FROM to_device_messages")[0][0])
         before, seen[0] = seen[0], now
         return busy == "0" and now == before
 
-    return wait_for(quiet, 90, 0.5)
+    # The MySQL store takes up to two seconds to give up a connection whose query was dropped,
+    # and a request that waits for one shows nowhere: look for longer than that.
+    return wait_for(quiet, 90, 2.5 if BACKEND == "mysql" else 0.5)
 
 
 def concurrent_retries(hs, peer, carol):
@@ -98,11 +102,11 @@ def concurrent_retries(hs, peer, carol):
     # To-device messages have their own deduplication. The response table also has a
     # unique key, so count committed writes in the disposable lab database.
     query("CREATE TABLE lab_response_writes (transaction_id text, operation text)")
-    if BACKEND == "sqlite":
+    if BACKEND != "postgres":
         for operation in ("INSERT", "UPDATE"):
-            query(f"""CREATE TRIGGER lab_record_{operation.lower()} AFTER {operation} ON federation_received_transactions
-                WHEN NEW.transaction_id LIKE 'twice-%'
-                BEGIN INSERT INTO lab_response_writes VALUES (NEW.transaction_id, '{operation}'); END""")
+            create_trigger(f"lab_record_{operation.lower()}", f"AFTER {operation}", "federation_received_transactions",
+                           "NEW.transaction_id LIKE 'twice-%'",
+                           f"INSERT INTO {lab_table('lab_response_writes')} VALUES (NEW.transaction_id, '{operation}')")
     else:
         query("""
         CREATE FUNCTION lab_record_response() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -204,7 +208,13 @@ def run(hs, peers):
     # A connection that was left inside a transaction stays there. One that is in the middle of
     # a transaction is there for a moment, which is why this asks for a second.
     time.sleep(1.5)
-    if on_postgres("no connection of the server is left inside a transaction (pg_stat_activity)"):
+    if BACKEND == "mysql":
+        left = query(
+            "SELECT p.id, t.trx_started FROM information_schema.innodb_trx t JOIN information_schema.processlist p ON p.id = t.trx_mysql_thread_id"
+            f" WHERE p.db = '{DATABASE}' AND p.command = 'Sleep' AND t.trx_started < now() - INTERVAL 2 SECOND"
+        )
+        check(not left, f"no connection of the server is left inside a transaction ({left})")
+    elif on_postgres("no connection of the server is left inside a transaction (pg_stat_activity)"):
         left = query(
             "SELECT pid, state FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()"
             " AND state LIKE 'idle in transaction%' AND state_change < now() - interval '1 second'"
