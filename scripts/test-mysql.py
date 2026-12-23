@@ -49,6 +49,7 @@ STORE_TESTS = {
     "mysql::sessions::tests::oauth_sessions_survive_reopen": ("oauth_sessions", True),
     "mysql::state::tests::deep_branches_and_exact_state_keys": ("state", False),
     "mysql::sticky::tests::sticky_and_event_updates_survive_reopen": ("sticky", True),
+    "mysql::tests::a_dropped_query_does_not_keep_its_connection": ("dropped", False),
     "mysql::tests::signing_key_store_and_migration_recovery": ("", False),
     "mysql::thread_subscriptions::tests::thread_subscriptions_survive_reopen": ("thread_subscriptions", True),
     "mysql::threepids::tests::threepid_sessions_survive_reopen": ("threepids", True),

@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use ruma::{OwnedServerName, OwnedServerSigningKeyId};
 use sqlx::{Connection, Executor, MySqlConnection, MySqlPool, mysql::MySqlPoolOptions};
 
@@ -186,6 +188,27 @@ async fn check_remote_cache(store: &MySqlStore) {
         store.remote_verify_keys(&new.server_name).await.unwrap(),
         Vec::<RemoteVerifyKey>::new()
     );
+}
+
+/// A client that hangs up drops its query. The connection is still waiting for the answer then
+/// and must not be lost to the pool.
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_dropped_test"]
+async fn a_dropped_query_does_not_keep_its_connection() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    let db = MySqlStore::connect(&url, 1).await.unwrap();
+    let database: String = sqlx::query_scalar("SELECT DATABASE()")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(database, "asaroton_dropped_test");
+    let endless = sqlx::query("SELECT SLEEP(60)").execute(&db.pool);
+    tokio::time::timeout(Duration::from_millis(200), endless)
+        .await
+        .unwrap_err();
+    let next = sqlx::query_scalar::<_, i64>("SELECT 7").fetch_one(&db.pool);
+    let answer = tokio::time::timeout(Duration::from_secs(20), next).await;
+    assert_eq!(answer.expect("the pool lost its connection").unwrap(), 7);
 }
 
 #[tokio::test]

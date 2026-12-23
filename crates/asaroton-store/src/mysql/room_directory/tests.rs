@@ -497,6 +497,15 @@ async fn pagination(db: &MySqlStore) {
         db.list_public_rooms(1, 0).await.unwrap()[0].room_id,
         rooms[1]
     );
+    // Only the rooms asked for, each once, also when their IDs are longer than an index key.
+    let wanted = [
+        rooms[1].clone(),
+        rooms[1].clone(),
+        OwnedRoomId::try_from(format!("!{prefix}c:x")).unwrap(),
+    ];
+    let text = db.public_rooms_text(Some(&wanted)).await.unwrap();
+    assert_eq!(text.len(), 1);
+    assert_eq!(text[0].room_id, rooms[1]);
     assert_eq!(
         db.list_public_rooms(1, 1).await.unwrap()[0].room_id,
         rooms[0]

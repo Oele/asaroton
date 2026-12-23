@@ -155,15 +155,30 @@ impl MySqlStore {
         if rooms.is_some_and(<[_]>::is_empty) {
             return Ok(Vec::new());
         }
-        let rows: Vec<(i64,String,Option<String>,Option<String>)> = sqlx::query_as(
-            "SELECT r.created_ts, CONVERT(r.room_id USING utf8mb4), CONVERT(c.event_type USING utf8mb4),e.json
-             FROM rooms r LEFT JOIN current_state_events c ON c.room_pk=r.id AND c.state_key=''
+        // Look each wanted room up by its hash: a list compared with every public room would be
+        // read once per room, seconds for a few thousand.
+        let from = if rooms.is_some() {
+            "JSON_TABLE(?, '$[*]' COLUMNS(room_id LONGTEXT CHARACTER SET utf8mb4 PATH '$')) w
+             JOIN rooms r ON r.room_hash=UNHEX(SHA2(CAST(w.room_id AS BINARY),256))
+                         AND r.room_id=CAST(w.room_id AS BINARY)"
+        } else {
+            "rooms r"
+        };
+        let sql = format!(
+            "SELECT r.created_ts, CONVERT(r.room_id USING utf8mb4),
+                    CONVERT(c.event_type USING utf8mb4), e.json
+             FROM {from}
+             LEFT JOIN current_state_events c ON c.room_pk=r.id AND c.state_key=''
                 AND c.event_type IN ('m.room.name','m.room.topic','m.room.canonical_alias')
              LEFT JOIN events e ON e.id=c.event_pk
-             WHERE r.is_public AND (? OR EXISTS(SELECT 1 FROM JSON_TABLE(?, '$[*]' COLUMNS(
-                room_id LONGTEXT CHARACTER SET utf8mb4 PATH '$')) w
-                WHERE CAST(w.room_id AS BINARY)=r.room_id))",
-        ).bind(rooms.is_none()).bind(Json(rooms.unwrap_or_default())).fetch_all(&self.pool).await?;
+             WHERE r.is_public"
+        );
+        let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql));
+        if let Some(rooms) = rooms {
+            query = query.bind(Json(rooms));
+        }
+        let rows: Vec<(i64, String, Option<String>, Option<String>)> =
+            query.fetch_all(&self.pool).await?;
         let mut text = BTreeMap::new();
         for (ts, id, ty, event) in rows {
             let room_id =

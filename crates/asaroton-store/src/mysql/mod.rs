@@ -1,12 +1,15 @@
 //! Oracle MySQL 8.4 / `InnoDB` pilot storage.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use sqlx::{
-    MySqlPool,
+    Connection, MySqlPool,
     mysql::{MySqlConnectOptions, MySqlPoolOptions},
 };
 
@@ -103,6 +106,9 @@ mod users;
 
 pub use migrations::MIGRATOR;
 
+/// How long a connection may take to be ready again after its query was dropped.
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Connection pool for the MySQL pilot store.
 #[derive(Clone, Debug)]
 pub struct MySqlStore {
@@ -139,6 +145,21 @@ impl MySqlStore {
                     .execute(conn)
                     .await?;
                     Ok(())
+                })
+            })
+            // A request that is dropped (its client hung up) drops its query half-way. sqlx then
+            // reads off the rest of the answer when the connection comes back to the pool. It
+            // waits for that without end: for as long as the query runs, and for ever if the
+            // query was only half prepared. The pool would lose the connection. So close one
+            // that does not answer; the server then rolls its transaction back.
+            .after_release(|conn, _| {
+                Box::pin(async move {
+                    match tokio::time::timeout(RELEASE_TIMEOUT, conn.ping()).await {
+                        Ok(answered) => answered.map(|()| true),
+                        Err(_) => Err(sqlx::Error::Protocol(
+                            "a returned connection did not answer".into(),
+                        )),
+                    }
                 })
             })
             .connect_with(options)
