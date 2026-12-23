@@ -85,7 +85,12 @@ use sqlx::{SqlitePool, migrate::Migrator};
 
 use crate::{Result, error::sqlite_contention};
 
+/// How long to wait for another process that holds the lock on the file.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long a write waits for the writes before it. All of them share one connection, and on a
+/// slow disk one commit can take seconds: as long as the other backends wait for a connection.
+const WRITE_QUEUE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Immutable SQLite schema revisions, also exposed for the CLI migration manifest.
 pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations-sqlite");
@@ -117,7 +122,7 @@ impl SqliteStore {
         let writer = loop {
             let opened = SqlitePoolOptions::new()
                 .max_connections(1)
-                .acquire_timeout(BUSY_TIMEOUT)
+                .acquire_timeout(WRITE_QUEUE_TIMEOUT)
                 .connect_with(options.clone())
                 .await;
             match opened {
@@ -218,6 +223,24 @@ async fn file_options(database_url: &str) -> Result<SqliteConnectOptions> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_write_waits_for_a_slow_one() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let db = SqliteStore::connect(&format!(
+            "sqlite://{}",
+            dir.path().join("slow.db").display()
+        ))
+        .await?;
+        let slow = db.writer.acquire().await?;
+        let release = async {
+            tokio::time::sleep(BUSY_TIMEOUT + Duration::from_millis(500)).await;
+            drop(slow);
+        };
+        let (reserved, ()) = tokio::join!(db.reserve_backfill_orderings(1), release);
+        reserved?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn mutations_queue_in_order_while_reads_continue() -> Result<()> {
