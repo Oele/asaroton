@@ -19,7 +19,7 @@ Usage: scripts/passwordlimittest.py [--keep]     (--keep leaves the work directo
 """
 import time
 
-from fedlab import SQL_TRUE, check, query, run_lab
+from fedlab import SQL_TRUE, base, check, query, run_lab
 
 
 def main():
@@ -31,7 +31,7 @@ def run(hs, peers):
     bob, _ = hs.register("bob")
     # Synthetic Synapse-style bcrypt hash of the lab password, with a nonzero version.
     legacy_hash = "$2b$04$vfqZv2Cfibxc1XQyXGX6yemSqwF0oT6g2JmJwhEp/8Rv1Pr2.MWI6"
-    query(f"UPDATE users SET password_hash = '{legacy_hash}', credential_version = 17 WHERE user_id = '{bob}'")
+    query(f"UPDATE {base('users')} SET password_hash = '{legacy_hash}', credential_version = 17 WHERE user_id = '{bob}'")
 
     def delete_devices(password):
         st, r = hs.req("POST", "/_matrix/client/v3/delete_devices", {"devices": ["NOSUCHDEVICE"]}, a)

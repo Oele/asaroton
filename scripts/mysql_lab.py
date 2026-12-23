@@ -86,6 +86,12 @@ def _wait_for_mysql(db):
         raise RuntimeError(message) from error
 
 
+# For a server whose data nobody needs after a crash of the machine. A new Asaroton database has
+# some 90 tables: without waiting for the disk they take seconds instead of most of a minute.
+FAST = ('--innodb-flush-method=nosync', '--innodb-doublewrite=OFF',
+        '--innodb-flush-log-at-trx-commit=2', '--skip-log-bin')
+
+
 @contextlib.contextmanager
 def disposable_mysql(work, *server_options):
     """A fresh MySQL 8.4 server in a container, its socket under `work`; `server_options`
@@ -128,16 +134,12 @@ def shared_mysql():
 
 def serve_shared():
     """Start a server for a batch of lab scripts, print its environment, keep it until a
-    signal. Each lab server keeps up to 32 connections, so allow many. Nothing here has to
-    outlive a crash of the machine, and every lab server first makes some 90 tables: without
-    waiting for the disk that takes seconds instead of most of a minute."""
+    signal. Each lab server keeps up to 32 connections, so allow many."""
     stop = []
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(signum, lambda *_: stop.append(True))
     with tempfile.TemporaryDirectory(prefix='asaroton-lab-mysql-') as work, \
-            disposable_mysql(Path(work), '--max-connections=2000', '--innodb-flush-method=nosync',
-                             '--innodb-doublewrite=OFF', '--innodb-flush-log-at-trx-commit=2',
-                             '--skip-log-bin') as db:
+            disposable_mysql(Path(work), '--max-connections=2000', *FAST) as db:
         print(f'ASAROTON_LAB_MYSQL_CONTAINER={db.container}')
         print(f'ASAROTON_LAB_MYSQL_SOCKET={Path(work) / "socket" / "mysql.sock"}', flush=True)
         while not stop:

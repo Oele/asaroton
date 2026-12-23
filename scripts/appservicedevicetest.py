@@ -13,7 +13,7 @@ user of its namespace that was deactivated (tracker #153).
 """
 import atexit, os, shutil, sys, tempfile, urllib.parse
 
-from fedlab import SERVER_NAME, check, query, run_lab
+from fedlab import SERVER_NAME, base, check, query, run_lab
 
 AS_TOKEN = "as-token-of-the-device-bridge"
 REG_DIR = tempfile.mkdtemp(prefix="fedlab-asdev-")
@@ -82,7 +82,7 @@ def run(hs, peers):
 
     print("-- a deactivated user is not acted as")
     bob = f"@bridge_bob:{SERVER_NAME}"
-    query(f"UPDATE users SET is_deactivated = true WHERE user_id = '{bob}'")
+    query(f"UPDATE {base('users')} SET is_deactivated = true WHERE user_id = '{bob}'")
     st, r = hs.req("GET", f"/_matrix/client/v3/account/whoami?user_id={q(bob)}", None, AS_TOKEN)
     check(st == 403 and r.get("errcode") == "M_USER_DEACTIVATED",
           f"the bridge cannot act as its deactivated user ({st}, {r.get('errcode')}; tracker #153)")

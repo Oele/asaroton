@@ -517,7 +517,9 @@ filter = "info,asaroton=debug,ruma_state_res=warn"
             port = f"127.0.0.1:{self.client_port}"
             return any("listening" in line and port in line for line in lines) and self.up()
 
-        wait_for(lambda: self.proc.poll() is not None or ours(), 30, 0.2)
+        # Making the tables in a new MySQL database can take most of a minute on a busy machine.
+        limit = 90 if self.mysql is not None else 30
+        wait_for(lambda: self.proc.poll() is not None or ours(), limit, 0.2)
         if self.proc.poll() is not None or not ours():
             # Counted as a failure, so that run_lab keeps the work directory, and the end of the
             # log printed, so that the reason is in the script's own output too.
@@ -638,7 +640,7 @@ def mysql_server():
         if _mysql is None:
             with ExitStack() as stack:
                 work = stack.enter_context(tempfile.TemporaryDirectory(prefix="fedlab-mysql-"))
-                _mysql = stack.enter_context(mysql_lab.disposable_mysql(Path(work)))
+                _mysql = stack.enter_context(mysql_lab.disposable_mysql(Path(work), *mysql_lab.FAST))
                 atexit.register(stack.pop_all().close)
     return _mysql
 
