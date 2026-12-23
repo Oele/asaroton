@@ -6,7 +6,8 @@ crates depends on another, its dependency appears earlier in the table.
 | Crate | Responsibility |
 |---|---|
 | `asaroton-core` | Pure protocol logic, no I/O: PDU formats per room version, canonical JSON, hashing, signing, redaction, auth rules, state resolution. Wraps `ruma`. |
-| `asaroton-store` | The `Store` trait (domain-typed, async) and the PostgreSQL implementation (`sqlx`, migrations). |
+| `asaroton-store` | The `Store` trait (domain-typed, async) and its implementations for PostgreSQL, SQLite and MySQL (`sqlx`, migrations). |
+| `asaroton-store-macros` | The attribute that runs a store method on MySQL again after a deadlock. |
 | `asaroton-auth` | Access-token resolution: legacy tokens + UIA flows, and MSC3861 delegation to Matrix Authentication Service. |
 | `asaroton-service` | Local event creation, room membership and timelines, classic and Simplified Sliding Sync, E2EE key storage, push, presence, typing, receipts and notifications. |
 | `asaroton-federation` | Inbound room and ephemeral events, missing history and state resolution. Outbound server key retrieval, request signing and per-destination transaction queues. |
@@ -62,3 +63,8 @@ database URL selects through the asynchronous [`Store` traits](../crates/asaroto
 [Synapse importer](../crates/asaroton/src/import_synapse.rs) uses SQL directly to read the
 source database and populate Asaroton's tables on PostgreSQL. The [conversion between
 databases](../crates/asaroton-store/src/convert/mod.rs) takes them to the others.
+
+MySQL ends a deadlock by rolling one of the transactions back, and simultaneous writes do meet that
+way. [`#[retry_deadlocks]`](../crates/asaroton-store-macros/src/lib.rs) above each implementation of
+a store trait runs the method again. So a method keeps what it writes in one transaction, or does
+no harm when it writes twice.

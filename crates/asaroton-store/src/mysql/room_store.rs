@@ -1,5 +1,6 @@
 //! Room metadata, memberships, client transactions and receipts exposed to the server.
 
+use asaroton_store_macros::retry_deadlocks;
 use async_trait::async_trait;
 use ruma::{
     DeviceId, EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomAliasId, RoomId, ServerName,
@@ -11,6 +12,7 @@ use crate::{
     Membership, PublicRoomText, Receipt, Result, RoomAlias, RoomInfo, RoomStore, StreamOrdering,
 };
 
+#[retry_deadlocks]
 #[async_trait]
 impl RoomStore for MySqlStore {
     async fn admin_room_counts(

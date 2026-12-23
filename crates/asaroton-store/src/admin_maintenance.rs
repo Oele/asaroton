@@ -56,6 +56,7 @@ pub trait MaintenanceStore: Send + Sync {
 
 macro_rules! implement_queries {
     ($store:ty, $db:ty, $read:ident, $write:ident, $select:literal, $end_room:literal) => {
+        #[cfg_attr(feature = "mysql", asaroton_store_macros::retry_deadlocks)]
         #[async_trait]
         impl MaintenanceStore for $store {
             async fn claim_admin_task(&self, id: &str, resource: &str, action: &str, owner: &str) -> Result<bool> {

@@ -199,6 +199,7 @@ pub(crate) const MYSQL_CANDIDATES: &str = "SELECT e.stream_ordering AS position,
 
 macro_rules! resign_store {
     ($store:ident,$driver:ident,$read:ident,$write:ident,$select:ident,$key:literal,$lock:literal) => {
+        #[cfg_attr(feature = "mysql", asaroton_store_macros::retry_deadlocks)]
         #[async_trait::async_trait]
         impl crate::EventResignStore for $store {
             async fn enqueue_event_resign(

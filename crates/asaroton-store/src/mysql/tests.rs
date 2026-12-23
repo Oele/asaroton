@@ -1,13 +1,13 @@
 use std::time::Duration;
 
-use ruma::{OwnedServerName, OwnedServerSigningKeyId};
+use ruma::{OwnedServerName, OwnedServerSigningKeyId, device_id, user_id};
 use sqlx::{Connection, Executor, MySqlConnection, MySqlPool, mysql::MySqlPoolOptions};
 
 use super::{
     MIGRATOR, MySqlStore,
     migrations::{CREATE_HISTORY, supported_server},
 };
-use crate::{KeyStore, LocalSigningKey, RemoteVerifyKey};
+use crate::{KeyStore, LocalSigningKey, NewDeviceSession, NewUser, RemoteVerifyKey, UserStore};
 
 /// Open a restored fixture without migrating or allowing writes.
 pub(super) async fn read_only_store(url: &str) -> MySqlStore {
@@ -209,6 +209,107 @@ async fn a_dropped_query_does_not_keep_its_connection() {
     let next = sqlx::query_scalar::<_, i64>("SELECT 7").fetch_one(&db.pool);
     let answer = tokio::time::timeout(Duration::from_secs(20), next).await;
     assert_eq!(answer.expect("the pool lost its connection").unwrap(), 7);
+}
+
+/// Two sessions can hold the same gap in an index, and each then waits for the other to insert
+/// there. `InnoDB` ends one of the two. If it is the store's, its caller must not notice.
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_deadlock_test"]
+async fn a_write_that_lost_a_deadlock_runs_again() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    let db = MySqlStore::connect(&url, 3).await.unwrap();
+    let database: String = sqlx::query_scalar("SELECT DATABASE()")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(database, "asaroton_deadlock_test");
+    let (ada, bob) = (user_id!("@ada:one.test"), user_id!("@bob:one.test"));
+    for user in [ada, bob] {
+        db.create_user(NewUser {
+            user_id: user.to_owned(),
+            password_hash: None,
+            display_name: None,
+            is_admin: false,
+            is_guest: false,
+            appservice_id: None,
+        })
+        .await
+        .unwrap();
+    }
+
+    // InnoDB ends the transaction that has written the least: not this one.
+    let mut other = db.pool.begin().await.unwrap();
+    for n in 0..50 {
+        sqlx::query("INSERT INTO server_settings (name,value) VALUES (?,'')")
+            .bind(format!("test {n}"))
+            .execute(&mut *other)
+            .await
+            .unwrap();
+    }
+    let bobs: i64 = sqlx::query_scalar("SELECT id FROM users WHERE user_id='@bob:one.test'")
+        .fetch_one(&mut *other)
+        .await
+        .unwrap();
+    let missing: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM devices WHERE user_pk=? FOR UPDATE")
+            .bind(bobs)
+            .fetch_optional(&mut *other)
+            .await
+            .unwrap();
+    assert_eq!(missing, None);
+
+    let store = db.clone();
+    let login = tokio::spawn(async move {
+        UserStore::create_device_session(
+            &store,
+            NewDeviceSession {
+                user_id: ada,
+                device_id: device_id!("ADA"),
+                display_name: None,
+                access_token: "ada's",
+                access_expires_ts: None,
+                refresh_token: None,
+            },
+        )
+        .await
+    });
+    let waits = "SELECT COUNT(*) FROM information_schema.INNODB_TRX WHERE trx_state='LOCK WAIT'";
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while sqlx::query_scalar::<_, i64>(waits)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+            == 0
+        {
+            // MySQL makes this list anew only if nobody has read it for 100 ms.
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("the login waits for the gap");
+    let deadlocks =
+        "SELECT COUNT FROM information_schema.INNODB_METRICS WHERE NAME='lock_deadlocks'";
+    let before: i64 = sqlx::query_scalar(deadlocks)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO devices (user_pk,device_id,created_ts) VALUES (?,'BOB',1)")
+        .bind(bobs)
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    other.commit().await.unwrap();
+
+    login.await.unwrap().unwrap();
+    let after: i64 = sqlx::query_scalar(deadlocks)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert!(after > before, "the two did not meet");
+    for (user, device) in [(ada, device_id!("ADA")), (bob, device_id!("BOB"))] {
+        assert!(db.get_device(user, device).await.unwrap().is_some());
+    }
+    assert!(db.get_access_token("ada's").await.unwrap().is_some());
 }
 
 #[tokio::test]

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use asaroton_store_macros::retry_deadlocks;
 use async_trait::async_trait;
 use ruma::{EventId, OwnedServerName, RoomId, ServerName, UserId};
 use serde_json::Value;
@@ -54,6 +55,7 @@ pub(super) async fn enqueue_device_edus(
     Ok(())
 }
 
+#[retry_deadlocks]
 #[async_trait]
 impl FederationStore for MySqlStore {
     async fn enqueue_pdu(

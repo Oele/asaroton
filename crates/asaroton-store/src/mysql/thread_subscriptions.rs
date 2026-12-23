@@ -1,5 +1,6 @@
 //! Current thread subscriptions and the cursor of their last change.
 
+use asaroton_store_macros::retry_deadlocks;
 use async_trait::async_trait;
 use ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId, UserId};
 use sqlx::{MySql, Row, Transaction, mysql::MySqlRow};
@@ -80,6 +81,7 @@ async fn write_subscription(
     Ok(pos)
 }
 
+#[retry_deadlocks]
 #[async_trait]
 impl ThreadSubscriptionStore for MySqlStore {
     async fn get_thread_subscription(

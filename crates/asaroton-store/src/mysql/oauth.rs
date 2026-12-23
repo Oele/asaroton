@@ -1,4 +1,5 @@
 //! Device OAuth grants and expiring records for the embedded authorization server.
+use asaroton_store_macros::retry_deadlocks;
 use async_trait::async_trait;
 use ruma::{DeviceId, UserId};
 use sqlx::{AssertSqlSafe, MySql, Transaction, types::Json};
@@ -48,6 +49,7 @@ async fn lock_record(
     }
 }
 
+#[retry_deadlocks]
 #[async_trait]
 impl OauthStore for MySqlStore {
     async fn device_oauth(

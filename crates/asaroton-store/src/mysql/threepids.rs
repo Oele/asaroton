@@ -1,4 +1,5 @@
 //! Verified account addresses and verification sessions.
+use asaroton_store_macros::retry_deadlocks;
 use async_trait::async_trait;
 use ruma::{OwnedUserId, UserId};
 use sqlx::{MySql, Transaction};
@@ -101,6 +102,7 @@ pub(super) async fn remove_address(
     Ok(removed.rows_affected() != 0)
 }
 
+#[retry_deadlocks]
 #[async_trait]
 impl ThreepidStore for MySqlStore {
     async fn threepid_owner(&self, medium: &str, address: &str) -> Result<Option<OwnedUserId>> {

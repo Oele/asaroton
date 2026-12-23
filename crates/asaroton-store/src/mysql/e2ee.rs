@@ -1,6 +1,7 @@
 //! End-to-end encryption storage shared by sync, federation and device management.
 use std::collections::BTreeMap;
 
+use asaroton_store_macros::retry_deadlocks;
 use async_trait::async_trait;
 use ruma::{DeviceId, EventId, OwnedDeviceId, OwnedServerName, OwnedUserId, ServerName, UserId};
 use serde_json::Value;
@@ -8,6 +9,7 @@ use serde_json::Value;
 use super::MySqlStore;
 use crate::{E2eeStore, OneTimeKeyRow, Pusher, Result, ToDeviceMessage, Ts};
 
+#[retry_deadlocks]
 #[async_trait]
 impl E2eeStore for MySqlStore {
     async fn set_device_keys(

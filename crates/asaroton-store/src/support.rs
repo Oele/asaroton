@@ -25,6 +25,7 @@ pub struct SupportRead {
     pub room_id: Option<String>,
 }
 
+#[derive(Clone)]
 pub enum SupportUpdate<'a> {
     Approve,
     Decline(&'a str),
@@ -76,6 +77,7 @@ pub(crate) const COLUMNS: &str = "SELECT request_id,account_id,operator_id,opera
 
 macro_rules! support_store {
     ($store:ident,$driver:ident,$reader:ident,$writer:ident) => {
+        #[cfg_attr(feature = "mysql", asaroton_store_macros::retry_deadlocks)]
         #[async_trait::async_trait]
         impl crate::SupportStore for $store {
             async fn create_support_request(&self, r: &crate::SupportRequest) -> crate::Result<()> {

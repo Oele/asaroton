@@ -59,6 +59,7 @@ macro_rules! renewal_store {
                 AssertSqlSafe(out)
             }
 
+            #[cfg_attr(feature = "mysql", asaroton_store_macros::retry_deadlocks)]
             #[async_trait]
             impl RenewalStore for $store {
                 async fn configure_validity(&self, user: &UserId, deadline: i64, mail: bool) -> Result<()> {

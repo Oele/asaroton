@@ -349,9 +349,11 @@ name = "asaroton-store"
 version = "0.1.0"
 dependencies = [
  "asaroton-core",
+ "asaroton-store-macros",
  "async-trait",
  "frostem",
  "futures",
+ "rand 0.9.5",
  "regex",
  "ruma",
  "serde",
@@ -363,6 +365,14 @@ dependencies = [
  "tokio",
  "tracing",
  "unicode-normalization",
+]
+
+[[package]]
+name = "asaroton-store-macros"
+version = "0.1.0"
+dependencies = [
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

@@ -10,6 +10,7 @@ pub trait ExperimentalStore: Send + Sync {
 
 macro_rules! experimental_store {
     ($store:ident,$driver:ident,$reader:ident,$writer:ident,$upsert:literal) => {
+        #[cfg_attr(feature = "mysql", asaroton_store_macros::retry_deadlocks)]
         #[async_trait::async_trait]
         impl crate::ExperimentalStore for $store {
             async fn push_feature_enabled(&self, user: &ruma::UserId) -> crate::Result<bool> {

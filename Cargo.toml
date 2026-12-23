@@ -26,6 +26,7 @@ percent-encoding = "2"
 # internal crates
 asaroton-core = { path = "crates/asaroton-core" }
 asaroton-store = { path = "crates/asaroton-store" }
+asaroton-store-macros = { path = "crates/asaroton-store-macros" }
 asaroton-federation = { path = "crates/asaroton-federation" }
 asaroton-api = { path = "crates/asaroton-api" }
 asaroton-service = { path = "crates/asaroton-service" }

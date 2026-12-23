@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 
+use asaroton_store_macros::retry_deadlocks;
 use async_trait::async_trait;
 use ruma::{EventId, OwnedEventId, RoomId, events::StateEventType};
 
@@ -138,6 +139,7 @@ async fn read_pdus(
     Ok(events)
 }
 
+#[retry_deadlocks]
 #[async_trait]
 impl StateStore for MySqlStore {
     async fn create_state_group(

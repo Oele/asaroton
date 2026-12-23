@@ -1,5 +1,6 @@
 //! Versioned room-key backups. A batch publishes its ciphertexts, count and etag together.
 
+use asaroton_store_macros::retry_deadlocks;
 use async_trait::async_trait;
 use ruma::{OwnedRoomId, RoomId, UserId};
 use serde_json::Value;
@@ -134,6 +135,7 @@ fn filter_keys(query: &mut QueryBuilder<MySql>, room: Option<&RoomId>, session: 
     }
 }
 
+#[retry_deadlocks]
 #[async_trait]
 impl KeyBackupStore for MySqlStore {
     async fn create_backup_version(&self, user: &UserId, algorithm: &Value) -> Result<String> {

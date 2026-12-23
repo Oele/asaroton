@@ -246,6 +246,7 @@ pub(crate) async fn analyze_mysql(
 
 macro_rules! background_store {
     ($store:ident,$driver:ident,$reader:ident,$writer:ident,$directory:ident,$analyze:ident,$table_count:literal,$lock_sql:ident,$check:ident,$lock:literal) => {
+        #[cfg_attr(feature = "mysql", asaroton_store_macros::retry_deadlocks)]
         #[async_trait::async_trait]
         impl crate::BackgroundStore for $store {
             async fn background_enabled(&self) -> crate::Result<bool> {

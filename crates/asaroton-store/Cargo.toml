@@ -12,14 +12,16 @@ authors.workspace = true
 workspace = true
 
 [features]
-mysql = ["dep:sha2", "sqlx/mysql", "dep:frostem", "dep:regex", "dep:unicode-normalization"]
+mysql = ["dep:asaroton-store-macros", "dep:rand", "dep:sha2", "sqlx/mysql", "dep:frostem", "dep:regex", "dep:unicode-normalization"]
 sqlite = ["dep:sha2", "sqlx/sqlite", "sqlx/regexp", "dep:regex"]
 
 [dependencies]
 asaroton-core.workspace = true
+asaroton-store-macros = { workspace = true, optional = true }
 frostem = { version = "=1.20260821.8", default-features = false, features = ["english"], optional = true }
 unicode-normalization = { version = "0.1", optional = true }
 ruma.workspace = true
+rand = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
 sqlx.workspace = true
 serde.workspace = true

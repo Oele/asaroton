@@ -1,5 +1,6 @@
 //! Verified external OIDC identities associated with individual Matrix accounts.
 
+use asaroton_store_macros::retry_deadlocks;
 use async_trait::async_trait;
 use ruma::{OwnedUserId, UserId};
 use sqlx::{MySql, Transaction};
@@ -29,6 +30,7 @@ async fn lock_at_revision(
     .await?)
 }
 
+#[retry_deadlocks]
 #[async_trait]
 impl ExternalIdentityStore for MySqlStore {
     async fn external_identity_owner(

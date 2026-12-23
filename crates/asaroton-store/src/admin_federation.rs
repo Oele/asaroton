@@ -187,6 +187,7 @@ fn contains_pattern(search: &str) -> String {
 // underlying SELECTs normalize MySQL's surrogate destination keys to protocol identifiers.
 macro_rules! implement_diagnostics {
     ($store:ty, $db:ty, $read:ident, $write:ident, $dest:expr, $rooms:expr, $outbox_owner:expr, $success:expr, $checkpoint:expr) => {
+        #[cfg_attr(feature = "mysql", asaroton_store_macros::retry_deadlocks)]
         #[async_trait]
         impl FederationDiagnostics for $store {
             async fn federation_destinations(

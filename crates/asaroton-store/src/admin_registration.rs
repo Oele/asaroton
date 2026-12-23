@@ -124,6 +124,7 @@ macro_rules! backend {
                     == 1)
             }
 
+            #[cfg_attr(feature = "mysql", asaroton_store_macros::retry_deadlocks)]
             #[async_trait]
             impl AdminRegistrationStore for $store {
                 async fn admin_registration_tokens(

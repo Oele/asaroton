@@ -127,6 +127,7 @@ pub(crate) fn decode_report(id: i64, text: &str) -> Result<Value> {
 
 macro_rules! impl_admin_media {
     ($store:ident, $db:ident, $read:ident, $write:ident, $origin:literal, $media_id:literal, $cast:literal, $own:literal) => {
+        #[cfg_attr(feature = "mysql", asaroton_store_macros::retry_deadlocks)]
         #[async_trait::async_trait]
         impl crate::AdminMediaStore for $store {
             async fn media_usage(

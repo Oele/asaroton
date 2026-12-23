@@ -2,6 +2,7 @@
 use std::collections::HashMap;
 
 use asaroton_core::sticky::{Sticky, StickyMarker};
+use asaroton_store_macros::retry_deadlocks;
 use async_trait::async_trait;
 use ruma::{
     DeviceId, EventId, OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
@@ -90,6 +91,7 @@ fn ordered(rows: Vec<MySqlRow>, by_deadline: bool) -> Result<Vec<DelayedEvent>> 
     Ok(events.into_iter().map(|(_, _, event)| event).collect())
 }
 
+#[retry_deadlocks]
 #[async_trait]
 impl DelayedEventStore for MySqlStore {
     async fn add_delayed_event(&self, ev: &DelayedEvent) -> Result<()> {

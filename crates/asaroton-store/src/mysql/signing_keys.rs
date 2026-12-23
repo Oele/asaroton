@@ -1,3 +1,4 @@
+use asaroton_store_macros::retry_deadlocks;
 use async_trait::async_trait;
 use ruma::{OwnedServerName, OwnedServerSigningKeyId, ServerName, ServerSigningKeyId};
 use sqlx::{MySql, Row, Transaction, mysql::MySqlRow, types::Json};
@@ -74,6 +75,7 @@ impl MySqlStore {
     }
 }
 
+#[retry_deadlocks]
 #[async_trait]
 impl KeyStore for MySqlStore {
     async fn local_signing_keys(&self) -> Result<Vec<LocalSigningKey>> {

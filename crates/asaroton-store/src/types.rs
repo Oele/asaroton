@@ -68,7 +68,7 @@ pub struct Device {
 }
 
 /// A new Matrix device session. Its device and both credentials are issued together.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct NewDeviceSession<'a> {
     pub user_id: &'a UserId,
     pub device_id: &'a DeviceId,
@@ -707,6 +707,7 @@ pub struct OneTimeKeyRow {
 }
 
 /// A validated device and its keys, ready to publish together (MSC3814).
+#[derive(Clone)]
 pub struct DehydratedDeviceUpload {
     pub user_id: OwnedUserId,
     pub device_id: OwnedDeviceId,

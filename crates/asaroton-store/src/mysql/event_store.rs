@@ -7,9 +7,11 @@ use crate::{
     SyncStream, ThreadSummary, Ts,
 };
 use asaroton_core::Pdu;
+use asaroton_store_macros::retry_deadlocks;
 use async_trait::async_trait;
 use ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId, ServerName, UserId};
 
+#[retry_deadlocks]
 #[async_trait]
 impl EventStore for MySqlStore {
     async fn sticky_events(

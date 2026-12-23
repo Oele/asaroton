@@ -23,6 +23,8 @@ mod admin_users;
 pub use admin_room_list::{AdminRoomCounts, AdminRoomQuery, RoomOrder};
 #[cfg(any(feature = "sqlite", feature = "mysql"))]
 pub mod convert;
+#[cfg(feature = "mysql")]
+mod deadlock;
 mod error;
 mod experimental;
 pub use experimental::ExperimentalStore;

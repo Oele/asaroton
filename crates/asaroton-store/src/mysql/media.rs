@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use asaroton_store_macros::retry_deadlocks;
 use async_trait::async_trait;
 use futures::TryStreamExt;
 use ruma::{OwnedServerName, OwnedUserId, ServerName};
@@ -42,6 +43,7 @@ fn decode_media(row: &MySqlRow) -> Result<MediaInfo> {
     })
 }
 
+#[retry_deadlocks]
 #[async_trait]
 impl MediaStore for MySqlStore {
     async fn create_media(&self, info: &MediaInfo) -> Result<()> {

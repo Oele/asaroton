@@ -1,5 +1,6 @@
 //! Verified account mailboxes and single-use recovery proofs.
 
+use asaroton_store_macros::retry_deadlocks;
 use async_trait::async_trait;
 use ruma::{OwnedUserId, UserId};
 use sqlx::{MySql, Transaction};
@@ -153,6 +154,7 @@ async fn issue(
     Ok(())
 }
 
+#[retry_deadlocks]
 #[async_trait]
 impl AccountEmailStore for MySqlStore {
     async fn active_credential_version(&self, user: &UserId) -> Result<Option<i64>> {

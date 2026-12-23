@@ -1,5 +1,6 @@
 //! User storage shared by local registration, authentication, and account management.
 
+use asaroton_store_macros::retry_deadlocks;
 use async_trait::async_trait;
 use ruma::{DeviceId, OwnedUserId, UserId};
 
@@ -9,6 +10,7 @@ use crate::{
     RefreshToken, RegistrationEmail, Result, StreamOrdering, Ts, User, UserListQuery, UserStore,
 };
 
+#[retry_deadlocks]
 #[async_trait]
 impl UserStore for MySqlStore {
     async fn account_rates(&self) -> Result<Vec<(String, i64, i64)>> {

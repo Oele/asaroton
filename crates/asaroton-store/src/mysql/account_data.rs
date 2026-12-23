@@ -1,3 +1,4 @@
+use asaroton_store_macros::retry_deadlocks;
 use async_trait::async_trait;
 use ruma::{OwnedRoomId, RoomId, UserId};
 use serde_json::Value;
@@ -91,6 +92,7 @@ async fn lock_filters(tx: &mut Transaction<'_, MySql>, user: &[u8]) -> Result<()
     Ok(())
 }
 
+#[retry_deadlocks]
 #[async_trait]
 impl AccountDataStore for MySqlStore {
     async fn set_account_data(

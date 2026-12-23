@@ -1,4 +1,5 @@
 //! `OpenID` tokens and `MatrixRTC` participants and delegated leaves.
+use asaroton_store_macros::retry_deadlocks;
 use async_trait::async_trait;
 use ruma::{OwnedRoomId, OwnedUserId, RoomId, UserId};
 use sqlx::{AssertSqlSafe, Row, mysql::MySqlRow};
@@ -105,6 +106,7 @@ async fn register_leave(store: &MySqlStore, leave: &DelegatedLeave) -> Result<bo
     Ok(true)
 }
 
+#[retry_deadlocks]
 #[async_trait]
 impl RtcStore for MySqlStore {
     async fn add_openid_token(&self, token: &str, user_id: &UserId, expires_ts: i64) -> Result<()> {
@@ -237,19 +239,7 @@ impl RtcStore for MySqlStore {
     }
 
     async fn add_delegated_leave(&self, leave: &DelegatedLeave) -> Result<bool> {
-        // Two first registrations can lock the same empty unique-index gap.
-        // InnoDB rolls back the victim of a deadlock before returning 40001.
-        let mut retries = 2;
-        loop {
-            match register_leave(self, leave).await {
-                Err(Error::Database(sqlx::Error::Database(err)))
-                    if err.code().as_deref() == Some("40001") && retries > 0 =>
-                {
-                    retries -= 1;
-                }
-                result => return result,
-            }
-        }
+        register_leave(self, leave).await
     }
 
     async fn delegated_leaves(&self) -> Result<Vec<DelegatedLeave>> {
