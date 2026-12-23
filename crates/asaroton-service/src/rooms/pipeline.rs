@@ -555,7 +555,13 @@ impl Services {
         // Fan out to the other servers in the room.
         let hooks = self.federation();
         let fanout = pdu.clone();
-        tokio::spawn(async move { hooks.on_new_event(&fanout).await });
+        // The sender does not wait for this, but a stop does: until the event is in the queues
+        // for those servers, nothing else would send it to them.
+        let write = self.closing.write();
+        tokio::spawn(async move {
+            hooks.on_new_event(&fanout).await;
+            drop(write);
+        });
 
         Ok(StoredEvent {
             pdu,

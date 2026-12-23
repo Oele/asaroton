@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""A server that is told to stop loses no delayed event (MSC4140) that comes due meanwhile.
+
+The server takes a due event off the list and then makes it an event in the room. It used to end
+without looking whether it was between the two, and then the event was neither on the list nor in
+the room. Calls use these events for the leave of someone who dropped out.
+
+The room of the test has a policy server, which has to sign each event before it is stored. It takes
+its time, so that the server is certain to be at the event when it is told to stop. A second event
+comes due during the stop, and the next server has to send it.
+
+Needs what scripts/fedlab.py needs.
+
+Usage: scripts/stopdelayedtest.py
+"""
+import signal
+import time
+import urllib.parse
+
+from fedlab import check, run_lab, wait_for
+
+TYPE = "com.example.delayed"
+
+
+def run(hs, peers):
+    q = lambda text: urllib.parse.quote(text, safe="")
+    peer = peers["peer"]
+    _, token = hs.register("alice")
+
+    def request(method, path, body=None):
+        status, answer = hs.req(method, "/_matrix/client/" + path, body, token)
+        assert status == 200, (method, path, status, answer)
+        return answer
+    room = request("POST", "v3/createRoom", {"preset": "public_chat", "room_version": "11"})["room_id"]
+    peer.join(hs.fed, room, "carol")
+
+    def schedule(key, delay):
+        request("PUT", f"unstable/org.matrix.msc4140/rooms/{q(room)}/delayed_event/{TYPE}/{key}",
+                {"delay_ms": delay, "state_key": key, "content": {"sent": key}})
+    pending = lambda: len(request("GET", "unstable/org.matrix.msc4140/delayed_events")["delayed_events"])
+
+    def in_room(key):
+        status, answer = hs.req("GET", f"/_matrix/client/v3/rooms/{q(room)}/state/{TYPE}/{key}", None, token)
+        return status == 200 and answer == {"sent": key}
+    at_peer = lambda key: any(pdu["type"] == TYPE and pdu.get("state_key") == key
+                              for sent in peer.requests() for pdu in sent["body"]["pdus"])
+
+    request("PUT", f"v3/rooms/{q(room)}/state/m.room.policy", peer.policy_content())
+    peer.policy_mode, peer.policy_hang = "hang", 2.5
+    asked = len(peer.policy_requests)
+    schedule("first", 300)
+    schedule("second", 1500)
+    check(wait_for(lambda: len(peer.policy_requests) > asked, 5), "the server is sending the first event")
+    check(pending() == 1 and not in_room("first"), "which is off the list and not in the room yet")
+    proc = hs.proc
+    proc.send_signal(signal.SIGTERM)
+    time.sleep(1.7)
+    check(proc.poll() is None, "a stop waits for it")
+    peer.policy_mode = "sign"
+    status = proc.wait(20)
+    check(status == 0, f"and then ends by itself ({status})")
+    check(len(hs.log_lines("stopped: every request was finished")) == 1, "with nothing unfinished")
+    hs.proc = None
+    hs.start()
+    check(wait_for(lambda: pending() == 0, 20), "no delayed event is left on the list")
+    for key in ("first", "second"):
+        check(wait_for(lambda: in_room(key), 5), f"the {key} is in the room")
+        check(wait_for(lambda: at_peer(key), 20), f"and has reached the other server in it")
+
+
+if __name__ == "__main__":
+    run_lab(["peer"], run)

@@ -721,6 +721,10 @@ impl Services {
 
     /// Sends a delegated leave now and forgets the delegation.
     pub(crate) async fn send_delegated_leave(&self, leave: &DelegatedLeave) {
+        let Some(_write) = self.closing.own_write() else {
+            // The next process finds the delegation and that the participant is gone.
+            return;
+        };
         tracing::info!(user_id = %leave.user_id, room_id = %leave.room_id, delay_id = %leave.delay_id, "participant disconnected: sending delegated leave");
         let _ = self.store.remove_delegated_leave(&leave.delay_id).await;
         match self

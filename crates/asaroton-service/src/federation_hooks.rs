@@ -332,6 +332,10 @@ impl Services {
             return;
         }
         let hooks = self.federation();
-        tokio::spawn(async move { hooks.send_edu(destinations, edu).await });
+        let write = self.closing.write();
+        tokio::spawn(async move {
+            hooks.send_edu(destinations, edu).await;
+            drop(write);
+        });
     }
 }

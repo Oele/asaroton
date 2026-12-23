@@ -9,6 +9,8 @@
 //!   server.
 //! - A request that writes is a row of steps that belong together (see `see_writes_through`
 //!   in the API crate). It is let finish, also when its client is gone, within a time limit.
+//! - What the server does by itself in such steps, like sending a delayed event, is let
+//!   finish too. It begins nothing new of the kind: that is for the next server.
 //!
 //! [`Closing`] is how the two sides find each other: the binary says that the stop has begun
 //! and waits for the writes; the waiters listen for the first, and each write is counted from
@@ -71,6 +73,16 @@ impl Closing {
         }
     }
 
+    /// Counts something of the server's own that is done in steps, like [`Closing::write`].
+    /// `None` once the stop has begun: it must not be started then, as this process may end
+    /// at any moment.
+    #[must_use = "the write is counted until this is dropped"]
+    pub fn own_write(&self) -> Option<Write> {
+        // Counted before the look, so that a stop that begins after the look sees the count.
+        let write = self.write();
+        (!self.has_begun()).then_some(write)
+    }
+
     /// How many requests that write are under way.
     pub fn writes(&self) -> usize {
         *self.inner.writes.borrow()
@@ -123,6 +135,25 @@ mod tests {
         tokio::time::timeout(SHORT, closing.begun())
             .await
             .expect("one that comes late does not wait");
+    }
+
+    #[tokio::test]
+    async fn the_server_begins_nothing_of_its_own_once_the_stop_has_begun() {
+        let closing = Closing::new();
+        let begun_before = closing.own_write().expect("not stopping");
+        closing.begin();
+        assert!(closing.own_write().is_none());
+        assert_eq!(closing.writes(), 1, "the refused one is not counted");
+        assert!(
+            tokio::time::timeout(SHORT, closing.writes_done())
+                .await
+                .is_err(),
+            "the first is waited for"
+        );
+        drop(begun_before);
+        tokio::time::timeout(SHORT, closing.writes_done())
+            .await
+            .expect("done");
     }
 
     #[tokio::test]

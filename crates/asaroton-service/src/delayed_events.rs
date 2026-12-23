@@ -492,6 +492,11 @@ pub fn start_worker(services: Arc<Services>) {
                             left_to_restart = true;
                             continue;
                         }
+                        // Between claiming the event and storing what it became, a stop would
+                        // lose it.
+                        let Some(_write) = services.closing.own_write() else {
+                            return;
+                        };
                         let delay_id = ev.delay_id.clone();
                         if let Err(e) = services.send_due(ev).await {
                             tracing::warn!(delay_id, error = %e, "sending a due delayed event failed");

@@ -135,6 +135,7 @@ rebind its TCP port. Programs outside the lab can still claim the TCP port indep
 | `scripts/droppedrequesttest.py` | Interrupted writes leave no open transactions or duplicate deliveries. Concurrent retries of a federation transaction get identical replies, store the answer once and deliver the to-device message once. |
 | `scripts/refreshtest.py` | A refresh whose answer is lost does not end the session: the old refresh token is good until the new pair is used |
 | `scripts/stoptest.py` | A server that is told to stop answers who waits, finishes the writes and leaves no message to be sent twice |
+| `scripts/stopdelayedtest.py` | A server is told to stop while it sends a delayed event that a slow policy server has to sign, and a second one comes due during the stop. Both end up in the room and at the other server in it |
 | `scripts/dehydratedtest.py` | Dehydrated devices (MSC3814). Check paged delivery, rollback on rejected uploads and late storage failures, same-ID refresh, replacement, immediate key claims and deletion. |
 | `scripts/closedservertest.py` | A server with federation disabled still calls push gateways and feeds application services |
 | `scripts/privatefederationtest.py` | Two servers and two signed peers check private federation, mixed rooms, removing a partner, the optional client endpoint and standalone operation |
