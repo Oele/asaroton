@@ -9,11 +9,10 @@ Run python3 scripts/privatefederationtest.py [--keep] with the prerequisites of 
 import json
 import re
 import socket
-import subprocess
 import time
 from urllib.parse import quote
 
-from fedlab import Peer, check, database_url, run_pair, wait_for
+from fedlab import Peer, check, run_pair, wait_for
 
 API = "/_matrix/client/v3"
 PROFILE = "/_matrix/federation/v1/query/profile"
@@ -42,9 +41,7 @@ def forbidden(response, what):
 
 
 def stored(server, sql):
-    return subprocess.check_output(
-        ["psql", "-XqAt", database_url(server.database), "-c", sql], text=True,
-    ).splitlines()
+    return [row[0] for row in server.query(sql)]
 
 
 def run(resident, private):

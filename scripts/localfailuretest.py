@@ -29,7 +29,7 @@ Usage: scripts/localfailuretest.py [--keep]
 """
 import collections, os, re, time, urllib.parse, uuid
 
-from fedlab import check, query, run_lab, signed_event
+from fedlab import check, query, run_lab, signed_event, sql_json
 
 os.environ["ASAROTON_TEST_LOCAL_FAILURES"] = "1"
 MARKER = "asaroton_test_fail_locally"
@@ -125,7 +125,7 @@ def run(hs, peers):
     txn = f"edus-{uuid.uuid4().hex}"
     st, r = send(txn, [], [to_device(first), to_device(second, fail=1)])
     check(st == 500, f"the second message fails, and so does the transaction ({st}, {r})")
-    taken = query(f"SELECT count(*) FROM to_device_messages WHERE content->>'n' = '{first}'")[0][0]
+    taken = query(f"SELECT count(*) FROM to_device_messages WHERE {sql_json('content', 'n')} = '{first}'")[0][0]
     check(taken == "1", f"the first was taken in all the same ({taken})")
     st, r = send(txn, [], [to_device(first), to_device(second, fail=1)])
     check(st == 200, f"sent again, the transaction is taken in ({st}, {r})")

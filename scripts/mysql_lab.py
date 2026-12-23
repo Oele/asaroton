@@ -1,10 +1,22 @@
-"""Disposable, socket-only Oracle MySQL lab shared by the storage and Matrix tests."""
+"""Disposable, socket-only Oracle MySQL lab shared by the storage and Matrix tests.
+
+`scripts/mysql_lab.py shared` starts one such server for a batch of lab scripts run with
+ASAROTON_LAB_BACKEND=mysql (scripts/fedlab.py): it prints the environment that points the
+scripts at it, then keeps the server until it gets SIGTERM, SIGINT or SIGHUP.
+"""
 import contextlib
 import hashlib
+import os
+import signal
 import subprocess
+import sys
 import tempfile
 import time
+from pathlib import Path
 from urllib.parse import quote
+
+# Where the server's socket is inside the container.
+CONTAINER_SOCKET = '/run/asaroton-ci/mysql.sock'
 
 
 class Mysql:
@@ -75,24 +87,60 @@ def _wait_for_mysql(db):
 
 
 @contextlib.contextmanager
-def disposable_mysql(work):
+def disposable_mysql(work, *server_options):
+    """A fresh MySQL 8.4 server in a container, its socket under `work`; `server_options`
+    are added to mysqld's command line."""
     socket_dir = work / 'socket'
     socket_dir.mkdir()
     # The container's mysql UID needs to create its socket; the enclosing
     # TemporaryDirectory is private to the invoking user.
     socket_dir.chmod(0o777)
-    socket = '/run/asaroton-ci/mysql.sock'
     container = subprocess.check_output([
         'docker', 'run', '--detach', '--rm', '--network=none',
         '--mount', f'type=bind,source={socket_dir},target=/run/asaroton-ci',
         '--env', 'MYSQL_ALLOW_EMPTY_PASSWORD=yes', 'mysql:8.4',
-        '--skip-networking', '--mysqlx=OFF', f'--socket={socket}',
+        '--skip-networking', '--mysqlx=OFF', f'--socket={CONTAINER_SOCKET}', *server_options,
     ], text=True).strip()
     try:
-        prefix = ['docker', 'exec', '-i', container]
-        db = Mysql(prefix, socket, socket_dir / 'mysql.sock')
+        db = Mysql(_exec_prefix(container), CONTAINER_SOCKET, socket_dir / 'mysql.sock')
+        db.container = container
         _wait_for_mysql(db)
         yield db
     finally:
         subprocess.run(['docker', 'rm', '--force', '--volumes', container], check=True,
                        stdout=subprocess.DEVNULL)
+
+
+def _exec_prefix(container):
+    return ['docker', 'exec', '-i', container]
+
+
+def shared_mysql():
+    """The server that `mysql_lab.py shared` named in the environment, or None."""
+    container = os.environ.get('ASAROTON_LAB_MYSQL_CONTAINER')
+    socket = os.environ.get('ASAROTON_LAB_MYSQL_SOCKET')
+    if not container and not socket:
+        return None
+    if not container or not socket:
+        raise SystemExit('set both ASAROTON_LAB_MYSQL_CONTAINER and ASAROTON_LAB_MYSQL_SOCKET, or neither')
+    return Mysql(_exec_prefix(container), CONTAINER_SOCKET, socket)
+
+
+def serve_shared():
+    """Start a server for a batch of lab scripts, print its environment, keep it until a
+    signal. Each lab server keeps up to 32 connections, so allow many."""
+    stop = []
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, lambda *_: stop.append(True))
+    with tempfile.TemporaryDirectory(prefix='asaroton-lab-mysql-') as work, \
+            disposable_mysql(Path(work), '--max-connections=2000') as db:
+        print(f'ASAROTON_LAB_MYSQL_CONTAINER={db.container}')
+        print(f'ASAROTON_LAB_MYSQL_SOCKET={Path(work) / "socket" / "mysql.sock"}', flush=True)
+        while not stop:
+            signal.pause()
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] != ['shared']:
+        sys.exit('usage: scripts/mysql_lab.py shared')
+    serve_shared()

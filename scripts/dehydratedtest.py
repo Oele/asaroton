@@ -18,7 +18,7 @@ Usage: scripts/dehydratedtest.py [--keep]
 """
 import uuid
 
-from fedlab import check, query, run_lab
+from fedlab import check, on_postgres, query, run_lab
 
 BASE = "/_matrix/client/unstable/org.matrix.msc3814.v1/dehydrated_device"
 WAITING = 250
@@ -104,7 +104,7 @@ def run(hs, peers):
 
     def snapshot():
         # Include the device-list stream to catch a premature announcement too.
-        return {table: query(f"SELECT to_jsonb(t)::text FROM {table} t WHERE device_id LIKE 'DEHYDRATED%' ORDER BY 1")
+        return {table: sorted(query(f"SELECT * FROM {table} WHERE device_id LIKE 'DEHYDRATED%'"))
                 for table in ("devices", "dehydrated_devices", "device_keys", "one_time_keys",
                               "fallback_keys", "to_device_messages", "device_list_changes")}
 
@@ -135,23 +135,24 @@ def run(hs, peers):
 
     # Fail the final key write in this lab's database. Sequence increments survive
     # rollback and tell us the requests actually reached that write.
-    query("""
-        CREATE SEQUENCE lab_key_attempt;
-        CREATE FUNCTION lab_reject_keys() RETURNS trigger LANGUAGE plpgsql AS $$
-        BEGIN
-            PERFORM nextval('lab_key_attempt');
-            RAISE EXCEPTION 'lab device key failure';
-        END;
-        $$;
-        CREATE TRIGGER lab_reject_keys AFTER INSERT OR UPDATE ON device_keys
-            FOR EACH ROW EXECUTE FUNCTION lab_reject_keys();
-    """)
-    try:
-        for device_id in ("DEHYDRATED1", "DEHYDRATED2"):
-            rejected(attempted(device_id), 500, f"storage failure for {device_id}")
-        check(query("SELECT last_value FROM lab_key_attempt") == [["2"]], "both requests reached the key write")
-    finally:
-        query("DROP TRIGGER lab_reject_keys ON device_keys")
+    if on_postgres("a storage failure at the key write (a PL/pgSQL trigger)"):
+        query("""
+            CREATE SEQUENCE lab_key_attempt;
+            CREATE FUNCTION lab_reject_keys() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM nextval('lab_key_attempt');
+                RAISE EXCEPTION 'lab device key failure';
+            END;
+            $$;
+            CREATE TRIGGER lab_reject_keys AFTER INSERT OR UPDATE ON device_keys
+                FOR EACH ROW EXECUTE FUNCTION lab_reject_keys();
+        """)
+        try:
+            for device_id in ("DEHYDRATED1", "DEHYDRATED2"):
+                rejected(attempted(device_id), 500, f"storage failure for {device_id}")
+            check(query("SELECT last_value FROM lab_key_attempt") == [["2"]], "both requests reached the key write")
+        finally:
+            query("DROP TRIGGER lab_reject_keys ON device_keys")
 
     st, r = hs.req("GET", BASE, None, a)
     check(st == 200 and r["device_data"] == device("DEHYDRATED1")["device_data"],

@@ -25,12 +25,12 @@ import json, random, signal, socket, subprocess, threading, time, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from http.client import IncompleteRead
 
-from fedlab import check, query, run_lab
+from fedlab import check, query, run_lab, sql_json
 
 ROUNDS = 6
 WRITERS = 8
 SLIDING = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"
-BODY = "(json::jsonb)->'content'->>'body'"
+BODY = sql_json("json", "content", "body")
 
 
 def cut_off(port, method, path, body, token, after):

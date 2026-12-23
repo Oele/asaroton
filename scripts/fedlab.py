@@ -22,6 +22,20 @@ DATABASE = f"asaroton_fedlab_{os.getpid()}"
 SERVER_NAME = "sender.test"
 KEEP = "--keep" in sys.argv
 
+# The storage of every lab server a script starts: ASAROTON_LAB_BACKEND=postgres (the default: a
+# database per server, made with psql as DATABASE_URL's role), sqlite (a file in the server's
+# work directory) or mysql (a database per server in a private MySQL 8.4 container, see
+# scripts/mysql_lab.py: the one that ASAROTON_LAB_MYSQL_CONTAINER and ASAROTON_LAB_MYSQL_SOCKET
+# name, or else one this process starts). SQLite and MySQL need a binary built with the
+# sqlite-pilot and mysql-pilot features.
+BACKENDS = ("postgres", "sqlite", "mysql")
+BACKEND = os.environ.get("ASAROTON_LAB_BACKEND") or "postgres"
+if BACKEND not in BACKENDS:
+    raise SystemExit(f"ASAROTON_LAB_BACKEND={BACKEND!r}: expected one of {', '.join(BACKENDS)}")
+# The exit status of a script that cannot run on this backend (automake's "skipped"). Not 0: a
+# runner that does not know it counts the script as failed rather than passed.
+SKIPPED = 77
+
 failures = []
 
 
@@ -29,6 +43,23 @@ def check(ok, what):
     print(("ok   " if ok else "FAIL ") + what)
     if not ok:
         failures.append(what)
+
+
+def postgres_only(reason):
+    """For a script that needs PostgreSQL itself (its triggers, locks or catalogs): on another
+    backend, say so and exit with SKIPPED before starting anything."""
+    if BACKEND != "postgres":
+        print(f"SKIP postgres-only on {BACKEND}: {reason}")
+        sys.exit(SKIPPED)
+
+
+def on_postgres(what):
+    """Whether a check that needs PostgreSQL itself can run. On another backend the script
+    goes on without it, and says which check it left out (a runner can count these lines)."""
+    if BACKEND == "postgres":
+        return True
+    print(f"skip (postgres-only on {BACKEND}): {what}")
+    return False
 
 
 def canonical(obj):
@@ -408,6 +439,8 @@ class Homeserver:
         self._pair_databases = None
         self.sqlite_file = None
         self.storage_url = None
+        # The MySQL server of storage_url, when create_storage made it there.
+        self.mysql = None
         self.extra_config = extra_config
         self.peers = peers
         self.log = os.path.join(work, "server.log")
@@ -503,6 +536,19 @@ filter = "info,asaroton=debug,ruma_state_res=warn"
         if self.start_seconds > 10:
             print(f"note: the server took {self.start_seconds:.1f} s to start")
 
+    def query(self, statement):
+        """Rows of `statement` on this server's storage, each a list of column texts: what
+        `query` gives for the server of `run_lab`."""
+        if self.sqlite_file is not None:
+            return _sqlite_query(self.sqlite_file, statement)
+        if self.mysql is not None:
+            return _mysql_query(self.mysql, self.database, statement)
+        if self.storage_url is not None:
+            raise RuntimeError("query: the caller owns this server's storage")
+        out = subprocess.run(["psql", "-q", "-At", "-F", "\t", database_url(self.database), "-c", statement],
+                             check=True, capture_output=True, text=True).stdout
+        return [line.split("\t") for line in out.splitlines()]
+
     def up(self):
         try:
             urllib.request.urlopen(self.url + "/_matrix/client/versions", timeout=2, context=self.tls_context).read()
@@ -572,6 +618,50 @@ def psql(statement):
     subprocess.run(["psql", "-q", ADMIN_DB, "-c", statement], check=True, stdout=subprocess.DEVNULL)
 
 
+_mysql = None
+
+
+def mysql_server():
+    """The MySQL server that holds this run's lab databases (ASAROTON_LAB_BACKEND=mysql): the
+    shared one named by ASAROTON_LAB_MYSQL_CONTAINER and ASAROTON_LAB_MYSQL_SOCKET (see
+    `scripts/mysql_lab.py shared`), or else a private container, started on first use (it
+    takes up to a minute) and removed when the script exits."""
+    global _mysql
+    if _mysql is None:
+        import mysql_lab
+
+        _mysql = mysql_lab.shared_mysql()
+        if _mysql is None:
+            with ExitStack() as stack:
+                work = stack.enter_context(tempfile.TemporaryDirectory(prefix="fedlab-mysql-"))
+                _mysql = stack.enter_context(mysql_lab.disposable_mysql(Path(work)))
+                atexit.register(stack.pop_all().close)
+    return _mysql
+
+
+# The lab servers of this process by database name, for `query`.
+_lab_servers = {}
+
+
+def create_storage(hs, name):
+    """Create the empty storage of lab server `hs` on this run's backend, under `name` (its
+    `database`). Returns the name for `drop_database`, or None when the storage goes with the
+    server's work directory (SQLite)."""
+    _lab_servers[name] = hs
+    if BACKEND == "sqlite":
+        hs.sqlite_file = Path(hs.work) / "homeserver.sqlite"
+        hs.sqlite_file.touch(mode=0o600, exist_ok=False)
+        return None
+    if BACKEND == "mysql":
+        db = mysql_server()
+        db.sql(f"CREATE DATABASE `{name}`")
+        hs.mysql = db
+        hs.storage_url = db.url(name)
+        return name
+    psql(f"CREATE DATABASE {name}")
+    return name
+
+
 def drop_database(name):
     """Drops a lab database. `WITH (FORCE)` ends the lab server's leftover connections but is
     refused ("permission denied to terminate process") when an autovacuum worker happens to be
@@ -579,6 +669,13 @@ def drop_database(name):
     waits a few seconds for it. A database that still cannot be dropped only warns: the test's
     verdict stands, and nightly/lab-nightly.sh drops what dead lab runs left behind. Returns
     whether the database was dropped."""
+    if BACKEND == "mysql":
+        try:
+            mysql_server().sql(f"DROP DATABASE IF EXISTS `{name}`")
+            return True
+        except subprocess.CalledProcessError as error:
+            print(f"warning: could not drop MySQL database {name}: {error}", file=sys.stderr)
+            return False
     for attempt in range(4):
         force = " WITH (FORCE)" if attempt == 0 else ""
         done = subprocess.run(["psql", "-q", ADMIN_DB, "-c", f"DROP DATABASE IF EXISTS {name}{force}"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
@@ -591,8 +688,67 @@ def drop_database(name):
 
 def query(statement):
     """Rows of a query on the homeserver's database, each a list of column texts."""
+    if BACKEND != "postgres":
+        return _lab_servers[DATABASE].query(statement)
     out = subprocess.run(["psql", "-q", "-At", "-F", "\t", database_url(DATABASE), "-c", statement], check=True, capture_output=True, text=True).stdout
     return [line.split("\t") for line in out.splitlines()]
+
+
+# The text `query` gives for a boolean: psql writes "t" and "f"; SQLite and MySQL keep booleans
+# as the integers 1 and 0. NULL is "" on every backend.
+SQL_TRUE, SQL_FALSE = ("t", "f") if BACKEND == "postgres" else ("1", "0")
+
+
+def sql_json(column, *keys):
+    """SQL for the text at `keys` in the JSON held by `column` (jsonb or JSON text), on this
+    run's backend: `sql_json("json", "content", "body")` is PostgreSQL's
+    `(json::jsonb)#>>'{content,body}'`. Keys are plain names."""
+    for key in keys:
+        if not re.fullmatch(r"[A-Za-z0-9_]+", key):
+            raise ValueError(f"sql_json: unsupported key {key!r}")
+    if BACKEND == "sqlite":
+        return f"json_extract({column}, '$.{'.'.join(keys)}')"
+    if BACKEND == "mysql":
+        return f"JSON_UNQUOTE(JSON_EXTRACT({column}, '$.{'.'.join(keys)}'))"
+    return f"(({column})::jsonb #>> '{{{','.join(keys)}}}')"
+
+
+def _sqlite_text(value):
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return "\\x" + value.hex()  # as psql writes a bytea
+    return str(value)
+
+
+def _sqlite_query(path, statement):
+    import sqlite3
+
+    # Autocommit, and wait for the server's writes as long as the server itself waits.
+    db = sqlite3.connect(path, timeout=30, isolation_level=None)
+    try:
+        try:
+            rows = db.execute(statement).fetchall()
+        except sqlite3.ProgrammingError as error:
+            if "one statement at a time" not in str(error):
+                raise
+            db.executescript(statement)
+            rows = []
+    finally:
+        db.close()
+    return [[_sqlite_text(value) for value in row] for row in rows]
+
+
+_MYSQL_ESCAPES = {"0": "\0", "t": "\t", "n": "\n", "\\": "\\"}
+
+
+def _mysql_query(db, database, statement):
+    # Batch mode writes NULL as "NULL" and escapes tabs, newlines and backslashes in values.
+    out = subprocess.run(db.command("mysql", "-N", "-B", database), input=statement, check=True,
+                         capture_output=True, text=True, errors="replace").stdout
+    unescape = lambda field: "" if field == "NULL" else re.sub(
+        r"\\(.)", lambda m: _MYSQL_ESCAPES.get(m.group(1), m.group(0)), field)
+    return [[unescape(field) for field in line.split("\t")] for line in out.splitlines()]
 
 
 # What redaction keeps of an event in room version 11: the form that is signed and hashed.
@@ -660,8 +816,8 @@ def single_server(peers, *, keep_on_failure=False, **config):
     created_databases = []
     try:
         hs = Homeserver(work, peers, database=DATABASE, **config)
-        psql(f"CREATE DATABASE {DATABASE}")
-        created_databases.append(DATABASE)
+        if create_storage(hs, DATABASE) is not None:
+            created_databases.append(DATABASE)
         servers.append(hs)
         yield hs
     finally:
@@ -698,7 +854,8 @@ def run_pair(scenario, hs1_config="", hs2_config="", *, hs1_peers=(), sqlite_pri
     `configure(hs1, hs2)` can add peers that depend on the assigned server names
     before either server starts.
     With sqlite_primary, HS1 uses a private SQLite file. With primary_storage_url, the
-    caller owns HS1's database and its cleanup. HS2 always uses PostgreSQL."""
+    caller owns HS1's database and its cleanup. Otherwise, and for HS2 always, the storage
+    is that of ASAROTON_LAB_BACKEND (PostgreSQL by default)."""
     if sqlite_primary and primary_storage_url is not None:
         raise ValueError("specify only one primary database")
     if not os.path.exists(BINARY):
@@ -717,10 +874,10 @@ def run_pair(scenario, hs1_config="", hs2_config="", *, hs1_peers=(), sqlite_pri
                 hs.sqlite_file.touch(mode=0o600, exist_ok=False)
             elif n == 1 and primary_storage_url is not None:
                 hs.storage_url = primary_storage_url
-            else:
-                psql(f"CREATE DATABASE {hs.database}")
+            elif create_storage(hs, hs.database) is not None:
                 created_databases.append(hs.database)
-                hs._pair_databases = created_databases
+                if BACKEND == "postgres":
+                    hs._pair_databases = created_databases
         hs1, hs2 = servers
         hs1.peers = [hs2, *hs1_peers]
         hs2.peers = [hs1]
@@ -736,7 +893,8 @@ def run_pair(scenario, hs1_config="", hs2_config="", *, hs1_peers=(), sqlite_pri
 
 
 def run_pair_for_backend(scenario):
-    """Select the primary's throwaway database. The federating peer uses PostgreSQL."""
+    """Select the primary's throwaway database with --sqlite or --mysql; the federating peer
+    then uses ASAROTON_LAB_BACKEND's storage. Without either, both use that backend."""
     import argparse
     from mysql_lab import disposable_mysql
 

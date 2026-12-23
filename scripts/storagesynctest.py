@@ -5,7 +5,8 @@ Run `python3 scripts/storagesynctest.py` with the disposable PostgreSQL pair fro
 It restores the primary's offline dump into a fresh database and resumes the original
 password-login sessions from their last sync cursors.
 Use --backend sqlite for a file-backed primary or --backend mysql for a disposable MySQL
-8.4 Docker primary. Build the matching pilot feature. Both keep the same PostgreSQL peer.
+8.4 Docker primary (the default is ASAROTON_LAB_BACKEND's). Build the matching pilot feature.
+The peer uses ASAROTON_LAB_BACKEND's storage, PostgreSQL by default.
 Other storage fixtures can call run() with their own pair and an optional restore callback.
 The callback runs while the first homeserver is stopped and must restore its last backup
 to a fresh database before that server starts again. Event and session checks use the client API.
@@ -16,7 +17,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.parse
 from collections import Counter
@@ -26,7 +26,6 @@ from threading import Barrier, Event
 
 import fedlab
 from loadtest import percentiles
-from mysql_lab import disposable_mysql
 
 API = "/_matrix/client/v3"
 PER_SENDER = 12
@@ -207,25 +206,31 @@ def restore_sqlite(server):
 
 
 def run_mysql():
-    with tempfile.TemporaryDirectory(prefix="asaroton-sync-mysql-") as directory:
-        with disposable_mysql(Path(directory)) as db:
-            db.sql("CREATE DATABASE sync_primary")
+    # The lab's MySQL server: a disposable one, or the batch's shared one (scripts/mysql_lab.py).
+    db = fedlab.mysql_server()
+    primary, restored = f"{fedlab.DATABASE}_sync_primary", f"{fedlab.DATABASE}_sync_restored"
+    db.sql(f"CREATE DATABASE `{primary}`")
 
-            def restore(server):
-                # --keep retains the native archive in the homeserver's private work directory.
-                archive = Path(server.work) / "before-restart.sql"
-                db.restore("sync_primary", "sync_restored", archive=archive)
-                server.storage_url = db.url("sync_restored")
-                print(f"Restored a {archive.stat().st_size}-byte MySQL dump into a fresh database.")
+    def restore(server):
+        # --keep retains the native archive in the homeserver's private work directory.
+        archive = Path(server.work) / "before-restart.sql"
+        db.restore(primary, restored, archive=archive)
+        server.storage_url = db.url(restored)
+        print(f"Restored a {archive.stat().st_size}-byte MySQL dump into a fresh database.")
 
-            fedlab.run_pair(lambda server, peer: run(server, peer, restore=restore),
-                            primary_storage_url=db.url("sync_primary"))
+    try:
+        fedlab.run_pair(lambda server, peer: run(server, peer, restore=restore),
+                        primary_storage_url=db.url(primary))
+    finally:
+        if not (fedlab.KEEP or fedlab.failures):
+            for name in (primary, restored):
+                db.sql(f"DROP DATABASE IF EXISTS `{name}`")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", choices=("postgres", "sqlite", "mysql"), default="postgres",
-                        help="primary storage backend (the peer always uses PostgreSQL)")
+    parser.add_argument("--backend", choices=fedlab.BACKENDS, default=fedlab.BACKEND,
+                        help="primary storage backend (the peer uses ASAROTON_LAB_BACKEND's)")
     parser.add_argument("--keep", action="store_true",
                         help="keep the lab directories, including any MySQL dump, and the PostgreSQL databases")
     backend = parser.parse_args().backend

@@ -32,6 +32,7 @@ python3 -I tests/fedlab/test_dropped_requests.py
 python3 -I tests/fedlab/test_fdstore_restart.py
 python3 -I tests/fedlab/test_idle_wake.py
 python3 -I tests/fedlab/test_key_upload.py
+python3 -I tests/fedlab/test_lab_backend.py
 python3 -I tests/fedlab/test_mysql_readiness.py
 python3 -I tests/fedlab/test_oauth_sdk_setup.py
 python3 -I tests/fedlab/test_own_send_read.py

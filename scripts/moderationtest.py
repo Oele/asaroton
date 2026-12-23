@@ -43,7 +43,7 @@ Usage: scripts/moderationtest.py [--keep]
 import hashlib, hmac, json, os, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from fedlab import SERVER_NAME, SHARED_SECRET, check, free_port, query, run_lab, wait_for
+from fedlab import SERVER_NAME, SHARED_SECRET, check, free_port, query, run_lab, sql_json, wait_for
 from oauthtest import REDIRECT, Browser, b64, post_form
 
 q = urllib.parse.quote
@@ -147,7 +147,7 @@ def run(hs, peers):
         """(event ID, errcode) once the delayed event has been sent or cancelled."""
         deadline = time.time() + 15
         while time.time() < deadline:
-            rows = query(f"SELECT finalised_ts, COALESCE(finalised_event_id, ''), COALESCE(finalised_error->>'errcode', '') "
+            rows = query(f"SELECT finalised_ts, COALESCE(finalised_event_id, ''), COALESCE({sql_json('finalised_error', 'errcode')}, '') "
                          f"FROM delayed_events WHERE delay_id = '{delay_id}'")
             if rows and rows[0][0] and (rows[0][1] or rows[0][2]):
                 return rows[0][1] or None, rows[0][2] or None

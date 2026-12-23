@@ -19,7 +19,7 @@ Usage: scripts/todevicekepttest.py [--keep]     (--keep leaves the work director
 """
 import time, urllib.parse, uuid
 
-from fedlab import check, query, run_lab
+from fedlab import check, query, run_lab, sql_json
 
 q = urllib.parse.quote
 
@@ -41,7 +41,7 @@ def run(hs, peers):
 
     def waiting():
         """The messages kept for bob, as (device, marker), oldest first."""
-        rows = query(f"SELECT device_id, content->>'marker' FROM to_device_messages WHERE user_id = '{bob}' ORDER BY stream_id")
+        rows = query(f"SELECT device_id, {sql_json('content', 'marker')} FROM to_device_messages WHERE user_id = '{bob}' ORDER BY stream_id")
         return [tuple(r) for r in rows]
 
     def send(messages):
