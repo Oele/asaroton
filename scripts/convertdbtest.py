@@ -140,20 +140,25 @@ class Scene:
         hs, n = self.hs, self.moves
         self.waiting = [f"before move {n}, message {m}" for m in range(3)]
         # The other server takes the request and hangs up: the message stays queued for it.
-        wait_for(lambda: hs.query("SELECT count(*) FROM federation_outbox") == [["0"]], 20, 0.1)
+        check(wait_for(lambda: hs.query("SELECT count(*) FROM federation_outbox") == [["0"]], 60, 0.1),
+              f"nothing is queued for the other server before move {n}")
         self.peer.script.extend(["drop"] * 50)
-        self.at_peer = len(self.peer.requests())
+        at_peer = len(self.peer.requests())
         self.repeated = [send(hs, self.a, self.room, body, f"m{n}-{m}") for m, body in enumerate(self.waiting)]
         request(hs, "PUT", f"/sendToDevice/m.test/{n}", self.a, {"messages": {
             self.bob["user_id"]: {self.bob["device_id"]: {"move": n}}}})
         request(hs, "PUT", f"/user/{self.user}/account_data/org.example.move", self.a, {"move": n})
-        wait_for(lambda: len(self.peer.requests()) > self.at_peer, 20, 0.1)
+        check(wait_for(lambda: len(self.peer.requests()) > at_peer, 20, 0.1), "the other server hangs up")
+
+    def reachable(self):
+        """The other server works again, with Asaroton stopped: from here on it takes what it gets."""
+        self.peer.script.clear()
+        self.at_peer = len(self.peer.requests())
 
     def after(self, where):
         hs, a, b, n = self.hs, self.a, self.b, self.moves
         self.moves += 1
         say = lambda ok, what: check(ok, f"{where}: {what}")
-        self.peer.script.clear()
         ours, theirs = sync(hs, a, self.since_a), sync(hs, b, self.since_b)
         say(bodies(ours, self.room) == self.waiting and bodies(theirs, self.room) == self.waiting,
             "both clients get what was sent since their last sync")
@@ -206,7 +211,7 @@ class Scene:
             got = [pdu["content"].get("body") for request in self.peer.requests()[self.at_peer:]
                    for pdu in request["body"]["pdus"]]
             return set(self.waiting) <= set(got)
-        say(wait_for(delivered, 40, 0.2), "what waited for the unreachable server is delivered")
+        say(wait_for(delivered, 60, 0.2), "what waited for the unreachable server is delivered")
 
 
 def refusals(hs, storage, filled):
@@ -240,11 +245,14 @@ def main():
         hs.start()
         scene = Scene(hs, peer)
         for kind in ORDER[1:]:
-            scene.before()
+            # First, as a MySQL server takes a while to start: each failed delivery until the move
+            # doubles the time to the next one, which the new database goes on with.
             following = storage(kind)
+            scene.before()
             result = convert(hs, current, following)
             check(result.returncode != 0 and "stop Asaroton" in result.stdout, f"{current.kind} in use is refused")
             hs.stop()
+            scene.reachable()
             result = convert(hs, current, following)
             check(result.returncode == 0 and "are the same in both databases" in result.stdout,
                   f"{current.kind} to {kind}: {result.stdout.strip().splitlines()[-1]}")
