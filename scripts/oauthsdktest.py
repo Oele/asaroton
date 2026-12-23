@@ -89,10 +89,11 @@ def main():
         if not binary.is_file() or not os.access(binary, os.X_OK):
             raise SystemExit(f"Missing or non-executable lab binary: {binary}")
 
-    db = urlsplit(fedlab.ADMIN_DB)
-    overrides = {"host", "hostaddr", "service", "dbname"}.intersection(parse_qs(db.query, keep_blank_values=True))
-    if db.scheme not in {"postgres", "postgresql"} or db.hostname not in {"localhost", "127.0.0.1", "::1"} or overrides:
-        raise SystemExit("Use a loopback PostgreSQL DATABASE_URL for this lab.")
+    if fedlab.BACKEND == "postgres":
+        db = urlsplit(fedlab.ADMIN_DB)
+        overrides = {"host", "hostaddr", "service", "dbname"}.intersection(parse_qs(db.query, keep_blank_values=True))
+        if db.scheme not in {"postgres", "postgresql"} or db.hostname not in {"localhost", "127.0.0.1", "::1"} or overrides:
+            raise SystemExit("Use a loopback PostgreSQL DATABASE_URL for this lab.")
     for key in ("PGHOSTADDR", "PGSERVICE"):
         os.environ.pop(key, None)
     os.environ["NO_PROXY"] = os.environ["no_proxy"] = "*"
@@ -109,7 +110,7 @@ def main():
         )
         # On TLS the homeserver derives its public URL from its Matrix server name.
         hs.name = urlsplit(hs.url).netloc
-        fedlab.psql(f"CREATE DATABASE {hs.database}")
+        database = fedlab.create_storage(hs, hs.database)  # None: goes with the directory (SQLite)
         try:
             hs.start()
             check_sdk(hs, sdk, ca)
@@ -119,10 +120,10 @@ def main():
             except BaseException:
                 # The server may still need both its files and its database.
                 cleanup.pop_all()
-                print(f"kept: {directory}, database {hs.database}")
+                print(f"kept: {directory}" + (f", database {database}" if database else ""))
                 raise
-            if not fedlab.drop_database(hs.database) and sys.exc_info()[0] is None:
-                raise SystemExit(f"Could not remove the disposable database {hs.database}.")
+            if database and not fedlab.drop_database(database) and sys.exc_info()[0] is None:
+                raise SystemExit(f"Could not remove the disposable database {database}.")
 
 
 if __name__ == "__main__":

@@ -104,14 +104,22 @@ class Storage(unittest.TestCase):
             self.assertEqual(fedlab.create_storage(hs, "lab_db"), "lab_db")
             db.sql.assert_called_once_with("CREATE DATABASE `lab_db`")
             self.assertEqual(hs.storage_url, "mysql://root@localhost/lab_db?socket=s")
+            # The first query makes the views, in a database beside the server's own.
+            db.sql.return_value = "users\tid\t0\nusers\tuser_id\t0\nusers\tuser_hash\t1"
             output = "1\tNULL\ta\\tb\\\\c\n0\tx\\ny\t\n"
-            with patch.object(subprocess, "run", return_value=Mock(stdout=output)) as run:
+            with patch.object(subprocess, "run", return_value=Mock(stdout=output, returncode=0)) as run:
                 rows = fedlab.query("SELECT 1")
+                fedlab.query("SELECT 2")
             self.assertEqual(rows, [["1", "", "a\tb\\c"], ["0", "x\ny", ""]])
-            self.assertEqual(run.call_args.args[0], ["mysql-client", "mysql", "-N", "-B", "lab_db"])
-            self.assertEqual(run.call_args.kwargs["input"], "SELECT 1")
+            views, first, second = run.call_args_list
+            self.assertIn("`lab_db_rows`", views.kwargs["input"])
+            self.assertEqual(first.args[0][:4], ["mysql-client", "mysql", "-N", "-B"])
+            self.assertEqual(first.args[0][-1], "lab_db_rows")
+            self.assertEqual([first.kwargs["input"], second.kwargs["input"]], ["SELECT 1", "SELECT 2"])
+            with patch.object(subprocess, "run", return_value=Mock(returncode=1, stderr="ERROR 1146")):
+                self.assertRaisesRegex(RuntimeError, "ERROR 1146", fedlab.query, "SELECT 3")
             self.assertTrue(fedlab.drop_database("lab_db"))
-            db.sql.assert_called_with("DROP DATABASE IF EXISTS `lab_db`")
+            db.sql.assert_called_with("DROP DATABASE IF EXISTS `lab_db_rows`; DROP DATABASE IF EXISTS `lab_db`")
 
     def test_shared_mysql_needs_both_names(self):
         with patch.dict(os.environ, {"ASAROTON_LAB_MYSQL_CONTAINER": "", "ASAROTON_LAB_MYSQL_SOCKET": ""}):

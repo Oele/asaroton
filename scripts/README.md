@@ -255,7 +255,7 @@ connection before running the checks. The tests use the dependency versions in
 |---|---|
 | `scripts/check.sh` | Checks the dependency pins, formatting and Clippy, then runs the workspace tests with cargo-nextest against PostgreSQL |
 | `scripts/check-storage-lints.sh [sqlite\|mysql]` | Runs Clippy on all server and store targets for both pilots in turn, or for the selected pilot |
-| `scripts/complement.sh [go test args]` | Builds the image in `tests/complement/` and runs the [Complement](https://github.com/matrix-org/complement) conformance suite; needs Docker, Go and a checkout of Complement in `~/src/complement` (or `COMPLEMENT_DIR`). The image is tagged with the checkout's directory name; each run removes the `complement-asaroton` tags of checkouts the repository no longer has (`git worktree list`). Each test binary runs through `scripts/complement-test-exec.sh` with a `TMPDIR` of its own, so that packages run side by side do not overwrite each other's federation certificate. `COMPLEMENT_DATABASE=sqlite` tests a `sqlite-pilot` build on SQLite instead of PostgreSQL; its image is tagged `CHECKOUT.sqlite` |
+| `scripts/complement.sh [go test args]` | Builds the image in `tests/complement/` and runs the [Complement](https://github.com/matrix-org/complement) conformance suite; needs Docker, Go and a checkout of Complement in `~/src/complement` (or `COMPLEMENT_DIR`). The image is tagged with the checkout's directory name; each run removes the `complement-asaroton` tags of checkouts the repository no longer has (`git worktree list`). Each test binary runs through `scripts/complement-test-exec.sh` with a `TMPDIR` of its own, so that packages run side by side do not overwrite each other's federation certificate. `COMPLEMENT_DATABASE=sqlite` or `mysql` tests a build with that pilot feature on SQLite or MySQL 8.4 instead of PostgreSQL; its image is tagged `CHECKOUT.sqlite` or `CHECKOUT.mysql` |
 | `scripts/fuzz.sh` | Runs the fuzz targets under `fuzz/` (nightly toolchain) |
 
 ## End-to-end tests
@@ -269,6 +269,13 @@ PostgreSQL client (`psql`) on your path, and use the development role described 
 Install PyNaCl in your Python environment (for example, `python3 -m pip install PyNaCl`
 in an active virtual environment). From the repository root, `scripts/createroomtest.py`
 starts a temporary server and exercises room creation.
+
+They run on PostgreSQL unless `ASAROTON_LAB_BACKEND` is `sqlite` or `mysql`. That needs a
+binary with the feature for it: `cargo build --locked -p asaroton --features
+sqlite-pilot,mysql-pilot`. For MySQL each script starts a MySQL 8.4 server of its own in Docker.
+To share one between many scripts, start `scripts/mysql_lab.py shared` and set the two variables
+it prints; it keeps the server until you stop it. A check that needs PostgreSQL itself is left
+out and says so, and a script that is all about PostgreSQL exits with status 77.
 
 On Linux, parallel labs reserve each port chosen by `fedlab.free_port()` until the lab
 process exits. The reservation uses an abstract Unix socket so the server can bind and
