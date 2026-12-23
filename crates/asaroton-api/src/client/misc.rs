@@ -758,8 +758,9 @@ pub async fn mutual_rooms(
         let sender = services.auth.authenticate(token).await?;
         let other = q
             .get("user_id")
-            .and_then(|u| ruma::OwnedUserId::try_from(u.as_str()).ok())
-            .ok_or_else(|| Error::invalid_param("Missing or invalid user_id."))?;
+            .ok_or_else(|| Error::missing_param("Missing query parameter: `user_id`"))?;
+        let other = ruma::OwnedUserId::try_from(other.as_str())
+            .map_err(|_| Error::invalid_param("Invalid user_id."))?;
         if other == sender.user_id {
             return Err(Error::invalid_param(
                 "Cannot look up mutual rooms with yourself.",

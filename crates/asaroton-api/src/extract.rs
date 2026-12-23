@@ -112,6 +112,22 @@ fn allowed_when_locked<T: 'static>() -> bool {
     id == TypeId::of::<logout::v3::Request>() || id == TypeId::of::<logout_all::v3::Request>()
 }
 
+/// Whether this is `GET /openid/userinfo`, whose access token is a query parameter to ruma.
+/// Without one it is refused as any other request that lacks its token: with a 401, which
+/// sytest expects as well (tracker #446).
+fn takes_openid_token<T: 'static>() -> bool {
+    use ruma::api::federation::openid::get_openid_userinfo;
+    TypeId::of::<T>() == TypeId::of::<get_openid_userinfo::v1::Request>()
+}
+
+/// Whether a query string has this parameter, whatever its value.
+fn has_param(query: Option<&str>, name: &str) -> bool {
+    query.is_some_and(|q| {
+        q.split('&')
+            .any(|pair| pair.split('=').next() == Some(name))
+    })
+}
+
 /// Whether a path belongs to the client-server API (media included).
 fn is_client_path(path: &str) -> bool {
     path.starts_with("/_matrix/client/") || path.starts_with("/_matrix/media/")
@@ -416,6 +432,9 @@ where
         }
 
         let query = parts.uri.query().map(str::to_owned);
+        if takes_openid_token::<T>() && !has_param(query.as_deref(), "access_token") {
+            return Err(Error::missing_token());
+        }
         let http_req = http::Request::from_parts(parts, bytes.as_ref());
         let origin = if auth == Auth::Server {
             let fed = services.fed()?;
@@ -523,7 +542,7 @@ fn map_request_error(e: FromHttpRequestError) -> Error {
             Error::invalid_param(format!("Invalid identifier: {err}"))
         }
         FromHttpRequestError::Deserialization(DeserializationError::Query(err)) => {
-            Error::invalid_param(format!("Invalid query: {err}"))
+            query_error(&err.to_string())
         }
         FromHttpRequestError::Deserialization(err) => Error::bad_json(err.to_string()),
         FromHttpRequestError::MethodMismatch { .. } => Error::matrix(
@@ -532,6 +551,15 @@ fn map_request_error(e: FromHttpRequestError) -> Error {
             "No Matrix operation matches this request.",
         ),
         other => Error::bad_json(other.to_string()),
+    }
+}
+
+/// The error for a query string that does not fit the request. The parser tells a parameter
+/// that is not there from one with a wrong value only in its message, serde's own wording.
+fn query_error(message: &str) -> Error {
+    match message.strip_prefix("missing field ") {
+        Some(name) => Error::missing_param(format!("Missing query parameter: {name}")),
+        None => Error::invalid_param(format!("Invalid query: {message}")),
     }
 }
 
@@ -675,6 +703,43 @@ mod tests {
         let (status, suspended) = body(crate::Error::suspended());
         assert_eq!(status, http::StatusCode::FORBIDDEN);
         assert_eq!(suspended["errcode"], "M_USER_SUSPENDED");
+    }
+
+    /// The status and error code for a request to `/messages` with this query.
+    fn messages_error(query: &str) -> Option<(http::StatusCode, String)> {
+        use axum::response::IntoResponse;
+        use ruma::api::{IncomingRequestExt, client::message::get_message_events::v3::Request};
+        let request = http::Request::get(format!(
+            "https://a.test/_matrix/client/v3/rooms/!a:a.test/messages?{query}"
+        ))
+        .body(&[] as &[u8])
+        .unwrap();
+        let error = Request::try_from_http_request(request, &["!a:a.test"]).err()?;
+        let response = super::map_request_error(error).into_response();
+        let status = response.status();
+        let body = futures::executor::block_on(axum::body::to_bytes(response.into_body(), 4096));
+        let body: serde_json::Value = serde_json::from_slice(&body.unwrap()).unwrap();
+        Some((status, body["errcode"].as_str().unwrap().to_owned()))
+    }
+
+    #[test]
+    fn a_missing_parameter_is_told_from_a_wrong_one() {
+        let refused = |code: &str| Some((http::StatusCode::BAD_REQUEST, code.to_owned()));
+        assert_eq!(messages_error("dir=b"), None);
+        assert_eq!(messages_error("limit=5"), refused("M_MISSING_PARAM"));
+        assert_eq!(messages_error(""), refused("M_MISSING_PARAM"));
+        assert_eq!(messages_error("dir=x"), refused("M_INVALID_PARAM"));
+        assert_eq!(
+            messages_error("dir=b&limit=many"),
+            refused("M_INVALID_PARAM")
+        );
+    }
+
+    #[test]
+    fn a_parameter_is_there_with_any_value() {
+        let has = |query| super::has_param(query, "access_token");
+        assert!(has(Some("access_token=a")) && has(Some("x=1&access_token=")));
+        assert!(!has(None) && !has(Some("")) && !has(Some("my_access_token=a&x=access_token")));
     }
 
     #[test]
