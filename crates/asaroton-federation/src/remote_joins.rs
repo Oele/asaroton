@@ -43,17 +43,24 @@ impl Drop for Joining<'_> {
 }
 
 impl RemoteJoins {
-    pub(crate) fn begin<'a>(&'a self, room_id: &'a RoomId) -> Result<Joining<'a>> {
+    /// Take the room for a join; `None` when there is one already.
+    pub(crate) fn begin<'a>(&'a self, room_id: &'a RoomId) -> Option<Joining<'a>> {
         let Entry::Vacant(slot) = self.rooms.entry(room_id.to_owned()) else {
-            return Err(Error::Rejected(
-                "a join to this room is already in progress".into(),
-            ));
+            return None;
         };
         slot.insert(watch::Sender::new(()));
-        Ok(Joining {
+        Some(Joining {
             joins: self,
             room_id,
         })
+    }
+
+    /// Wait until the join of this room that is going on, if any, has ended, however it ends.
+    pub(crate) async fn ended(&self, room_id: &RoomId) {
+        let join = self.rooms.get(room_id).map(|join| join.subscribe());
+        if let Some(mut join) = join {
+            let _ = join.changed().await;
+        }
     }
 
     pub(crate) async fn wait<'a>(

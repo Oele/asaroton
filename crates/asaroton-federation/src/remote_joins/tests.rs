@@ -13,7 +13,7 @@ async fn duplicate_join_keeps_the_original_waiters_and_other_rooms_run() {
     let joining = joins.begin(&room).unwrap();
     let mut first = pin!(joins.wait(once(&room)));
     assert!(poll!(first.as_mut()).is_pending());
-    assert!(joins.begin(&room).is_err());
+    assert!(joins.begin(&room).is_none());
     assert!(poll!(first.as_mut()).is_pending());
     let mut second = pin!(joins.wait(once(&room)));
     assert!(poll!(second.as_mut()).is_pending());
@@ -96,4 +96,17 @@ async fn timeout_and_overload_are_retryable_and_cancelled_waits_free_capacity() 
     ));
     drop(waiting.pop().unwrap());
     assert!(poll!(pin!(joins.wait(once(&room)))).is_pending());
+}
+
+#[tokio::test]
+async fn a_second_join_waits_for_the_first_to_end() {
+    let joins = RemoteJoins::default();
+    let room = owned_room_id!("!joining:example.org");
+    assert!(poll!(pin!(joins.ended(&room))).is_ready());
+    let first = joins.begin(&room).unwrap();
+    let mut second = pin!(joins.ended(&room));
+    assert!(poll!(second.as_mut()).is_pending());
+    drop(first);
+    assert!(poll!(second).is_ready());
+    assert!(joins.begin(&room).is_some());
 }

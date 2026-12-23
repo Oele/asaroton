@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use asaroton_core::{Pdu, auth, builder::PduBuilder, room_version, state};
+use asaroton_service::federation_hooks::RemoteJoin;
 use asaroton_store::{CurrentStateDelta, EventState, PersistEvent, RoomInfo, now_ts};
 use ruma::{
     CanonicalJsonObject, CanonicalJsonValue, OwnedEventId, OwnedServerName, OwnedUserId, RoomId,
@@ -17,7 +18,10 @@ use ruma::{
 };
 use serde_json::{Value, json};
 
-use crate::{Error, Federation, Result};
+use crate::{
+    Error, Federation, Result,
+    keys::{GatheredKeys, KeySource},
+};
 
 /// How a user may join a room this server is in (see `Federation::join_admission`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,14 +121,21 @@ impl Federation {
     // ------------------------------------------------------------------ outbound join
 
     /// Join a remote room on behalf of a local user: `make_join` then `send_join`.
+    ///
+    /// One join per room at a time. A second one waits for the first to end and then tells the
+    /// caller so: with this server in the room, there may be nothing left to ask others for.
     pub async fn join_remote_room(
         &self,
         user_id: &UserId,
         room_id: &RoomId,
         via: &[OwnedServerName],
         reason: Option<&str>,
-    ) -> Result<()> {
-        let _joining = self.joins_in_progress.begin(room_id)?;
+    ) -> Result<RemoteJoin> {
+        let Some(_joining) = self.joins_in_progress.begin(room_id) else {
+            tracing::debug!(%room_id, "waiting for another join to this room");
+            self.joins_in_progress.ended(room_id).await;
+            return Ok(RemoteJoin::AnotherEnded);
+        };
         let services = &self.services;
         let _admission = services.lock_room_admission(room_id).await;
         services.check_room_admission(room_id).await?;
@@ -152,7 +163,7 @@ impl Federation {
                 .try_join_via(server, user_id, room_id, reason, started, index + 1)
                 .await
             {
-                Ok(JoinAttempt::Joined) => return Ok(()),
+                Ok(JoinAttempt::Joined) => return Ok(RemoteJoin::Joined),
                 Ok(JoinAttempt::Refused(error)) => return Err(error),
                 Err(e) => {
                     tracing::warn!(%server, %room_id, error = %e, "join attempt failed");
@@ -335,11 +346,29 @@ impl Federation {
             None => join,
         };
 
-        // Parse and verify everything we were given.
+        // Parse and verify everything we were given, with the keys for all of it at hand.
+        let events = room_state.auth_chain.iter().chain(&room_state.state);
+        let keys = self
+            .gather_keys(
+                events.filter_map(|raw| {
+                    let event = asaroton_core::canonical::from_str(raw.get()).ok()?;
+                    Pdu::from_canonical(event, rules).ok()
+                }),
+                rules,
+            )
+            .await?;
         let mut auth_chain: Vec<Pdu> = Vec::new();
         for raw in &room_state.auth_chain {
             if let Some(p) = self
-                .join_response_event(server, room_id, raw.get(), rules, "join_auth", version)
+                .join_response_event(
+                    server,
+                    room_id,
+                    raw.get(),
+                    rules,
+                    "join_auth",
+                    version,
+                    &keys,
+                )
                 .await
             {
                 auth_chain.push(p);
@@ -348,7 +377,15 @@ impl Federation {
         let mut state_events: Vec<Pdu> = Vec::new();
         for raw in &room_state.state {
             if let Some(p) = self
-                .join_response_event(server, room_id, raw.get(), rules, "join_state", version)
+                .join_response_event(
+                    server,
+                    room_id,
+                    raw.get(),
+                    rules,
+                    "join_state",
+                    version,
+                    &keys,
+                )
                 .await
             {
                 state_events.push(p);
@@ -383,6 +420,7 @@ impl Federation {
     /// One event of a `send_join` response, parsed and verified. An event that does not check
     /// out is left out, and that is said in the log: whatever depends on it cannot be checked
     /// either, and a silent gap here is very hard to find afterwards.
+    #[allow(clippy::too_many_arguments)]
     async fn join_response_event(
         &self,
         server: &ServerName,
@@ -391,7 +429,10 @@ impl Federation {
         rules: &RoomVersionRules,
         delivery: &'static str,
         version: &RoomVersionId,
+        keys: &GatheredKeys,
     ) -> Option<Pdu> {
+        // Nothing in here waits any more, and there can be tens of thousands of these.
+        tokio::task::yield_now().await;
         let obj = match asaroton_core::canonical::from_str(raw) {
             Ok(obj) => obj,
             Err(e) => {
@@ -403,7 +444,14 @@ impl Federation {
             .ok()
             .map(|p| format!("{} ({} from {})", p.event_id(), p.event_type(), p.sender()));
         match self
-            .parse_and_verify_from(server, obj, rules, delivery, Some(version))
+            .parse_and_verify_with(
+                KeySource::Gathered(keys),
+                server,
+                obj,
+                rules,
+                delivery,
+                Some(version),
+            )
             .await
         {
             // An event of another room has no place in this room's state (tracker #142).

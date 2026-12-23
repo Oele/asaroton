@@ -1,15 +1,21 @@
 //! Server signing keys: publishing ours, fetching and caching other servers', and building
 //! the public-key maps that signature verification needs.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    time::{Duration, Instant},
+};
 
+use asaroton_core::Pdu;
 use asaroton_store::{RemoteVerifyKey, now_ts};
+use futures::{StreamExt, TryStreamExt};
 use ruma::{
     CanonicalJsonObject, MilliSecondsSinceUnixEpoch, OwnedServerName, OwnedServerSigningKeyId,
     ServerName, UInt,
     api::federation::discovery::{
         OldVerifyKey, ServerSigningKeys, VerifyKey, get_remote_server_keys,
     },
+    room_version_rules::RoomVersionRules,
     serde::Base64,
     signatures::{PublicKeyMap, PublicKeySet},
 };
@@ -18,6 +24,96 @@ use crate::{Error, Federation, Result};
 
 /// How long a key that could not be found is not looked for again.
 const KEY_MISS_TTL: Duration = Duration::from_mins(10);
+
+/// How many servers are asked for their keys at the same time for a room that is being joined.
+const GATHER_PARALLEL: usize = 64;
+
+/// Where the check of an event gets the keys of other servers.
+#[derive(Clone, Copy)]
+pub(crate) enum KeySource<'a> {
+    /// The database, and the servers themselves and the notaries for what is not in there.
+    Ask,
+    /// What [`Federation::gather_keys`] came back with. Nobody is asked again.
+    Gathered(&'a GatheredKeys),
+}
+
+/// The keys that a set of events was signed with, as far as they could be had.
+#[derive(Default)]
+pub(crate) struct GatheredKeys(HashMap<OwnedServerName, Vec<RemoteVerifyKey>>);
+
+impl GatheredKeys {
+    /// As [`Federation::public_keys_for`] answers for these keys, without asking anyone.
+    fn keys_for(
+        &self,
+        server: &ServerName,
+        key_ids: &[OwnedServerSigningKeyId],
+        at: i64,
+    ) -> Result<PublicKeySet> {
+        let named = self
+            .0
+            .get(server)
+            .into_iter()
+            .flatten()
+            .filter(|key| key_ids.contains(&key.key_id))
+            .cloned()
+            .collect();
+        vouching_keys(server, named, at)
+    }
+}
+
+/// Those of `keys` that vouch for a signature made at `at`; an error when none does.
+///
+/// A key only vouches for what was signed while it was valid: a retired key up to the moment it
+/// was retired, any other key up to the end of the validity its server last stated for it. (A
+/// caller that does not hold the signature to a time passes 0.)
+fn vouching_keys(
+    server: &ServerName,
+    mut keys: Vec<RemoteVerifyKey>,
+    at: i64,
+) -> Result<PublicKeySet> {
+    keys.retain(|k| vouches_at(k, at));
+    if keys.is_empty() {
+        return Err(Error::NoKeys(server.to_owned()));
+    }
+    let mut set = PublicKeySet::new();
+    for k in keys {
+        if let Ok(b) = Base64::parse(&k.verify_key_b64) {
+            set.insert(k.key_id.to_string(), b);
+        }
+    }
+    Ok(set)
+}
+
+/// The keys an event names for `server`. Servers change keys; an event from before the change
+/// can only be checked with the key of its day. A policy server's signature is no server key
+/// and is not looked for (it is checked against the room's `m.room.policy` key in step 7 of the
+/// checks on receipt); its server may be this one.
+pub(crate) fn named_keys(
+    event: &CanonicalJsonObject,
+    server: &ServerName,
+) -> Vec<OwnedServerSigningKeyId> {
+    event
+        .get("signatures")
+        .and_then(|s| s.as_object())
+        .and_then(|s| s.get(server.as_str()))
+        .and_then(|s| s.as_object())
+        .into_iter()
+        .flat_map(|by_key| by_key.keys())
+        .filter(|id| id.as_str() != asaroton_core::policy::KEY_ID)
+        .filter_map(|id| id.as_str().try_into().ok())
+        .collect()
+}
+
+/// The time at which the keys of an event's signatures must have been valid. Room versions 5
+/// and later hold a signature to that: the time the event states. Earlier versions accept any
+/// key the server has ever published.
+pub(crate) fn signed_at(pdu: &Pdu, rules: &RoomVersionRules) -> i64 {
+    if rules.enforce_key_validity {
+        i64::try_from(u64::from(pdu.origin_server_ts().0)).unwrap_or(0)
+    } else {
+        0
+    }
+}
 
 /// Check that a key document carries a valid signature of the notary it came from, made with
 /// one of the notary's keys that we know.
@@ -153,20 +249,84 @@ impl Federation {
                 fetched?;
             }
         }
-        // A key only vouches for what was signed while it was valid: a retired key up to
-        // the moment it was retired, any other key up to the end of the validity its server
-        // last stated for it. (A caller that does not hold the signature to a time passes 0.)
-        cached.retain(|k| vouches_at(k, min_valid_until));
-        if cached.is_empty() {
-            return Err(Error::NoKeys(server_name.to_owned()));
-        }
-        let mut set = PublicKeySet::new();
-        for k in cached {
-            if let Ok(b) = Base64::parse(&k.verify_key_b64) {
-                set.insert(k.key_id.to_string(), b);
+        vouching_keys(server_name, cached, min_valid_until)
+    }
+
+    /// The keys for checking `events`, which can be the thousands that make up a room: every
+    /// server they name is asked once for what we lack, many servers at the same time.
+    ///
+    /// The members of an old room are on many servers that are long gone. Asked for on the way,
+    /// event by event, each of those cost its time limit again for every event of its users,
+    /// one after the other: joining a large room took eleven minutes (tracker #447).
+    pub(crate) async fn gather_keys(
+        &self,
+        events: impl Iterator<Item = Pdu>,
+        rules: &RoomVersionRules,
+    ) -> Result<GatheredKeys> {
+        let started = Instant::now();
+        // The latest event tells how long a key must have been valid to do for all of them.
+        let mut wanted: BTreeMap<OwnedServerName, (BTreeSet<OwnedServerSigningKeyId>, i64)> =
+            BTreeMap::new();
+        for pdu in events {
+            let mut servers = asaroton_core::signing::required_signing_servers(pdu.raw(), rules)
+                .unwrap_or_default();
+            // Of an event that turns out to be redacted, the sender's server must have signed
+            // even where the full event does not need it (see `parse_and_verify_with`).
+            servers.insert(pdu.sender().server_name().to_owned());
+            for server in servers {
+                let named = named_keys(pdu.raw(), &server);
+                // Our own key needs no asking, and one from a server we do not deal with
+                // counts for nothing, also when it is still stored.
+                if named.is_empty()
+                    || server == self.services.config.server_name
+                    || crate::check_server(&self.services, &server).is_err()
+                {
+                    continue;
+                }
+                let (ids, at) = wanted.entry(server).or_default();
+                ids.extend(named);
+                *at = signed_at(&pdu, rules).max(*at);
             }
         }
-        Ok(set)
+        let asked = wanted.len();
+        let found: HashMap<_, _> = futures::stream::iter(wanted)
+            .map(|(server, (ids, at))| async move {
+                let ids: Vec<_> = ids.into_iter().collect();
+                match self.public_keys_for(&server, &ids, at).await {
+                    Err(e) if e.is_local() => return Err(e),
+                    // None that reaches to the latest event may still be enough for others.
+                    Ok(_) | Err(_) => {}
+                }
+                let ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
+                let keys = self.cached_keys(&server, &ids).await?;
+                Ok((server, keys))
+            })
+            .buffer_unordered(GATHER_PARALLEL)
+            .try_collect()
+            .await?;
+        tracing::info!(
+            servers = asked,
+            without_keys = found.values().filter(|keys| keys.is_empty()).count(),
+            ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "gathered the signing keys for a room"
+        );
+        Ok(GatheredKeys(found))
+    }
+
+    /// [`Self::public_keys_for`] from the given source.
+    pub(crate) async fn public_keys_from(
+        &self,
+        source: KeySource<'_>,
+        server_name: &ServerName,
+        key_ids: &[OwnedServerSigningKeyId],
+        at: i64,
+    ) -> Result<PublicKeySet> {
+        match source {
+            KeySource::Gathered(keys) if server_name != self.services.config.server_name => {
+                keys.keys_for(server_name, key_ids, at)
+            }
+            _ => self.public_keys_for(server_name, key_ids, at).await,
+        }
     }
 
     async fn cached_keys(

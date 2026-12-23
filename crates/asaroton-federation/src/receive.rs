@@ -37,7 +37,10 @@ use ruma::{
 };
 use serde_json::Value;
 
-use crate::{Error, Federation, Result, failed_txns};
+use crate::{
+    Error, Federation, Result, failed_txns,
+    keys::{KeySource, named_keys, signed_at},
+};
 
 /// How deep we chase missing prev events through `get_missing_events` before falling back
 /// to fetching the state at the gap.
@@ -614,6 +617,20 @@ impl Federation {
         delivery: &'static str,
         version: Option<&RoomVersionId>,
     ) -> Result<Pdu> {
+        self.parse_and_verify_with(KeySource::Ask, origin, raw, rules, delivery, version)
+            .await
+    }
+
+    /// [`Self::parse_and_verify_from`] with the keys of other servers from `source`.
+    pub(crate) async fn parse_and_verify_with(
+        &self,
+        source: KeySource<'_>,
+        origin: &ServerName,
+        raw: CanonicalJsonObject,
+        rules: &RoomVersionRules,
+        delivery: &'static str,
+        version: Option<&RoomVersionId>,
+    ) -> Result<Pdu> {
         let pdu = Pdu::from_canonical(raw, rules)
             .map_err(|e| Error::Rejected(format!("malformed event: {e}")))?;
         // A permitted origin may be forwarding an event sent by another server.
@@ -627,16 +644,9 @@ impl Federation {
         }
         let servers = signing::required_signing_servers(pdu.raw(), rules)
             .map_err(|e| Error::Rejected(format!("cannot determine signing servers: {e}")))?;
-        // Room versions 5 and later hold a signature to the key's validity: the key must
-        // have been valid at the time the event states. Earlier versions accept any key the
-        // server has ever published.
-        let min_valid = if rules.enforce_key_validity {
-            i64::try_from(u64::from(pdu.origin_server_ts().0)).unwrap_or(0)
-        } else {
-            0
-        };
+        let min_valid = signed_at(&pdu, rules);
         let mut keys = ruma::signatures::PublicKeyMap::new();
-        self.add_public_keys(&mut keys, &pdu, servers, min_valid, origin)
+        self.add_public_keys(source, &mut keys, &pdu, servers, min_valid, origin)
             .await?;
         match signing::verify_event(&keys, pdu.raw(), rules) {
             Ok(Verified::All) => Ok(pdu),
@@ -659,7 +669,7 @@ impl Federation {
                     .into_iter()
                     .filter(|server| !keys.contains_key(server.as_str()))
                     .collect::<Vec<_>>();
-                self.add_public_keys(&mut keys, &redacted, servers, min_valid, origin)
+                self.add_public_keys(source, &mut keys, &redacted, servers, min_valid, origin)
                     .await?;
                 match signing::verify_event(&keys, redacted.raw(), rules) {
                     Ok(_) => Ok(redacted),
@@ -677,6 +687,7 @@ impl Federation {
     /// Look up the public keys of `servers` that `pdu`'s signatures name, into `keys`.
     async fn add_public_keys(
         &self,
+        source: KeySource<'_>,
         keys: &mut ruma::signatures::PublicKeyMap,
         pdu: &Pdu,
         servers: impl IntoIterator<Item = ruma::OwnedServerName>,
@@ -684,28 +695,11 @@ impl Federation {
         origin: &ServerName,
     ) -> Result<()> {
         for server in servers {
-            // The keys this event names for the server. Servers change keys; an event from
-            // before the change can only be checked with the key of its day. A policy
-            // server's signature is no server key and is not looked for (it is checked
-            // against the room's `m.room.policy` key in step 7); its server may be this one.
-            let key_ids: Vec<ruma::OwnedServerSigningKeyId> = match pdu
-                .raw()
-                .get("signatures")
-                .and_then(|s| s.as_object())
-                .and_then(|s| s.get(server.as_str()))
-                .and_then(|s| s.as_object())
-            {
-                Some(by_key) => by_key
-                    .keys()
-                    .filter(|id| id.as_str() != asaroton_core::policy::KEY_ID)
-                    .filter_map(|id| id.as_str().try_into().ok())
-                    .collect(),
-                None => Vec::new(),
-            };
+            let key_ids = named_keys(pdu.raw(), &server);
             // A key that could not be looked up here (the database did not answer) says
             // nothing about the event: that error is passed on as it is.
             let set = self
-                .public_keys_for(&server, &key_ids, min_valid)
+                .public_keys_from(source, &server, &key_ids, min_valid)
                 .await
                 .map_err(|e| {
                     if e.is_local() {

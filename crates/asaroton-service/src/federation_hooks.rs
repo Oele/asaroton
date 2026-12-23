@@ -26,6 +26,17 @@ pub struct RemotePublicRooms {
     pub total_room_count_estimate: Option<ruma::UInt>,
 }
 
+/// How a request to join a room through other servers ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum RemoteJoin {
+    /// The user has joined.
+    Joined,
+    /// Another join of the same room was going on, and has ended, well or badly. Nothing was
+    /// done for this user: look again whether this server is in the room now.
+    AnotherEnded,
+}
+
 /// Outbound federation operations the service layer needs.
 #[async_trait]
 pub trait FederationHooks: Send + Sync {
@@ -42,7 +53,7 @@ pub trait FederationHooks: Send + Sync {
         room_id: &RoomId,
         via: &[OwnedServerName],
         reason: Option<&str>,
-    ) -> Result<()>;
+    ) -> Result<RemoteJoin>;
     /// Deliver an invite event to the invitee's server; returns the event as signed by them.
     async fn remote_invite(
         &self,
@@ -172,7 +183,7 @@ impl FederationHooks for NoFederation {
         _: &RoomId,
         _: &[OwnedServerName],
         _: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<RemoteJoin> {
         Err(disabled())
     }
     async fn remote_invite(&self, _: &Pdu, _: &ruma::RoomVersionId, _: Vec<Value>) -> Result<Pdu> {

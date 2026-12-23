@@ -2,7 +2,7 @@
 
 use asaroton_service::report_alerts::Reported;
 use asaroton_service::{
-    federation_hooks::RemotePublicRooms,
+    federation_hooks::{RemoteJoin, RemotePublicRooms},
     glob_match,
     rooms::{create::CreateRoomRequest, timeline::StreamToken},
 };
@@ -120,6 +120,11 @@ fn extra_join_content(json: Option<&Value>) -> Option<serde_json::Map<String, Va
     (!extra.is_empty()).then_some(extra)
 }
 
+/// Join `sender` to a room, here or through one of the servers in `via`.
+///
+/// While another join of the same room through other servers is going on (which can take
+/// minutes for a large room, and goes on when its client reloads the page), this waits for it
+/// and then looks again: the user may be in the room by then, or can join it here.
 pub(crate) async fn join_room(
     services: &AppState,
     sender: &asaroton_auth::Sender,
@@ -128,6 +133,20 @@ pub(crate) async fn join_room(
     reason: Option<&str>,
     extra: Option<serde_json::Map<String, Value>>,
 ) -> Result<()> {
+    while try_to_join(services, sender, room_id, via, reason, extra.as_ref()).await?
+        == RemoteJoin::AnotherEnded
+    {}
+    Ok(())
+}
+
+async fn try_to_join(
+    services: &AppState,
+    sender: &asaroton_auth::Sender,
+    room_id: &ruma::RoomId,
+    via: &[ruma::OwnedServerName],
+    reason: Option<&str>,
+    extra: Option<&serde_json::Map<String, Value>>,
+) -> Result<RemoteJoin> {
     let local = services.store.room_exists(room_id).await?
         && services
             .store
@@ -138,10 +157,10 @@ pub(crate) async fn join_room(
     let mut via: Vec<ruma::OwnedServerName> = via.to_vec();
     if local {
         match services
-            .join_local_room_with(room_id, &sender.user_id, reason, extra.as_ref())
+            .join_local_room_with(room_id, &sender.user_id, reason, extra)
             .await
         {
-            Ok(_) => return Ok(()),
+            Ok(_) => return Ok(RemoteJoin::Joined),
             // A restricted room no local member can vouch for: another server in the room
             // may be able to.
             Err(asaroton_service::Error::Matrix {
@@ -180,11 +199,10 @@ pub(crate) async fn join_room(
     {
         via.push(server.to_owned());
     }
-    services
+    Ok(services
         .federation()
         .remote_join(&sender.user_id, room_id, &via, reason)
-        .await?;
-    Ok(())
+        .await?)
 }
 
 pub async fn join_by_id_or_alias(

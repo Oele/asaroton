@@ -1,10 +1,11 @@
 //! Implementation of the service layer's [`FederationHooks`].
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use asaroton_core::Pdu;
-use asaroton_service::federation_hooks::{FederationHooks, RemotePublicRooms};
+use asaroton_service::federation_hooks::{FederationHooks, RemoteJoin, RemotePublicRooms};
 use async_trait::async_trait;
+use futures::{StreamExt, stream::FuturesUnordered};
 use ruma::{
     OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId, UserId,
     api::federation::query::{get_profile_information, get_room_information},
@@ -12,6 +13,42 @@ use ruma::{
 use serde_json::Value;
 
 use crate::{Federation, sender::servers_except_self};
+
+/// How long one server may think about a question that others can answer as well, before the
+/// next one is asked too.
+const NEXT_SERVER_AFTER: Duration = Duration::from_secs(2);
+
+/// The first good answer from any of `servers`, asked in this order: the next one as soon as
+/// one has failed, or when nobody has answered for `patience`. The error is the last one, and
+/// `None` when there was nobody to ask.
+///
+/// One after the other, a server that does not answer kept a client waiting for its full time
+/// limit while the next server in the list knew the room (tracker #447).
+async fn first_answer<'a, T, E, F>(
+    servers: &'a [OwnedServerName],
+    patience: Duration,
+    ask: impl Fn(&'a ruma::ServerName) -> F,
+) -> std::result::Result<T, Option<E>>
+where
+    F: Future<Output = std::result::Result<T, E>>,
+{
+    let mut servers = servers.iter();
+    let mut asked = FuturesUnordered::new();
+    let mut last = None;
+    loop {
+        if let Some(server) = servers.next() {
+            asked.push(ask(server));
+        }
+        tokio::select! {
+            answer = asked.next() => match answer {
+                Some(Ok(answer)) => return Ok(answer),
+                Some(Err(error)) => last = Some(error),
+                None => return Err(last),
+            },
+            () = tokio::time::sleep(patience), if servers.len() > 0 => {}
+        }
+    }
+}
 
 /// Wraps the federation handle for installation into the services.
 #[derive(Debug)]
@@ -83,7 +120,7 @@ impl FederationHooks for Hooks {
         room_id: &RoomId,
         via: &[OwnedServerName],
         reason: Option<&str>,
-    ) -> asaroton_service::Result<()> {
+    ) -> asaroton_service::Result<RemoteJoin> {
         self.0
             .join_remote_room(user_id, room_id, via, reason)
             .await
@@ -148,23 +185,24 @@ impl FederationHooks for Hooks {
         suggested_only: bool,
     ) -> asaroton_service::Result<Value> {
         use ruma::api::federation::space::get_hierarchy;
-        let mut last = asaroton_service::Error::not_found("No server could provide the room.");
-        for server in servers {
+        let answer = first_answer(servers, NEXT_SERVER_AFTER, |server| {
             let mut req = get_hierarchy::v1::Request::new(room_id.to_owned());
             req.suggested_only = suggested_only;
-            match self.0.client.send(server, req).await {
-                Ok(resp) => {
-                    return serde_json::to_value(serde_json::json!({
-                        "room": resp.room,
-                        "children": resp.children,
-                        "inaccessible_children": resp.inaccessible_children,
-                    }))
-                    .map_err(Into::into);
-                }
-                Err(e) => last = asaroton_service::Error::from(e),
-            }
+            self.0.client.send(server, req)
+        })
+        .await;
+        match answer {
+            Ok(resp) => serde_json::to_value(serde_json::json!({
+                "room": resp.room,
+                "children": resp.children,
+                "inaccessible_children": resp.inaccessible_children,
+            }))
+            .map_err(Into::into),
+            Err(Some(e)) => Err(e.into()),
+            Err(None) => Err(asaroton_service::Error::not_found(
+                "No server could provide the room.",
+            )),
         }
-        Err(last)
     }
 
     async fn remote_public_rooms(
@@ -581,5 +619,47 @@ mod tests {
             server,
             "connection refused".into()
         )));
+    }
+}
+
+#[cfg(test)]
+mod first_answer_tests {
+    use std::time::Duration;
+
+    use ruma::{OwnedServerName, ServerName, owned_server_name};
+    use tokio::time::{Instant, sleep};
+
+    use super::first_answer;
+
+    /// `slow` answers after a minute, `bad` fails at once and `good` answers after a second.
+    async fn ask(server: &ServerName) -> Result<String, String> {
+        match server.as_str() {
+            "slow" => sleep(Duration::from_secs(60)).await,
+            "bad" => return Err("bad".to_owned()),
+            _ => sleep(Duration::from_secs(1)).await,
+        }
+        Ok(server.to_string())
+    }
+
+    async fn asked(servers: &[OwnedServerName]) -> (Result<String, Option<String>>, u64) {
+        let started = Instant::now();
+        let answer = first_answer(servers, Duration::from_secs(2), ask).await;
+        (answer, started.elapsed().as_secs())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_server_does_not_hold_up_the_next() {
+        let slow = || owned_server_name!("slow");
+        let bad = || owned_server_name!("bad");
+        let good = || owned_server_name!("good");
+        let said = |server: &str| Ok(server.to_owned());
+        assert_eq!(asked(&[good(), slow()]).await, (said("good"), 1));
+        assert_eq!(asked(&[slow(), good()]).await, (said("good"), 3));
+        assert_eq!(asked(&[bad(), good()]).await, (said("good"), 1));
+        assert_eq!(asked(&[slow(), bad(), good()]).await, (said("good"), 3));
+        // The slow one still counts when it is the only one with an answer.
+        assert_eq!(asked(&[slow(), bad()]).await, (said("slow"), 60));
+        assert_eq!(asked(&[bad(), bad()]).await, (Err(Some("bad".into())), 0));
+        assert_eq!(asked(&[]).await, (Err(None), 0));
     }
 }
