@@ -30,6 +30,24 @@ BASE = os.environ.get("ELEMENT_WEB", "http://localhost:8089")
 OUT = os.environ.get("EMULAB_OUT", ".")
 log = open(f"{OUT}/web-console.log", "a")
 
+# Pop-ups that stand between the login and the call, by the button that closes each: device
+# verification prompts ("Later" on the "Verify this device" toast since 1.12.38) and feature
+# introductions ("Ok" on 1.12.38's "Introducing Sections"). A label matches as a substring,
+# case ignored, except the short ones marked exact: "Ok" alone would also hit "Bookmarks".
+DISMISS = [("Skip verification", False), ("I'll verify later", False), ("Verify later", False),
+           ("Later", True), ("Skip", False), ("Not now", False), ("Dismiss", False),
+           ("Ok", True), ("OK", True), ("Got it", True), ("Close", False)]
+
+
+def dismiss(page):
+    for label, exact in DISMISS:
+        try:
+            b = page.get_by_role("button", name=label, exact=exact).first
+            if b.is_visible(timeout=1500):
+                b.click(); note(f"clicked {label}"); time.sleep(2)
+        except Exception:
+            pass
+
 # TOGGLE actions and the Element Call button each one clicks (camera and screen share toggle).
 TOGGLE_BUTTONS = {"camera-off": "incall_videomute", "camera-on": "incall_videomute",
                   "screen-on": "incall_screenshare", "screen-off": "incall_screenshare"}
@@ -98,13 +116,7 @@ with sync_playwright() as p:
     time.sleep(3)
     page.screenshot(path=f"{OUT}/web-postlogin.png")
     note("post-login url " + page.url)
-    for label in ["Skip verification", "I'll verify later", "Verify later", "Skip", "Not now", "Dismiss", "Close"]:
-        try:
-            b = page.get_by_role("button", name=label).first
-            if b.is_visible(timeout=1500):
-                b.click(); note(f"clicked {label}"); time.sleep(2)
-        except Exception:
-            pass
+    dismiss(page)
     buttons = page.locator("button").all_inner_texts()
     note("buttons: " + " | ".join(t.strip() for t in buttons if t.strip())[:300])
     # What is left after the dismissals (a dialog the list above does not know shows here).
@@ -119,13 +131,17 @@ with sync_playwright() as p:
         note(f"no room header for {room_id} after 60 s: is {user} in the room? see web-noroom.png")
         raise
     time.sleep(3)
+    dismiss(page)
     page.screenshot(path=f"{OUT}/web-room.png")
     # Start a video call: the header "Video call" button; if a call is active, it's "Join".
     # When a call is already going, Element Web may also show a "Group call started" toast
-    # with its own Join button; any of them will do.
+    # with its own Join button; any of them will do. Since 1.12.38 the header button has no
+    # aria-label: its name is a tooltip it points at with aria-labelledby, which the role
+    # query resolves.
     clicked = False
     for attempt in range(15):
         for loc in (page.locator("button[aria-label='Video call'], button[aria-label='Join']").first,
+                    page.get_by_role("button", name="Video call", exact=True).first,
                     page.get_by_role("button", name="Join").first):
             try:
                 if loc.is_visible(timeout=1000):
@@ -155,6 +171,10 @@ with sync_playwright() as p:
                     jb = fr.locator("button:has-text('Join call'), button:has-text('Join')").first
                     if jb.is_visible(timeout=1000):
                         jb.click(timeout=5000); note("joined call"); joined = True; break
+                    # Sometimes (seen on 1.12.38, joining a running call) there is no lobby:
+                    # the widget opens in the call, with its "End call" button.
+                    if fr.locator("button[data-testid='incall_leave']").first.is_visible(timeout=500):
+                        note("joined call (no lobby)"); joined = True; break
                 except Exception:
                     pass
         time.sleep(2)
