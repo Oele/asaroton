@@ -81,16 +81,19 @@ class ImageCleanup(unittest.TestCase):
         self.assertIn("removing images of old checkouts failed", result.stderr)
         self.assertTrue(calls[-1].startswith("go test"))
 
-    def test_sqlite_builds_the_pilot_image_under_its_own_tag(self):
-        (self.root / "tags").write_text("\n".join(
-            [self.own, self.own + ".sqlite", "my-fix.sqlite", "wt40.sqlite", "asaroton"]) + "\n")
-        result, calls = self.run_script(COMPLEMENT_DATABASE="sqlite")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        build = next(c for c in calls if c.startswith("docker build"))
-        self.assertIn("--build-arg ASAROTON_FEATURES=sqlite-pilot --build-arg ASAROTON_DATABASE=sqlite", build)
-        self.assertIn(f"-t complement-asaroton:{self.own}.sqlite ", build)
-        # The SQLite image of a checkout that is still there stays; that of one that is gone goes.
-        self.assertEqual(self.removed(calls), ["complement-asaroton:wt40.sqlite"])
+    def test_another_database_builds_the_pilot_image_under_its_own_tag(self):
+        for database in ("sqlite", "mysql"):
+            with self.subTest(database=database):
+                (self.root / "tags").write_text("\n".join(
+                    [self.own, self.own + ".sqlite", self.own + ".mysql", "my-fix.sqlite", "my-fix.mysql",
+                     "wt40.sqlite", "wt41.mysql", "asaroton"]) + "\n")
+                result, calls = self.run_script(COMPLEMENT_DATABASE=database)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                build = next(c for c in calls if c.startswith("docker build"))
+                self.assertIn(f"--build-arg ASAROTON_FEATURES={database}-pilot --build-arg ASAROTON_DATABASE={database}", build)
+                self.assertIn(f"-t complement-asaroton:{self.own}.{database} ", build)
+                # The images of a checkout that is still there stay; those of one that is gone go.
+                self.assertEqual(self.removed(calls), ["complement-asaroton:wt40.sqlite", "complement-asaroton:wt41.mysql"])
 
     def test_postgres_builds_without_build_arguments(self):
         result, calls = self.run_script()
@@ -101,7 +104,7 @@ class ImageCleanup(unittest.TestCase):
     def test_an_unknown_database_stops_before_building(self):
         result, calls = self.run_script(COMPLEMENT_DATABASE="mariadb")
         self.assertEqual(result.returncode, 2)
-        self.assertIn("COMPLEMENT_DATABASE must be postgres or sqlite", result.stderr)
+        self.assertIn("COMPLEMENT_DATABASE must be postgres, sqlite or mysql", result.stderr)
         self.assertFalse([c for c in calls if c.startswith("docker build")])
 
     def test_another_image_name_leaves_complement_asaroton_alone(self):
