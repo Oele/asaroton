@@ -5,7 +5,7 @@ Run `python3 scripts/storagesynctest.py` with the disposable PostgreSQL pair fro
 It restores the primary's offline dump into a fresh database and resumes the original
 password-login sessions from their last sync cursors.
 Use --backend sqlite for a file-backed primary or --backend mysql for a disposable MySQL
-8.4 Docker primary (the default is ASAROTON_LAB_BACKEND's). Build the matching pilot feature.
+8.4 Docker primary (the default is ASAROTON_LAB_BACKEND's).
 The peer uses ASAROTON_LAB_BACKEND's storage, PostgreSQL by default.
 Other storage fixtures can call run() with their own pair and an optional restore callback.
 The callback runs while the first homeserver is stopped and must restore its last backup

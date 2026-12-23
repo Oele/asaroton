@@ -1,220 +1,7 @@
 # Scripts
 
 Run the commands below from the repository root. Run `scripts/check.sh` before every
-commit. For storage changes, also run [the SQLite and MySQL lints](#checks).
-
-## SQLite and MySQL storage pilots
-
-From a checkout containing the storage pilots, build the homeserver with the feature for
-your database. These commands install a release binary in a user-owned directory on Linux.
-The workspace pins dependencies in `Cargo.lock`. The pilot checks used Rust 1.99.1.
-The standard Compose installation and systemd deployment scripts use PostgreSQL. To move an
-existing homeserver, see [moving to another database](../docs/deployment.md#moving-to-another-database).
-
-```sh
-umask 077
-source_dir=$(pwd -P)
-pilot_dir="$HOME/asaroton-pilot"
-install -d -m 700 "$pilot_dir/bin" "$pilot_dir/data" "$pilot_dir/db"
-feature=sqlite-pilot        # use mysql-pilot for MySQL, or sqlite-pilot,mysql-pilot for both
-cargo build --locked --release --target-dir target -p asaroton --features "$feature"
-install -m 755 target/release/asaroton "$pilot_dir/bin/asaroton"
-cd "$pilot_dir"
-```
-
-Choose one database for the instance. Its URL selects the backend. The two pilots have
-separate migration histories and keep the signing identity, sessions, events and media
-metadata in the database. Uploaded files live in `data_dir/media`.
-
-- **SQLite** uses a local file and bundles SQLite through SQLx (3.54.1 in this checkout).
-  The URL below creates the file on first use. The containing directory must also be
-  writable for the WAL and shared-memory files. The pilot uses WAL, full synchronous
-  writes and a single writer connection per store.
-- **MySQL** requires Oracle MySQL 8.4 with InnoDB as the default storage engine.
-  MySQL 8.4.13 was exercised with a native dump and restore. Have the database
-  administrator provision an empty database and a dedicated account with privileges
-  to migrate and use that database, including creating its triggers. The pilot checks
-  the server distribution and storage engine at startup. MariaDB is outside its
-  supported distributions.
-
-For the MySQL example below, an administrator can provision the database and
-a loopback-only account with these commands. Save the generated password.
-
-```sql
-CREATE DATABASE asarotonpilot CHARACTER SET utf8mb4;
-CREATE USER 'asaroton'@'127.0.0.1' IDENTIFIED BY RANDOM PASSWORD;
-GRANT ALL PRIVILEGES ON asarotonpilot.* TO 'asaroton'@'127.0.0.1';
-```
-
-With binary logging enabled and `log_bin_trust_function_creators=OFF`, MySQL
-8.4.13 rejected trigger creation by this database-scoped account with error 1419.
-Have the DBA arrange trigger creation under the instance's policy before migration
-or restore. The dedicated test instance enabled `log_bin_trust_function_creators`
-for both operations and kept binary logging enabled.
-
-### First startup
-
-Create `asaroton.toml` in the instance directory. This example serves a local test
-instance over loopback. Choose unused listener ports if another instance runs on the same
-host. Keep the chosen `server_name` for the lifetime of the instance.
-Run all commands from this directory so the relative paths resolve consistently.
-
-```toml
-server_name = "localhost"
-database_url = "sqlite://db/asaroton.sqlite"
-data_dir = "data"
-
-[listeners.client]
-bind = "127.0.0.1:8008"
-
-[listeners.federation]
-bind = "127.0.0.1:8448"
-```
-
-For MySQL, set `database_url = "mysql://asaroton:PASSWORD@127.0.0.1:3306/asarotonpilot"`.
-Percent-encode special characters in the password in the URL. Keep the configuration
-readable only to the account running Asaroton. Inspect the binary's embedded migration
-versions, apply them and record the public signing key before startup.
-
-To create local accounts with `adduser.py`, set `shared_secret` in the `[registration]`
-section of this instance's configuration before startup. Use a random secret unique to
-the instance. Public registration can stay closed.
-
-```sh
-bin=./bin/asaroton
-backend=sqlite             # use mysql for a MySQL instance
-"$bin" migration-versions --database "$backend"
-"$bin" --config asaroton.toml migrate
-"$bin" --config asaroton.toml show-key
-"$bin" --config asaroton.toml serve
-```
-
-In another terminal, `curl --fail http://127.0.0.1:8008/_matrix/client/versions`
-checks readiness. After `migrate`, compare the recorded versions in ascending order with
-the list printed above. Every row should report success. The history table also stores each
-migration's checksum. For the read-only queries, see the
-[upgrade guide](../docs/deployment.md#upgrading-an-existing-asaroton-database).
-
-To create the first account, run the following from the source checkout in another
-terminal. Pass the same configuration file used by `serve` so the helper uses this
-instance's client listener and registration secret. It prompts for the new user’s password.
-
-```sh
-python3 scripts/adduser.py alice --config "$HOME/asaroton-pilot/asaroton.toml"
-```
-
-### Container build
-
-From the source checkout, select the pilot Cargo features when building the release image.
-Use `sqlite-pilot`, `mysql-pilot` or both. The default build supports PostgreSQL.
-
-```sh
-docker build --build-arg ASAROTON_FEATURES=sqlite-pilot,mysql-pilot -t asaroton:storage-pilot .
-docker run --rm --network none asaroton:storage-pilot migration-versions --database sqlite
-```
-
-For a local SQLite instance, put `asaroton.toml` in a dedicated directory and mount it at
-`/data`. Set `database_url = "sqlite:///data/asaroton.sqlite"`, `data_dir = "/data"` and
-the client listener to `0.0.0.0:8008`. Give the container's non-root user read access to
-the configuration and write access to the data directory. Run this command from that directory.
-
-```sh
-docker run --rm --mount "type=bind,source=$PWD,target=/data" \
-  -p 127.0.0.1:8008:8008 asaroton:storage-pilot
-```
-
-For MySQL, mount the configuration and media directory in the same way. Join the database's
-Docker network with `--network`, use the database hostname in `database_url` and provision
-an application account for connections from that network. The Compose example provisions PostgreSQL.
-
-### Backup and restore
-
-Before an upgrade, stop the homeserver and leave MySQL running if used. Save the
-database, configuration and data directory together. Include any certificates or
-secret files the configuration references elsewhere. Choose a private backup
-directory outside the instance directory or container bind mount. In the examples,
-`source_dir` is the absolute path to the source checkout.
-
-```sh
-umask 077
-install -d -m 700 "$HOME/asaroton-backups"
-backup=$(mktemp -d "$HOME/asaroton-backups/backup-XXXXXXXX")
-```
-
-**Source installation.** From the instance directory, save the configuration and
-the entire data directory, including uploaded media and optional state.
-
-```sh
-cp -p asaroton.toml "$backup/"
-cp -a data "$backup/"
-```
-
-For SQLite, run the project's backup tool. It includes committed WAL data, checks
-the standalone database and refuses to replace an earlier snapshot.
-
-```sh
-python3 "$source_dir/scripts/sqlite-backup.py" db/asaroton.sqlite "$backup/database.sqlite"
-```
-
-**Container installation.** From the host directory mounted at `/data`, save
-everything in the mount, including `asaroton.toml`, `media/`, saved sync state
-and any `acme/` directory. Use a backup account that can traverse the mount and
-read its private files. With rootless Docker, some files are readable only by the
-host user ID mapped to the container user. For SQLite, snapshot the database separately.
-
-```sh
-tar --exclude='./asaroton.sqlite' --exclude='./asaroton.sqlite-wal' \
-  --exclude='./asaroton.sqlite-shm' --exclude='./asaroton.sqlite-journal' \
-  -cf "$backup/mount.tar" .
-python3 "$source_dir/scripts/sqlite-backup.py" asaroton.sqlite "$backup/database.sqlite"
-```
-
-For a MySQL container, archive the whole mount with `tar -cf "$backup/mount.tar" .`.
-For either MySQL installation, use the Oracle 8.4 client tools to dump the configured
-database. Substitute its host, port and database name in the local example below.
-Use a client on the database's Docker network if needed.
-
-```sh
-mysqldump --host=127.0.0.1 --port=3306 --user=asaroton --password --single-transaction \
-  --no-tablespaces --set-gtid-purged=OFF --hex-blob --triggers asarotonpilot > "$backup/database.sql"
-```
-
-Check every command's exit status before accepting the backup. For a source
-installation, restore the binary, saved configuration and `data/` to a fresh
-instance directory. For SQLite, create `db/` there and copy `database.sqlite` to
-`db/asaroton.sqlite`.
-
-For a container, restore the archive into a new empty host directory.
-
-```sh
-restore=$(mktemp -d "$HOME/asaroton-restored-XXXXXXXX")
-tar -xf "$backup/mount.tar" -C "$restore"
-```
-
-For SQLite, also run `cp -p "$backup/database.sqlite" "$restore/asaroton.sqlite"`.
-Mount the restored directory at `/data`. Give the container's mapped non-root user
-permission to read the configuration, write to the directory and update the
-restored SQLite database, media and other writable files.
-
-For MySQL, provision an empty database with the application's grants, such as
-`asarotonrestored`, then import it.
-
-```sh
-mysql --host=127.0.0.1 --port=3306 --user=asaroton --password asarotonrestored < "$backup/database.sql"
-```
-
-Keep the original server name and set the restored configuration's database URL to
-the restored file or database. Restore the external files referenced by the
-configuration. In isolation, run `migrate`, `show-key` and `serve` against
-the restored copy. Compare the original key ID and public key, fetch the last
-acknowledged message with an existing session, and download a known upload to verify
-its bytes.
-
-The `storage-sync` CI job builds the prior homeserver from the pull request's base
-commit or the commit before a push. Manual runs use the first parent. It exercises
-PostgreSQL and each pilot supported by that build. The test checks the restored
-migration history before opening the database and after each binary starts. A
-second file message written after the backup must be absent from both restores.
+commit. For storage changes, also run [the storage lints](#checks).
 
 ## Checks
 
@@ -226,10 +13,9 @@ rustup component add rustfmt clippy
 cargo install cargo-nextest --locked
 ```
 
-For storage changes, including shared test fixtures, also run both pilot lints.
-The default workspace check uses PostgreSQL. SQLite and MySQL each compile
-their own test targets and can report different warnings. With the CI toolchain
-and Clippy installed, run the following from the repository root.
+The default build has all [three databases](../docs/storage.md). For storage changes, including
+shared test fixtures, also check the builds with fewer of them, which can report different
+warnings. With the CI toolchain and Clippy installed, run the following from the repository root.
 
 ```sh
 RUSTUP_TOOLCHAIN=1.99.1 scripts/check-storage-lints.sh
@@ -255,8 +41,8 @@ connection before running the checks. The tests use the dependency versions in
 | Script | What it does |
 |---|---|
 | `scripts/check.sh` | Checks the dependency pins, formatting and Clippy, then runs the workspace tests with cargo-nextest against PostgreSQL |
-| `scripts/check-storage-lints.sh [sqlite\|mysql]` | Runs Clippy on all server and store targets for both pilots in turn, or for the selected pilot |
-| `scripts/complement.sh [go test args]` | Builds the image in `tests/complement/` and runs the [Complement](https://github.com/matrix-org/complement) conformance suite; needs Docker, Go and a checkout of Complement in `~/src/complement` (or `COMPLEMENT_DIR`). The image is tagged with the checkout's directory name; each run removes the `complement-asaroton` tags of checkouts the repository no longer has (`git worktree list`). Each test binary runs through `scripts/complement-test-exec.sh` with a `TMPDIR` of its own, so that packages run side by side do not overwrite each other's federation certificate. `COMPLEMENT_DATABASE=sqlite` or `mysql` tests a build with that pilot feature on SQLite or MySQL 8.4 instead of PostgreSQL; its image is tagged `CHECKOUT.sqlite` or `CHECKOUT.mysql` |
+| `scripts/check-storage-lints.sh [postgres\|sqlite\|mysql]` | Runs Clippy on the server and store built for PostgreSQL alone, with SQLite and with MySQL, or for the one that is named |
+| `scripts/complement.sh [go test args]` | Builds the image in `tests/complement/` and runs the [Complement](https://github.com/matrix-org/complement) conformance suite; needs Docker, Go and a checkout of Complement in `~/src/complement` (or `COMPLEMENT_DIR`). The image is tagged with the checkout's directory name; each run removes the `complement-asaroton` tags of checkouts the repository no longer has (`git worktree list`). Each test binary runs through `scripts/complement-test-exec.sh` with a `TMPDIR` of its own, so that packages run side by side do not overwrite each other's federation certificate. `COMPLEMENT_DATABASE=sqlite` or `mysql` tests it on SQLite or MySQL 8.4 instead of PostgreSQL; its image is tagged `CHECKOUT.sqlite` or `CHECKOUT.mysql` |
 | `scripts/fuzz.sh` | Runs the fuzz targets under `fuzz/` (nightly toolchain) |
 
 ## End-to-end tests
@@ -271,9 +57,7 @@ Install PyNaCl in your Python environment (for example, `python3 -m pip install 
 in an active virtual environment). From the repository root, `scripts/createroomtest.py`
 starts a temporary server and exercises room creation.
 
-They run on PostgreSQL unless `ASAROTON_LAB_BACKEND` is `sqlite` or `mysql`. That needs a
-binary with the feature for it: `cargo build --locked -p asaroton --features
-sqlite-pilot,mysql-pilot`. For MySQL each script starts a MySQL 8.4 server of its own in Docker.
+They run on PostgreSQL unless `ASAROTON_LAB_BACKEND` is `sqlite` or `mysql`. For MySQL each script starts a MySQL 8.4 server of its own in Docker.
 To share one between many scripts, start `scripts/mysql_lab.py shared` and set the two variables
 it prints; it keeps the server until you stop it. A check that needs PostgreSQL itself is left
 out and says so, and a script that is all about PostgreSQL exits with status 77.
@@ -298,12 +82,12 @@ rebind its TCP port. Programs outside the lab can still claim the TCP port indep
 | `scripts/backfillordertest.py` | One server in a room cannot end everyone's history: with a mock that has the most members and answers every /backfill with a fresh event of its own, a user on another Asaroton still pages back through all of the room's history |
 | `scripts/fedpresencetest.py` | Checks 30 successful syncs per device with conflicting presence settings. Counts each presence EDU sent to the second server, including updates batched together, and checks that both servers see the user online. |
 | `scripts/test-convert.py` | Fills every table of a PostgreSQL database and converts it to SQLite, MySQL and back. Compares all rows, derived tables and counters, and checks that changed or missing rows are noticed. Needs Docker and PostgreSQL |
-| `scripts/convertdbtest.py` | One homeserver moves from PostgreSQL to SQLite, MySQL and back with `asaroton convert-database`, while its clients keep their sessions and sync positions. Checks messages, search, keys, media and federation after each move, and what the command refuses. Needs a build with both backends and Docker |
-| `scripts/importsynapsetest.py` | A real Synapse in Docker is used by two people, then imported into PostgreSQL, SQLite and MySQL. After each import `compare-synapse.py` has to agree and the clients go on with the sessions they had. Needs a build with both backends |
+| `scripts/convertdbtest.py` | One homeserver moves from PostgreSQL to SQLite, MySQL and back with `asaroton convert-database`, while its clients keep their sessions and sync positions. Checks messages, search, keys, media and federation after each move, and what the command refuses. Needs Docker |
+| `scripts/importsynapsetest.py` | A real Synapse in Docker is used by two people, then imported into PostgreSQL, SQLite and MySQL. After each import `compare-synapse.py` has to agree and the clients go on with the sessions they had |
 | `python3 scripts/storagesynctest.py` | Two clients sync local and federated messages across two rooms. After an offline PostgreSQL dump is restored into a fresh database, both clients resume from their old cursors and verify every acknowledged event exactly once. Uses fedlab, `pg_dump`, `createdb` and `pg_restore`. |
-| `python3 scripts/storagesynctest.py --backend sqlite` | Runs the same HTTP workload with a SQLite primary and a PostgreSQL peer, stops the primary, takes a verified SQLite snapshot and resumes the original sessions on a fresh copy. Build with the `sqlite-pilot` feature. |
-| `python3 scripts/storagesynctest.py --backend mysql` | Runs the same two-client federation and sync checks with a MySQL primary and PostgreSQL peer. Docker starts a private Oracle MySQL 8.4 container. The primary restarts against a new database restored with the container’s native dump tools. Build with the `mysql-pilot` feature. |
-| `python3 scripts/storageupgradetest.py --backend sqlite --old-bin /path/to/old/asaroton --new-bin /path/to/new/asaroton` | The old server acknowledges a file message before shutdown. The new server upgrades in place. Both versions must then recover the original session, signing key, last message and exact file bytes from independent copies of one offline backup. Use `--backend mysql` for the private Docker fixture or `--backend postgres` with `DATABASE_URL` set to a disposable PostgreSQL cluster on which you can create databases. |
+| `python3 scripts/storagesynctest.py --backend sqlite` | Runs the same HTTP workload with a SQLite primary and a PostgreSQL peer, stops the primary, takes a verified SQLite snapshot and resumes the original sessions on a fresh copy. |
+| `python3 scripts/storagesynctest.py --backend mysql` | Runs the same two-client federation and sync checks with a MySQL primary and PostgreSQL peer. Docker starts a private Oracle MySQL 8.4 container. The primary restarts against a new database restored with the container’s native dump tools. |
+| `python3 scripts/storageupgradetest.py --backend sqlite --old-bin /path/to/old/asaroton --new-bin /path/to/new/asaroton` | The old server acknowledges a file message before shutdown. The new server upgrades in place. Both versions must then recover the original session, signing key, last message and exact file bytes from independent copies of one offline backup. Use `--backend mysql` for the private Docker fixture or `--backend postgres` with `DATABASE_URL` set to a disposable PostgreSQL cluster on which you can create databases. The `storage-sync` CI job runs it for every database, with the homeserver of the pull request's base commit or the commit before a push as the old one. |
 | `scripts/ssinvitetest.py [URL]` | Check long polls and room renames while invited, the invitee's join, the same history through pagination and sliding sync, and the other participant in a direct chat |
 | `scripts/syncaccesstest.py [URL]` | Sync shows a user only what they may read: knocks, bans, declined invites, history visibility |
 | `scripts/syncwaketest.py [URL]` | A waiting sync wakes for an invitation or a room created on another device |

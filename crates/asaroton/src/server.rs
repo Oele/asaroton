@@ -144,7 +144,7 @@ pub async fn connect_postgres_store(config: &Config) -> anyhow::Result<Arc<Postg
     Ok(Arc::new(store))
 }
 
-#[cfg(feature = "mysql-pilot")]
+#[cfg(feature = "mysql")]
 async fn connect_mysql(
     config: &Config,
     max_connections: u32,
@@ -157,13 +157,13 @@ async fn connect_mysql(
 }
 
 async fn connect_store(config: &Config) -> anyhow::Result<DynStore> {
-    #[cfg(feature = "mysql-pilot")]
+    #[cfg(feature = "mysql")]
     if config.database_url.starts_with("mysql:") {
         return Ok(Arc::new(
             connect_mysql(config, config.database_max_connections).await?,
         ));
     }
-    #[cfg(feature = "sqlite-pilot")]
+    #[cfg(feature = "sqlite")]
     if config.database_url.starts_with("sqlite:") {
         let store = asaroton_store::sqlite::SqliteStore::connect(&config.database_url)
             .await
@@ -477,14 +477,14 @@ fn federation_config(config: &Config) -> FederationConfig {
 }
 
 pub async fn migrate_only(config: Config) -> anyhow::Result<()> {
-    #[cfg(feature = "mysql-pilot")]
+    #[cfg(feature = "mysql")]
     if config.database_url.starts_with("mysql:") {
         let store = connect_mysql(&config, 1).await?;
         store.close().await;
         tracing::info!("MySQL migrations applied");
         return Ok(());
     }
-    #[cfg(feature = "sqlite-pilot")]
+    #[cfg(feature = "sqlite")]
     if config.database_url.starts_with("sqlite:") {
         let store = asaroton_store::sqlite::SqliteStore::connect(&config.database_url)
             .await
@@ -502,14 +502,14 @@ pub async fn registration_token(config: Config, valid_for_seconds: i64) -> anyho
     let lifetime_ms = valid_for_seconds
         .checked_mul(1000)
         .context("--valid-for-seconds is too large to express in milliseconds")?;
-    #[cfg(feature = "mysql-pilot")]
+    #[cfg(feature = "mysql")]
     if config.database_url.starts_with("mysql:") {
         let store = connect_mysql(&config, 1).await?;
         let result = issue_registration_token(&store, lifetime_ms).await;
         store.close().await;
         return result;
     }
-    #[cfg(feature = "sqlite-pilot")]
+    #[cfg(feature = "sqlite")]
     if config.database_url.starts_with("sqlite:") {
         let store = asaroton_store::sqlite::SqliteStore::connect(&config.database_url)
             .await
@@ -533,7 +533,7 @@ async fn issue_registration_token(store: &dyn UserStore, lifetime_ms: i64) -> an
 }
 
 pub async fn show_key(config: Config) -> anyhow::Result<()> {
-    #[cfg(feature = "mysql-pilot")]
+    #[cfg(feature = "mysql")]
     if config.database_url.starts_with("mysql:") {
         let store = connect_mysql(&config, 1).await?;
         let key = asaroton_service::signing::load_or_create_signing_key(&store).await?;
@@ -541,7 +541,7 @@ pub async fn show_key(config: Config) -> anyhow::Result<()> {
         print_signing_key(&key);
         return Ok(());
     }
-    #[cfg(feature = "sqlite-pilot")]
+    #[cfg(feature = "sqlite")]
     if config.database_url.starts_with("sqlite:") {
         let store = asaroton_store::sqlite::SqliteStore::connect(&config.database_url)
             .await
@@ -1124,7 +1124,7 @@ fn random_secret() -> String {
 mod tests {
     use super::*;
 
-    #[cfg(feature = "sqlite-pilot")]
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn media_startup_reuses_the_stored_sqlite_cutoff() -> anyhow::Result<()> {
         use asaroton_store::sqlite::SqliteStore;

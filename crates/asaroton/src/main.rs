@@ -4,7 +4,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 mod config;
-#[cfg(any(feature = "sqlite-pilot", feature = "mysql-pilot"))]
+#[cfg(any(feature = "sqlite", feature = "mysql"))]
 mod convert_database;
 mod import_synapse;
 mod livekit_config;
@@ -53,7 +53,7 @@ enum Command {
     /// Copy a Synapse homeserver's data into this (empty) database.
     ImportSynapse(import_synapse::ImportArgs),
     /// Copy another Asaroton database into this (empty) one, which may be of a different kind.
-    #[cfg(any(feature = "sqlite-pilot", feature = "mysql-pilot"))]
+    #[cfg(any(feature = "sqlite", feature = "mysql"))]
     ConvertDatabase(convert_database::ConvertArgs),
     /// Print a complete `livekit.yaml` for the SFU described by `[rtc.livekit]`.
     LivekitConfig,
@@ -62,9 +62,9 @@ enum Command {
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
 enum MigrationDatabase {
     Postgres,
-    #[cfg(feature = "sqlite-pilot")]
+    #[cfg(feature = "sqlite")]
     Sqlite,
-    #[cfg(feature = "mysql-pilot")]
+    #[cfg(feature = "mysql")]
     Mysql,
 }
 
@@ -73,9 +73,9 @@ fn main() -> std::process::ExitCode {
     if let Some(Command::MigrationVersions { database }) = cli.command {
         let migrations = match database {
             MigrationDatabase::Postgres => &asaroton_store::postgres::MIGRATOR,
-            #[cfg(feature = "sqlite-pilot")]
+            #[cfg(feature = "sqlite")]
             MigrationDatabase::Sqlite => &asaroton_store::sqlite::MIGRATOR,
-            #[cfg(feature = "mysql-pilot")]
+            #[cfg(feature = "mysql")]
             MigrationDatabase::Mysql => &asaroton_store::mysql::MIGRATOR,
         };
         let versions = migrations
@@ -124,7 +124,7 @@ fn main() -> std::process::ExitCode {
                     Command::ShowKey => server::show_key(config).await,
                     Command::SearchBackfill => server::search_backfill(config).await,
                     Command::ImportSynapse(args) => import_synapse::run(config, args).await,
-                    #[cfg(any(feature = "sqlite-pilot", feature = "mysql-pilot"))]
+                    #[cfg(any(feature = "sqlite", feature = "mysql"))]
                     Command::ConvertDatabase(args) => convert_database::run(config, args).await,
                     Command::MigrationVersions { .. } | Command::LivekitConfig => {
                         unreachable!("handled before the runtime starts")

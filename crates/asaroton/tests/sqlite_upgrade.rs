@@ -1,5 +1,5 @@
-//! Run the SQLite pilot's migration command on a real earlier schema, then recover the snapshot.
-#![cfg(feature = "sqlite-pilot")]
+//! Run the migration command for SQLite on a real earlier schema, then recover the snapshot.
+#![cfg(feature = "sqlite")]
 #![allow(clippy::unwrap_used)]
 
 use asaroton_store::{

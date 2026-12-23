@@ -81,7 +81,7 @@ class ImageCleanup(unittest.TestCase):
         self.assertIn("removing images of old checkouts failed", result.stderr)
         self.assertTrue(calls[-1].startswith("go test"))
 
-    def test_another_database_builds_the_pilot_image_under_its_own_tag(self):
+    def test_another_database_has_an_image_with_its_own_tag(self):
         for database in ("sqlite", "mysql"):
             with self.subTest(database=database):
                 (self.root / "tags").write_text("\n".join(
@@ -90,7 +90,7 @@ class ImageCleanup(unittest.TestCase):
                 result, calls = self.run_script(COMPLEMENT_DATABASE=database)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 build = next(c for c in calls if c.startswith("docker build"))
-                self.assertIn(f"--build-arg ASAROTON_FEATURES={database}-pilot --build-arg ASAROTON_DATABASE={database}", build)
+                self.assertIn(f"--build-arg ASAROTON_DATABASE={database}", build)
                 self.assertIn(f"-t complement-asaroton:{self.own}.{database} ", build)
                 # The images of a checkout that is still there stay; those of one that is gone go.
                 self.assertEqual(self.removed(calls), ["complement-asaroton:wt40.sqlite", "complement-asaroton:wt41.mysql"])

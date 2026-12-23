@@ -1,5 +1,5 @@
-//! Use the normal sync formatter on receipts read from the SQLite pilot.
-#![cfg(feature = "sqlite-pilot")]
+//! Use the normal sync formatter on receipts read from SQLite.
+#![cfg(feature = "sqlite")]
 #![allow(clippy::unwrap_used)]
 
 use asaroton_service::sync::receipts_content;

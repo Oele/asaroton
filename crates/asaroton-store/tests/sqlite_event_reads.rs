@@ -303,7 +303,7 @@ async fn sync_push_topological_and_timestamp_ranges_observe_their_own_visibility
         positions_written.push(lab.persist(e, e.event_id() == history.event_id()).await);
     }
     assert_eq!(positions_written, vec![-1, 1, 2, 3, 4, 5, 6]);
-    // The pilot writer accepts timeline PDUs. Seed the four exceptional result
+    // The writer accepts timeline PDUs. Seed the four exceptional result
     // statuses that a federation receiver can store in the production schema.
     let mut db = SqliteConnection::connect(&lab.url).await.unwrap();
     sqlx::query("UPDATE events SET rejected=stream_ordering=2, soft_failed=stream_ordering=3, outlier=stream_ordering IN (4,5)")

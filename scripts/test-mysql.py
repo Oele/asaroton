@@ -64,7 +64,7 @@ REGISTRATION_CLI = 'invitation_cli_and_password_session_survive_reopen'
 def build_binaries():
     messages = subprocess.check_output([
         'cargo', 'test', '--locked', '--no-run', '--message-format=json-render-diagnostics',
-        '-p', 'asaroton-store', '-p', 'asaroton', '--features', 'asaroton/mysql-pilot',
+        '-p', 'asaroton-store', '-p', 'asaroton',
         '--lib', '--test', 'mysql_registration_cli',
     ], cwd=ROOT, text=True)
     binaries = {}

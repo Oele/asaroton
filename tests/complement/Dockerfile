@@ -8,13 +8,11 @@
 #  - HEALTHCHECK until GET /_matrix/client/versions returns 200
 #  - registration shared secret "complement" for /_synapse/admin/v1/register (optional)
 
-# The storage the entrypoint configures: postgres, or sqlite or mysql with the build feature it
-# needs. scripts/complement.sh sets both arguments from COMPLEMENT_DATABASE.
+# The storage the entrypoint configures: postgres, sqlite or mysql. scripts/complement.sh sets it
+# from COMPLEMENT_DATABASE.
 ARG ASAROTON_DATABASE=postgres
 
 FROM rust:1-bookworm AS builder
-# Cargo features of the homeserver: "sqlite-pilot" or "mysql-pilot".
-ARG ASAROTON_FEATURES=""
 WORKDIR /src
 COPY . .
 # A copy taken right after linking can come out with zeroes where the binary's data should be
@@ -29,7 +27,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target,sharing=locked \
     find crates -type f -exec touch {} + \
-    && cargo build --locked --release -p asaroton ${ASAROTON_FEATURES:+--features "$ASAROTON_FEATURES"} \
+    && cargo build --locked --release -p asaroton \
     && sync target/release/asaroton \
     && cp target/release/asaroton /asaroton \
     && cmp target/release/asaroton /asaroton

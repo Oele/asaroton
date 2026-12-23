@@ -27,7 +27,7 @@ KEEP = "--keep" in sys.argv
 # work directory) or mysql (a database per server in a private MySQL 8.4 container, see
 # scripts/mysql_lab.py: the one that ASAROTON_LAB_MYSQL_CONTAINER and ASAROTON_LAB_MYSQL_SOCKET
 # name, or else one this process starts). SQLite and MySQL need a binary built with the
-# sqlite-pilot and mysql-pilot features.
+# sqlite and mysql features.
 BACKENDS = ("postgres", "sqlite", "mysql")
 BACKEND = os.environ.get("ASAROTON_LAB_BACKEND") or "postgres"
 if BACKEND not in BACKENDS:

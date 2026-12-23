@@ -2,8 +2,7 @@
 # Build the Complement image for Asaroton and run the conformance suite.
 # Usage: scripts/complement.sh [go test args...]   e.g. scripts/complement.sh -run TestVersionStructure
 # Tests listed in tests/complement/expected-failures.txt are skipped unless COMPLEMENT_ALL=1.
-# COMPLEMENT_DATABASE=sqlite or mysql tests the build with that pilot feature on that storage
-# (default: postgres).
+# COMPLEMENT_DATABASE=sqlite or mysql tests it on that storage (default: postgres).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 REPO=$PWD
@@ -35,7 +34,7 @@ DATABASE=${COMPLEMENT_DATABASE:-postgres}
 case $DATABASE in
 postgres) BUILD_ARGS=(); TAG_SUFFIX= ;;
 sqlite | mysql)
-    BUILD_ARGS=(--build-arg "ASAROTON_FEATURES=$DATABASE-pilot" --build-arg "ASAROTON_DATABASE=$DATABASE")
+    BUILD_ARGS=(--build-arg "ASAROTON_DATABASE=$DATABASE")
     TAG_SUFFIX=.$DATABASE
     ;;
 *) echo "COMPLEMENT_DATABASE must be postgres, sqlite or mysql" >&2; exit 2 ;;

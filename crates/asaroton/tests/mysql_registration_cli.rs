@@ -1,5 +1,5 @@
 //! Exercise the real invitation CLI, redemption and a persistent classic session on Oracle MySQL.
-#![cfg(feature = "mysql-pilot")]
+#![cfg(feature = "mysql")]
 #![allow(clippy::unwrap_used)]
 
 use std::{path::Path, process::Command};

@@ -1,5 +1,5 @@
-//! The pilot exposes its upgrade manifest before connecting to a homeserver database.
-#![cfg(feature = "mysql-pilot")]
+//! The command exposes its upgrade manifest before connecting to a homeserver database.
+#![cfg(feature = "mysql")]
 #![allow(clippy::unwrap_used)]
 
 use std::process::Command;

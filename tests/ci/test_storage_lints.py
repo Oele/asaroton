@@ -28,31 +28,32 @@ class StorageLints(unittest.TestCase):
             calls.touch()
             env = {"HOME": tmp, "PATH": f"{tmp}:{os.defpath}", "CALLS": str(calls)}
             if fail:
-                env["FAIL_FEATURE"] = f"asaroton/{fail}-pilot"
+                env["FAIL_FEATURE"] = f"asaroton/{fail}"
             result = subprocess.run([SCRIPT, *args], cwd=tmp, env=env, text=True, capture_output=True, timeout=10)
             self.assertEqual(result.returncode, status, result.stderr)
             self.assertEqual([json.loads(line) for line in calls.read_text().splitlines()], [
                 [str(ROOT), "clippy", "--locked", "-p", "asaroton-store", "-p", "asaroton",
-                 "--features", f"asaroton/{pilot}-pilot", "--all-targets", "--", "-D", "warnings"]
-                for pilot in expected
+                 "--no-default-features", *([] if backend == "postgres" else ["--features", f"asaroton/{backend}"]),
+                 "--all-targets", "--", "-D", "warnings"]
+                for backend in expected
             ])
 
-    def test_default_checks_each_pilot_separately(self):
-        self.check_run([], ["sqlite", "mysql"])
+    def test_default_checks_each_build_separately(self):
+        self.check_run([], ["postgres", "sqlite", "mysql"])
 
-    def test_single_pilot(self):
-        for pilot in ("sqlite", "mysql"):
-            with self.subTest(pilot=pilot):
-                self.check_run([pilot], [pilot])
+    def test_single_backend(self):
+        for backend in ("postgres", "sqlite", "mysql"):
+            with self.subTest(backend=backend):
+                self.check_run([backend], [backend])
 
     def test_invalid_selection_stops_before_cargo(self):
-        for args in ([""], ["SQLite"], ["postgres"], ["sqlite,mysql"], ["sqlite", "mysql"], ["mysql", ""]):
+        for args in ([""], ["SQLite"], ["Postgres"], ["sqlite,mysql"], ["sqlite", "mysql"], ["mysql", ""]):
             with self.subTest(args=args):
                 self.check_run(args, [], status=2)
 
     def test_first_failure_stops_the_run_and_preserves_its_status(self):
-        self.check_run([], ["sqlite"], fail="sqlite", status=23)
-        self.check_run([], ["sqlite", "mysql"], fail="mysql", status=23)
+        self.check_run([], ["postgres", "sqlite"], fail="sqlite", status=23)
+        self.check_run([], ["postgres", "sqlite", "mysql"], fail="mysql", status=23)
 
 
 if __name__ == "__main__":

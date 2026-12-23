@@ -1,4 +1,4 @@
-//! Oracle MySQL 8.4 / `InnoDB` pilot storage.
+//! Oracle MySQL 8.4 / `InnoDB` storage.
 
 use std::{
     sync::{
@@ -111,7 +111,7 @@ pub(crate) use search_index::search_document;
 /// How long a connection may take to be ready again after its query was dropped.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Connection pool for the MySQL pilot store.
+/// Connection pool for the MySQL store.
 #[derive(Clone, Debug)]
 pub struct MySqlStore {
     pub(super) pool: MySqlPool,

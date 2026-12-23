@@ -1,4 +1,4 @@
-//! Room metadata, aliases, memberships and client transaction IDs for the SQLite pilot.
+//! Room metadata, aliases, memberships and client transaction IDs on SQLite.
 use async_trait::async_trait;
 use std::collections::{BTreeSet, HashMap};
 

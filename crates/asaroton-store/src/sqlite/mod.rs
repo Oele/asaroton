@@ -95,7 +95,7 @@ const WRITE_QUEUE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Immutable SQLite schema revisions, also exposed for the CLI migration manifest.
 pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations-sqlite");
 
-/// SQLite operations for the storage pilot.
+/// The store on SQLite.
 #[derive(Clone, Debug)]
 pub struct SqliteStore {
     // Queue local writes in SQLx before competing for SQLite's file lock.

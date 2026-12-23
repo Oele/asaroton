@@ -1,4 +1,4 @@
-"""Verify that the SQLite pilot's upgrade snapshot is a standalone recovery point."""
+"""Verify that SQLite's upgrade snapshot is a standalone recovery point."""
 
 import sqlite3
 import subprocess

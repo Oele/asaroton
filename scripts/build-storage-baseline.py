@@ -32,9 +32,12 @@ def build(revision, destination):
 
         with (source / "crates/asaroton/Cargo.toml").open("rb") as stream:
             features = tomllib.load(stream).get("features", {})
-        pilots = [engine for engine in ("sqlite", "mysql") if f"{engine}-pilot" in features]
-        enabled = ["--features", ",".join(f"{engine}-pilot" for engine in pilots)] if pilots else []
-        print(f"Building {commit} for {', '.join(['postgres', *pilots])}", flush=True)
+        # Before they were part of every build, SQLite and MySQL had features named sqlite-pilot
+        # and mysql-pilot.
+        names = {engine: name for engine in ("sqlite", "mysql")
+                 for name in (engine, f"{engine}-pilot") if name in features}
+        enabled = ["--features", ",".join(names.values())] if names else []
+        print(f"Building {commit} for {', '.join(['postgres', *names])}", flush=True)
         environment = os.environ.copy()
         environment.pop("CARGO_BUILD_BUILD_DIR", None)
         target = work / "target"
@@ -45,7 +48,7 @@ def build(revision, destination):
         result.mkdir(mode=0o700)
         shutil.copy2(target / "debug/asaroton", result / "asaroton")
         with (result / "schemas").open("x") as schemas:
-            for engine in ("postgres", *pilots):
+            for engine in ("postgres", *names):
                 name = "migrations" if engine == "postgres" else f"migrations-{engine}"
                 directory = source / "crates/asaroton-store" / name
                 versions = sorted(int(path.name.split("_", 1)[0]) for path in directory.glob("*.sql"))

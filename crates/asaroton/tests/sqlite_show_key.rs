@@ -1,5 +1,5 @@
-//! The CLI's signing identity survives reopening the pilot database.
-#![cfg(feature = "sqlite-pilot")]
+//! The CLI's signing identity survives reopening the SQLite database.
+#![cfg(feature = "sqlite")]
 #![allow(clippy::unwrap_used)]
 
 use asaroton_core::SigningKey;

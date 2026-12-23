@@ -29,7 +29,7 @@ the original. Check that an existing session works and a known upload downloads 
 
 Before deploying, compare the database's recorded versions with the candidate binary's
 forward migrations for the same backend. The command reads no configuration and opens no
-database connection. SQLite and MySQL require builds with the corresponding pilot feature.
+database connection.
 
 | Database | Candidate command | Directory under `crates/asaroton-store/` | Query on the installed database |
 | --- | --- | --- | --- |
@@ -48,8 +48,7 @@ binary's list.
 `asaroton convert-database` copies a homeserver's database to an empty one of another kind,
 in any direction between PostgreSQL, SQLite and MySQL. Accounts, sessions, keys, rooms and
 settings all go along, and clients continue with the sync position they had. Uploaded files
-stay where they are, in `data_dir/media`. The command needs a build with support for both
-databases.
+stay where they are, in `data_dir/media`.
 
 1. Stop Asaroton and [back up](#backup-and-restore). Install the version you want to keep
    using and run `asaroton --config asaroton.toml migrate`, so that the old database has the

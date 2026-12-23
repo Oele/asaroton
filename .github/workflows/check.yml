@@ -65,10 +65,11 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Check SQLite storage and the migration CLI
+      - name: Check builds for PostgreSQL alone and with SQLite
         run: |
+          scripts/check-storage-lints.sh postgres
           scripts/check-storage-lints.sh sqlite
-          cargo test --locked -p asaroton-store -p asaroton --features asaroton/sqlite-pilot --test 'sqlite_*'
+          cargo test --locked -p asaroton-store -p asaroton --no-default-features --features asaroton/sqlite --test 'sqlite_*'
 
   mysql:
     runs-on: ubuntu-latest
@@ -106,8 +107,8 @@ jobs:
         env:
           PREVIOUS_REVISION: ${{ github.event.pull_request.base.sha || github.event.before || 'HEAD^1' }}
         run: /usr/bin/python3 -I scripts/build-storage-baseline.py "$PREVIOUS_REVISION" "$RUNNER_TEMP/storage-previous"
-      - name: Build the homeserver with both storage pilots
-        run: cargo build --locked -p asaroton --features sqlite-pilot,mysql-pilot
+      - name: Build the homeserver
+        run: cargo build --locked -p asaroton
       - name: Verify federated room administration and native database recovery
         run: |
           export PATH="$(pg_config --bindir):$PATH"

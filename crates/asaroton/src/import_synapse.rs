@@ -82,9 +82,9 @@ pub async fn run(config: Config, args: ImportArgs) -> anyhow::Result<()> {
         );
         return import(&config, &args).await;
     }
-    #[cfg(not(any(feature = "sqlite-pilot", feature = "mysql-pilot")))]
+    #[cfg(not(any(feature = "sqlite", feature = "mysql")))]
     anyhow::bail!("this build of Asaroton supports PostgreSQL only");
-    #[cfg(any(feature = "sqlite-pilot", feature = "mysql-pilot"))]
+    #[cfg(any(feature = "sqlite", feature = "mysql"))]
     {
         anyhow::ensure!(
             !args.only_server_keys && !args.force,
