@@ -19,7 +19,8 @@ import mysql_lab
 
 class Selection(unittest.TestCase):
     def load(self, backend):
-        code = f"import os, sys; sys.path.insert(0, {str(SCRIPTS)!r}); import fedlab; print(fedlab.BACKEND, fedlab.SQL_TRUE)"
+        code = (f"import sys; from unittest.mock import Mock; sys.modules['nacl.signing'] = Mock(); "
+                f"sys.path.insert(0, {str(SCRIPTS)!r}); import fedlab; print(fedlab.BACKEND, fedlab.SQL_TRUE)")
         env = {**os.environ, "ASAROTON_LAB_BACKEND": backend}
         return subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
 
