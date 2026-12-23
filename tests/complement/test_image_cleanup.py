@@ -48,7 +48,7 @@ class ImageCleanup(unittest.TestCase):
         self.calls.unlink(missing_ok=True)
         result = subprocess.run(["bash", self.script, "-run", "^TestJoin$"], env={**self.env, **env},
                                 text=True, capture_output=True, timeout=10)
-        calls = self.calls.read_text().splitlines()
+        calls = self.calls.read_text().splitlines() if self.calls.exists() else []
         return result, calls
 
     def removed(self, calls):
@@ -80,6 +80,29 @@ class ImageCleanup(unittest.TestCase):
         self.assertEqual(self.removed(calls), [])
         self.assertIn("removing images of old checkouts failed", result.stderr)
         self.assertTrue(calls[-1].startswith("go test"))
+
+    def test_sqlite_builds_the_pilot_image_under_its_own_tag(self):
+        (self.root / "tags").write_text("\n".join(
+            [self.own, self.own + ".sqlite", "my-fix.sqlite", "wt40.sqlite", "asaroton"]) + "\n")
+        result, calls = self.run_script(COMPLEMENT_DATABASE="sqlite")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        build = next(c for c in calls if c.startswith("docker build"))
+        self.assertIn("--build-arg ASAROTON_FEATURES=sqlite-pilot --build-arg ASAROTON_DATABASE=sqlite", build)
+        self.assertIn(f"-t complement-asaroton:{self.own}.sqlite ", build)
+        # The SQLite image of a checkout that is still there stays; that of one that is gone goes.
+        self.assertEqual(self.removed(calls), ["complement-asaroton:wt40.sqlite"])
+
+    def test_postgres_builds_without_build_arguments(self):
+        result, calls = self.run_script()
+        build = next(c for c in calls if c.startswith("docker build"))
+        self.assertNotIn("--build-arg", build)
+        self.assertIn(f"-t complement-asaroton:{self.own} ", build)
+
+    def test_an_unknown_database_stops_before_building(self):
+        result, calls = self.run_script(COMPLEMENT_DATABASE="mariadb")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("COMPLEMENT_DATABASE must be postgres or sqlite", result.stderr)
+        self.assertFalse([c for c in calls if c.startswith("docker build")])
 
     def test_another_image_name_leaves_complement_asaroton_alone(self):
         result, calls = self.run_script(IMAGE="example/other:tag")

@@ -9,6 +9,9 @@
 #  - registration shared secret "complement" for /_synapse/admin/v1/register (optional)
 
 FROM rust:1-bookworm AS builder
+# Cargo features of the homeserver: "sqlite-pilot" for a SQLite image (scripts/complement.sh
+# sets it with COMPLEMENT_DATABASE=sqlite).
+ARG ASAROTON_FEATURES=""
 WORKDIR /src
 COPY . .
 # A copy taken right after linking can come out with zeroes where the binary's data should be
@@ -23,7 +26,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target,sharing=locked \
     find crates -type f -exec touch {} + \
-    && cargo build --locked --release -p asaroton \
+    && cargo build --locked --release -p asaroton ${ASAROTON_FEATURES:+--features "$ASAROTON_FEATURES"} \
     && sync target/release/asaroton \
     && cp target/release/asaroton /asaroton \
     && cmp target/release/asaroton /asaroton
@@ -38,6 +41,9 @@ COPY --from=builder /asaroton /usr/local/bin/asaroton
 COPY tests/complement/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 ENV SERVER_NAME=localhost
+# The storage the entrypoint configures: postgres, or sqlite (needs the sqlite-pilot build).
+ARG ASAROTON_DATABASE=postgres
+ENV ASAROTON_DATABASE=$ASAROTON_DATABASE
 EXPOSE 8008 8448
 HEALTHCHECK --interval=1s --timeout=1s --start-period=1s --retries=60 \
   CMD curl -fsS http://localhost:8008/_matrix/client/versions || exit 1

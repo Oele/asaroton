@@ -2,6 +2,7 @@
 # Build the Complement image for Asaroton and run the conformance suite.
 # Usage: scripts/complement.sh [go test args...]   e.g. scripts/complement.sh -run TestVersionStructure
 # Tests listed in tests/complement/expected-failures.txt are skipped unless COMPLEMENT_ALL=1.
+# COMPLEMENT_DATABASE=sqlite tests the sqlite-pilot build on SQLite (default: postgres).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 REPO=$PWD
@@ -27,7 +28,13 @@ checkout_tag() {
     printf %s "${1##*/}" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9_.-' '-' | cut -c1-100
 }
 CHECKOUT_TAG=$(checkout_tag "$REPO")
-IMAGE=${IMAGE:-complement-asaroton:${CHECKOUT_TAG:-latest}}
+# The SQLite image of a checkout is tagged CHECKOUT.sqlite, beside the PostgreSQL one.
+case ${COMPLEMENT_DATABASE:-postgres} in
+postgres) BUILD_ARGS=(); TAG_SUFFIX= ;;
+sqlite) BUILD_ARGS=(--build-arg ASAROTON_FEATURES=sqlite-pilot --build-arg ASAROTON_DATABASE=sqlite); TAG_SUFFIX=.sqlite ;;
+*) echo "COMPLEMENT_DATABASE must be postgres or sqlite" >&2; exit 2 ;;
+esac
+IMAGE=${IMAGE:-complement-asaroton:${CHECKOUT_TAG:-latest}$TAG_SUFFIX}
 # Docker and Complement's Docker client find a rootless daemon through DOCKER_HOST, which a
 # login shell sets but cron does not: without it both go to /var/run/docker.sock and are
 # refused, and every test fails at setup. Use this user's rootless socket when there is one.
@@ -53,7 +60,7 @@ docker ps -a --format '{{.ID}} {{.Names}}' | awk '$2 ~ /^complement_/ { print $1
 docker network ls --format '{{.ID}} {{.Name}}' | awk '$2 ~ /^complement_/ { print $1 }' \
   | xargs -r docker network rm >/dev/null 2>&1 || true
 
-DOCKER_BUILDKIT=1 docker build -q -t "$IMAGE" -f tests/complement/Dockerfile . >/dev/null
+DOCKER_BUILDKIT=1 docker build -q "${BUILD_ARGS[@]}" -t "$IMAGE" -f tests/complement/Dockerfile . >/dev/null
 echo "built $IMAGE"
 # The images of checkouts that are gone: nothing removed their tags, so after a few weeks of
 # worktrees 136 of them held about 60 GB on the disk that also holds the live database, and the
@@ -65,8 +72,9 @@ if [[ $IMAGE == complement-asaroton:* ]] && checkouts=$(git -C "$REPO" worktree 
     && [[ -n $checkouts ]]; then
     keep=$(sed -n 's/^worktree //p' <<<"$checkouts" | while IFS= read -r path; do checkout_tag "$path"; echo; done)
     docker images complement-asaroton --format '{{.Tag}}' | while IFS= read -r tag; do
-        [[ $tag == "${IMAGE#*:}" ]] && continue
-        grep -qxF -- "$tag" <<<"$keep" && continue
+        # This run's image, and this checkout's image for the other database.
+        [[ $tag == "${IMAGE#*:}" || ${tag%.sqlite} == "$CHECKOUT_TAG" ]] && continue
+        grep -qxF -- "${tag%.sqlite}" <<<"$keep" && continue
         docker rmi "complement-asaroton:$tag" >/dev/null 2>&1 || echo "complement.sh: could not remove complement-asaroton:$tag" >&2
     done || echo "complement.sh: removing images of old checkouts failed" >&2
 fi
