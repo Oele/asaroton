@@ -318,6 +318,8 @@ async fn schedule_state(store: &dyn DelayedEventStore) -> Result<()> {
     assert_eq!(ids(&store.due_delayed_events(110).await?), ["timeline"]);
     assert!(store.restart_delayed_event("timeline", 150).await?);
     assert!(store.restart_delayed_event("timeline", 150).await?);
+    // Restarted: no longer due, so the worker's claim leaves it alone.
+    assert!(!store.finalise_due_delayed_event("timeline", 150).await?);
     assert_eq!(store.next_delayed_event_due().await?, Some(120));
     assert_eq!(store.count_delayed_state_events().await?, 5);
     let room = room_id!("!delayed:test");

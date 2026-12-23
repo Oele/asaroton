@@ -138,6 +138,21 @@ impl DelayedEventStore for PostgresStore {
         Ok(n > 0)
     }
 
+    async fn finalise_due_delayed_event(&self, delay_id: &str, now: i64) -> Result<bool> {
+        // Under READ COMMITTED an UPDATE that waited for another transaction's row lock checks
+        // its WHERE again on the row that transaction committed: a restart wins.
+        let n = sqlx::query(
+            "UPDATE delayed_events SET finalised_ts = $2
+             WHERE delay_id = $1 AND finalised_ts IS NULL AND running_since + delay_ms <= $2",
+        )
+        .bind(delay_id)
+        .bind(now)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(n > 0)
+    }
+
     async fn unfinalise_delayed_event(&self, delay_id: &str) -> Result<()> {
         sqlx::query(
             "UPDATE delayed_events SET finalised_ts = NULL, finalised_event_id = NULL, finalised_error = NULL

@@ -217,6 +217,22 @@ impl DelayedEventStore for MySqlStore {
         Ok(result.rows_affected() != 0)
     }
 
+    async fn finalise_due_delayed_event(&self, delay_id: &str, now: Ts) -> Result<bool> {
+        // An UPDATE reads the newest committed row (waiting for a restart's lock), and `due_ts`
+        // is NULL once the event is finalised.
+        let result = sqlx::query(
+            "UPDATE delayed_events SET finalised_ts=?
+             WHERE delay_hash=UNHEX(SHA2(?,256)) AND delay_id=? AND due_ts<=?",
+        )
+        .bind(now)
+        .bind(delay_id.as_bytes())
+        .bind(delay_id.as_bytes())
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() != 0)
+    }
+
     async fn unfinalise_delayed_event(&self, delay_id: &str) -> Result<()> {
         sqlx::query(
             "UPDATE delayed_events SET finalised_ts=NULL,finalised_event_id=NULL,finalised_error=NULL

@@ -921,6 +921,11 @@ pub trait DelayedEventStore: Send + Sync {
     /// Marks a pending event as sent or cancelled at `now`; `false` if it was not pending (so
     /// of two callers only one goes on to send it). The outcome is recorded separately.
     async fn finalise_delayed_event(&self, delay_id: &str, now: i64) -> Result<bool>;
+    /// Like [`Self::finalise_delayed_event`], but only while the event's timeout has passed at
+    /// `now`. The worker claims due events with this: a restart written after it read them,
+    /// or one still being committed (it holds the row, and the claim waits for it), keeps the
+    /// event scheduled instead of losing to a slow write.
+    async fn finalise_due_delayed_event(&self, delay_id: &str, now: i64) -> Result<bool>;
     /// Makes an event pending again after an explicit send failed (the spec keeps it scheduled).
     async fn unfinalise_delayed_event(&self, delay_id: &str) -> Result<()>;
     /// Records how a finalised event ended: the event it became (also kept in

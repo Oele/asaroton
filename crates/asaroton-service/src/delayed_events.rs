@@ -2,7 +2,11 @@
 //! cancelled, restarted or sent early. Element Call uses them to expire call membership state
 //! when a client drops off.
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use asaroton_store::{DelayedEvent, now_ts};
 use ruma::{DeviceId, OwnedEventId, RoomId, UserId};
@@ -21,6 +25,9 @@ const KEEP_FINALISED_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const KEEP_FINALISED_PER_USER: i64 = 1000;
 /// How often the worker prunes them.
 const PRUNE_EVERY: Duration = Duration::from_hours(1);
+/// How soon the worker looks again at a due event it left to a restart still being handled,
+/// if that restart has not woken it before.
+const RESTART_RECHECK: Duration = Duration::from_millis(250);
 
 /// Which API a request came through: the merged spec's stable endpoints (v1.20) answer some
 /// cases differently from the proposal's unstable ones, which keep their old behaviour.
@@ -44,6 +51,17 @@ pub struct DelayedEvents {
     /// sent (so that it is sent once) and gets its outcome after; in between it has neither
     /// an event nor an error, like a cancelled one, and is shown as still scheduled.
     sending: parking_lot::Mutex<HashSet<String>>,
+    /// The delayed events a restart is being handled for, and by how many requests. The worker
+    /// leaves these to the restart: one that arrived before the timeout keeps the event, even
+    /// when the server takes longer than the time that was left to write it (a busy disk).
+    restarting: parking_lot::Mutex<HashMap<String, usize>>,
+}
+
+impl DelayedEvents {
+    /// Whether a restart of this delayed event is being handled right now.
+    fn restart_in_flight(&self, delay_id: &str) -> bool {
+        self.restarting.lock().contains_key(delay_id)
+    }
 }
 
 /// A delayed event in [`DelayedEvents::sending`] for as long as this lives.
@@ -59,6 +77,36 @@ impl<'a> Sending<'a> {
 impl Drop for Sending<'_> {
     fn drop(&mut self) {
         self.0.sending.lock().remove(&self.1);
+    }
+}
+
+/// A restart in [`DelayedEvents::restarting`] for as long as this lives; wakes the worker when
+/// it ends, whatever the outcome.
+struct Restarting<'a>(&'a DelayedEvents, String);
+
+impl<'a> Restarting<'a> {
+    fn start(delayed: &'a DelayedEvents, delay_id: &str) -> Self {
+        *delayed
+            .restarting
+            .lock()
+            .entry(delay_id.to_owned())
+            .or_default() += 1;
+        Self(delayed, delay_id.to_owned())
+    }
+}
+
+impl Drop for Restarting<'_> {
+    fn drop(&mut self) {
+        {
+            let mut restarting = self.0.restarting.lock();
+            if let Some(n) = restarting.get_mut(&self.1) {
+                *n -= 1;
+                if *n == 0 {
+                    restarting.remove(&self.1);
+                }
+            }
+        }
+        self.0.wake.notify_one();
     }
 }
 
@@ -257,6 +305,9 @@ impl Services {
         action: UpdateAction,
         api: DelayedApi,
     ) -> Result<()> {
+        // From here on the worker leaves the event to this restart (see `restarting`).
+        let _restarting =
+            (action == UpdateAction::Restart).then(|| Restarting::start(&self.delayed, delay_id));
         // A second round only when another request or the worker finalised the event between
         // reading it and acting on it.
         for _ in 0..2 {
@@ -333,9 +384,10 @@ impl Services {
     async fn send_due(&self, ev: DelayedEvent) -> Result<()> {
         let delay_id = ev.delay_id.clone();
         let _sending = Sending::start(&self.delayed, &delay_id);
+        // Claimed only if still due: a restart may have been written since the worker read it.
         if !self
             .store
-            .finalise_delayed_event(&delay_id, now_ts())
+            .finalise_due_delayed_event(&delay_id, now_ts())
             .await?
         {
             return Ok(());
@@ -432,9 +484,14 @@ pub fn start_worker(services: Arc<Services>) {
     tokio::spawn(async move {
         let mut last_prune: Option<tokio::time::Instant> = None;
         loop {
+            let mut left_to_restart = false;
             match services.store.due_delayed_events(now_ts()).await {
                 Ok(due) => {
                     for ev in due {
+                        if services.delayed.restart_in_flight(&ev.delay_id) {
+                            left_to_restart = true;
+                            continue;
+                        }
                         let delay_id = ev.delay_id.clone();
                         if let Err(e) = services.send_due(ev).await {
                             tracing::warn!(delay_id, error = %e, "sending a due delayed event failed");
@@ -459,9 +516,14 @@ pub fn start_worker(services: Arc<Services>) {
                 }
             }
             let next = services.store.next_delayed_event_due().await.ok().flatten();
-            let wait = next.map_or(Duration::from_secs(60), |due| {
+            let mut wait = next.map_or(Duration::from_secs(60), |due| {
                 Duration::from_millis(u64::try_from(due - now_ts()).unwrap_or(0))
             });
+            if left_to_restart {
+                // Still due in the store until the restart is written; it wakes the worker
+                // when it is done, so don't spin on it meanwhile.
+                wait = wait.max(RESTART_RECHECK);
+            }
             tokio::select! {
                 () = tokio::time::sleep(wait.min(Duration::from_secs(60))) => {}
                 () = services.delayed.wake.notified() => {}
@@ -550,5 +612,21 @@ mod tests {
             Some("@alice:example.org"),
             json!({"membership": "join"})
         )));
+    }
+
+    #[test]
+    fn a_restart_being_handled_holds_its_event_until_the_last_request_is_done() {
+        use futures::FutureExt as _;
+        let delayed = super::DelayedEvents::default();
+        let first = super::Restarting::start(&delayed, "leave");
+        let second = super::Restarting::start(&delayed, "leave");
+        assert!(delayed.restart_in_flight("leave"));
+        assert!(!delayed.restart_in_flight("other"));
+        drop(first);
+        assert!(delayed.restart_in_flight("leave"));
+        drop(second);
+        assert!(!delayed.restart_in_flight("leave"));
+        // The worker is woken to look at the event again.
+        assert!(delayed.wake.notified().now_or_never().is_some());
     }
 }

@@ -143,6 +143,19 @@ impl DelayedEventStore for SqliteStore {
         Ok(claimed.rows_affected() != 0)
     }
 
+    async fn finalise_due_delayed_event(&self, delay_id: &str, now: Ts) -> Result<bool> {
+        let claimed = sqlx::query(
+            "UPDATE delayed_events SET finalised_ts = ?
+             WHERE delay_id = ? AND finalised_ts IS NULL AND running_since + delay_ms <= ?",
+        )
+        .bind(now)
+        .bind(delay_id)
+        .bind(now)
+        .execute(&self.writer)
+        .await?;
+        Ok(claimed.rows_affected() != 0)
+    }
+
     async fn unfinalise_delayed_event(&self, delay_id: &str) -> Result<()> {
         sqlx::query(
             "UPDATE delayed_events SET finalised_ts = NULL, finalised_event_id = NULL, finalised_error = NULL WHERE delay_id = ?",

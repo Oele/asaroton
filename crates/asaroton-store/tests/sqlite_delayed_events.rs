@@ -281,3 +281,29 @@ async fn scheduling_restart_and_state_replacement_respect_due_time_and_state_tup
     assert_eq!(due[2].running_since, 150);
     Ok(())
 }
+
+#[tokio::test]
+async fn the_worker_claims_an_event_only_while_it_is_still_due() -> asaroton_store::Result<()> {
+    let (_dir, _url, store) = database().await;
+    store.add_delayed_event(&pending("leave")).await?; // due at 120
+    assert!(!store.finalise_due_delayed_event("leave", 119).await?);
+    assert!(store.restart_delayed_event("leave", 115).await?); // due at 135
+    assert!(!store.finalise_due_delayed_event("leave", 120).await?);
+    assert_eq!(
+        store
+            .get_delayed_event_any("leave")
+            .await?
+            .unwrap()
+            .finalised,
+        None
+    );
+    assert!(store.finalise_due_delayed_event("leave", 135).await?);
+    assert!(!store.finalise_due_delayed_event("leave", 200).await?);
+    let finalised = store
+        .get_delayed_event_any("leave")
+        .await?
+        .unwrap()
+        .finalised;
+    assert_eq!(finalised.map(|f| f.ts), Some(135));
+    Ok(())
+}

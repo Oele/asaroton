@@ -5801,3 +5801,76 @@ async fn rtc_leave_replacement_preserves_the_delegation_when_the_delay_is_missin
     assert!(store.add_delegated_leave(&replacement).await.unwrap());
     assert_eq!(store.delegated_leaves().await.unwrap(), [replacement]);
 }
+
+/// A call's delayed leave, restarted by its client just before the timeout while the disk is
+/// slow: the restart's UPDATE holds the row while its commit waits. The worker, which read the
+/// event as due before that commit, must not send it (a 1:1 call ended this way on 2026-12-23).
+#[sqlx::test(migrations = "./migrations")]
+async fn a_restart_still_being_committed_keeps_the_leave_from_the_worker(pool: PgPool) {
+    use asaroton_core::ruma::room_id;
+    use asaroton_store::{DelayedEvent, DelayedEventStore};
+
+    let store = PostgresStore::from_pool(pool.clone());
+    let leave = DelayedEvent {
+        delay_id: "leave".into(),
+        user_id: user_id!("@alice:example.org").to_owned(),
+        device_id: None,
+        room_id: room_id!("!call:example.org").to_owned(),
+        event_type: "org.matrix.msc3401.call.member".into(),
+        state_key: Some("_@alice:example.org_DEVICE_m.call".into()),
+        content: json!({}),
+        delay_ms: 8_000,
+        running_since: 18_745,
+        txn_id: None,
+        finalised: None,
+        sticky: None,
+    };
+    store.add_delayed_event(&leave).await.unwrap();
+
+    // The restart (as restart_delayed_event writes it), not yet committed.
+    let mut restart = pool.begin().await.unwrap();
+    sqlx::query(
+        "UPDATE delayed_events SET running_since = $2 WHERE delay_id = $1 AND finalised_ts IS NULL",
+    )
+    .bind("leave")
+    .bind(23_700_i64)
+    .execute(&mut *restart)
+    .await
+    .unwrap();
+    // The worker still reads the old timeout and claims the event.
+    let due = store.due_delayed_events(26_745).await.unwrap();
+    assert_eq!(due.len(), 1);
+    let claim = tokio::spawn({
+        let store = store.clone();
+        async move { store.finalise_due_delayed_event("leave", 26_760).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !claim.is_finished(),
+        "the claim waits for the restart's row"
+    );
+    restart.commit().await.unwrap();
+
+    assert!(!claim.await.unwrap().unwrap(), "the restart wins");
+    let ev = store.get_delayed_event_any("leave").await.unwrap().unwrap();
+    assert_eq!((ev.running_since, ev.finalised), (23_700, None));
+    // Due again at the restarted timeout; claimed once.
+    assert!(
+        !store
+            .finalise_due_delayed_event("leave", 31_699)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .finalise_due_delayed_event("leave", 31_700)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .finalise_due_delayed_event("leave", 40_000)
+            .await
+            .unwrap()
+    );
+}
