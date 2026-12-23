@@ -174,6 +174,8 @@ client traffic, federation and outbound push traffic isolated during the rehears
 2. **Prepare a fresh destination.** Set `server_name` in `asaroton.toml` to Synapse's
    original Matrix server name. Set `database_url` to a separate, empty PostgreSQL
    database owned by the Asaroton role and `data_dir` to a fresh writable directory.
+   To keep the homeserver on SQLite or MySQL, set `database_url` to that database instead and
+   create an empty PostgreSQL database besides, for use during the import only.
    Leave the Asaroton service stopped. Give the import process read access to the
    source tables, signing key and local media. If an import stops partway through,
    retry with a fresh destination database and data directory.
@@ -190,6 +192,11 @@ client traffic, federation and outbound push traffic isolated during the rehears
    scripts/compare-synapse.py "$SYNAPSE_URL" "$ASAROTON_URL"
    asaroton --config asaroton.toml show-key
    ```
+
+   For a homeserver on SQLite or MySQL, add `--staging "$ASAROTON_URL"` with the URL of the
+   extra PostgreSQL database. The import goes there first and is then
+   [converted](#moving-to-another-database). Run the comparison script on that database, and
+   remove it when you are done.
 
    Look for `import finished` and review any skipped events and missing media files in
    the import output. The comparison checks deactivation, administrator privileges and

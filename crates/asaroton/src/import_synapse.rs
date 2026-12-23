@@ -57,6 +57,10 @@ pub struct ImportArgs {
     /// database that is in use: a key this server already holds is left as it is.
     #[arg(long)]
     pub only_server_keys: bool,
+    /// An empty PostgreSQL database for an import into SQLite or MySQL: everything goes there
+    /// first and is then converted, as `convert-database` does. It can be removed afterwards.
+    #[arg(long)]
+    pub staging: Option<String>,
 }
 
 struct Importer {
@@ -71,7 +75,42 @@ struct Importer {
 }
 
 pub async fn run(config: Config, args: ImportArgs) -> anyhow::Result<()> {
-    let store = crate::server::connect_postgres_store(&config).await?;
+    if config.database_url.starts_with("postgres") {
+        anyhow::ensure!(
+            args.staging.is_none(),
+            "--staging is for an import into SQLite or MySQL"
+        );
+        return import(&config, &args).await;
+    }
+    #[cfg(not(any(feature = "sqlite-pilot", feature = "mysql-pilot")))]
+    anyhow::bail!("this build of Asaroton supports PostgreSQL only");
+    #[cfg(any(feature = "sqlite-pilot", feature = "mysql-pilot"))]
+    {
+        anyhow::ensure!(
+            !args.only_server_keys && !args.force,
+            "--only-server-keys and --force are for a PostgreSQL database"
+        );
+        let staging = args.staging.clone().context(
+            "an import into SQLite or MySQL goes by way of PostgreSQL: give the URL of an empty \
+             PostgreSQL database with --staging",
+        )?;
+        // Not after an import of hours.
+        asaroton_store::convert::check_target(&config.database_url)
+            .await
+            .context("the database to import into")?;
+        let on_the_way = Config {
+            database_url: staging.clone(),
+            ..config.clone()
+        };
+        import(&on_the_way, &args).await?;
+        crate::convert_database::convert_into(&staging, &config.database_url).await?;
+        println!("the staging database is no longer needed");
+        Ok(())
+    }
+}
+
+async fn import(config: &Config, args: &ImportArgs) -> anyhow::Result<()> {
+    let store = crate::server::connect_postgres_store(config).await?;
     let dst = store.pool().clone();
     let src = PgPoolOptions::new()
         .max_connections(4)
@@ -122,6 +161,8 @@ pub async fn run(config: Config, args: ImportArgs) -> anyhow::Result<()> {
     }
     imp.sequences().await?;
     println!("import finished");
+    imp.src.close().await;
+    imp.dst.close().await;
     Ok(())
 }
 
