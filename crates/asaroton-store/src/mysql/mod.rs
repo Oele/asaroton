@@ -105,6 +105,8 @@ mod user_lifecycle;
 mod users;
 
 pub use migrations::MIGRATOR;
+pub(crate) use relations::relation_of_json;
+pub(crate) use search_index::search_document;
 
 /// How long a connection may take to be ready again after its query was dropped.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(2);

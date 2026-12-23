@@ -4,6 +4,8 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 mod config;
+#[cfg(any(feature = "sqlite-pilot", feature = "mysql-pilot"))]
+mod convert_database;
 mod import_synapse;
 mod livekit_config;
 mod oauth;
@@ -50,6 +52,9 @@ enum Command {
     SearchBackfill,
     /// Copy a Synapse homeserver's data into this (empty) database.
     ImportSynapse(import_synapse::ImportArgs),
+    /// Copy another Asaroton database into this (empty) one, which may be of a different kind.
+    #[cfg(any(feature = "sqlite-pilot", feature = "mysql-pilot"))]
+    ConvertDatabase(convert_database::ConvertArgs),
     /// Print a complete `livekit.yaml` for the SFU described by `[rtc.livekit]`.
     LivekitConfig,
 }
@@ -119,6 +124,8 @@ fn main() -> std::process::ExitCode {
                     Command::ShowKey => server::show_key(config).await,
                     Command::SearchBackfill => server::search_backfill(config).await,
                     Command::ImportSynapse(args) => import_synapse::run(config, args).await,
+                    #[cfg(any(feature = "sqlite-pilot", feature = "mysql-pilot"))]
+                    Command::ConvertDatabase(args) => convert_database::run(config, args).await,
                     Command::MigrationVersions { .. } | Command::LivekitConfig => {
                         unreachable!("handled before the runtime starts")
                     }

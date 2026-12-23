@@ -160,6 +160,11 @@ impl SqliteStore {
         // before reading applied versions, including when two openers race on a new file.
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         MIGRATOR.run_direct(None, &mut *tx, false).await?;
+        let marks = sqlx::query_scalar("SELECT COUNT(*) FROM server_settings WHERE name=?")
+            .bind(crate::UNFINISHED_CONVERSION)
+            .fetch_one(&mut *tx)
+            .await?;
+        crate::check_conversion_finished(marks)?;
         tx.commit().await?;
         Ok(())
     }
@@ -170,7 +175,7 @@ impl SqliteStore {
     }
 }
 
-async fn file_options(database_url: &str) -> Result<SqliteConnectOptions> {
+pub(crate) async fn file_options(database_url: &str) -> Result<SqliteConnectOptions> {
     let path = database_url
         .strip_prefix("sqlite://")
         .or_else(|| database_url.strip_prefix("sqlite:"))

@@ -43,6 +43,39 @@ files. For SQLite or MySQL, substitute the directory listed for that backend. Af
 migration, every row should report success and the ordered versions should match the
 binary's list.
 
+### Moving to another database
+
+`asaroton convert-database` copies a homeserver's database to an empty one of another kind,
+in any direction between PostgreSQL, SQLite and MySQL. Accounts, sessions, keys, rooms and
+settings all go along, and clients continue with the sync position they had. Uploaded files
+stay where they are, in `data_dir/media`. The command needs a build with support for both
+databases.
+
+1. Stop Asaroton and [back up](#backup-and-restore). Install the version you want to keep
+   using and run `asaroton --config asaroton.toml migrate`, so that the old database has the
+   schema of that version.
+2. Create the new database, empty. For SQLite there is nothing to do: the file is made.
+3. Set `database_url` in `asaroton.toml` to the new database. Give the old one in the
+   environment, where other users of the machine cannot read its password:
+
+   ```sh
+   export ASAROTON_CONVERT_FROM='postgresql://asaroton:PASSWORD@localhost/asaroton'
+   asaroton --config asaroton.toml convert-database
+   unset ASAROTON_CONVERT_FROM
+   ```
+
+   The command copies one table after another. It then reads the new database back and
+   compares every table and every counter with the old one, and ends with the number of rows
+   that are the same in both.
+4. Start Asaroton, check that an existing session works, and keep the old database until you
+   are satisfied. What people do after the start is only in the new one.
+
+The old database is only read. The command stops if something else still uses it
+or if it changed in the meantime. If a conversion is interrupted, Asaroton refuses to start on
+the unfinished database: remove it, create an empty one and start again. Links to events that
+the database does not hold are possible in PostgreSQL and SQLite but not in MySQL; if there
+are any, the command names them before it writes anything.
+
 ### PostgreSQL systemd deployments
 
 For PostgreSQL installations managed by `scripts/deploy.sh`, its `status` command

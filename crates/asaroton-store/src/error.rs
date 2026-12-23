@@ -63,6 +63,13 @@ pub enum Error {
     /// events of another room.
     #[error("refused: {0}")]
     Refused(String),
+
+    /// A conversion between databases failed in one of the tables.
+    #[error("table {table}: {error}")]
+    Converting {
+        table: &'static str,
+        error: Box<Error>,
+    },
 }
 
 impl Error {

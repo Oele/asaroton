@@ -42,6 +42,13 @@ fn relation(content: &str) -> Result<Option<Relation>> {
     }))
 }
 
+/// `(target, relation type)` from an event's stored JSON, for a conversion.
+pub(crate) fn relation_of_json(json: &str) -> Result<Option<(String, String)>> {
+    let event: Event<'_> = serde_json::from_str(json)?;
+    let found = event.content.map(|raw| relation(raw.get())).transpose()?;
+    Ok(found.flatten().map(|r| (r.event_id, r.rel_type)))
+}
+
 async fn insert(conn: &mut MySqlConnection, event_pk: i64, data: Relation) -> Result<()> {
     sqlx::query("INSERT INTO event_relations (event_pk,target_id,relation_type) VALUES (?,?,?)")
         .bind(event_pk)

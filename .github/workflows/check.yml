@@ -136,6 +136,8 @@ jobs:
             /usr/bin/python3 scripts/crosssigningadmintest.py "$backend" target/debug/asaroton
             /usr/bin/python3 scripts/storagesynctest.py --backend "$backend"
           done
+          /usr/bin/python3 -I scripts/test-convert.py
+          /usr/bin/python3 scripts/convertdbtest.py
           previous="$RUNNER_TEMP/storage-previous"
           while read -r backend versions; do
             /usr/bin/python3 scripts/storageupgradetest.py --backend "$backend" \

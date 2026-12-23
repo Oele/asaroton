@@ -11,6 +11,7 @@ use crate::{
 };
 
 mod index;
+pub(crate) use index::relation_of_json;
 pub(super) use index::{backfill, index_event};
 #[cfg(test)]
 mod tests;

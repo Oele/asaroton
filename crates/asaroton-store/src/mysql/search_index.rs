@@ -109,6 +109,27 @@ impl Document {
     }
 }
 
+/// What the search index holds of an event, for a conversion.
+pub(crate) struct Indexed {
+    /// The words as a JSON array, in their order.
+    pub(crate) terms: String,
+    pub(crate) msgtype: Option<String>,
+    pub(crate) has_url: bool,
+    pub(crate) has_link: bool,
+}
+
+pub(crate) fn search_document(event_type: &str, json: &str) -> Result<Option<Indexed>> {
+    let Some(document) = Document::parse(event_type.as_bytes(), json)? else {
+        return Ok(None);
+    };
+    Ok(Some(Indexed {
+        terms: serde_json::to_string(&tokens(&document.text))?,
+        msgtype: document.msgtype,
+        has_url: document.has_url,
+        has_link: document.has_link,
+    }))
+}
+
 async fn remove(conn: &mut MySqlConnection, pk: i64) -> Result<()> {
     sqlx::query("DELETE FROM event_search WHERE event_pk=?")
         .bind(pk)

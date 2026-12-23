@@ -154,8 +154,12 @@ pub(super) async fn run(pool: &MySqlPool) -> Result<()> {
         ));
     }
     run_locked(&mut conn).await?;
+    let marks = sqlx::query_scalar("SELECT COUNT(*) FROM server_settings WHERE name=?")
+        .bind(crate::UNFINISHED_CONVERSION)
+        .fetch_one(&mut *conn)
+        .await?;
     conn.close().await?;
-    Ok(())
+    crate::check_conversion_finished(marks)
 }
 
 async fn run_locked(conn: &mut MySqlConnection) -> Result<()> {

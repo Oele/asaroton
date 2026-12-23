@@ -8,7 +8,8 @@ commit. For storage changes, also run [the SQLite and MySQL lints](#checks).
 From a checkout containing the storage pilots, build the homeserver with the feature for
 your database. These commands install a release binary in a user-owned directory on Linux.
 The workspace pins dependencies in `Cargo.lock`. The pilot checks used Rust 1.99.1.
-The standard Compose installation, systemd deployment scripts and Synapse import use PostgreSQL.
+The standard Compose installation and systemd deployment scripts use PostgreSQL. To move an
+existing homeserver, see [moving to another database](../docs/deployment.md#moving-to-another-database).
 
 ```sh
 umask 077
@@ -296,6 +297,8 @@ rebind its TCP port. Programs outside the lab can still claim the TCP port indep
 | `scripts/authsettest.py` | An event's auth events must be exactly the right set: one named twice, or one of a type the event does not need (also on an outlier it rests on), gets it rejected |
 | `scripts/backfillordertest.py` | One server in a room cannot end everyone's history: with a mock that has the most members and answers every /backfill with a fresh event of its own, a user on another Asaroton still pages back through all of the room's history |
 | `scripts/fedpresencetest.py` | Checks 30 successful syncs per device with conflicting presence settings. Counts each presence EDU sent to the second server, including updates batched together, and checks that both servers see the user online. |
+| `scripts/test-convert.py` | Fills every table of a PostgreSQL database and converts it to SQLite, MySQL and back. Compares all rows, derived tables and counters, and checks that changed or missing rows are noticed. Needs Docker and PostgreSQL |
+| `scripts/convertdbtest.py` | One homeserver moves from PostgreSQL to SQLite, MySQL and back with `asaroton convert-database`, while its clients keep their sessions and sync positions. Checks messages, search, keys, media and federation after each move, and what the command refuses. Needs a build with both backends and Docker |
 | `python3 scripts/storagesynctest.py` | Two clients sync local and federated messages across two rooms. After an offline PostgreSQL dump is restored into a fresh database, both clients resume from their old cursors and verify every acknowledged event exactly once. Uses fedlab, `pg_dump`, `createdb` and `pg_restore`. |
 | `python3 scripts/storagesynctest.py --backend sqlite` | Runs the same HTTP workload with a SQLite primary and a PostgreSQL peer, stops the primary, takes a verified SQLite snapshot and resumes the original sessions on a fresh copy. Build with the `sqlite-pilot` feature. |
 | `python3 scripts/storagesynctest.py --backend mysql` | Runs the same two-client federation and sync checks with a MySQL primary and PostgreSQL peer. Docker starts a private Oracle MySQL 8.4 container. The primary restarts against a new database restored with the container’s native dump tools. Build with the `mysql-pilot` feature. |

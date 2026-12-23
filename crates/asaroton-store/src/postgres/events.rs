@@ -360,7 +360,17 @@ async fn index_event(
 
 /// `(target, rel_type)` of the event's `m.relates_to`, when it points at a valid event ID.
 fn relation_of(pdu: &Pdu) -> Option<(String, String)> {
-    let content: serde_json::Value = serde_json::from_str(pdu.content().get()).ok()?;
+    relation_in(&serde_json::from_str(pdu.content().get()).ok()?)
+}
+
+/// Same, from an event's stored JSON.
+#[cfg(any(feature = "sqlite", feature = "mysql"))]
+pub(crate) fn relation_of_json(json: &str) -> Option<(String, String)> {
+    let event: serde_json::Value = serde_json::from_str(json).ok()?;
+    relation_in(event.get("content")?)
+}
+
+fn relation_in(content: &serde_json::Value) -> Option<(String, String)> {
     let rel = content.get("m.relates_to")?;
     let rel_type = rel.get("rel_type")?.as_str()?;
     let target = rel.get("event_id")?.as_str()?;
@@ -379,7 +389,7 @@ fn search_text_of(pdu: &Pdu) -> Option<String> {
 }
 
 /// Same, from an event's stored JSON.
-fn search_text_of_json(json: &str) -> Option<String> {
+pub(crate) fn search_text_of_json(json: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
     let ty = v.get("type")?.as_str()?.to_owned();
     search_text_for(&ty, v.get("content")?)

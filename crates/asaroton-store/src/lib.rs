@@ -21,6 +21,8 @@ pub use admin_registration::{AdminRegistrationStore, RegistrationToken};
 mod admin_room_list;
 mod admin_users;
 pub use admin_room_list::{AdminRoomCounts, AdminRoomQuery, RoomOrder};
+#[cfg(any(feature = "sqlite", feature = "mysql"))]
+pub mod convert;
 mod error;
 mod experimental;
 pub use experimental::ExperimentalStore;
@@ -50,6 +52,22 @@ use ruma::{
 pub use error::{Error, Result};
 pub use postgres::PostgresStore;
 pub use types::*;
+
+/// The name in `server_settings` that marks the target of a conversion ([`convert`]) until all
+/// of it is there and has been compared with the source.
+const UNFINISHED_CONVERSION: &str = "conversion_unfinished";
+
+/// Refuse a database with the mark, given how many times it was found.
+fn check_conversion_finished(marks: i64) -> Result<()> {
+    if marks > 0 {
+        return Err(Error::Refused(
+            "this database is the target of a conversion that was not finished; remove it and \
+             convert again into an empty one"
+                .into(),
+        ));
+    }
+    Ok(())
+}
 
 /// Shared handle to a store.
 pub type DynStore = Arc<dyn Store>;

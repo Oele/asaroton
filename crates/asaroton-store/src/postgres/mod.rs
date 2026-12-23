@@ -59,7 +59,7 @@ mod threepids;
 mod users;
 
 #[cfg(any(feature = "sqlite", feature = "mysql"))]
-pub(crate) use events::MAX_STICKY_PER_SENDER;
+pub(crate) use events::{MAX_STICKY_PER_SENDER, relation_of_json, search_text_of_json};
 
 use std::time::Duration;
 
@@ -324,9 +324,13 @@ impl crate::Store for PostgresStore {
             // Validate every checksum, including on an already-current database. Later migrations
             // use the original planner setting.
             MIGRATOR.run_direct(None, conn, false).await?;
+            let marks = sqlx::query_scalar("SELECT count(*) FROM server_settings WHERE name=$1")
+                .bind(crate::UNFINISHED_CONVERSION)
+                .fetch_one(&mut *conn)
+                .await?;
             conn.unlock().await?;
             session.finished = true;
-            Ok(())
+            crate::check_conversion_finished(marks)
         })
     }
 }

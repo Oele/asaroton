@@ -12,8 +12,8 @@ authors.workspace = true
 workspace = true
 
 [features]
-mysql = ["sqlx/mysql", "dep:frostem", "dep:regex", "dep:unicode-normalization"]
-sqlite = ["sqlx/sqlite", "sqlx/regexp", "dep:regex"]
+mysql = ["dep:sha2", "sqlx/mysql", "dep:frostem", "dep:regex", "dep:unicode-normalization"]
+sqlite = ["dep:sha2", "sqlx/sqlite", "sqlx/regexp", "dep:regex"]
 
 [dependencies]
 asaroton-core.workspace = true
@@ -24,6 +24,7 @@ regex = { workspace = true, optional = true }
 sqlx.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = { workspace = true, optional = true }
 thiserror.workspace = true
 tracing.workspace = true
 async-trait.workspace = true
