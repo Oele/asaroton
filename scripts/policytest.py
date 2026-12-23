@@ -41,7 +41,7 @@ import json, re, time, urllib.parse, urllib.request, uuid
 
 from nacl.signing import SigningKey, VerifyKey
 
-from fedlab import SERVER_NAME, canonical, check, query, run_lab, signed_event, unb64, wait_for
+from fedlab import SERVER_NAME, SQL_TRUE, canonical, check, query, run_lab, signed_event, unb64, wait_for
 
 q = urllib.parse.quote
 
@@ -74,7 +74,7 @@ def run(hs, peers):
 
     def stored(event_id):
         rows = query(f"SELECT json, soft_failed, rejected FROM events WHERE event_id = '{event_id}'")
-        return (json.loads(rows[0][0]), rows[0][1] == "t", rows[0][2] == "t") if rows else (None, None, None)
+        return (json.loads(rows[0][0]), rows[0][1] == SQL_TRUE, rows[0][2] == SQL_TRUE) if rows else (None, None, None)
 
     def stored_with(text):
         return int(query(f"SELECT count(*) FROM events WHERE json LIKE '%{text}%'")[0][0])

@@ -9,7 +9,7 @@ Usage: scripts/staleinvitepushtest.py [--keep]
 """
 from urllib.parse import quote
 
-from fedlab import check, run_lab, wait_for
+from fedlab import check, postgres_only, run_lab, wait_for
 from ignorereadtest import wait_push, with_gateway
 from ownsendreadtest import request
 from redactpushtest import pause_refresh
@@ -91,4 +91,5 @@ def exercise(hs, port, pushed, arrived):
 
 
 if __name__ == "__main__":
+    postgres_only("a table lock on pushers pauses the push worker")
     run_lab([], scenario, federation_extra='disabled = true\nallowed_internal_ranges = ["127.0.0.1/32"]\n')

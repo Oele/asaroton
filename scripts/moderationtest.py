@@ -43,7 +43,7 @@ Usage: scripts/moderationtest.py [--keep]
 import hashlib, hmac, json, os, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from fedlab import SERVER_NAME, SHARED_SECRET, check, free_port, query, run_lab, sql_json, wait_for
+from fedlab import SERVER_NAME, SHARED_SECRET, SQL_FALSE, check, free_port, query, run_lab, sql_json, wait_for
 from oauthtest import REDIRECT, Browser, b64, post_form
 
 q = urllib.parse.quote
@@ -212,7 +212,7 @@ def run(hs, peers):
         check(all(st == 403 and r.get("errcode") == "M_FORBIDDEN" for st, r in answers[alice]) and same,
               f"{path}: Bob, no admin, gets 403 for Alice and for nobody alike ({answers[alice]} / {answers[nobody]})")
     flags = query(f"SELECT is_locked, is_suspended FROM users WHERE user_id = '{alice}'")
-    check(flags == [["f", "f"]], f"and nothing changed ({flags})")
+    check(flags == [[SQL_FALSE, SQL_FALSE]], f"and nothing changed ({flags})")
     st, r = hs.req("GET", LOCK + q("@someone:elsewhere.test"), None, adm)
     check(st == 400 and r.get("errcode") == "M_INVALID_PARAM", f"another server's user: 400 ({st} {r})")
     st, r = hs.req("GET", SUSPEND + q(nobody), None, adm)

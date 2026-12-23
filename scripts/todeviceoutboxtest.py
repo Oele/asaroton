@@ -8,7 +8,7 @@ Usage: scripts/todeviceoutboxtest.py [--keep] (requires scripts/fedlab.py)
 """
 import json
 
-from fedlab import check, query, run_lab, wait_for
+from fedlab import BACKEND, check, query, reject_insert, run_lab, sql_json, wait_for
 
 API = "/_matrix/client/v3"
 
@@ -22,7 +22,13 @@ def run(hs, peers):
 
     # The sequence survives rollback. The audit rows survive a fast sender's ACK,
     # but roll back with the outbox insert, even if the request has already returned.
-    query("""
+    if BACKEND == "sqlite":
+        query("CREATE TABLE lab_queued (destination text, edu text)")
+        query("""CREATE TRIGGER lab_enqueue AFTER INSERT ON federation_outbox
+            WHEN json_extract(NEW.edu_json, '$.edu_type') = 'm.direct_to_device'
+            BEGIN INSERT INTO lab_queued VALUES (NEW.destination, NEW.edu_json); END""")
+    else:
+        query("""
         CREATE SEQUENCE lab_attempt;
         CREATE TABLE lab_queued (destination text, edu jsonb);
         CREATE FUNCTION lab_fail_second() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -56,7 +62,7 @@ def run(hs, peers):
             return hs.req("PUT", path, {"messages": messages}, token)[0]
 
         def inbox():
-            return query(f"""SELECT user_id, sender, content->>'marker', stream_id
+            return query(f"""SELECT user_id, sender, {sql_json('content', 'marker')}, stream_id
                             FROM to_device_messages WHERE event_type = '{kind}'""")
 
         def marker():
@@ -65,17 +71,29 @@ def run(hs, peers):
 
         def queued():
             return query(f"""SELECT destination, edu FROM lab_queued
-                            WHERE edu->'content'->>'type' = '{kind}' ORDER BY destination""")
+                            WHERE {sql_json('edu', 'content', 'type')} = '{kind}' ORDER BY destination""")
 
         def received(peer):
             return [edu for request in peer.requests() for edu in request["body"].get("edus", [])
                     if edu.get("edu_type") == "m.direct_to_device" and edu["content"]["type"] == kind]
 
-        query("ALTER SEQUENCE lab_attempt RESTART WITH 1")
+        message = f"lab second enqueue failure ({case})"
+        if BACKEND == "postgres":
+            query("ALTER SEQUENCE lab_attempt RESTART WITH 1")
+        else:
+            reject_insert("lab_fail_second", "federation_outbox",
+                          f"json_extract({{row}}edu_json, '$.content.type') = '{kind}'", 2, message)
+
+        def reached():
+            if BACKEND == "postgres":
+                return query("SELECT last_value FROM lab_attempt") == [["2"]]
+            return bool(hs.log_lines(message))
+
         status = send()
         check(status == 500, f"{case} enqueue failure returns HTTP 500 (got {status})")
-        check(wait_for(lambda: query("SELECT last_value FROM lab_attempt") == [["2"]], 5),
-              f"{case} reached the second remote insert")
+        check(wait_for(reached, 5), f"{case} reached the second remote insert")
+        if BACKEND != "postgres":
+            query("DROP TRIGGER lab_fail_second")
         check(not inbox(), f"{case} failure leaves the local inbox empty")
         check(not marker(), f"{case} failure leaves the transaction ID free")
         check(not queued() and not any(received(peer) for peer in peers.values()),

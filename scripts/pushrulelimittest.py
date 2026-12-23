@@ -23,7 +23,7 @@ Usage: scripts/pushrulelimittest.py [--keep]     (--keep leaves the work directo
 import json, threading, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from fedlab import check, free_port, query, run_lab, wait_for
+from fedlab import BACKEND, check, free_port, query, run_lab, wait_for
 
 q = urllib.parse.quote
 lock = threading.Lock()
@@ -87,7 +87,9 @@ def run(hs, peers):
 
     # A rule from before the limits: one keyword rule's pattern made 30,000 bytes long.
     huge = "*" + "a*" * 15000 + "b"
-    query(f"UPDATE push_rules SET ruleset = replace(ruleset::text, '\"word0\"', '\"{huge}\"')::jsonb WHERE user_id = '{alice}'")
+    text, value = ("ruleset::text", "({})::jsonb") if BACKEND == "postgres" else ("ruleset", "{}")
+    replaced = value.format(f"replace({text}, '\"word0\"', '\"{huge}\"')")
+    query(f"UPDATE push_rules SET ruleset = {replaced} WHERE user_id = '{alice}'")
     hs.stop()
     hs.start()
 

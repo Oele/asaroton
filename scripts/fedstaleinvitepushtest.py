@@ -14,7 +14,7 @@ import uuid
 from functools import partial
 from urllib.parse import quote
 
-from fedlab import check, run_lab, signed_event, wait_for
+from fedlab import check, postgres_only, run_lab, signed_event, wait_for
 from ignorereadtest import wait_push, with_gateway
 from ownsendreadtest import CLASSIC, request
 from pushlagtest import gateway
@@ -155,4 +155,5 @@ def exercise(mock, hs, port, pushed, arrived):
 
 
 if __name__ == "__main__":
+    postgres_only("a table lock on pushers pauses the push worker")
     run_lab(["mock"], scenario, federation_extra='allowed_internal_ranges = ["127.0.0.0/8"]\n')

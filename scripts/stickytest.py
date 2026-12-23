@@ -52,7 +52,7 @@ Usage: scripts/stickytest.py [--keep]
 """
 import json, time, urllib.parse, uuid
 
-from fedlab import check, query, run_lab, signed_event
+from fedlab import SQL_FALSE, SQL_TRUE, check, query, run_lab, signed_event
 
 q = urllib.parse.quote
 UNSTABLE_DELAYED = "/_matrix/client/unstable/org.matrix.msc4140"
@@ -506,7 +506,7 @@ def soft_fail_part(hs, a, mock):
     stored = query(f"SELECT soft_failed FROM events WHERE event_id = '{event_id}'")
     since, got = sync(since)
     shown = [e["event_id"] for e in got.get("timeline", {}).get("events", []) + got.get("msc4354_sticky", {}).get("events", [])]
-    check(stored == [["t"]] and event_id not in shown, f"it is soft-failed and not shown ({stored}, {shown})")
+    check(stored == [[SQL_TRUE]] and event_id not in shown, f"it is soft-failed and not shown ({stored}, {shown})")
 
     # The level goes back to 0: now it passes, and is accepted after all.
     set_message_level(0)
@@ -514,13 +514,13 @@ def soft_fail_part(hs, a, mock):
     stored = None
     while time.time() < deadline:
         stored = query(f"SELECT soft_failed FROM events WHERE event_id = '{event_id}'")
-        if stored == [["f"]]:
+        if stored == [[SQL_FALSE]]:
             break
         time.sleep(0.2)
     since, got = sync(since)
     shown = {e["event_id"]: e for e in got.get("timeline", {}).get("events", []) + got.get("msc4354_sticky", {}).get("events", [])}
     left = shown.get(event_id, {}).get("unsigned", {}).get("msc4354_sticky_duration_ttl_ms", 0)
-    check(stored == [["f"]] and event_id in shown and left > 0,
+    check(stored == [[SQL_FALSE]] and event_id in shown and left > 0,
           f"after the state change it is accepted and reaches clients, still sticky ({stored}, {list(shown)}, {left})")
 
 

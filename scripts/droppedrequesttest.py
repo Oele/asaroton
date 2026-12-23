@@ -36,7 +36,7 @@ import json, random, socket, struct, threading, time, urllib.parse, uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
-from fedlab import check, query, run_lab, wait_for
+from fedlab import BACKEND, check, on_postgres, query, run_lab, sql_json, wait_for
 
 THREADS = 8
 ROUNDS = 600        # requests per thread
@@ -46,7 +46,7 @@ TWICE = 100         # transactions of another server that arrive twice at the sa
 AFTERWARDS = 300    # acknowledged writes that are read back
 SLIDING = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"
 DELAYED = "/_matrix/client/unstable/org.matrix.msc4140"
-BODY = "(json::jsonb)->'content'->>'body'"
+BODY = sql_json("json", "content", "body")
 
 
 def raw(method, path, body, token, host):
@@ -83,7 +83,9 @@ def settle():
     seen = [None]
 
     def quiet():
-        busy = query("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND state = 'active'")[0][0]
+        busy = "0"  # only PostgreSQL shows what its connections are doing
+        if BACKEND == "postgres":
+            busy = query("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND state = 'active'")[0][0]
         now = (busy, query("SELECT count(*) FROM events")[0][0], query("SELECT count(*) FROM to_device_messages")[0][0])
         before, seen[0] = seen[0], now
         return busy == "0" and now == before
@@ -95,8 +97,14 @@ def concurrent_retries(hs, peer, carol):
     print(f"-- {TWICE} transactions from another server, each sent twice at the same time")
     # To-device messages have their own deduplication. The response table also has a
     # unique key, so count committed writes in the disposable lab database.
-    query("""
-        CREATE TABLE lab_response_writes (transaction_id text, operation text);
+    query("CREATE TABLE lab_response_writes (transaction_id text, operation text)")
+    if BACKEND == "sqlite":
+        for operation in ("INSERT", "UPDATE"):
+            query(f"""CREATE TRIGGER lab_record_{operation.lower()} AFTER {operation} ON federation_received_transactions
+                WHEN NEW.transaction_id LIKE 'twice-%'
+                BEGIN INSERT INTO lab_response_writes VALUES (NEW.transaction_id, '{operation}'); END""")
+    else:
+        query("""
         CREATE FUNCTION lab_record_response() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
             INSERT INTO lab_response_writes VALUES (NEW.transaction_id, TG_OP);
@@ -134,7 +142,7 @@ def concurrent_retries(hs, peer, carol):
                    "WHERE transaction_id LIKE 'twice-%'")
     check(sorted(stored) == sorted([peer.name, txn, "{}"] for txn in transactions),
           "the stored results match the sender, transaction IDs and both replies")
-    taken_in = dict(query("SELECT content->>'marker', count(*) FROM to_device_messages "
+    taken_in = dict(query(f"SELECT {sql_json('content', 'marker')}, count(*) FROM to_device_messages "
                           "WHERE event_type = 'm.test.twice' GROUP BY 1"))
     wrong = sorted(set(taken_in.items()) ^ {(txn, "1") for txn in transactions})
     check(not wrong, f"each to-device message taken in once (differences: {wrong[:3]})")
@@ -196,11 +204,12 @@ def run(hs, peers):
     # A connection that was left inside a transaction stays there. One that is in the middle of
     # a transaction is there for a moment, which is why this asks for a second.
     time.sleep(1.5)
-    left = query(
-        "SELECT pid, state FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()"
-        " AND state LIKE 'idle in transaction%' AND state_change < now() - interval '1 second'"
-    )
-    check(not left, f"no connection of the server is left inside a transaction ({left})")
+    if on_postgres("no connection of the server is left inside a transaction (pg_stat_activity)"):
+        left = query(
+            "SELECT pid, state FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()"
+            " AND state LIKE 'idle in transaction%' AND state_change < now() - interval '1 second'"
+        )
+        check(not left, f"no connection of the server is left inside a transaction ({left})")
 
     # A message that was stored has had all its steps: the note of the transaction ID it
     # answers is the last of them.
@@ -264,9 +273,9 @@ def run(hs, peers):
          query(f"SELECT {BODY}, event_id FROM events WHERE event_type = 'm.room.message' AND {BODY} LIKE 'again-%'"))
     redacted = dict((event_id, txn) for txn, event_id in targets.items())
     once("each redaction likewise", 1,
-         [(redacted.get(target), event_id) for target, event_id in query("SELECT (json::jsonb)->'content'->>'redacts', event_id FROM events WHERE event_type = 'm.room.redaction'")])
+         [(redacted.get(target), event_id) for target, event_id in query(f"SELECT {sql_json('json', 'content', 'redacts')}, event_id FROM events WHERE event_type = 'm.room.redaction'")])
     once("each to-device message is waiting for its device once", 2,
-         query("SELECT content->>'marker', stream_id FROM to_device_messages WHERE event_type = 'm.test.again'"), answered=False)
+         query(f"SELECT {sql_json('content', 'marker')}, stream_id FROM to_device_messages WHERE event_type = 'm.test.again'"), answered=False)
     once("each delayed event is scheduled once, under the ID the second attempt was answered with", 3,
          query("SELECT txn_id, delay_id FROM delayed_events"))
 

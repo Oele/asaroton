@@ -7,7 +7,7 @@ by run_lab. The sender must drain the queue on its own after recovery.
 """
 import time
 
-from fedlab import check, query, run_lab, wait_for
+from fedlab import check, postgres_only, query, run_lab, wait_for
 from fedsendertest import markers, same_transaction
 from roomadminfedtest import API, ok, room_path
 
@@ -240,4 +240,5 @@ def run(hs, peers):
 
 
 if __name__ == "__main__":
+    postgres_only("sequences and constraints added while the server runs make its storage fail")
     run_lab(["read", "write", "discard", "receipt", "rooms", "empty", "startup"], run)

@@ -12,7 +12,7 @@ import uuid
 from contextlib import contextmanager
 from urllib.parse import quote
 
-from fedlab import DATABASE, check, database_url, query, run_lab, wait_for
+from fedlab import BACKEND, DATABASE, check, database_url, postgres_only, query, run_lab, wait_for
 from ignorereadtest import wait_push, with_gateway
 from ownsendreadtest import CLASSIC, counts, request, snapshot
 
@@ -20,6 +20,8 @@ from ownsendreadtest import CLASSIC, counts, request, snapshot
 @contextmanager
 def pause_refresh(hs):
     """Block reads of the disposable server's pushers until the transaction ends."""
+    if BACKEND != "postgres":
+        raise AssertionError("pausing the push worker takes a PostgreSQL table lock")
     if hs.database != DATABASE or not DATABASE.startswith("asaroton_fedlab_"):
         raise AssertionError("expected this lab's temporary database")
     locks = """
@@ -118,4 +120,5 @@ def exercise(hs, port, pushed, arrived):
 
 
 if __name__ == "__main__":
+    postgres_only("a table lock on pushers pauses the push worker")
     run_lab([], scenario, federation_extra='disabled = true\nallowed_internal_ranges = ["127.0.0.1/32"]\n')

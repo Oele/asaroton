@@ -9,10 +9,11 @@ import json
 import re
 import subprocess
 import tempfile
+import time
 import urllib.parse
 from pathlib import Path
 
-from fedlab import BINARY, check, query, run_lab
+from fedlab import BINARY, SQL_TRUE, check, query, run_lab
 from oauthtest import Browser
 
 API = "/_matrix/client/v3"
@@ -132,8 +133,8 @@ def classic_terms_register(hs, username, stages):
 
 def use_terms(hs, issuer):
     terms_config = f'enabled = true\nterms = {{ version = "{TERMS_VERSION}", url = "{TERMS_URL}" }}'
-    clock_ms = "floor(extract(epoch from clock_timestamp()) * 1000)::bigint"
-    earliest = int(query(f"SELECT {clock_ms}")[0][0])
+    # The database is on this machine: one clock.
+    earliest = int(time.time() * 1000)
     hs.stop()
     hs.start(registration=terms_config)
     status, url, page = browser_register(Browser(), issuer, "webterms", PASSWORD, accept_terms=True)
@@ -149,10 +150,10 @@ def use_terms(hs, issuer):
     classic_terms_register(hs, "tokenfirst", [TOKEN_STAGE, TERMS_STAGE])
     classic_terms_register(hs, "termsfirst", [TERMS_STAGE, TOKEN_STAGE])
 
-    rows = query(f"SELECT user_id, version, url, accepted_ts BETWEEN {earliest} AND {clock_ms} "
+    rows = query(f"SELECT user_id, version, url, accepted_ts BETWEEN {earliest} AND {int(time.time() * 1000)} "
                  "FROM registration_terms_acceptances ORDER BY user_id")
     names = ("matrixterms", "termsfirst", "tokenfirst", "webboth", "webterms")
-    check(rows == [[f"@{name}:{hs.name}", TERMS_VERSION, TERMS_URL, "t"] for name in names],
+    check(rows == [[f"@{name}:{hs.name}", TERMS_VERSION, TERMS_URL, SQL_TRUE] for name in names],
           "only the five signups under terms have a recorded version, URL and time of acceptance")
 
 
@@ -222,7 +223,7 @@ def run(hs, peers):
     status, who = hs.req("GET", API + "/account/whoami", None, result["access_token"])
     check(status == 200 and who.get("user_id") == user, "classic sign-in identifies the browser-created user")
     check(query("SELECT NOT is_admin AND NOT is_guest AND appservice_id IS NULL "
-                "FROM users WHERE user_id = '@webreg:sender.test'") == [["t"]],
+                "FROM users WHERE user_id = '@webreg:sender.test'") == [[SQL_TRUE]],
           "browser registration creates a regular account")
 
     status, result = classic_register(hs, "matrixreg", SHORT)

@@ -7,20 +7,16 @@ though its federation transaction ID changes.
 
 Usage: scripts/todevicereceipttest.py [--keep] (requires scripts/fedlab.py)
 """
-import subprocess
 from urllib.parse import quote
 
-from fedlab import check, database_url, run_pair, wait_for
+from fedlab import BACKEND, check, on_postgres, run_pair, sql_json, wait_for
 
 API = "/_matrix/client/v3"
 KIND = "m.test.receipt"
 
 
 def sql(hs, statement):
-    return subprocess.check_output(
-        ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", database_url(hs.database), "-c", statement],
-        text=True,
-    ).splitlines()
+    return ["|".join(row) for row in hs.query(statement)]
 
 
 def run(sender, receiver):
@@ -43,8 +39,8 @@ def run(sender, receiver):
         return reply["next_batch"]
 
     def queued():
-        return sql(sender, f"""SELECT edu_json->'content'->>'message_id' FROM federation_outbox
-                               WHERE edu_json->'content'->>'type' = '{KIND}' ORDER BY id""")
+        return sql(sender, f"""SELECT {sql_json('edu_json', 'content', 'message_id')} FROM federation_outbox
+                               WHERE {sql_json('edu_json', 'content', 'type')} = '{KIND}' ORDER BY id""")
 
     def received():
         return sorted(sql(receiver, "SELECT message_id FROM federation_received_to_device"))
@@ -54,12 +50,17 @@ def run(sender, receiver):
 
     # Fail every receipt write until shutdown so even a slow run leaves the
     # first batch in the queue for the restarted sender.
+    failure = "lab receipt write failed"
     sql(sender, f"""
+        CREATE TRIGGER lab_receipt BEFORE DELETE ON federation_outbox
+            WHEN json_extract(OLD.edu_json, '$.content.type') = '{KIND}'
+            BEGIN SELECT RAISE(ABORT, '{failure}'); END
+    """ if BACKEND == "sqlite" else f"""
         CREATE SEQUENCE lab_receipt;
         CREATE FUNCTION lab_fail_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
             PERFORM nextval('lab_receipt');
-            RAISE EXCEPTION 'lab receipt write failed';
+            RAISE EXCEPTION '{failure}';
         END;
         $$;
         CREATE TRIGGER lab_receipt BEFORE DELETE ON federation_outbox
@@ -67,7 +68,13 @@ def run(sender, receiver):
             EXECUTE FUNCTION lab_fail_receipt();
     """)
     send("first")
-    check(wait_for(lambda: sql(sender, "SELECT is_called FROM lab_receipt") == ["t"], 10),
+
+    def tried():
+        if BACKEND == "postgres":
+            return sql(sender, "SELECT is_called FROM lab_receipt") == ["t"]
+        return bool(sender.log_lines(failure))
+
+    check(wait_for(tried, 10),
           "the sender tried to record the first receipt")
     first = queued()
     original = transactions()
@@ -84,11 +91,13 @@ def run(sender, receiver):
     batch = queued()
     check(len(set(batch)) == len(batch) == 2 and all(batch) and batch[:1] == first and received() == first,
           "only the first of two pending message IDs has reached the receiver")
-    sql(sender, "DROP TRIGGER lab_receipt ON federation_outbox")
+    sql(sender, "DROP TRIGGER lab_receipt" + (" ON federation_outbox" if BACKEND == "postgres" else ""))
 
     # Watch the first ID specifically. A repeat of the second message must
     # not count. The sequence survives the rollback of a duplicate claim.
-    sql(receiver, """
+    watching = on_postgres("the receiver's second claim of the first message ID (a sequence survives its rollback)")
+    if watching:
+        sql(receiver, """
         CREATE TABLE lab_original AS SELECT origin, message_id FROM federation_received_to_device;
         CREATE SEQUENCE lab_duplicate;
         CREATE FUNCTION lab_track_repeat() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -108,7 +117,7 @@ def run(sender, receiver):
     check(wait_for(lambda: not queued(), 15), "startup drains the queue without a client retry")
     after = transactions()
     check(original < after and len(after) == 2, "one new federation transaction was accepted")
-    check(sql(receiver, "SELECT is_called FROM lab_duplicate") == ["t"]
+    check((not watching or sql(receiver, "SELECT is_called FROM lab_duplicate") == ["t"])
           and received() == sorted(batch), "the receiver recognised the replay and kept both IDs")
     here = sync(sender, local, ["second"], here)
     there = sync(receiver, remote, ["second"], there)

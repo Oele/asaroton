@@ -19,7 +19,7 @@ Usage: scripts/passwordlimittest.py [--keep]     (--keep leaves the work directo
 """
 import time
 
-from fedlab import check, query, run_lab
+from fedlab import SQL_TRUE, check, query, run_lab
 
 
 def main():
@@ -57,7 +57,7 @@ def run(hs, peers):
     check(st == 200 and r.get("user_id") == bob and "access_token" in r,
           f"while bob logs in with an imported password and case-folded identifier ({st})")
     check(query(f"SELECT password_hash LIKE '$argon2id$%', credential_version FROM users WHERE user_id = '{bob}'")
-          == [["t", "17"]], "the bcrypt upgrade preserves the credential version used to issue the session")
+          == [[SQL_TRUE, "17"]], "the bcrypt upgrade preserves the credential version used to issue the session")
 
     time.sleep(6.5)
     st, r = delete_devices("pwpwpwpw")

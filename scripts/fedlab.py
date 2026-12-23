@@ -441,6 +441,7 @@ class Homeserver:
         self.storage_url = None
         # The MySQL server of storage_url, when create_storage made it there.
         self.mysql = None
+        self.mysql_rows = False
         self.extra_config = extra_config
         self.peers = peers
         self.log = os.path.join(work, "server.log")
@@ -542,6 +543,9 @@ filter = "info,asaroton=debug,ruma_state_res=warn"
         if self.sqlite_file is not None:
             return _sqlite_query(self.sqlite_file, statement)
         if self.mysql is not None:
+            if not self.mysql_rows:
+                _mysql_make_rows(self.mysql, self.database)
+                self.mysql_rows = True
             return _mysql_query(self.mysql, self.database, statement)
         if self.storage_url is not None:
             raise RuntimeError("query: the caller owns this server's storage")
@@ -671,7 +675,7 @@ def drop_database(name):
     whether the database was dropped."""
     if BACKEND == "mysql":
         try:
-            mysql_server().sql(f"DROP DATABASE IF EXISTS `{name}`")
+            mysql_server().sql(f"DROP DATABASE IF EXISTS `{name}_rows`; DROP DATABASE IF EXISTS `{name}`")
             return True
         except subprocess.CalledProcessError as error:
             print(f"warning: could not drop MySQL database {name}: {error}", file=sys.stderr)
@@ -713,6 +717,17 @@ def sql_json(column, *keys):
     return f"(({column})::jsonb #>> '{{{','.join(keys)}}}')"
 
 
+def reject_insert(name, table, when, nth, message):
+    """On SQLite: trigger `name` fails the transaction that adds the `nth` row matching `when`
+    to `table`, with `message` in the server's log. `when` is SQL with {row} before each
+    column. (PostgreSQL scripts write their own trigger, with a sequence to count.)"""
+    assert BACKEND == "sqlite"
+    query(f"""CREATE TRIGGER {name} AFTER INSERT ON {table}
+        WHEN {when.format(row="NEW.")}
+         AND (SELECT count(*) FROM {table} WHERE {when.format(row="")}) = {int(nth)}
+        BEGIN SELECT RAISE(ABORT, '{message}'); END""")
+
+
 def _sqlite_text(value):
     if value is None:
         return ""
@@ -742,10 +757,34 @@ def _sqlite_query(path, statement):
 _MYSQL_ESCAPES = {"0": "\0", "t": "\t", "n": "\n", "\\": "\\"}
 
 
-def _mysql_query(db, database, statement):
+def _mysql_make_rows(db, name):
+    """The views of scripts/mysql_rows.py for the lab database `name`, whose tables exist."""
+    import mysql_rows
+
+    columns = db.sql("SELECT table_name, column_name, generation_expression <> ''"
+                     f" FROM information_schema.columns WHERE table_schema = '{name}'"
+                     " ORDER BY table_name, ordinal_position")
+    if not columns:
+        raise RuntimeError("query: this server has not made its tables yet")
+    rows = [(table, column, generated == "1")
+            for table, column, generated in (line.split("\t") for line in columns.splitlines())]
+    subprocess.run(db.command("mysql"), input=mysql_rows.views(name, rows), check=True, text=True)
+
+
+def _mysql_query(db, name, statement):
+    """`statement` on the views of scripts/mysql_rows.py. `||` joins texts there, as it does on
+    the other backends."""
+    import mysql_rows
+
     # Batch mode writes NULL as "NULL" and escapes tabs, newlines and backslashes in values.
-    out = subprocess.run(db.command("mysql", "-N", "-B", database), input=statement, check=True,
-                         capture_output=True, text=True, errors="replace").stdout
+    done = subprocess.run(
+        db.command("mysql", "-N", "-B",
+                   "--init-command=SET SESSION sql_mode = CONCAT(@@sql_mode, ',PIPES_AS_CONCAT')",
+                   mysql_rows.rows_database(name)),
+        input=statement, capture_output=True, text=True, errors="replace")
+    if done.returncode:
+        raise RuntimeError(f"{done.stderr.strip()} in {statement.strip()[:300]}")
+    out = done.stdout
     unescape = lambda field: "" if field == "NULL" else re.sub(
         r"\\(.)", lambda m: _MYSQL_ESCAPES.get(m.group(1), m.group(0)), field)
     return [[unescape(field) for field in line.split("\t")] for line in out.splitlines()]

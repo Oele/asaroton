@@ -83,11 +83,14 @@ def run(hs, _peers):
     # and the stored copy lacks the new ones. A restart clears what the server remembers.
     st, r = hs.req("PUT", "/_matrix/client/v3/pushrules/global/override/.m.rule.suppress_notices/enabled", {"enabled": False}, d)
     assert st == 200, r
-    query("UPDATE push_rules SET ruleset = jsonb_set(ruleset, '{override}', (SELECT jsonb_agg(r ORDER BY n) "
-          "FROM jsonb_array_elements(ruleset->'override') WITH ORDINALITY AS x(r, n) "
-          "WHERE r->>'rule_id' NOT LIKE '.org.matrix.msc4075.%')) "
-          f"WHERE user_id = '{dave}' RETURNING user_id")
-    stored = query(f"SELECT ruleset->'override' FROM push_rules WHERE user_id = '{dave}'")[0][0]
+    def stored_rules():
+        return json.loads(query(f"SELECT ruleset FROM push_rules WHERE user_id = '{dave}'")[0][0])
+
+    ruleset = stored_rules()
+    ruleset["override"] = [r for r in ruleset["override"] if not r["rule_id"].startswith(".org.matrix.msc4075.")]
+    text = json.dumps(ruleset).replace("'", "''")
+    query(f"UPDATE push_rules SET ruleset = '{text}' WHERE user_id = '{dave}'")
+    stored = json.dumps(stored_rules()["override"])
     assert FOR_ME not in stored, "the stored copy should lack the new rules"
     hs.stop()
     hs.start()

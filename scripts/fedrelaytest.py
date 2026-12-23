@@ -13,7 +13,7 @@ Usage: scripts/fedrelaytest.py [--keep]
 """
 import json, time, urllib.parse, uuid
 
-from fedlab import check, query, run_lab
+from fedlab import BACKEND, check, query, run_lab
 
 
 def run(hs, peers):
@@ -61,8 +61,10 @@ def run(hs, peers):
           f"the same join from the user's own server is accepted ({st} {r})")
 
     def stored():
-        # PostgreSQL changes xmin even if an upsert writes the same answer again.
-        return query("SELECT origin, xmin::text, response FROM federation_received_transactions "
+        # PostgreSQL changes xmin even if an upsert writes the same answer again. The other
+        # backends have no such mark: there the time of receipt shows a rewritten row.
+        written = "xmin::text" if BACKEND == "postgres" else "received_ts"
+        return query(f"SELECT origin, {written}, response FROM federation_received_transactions "
                      f"WHERE transaction_id = '{txn}' ORDER BY origin")
 
     before = stored()

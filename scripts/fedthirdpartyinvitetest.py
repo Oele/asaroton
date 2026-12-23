@@ -27,7 +27,7 @@ Usage: scripts/fedthirdpartyinvitetest.py [--keep]
 """
 import hashlib, time, urllib.parse, uuid
 
-from fedlab import b64, canonical, check, query, run_lab
+from fedlab import SQL_TRUE, b64, canonical, check, query, run_lab
 
 ROOM_VERSION = "10"
 # What room version 10 keeps of an event when redacting it (`signatures` and `unsigned` left
@@ -94,7 +94,7 @@ def run(hs, peers):
 
     def stored(eid):
         rows = query(f"SELECT rejected FROM events WHERE event_id = '{eid}'")
-        return rows[0][0] == "t" if rows else None
+        return rows[0][0] == SQL_TRUE if rows else None
 
     def mallorys_membership(mallory):
         st, r = hs.req("GET", f"/_matrix/client/v3/rooms/{q(room_id)}/state/m.room.member/{q(mallory)}", None, token)

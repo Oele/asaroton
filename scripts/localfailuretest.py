@@ -29,7 +29,7 @@ Usage: scripts/localfailuretest.py [--keep]
 """
 import collections, os, re, time, urllib.parse, uuid
 
-from fedlab import check, query, run_lab, signed_event, sql_json
+from fedlab import SQL_FALSE, SQL_TRUE, check, query, run_lab, signed_event, sql_json
 
 os.environ["ASAROTON_TEST_LOCAL_FAILURES"] = "1"
 MARKER = "asaroton_test_fail_locally"
@@ -112,7 +112,7 @@ def run(hs, peers):
     st, r = send(txn, [ev], [to_device(note)])
     check(st == 200 and r.get("pdus") == {failing: {}}, f"sent again, it is taken in ({st}, {r})")
     check(noted(txn), "and noted as received")
-    check(stored(failing) == ("f", "f"), f"the event is stored, in the timeline ({stored(failing)})")
+    check(stored(failing) == (SQL_FALSE, SQL_FALSE), f"the event is stored, in the timeline ({stored(failing)})")
     latest[:] = [failing]
     st, r = send(txn, [ev], [to_device(note)])
     check(st == 200 and r.get("pdus") == {failing: {}}, f"a third time it gets the answer it got ({st}, {r})")
@@ -156,7 +156,7 @@ def run(hs, peers):
     check("missing predecessors after backfill" not in str(r) and not noted(txn), "rather than the pushed event being refused for want of it")
     st, r = send(txn, [pushed_ev])
     check(st == 200 and r.get("pdus") == {pushed: {}}, f"sent again, the pushed event is taken in ({st}, {r})")
-    check((stored(gap), stored(pushed)) == (("f", "f"), ("f", "f")), f"both are stored, in the timeline ({stored(gap)}, {stored(pushed)})")
+    check((stored(gap), stored(pushed)) == ((SQL_FALSE, SQL_FALSE), (SQL_FALSE, SQL_FALSE)), f"both are stored, in the timeline ({stored(gap)}, {stored(pushed)})")
     latest[:] = [pushed]
     sync()
     check(seen["timeline"][gap] == 1 and seen["timeline"][pushed] == 1, f"Alice sees both once ({seen['timeline'][gap]}, {seen['timeline'][pushed]})")
@@ -169,7 +169,7 @@ def run(hs, peers):
     st, r = send(txn, [forged_ev, unauthorised_ev])
     errors = {k: v.get("error", "") for k, v in r.get("pdus", {}).items()}
     check(st == 200 and "signature" in errors.get(forged, ""), f"a bad signature: 200, with the event's error ({st}, {errors.get(forged)})")
-    check(errors.get(unauthorised) == "" and stored(unauthorised) == ("f", "t"),
+    check(errors.get(unauthorised) == "" and stored(unauthorised) == (SQL_FALSE, SQL_TRUE),
           f"failed auth rules: 200, and the event kept as rejected ({errors.get(unauthorised)!r}, {stored(unauthorised)})")
     check(noted(txn), "the transaction is noted as received")
 

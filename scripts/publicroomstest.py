@@ -135,9 +135,11 @@ def run(hs, peers):
     # Thousands of public rooms (bare rows: no state, so they match nothing). A search reads
     # their text only; building their directory entries would cost per room, or fail on rooms
     # without state.
-    query("INSERT INTO rooms (room_id, room_version, creator, is_public, has_auth_chain_index, created_ts)"
-          " SELECT '!bulk' || g || ':' || 'sender.test', '11', NULL, true, false,"
-          " (extract(epoch FROM now()) * 1000)::bigint + g FROM generate_series(1, 3000) g")
+    # `has_auth_chain_index` has a default, and MySQL has no such column.
+    now = int(time.time() * 1000)
+    for start in range(1, 3001, 500):  # in parts: psql takes the statement as one argument
+        query("INSERT INTO rooms (room_id, room_version, is_public, created_ts) VALUES "
+              + ", ".join(f"('!bulk{n}:sender.test', '11', true, {now + n})" for n in range(start, start + 500)))
     st, r = hs.req("GET", "/_matrix/client/v3/publicRooms?limit=5", None, token)
     check(st == 200 and r.get("total_room_count_estimate") == 3006, f"with 3000 more public rooms the directory counts 3006 ({st}, {r.get('total_room_count_estimate')})")
     took = []

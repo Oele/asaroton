@@ -17,7 +17,7 @@ Usage: scripts/softfailtest.py [--keep]
 """
 import time, urllib.parse, uuid
 
-from fedlab import check, query, run_lab, signed_event
+from fedlab import SQL_FALSE, SQL_TRUE, check, query, run_lab, signed_event
 
 SLIDING = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"
 
@@ -77,7 +77,7 @@ def run(hs, peers):
     evaded = from_bob("m.room.message", {"msgtype": "m.text", "body": "said by a banned user"})
     reaction = from_bob("m.reaction", {"m.relates_to": {"rel_type": "m.annotation", "event_id": past, "key": "👎"}})
     stored = query(f"SELECT rejected, soft_failed, outlier FROM events WHERE event_id IN ('{evaded}', '{reaction}')")
-    check(stored == [["f", "t", "f"], ["f", "t", "f"]], f"both events are kept, as soft-failed ({stored})")
+    check(stored == [[SQL_FALSE, SQL_TRUE, SQL_FALSE]] * 2, f"both events are kept, as soft-failed ({stored})")
     ends = [row[0] for row in query(f"SELECT event_id FROM forward_extremities WHERE room_id = '{room_id}'")]
     check(evaded not in ends and reaction not in ends, "and new events will not build on them")
 

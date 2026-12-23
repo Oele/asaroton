@@ -7,7 +7,7 @@ must each receive exactly one copy of each message.
 
 Usage: scripts/todeviceatomictest.py [--keep] (requires scripts/fedlab.py)
 """
-from fedlab import check, query, run_lab
+from fedlab import BACKEND, check, query, reject_insert, run_lab, sql_json
 
 API = "/_matrix/client/v3"
 
@@ -23,7 +23,8 @@ def run(hs, peers):
     recipients = [register("bob"), register("carol")]
 
     # The sequence survives rollback, so a 500 alone cannot satisfy the test.
-    query("""
+    if BACKEND == "postgres":
+        query("""
         CREATE SEQUENCE lab_write_attempt;
         CREATE FUNCTION lab_fail_write() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
@@ -43,7 +44,7 @@ def run(hs, peers):
 
         def inbox():
             return query(f"""
-                SELECT user_id, device_id, sender, content->>'marker', stream_id
+                SELECT user_id, device_id, sender, {sql_json('content', 'marker')}, stream_id
                 FROM to_device_messages WHERE event_type = '{kind}' ORDER BY user_id, stream_id
             """)
 
@@ -53,18 +54,25 @@ def run(hs, peers):
                 WHERE txn_id = 'to_device:{txn}'
             """)
 
-        query(f"""
-            ALTER SEQUENCE lab_write_attempt RESTART WITH 1;
-            CREATE TRIGGER lab_reject AFTER INSERT ON {table}
-                FOR EACH ROW WHEN ({condition}) EXECUTE FUNCTION lab_fail_write('{fail_on}');
-        """)
+        message = f"lab write failure on {table}"
+        if BACKEND == "postgres":
+            query(f"""
+                ALTER SEQUENCE lab_write_attempt RESTART WITH 1;
+                CREATE TRIGGER lab_reject AFTER INSERT ON {table}
+                    FOR EACH ROW WHEN ({condition.format(row="NEW.")}) EXECUTE FUNCTION lab_fail_write('{fail_on}');
+            """)
+        else:
+            reject_insert("lab_reject", table, condition, fail_on, message)
         try:
             status, _ = hs.req("PUT", path, body, token)
             check(status == 500, f"{case} failure returns HTTP 500 (got {status})")
-            check(query("SELECT last_value, is_called FROM lab_write_attempt") == [[str(fail_on), "t"]],
-                  f"the request reached insert {fail_on} on {table}")
+            if BACKEND == "postgres":
+                reached = query("SELECT last_value, is_called FROM lab_write_attempt") == [[str(fail_on), "t"]]
+            else:
+                reached = len(hs.log_lines(message)) > 0
+            check(reached, f"the request reached insert {fail_on} on {table}")
         finally:
-            query(f"DROP TRIGGER lab_reject ON {table}")
+            query("DROP TRIGGER lab_reject" + (f" ON {table}" if BACKEND == "postgres" else ""))
 
         check(inbox() == [], f"the {case} failure leaves both inboxes empty for this send")
         check(marker() == [], f"the {case} failure leaves the transaction ID available")
@@ -78,8 +86,8 @@ def run(hs, peers):
         check(status == 200 and inbox() == rows and marker() == [[alice, device, "$to_device"]],
               f"repeating the successful {case} retry preserves the original rows")
 
-    exercise("inbox", "to_device_messages", "NEW.event_type = 'm.test.atomic.inbox'", 2)
-    exercise("marker", "event_txn_ids", "NEW.txn_id = 'to_device:lab-marker'", 1)
+    exercise("inbox", "to_device_messages", "{row}event_type = 'm.test.atomic.inbox'", 2)
+    exercise("marker", "event_txn_ids", "{row}txn_id = 'to_device:lab-marker'", 1)
 
     for user, recipient, _ in recipients:
         status, reply = hs.req("GET", API + "/sync?timeout=0", token=recipient)

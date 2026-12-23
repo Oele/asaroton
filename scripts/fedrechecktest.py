@@ -25,7 +25,7 @@ Usage: scripts/fedrechecktest.py [--keep]
 """
 import re, time, urllib.parse, uuid
 
-from fedlab import check, query, run_lab, signed_event, wait_for
+from fedlab import SQL_TRUE, check, query, run_lab, signed_event, wait_for
 
 RETRY_SECS = 2
 
@@ -104,7 +104,7 @@ def run(hs, peers):
 
     def stored(event_id):
         rows = query(f"SELECT rejected, outlier FROM events WHERE event_id = '{event_id}'")
-        return tuple(v == "t" for v in rows[0]) if rows else None
+        return tuple(v == SQL_TRUE for v in rows[0]) if rows else None
 
     since, _ = sync()
 
