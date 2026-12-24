@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use asaroton_store::{Direction, Membership, StoredEvent};
+use asaroton_store::{Direction, Membership, StateGroupId, StoredEvent};
 use ruma::{
     DeviceId, OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
     events::{StateEventType, room::member::MembershipState},
@@ -18,12 +18,18 @@ use ruma::{
 use serde_json::{Value, json};
 
 use crate::{
-    Error, Notification, Result, Services, notifier, presence::presence_event, push::UnreadRules,
-    rooms::timeline::sent_by_ignored,
+    Error, Notification, Result, Services, notifier,
+    presence::presence_event,
+    push::UnreadRules,
+    rooms::timeline::{membership_of, sent_by_ignored},
 };
 
 /// The most to-device messages one classic sync answer carries.
 const TO_DEVICE_PER_ANSWER: usize = 100;
+
+/// How many changes of a user's own name or picture in one room a sync looks back through. A
+/// room with more of them since the token is sent whole, like one just joined.
+const MOST_JOINS_BACK: usize = 50;
 
 /// Positions across all streams.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -578,9 +584,7 @@ impl Services {
         // (a changed name or picture) is another matter: the room was the user's before, and
         // what happened in it up to the position has to come now. That room stays, as it was
         // before the change. And so does a leave: the room's last events before it have to
-        // come with it, now or never.
-        let mut still_as_before: HashSet<OwnedRoomId> = HashSet::new();
-        // The rooms that are left to the next answer.
+        // come with it, now or never. The rooms left to the next answer are in `next_time`.
         let mut next_time: HashSet<OwnedRoomId> = HashSet::new();
         let mut kept = Vec::with_capacity(memberships.len());
         for m in memberships {
@@ -590,12 +594,11 @@ impl Services {
                         next_time.insert(m.room_id);
                         continue;
                     }
-                    MembershipState::Join => {
-                        if !self.joined_at(&m.room_id, user, now.events).await? {
-                            next_time.insert(m.room_id);
-                            continue;
-                        }
-                        still_as_before.insert(m.room_id.clone());
+                    MembershipState::Join
+                        if !self.joined_at(&m.room_id, user, now.events).await? =>
+                    {
+                        next_time.insert(m.room_id);
+                        continue;
                     }
                     _ => {}
                 }
@@ -691,16 +694,23 @@ impl Services {
             };
         let mut newly_joined: Vec<OwnedRoomId> = Vec::new();
         for m in &memberships {
-            let changed_in_window = since.is_none_or(|s| m.stream_ordering > s.events)
-                && !(since.is_some() && still_as_before.contains(&m.room_id));
+            let changed_in_window = since.is_none_or(|s| m.stream_ordering > s.events);
             match m.membership {
                 MembershipState::Join => {
-                    let full = req.full_state || since.is_none() || changed_in_window;
+                    // A changed name or picture is a new join too, in a room the client has.
+                    let came_in = match since {
+                        Some(s) => {
+                            changed_in_window
+                                && !self.joined_all_along(m, s.events, now.events).await?
+                        }
+                        None => false,
+                    };
+                    let full = req.full_state || since.is_none() || came_in;
                     let data = room_data.remove(&m.room_id).unwrap_or_default();
                     let refresh_counts = refresh_all_counts
                         || !data.is_empty()
                         || subscription_rooms.contains(&m.room_id);
-                    if changed_in_window && since.is_some() {
+                    if came_in {
                         newly_joined.push(m.room_id.clone());
                     }
                     if let Some(s) = since
@@ -720,7 +730,7 @@ impl Services {
                             now,
                             full,
                             None,
-                            changed_in_window && since.is_some(),
+                            came_in,
                             &ignored,
                             rules,
                             refresh_counts,
@@ -1741,29 +1751,91 @@ impl Services {
     /// Whether `user` was joined to the room as of stream position `position`: the membership
     /// in the state of the room's newest event at or below it.
     async fn joined_at(&self, room_id: &RoomId, user: &UserId, position: i64) -> Result<bool> {
-        let newest = self
-            .store
-            .room_events_in_range(room_id, position + 1, None, Direction::Backwards, 1)
-            .await?;
-        let Some(group) = newest.first().and_then(|e| e.state_group) else {
-            return Ok(false);
+        Ok(self
+            .member_event_at(room_id, user.as_str(), position)
+            .await?
+            .is_some_and(|ev| membership_of(&ev) == "join"))
+    }
+
+    /// Whether the user of `m` was in the room at `since` and has not been out of it up to
+    /// `until`: their membership events in between are joins on top of a join, which only
+    /// change the name or the picture. Someone who left and came back, or who accepted an
+    /// invitation, came in.
+    async fn joined_all_along(&self, m: &Membership, since: i64, until: i64) -> Result<bool> {
+        let mut member = if m.stream_ordering > until {
+            self.member_event_at(&m.room_id, m.user_id.as_str(), until)
+                .await?
+        } else {
+            self.store.get_event(&m.event_id).await?
         };
-        let key = [(StateEventType::RoomMember, user.to_string())];
-        let Some(entry) = self
+        // From the last one back, each with the membership in the state before it.
+        for _ in 0..MOST_JOINS_BACK {
+            let Some(ev) = member.filter(|ev| membership_of(ev) == "join") else {
+                return Ok(false);
+            };
+            if ev.stream_ordering <= since {
+                return Ok(true);
+            }
+            let user = ev.pdu.state_key().unwrap_or_default();
+            // A join through another server is built on what that server knew. When it had not
+            // heard of a leave yet, only our own timeline tells that the user was out.
+            let last = self
+                .member_event_at(&m.room_id, user, ev.stream_ordering - 1)
+                .await?;
+            if last.is_some_and(|l| membership_of(&l) != "join") {
+                return Ok(false);
+            }
+            member = match self.store.state_group_before(ev.pdu.event_id()).await? {
+                Some(group) => self.member_event_in(group, user).await?,
+                None => None,
+            };
+        }
+        Ok(false)
+    }
+
+    /// The membership event of `user` as of stream position `position`.
+    async fn member_event_at(
+        &self,
+        room_id: &RoomId,
+        user: &str,
+        position: i64,
+    ) -> Result<Option<StoredEvent>> {
+        match self.state_group_at(room_id, position).await? {
+            Some(group) => self.member_event_in(group, user).await,
+            None => Ok(None),
+        }
+    }
+
+    /// The membership event of `user` in a state group.
+    async fn member_event_in(
+        &self,
+        group: StateGroupId,
+        user: &str,
+    ) -> Result<Option<StoredEvent>> {
+        let key = [(StateEventType::RoomMember, user.to_owned())];
+        match self
             .store
             .state_at_group_filtered(group, &key)
             .await?
-            .into_iter()
-            .next()
-        else {
-            return Ok(false);
-        };
+            .first()
+        {
+            Some(entry) => Ok(self.store.get_event(&entry.event_id).await?),
+            None => Ok(None),
+        }
+    }
+
+    /// The state after the room's newest event at or below stream position `position`.
+    async fn state_group_at(
+        &self,
+        room_id: &RoomId,
+        position: i64,
+    ) -> Result<Option<StateGroupId>> {
         Ok(self
             .store
-            .get_event(&entry.event_id)
+            .room_events_in_range(room_id, position + 1, None, Direction::Backwards, 1)
             .await?
-            .and_then(|ev| serde_json::from_str::<Value>(ev.pdu.content().get()).ok())
-            .is_some_and(|c| c.get("membership").and_then(Value::as_str) == Some("join")))
+            .first()
+            .and_then(|e| e.state_group))
     }
 
     /// `GET /keys/changes`: whose device lists `user` has to fetch again, and whose they can
@@ -1783,15 +1855,16 @@ impl Services {
             .filter(|m| m.membership == MembershipState::Join)
             .map(|m| m.room_id.clone())
             .collect();
-        let newly_joined: Vec<OwnedRoomId> = memberships
-            .iter()
-            .filter(|m| {
-                m.membership == MembershipState::Join
-                    && m.stream_ordering > from.events
-                    && m.stream_ordering <= to.events
-            })
-            .map(|m| m.room_id.clone())
-            .collect();
+        let mut newly_joined: Vec<OwnedRoomId> = Vec::new();
+        for m in &memberships {
+            if m.membership == MembershipState::Join
+                && m.stream_ordering > from.events
+                && m.stream_ordering <= to.events
+                && !self.joined_all_along(m, from.events, to.events).await?
+            {
+                newly_joined.push(m.room_id.clone());
+            }
+        }
         let changed_in_my_rooms = self
             .store
             .memberships_changed_in_rooms(&all_my_rooms, from.events)

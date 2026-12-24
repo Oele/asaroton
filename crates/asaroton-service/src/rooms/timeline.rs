@@ -1034,7 +1034,7 @@ impl Services {
 }
 
 /// The membership an `m.room.member` event sets (`leave` when malformed).
-fn membership_of(ev: &StoredEvent) -> String {
+pub(crate) fn membership_of(ev: &StoredEvent) -> String {
     serde_json::from_str::<Value>(ev.pdu.content().get())
         .ok()
         .and_then(|c| {
