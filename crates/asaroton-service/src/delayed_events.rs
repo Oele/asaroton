@@ -2,11 +2,7 @@
 //! cancelled, restarted or sent early. Element Call uses them to expire call membership state
 //! when a client drops off.
 
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use asaroton_store::{DelayedEvent, now_ts};
 use ruma::{DeviceId, OwnedEventId, RoomId, UserId};
@@ -47,10 +43,6 @@ pub enum DelayedApi {
 pub struct DelayedEvents {
     /// Woken whenever the schedule changes so the worker recomputes its next deadline.
     pub(crate) wake: tokio::sync::Notify,
-    /// The delayed events being sent this moment. One is marked as finalised before it is
-    /// sent (so that it is sent once) and gets its outcome after; in between it has neither
-    /// an event nor an error, like a cancelled one, and is shown as still scheduled.
-    sending: parking_lot::Mutex<HashSet<String>>,
     /// The delayed events a restart is being handled for, and by how many requests. The worker
     /// leaves these to the restart: one that arrived before the timeout keeps the event, even
     /// when the server takes longer than the time that was left to write it (a busy disk).
@@ -61,22 +53,6 @@ impl DelayedEvents {
     /// Whether a restart of this delayed event is being handled right now.
     fn restart_in_flight(&self, delay_id: &str) -> bool {
         self.restarting.lock().contains_key(delay_id)
-    }
-}
-
-/// A delayed event in [`DelayedEvents::sending`] for as long as this lives.
-struct Sending<'a>(&'a DelayedEvents, String);
-
-impl<'a> Sending<'a> {
-    fn start(delayed: &'a DelayedEvents, delay_id: &str) -> Self {
-        delayed.sending.lock().insert(delay_id.to_owned());
-        Self(delayed, delay_id.to_owned())
-    }
-}
-
-impl Drop for Sending<'_> {
-    fn drop(&mut self) {
-        self.0.sending.lock().remove(&self.1);
     }
 }
 
@@ -275,11 +251,7 @@ impl Services {
         if let Some(k) = ev.state_key {
             v["state_key"] = Value::String(k);
         }
-        if let Some(f) = ev.finalised.filter(|f| {
-            f.event_id.is_some()
-                || f.error.is_some()
-                || !self.delayed.sending.lock().contains(delay_id)
-        }) {
+        if let Some(f) = ev.finalised {
             let mut fin = json!({ "finalised_ts": f.ts });
             if let Some(id) = f.event_id {
                 fin["event_id"] = Value::String(id);
@@ -308,8 +280,10 @@ impl Services {
         // From here on the worker leaves the event to this restart (see `restarting`).
         let _restarting =
             (action == UpdateAction::Restart).then(|| Restarting::start(&self.delayed, delay_id));
-        // A second round only when another request or the worker finalised the event between
-        // reading it and acting on it.
+        // One that is being sent is waited for, and then it is known how that ended.
+        let _turn = self.delayed_turn(user_id, delay_id).await;
+        // A second round only when something else cancelled the event between reading it and
+        // acting on it.
         for _ in 0..2 {
             let ev = self
                 .store
@@ -346,30 +320,11 @@ impl Services {
                 UpdateAction::Restart => {
                     self.store.restart_delayed_event(delay_id, now_ts()).await?
                 }
-                UpdateAction::Send => {
-                    let _sending = Sending::start(&self.delayed, delay_id);
-                    if self
-                        .store
-                        .finalise_delayed_event(delay_id, now_ts())
-                        .await?
-                    {
-                        match self.fire_delayed(ev).await {
-                            Ok(event_id) => {
-                                self.store
-                                    .record_delayed_event_outcome(delay_id, Some(&event_id), None)
-                                    .await?;
-                            }
-                            Err(e) => {
-                                self.store.unfinalise_delayed_event(delay_id).await?;
-                                self.delayed.wake.notify_one();
-                                return Err(e);
-                            }
-                        }
-                        true
-                    } else {
-                        false
-                    }
-                }
+                UpdateAction::Send => match self.fire_delayed(ev, false).await {
+                    Ok(()) => true,
+                    Err(Error::Store(asaroton_store::Error::NotPending)) => false,
+                    Err(e) => return Err(e),
+                },
             };
             if done {
                 self.delayed.wake.notify_one();
@@ -379,36 +334,52 @@ impl Services {
         Err(Error::not_found("No such delayed event."))
     }
 
-    /// Sends a due event (the worker): records the event it became, or cancels it with the
-    /// error that kept it from being sent, as the spec requires.
+    /// Waits until nobody else is changing or sending this delayed event.
+    async fn delayed_turn(&self, user_id: &UserId, delay_id: &str) -> crate::txn::TxnTurn<'_> {
+        self.txn_turn(user_id, None, &format!("delayed-event:{delay_id}"))
+            .await
+    }
+
+    /// Sends a due event (the worker), or cancels it with the error that kept it from being
+    /// sent, as the spec requires.
     async fn send_due(&self, ev: DelayedEvent) -> Result<()> {
         let delay_id = ev.delay_id.clone();
-        let _sending = Sending::start(&self.delayed, &delay_id);
-        // Claimed only if still due: a restart may have been written since the worker read it.
-        if !self
-            .store
-            .finalise_due_delayed_event(&delay_id, now_ts())
-            .await?
-        {
+        let _turn = self.delayed_turn(&ev.user_id, &delay_id).await;
+        // It may have been sent, cancelled or restarted since the worker read it.
+        let now = now_ts();
+        let Some(ev) = (self.store.get_delayed_event(&delay_id).await?)
+            .filter(|ev| ev.running_since.saturating_add(ev.delay_ms) <= now)
+        else {
             return Ok(());
-        }
-        match self.fire_delayed(ev).await {
-            Ok(event_id) => {
-                self.store
-                    .record_delayed_event_outcome(&delay_id, Some(&event_id), None)
-                    .await?;
-            }
+        };
+        match self.fire_delayed(ev, true).await {
+            Ok(()) | Err(Error::Store(asaroton_store::Error::NotPending)) => {}
+            // A database that is busy or away says nothing about the event: it stays due.
+            Err(Error::Store(e)) if e.is_transient() => return Err(e.into()),
             Err(e) => {
                 tracing::debug!(delay_id, error = %e, "delayed event not sent: cancelled");
                 self.store
-                    .record_delayed_event_outcome(&delay_id, None, Some(&e.to_error_json()))
+                    .delayed_event_failed(&delay_id, &e.to_error_json(), now_ts())
                     .await?;
             }
         }
         Ok(())
     }
 
-    async fn fire_delayed(&self, ev: DelayedEvent) -> Result<OwnedEventId> {
+    /// Sends a delayed event, only while it is pending and, for the worker, `due`. The event
+    /// and that it was sent are stored together: a server that is killed has done both or
+    /// neither, and a sync that sees the event has its delay ID (tracker #471).
+    async fn fire_delayed(&self, ev: DelayedEvent, due: bool) -> Result<()> {
+        let delay_id = ev.delay_id.clone();
+        let event_id = self.send_delayed(ev, due).await?;
+        // For what `send_state_as` could not settle; otherwise this finds it done.
+        self.store
+            .delayed_event_sent(&delay_id, &event_id, now_ts())
+            .await?;
+        Ok(())
+    }
+
+    async fn send_delayed(&self, ev: DelayedEvent, due: bool) -> Result<OwnedEventId> {
         if self.store.is_shadow_banned(&ev.user_id).await? {
             return Self::unpublished_event_id();
         }
@@ -433,31 +404,25 @@ impl Services {
                 )
             });
         }
-        match ev.state_key {
+        let sent = asaroton_store::SentAs::Delayed {
+            delay_id: ev.delay_id.clone(),
+            now: now_ts(),
+            due,
+        };
+        match &ev.state_key {
             Some(key) => {
-                self.send_state(
+                self.send_state_as(
                     &ev.room_id,
                     &ev.user_id,
                     &ev.event_type,
-                    &key,
-                    ev.content,
+                    key,
+                    ev.content.clone(),
                     None,
+                    Some(sent),
                 )
                 .await
             }
-            None => {
-                self.send_message(
-                    &ev.room_id,
-                    &ev.user_id,
-                    ev.device_id.as_deref(),
-                    &format!("delayed:{}", ev.delay_id),
-                    &ev.event_type,
-                    ev.content,
-                    None,
-                    ev.sticky,
-                )
-                .await
-            }
+            None => self.send_delayed_message(ev, sent).await,
         }
     }
 }
@@ -484,12 +449,12 @@ pub fn start_worker(services: Arc<Services>) {
     tokio::spawn(async move {
         let mut last_prune: Option<tokio::time::Instant> = None;
         loop {
-            let mut left_to_restart = false;
+            let mut left_for_later = false;
             match services.store.due_delayed_events(now_ts()).await {
                 Ok(due) => {
                     for ev in due {
                         if services.delayed.restart_in_flight(&ev.delay_id) {
-                            left_to_restart = true;
+                            left_for_later = true;
                             continue;
                         }
                         // Between claiming the event and storing what it became, a stop would
@@ -500,6 +465,7 @@ pub fn start_worker(services: Arc<Services>) {
                         let delay_id = ev.delay_id.clone();
                         if let Err(e) = services.send_due(ev).await {
                             tracing::warn!(delay_id, error = %e, "sending a due delayed event failed");
+                            left_for_later = true;
                         }
                     }
                 }
@@ -524,9 +490,9 @@ pub fn start_worker(services: Arc<Services>) {
             let mut wait = next.map_or(Duration::from_secs(60), |due| {
                 Duration::from_millis(u64::try_from(due - now_ts()).unwrap_or(0))
             });
-            if left_to_restart {
-                // Still due in the store until the restart is written; it wakes the worker
-                // when it is done, so don't spin on it meanwhile.
+            if left_for_later {
+                // Still due in the store: until the restart is written, which wakes the worker
+                // when it is done, or as long as the store fails. Don't spin on it meanwhile.
                 wait = wait.max(RESTART_RECHECK);
             }
             tokio::select! {

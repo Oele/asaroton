@@ -507,15 +507,26 @@ pub struct PersistEvent {
     pub forward_extremities: Option<Vec<OwnedEventId>>,
 }
 
-/// The request that an event answers: when its client asks again, it gets that event.
+/// What an event was sent for. It is settled in the transaction that stores the event.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SentAs {
-    pub user_id: OwnedUserId,
-    pub device_id: Option<OwnedDeviceId>,
-    /// The transaction ID with the endpoint it was used on.
-    pub txn_key: String,
-    /// The transaction ID as the client gave it, echoed in `unsigned`.
-    pub client_txn_id: String,
+pub enum SentAs {
+    /// A request with a transaction ID: when the client asks again, it gets this event.
+    Request {
+        user_id: OwnedUserId,
+        device_id: Option<OwnedDeviceId>,
+        /// The transaction ID with the endpoint it was used on.
+        txn_key: String,
+        /// The transaction ID as the client gave it, echoed in `unsigned`.
+        client_txn_id: String,
+    },
+    /// A delayed event (MSC4140), which has to be pending still, or nothing is stored
+    /// ([`Error::NotPending`](crate::Error::NotPending)).
+    Delayed {
+        delay_id: String,
+        now: Ts,
+        /// Whether its timeout must have passed: a restart that was written first wins.
+        due: bool,
+    },
 }
 
 /// What the store reports after persisting an event.

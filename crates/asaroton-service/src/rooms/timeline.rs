@@ -94,26 +94,70 @@ impl Services {
                 .acknowledge_without_delivery(sender, device_id, &txn_key)
                 .await;
         }
+        let ev = self
+            .message_event(
+                room_id,
+                sender,
+                event_type,
+                content,
+                origin_server_ts,
+                sticky,
+            )
+            .await?;
+        self.send_with_txn(ev, device_id, txn_id, &txn_key).await
+    }
+
+    /// The message-like event that a client's `/send` stands for.
+    async fn message_event(
+        &self,
+        room_id: &RoomId,
+        sender: &UserId,
+        event_type: &str,
+        content: Value,
+        origin_server_ts: Option<ruma::MilliSecondsSinceUnixEpoch>,
+        sticky: Option<asaroton_core::sticky::Sticky>,
+    ) -> Result<LocalEvent> {
         // On /send the redaction target is part of the body. A retry must
         // use this path's transaction key even if the body has changed.
-        let ev = if event_type == "m.room.redaction" {
+        if event_type == "m.room.redaction" {
             let target = content
                 .get("redacts")
                 .and_then(Value::as_str)
                 .and_then(|t| ruma::OwnedEventId::try_from(t).ok())
                 .ok_or_else(|| Error::bad_json("Missing `redacts` in redaction content."))?;
             let reason = content.get("reason").and_then(Value::as_str);
-            self.redaction_event(room_id, sender, &target, reason)
-                .await?
+            self.redaction_event(room_id, sender, &target, reason).await
         } else {
             let mut ev =
                 LocalEvent::new(room_id.to_owned(), sender.to_owned(), event_type.to_owned())
                     .content(&content)?;
             ev.origin_server_ts = origin_server_ts;
             ev.sticky = sticky;
-            ev
-        };
-        self.send_with_txn(ev, device_id, txn_id, &txn_key).await
+            Ok(ev)
+        }
+    }
+
+    /// Send a message-like event that was delayed until now.
+    pub(crate) async fn send_delayed_message(
+        &self,
+        delayed: asaroton_store::DelayedEvent,
+        sent: asaroton_store::SentAs,
+    ) -> Result<OwnedEventId> {
+        self.require_joined(&delayed.room_id, &delayed.user_id)
+            .await?;
+        let mut ev = self
+            .message_event(
+                &delayed.room_id,
+                &delayed.user_id,
+                &delayed.event_type,
+                delayed.content,
+                None,
+                delayed.sticky,
+            )
+            .await?;
+        ev.sent_as = Some(sent);
+        let stored = self.send_local_event(ev).await?;
+        Ok(stored.pdu.event_id().to_owned())
     }
 
     /// The caller holds the turn for this endpoint's transaction key.
@@ -124,7 +168,7 @@ impl Services {
         txn_id: &str,
         txn_key: &str,
     ) -> Result<OwnedEventId> {
-        ev.sent_as = Some(asaroton_store::SentAs {
+        ev.sent_as = Some(asaroton_store::SentAs::Request {
             user_id: ev.sender.clone(),
             device_id: device_id.map(ToOwned::to_owned),
             txn_key: txn_key.to_owned(),
@@ -143,6 +187,32 @@ impl Services {
         state_key: &str,
         content: Value,
         origin_server_ts: Option<ruma::MilliSecondsSinceUnixEpoch>,
+    ) -> Result<OwnedEventId> {
+        self.send_state_as(
+            room_id,
+            sender,
+            event_type,
+            state_key,
+            content,
+            origin_server_ts,
+            None,
+        )
+        .await
+    }
+
+    /// The same for what may be a delayed event. That is settled with the event, unless no new
+    /// event of this server's is stored for it: the state is there already, or the membership
+    /// changes over another server.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn send_state_as(
+        &self,
+        room_id: &RoomId,
+        sender: &UserId,
+        event_type: &str,
+        state_key: &str,
+        content: Value,
+        origin_server_ts: Option<ruma::MilliSecondsSinceUnixEpoch>,
+        sent_as: Option<asaroton_store::SentAs>,
     ) -> Result<OwnedEventId> {
         self.require_joined(room_id, sender).await?;
         if event_type == "m.room.create" {
@@ -221,6 +291,7 @@ impl Services {
             .state_key(state_key)
             .content(&content)?;
         ev.origin_server_ts = origin_server_ts;
+        ev.sent_as = sent_as;
         let sent = self.send_local_event(ev).await.map_err(|e| match e {
             // Malformed power-level content fails the auth rules; clients expect 400 for that.
             Error::Matrix {

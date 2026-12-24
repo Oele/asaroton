@@ -217,26 +217,24 @@ async fn sent(db: &dyn Store) {
     let room = Room::new(db, "!sent:here.test").await;
     let message = room.message("@ann:here.test", "sent by a client");
     let redaction = room.redaction("@ann:here.test", &message);
-    let sent_as = |txn: &str| SentAs {
-        user_id: message.pdu.sender().to_owned(),
-        device_id: Some("PHONE".into()),
-        txn_key: format!("send:{txn}"),
-        client_txn_id: txn.to_owned(),
-    };
+    let ann = message.pdu.sender();
+    let phone = ruma::device_id!("PHONE");
     for (event, rule, txn) in [(&message, None, "m1"), (&redaction, Some(LATER), "m2")] {
-        let sent = sent_as(txn);
-        (db.persist_sent_event(event.clone(), rule, sent.clone()))
+        let key = format!("send:{txn}");
+        let sent = SentAs::Request {
+            user_id: ann.to_owned(),
+            device_id: Some(phone.to_owned()),
+            txn_key: key.clone(),
+            client_txn_id: txn.to_owned(),
+        };
+        (db.persist_sent_event(event.clone(), rule, sent))
             .await
             .unwrap();
         let id = event.pdu.event_id();
-        for (device, known) in [(sent.device_id.as_deref(), true), (None, false)] {
-            let answer = (db.get_txn_event(&sent.user_id, device, &sent.txn_key))
-                .await
-                .unwrap();
+        for (device, known) in [(Some(phone), true), (None, false)] {
+            let answer = db.get_txn_event(ann, device, &key).await.unwrap();
             assert_eq!(answer, known.then(|| id.to_owned()));
-            let echo = (db.get_event_txn_id(id, &sent.user_id, device))
-                .await
-                .unwrap();
+            let echo = (db.get_event_txn_id(id, ann, device)).await.unwrap();
             assert_eq!(echo, known.then(|| txn.to_owned()));
         }
     }

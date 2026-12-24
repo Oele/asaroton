@@ -39,7 +39,7 @@ pub struct LocalEvent {
     pub origin_server_ts: Option<MilliSecondsSinceUnixEpoch>,
     /// Sent as a sticky event (MSC4354).
     pub sticky: Option<asaroton_core::sticky::Sticky>,
-    /// The request of the client that it answers, stored with it.
+    /// The request or the delayed event that it was sent for, settled when it is stored.
     pub sent_as: Option<asaroton_store::SentAs>,
 }
 
@@ -524,7 +524,7 @@ impl Services {
     /// Persist an event that passed its checks. A redaction is applied in the same write, or
     /// waits there for the event it names; and an event that a redaction waits for is stored
     /// in its redacted form (tracker #461). `state` is what the sender's power is read from.
-    /// What a client sent is stored with the transaction ID it used, `sent` (tracker #470).
+    /// What it was `sent` for is settled in that write as well (tracker #470, #471).
     pub async fn persist_checked(
         &self,
         event: PersistEvent,

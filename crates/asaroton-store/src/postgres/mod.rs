@@ -398,6 +398,39 @@ where
     ids.into_iter().map(|s| s.as_ref().to_owned()).collect()
 }
 
+/// Settle what an event was sent for, in the transaction that stores it.
+async fn settle_sent(
+    conn: &mut sqlx::PgConnection,
+    sent: &crate::SentAs,
+    event: &ruma::EventId,
+) -> crate::Result<()> {
+    match sent {
+        crate::SentAs::Request {
+            user_id,
+            device_id,
+            txn_key,
+            client_txn_id,
+        } => {
+            rooms::record_txn(
+                conn,
+                user_id,
+                device_id.as_deref(),
+                txn_key,
+                event,
+                Some(client_txn_id),
+            )
+            .await
+        }
+        crate::SentAs::Delayed { delay_id, now, due } => {
+            if delayed_events::sent(conn, delay_id, event, *now, *due).await? {
+                Ok(())
+            } else {
+                Err(crate::Error::NotPending)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fmt::Write as _;

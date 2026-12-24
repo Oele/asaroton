@@ -64,6 +64,10 @@ pub enum Error {
     #[error("refused: {0}")]
     Refused(String),
 
+    /// The delayed event was sent, cancelled or restarted in the meantime.
+    #[error("the delayed event is no longer pending")]
+    NotPending,
+
     /// A conversion between databases failed in one of the tables.
     #[error("table {table}: {error}")]
     Converting {

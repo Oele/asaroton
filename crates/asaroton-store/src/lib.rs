@@ -567,8 +567,8 @@ pub trait EventStore: Send + Sync {
         event: PersistEvent,
         rule: RedactionRule,
     ) -> Result<PersistedEvent>;
-    /// Persist an event that a client sent, together with the transaction ID it sent it with:
-    /// whoever has the event can tell a retry. The rule is for when it is a redaction.
+    /// Persist an event together with what it was sent for: whoever has the event can tell a
+    /// retry, and a delayed event is sent once. The rule is for when it is a redaction.
     async fn persist_sent_event(
         &self,
         event: PersistEvent,
@@ -979,24 +979,24 @@ pub trait DelayedEventStore: Send + Sync {
     ) -> Result<Option<DelayedEvent>>;
     /// The user's pending delayed events.
     async fn delayed_events_for_user(&self, user_id: &UserId) -> Result<Vec<DelayedEvent>>;
-    /// Marks a pending event as sent or cancelled at `now`; `false` if it was not pending (so
-    /// of two callers only one goes on to send it). The outcome is recorded separately.
+    /// Cancels a pending event at `now`; `false` if it was not pending.
     async fn finalise_delayed_event(&self, delay_id: &str, now: i64) -> Result<bool>;
-    /// Like [`Self::finalise_delayed_event`], but only while the event's timeout has passed at
-    /// `now`. The worker claims due events with this: a restart written after it read them,
-    /// or one still being committed (it holds the row, and the claim waits for it), keeps the
-    /// event scheduled instead of losing to a slow write.
-    async fn finalise_due_delayed_event(&self, delay_id: &str, now: i64) -> Result<bool>;
-    /// Makes an event pending again after an explicit send failed (the spec keeps it scheduled).
-    async fn unfinalise_delayed_event(&self, delay_id: &str) -> Result<()>;
-    /// Records how a finalised event ended: the event it became (also kept in
-    /// `event_delay_ids` for `unsigned.delay_id`), or the error that cancelled it.
-    async fn record_delayed_event_outcome(
+    /// Marks a pending event as sent, and keeps for `unsigned.delay_id` which event it became;
+    /// `false` if it was not pending. What is stored with [`SentAs::Delayed`] has this already.
+    async fn delayed_event_sent(
         &self,
         delay_id: &str,
-        event_id: Option<&ruma::EventId>,
-        error: Option<&serde_json::Value>,
-    ) -> Result<()>;
+        event_id: &ruma::EventId,
+        now: i64,
+    ) -> Result<bool>;
+    /// Cancels a pending event with the error that kept it from being sent; `false` if it was
+    /// not pending.
+    async fn delayed_event_failed(
+        &self,
+        delay_id: &str,
+        error: &serde_json::Value,
+        now: i64,
+    ) -> Result<bool>;
     /// Deletes finalised events older than `before`, and beyond the newest `keep_per_user` of
     /// each user; returns how many.
     async fn prune_finalised_delayed_events(&self, before: i64, keep_per_user: i64) -> Result<u64>;

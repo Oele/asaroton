@@ -191,3 +191,36 @@ impl MySqlStore {
         self.pool.close().await;
     }
 }
+
+/// Settle what an event was sent for, in the transaction that stores it.
+async fn settle_sent(
+    conn: &mut sqlx::MySqlConnection,
+    sent: &crate::SentAs,
+    event: &ruma::EventId,
+) -> crate::Result<()> {
+    match sent {
+        crate::SentAs::Request {
+            user_id,
+            device_id,
+            txn_key,
+            client_txn_id,
+        } => {
+            transactions::record(
+                conn,
+                user_id,
+                device_id.as_deref(),
+                txn_key,
+                event,
+                Some(client_txn_id),
+            )
+            .await
+        }
+        crate::SentAs::Delayed { delay_id, now, due } => {
+            if delayed_events::sent(conn, delay_id, event, *now, *due).await? {
+                Ok(())
+            } else {
+                Err(crate::Error::NotPending)
+            }
+        }
+    }
+}

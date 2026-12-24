@@ -112,15 +112,7 @@ impl SqliteStore {
         )
         .await?;
         if let Some(sent) = sent {
-            super::rooms::record_txn(
-                &mut tx,
-                &sent.user_id,
-                sent.device_id.as_deref(),
-                &sent.txn_key,
-                &stored.event_id,
-                Some(&sent.client_txn_id),
-            )
-            .await?;
+            super::settle_sent(&mut tx, &sent, &stored.event_id).await?;
         }
         tx.commit().await?;
         Ok(stored)

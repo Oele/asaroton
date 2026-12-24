@@ -91,6 +91,59 @@ fn ordered(rows: Vec<MySqlRow>, by_deadline: bool) -> Result<Vec<DelayedEvent>> 
     Ok(events.into_iter().map(|(_, _, event)| event).collect())
 }
 
+/// Mark a pending event as sent; `false` if it is not pending, or not `due` when it has to be.
+pub(super) async fn sent(
+    conn: &mut sqlx::MySqlConnection,
+    delay_id: &str,
+    event_id: &EventId,
+    now: Ts,
+    due: bool,
+) -> Result<bool> {
+    let delay_id = delay_id.as_bytes();
+    let event_id = event_id.as_str().as_bytes();
+    // An UPDATE reads the newest committed row (waiting for a restart's lock).
+    let settled = sqlx::query(
+        "UPDATE delayed_events SET finalised_ts=?,finalised_event_id=?
+         WHERE delay_hash=UNHEX(SHA2(?,256)) AND delay_id=? AND finalised_ts IS NULL
+           AND (NOT ? OR running_since+delay_ms<=?)",
+    )
+    .bind(now)
+    .bind(event_id)
+    .bind(delay_id)
+    .bind(delay_id)
+    .bind(due)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    if settled.rows_affected() == 0 {
+        return Ok(false);
+    }
+    sqlx::query(
+        "INSERT INTO event_delay_ids (event_id,user_id,delay_id)
+         SELECT ?,user_id,delay_id FROM delayed_events
+         WHERE delay_hash=UNHEX(SHA2(?,256)) AND delay_id=?
+         ON DUPLICATE KEY UPDATE id=event_delay_ids.id",
+    )
+    .bind(event_id)
+    .bind(delay_id)
+    .bind(delay_id)
+    .execute(&mut *conn)
+    .await?;
+    let exact: bool = sqlx::query_scalar(
+        "SELECT event_id=? FROM event_delay_ids WHERE event_hash=UNHEX(SHA2(?,256)) FOR SHARE",
+    )
+    .bind(event_id)
+    .bind(event_id)
+    .fetch_one(conn)
+    .await?;
+    if !exact {
+        return Err(Error::Refused(
+            "delayed outcome event ID digest collision".into(),
+        ));
+    }
+    Ok(true)
+}
+
 #[retry_deadlocks]
 #[async_trait]
 impl DelayedEventStore for MySqlStore {
@@ -219,82 +272,30 @@ impl DelayedEventStore for MySqlStore {
         Ok(result.rows_affected() != 0)
     }
 
-    async fn finalise_due_delayed_event(&self, delay_id: &str, now: Ts) -> Result<bool> {
-        // An UPDATE reads the newest committed row (waiting for a restart's lock), and `due_ts`
-        // is NULL once the event is finalised.
+    async fn delayed_event_sent(
+        &self,
+        delay_id: &str,
+        event_id: &EventId,
+        now: Ts,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let settled = sent(&mut tx, delay_id, event_id, now, false).await?;
+        tx.commit().await?;
+        Ok(settled)
+    }
+
+    async fn delayed_event_failed(&self, delay_id: &str, error: &Value, now: Ts) -> Result<bool> {
         let result = sqlx::query(
-            "UPDATE delayed_events SET finalised_ts=?
-             WHERE delay_hash=UNHEX(SHA2(?,256)) AND delay_id=? AND due_ts<=?",
+            "UPDATE delayed_events SET finalised_ts=?,finalised_error=?
+             WHERE delay_hash=UNHEX(SHA2(?,256)) AND delay_id=? AND finalised_ts IS NULL",
         )
         .bind(now)
+        .bind(Json(error))
         .bind(delay_id.as_bytes())
         .bind(delay_id.as_bytes())
-        .bind(now)
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() != 0)
-    }
-
-    async fn unfinalise_delayed_event(&self, delay_id: &str) -> Result<()> {
-        sqlx::query(
-            "UPDATE delayed_events SET finalised_ts=NULL,finalised_event_id=NULL,finalised_error=NULL
-             WHERE delay_hash=UNHEX(SHA2(?,256)) AND delay_id=?",
-        )
-        .bind(delay_id.as_bytes())
-        .bind(delay_id.as_bytes())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    async fn record_delayed_event_outcome(
-        &self,
-        delay_id: &str,
-        event_id: Option<&EventId>,
-        error: Option<&Value>,
-    ) -> Result<()> {
-        let delay_id = delay_id.as_bytes();
-        let event_id = event_id.map(|ev| ev.as_str().as_bytes());
-        let mut tx = self.pool.begin().await?;
-        let outcome = sqlx::query(
-            "UPDATE delayed_events SET finalised_event_id=?,finalised_error=?
-             WHERE delay_hash=UNHEX(SHA2(?,256)) AND delay_id=?",
-        )
-        .bind(event_id)
-        .bind(error.map(Json))
-        .bind(delay_id)
-        .bind(delay_id)
-        .execute(&mut *tx)
-        .await?;
-        if let Some(event_id) = event_id
-            && outcome.rows_affected() > 0
-        {
-            sqlx::query(
-                "INSERT INTO event_delay_ids (event_id,user_id,delay_id)
-                 SELECT ?,user_id,delay_id FROM delayed_events
-                 WHERE delay_hash=UNHEX(SHA2(?,256)) AND delay_id=?
-                 ON DUPLICATE KEY UPDATE id=event_delay_ids.id",
-            )
-            .bind(event_id)
-            .bind(delay_id)
-            .bind(delay_id)
-            .execute(&mut *tx)
-            .await?;
-            let exact: bool = sqlx::query_scalar(
-                "SELECT event_id=? FROM event_delay_ids WHERE event_hash=UNHEX(SHA2(?,256)) FOR SHARE"
-            )
-            .bind(event_id)
-            .bind(event_id)
-            .fetch_one(&mut *tx)
-            .await?;
-            if !exact {
-                return Err(Error::Refused(
-                    "delayed outcome event ID digest collision".into(),
-                ));
-            }
-        }
-        tx.commit().await?;
-        Ok(())
     }
 
     async fn prune_finalised_delayed_events(&self, before: Ts, keep_per_user: i64) -> Result<u64> {

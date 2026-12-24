@@ -12,6 +12,10 @@ ROUNDS times, to give the race its chance. Then her second device must see the l
 without a transaction ID (it did not send them), and a redaction sent with a transaction ID
 comes back with it too.
 
+A delayed event (MSC4140) has the same trap: it was stored first and its delay ID after it. Ada's
+device waits for ROUNDS of them in each kind of sync, and each must come with its `delay_id` and
+without a transaction ID, which the client never gave.
+
 Needs what scripts/fedlab.py needs. Takes about a minute.
 
 Usage: scripts/txnechotest.py [--keep]
@@ -132,6 +136,27 @@ def run(hs, peers):
 
     _, _, problem = echo(lambda p: sliding(p, a, "redact"), pos, redact, txn, "m.room.redaction")
     check(problem is None, f"one redaction echo with its transaction ID ({problem or 'matched'})")
+
+    def delayed(kind, poll):
+        pos, _ = poll(None)
+        problems = []
+        for i in range(ROUNDS):
+            body = f"delayed {kind} {i}"
+            st, r = hs.req("PUT", f"/_matrix/client/v3/rooms/{q}/send/m.room.message/{uuid.uuid4().hex}?org.matrix.msc4140.delay=30", {"msgtype": "m.text", "body": body}, a)
+            assert st == 200, r
+            found = None
+            for _ in range(5):
+                pos, events = poll(pos)
+                found = next((e for e in events if e["content"].get("body") == body), None)
+                if found:
+                    break
+            unsigned = found.get("unsigned", {}) if found else {}
+            if unsigned.get("delay_id") != r["delay_id"] or "transaction_id" in unsigned:
+                problems.append((i, {k: unsigned.get(k) for k in ("delay_id", "transaction_id")} if found else "not there"))
+        check(not problems, f"{kind}: a delayed event comes with its delay ID and no transaction ID ({len(problems)} of {ROUNDS} do not{f', first {problems[0]}' if problems else ''})")
+
+    delayed("classic", lambda p: classic(p, a))
+    delayed("sliding", lambda p: sliding(p, a, "delayed"))
 
 
 if __name__ == "__main__":

@@ -5848,6 +5848,24 @@ async fn a_restart_still_being_committed_keeps_the_leave_from_the_worker(pool: P
         sticky: None,
     };
     store.add_delayed_event(&leave).await.unwrap();
+    let d = build_room(&store, &RoomVersionId::V10).await;
+    let delayed_leave = |now: i64| {
+        let event = PersistEvent {
+            pdu: message_in(&d, &format!("sent at {now}")),
+            state: EventState::Existing(d.state_group.unwrap()),
+            soft_failed: false,
+            backfilled: false,
+            stream_ordering: None,
+            current_state_delta: None,
+            forward_extremities: None,
+        };
+        let sent_as = asaroton_store::SentAs::Delayed {
+            delay_id: "leave".into(),
+            now,
+            due: true,
+        };
+        (event, sent_as)
+    };
 
     // The restart (as restart_delayed_event writes it), not yet committed.
     let mut restart = pool.begin().await.unwrap();
@@ -5859,40 +5877,34 @@ async fn a_restart_still_being_committed_keeps_the_leave_from_the_worker(pool: P
     .execute(&mut *restart)
     .await
     .unwrap();
-    // The worker still reads the old timeout and claims the event.
+    // The worker still reads the old timeout and sends the event.
     let due = store.due_delayed_events(26_745).await.unwrap();
     assert_eq!(due.len(), 1);
-    let claim = tokio::spawn({
+    let sending = tokio::spawn({
         let store = store.clone();
-        async move { store.finalise_due_delayed_event("leave", 26_760).await }
+        let event = delayed_leave(26_760);
+        async move { store.persist_sent_event(event.0, None, event.1).await }
     });
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert!(
-        !claim.is_finished(),
-        "the claim waits for the restart's row"
+        !sending.is_finished(),
+        "the write waits for the restart's row"
     );
     restart.commit().await.unwrap();
 
-    assert!(!claim.await.unwrap().unwrap(), "the restart wins");
+    let refused = sending.await.unwrap();
+    assert!(
+        matches!(refused, Err(asaroton_store::Error::NotPending)),
+        "the restart wins: {refused:?}"
+    );
     let ev = store.get_delayed_event_any("leave").await.unwrap().unwrap();
     assert_eq!((ev.running_since, ev.finalised), (23_700, None));
-    // Due again at the restarted timeout; claimed once.
-    assert!(
-        !store
-            .finalise_due_delayed_event("leave", 31_699)
-            .await
-            .unwrap()
-    );
-    assert!(
-        store
-            .finalise_due_delayed_event("leave", 31_700)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !store
-            .finalise_due_delayed_event("leave", 40_000)
-            .await
-            .unwrap()
-    );
+    // Due again at the restarted timeout, and sent once.
+    for (now, sent) in [(31_699, false), (31_700, true), (40_000, false)] {
+        let (event, sent_as) = delayed_leave(now);
+        let id = event.pdu.event_id().to_owned();
+        let stored = store.persist_sent_event(event, None, sent_as).await;
+        assert_eq!(stored.is_ok(), sent, "at {now}: {stored:?}");
+        assert_eq!(store.get_event(&id).await.unwrap().is_some(), sent);
+    }
 }

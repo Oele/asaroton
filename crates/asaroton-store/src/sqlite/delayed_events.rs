@@ -53,6 +53,39 @@ fn from_row(row: &SqliteRow) -> Result<DelayedEvent> {
     })
 }
 
+/// Mark a pending event as sent; `false` if it is not pending, or not `due` when it has to be.
+pub(super) async fn sent(
+    conn: &mut sqlx::SqliteConnection,
+    delay_id: &str,
+    event_id: &EventId,
+    now: Ts,
+    due: bool,
+) -> Result<bool> {
+    let user: Option<String> = sqlx::query_scalar(
+        "UPDATE delayed_events SET finalised_ts = ?1, finalised_event_id = ?2
+         WHERE delay_id = ?3 AND finalised_ts IS NULL AND (NOT ?4 OR running_since + delay_ms <= ?1)
+         RETURNING user_id",
+    )
+    .bind(now)
+    .bind(event_id.as_str())
+    .bind(delay_id)
+    .bind(due)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(user) = user else {
+        return Ok(false);
+    };
+    sqlx::query(
+        "INSERT INTO event_delay_ids (event_id, user_id, delay_id) VALUES (?, ?, ?) ON CONFLICT (event_id) DO NOTHING",
+    )
+    .bind(event_id.as_str())
+    .bind(user)
+    .bind(delay_id)
+    .execute(conn)
+    .await?;
+    Ok(true)
+}
+
 #[async_trait]
 impl DelayedEventStore for SqliteStore {
     async fn add_delayed_event(&self, ev: &DelayedEvent) -> Result<()> {
@@ -143,56 +176,29 @@ impl DelayedEventStore for SqliteStore {
         Ok(claimed.rows_affected() != 0)
     }
 
-    async fn finalise_due_delayed_event(&self, delay_id: &str, now: Ts) -> Result<bool> {
-        let claimed = sqlx::query(
-            "UPDATE delayed_events SET finalised_ts = ?
-             WHERE delay_id = ? AND finalised_ts IS NULL AND running_since + delay_ms <= ?",
-        )
-        .bind(now)
-        .bind(delay_id)
-        .bind(now)
-        .execute(&self.writer)
-        .await?;
-        Ok(claimed.rows_affected() != 0)
-    }
-
-    async fn unfinalise_delayed_event(&self, delay_id: &str) -> Result<()> {
-        sqlx::query(
-            "UPDATE delayed_events SET finalised_ts = NULL, finalised_event_id = NULL, finalised_error = NULL WHERE delay_id = ?",
-        )
-        .bind(delay_id)
-        .execute(&self.writer)
-        .await?;
-        Ok(())
-    }
-
-    async fn record_delayed_event_outcome(
+    async fn delayed_event_sent(
         &self,
         delay_id: &str,
-        event_id: Option<&EventId>,
-        error: Option<&Value>,
-    ) -> Result<()> {
+        event_id: &EventId,
+        now: Ts,
+    ) -> Result<bool> {
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
-        let user: Option<String> = sqlx::query_scalar(
-            "UPDATE delayed_events SET finalised_event_id = ?, finalised_error = ? WHERE delay_id = ? RETURNING user_id",
-        )
-        .bind(event_id.map(EventId::as_str))
-        .bind(error.map(Json))
-        .bind(delay_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if let (Some(user), Some(event_id)) = (user, event_id) {
-            sqlx::query(
-                "INSERT INTO event_delay_ids (event_id, user_id, delay_id) VALUES (?, ?, ?) ON CONFLICT (event_id) DO NOTHING",
-            )
-            .bind(event_id.as_str())
-            .bind(user)
-            .bind(delay_id)
-            .execute(&mut *tx)
-            .await?;
-        }
+        let settled = sent(&mut tx, delay_id, event_id, now, false).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(settled)
+    }
+
+    async fn delayed_event_failed(&self, delay_id: &str, error: &Value, now: Ts) -> Result<bool> {
+        let failed = sqlx::query(
+            "UPDATE delayed_events SET finalised_ts = ?, finalised_error = ?
+             WHERE delay_id = ? AND finalised_ts IS NULL",
+        )
+        .bind(now)
+        .bind(Json(error))
+        .bind(delay_id)
+        .execute(&self.writer)
+        .await?;
+        Ok(failed.rows_affected() != 0)
     }
 
     async fn prune_finalised_delayed_events(&self, before: Ts, keep_per_user: i64) -> Result<u64> {

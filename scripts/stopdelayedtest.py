@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """A server that is told to stop loses no delayed event (MSC4140) that comes due meanwhile.
 
-The server takes a due event off the list and then makes it an event in the room. It used to end
+The server used to take a due event off the list and then make it an event in the room. It ended
 without looking whether it was between the two, and then the event was neither on the list nor in
 the room. Calls use these events for the leave of someone who dropped out.
 
 The room of the test has a policy server, which has to sign each event before it is stored. It takes
 its time, so that the server is certain to be at the event when it is told to stop. A second event
 comes due during the stop, and the next server has to send it.
+
+Then a server is killed while it sends one, which leaves it no time for anything. The next server
+has to send that one too, once (tracker #471).
 
 Needs what scripts/fedlab.py needs.
 
@@ -17,7 +20,7 @@ import signal
 import time
 import urllib.parse
 
-from fedlab import check, run_lab, wait_for
+from fedlab import check, query, run_lab, wait_for
 
 TYPE = "com.example.delayed"
 
@@ -51,7 +54,7 @@ def run(hs, peers):
     schedule("first", 300)
     schedule("second", 1500)
     check(wait_for(lambda: len(peer.policy_requests) > asked, 5), "the server is sending the first event")
-    check(pending() == 1 and not in_room("first"), "which is off the list and not in the room yet")
+    check(pending() == 2 and not in_room("first"), "which is on the list until it is in the room")
     proc = hs.proc
     proc.send_signal(signal.SIGTERM)
     time.sleep(1.7)
@@ -66,6 +69,21 @@ def run(hs, peers):
     for key in ("first", "second"):
         check(wait_for(lambda: in_room(key), 5), f"the {key} is in the room")
         check(wait_for(lambda: at_peer(key), 20), f"and has reached the other server in it")
+
+    peer.policy_mode, peer.policy_hang = "hang", 2.5
+    asked = len(peer.policy_requests)
+    schedule("third", 300)
+    assert wait_for(lambda: len(peer.policy_requests) > asked, 5), "the server does not send the third event"
+    hs.proc.kill()
+    hs.proc.wait()
+    hs.proc = None
+    peer.policy_mode = "sign"
+    hs.start()
+    check(wait_for(lambda: in_room("third"), 20), "an event that a killed server was sending is in the room")
+    check(wait_for(lambda: at_peer("third"), 20), "and has reached the other server in it")
+    time.sleep(1)
+    stored = query(f"SELECT count(*) FROM events WHERE event_type = '{TYPE}' AND state_key = 'third'")[0][0]
+    check(int(stored) == 1 and pending() == 0, f"once ({stored} times, {pending()} on the list)")
 
 
 if __name__ == "__main__":

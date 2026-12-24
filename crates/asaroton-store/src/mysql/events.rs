@@ -84,15 +84,7 @@ impl MySqlStore {
         let retain = self.retain_search_plaintext();
         let stored = write_event(&mut tx, ev, scope, redaction, retain).await?;
         if let Some(sent) = sent {
-            super::transactions::record(
-                &mut tx,
-                &sent.user_id,
-                sent.device_id.as_deref(),
-                &sent.txn_key,
-                &stored.event_id,
-                Some(&sent.client_txn_id),
-            )
-            .await?;
+            super::settle_sent(&mut tx, &sent, &stored.event_id).await?;
         }
         tx.commit().await?;
         Ok(stored)

@@ -109,19 +109,11 @@ async fn one_sender_claims_the_event_and_its_sync_annotation_survives_pruning()
     let alice = user_id!("@alice:example.org");
     let bob = user_id!("@bob:example.org");
     db.add_delayed_event(&pending("send")).await?;
-    let (a, b) = tokio::join!(
-        db.finalise_delayed_event("send", 42),
-        other.finalise_delayed_event("send", 42)
-    );
-    assert_ne!(a.unwrap(), b.unwrap());
-    assert!(db.get_delayed_event("send").await?.is_none());
-    assert!(!db.restart_delayed_event("send", 100).await?);
-
+    db.add_delayed_event(&pending("refused")).await?;
     let error = json!({"errcode":"M_FORBIDDEN","error":"send failed","details":["nested",null]});
-    other
-        .record_delayed_event_outcome("send", None, Some(&error))
-        .await?;
-    let cancelled = db.get_delayed_event_any("send").await?.unwrap();
+    assert!(other.delayed_event_failed("refused", &error, 42).await?);
+    assert!(!db.delayed_event_sent("refused", event, 43).await?);
+    let cancelled = db.get_delayed_event_any("refused").await?.unwrap();
     assert_eq!(
         cancelled.finalised,
         Some(DelayedEventFinalised {
@@ -130,11 +122,16 @@ async fn one_sender_claims_the_event_and_its_sync_annotation_survives_pruning()
             event_id: None
         })
     );
-    other.unfinalise_delayed_event("send").await?;
-    assert_eq!(db.get_delayed_event("send").await?, Some(pending("send")));
-    assert!(db.finalise_delayed_event("send", 43).await?);
-    db.record_delayed_event_outcome("send", Some(event), None)
-        .await?;
+
+    let (a, b) = tokio::join!(
+        db.delayed_event_sent("send", event, 43),
+        other.delayed_event_sent("send", event, 43)
+    );
+    assert_ne!(a.unwrap(), b.unwrap());
+    assert!(db.get_delayed_event("send").await?.is_none());
+    assert!(!db.restart_delayed_event("send", 100).await?);
+    assert!(!db.finalise_delayed_event("send", 44).await?);
+    assert!(!db.delayed_event_failed("send", &json!({}), 44).await?);
     let sent = other.get_delayed_event_any("send").await?.unwrap();
     assert_eq!(
         sent.finalised,
@@ -144,7 +141,7 @@ async fn one_sender_claims_the_event_and_its_sync_annotation_survives_pruning()
             event_id: Some(event.to_string())
         })
     );
-    assert_eq!(db.prune_finalised_delayed_events(44, 10).await?, 1);
+    assert_eq!(db.prune_finalised_delayed_events(44, 10).await?, 2);
     assert!(db.get_delayed_event_any("send").await?.is_none());
     db.close().await;
     other.close().await;
@@ -279,31 +276,5 @@ async fn scheduling_restart_and_state_replacement_respect_due_time_and_state_tup
     let due = db.due_delayed_events(160).await?;
     assert_eq!(ids(&due), ["other-key", "other-room", "timeline"]);
     assert_eq!(due[2].running_since, 150);
-    Ok(())
-}
-
-#[tokio::test]
-async fn the_worker_claims_an_event_only_while_it_is_still_due() -> asaroton_store::Result<()> {
-    let (_dir, _url, store) = database().await;
-    store.add_delayed_event(&pending("leave")).await?; // due at 120
-    assert!(!store.finalise_due_delayed_event("leave", 119).await?);
-    assert!(store.restart_delayed_event("leave", 115).await?); // due at 135
-    assert!(!store.finalise_due_delayed_event("leave", 120).await?);
-    assert_eq!(
-        store
-            .get_delayed_event_any("leave")
-            .await?
-            .unwrap()
-            .finalised,
-        None
-    );
-    assert!(store.finalise_due_delayed_event("leave", 135).await?);
-    assert!(!store.finalise_due_delayed_event("leave", 200).await?);
-    let finalised = store
-        .get_delayed_event_any("leave")
-        .await?
-        .unwrap()
-        .finalised;
-    assert_eq!(finalised.map(|f| f.ts), Some(135));
     Ok(())
 }

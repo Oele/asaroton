@@ -47,6 +47,42 @@ fn sticky_from_row(r: &sqlx::postgres::PgRow) -> Option<Sticky> {
     })
 }
 
+/// Mark a pending event as sent; `false` if it is not pending, or not `due` when it has to be.
+pub(super) async fn sent(
+    conn: &mut sqlx::PgConnection,
+    delay_id: &str,
+    event_id: &ruma::EventId,
+    now: i64,
+    due: bool,
+) -> Result<bool> {
+    // Under READ COMMITTED an UPDATE that waited for another transaction's row lock checks its
+    // WHERE again on the row that transaction committed: a restart wins.
+    let user: Option<String> = sqlx::query_scalar(
+        "UPDATE delayed_events SET finalised_ts = $2, finalised_event_id = $3
+         WHERE delay_id = $1 AND finalised_ts IS NULL AND (NOT $4 OR running_since + delay_ms <= $2)
+         RETURNING user_id",
+    )
+    .bind(delay_id)
+    .bind(now)
+    .bind(event_id.as_str())
+    .bind(due)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(user) = user else {
+        return Ok(false);
+    };
+    sqlx::query(
+        "INSERT INTO event_delay_ids (event_id, user_id, delay_id) VALUES ($1, $2, $3)
+         ON CONFLICT (event_id) DO NOTHING",
+    )
+    .bind(event_id.as_str())
+    .bind(user)
+    .bind(delay_id)
+    .execute(conn)
+    .await?;
+    Ok(true)
+}
+
 #[async_trait]
 impl DelayedEventStore for PostgresStore {
     async fn add_delayed_event(&self, ev: &DelayedEvent) -> Result<()> {
@@ -138,62 +174,35 @@ impl DelayedEventStore for PostgresStore {
         Ok(n > 0)
     }
 
-    async fn finalise_due_delayed_event(&self, delay_id: &str, now: i64) -> Result<bool> {
-        // Under READ COMMITTED an UPDATE that waited for another transaction's row lock checks
-        // its WHERE again on the row that transaction committed: a restart wins.
+    async fn delayed_event_sent(
+        &self,
+        delay_id: &str,
+        event_id: &ruma::EventId,
+        now: i64,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let settled = sent(&mut tx, delay_id, event_id, now, false).await?;
+        tx.commit().await?;
+        Ok(settled)
+    }
+
+    async fn delayed_event_failed(
+        &self,
+        delay_id: &str,
+        error: &serde_json::Value,
+        now: i64,
+    ) -> Result<bool> {
         let n = sqlx::query(
-            "UPDATE delayed_events SET finalised_ts = $2
-             WHERE delay_id = $1 AND finalised_ts IS NULL AND running_since + delay_ms <= $2",
+            "UPDATE delayed_events SET finalised_ts = $2, finalised_error = $3
+             WHERE delay_id = $1 AND finalised_ts IS NULL",
         )
         .bind(delay_id)
         .bind(now)
+        .bind(error)
         .execute(&self.pool)
         .await?
         .rows_affected();
         Ok(n > 0)
-    }
-
-    async fn unfinalise_delayed_event(&self, delay_id: &str) -> Result<()> {
-        sqlx::query(
-            "UPDATE delayed_events SET finalised_ts = NULL, finalised_event_id = NULL, finalised_error = NULL
-             WHERE delay_id = $1",
-        )
-        .bind(delay_id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    async fn record_delayed_event_outcome(
-        &self,
-        delay_id: &str,
-        event_id: Option<&ruma::EventId>,
-        error: Option<&serde_json::Value>,
-    ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        let user: Option<String> = sqlx::query(
-            "UPDATE delayed_events SET finalised_event_id = $2, finalised_error = $3
-             WHERE delay_id = $1 RETURNING user_id",
-        )
-        .bind(delay_id)
-        .bind(event_id.map(ruma::EventId::as_str))
-        .bind(error)
-        .fetch_optional(&mut *tx)
-        .await?
-        .map(|r| r.get(0));
-        if let (Some(user), Some(event_id)) = (user, event_id) {
-            sqlx::query(
-                "INSERT INTO event_delay_ids (event_id, user_id, delay_id) VALUES ($1, $2, $3)
-                 ON CONFLICT (event_id) DO NOTHING",
-            )
-            .bind(event_id.as_str())
-            .bind(user)
-            .bind(delay_id)
-            .execute(&mut *tx)
-            .await?;
-        }
-        tx.commit().await?;
-        Ok(())
     }
 
     async fn prune_finalised_delayed_events(&self, before: i64, keep_per_user: i64) -> Result<u64> {

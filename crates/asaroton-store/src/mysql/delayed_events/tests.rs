@@ -66,19 +66,22 @@ async fn claim_outcome_and_prune(store: &MySqlStore, peer: &MySqlStore) -> Resul
     let b = pending(&long("a"), bob());
     store.add_delayed_event(&a).await?;
     peer.add_delayed_event(&b).await?;
+    for id in ["cancelled", "refused"] {
+        store
+            .add_delayed_event(&pending(id, user_id!("@carol:test")))
+            .await?;
+    }
     let (left, right) = tokio::join!(
-        store.finalise_delayed_event(&a.delay_id, 7),
-        peer.finalise_delayed_event(&a.delay_id, 7)
+        store.finalise_delayed_event("cancelled", 7),
+        peer.finalise_delayed_event("cancelled", 7)
     );
     assert_ne!(left?, right?);
-    assert_eq!(store.get_delayed_event(&a.delay_id).await?, None);
-    assert!(!store.restart_delayed_event(&a.delay_id, 100).await?);
+    assert_eq!(store.get_delayed_event("cancelled").await?, None);
+    assert!(!store.restart_delayed_event("cancelled", 100).await?);
     let error = json!({"errcode":"M_FORBIDDEN","nested":[null,"雪"]});
-    store
-        .record_delayed_event_outcome(&a.delay_id, None, Some(&error))
-        .await?;
+    assert!(store.delayed_event_failed("refused", &error, 7).await?);
     assert_eq!(
-        peer.get_delayed_event_any(&a.delay_id)
+        peer.get_delayed_event_any("refused")
             .await?
             .unwrap()
             .finalised,
@@ -88,12 +91,6 @@ async fn claim_outcome_and_prune(store: &MySqlStore, peer: &MySqlStore) -> Resul
             error: Some(error)
         })
     );
-    peer.unfinalise_delayed_event(&a.delay_id).await?;
-    assert_eq!(
-        store.get_delayed_event(&a.delay_id).await?.as_ref(),
-        Some(&a)
-    );
-    assert!(store.finalise_delayed_event(&a.delay_id, 8).await?);
 
     sqlx::raw_sql(
         "CREATE TRIGGER fail_delay_mapping BEFORE INSERT ON event_delay_ids
@@ -104,20 +101,13 @@ async fn claim_outcome_and_prune(store: &MySqlStore, peer: &MySqlStore) -> Resul
     let event = sent_event("A");
     assert!(
         store
-            .record_delayed_event_outcome(&a.delay_id, Some(&event), None)
+            .delayed_event_sent(&a.delay_id, &event, 8)
             .await
             .is_err()
     );
     assert_eq!(
-        peer.get_delayed_event_any(&a.delay_id)
-            .await?
-            .unwrap()
-            .finalised,
-        Some(DelayedEventFinalised {
-            ts: 8,
-            event_id: None,
-            error: None
-        })
+        store.get_delayed_event(&a.delay_id).await?.as_ref(),
+        Some(&a)
     );
     assert_eq!(
         peer.delay_ids_for_events(alice(), std::slice::from_ref(&event))
@@ -127,9 +117,8 @@ async fn claim_outcome_and_prune(store: &MySqlStore, peer: &MySqlStore) -> Resul
     sqlx::raw_sql("DROP TRIGGER fail_delay_mapping")
         .execute(&store.pool)
         .await?;
-    store
-        .record_delayed_event_outcome(&a.delay_id, Some(&event), None)
-        .await?;
+    assert!(store.delayed_event_sent(&a.delay_id, &event, 8).await?);
+    assert!(!peer.delayed_event_sent(&a.delay_id, &event, 9).await?);
     assert_eq!(
         peer.get_delayed_event_any(&a.delay_id)
             .await?
@@ -141,9 +130,8 @@ async fn claim_outcome_and_prune(store: &MySqlStore, peer: &MySqlStore) -> Resul
             error: None
         })
     );
-    assert!(peer.finalise_delayed_event(&b.delay_id, 9).await?);
-    peer.record_delayed_event_outcome(&b.delay_id, Some(&sent_event("a")), None)
-        .await?;
+    let other = sent_event("a");
+    assert!(peer.delayed_event_sent(&b.delay_id, &other, 9).await?);
 
     for (id, user, ts) in [
         ("extra", alice(), 10),
@@ -163,7 +151,7 @@ async fn claim_outcome_and_prune(store: &MySqlStore, peer: &MySqlStore) -> Resul
             .await?;
         assert!(store.finalise_delayed_event(id, 10).await?);
     }
-    assert_eq!(store.prune_finalised_delayed_events(10, 1).await?, 4);
+    assert_eq!(store.prune_finalised_delayed_events(10, 1).await?, 6);
     for id in [&a.delay_id, &b.delay_id, "extra", &last] {
         assert_eq!(peer.get_delayed_event_any(id).await?, None);
     }
@@ -318,8 +306,6 @@ async fn schedule_state(store: &dyn DelayedEventStore) -> Result<()> {
     assert_eq!(ids(&store.due_delayed_events(110).await?), ["timeline"]);
     assert!(store.restart_delayed_event("timeline", 150).await?);
     assert!(store.restart_delayed_event("timeline", 150).await?);
-    // Restarted: no longer due, so the worker's claim leaves it alone.
-    assert!(!store.finalise_due_delayed_event("timeline", 150).await?);
     assert_eq!(store.next_delayed_event_due().await?, Some(120));
     assert_eq!(store.count_delayed_state_events().await?, 5);
     let room = room_id!("!delayed:test");
