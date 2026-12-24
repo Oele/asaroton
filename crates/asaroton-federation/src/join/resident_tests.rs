@@ -363,9 +363,10 @@ async fn templates_refer_to_events_in_the_form_of_the_room_version(pool: sqlx::P
     }
 }
 
-/// A v1 invite does not tell version 1 from version 2; the join does.
+/// Any server can send an invitation with any version. A join, or a later invitation, puts it
+/// right, until this server has the room's create event.
 #[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
-async fn a_guessed_room_version_is_settled_only_between_1_and_2(pool: sqlx::PgPool) {
+async fn a_room_keeps_its_version_only_once_it_is_certain(pool: sqlx::PgPool) {
     let services = Services::new(config(), Arc::new(PostgresStore::from_pool(pool)))
         .await
         .unwrap();
@@ -373,47 +374,37 @@ async fn a_guessed_room_version_is_settled_only_between_1_and_2(pool: sqlx::PgPo
         let room = services.store.get_room(room_id).await.unwrap();
         room.map(|room| room.room_version)
     };
+    let info = |room_id: &RoomId, room_version: RoomVersionId| RoomInfo {
+        room_id: room_id.to_owned(),
+        room_version,
+        creator: None,
+        is_public: false,
+        created_ts: now_ts(),
+    };
     let remote_room = ruma::room_id!("!old:remote.test");
-    services
-        .settle_room_version(remote_room, &RoomVersionId::V2)
-        .await
-        .unwrap();
-    assert_eq!(version(remote_room).await, None);
-    services
-        .register_room(RoomInfo {
-            room_id: remote_room.to_owned(),
-            room_version: RoomVersionId::V1,
-            creator: None,
-            is_public: false,
-            created_ts: now_ts(),
-        })
-        .await
-        .unwrap();
-    for (given, then) in [
-        (RoomVersionId::V11, RoomVersionId::V1),
-        (RoomVersionId::V2, RoomVersionId::V2),
-        (RoomVersionId::V12, RoomVersionId::V2),
-        (RoomVersionId::V1, RoomVersionId::V1),
-    ] {
+    for given in [RoomVersionId::V1, RoomVersionId::V11, RoomVersionId::V2] {
         services
-            .settle_room_version(remote_room, &given)
+            .register_room_version(info(remote_room, given.clone()))
             .await
             .unwrap();
-        assert_eq!(version(remote_room).await, Some(then));
+        assert_eq!(version(remote_room).await, Some(given));
+        let certain = services.certain_room_version(remote_room).await.unwrap();
+        assert_eq!(certain, None);
     }
 
-    // A room somebody here is in has its version from its create event.
     let alice = register(&services, "alice").await;
     let ours = create_room(
         &services,
         &alice,
-        RoomVersionId::V1,
+        RoomVersionId::V10,
         RoomPreset::PrivateChat,
     )
     .await;
     services
-        .settle_room_version(&ours, &RoomVersionId::V2)
+        .register_room_version(info(&ours, RoomVersionId::V2))
         .await
         .unwrap();
-    assert_eq!(version(&ours).await, Some(RoomVersionId::V1));
+    assert_eq!(version(&ours).await, Some(RoomVersionId::V10));
+    let certain = services.certain_room_version(&ours).await.unwrap();
+    assert_eq!(certain, Some(RoomVersionId::V10));
 }

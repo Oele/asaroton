@@ -195,6 +195,7 @@ impl Federation {
         mj.ver = asaroton_core::SUPPORTED_ROOM_VERSIONS.to_vec();
         let mj_resp = self.client.send(server, mj).await?;
         let version = mj_resp.room_version.unwrap_or(RoomVersionId::V1);
+        self.check_room_version(room_id, &version).await?;
         let rules = room_version::rules(&version)?;
         let template: Value = serde_json::from_str(mj_resp.event.get())?;
 
@@ -420,6 +421,28 @@ impl Federation {
         Ok((join, auth_chain, state_events))
     }
 
+    /// Refuses a room version from another server that is not the one the room has. A room never
+    /// changes version, and its events cannot be read by the rules of another one.
+    async fn check_room_version(&self, room_id: &RoomId, given: &RoomVersionId) -> Result<()> {
+        let rules = room_version::rules(given)?;
+        let id_has_server = room_id.server_name().is_some();
+        let fits = id_has_server
+            == (rules.room_id_format == ruma::room_version_rules::RoomIdFormatVersion::V1);
+        if !fits {
+            return Err(asaroton_service::Error::invalid_param(format!(
+                "The room ID {room_id} is not one of room version {given}."
+            ))
+            .into());
+        }
+        match self.services.certain_room_version(room_id).await? {
+            Some(known) if known != *given => Err(asaroton_service::Error::invalid_param(format!(
+                "The room {room_id} has version {known}, not {given}."
+            ))
+            .into()),
+            _ => Ok(()),
+        }
+    }
+
     /// One event of a `send_join` response, parsed and verified. An event that does not check
     /// out is left out, and that is said in the log: whatever depends on it cannot be checked
     /// either, and a silent gap here is very hard to find afterwards.
@@ -499,8 +522,8 @@ impl Federation {
         via: &ServerName,
     ) -> Result<()> {
         let services = &self.services;
-        let is_new = services
-            .register_room(RoomInfo {
+        services
+            .register_room_version(RoomInfo {
                 room_id: room_id.to_owned(),
                 room_version: version.clone(),
                 creator: state_events
@@ -511,9 +534,6 @@ impl Federation {
                 created_ts: now_ts(),
             })
             .await?;
-        if !is_new {
-            services.settle_room_version(room_id, version).await?;
-        }
 
         // What is to be checked and stored: the response's events...
         let mut all: HashMap<OwnedEventId, Pdu> = HashMap::new();
@@ -1008,6 +1028,10 @@ impl Federation {
                 }
             };
             let version = mk_resp.room_version;
+            if let Err(e) = self.check_room_version(room_id, &version).await {
+                last_err = e;
+                continue;
+            }
             let rules = room_version::rules(&version)?;
             let template: Value = serde_json::from_str(mk_resp.event.get())?;
             let depth = template
@@ -1034,17 +1058,15 @@ impl Federation {
             );
             match self.client.send(server, sk).await {
                 Ok(resp) => {
-                    if services.store.get_room(room_id).await?.is_none() {
-                        services
-                            .register_room(RoomInfo {
-                                room_id: room_id.to_owned(),
-                                room_version: version.clone(),
-                                creator: None,
-                                is_public: false,
-                                created_ts: now_ts(),
-                            })
-                            .await?;
-                    }
+                    services
+                        .register_room_version(RoomInfo {
+                            room_id: room_id.to_owned(),
+                            room_version: version.clone(),
+                            creator: None,
+                            is_public: false,
+                            created_ts: now_ts(),
+                        })
+                        .await?;
                     let delta = knock.state_tuple().map(|(t, k)| CurrentStateDelta {
                         upsert: vec![((t, k.to_owned()), knock.event_id().to_owned())],
                         remove: vec![],
@@ -1576,9 +1598,8 @@ impl Federation {
             .as_ref()
             .and_then(|u| u.as_object()?.get("invite_room_state")?.as_array())
             .map(|state| state.iter().cloned().map(Value::from).collect());
-        let known = self.services.store.get_room(room_id).await?;
         let version = v1_invite_room_version(
-            known.map(|room| room.room_version),
+            self.services.certain_room_version(room_id).await?,
             stripped_state.as_deref().unwrap_or_default(),
         )?;
         let mut signed = self
@@ -1625,6 +1646,7 @@ impl Federation {
         if content.get("membership").and_then(|m| m.as_str()) != Some("invite") {
             return Err(Error::Rejected("not an invite".into()));
         }
+        self.check_room_version(room_id, room_version).await?;
         let stripped_state = stripped_state.map(asaroton_service::sync::received_stripped_state);
         // Rooms identified by their create event: the invite must prove which room it is.
         if rules.room_id_format == ruma::room_version_rules::RoomIdFormatVersion::V2
@@ -1673,17 +1695,15 @@ impl Federation {
         if decision == asaroton_service::invite_filter::InviteDecision::Ignore {
             return Ok(signed);
         }
-        if services.store.get_room(room_id).await?.is_none() {
-            services
-                .register_room(RoomInfo {
-                    room_id: room_id.to_owned(),
-                    room_version: room_version.clone(),
-                    creator: None,
-                    is_public: false,
-                    created_ts: now_ts(),
-                })
-                .await?;
-        }
+        services
+            .register_room_version(RoomInfo {
+                room_id: room_id.to_owned(),
+                room_version: room_version.clone(),
+                creator: None,
+                is_public: false,
+                created_ts: now_ts(),
+            })
+            .await?;
         let delta = pdu.state_tuple().map(|(t, k)| CurrentStateDelta {
             upsert: vec![((t, k.to_owned()), pdu.event_id().to_owned())],
             remove: vec![],
@@ -1848,10 +1868,10 @@ fn falls_back_to_v1_invite(room_version: &RoomVersionId, error: &Error) -> bool 
 }
 
 /// The version of the room that a v1 invite is for. The request does not give one; the spec
-/// has us assume that it is 1 or 2. Which of them: the one this server knows the room by, or
-/// else what the create event in the invite's state says, or else 1, until a join tells (see
-/// `Services::settle_room_version`). A room that is known to be newer is refused: its events
-/// have another form, and in version 1 and 2 the sender chooses an event's ID.
+/// has us assume that it is 1 or 2. Which of them: the `known` one, if this server is sure of
+/// it, or else what the create event in the invite's state says, or else 1, until a join tells
+/// (see `Services::register_room_version`). A room that is known to be newer is refused: its
+/// events have another form, and in version 1 and 2 the sender chooses an event's ID.
 fn v1_invite_room_version(
     known: Option<RoomVersionId>,
     stripped_state: &[Value],

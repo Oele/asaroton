@@ -11,7 +11,9 @@ use ruma::{
     CanonicalJsonObject, CanonicalJsonValue, EventId, MilliSecondsSinceUnixEpoch, OwnedEventId,
     OwnedRoomId, OwnedUserId, RoomId, RoomVersionId, UInt, UserId,
     events::{StateEventType, TimelineEventType},
-    room_version_rules::{EventIdFormatVersion, RoomIdFormatVersion, RoomVersionRules},
+    room_version_rules::{
+        EventIdFormatVersion, EventsReferenceFormatVersion, RoomIdFormatVersion, RoomVersionRules,
+    },
     signatures::reference_hash,
     state_res::Event,
 };
@@ -78,13 +80,16 @@ impl Pdu {
             OwnedEventId::try_from(format!("${hash}"))?
         };
 
-        Self::parse(raw, rules, event_id)
+        let pairs = rules.events_reference_format == EventsReferenceFormatVersion::V1;
+        Self::parse(raw, rules, event_id, pairs)
     }
 
+    /// `pairs`: whether `prev_events` and `auth_events` may have `[event_id, {hashes}]` pairs.
     fn parse(
         raw: CanonicalJsonObject,
         rules: &RoomVersionRules,
         event_id: OwnedEventId,
+        pairs: bool,
     ) -> Result<Self> {
         let event_type: TimelineEventType = required_str(&raw, "type")?.into();
         let sender = OwnedUserId::try_from(required_str(&raw, "sender")?)?;
@@ -134,8 +139,8 @@ impl Pdu {
             _ => return Err(Error::InvalidPdu("missing or invalid `content`".into())),
         };
 
-        let prev_events = event_id_list(&raw, "prev_events", rules)?;
-        let auth_events = event_id_list(&raw, "auth_events", rules)?;
+        let prev_events = event_id_list(&raw, "prev_events", pairs)?;
+        let auth_events = event_id_list(&raw, "auth_events", pairs)?;
 
         let redacts = if event_type == TimelineEventType::RoomRedaction {
             let field = if rules.redaction.content_field_redacts {
@@ -174,7 +179,8 @@ impl Pdu {
     }
 
     /// Like [`Pdu::from_canonical`], but trusts `event_id` instead of recomputing the reference
-    /// hash. For loading events we persisted ourselves.
+    /// hash. For loading events we persisted ourselves: an invite may have been stored before
+    /// the version of its room was certain, so both forms of references are read.
     pub fn from_canonical_trusted(
         mut raw: CanonicalJsonObject,
         rules: &RoomVersionRules,
@@ -185,7 +191,7 @@ impl Pdu {
         } else {
             raw.remove("event_id");
         }
-        Self::parse(raw, rules, event_id)
+        Self::parse(raw, rules, event_id, true)
     }
 
     /// Parse a PDU from JSON bytes.
@@ -493,23 +499,16 @@ fn required_str<'a>(obj: &'a CanonicalJsonObject, key: &str) -> Result<&'a str> 
 /// given: the auth rules reject an event with two entries for one type and state key, and an
 /// event ID named twice is that (tracker #148: they were left out here, so the rule never saw
 /// them, and events that other servers reject were accepted).
-fn event_id_list(
-    obj: &CanonicalJsonObject,
-    key: &str,
-    rules: &RoomVersionRules,
-) -> Result<Vec<OwnedEventId>> {
+fn event_id_list(obj: &CanonicalJsonObject, key: &str, pairs: bool) -> Result<Vec<OwnedEventId>> {
     let Some(CanonicalJsonValue::Array(items)) = obj.get(key) else {
         return Err(Error::InvalidPdu(format!("missing or invalid `{key}`")));
     };
     let mut out = Vec::with_capacity(items.len());
     let mut seen = BTreeSet::new();
     for item in items {
-        let id = match (item, &rules.events_reference_format) {
-            (CanonicalJsonValue::String(s), _) => s.as_str(),
-            (
-                CanonicalJsonValue::Array(pair),
-                ruma::room_version_rules::EventsReferenceFormatVersion::V1,
-            ) => match pair.first() {
+        let id = match item {
+            CanonicalJsonValue::String(s) => s.as_str(),
+            CanonicalJsonValue::Array(pair) if pairs => match pair.first() {
                 Some(CanonicalJsonValue::String(s)) => s.as_str(),
                 _ => return Err(Error::InvalidPdu(format!("invalid entry in `{key}`"))),
             },

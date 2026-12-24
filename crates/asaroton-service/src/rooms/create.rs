@@ -64,30 +64,41 @@ impl Services {
         Ok(is_new)
     }
 
-    /// Whether a room has version 1 or 2, now that its create event says so. An invitation
-    /// over version 1 of the federation API tells only that it is one of the two, and the room
-    /// may have been registered with the other one. Only for a room nobody here is in yet, and
-    /// only between these two: their events have the same form, so what is stored of the room
-    /// stays valid. (They differ in state resolution.)
-    pub async fn settle_room_version(
-        &self,
-        room_id: &RoomId,
-        version: &RoomVersionId,
-    ) -> Result<()> {
-        let old = |v: &RoomVersionId| matches!(v, RoomVersionId::V1 | RoomVersionId::V2);
-        let Some(known) = self.store.get_room(room_id).await? else {
+    /// The version of a room, if this server is sure of it: it has the room's state, and the
+    /// create event in that has the version. An invitation tells one too, but any server can
+    /// send that, for any room and with any version.
+    pub async fn certain_room_version(&self, room_id: &RoomId) -> Result<Option<RoomVersionId>> {
+        let create = StateEventType::RoomCreate;
+        if self
+            .store
+            .current_state_event(room_id, &create, "")
+            .await?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let room = self.store.get_room(room_id).await?;
+        Ok(room.map(|room| room.room_version))
+    }
+
+    /// Registers a room by what is now known of its version, also when an earlier invitation
+    /// told another one. The version that is certain (see
+    /// [`certain_room_version`](Self::certain_room_version)) stays; the caller has compared.
+    pub async fn register_room_version(&self, room: RoomInfo) -> Result<()> {
+        let (room_id, version) = (room.room_id.clone(), room.room_version.clone());
+        if self.register_room(room).await? {
+            return Ok(());
+        }
+        let known = self.store.get_room(&room_id).await?;
+        let Some(known) = known.filter(|known| known.room_version != version) else {
             return Ok(());
         };
-        if known.room_version == *version || !old(&known.room_version) || !old(version) {
+        if self.certain_room_version(&room_id).await?.is_some() {
             return Ok(());
         }
-        let joined = self.store.members(room_id, Some("join")).await?;
-        if joined.iter().any(|m| self.is_local(&m.user_id)) {
-            return Ok(());
-        }
-        tracing::info!(%room_id, was = %known.room_version, now = %version, "the room's create event gives another version than was assumed for its invitation");
-        self.store.set_room_version(room_id, version).await?;
-        self.forget_room_context(room_id);
+        tracing::info!(%room_id, was = %known.room_version, now = %version, "a room has another version than an earlier invitation said");
+        self.store.set_room_version(&room_id, &version).await?;
+        self.forget_room_context(&room_id);
         Ok(())
     }
 
