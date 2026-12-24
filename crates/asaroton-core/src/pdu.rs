@@ -390,11 +390,23 @@ impl Pdu {
         // applied by the clients that look in the old place.
         // Both get the target this server went by, also where the other place holds
         // something of its own: an event from another server may name one event where its
-        // room version looks and another where it does not.
-        if let Some(target) = &self.inner.redacts {
-            obj.insert("redacts".into(), target.as_str().into());
-            if let Some(CanonicalJsonValue::Object(content)) = obj.get_mut("content") {
-                content.insert("redacts".into(), target.as_str().into());
+        // room version looks and another where it does not. One that names an event only
+        // where its room version does not look redacts nothing, and nobody checked whether
+        // its sender may: clients are not to act on it either.
+        if self.inner.event_type == TimelineEventType::RoomRedaction {
+            let content = obj
+                .get_mut("content")
+                .and_then(CanonicalJsonValue::as_object_mut);
+            if let Some(target) = &self.inner.redacts {
+                if let Some(content) = content {
+                    content.insert("redacts".into(), target.as_str().into());
+                }
+                obj.insert("redacts".into(), target.as_str().into());
+            } else {
+                if let Some(content) = content {
+                    content.remove("redacts");
+                }
+                obj.remove("redacts");
             }
         }
         canonical::to_json_value(obj)

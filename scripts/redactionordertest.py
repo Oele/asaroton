@@ -14,6 +14,8 @@ stayed readable for good. In rooms of version 1, 10, 11 and 12, with two mock se
     after a restart in between. A redaction at a gap does not hide the gap from clients;
   * a user of the same server as the event's sender may redact it. One of another server may not,
     unless they have the power; nor may a redaction reach into another room. Those stay hidden;
+  * one that names its target where the room version does not look redacts nothing, and clients get
+    it, if at all, without a target (tracker #473);
   * a second redaction of an event is shown, and the first stays the reason;
   * in version 1 the auth rules judge a redaction, and clients get it at once: also one that
     redacts itself, and two that redact each other;
@@ -273,6 +275,17 @@ def scenario(hs, peers):
         both_ways(far, eve, True, "a user of the same server redacts it")
         both_ways(other, mal, False, "one of another server does not")
         both_ways(other, mod, True, "one of another server with the power does")
+        # The target where this room version does not look: such a redaction does nothing.
+        target = room.message(far, bob, body="for all")
+        room.push(far, target)
+        if version in ("11", "12"):
+            stray = room.event(other, mal, "m.room.redaction", {}, redacts=target)
+        else:
+            stray = room.event(other, mal, "m.room.redaction", {"redacts": target})
+        room.push(other, stray)
+        got = [e for e in (room.seen(stray), room.history().get(stray)) if e]
+        named = [e.get("redacts") or e["content"].get("redacts") for e in got]
+        check(room.whole(target) and not any(named), f"nor does one that names the message in the wrong place, and clients are not told of a target ({named})")
 
         print("-- more than one")
         message = room.message(far, bob)

@@ -440,6 +440,23 @@ fn a_redaction_served_to_clients_names_its_target_in_both_places() {
     let served = two_faced.to_client_json();
     assert_eq!(served["redacts"], json!(msg.event_id()));
     assert_eq!(served["content"]["redacts"], json!(msg.event_id()));
+
+    // One that names an event only where its room version does not look redacts nothing, and
+    // nobody checked it: clients get no target (tracker #473).
+    let stray = PduBuilder::new(
+        user_id!("@alice:example.org").to_owned(),
+        TimelineEventType::RoomRedaction,
+    )
+    .room_id(msg.room_id().to_owned())
+    .content(&json!({ "redacts": msg.event_id(), "reason": "none" }))
+    .unwrap()
+    .depth(UInt::from(52u32))
+    .build(&room.rules, &room.key, server_name!("example.org"))
+    .unwrap();
+    assert_eq!(stray.redacts(), None);
+    let served = stray.to_client_json();
+    assert!(served.get("redacts").is_none(), "{served}");
+    assert_eq!(served["content"], json!({ "reason": "none" }));
 }
 
 #[test]
