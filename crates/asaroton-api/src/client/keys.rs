@@ -319,6 +319,7 @@ pub async fn upload_signing(
         let outcome = services
             .uia
             .step(
+                "keys/device_signing/upload",
                 flows,
                 req.body.auth.as_ref(),
                 Some(sender.user_id.clone()),

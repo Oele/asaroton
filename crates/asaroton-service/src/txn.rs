@@ -105,6 +105,12 @@ impl Services {
             .await
     }
 
+    /// Waits for the turn of a call in an interactive authentication session. A client that got
+    /// no answer sends the last stage again, perhaps while the first is still being worked on.
+    pub async fn uia_turn(&self, session: &str) -> TxnTurn<'_> {
+        self.txn_turns.take(format!("\nuia\n{session}")).await
+    }
+
     /// Waits for the turn to change this user's push rules: see
     /// [`Services::push_rules_to_change`].
     pub(crate) async fn push_rules_turn(&self, user_id: &UserId) -> TxnTurn<'_> {

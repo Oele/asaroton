@@ -3,6 +3,10 @@
 //! A UIA-protected endpoint declares the flows it accepts. The client first calls without
 //! `auth`, receives a 401 with the flows and a session ID, then repeats the call with `auth`
 //! for each stage until one flow is complete.
+//!
+//! A session belongs to the call it was started for: it does not authorize another one. When
+//! the call has been carried out and its answer got lost, the client repeats the last stage;
+//! what may not be done twice is then answered from [`UiaSessions::finished`].
 
 use std::{
     collections::BTreeMap,
@@ -13,7 +17,10 @@ use dashmap::DashMap;
 use ruma::{
     OwnedUserId,
     api::{
-        client::uiaa::{AuthData, AuthFlow, AuthType, UiaaInfo},
+        client::{
+            account::register,
+            uiaa::{AuthData, AuthFlow, AuthType, UiaaInfo},
+        },
         error::{ErrorKind, StandardErrorBody},
     },
 };
@@ -40,6 +47,8 @@ pub struct UiaSession {
     pub flows: Vec<AuthFlow>,
     pub completed: Vec<AuthType>,
     pub created: Instant,
+    /// The call the session was started for: the endpoint, with what its path names.
+    pub operation: String,
     /// The user the session was started for, when known (e.g. password change).
     pub user_id: Option<OwnedUserId>,
     /// Request-specific data a handler wants to remember across stages.
@@ -49,10 +58,49 @@ pub struct UiaSession {
     email_session: Option<VerifiedEmailSession>,
 }
 
+/// The answer to a call that was carried out.
+#[derive(Clone)]
+pub enum FinishedAnswer {
+    /// Nothing but that it was done.
+    Done,
+    Registered(Box<register::v3::Response>),
+}
+
+impl std::fmt::Debug for FinishedAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Done => "Done",
+            // Without the access token.
+            Self::Registered(_) => "Registered",
+        })
+    }
+}
+
+/// A digest of everything that was asked in a call, its secrets included: only the same request
+/// gets the answer again.
+pub type RequestDigest = [u8; 32];
+
+struct Finished {
+    at: Instant,
+    request: RequestDigest,
+    answer: FinishedAnswer,
+}
+
 /// In-memory UIA session store.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct UiaSessions {
     sessions: DashMap<String, UiaSession>,
+    /// By session ID. An answer to a registration has an access token in it.
+    finished: DashMap<String, Finished>,
+}
+
+impl std::fmt::Debug for UiaSessions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UiaSessions")
+            .field("sessions", &self.sessions.len())
+            .field("finished", &self.finished.len())
+            .finish()
+    }
 }
 
 /// Result of checking a request's `auth` against a session.
@@ -100,10 +148,33 @@ impl UiaSessions {
         let now = Instant::now();
         self.sessions
             .retain(|_, s| now.duration_since(s.created) < SESSION_TTL);
+        self.finished
+            .retain(|_, f| now.duration_since(f.at) < SESSION_TTL);
+    }
+
+    /// Keep the answer to a call that was carried out, for a client that did not get it.
+    pub fn finish(&self, session: String, request: RequestDigest, answer: FinishedAnswer) {
+        self.finished.insert(
+            session,
+            Finished {
+                at: Instant::now(),
+                request,
+                answer,
+            },
+        );
+    }
+
+    /// The answer of a call that was carried out in this session, for the same request.
+    pub fn finished(&self, session: &str, request: &RequestDigest) -> Option<FinishedAnswer> {
+        self.finished
+            .get(session)
+            .filter(|f| f.at.elapsed() < SESSION_TTL && f.request == *request)
+            .map(|f| f.answer.clone())
     }
 
     /// Run one round of UIA.
     ///
+    /// * `operation`: the call that needs it. A session started for another one is refused.
     /// * `flows`: the flows this endpoint accepts.
     /// * `auth`: the client's `auth` dict, if any.
     /// * `user_id`: the authenticated user if the endpoint is called with an access token.
@@ -111,6 +182,7 @@ impl UiaSessions {
     /// * `check_stage`: validates the stage in `auth` (async, since passwords hit the store).
     pub async fn step<F>(
         &self,
+        operation: &str,
         flows: Vec<AuthFlow>,
         auth: Option<&AuthData>,
         user_id: Option<OwnedUserId>,
@@ -124,15 +196,30 @@ impl UiaSessions {
 
         let params = Some(params.unwrap_or_else(|| serde_json::json!({})));
         let Some(auth) = auth else {
-            return UiaOutcome::Incomplete(Box::new(self.new_session(flows, user_id, params)));
+            return UiaOutcome::Incomplete(Box::new(
+                self.new_session(operation, flows, user_id, params),
+            ));
         };
+
+        // The session stays as it was: the call it is for can still be completed.
+        if auth.session().is_some_and(|id| {
+            self.sessions
+                .get(id)
+                .is_some_and(|s| s.user_id == user_id && s.operation != operation)
+        }) {
+            return UiaOutcome::Rejected {
+                kind: ErrorKind::Forbidden,
+                message: "This authentication session was started for another request.".into(),
+            };
+        }
 
         let stage_type = auth.auth_type();
         // Continue only the flows and public parameters shown by this handler for this user.
         // In particular, changing the terms URL or revision calls for a fresh challenge.
         let found = auth.session().and_then(|id| {
             self.sessions.remove_if(id, |_, session| {
-                session.user_id == user_id
+                session.operation == operation
+                    && session.user_id == user_id
                     && session.params == params
                     && session
                         .flows
@@ -146,7 +233,7 @@ impl UiaSessions {
         let (session_id, mut session) = if let Some(found) = found {
             found
         } else {
-            let info = self.new_session(flows, user_id.clone(), params);
+            let info = self.new_session(operation, flows, user_id.clone(), params);
             // A terms submission is consent only after the client received the policy.
             if stage_type == Some(AuthType::Terms) {
                 return UiaOutcome::Incomplete(Box::new(info));
@@ -235,6 +322,7 @@ impl UiaSessions {
 
     fn new_session(
         &self,
+        operation: &str,
         flows: Vec<AuthFlow>,
         user_id: Option<OwnedUserId>,
         params: Option<serde_json::Value>,
@@ -244,6 +332,7 @@ impl UiaSessions {
             flows,
             completed: Vec::new(),
             created: Instant::now(),
+            operation: operation.to_owned(),
             user_id,
             params,
             stage_evidence: BTreeMap::new(),
@@ -281,4 +370,92 @@ fn info_for(id: &str, session: &UiaSession, error: Option<StandardErrorBody>) ->
         .as_ref()
         .and_then(|p| serde_json::value::to_raw_value(p).ok());
     info
+}
+
+#[cfg(test)]
+mod tests {
+    use ruma::{api::client::uiaa::Dummy, owned_user_id};
+
+    use super::*;
+
+    fn dummy(session: &str) -> AuthData {
+        let mut dummy = Dummy::new();
+        dummy.session = Some(session.to_owned());
+        AuthData::Dummy(dummy)
+    }
+
+    async fn step(
+        sessions: &UiaSessions,
+        operation: &str,
+        auth: Option<&AuthData>,
+        user: Option<OwnedUserId>,
+    ) -> UiaOutcome {
+        let flows = vec![AuthFlow::new(vec![AuthType::Dummy])];
+        sessions
+            .step(operation, flows, auth, user, None, async |_, _, _, _| {
+                StageResult::Passed { user_id: None }
+            })
+            .await
+    }
+
+    async fn begin(sessions: &UiaSessions, operation: &str, user: Option<OwnedUserId>) -> String {
+        match step(sessions, operation, None, user).await {
+            UiaOutcome::Incomplete(info) => info.session.unwrap(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_completes_only_the_call_it_was_started_for() {
+        let sessions = UiaSessions::default();
+        let user = Some(owned_user_id!("@alice:test"));
+        let auth = dummy(&begin(&sessions, "devices/A", user.clone()).await);
+        for _ in 0..2 {
+            assert!(matches!(
+                step(&sessions, "devices/B", Some(&auth), user.clone()).await,
+                UiaOutcome::Rejected {
+                    kind: ErrorKind::Forbidden,
+                    ..
+                }
+            ));
+        }
+        assert!(matches!(
+            step(&sessions, "devices/A", Some(&auth), user).await,
+            UiaOutcome::Complete { .. }
+        ));
+    }
+
+    #[test]
+    fn a_finished_call_is_answered_again_for_the_same_request_only() {
+        let sessions = UiaSessions::default();
+        assert!(sessions.finished("one", &[1; 32]).is_none());
+        let mut answer = register::v3::Response::new(owned_user_id!("@alice:test"));
+        answer.access_token = Some("secret".to_owned());
+        sessions.finish(
+            "one".to_owned(),
+            [1; 32],
+            FinishedAnswer::Registered(Box::new(answer)),
+        );
+        let Some(FinishedAnswer::Registered(again)) = sessions.finished("one", &[1; 32]) else {
+            panic!("the answer is gone");
+        };
+        assert_eq!(again.access_token.as_deref(), Some("secret"));
+        assert!(sessions.finished("one", &[2; 32]).is_none());
+        assert!(sessions.finished("two", &[1; 32]).is_none());
+        let shown = format!("{sessions:?} {:?}", sessions.finished("one", &[1; 32]));
+        assert!(!shown.contains("secret"), "{shown}");
+    }
+
+    #[test]
+    fn a_finished_call_is_forgotten_with_the_time_of_a_session() {
+        let sessions = UiaSessions::default();
+        sessions.finish("one".to_owned(), [1; 32], FinishedAnswer::Done);
+        let Some(long_ago) = Instant::now().checked_sub(SESSION_TTL) else {
+            return; // The machine has not been up for that long.
+        };
+        sessions.finished.get_mut("one").unwrap().at = long_ago;
+        assert!(sessions.finished("one", &[1; 32]).is_none());
+        sessions.evict_expired();
+        assert!(sessions.finished.is_empty());
+    }
 }

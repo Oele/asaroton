@@ -30,6 +30,19 @@ pub fn registration_invitation_digest(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
 }
 
+/// Digest of what a request asks, to know the same one again: see
+/// [`asaroton_auth::UiaSessions::finished`]. The session makes it of no use anywhere else.
+pub fn uia_request_digest(session: &str, parts: &[Option<&str>]) -> asaroton_auth::RequestDigest {
+    let mut digest = Sha256::new();
+    for part in std::iter::once(&Some(session)).chain(parts) {
+        // With its length: "ab", "c" is not "a", "bc", and an absent part is not an empty one.
+        let length = part.map_or(u64::MAX, |p| p.len() as u64);
+        digest.update(length.to_be_bytes());
+        digest.update(part.unwrap_or_default().as_bytes());
+    }
+    digest.finalize().into()
+}
+
 fn invalid_registration_email_proof() -> Error {
     Error::matrix(
         ruma::api::error::ErrorKind::ThreepidAuthFailed,
@@ -918,5 +931,24 @@ impl Services {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::uia_request_digest as digest;
+
+    #[test]
+    fn a_request_digest_tells_requests_apart() {
+        let one = digest("s", &[Some("ab"), Some("c"), None]);
+        assert_eq!(one, digest("s", &[Some("ab"), Some("c"), None]));
+        for (session, parts) in [
+            ("t", [Some("ab"), Some("c"), None]),
+            ("s", [Some("a"), Some("bc"), None]),
+            ("s", [Some("ab"), Some("c"), Some("")]),
+            ("s", [Some("ab"), None, Some("c")]),
+        ] {
+            assert_ne!(one, digest(session, &parts), "{session} {parts:?}");
+        }
     }
 }

@@ -67,6 +67,10 @@ def exercise(hs):
     assert status == 200 and account["user_id"] == f"@{names[winner]}:{hs.name}"
     state = request("GET",path)
     assert (state["pending"],state["completed"]) == (0,1)
+    # The answer may have been lost: the last stage again gives it again, and takes no place.
+    status, repeated = stage(names[winner],sessions[winner],TERMS_STAGE)
+    assert status == 200 and repeated == account
+    assert request("GET",path)["completed"] == 1
     request("PUT",path,{"uses_allowed":None})
     assert valid(hs,generated["token"])
 

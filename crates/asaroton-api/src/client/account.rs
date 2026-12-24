@@ -2,10 +2,10 @@
 
 use std::time::Duration;
 
-use asaroton_auth::{Sender, StageResult, UiaOutcome, uia::VerifiedEmailSession};
+use asaroton_auth::{FinishedAnswer, Sender, StageResult, UiaOutcome, uia::VerifiedEmailSession};
 use asaroton_service::{
     Services,
-    account::{Registration, registration_invitation_digest},
+    account::{Registration, registration_invitation_digest, uia_request_digest},
     remote_profiles::Freshness,
 };
 use asaroton_store::{RegistrationEmail, ThreepidPurpose};
@@ -33,16 +33,19 @@ use ruma::{
 use crate::{AppState, Error, Result, Ruma};
 
 /// Run UIA for an endpoint that authenticates the *current* user (password change, device
-/// deletion, deactivation): the password stage must match the sender.
+/// deletion, deactivation): the password stage must match the sender. `operation` is the call:
+/// the endpoint, with what its path names. Returns the session that is complete.
 async fn uia_for_sender(
     services: &Services,
     sender: &Sender,
+    operation: &str,
     auth: Option<&AuthData>,
-) -> Result<()> {
+) -> Result<String> {
     let flows = vec![AuthFlow::new(vec![AuthType::Password])];
     let outcome = services
         .uia
         .step(
+            operation,
             flows,
             auth,
             Some(sender.user_id.clone()),
@@ -51,7 +54,7 @@ async fn uia_for_sender(
         )
         .await;
     match outcome {
-        UiaOutcome::Complete { .. } => Ok(()),
+        UiaOutcome::Complete { session, .. } => Ok(session),
         UiaOutcome::Incomplete(info) => Err(Error::Uiaa(info)),
         UiaOutcome::Rejected { kind, message } => {
             Err(Error::matrix(kind, http::StatusCode::FORBIDDEN, message))
@@ -64,12 +67,14 @@ async fn uia_for_sender(
 async fn uia_unless_appservice(
     services: &Services,
     sender: &Sender,
+    operation: &str,
     auth: Option<&AuthData>,
 ) -> Result<()> {
     if sender.appservice_id.is_some() {
         return Ok(());
     }
-    uia_for_sender(services, sender, auth).await
+    uia_for_sender(services, sender, operation, auth).await?;
+    Ok(())
 }
 
 /// Validate one UIA stage.
@@ -187,6 +192,20 @@ pub async fn register(
         return Err(Error::forbidden("Registration has been disabled."));
     }
 
+    // A client that did not get the answer repeats the last stage. The account is there by then:
+    // it gets the same answer, not a second account or a name that is taken.
+    let session = body.auth.as_ref().and_then(AuthData::session);
+    let _turn = match session {
+        Some(session) => Some(services.uia_turn(session).await),
+        None => None,
+    };
+    let request = session.map(|session| registration_digest(session, &body));
+    if let (Some(session), Some(request)) = (session, &request)
+        && let Some(FinishedAnswer::Registered(answer)) = services.uia.finished(session, request)
+    {
+        return Ok(*answer);
+    }
+
     // Validate the username up front so clients get M_INVALID_USERNAME before UIA.
     if let Some(username) = &body.username
         && !services.is_username_available(username).await?
@@ -239,6 +258,7 @@ pub async fn register(
     let outcome = services
         .uia
         .step(
+            "register",
             vec![AuthFlow::new(stages)],
             body.auth.as_ref(),
             None,
@@ -277,12 +297,13 @@ pub async fn register(
     if let Some(err) = storage_error {
         return Err(err);
     }
-    let (evidence, email) = match outcome {
+    let (completed, evidence, email) = match outcome {
         UiaOutcome::Complete {
+            session,
             stage_evidence,
             email_session,
             ..
-        } => (stage_evidence, email_session),
+        } => (session, stage_evidence, email_session),
         UiaOutcome::Incomplete(info) => return Err(Error::Uiaa(info)),
         UiaOutcome::Rejected { kind, message } => {
             return Err(Error::matrix(kind, http::StatusCode::FORBIDDEN, message));
@@ -312,7 +333,34 @@ pub async fn register(
                 }),
         )
         .await?;
-    finish_registration(&services, user.user_id, &body).await
+    let answer = finish_registration(&services, user.user_id, &body).await?;
+    // Kept under the ID this server gave out, so not found under one that a client made up:
+    // two clients may make up the same.
+    if let Some(request) = request {
+        services.uia.finish(
+            completed,
+            request,
+            FinishedAnswer::Registered(Box::new(answer.clone())),
+        );
+    }
+    Ok(answer)
+}
+
+/// Everything a registration asks for, apart from the authentication itself.
+fn registration_digest(session: &str, body: &register::v3::Request) -> [u8; 32] {
+    let flag = |on: bool| Some(if on { "1" } else { "0" });
+    uia_request_digest(
+        session,
+        &[
+            Some("register"),
+            body.username.as_deref(),
+            body.password.as_deref(),
+            body.device_id.as_ref().map(|d| d.as_str()),
+            body.initial_device_display_name.as_deref(),
+            flag(body.inhibit_login),
+            flag(body.refresh_token),
+        ],
+    )
 }
 
 async fn finish_registration(
@@ -505,7 +553,13 @@ pub async fn add_3pid(
     req: Ruma<add_3pid::v3::Request>,
 ) -> Result<add_3pid::v3::Response> {
     let sender = req.sender()?;
-    uia_for_sender(&services, sender, req.body.auth.as_ref()).await?;
+    uia_for_sender(
+        &services,
+        sender,
+        "account/3pid/add",
+        req.body.auth.as_ref(),
+    )
+    .await?;
     services
         .add_threepid(
             &sender.user_id,
@@ -615,7 +669,35 @@ pub async fn change_password(
             "Passwords are managed by the authentication service.",
         ));
     }
-    uia_for_sender(&services, sender, req.body.auth.as_ref()).await?;
+    // Once the password is changed the old one, which a repeated request has in it, is wrong.
+    let auth = req.body.auth.as_ref();
+    let session = auth.and_then(AuthData::session);
+    let _turn = match session {
+        Some(session) => Some(services.uia_turn(session).await),
+        None => None,
+    };
+    let request = session.map(|session| {
+        let old = match auth {
+            Some(AuthData::Password(p)) => Some(p.password.as_str()),
+            _ => None,
+        };
+        uia_request_digest(
+            session,
+            &[
+                Some("account/password"),
+                Some(sender.user_id.as_str()),
+                old,
+                Some(&req.body.new_password),
+                Some(if req.body.logout_devices { "1" } else { "0" }),
+            ],
+        )
+    });
+    if let (Some(session), Some(request)) = (session, &request)
+        && services.uia.finished(session, request).is_some()
+    {
+        return Ok(change_password::v3::Response::new());
+    }
+    let completed = uia_for_sender(&services, sender, "account/password", auth).await?;
     services
         .change_password(
             &sender.user_id,
@@ -625,6 +707,11 @@ pub async fn change_password(
             Some(&sender.token),
         )
         .await?;
+    if let Some(request) = request {
+        services
+            .uia
+            .finish(completed, request, FinishedAnswer::Done);
+    }
     Ok(change_password::v3::Response::new())
 }
 
@@ -638,7 +725,13 @@ pub async fn deactivate(
     req: Ruma<deactivate::v3::Request>,
 ) -> Result<deactivate::v3::Response> {
     let sender = req.sender()?;
-    uia_for_sender(&services, sender, req.body.auth.as_ref()).await?;
+    uia_for_sender(
+        &services,
+        sender,
+        "account/deactivate",
+        req.body.auth.as_ref(),
+    )
+    .await?;
     services.deactivate(&sender.user_id).await?;
     if req.body.erase {
         services.erase_account(&sender.user_id).await?;
@@ -730,7 +823,8 @@ pub async fn delete_device(
     req: Ruma<delete_device::v3::Request>,
 ) -> Result<delete_device::v3::Response> {
     let sender = req.sender()?;
-    uia_unless_appservice(&services, sender, req.body.auth.as_ref()).await?;
+    let operation = format!("devices/{}", req.body.device_id);
+    uia_unless_appservice(&services, sender, &operation, req.body.auth.as_ref()).await?;
     services
         .delete_device_fully(&sender.user_id, &req.body.device_id)
         .await?;
@@ -742,7 +836,7 @@ pub async fn delete_devices(
     req: Ruma<delete_devices::v3::Request>,
 ) -> Result<delete_devices::v3::Response> {
     let sender = req.sender()?;
-    uia_unless_appservice(&services, sender, req.body.auth.as_ref()).await?;
+    uia_unless_appservice(&services, sender, "delete_devices", req.body.auth.as_ref()).await?;
     for d in &req.body.devices {
         services.delete_device_fully(&sender.user_id, d).await?;
     }

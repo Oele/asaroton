@@ -26,7 +26,7 @@ use ruma::{OwnedDeviceId, OwnedUserId};
 
 pub use password::{hash_password, is_bcrypt, verify_password};
 pub use token::{generate_device_id, generate_session_id, generate_token};
-pub use uia::{StageResult, UiaOutcome, UiaSessions};
+pub use uia::{FinishedAnswer, RequestDigest, StageResult, UiaOutcome, UiaSessions};
 
 /// Administrative permissions of the credential used for this request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

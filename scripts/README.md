@@ -174,6 +174,7 @@ rebind its TCP port. Programs outside the lab can still claim the TCP port indep
 | `scripts/aclglobtest.py` | A server ACL with a pattern of many stars costs no time: set, then a message out and a typing notice in, each at once; the ACL still shuts out a denied server |
 | `scripts/aclendpointstest.py` | A server denied by the room's ACL gets 403 on every federation endpoint for that room, although it still has a member there: joins, leaves, knocks, invites, state, history; back in when the ACL lets it |
 | `scripts/kickbantest.py` | A kick does not lift a ban and an unban does not remove a member: each 403 with the membership unchanged; kicking a member, an invited and a knocking user, and unbanning, work |
+| `scripts/uiasessiontest.py` | An interactive authentication session is for one call (another device, the password or the account in it: 403, nothing done), and a registration or password change sent again in its session gets the same answer |
 | `scripts/roomversionerrortest.py` | `M_INCOMPATIBLE_ROOM_VERSION` with the room's version: to a server that cannot use it (make_join, make_knock, an invite here) and to a client whose join or knock another server refused with it |
 | `scripts/backupversiontest.py` | Key backup versions created at the same moment for one user each get their own number; the newest is current |
 | `scripts/previewtest.py` | URL previews of pages a site does not give (a 406 from a site firewall, a redirect to it, a 404) are empty, not titled after the error; an image that answers with an error is left out |
