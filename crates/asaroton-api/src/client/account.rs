@@ -200,7 +200,12 @@ async fn register_account(
                 ..Default::default()
             })
             .await?;
-        return finish_registration(&services, user.user_id, &body).await;
+        // Whatever else a guest asks for is ignored, as the specification says.
+        let mut request = register::v3::Request::new();
+        request
+            .initial_device_display_name
+            .clone_from(&body.initial_device_display_name);
+        return finish_registration(&services, user.user_id, &request).await;
     }
 
     if !services.config.registration_enabled {

@@ -9,6 +9,7 @@ its rooms and has rooms itself:
   * a guest can join a room that says `can_join`, and not one that says `forbidden` or nothing
     (403 M_GUEST_ACCESS_FORBIDDEN), also when invited, and then the invitation stays;
   * other users can join all of these;
+  * a guest who registers chooses no more than the name of the device;
   * a guest cannot make a room (403 M_GUEST_ACCESS_FORBIDDEN), whatever its guest access would be;
   * guests leave when a room stops allowing them: by a change here, by the redaction of the
     event that allowed them, and by a change that comes from another server. The other servers
@@ -52,6 +53,14 @@ def scenario(hs, peers):
         st, r = hs.req("POST", f"{API}/register?kind=guest", {})
         assert st == 200, r
         return r["user_id"], r["access_token"]
+
+    # A guest gets a name and a device of the server's choice, whatever the request says.
+    st, r = hs.req("POST", f"{API}/register?kind=guest", {
+        "username": "chosen", "device_id": "CHOSEN", "inhibit_login": True, "refresh_token": True, "initial_device_display_name": "Kiosk"})
+    st2, devices = hs.req("GET", f"{API}/devices", None, r.get("access_token"))
+    shown = [(d["device_id"], d.get("display_name")) for d in devices.get("devices", [])]
+    check(st == 200 and "chosen" not in r["user_id"] and shown == [(r.get("device_id"), "Kiosk")] and r["device_id"] != "CHOSEN" and "refresh_token" not in r,
+          f"a guest chooses no more than the name of the device ({st}, {st2}, {shown}, {sorted(r)})")
 
     def room(access="can_join", **more):
         """A public room of Alice's; `access` None for an event without a value."""
