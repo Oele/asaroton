@@ -76,6 +76,15 @@ pub async fn create(
 ) -> Result<create_room::v3::Response> {
     let sender = req.sender()?;
     let b = &req.body;
+    // Not among the endpoints that the specification gives to guests. In most new rooms they
+    // could not stay either, as those do not let guests in.
+    if sender.is_guest {
+        return Err(Error::matrix(
+            ruma::api::error::ErrorKind::GuestAccessForbidden,
+            http::StatusCode::FORBIDDEN,
+            "Guests cannot make rooms.",
+        ));
+    }
     // No room at all, rather than one in which somebody is missing without a word.
     if !b.invite_3pid.is_empty() {
         return Err(third_party_invite_refused());

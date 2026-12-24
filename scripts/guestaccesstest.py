@@ -9,6 +9,7 @@ its rooms and has rooms itself:
   * a guest can join a room that says `can_join`, and not one that says `forbidden` or nothing
     (403 M_GUEST_ACCESS_FORBIDDEN), also when invited, and then the invitation stays;
   * other users can join all of these;
+  * a guest cannot make a room (403 M_GUEST_ACCESS_FORBIDDEN), whatever its guest access would be;
   * guests leave when a room stops allowing them: by a change here, by the redaction of the
     event that allowed them, and by a change that comes from another server. The other servers
     in the room are told; members who are not guests stay;
@@ -96,6 +97,17 @@ def scenario(hs, peers):
     shut = room("forbidden", preset="private_chat", invite=[gast])
     got = join(shut, g)
     check(got == REFUSED and shut in invitations(g), f"nor can a guest accept an invitation ({got}), which stays")
+
+    print("-- making a room")
+    allowing = [{"type": ACCESS, "state_key": "", "content": {"guest_access": "can_join"}}]
+    for body in ({"preset": "public_chat"}, {"preset": "private_chat"}, {"preset": "public_chat", "initial_state": allowing}):
+        st, r = hs.req("POST", f"{API}/createRoom", body, g)
+        after = ""
+        if st == 200:
+            time.sleep(QUIET)
+            after = f", and then: {membership(r['room_id'], gast)}"
+        what = body["preset"] + (" and guests allowed" if "initial_state" in body else "")
+        check(outcome((st, r)) == REFUSED, f"a guest cannot make a room, with {what}: {outcome((st, r))}{after}")
 
     print("-- a room here that stops allowing guests")
     open_room = room()
