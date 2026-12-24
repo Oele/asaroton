@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use asaroton_store::{Direction, Membership, StateGroupId, StoredEvent};
+use asaroton_store::{CurrentStateEntry, Direction, Membership, StateGroupId, StoredEvent};
 use ruma::{
     DeviceId, OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
     events::{StateEventType, room::member::MembershipState},
@@ -23,6 +23,9 @@ use crate::{
     push::UnreadRules,
     rooms::timeline::{membership_of, sent_by_ignored},
 };
+use members_given::KnownMembers;
+
+pub(crate) mod members_given;
 
 /// The most to-device messages one classic sync answer carries.
 const TO_DEVICE_PER_ANSWER: usize = 100;
@@ -121,7 +124,7 @@ impl std::fmt::Display for SyncToken {
 }
 
 /// The subset of a sync filter the server applies.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub struct SyncFilter {
     pub timeline_limit: usize,
     pub timeline_types: Option<Vec<String>>,
@@ -194,13 +197,21 @@ impl SyncFilter {
     }
 
     fn state_allows(&self, ev: &StoredEvent) -> bool {
-        let ty = ev.pdu.event_type().to_string();
+        self.state_type_allowed(&ev.pdu.event_type().to_string())
+    }
+
+    fn state_type_allowed(&self, ty: &str) -> bool {
         if let Some(types) = &self.state_types
-            && !types.iter().any(|p| type_matches(p, &ty))
+            && !types.iter().any(|p| type_matches(p, ty))
         {
             return false;
         }
-        !self.state_not_types.iter().any(|p| type_matches(p, &ty))
+        !self.state_not_types.iter().any(|p| type_matches(p, ty))
+    }
+
+    /// Whether the client asks for members, and only for those it needs.
+    fn lazy_members(&self) -> bool {
+        self.lazy_load_members && self.state_type_allowed("m.room.member")
     }
 
     fn room_allowed(&self, room_id: &RoomId) -> bool {
@@ -259,6 +270,26 @@ pub struct RoomSync {
     pub unread_highlights: u64,
     /// Per-thread counts, only when the filter asks for `unread_thread_notifications`.
     pub unread_threads: std::collections::BTreeMap<OwnedEventId, (u64, u64)>,
+}
+
+/// What decides which member events a client that loads members lazily is still to get.
+struct LazyMembers<'a> {
+    room_id: &'a RoomId,
+    /// The members as of before this position count.
+    start: i64,
+    /// The position of the answer.
+    upper: i64,
+    /// The timeline, when the client takes state from it.
+    shown: &'a [StoredEvent],
+    /// What the client has.
+    known: &'a KnownMembers,
+}
+
+/// Whose member event this is; `None` for any other event.
+fn member_of(ev: &StoredEvent) -> Option<&str> {
+    ev.pdu
+        .state_key()
+        .filter(|_| ev.pdu.event_type() == &ruma::events::TimelineEventType::RoomMember)
 }
 
 /// The computed sync response, in domain terms; the API layer renders it.
@@ -443,6 +474,7 @@ impl Services {
             }
         }
         self.tell_whole_profiles(req, &mut result).await?;
+        self.members_given.answered(req, &result);
         Ok(result)
     }
 
@@ -692,6 +724,7 @@ impl Services {
                 ),
                 _ => (HashSet::new(), HashSet::new()),
             };
+        let known = self.members_given.known(req);
         let mut newly_joined: Vec<OwnedRoomId> = Vec::new();
         for m in &memberships {
             let changed_in_window = since.is_none_or(|s| m.stream_ordering > s.events);
@@ -731,6 +764,7 @@ impl Services {
                             full,
                             None,
                             came_in,
+                            &known,
                             &ignored,
                             rules,
                             refresh_counts,
@@ -768,6 +802,7 @@ impl Services {
                             since.is_none(),
                             Some(m.stream_ordering),
                             false,
+                            &known,
                             &ignored,
                             rules,
                             false,
@@ -983,6 +1018,7 @@ impl Services {
         full_state: bool,
         leave_at: Option<i64>,
         newly_joined: bool,
+        known: &KnownMembers,
         ignored: &IgnoreList,
         rules: UnreadRules,
         refresh_counts: bool,
@@ -1076,9 +1112,9 @@ impl Services {
         // before they were invited or joined. Done before the timeline's start is taken, so
         // state carried by a hidden event still reaches the client through the state block.
         let mut events = self.filter_history_visible(room_id, user, events).await?;
-        let timeline_start = events.first().map(|e| e.stream_ordering);
+        let timeline_start = events.iter().map(|e| e.stream_ordering).min();
         room.limited = limited || newly_joined;
-        if let Some(oldest) = events.iter().map(|e| e.stream_ordering).min() {
+        if let Some(oldest) = timeline_start {
             // A first view that holds the room's whole history gets the sync position as
             // `prev_batch`, as the reference implementation does: `/members?at=` with it then
             // reads as "the members at the time of this sync" rather than "before the room".
@@ -1148,8 +1184,17 @@ impl Services {
                 .and_then(|e| e.state_group),
             _ => None,
         };
+        // `state` leads up to the timeline: an empty one starts after the window. Without
+        // events in the window that the timeline does not show there is nothing to report.
+        let start = timeline_start.unwrap_or(upper + 1);
+        let left_out = limited || scanned > room.timeline.len();
         let mut state: Vec<StoredEvent> = if leave_at.is_some() && leave_group.is_none() {
-            Vec::new()
+            let own = room.timeline.iter().filter(|e| e.pdu.is_state());
+            if req.use_state_after {
+                own.cloned().collect()
+            } else {
+                Vec::new()
+            }
         } else if full_state {
             let mut s = match leave_group {
                 // The state as of the leave event (which it includes).
@@ -1165,56 +1210,55 @@ impl Services {
                 }
                 None => self.store.current_state_pdus(room_id).await?,
             };
-            // Everything the timeline already carries is left out of the state block; the
-            // rest is current state as of the timeline's end (state events may arrive with a
-            // later stream position than events they precede topologically).
-            let in_timeline: HashSet<OwnedEventId> = room
-                .timeline
-                .iter()
-                .map(|e| e.pdu.event_id().to_owned())
-                .collect();
-            let _ = timeline_start;
-            s.retain(|e| !in_timeline.contains(e.pdu.event_id()));
+            if !req.use_state_after {
+                // Everything the timeline already carries is left out of the state block; the
+                // rest is current state as of the timeline's end (state events may arrive with
+                // a later stream position than events they precede topologically).
+                let in_timeline: HashSet<&ruma::EventId> =
+                    room.timeline.iter().map(StoredEvent::event_id).collect();
+                s.retain(|e| !in_timeline.contains(e.event_id()));
+            }
             s
-        } else if limited && let (Some(s), Some(start)) = (since, timeline_start) {
-            self.state_delta(room_id, s.events, start).await?
+        } else if req.use_state_after {
+            // What changed since the token, timeline events included, as the spec requires.
+            match (since, leave_at, leave_group) {
+                // What changed up to the leave, never what the room did afterwards.
+                (Some(s), Some(_), Some(g)) => {
+                    self.state_changes_until(room_id, s.events, g).await?
+                }
+                (Some(s), None, _) if scanned > 0 => {
+                    self.state_changes_since(room_id, s.events).await?
+                }
+                _ => Vec::new(),
+            }
+        } else if left_out && let Some(s) = since {
+            self.state_delta(room_id, s.events, start, leave_group)
+                .await?
         } else {
             Vec::new()
         };
-        if req.use_state_after {
-            // State at the end of the timeline: everything for a full view, otherwise what
-            // changed since the token (timeline events included, as the spec requires).
-            let mut after: Vec<StoredEvent> = if full_state {
-                match leave_at {
-                    Some(_) => {
-                        let mut s = state.clone();
-                        s.extend(room.timeline.iter().filter(|e| e.pdu.is_state()).cloned());
-                        s
-                    }
-                    None => self.store.current_state_pdus(room_id).await?,
-                }
-            } else if leave_at.is_some() {
-                // What changed up to the leave, never what the room did afterwards.
-                match (since, leave_group) {
-                    (Some(s), Some(g)) => self.state_changes_until(room_id, s.events, g).await?,
-                    _ => room
-                        .timeline
-                        .iter()
-                        .filter(|e| e.pdu.is_state())
-                        .cloned()
-                        .collect(),
-                }
-            } else if let Some(s) = since {
-                self.state_changes_since(room_id, s.events).await?
-            } else {
-                Vec::new()
-            };
-            after.retain(|e| filter.state_allows(e));
-            room.state_after = Some(after);
-            state.clear();
-        }
         state.retain(|e| filter.state_allows(e));
-        if filter.lazy_load_members && !filter.include_redundant_members {
+        let lazy = LazyMembers {
+            room_id,
+            start: if req.use_state_after {
+                upper + 1
+            } else {
+                start
+            },
+            upper,
+            shown: if req.use_state_after {
+                &[]
+            } else {
+                &room.timeline
+            },
+            known: if full_state {
+                &KnownMembers::default()
+            } else {
+                known
+            },
+        };
+        // Someone who was no member gets no state, so no members either.
+        if filter.lazy_members() && (leave_at.is_none() || leave_group.is_some()) {
             // Senders of sticky events count as timeline senders (MSC4354).
             let senders: HashSet<&UserId> = room
                 .timeline
@@ -1222,14 +1266,41 @@ impl Services {
                 .chain(&room.sticky)
                 .map(|e| e.pdu.sender())
                 .collect();
-            state.retain(|e| {
-                e.pdu.event_type() != &ruma::events::TimelineEventType::RoomMember
-                    || e.pdu.state_key().is_some_and(|k| {
-                        senders.iter().any(|s| s.as_str() == k) || k == user.as_str()
-                    })
-            });
+            if full_state {
+                // A client that was in the room at the token has members from then, so it also
+                // has to hear who came, left or changed before the timeline.
+                let gap = match since {
+                    Some(s)
+                        if start > s.events
+                            && (!newly_joined
+                                || self.joined_at(room_id, user, s.events).await?) =>
+                    {
+                        self.state_delta(room_id, s.events, start, leave_group)
+                            .await?
+                    }
+                    _ => Vec::new(),
+                };
+                let wanted: HashSet<&str> = gap
+                    .iter()
+                    .filter_map(member_of)
+                    .chain(senders.iter().map(|s| s.as_str()))
+                    .chain([user.as_str()])
+                    .collect();
+                let in_timeline: HashSet<&ruma::EventId> =
+                    room.timeline.iter().map(StoredEvent::event_id).collect();
+                state.retain(|e| {
+                    member_of(e)
+                        .is_none_or(|k| wanted.contains(k) || in_timeline.contains(e.event_id()))
+                });
+            } else {
+                self.add_members(&mut state, senders, &lazy).await?;
+            }
         }
-        room.state = state;
+        if req.use_state_after {
+            room.state_after = Some(state);
+        } else {
+            room.state = state;
+        }
 
         // Ephemeral: receipts and typing (joined rooms only).
         if leave_at.is_none() {
@@ -1260,6 +1331,7 @@ impl Services {
                 && room.timeline.is_empty()
                 && room.sticky.is_empty()
                 && room.state.is_empty()
+                && room.state_after.as_ref().is_none_or(Vec::is_empty)
                 && room.ephemeral.is_empty()
             {
                 return Ok(None);
@@ -1318,6 +1390,16 @@ impl Services {
                     .take(5)
                     .map(|m| m.user_id.clone())
                     .collect();
+            }
+            // The client names the room after them.
+            if filter.lazy_members() && !room.heroes.is_empty() {
+                let lazy = LazyMembers {
+                    start: upper + 1,
+                    ..lazy
+                };
+                let heroes = room.heroes.iter().map(|h| &**h).collect();
+                let block = room.state_after.as_mut().unwrap_or(&mut room.state);
+                self.add_members(block, heroes, &lazy).await?;
             }
         }
 
@@ -1422,47 +1504,129 @@ impl Services {
         Ok(events)
     }
 
-    /// State events that changed between the state at `since` and the state before the event
-    /// at stream position `start`.
+    /// Adds the member events of `users` to the state of a room for a client that loads members
+    /// lazily, except those it has and those already there.
+    async fn add_members(
+        &self,
+        state: &mut Vec<StoredEvent>,
+        users: HashSet<&UserId>,
+        lazy: &LazyMembers<'_>,
+    ) -> Result<()> {
+        let there: HashSet<&str> = state.iter().filter_map(member_of).collect();
+        let mut keys: Vec<(StateEventType, String)> = users
+            .into_iter()
+            .filter(|u| !there.contains(u.as_str()))
+            .map(|u| (StateEventType::RoomMember, u.to_string()))
+            .collect();
+        if keys.is_empty() {
+            return Ok(());
+        }
+        // The current event of a member is nearly always also the one from before the timeline.
+        let (mut found, later): (Vec<StoredEvent>, Vec<StoredEvent>) = self
+            .store
+            .current_state_pdus_for(lazy.room_id, &keys)
+            .await?
+            .into_iter()
+            .partition(|e| e.stream_ordering < lazy.start);
+        keys.retain(|(_, user)| !found.iter().any(|e| member_of(e) == Some(user)));
+        if !keys.is_empty() {
+            let earlier: Vec<OwnedEventId> =
+                match self.state_group_at(lazy.room_id, lazy.start - 1).await? {
+                    Some(group) => self.store.state_at_group_filtered(group, &keys).await?,
+                    None => Vec::new(),
+                }
+                .into_iter()
+                .map(|e| {
+                    keys.retain(|(_, user)| *user != e.state_key);
+                    e.event_id
+                })
+                .collect();
+            found.extend(self.store.get_events(&earlier).await?);
+            // Who is left came in after the timeline began: by an event in it, or by one that
+            // the filter keeps out of it.
+            found.extend(later.into_iter().filter(|e| {
+                e.stream_ordering <= lazy.upper
+                    && keys.iter().any(|(_, user)| member_of(e) == Some(user))
+                    && !lazy.shown.iter().any(|t| t.event_id() == e.event_id())
+            }));
+        }
+        found.retain(|e| {
+            !lazy.known.has(e) && !lazy.shown.iter().any(|t| t.event_id() == e.event_id())
+        });
+        state.extend(found);
+        Ok(())
+    }
+
+    /// The state events that changed after `since` and before the timeline that starts at
+    /// `start`. `end` is the state the room stopped at for someone who left it, otherwise that
+    /// is its current state.
+    ///
+    /// It is the room's state that is compared and not only that of the event just before the
+    /// timeline: where servers did not know of each other's events, that event can sit on
+    /// another branch than a change that came in before it.
     async fn state_delta(
         &self,
         room_id: &RoomId,
         since: i64,
         start: i64,
+        end: Option<StateGroupId>,
     ) -> Result<Vec<StoredEvent>> {
-        let at_since = self
-            .store
-            .room_events_in_range(room_id, since + 1, None, Direction::Backwards, 1)
-            .await?;
-        let at_start = self
-            .store
-            .room_events_in_range(room_id, start, None, Direction::Backwards, 1)
-            .await?;
-        let (Some(a), Some(b)) = (at_since.first(), at_start.first()) else {
+        let (Some(from), Some(to)) = (
+            self.state_group_at(room_id, since).await?,
+            self.state_group_at(room_id, start - 1).await?,
+        ) else {
             return Ok(Vec::new());
         };
-        let (Some(ga), Some(gb)) = (a.state_group, b.state_group) else {
-            return Ok(Vec::new());
-        };
-        if ga == gb {
-            return Ok(Vec::new());
+        // Mostly there were only messages, and the state has not moved.
+        if from == to {
+            let ends = match end {
+                Some(end) => vec![Some(end)],
+                None => {
+                    let newest = self.store.forward_extremities(room_id).await?;
+                    let newest = self.store.get_events(&newest).await?;
+                    newest.iter().map(|e| e.state_group).collect()
+                }
+            };
+            if ends.iter().all(|group| *group == Some(from)) {
+                return Ok(Vec::new());
+            }
         }
         let before: BTreeMap<(StateEventType, String), OwnedEventId> = self
             .store
-            .state_at_group(ga)
+            .state_at_group(from)
             .await?
             .into_iter()
             .map(|e| ((e.event_type, e.state_key), e.event_id))
             .collect();
-        let after = self.store.state_at_group(gb).await?;
-        let changed: Vec<OwnedEventId> = after
+        let changed = |entries: Vec<CurrentStateEntry>| -> Vec<OwnedEventId> {
+            entries
+                .into_iter()
+                .filter_map(|e| {
+                    let id = e.event_id;
+                    (before.get(&(e.event_type, e.state_key)) != Some(&id)).then_some(id)
+                })
+                .collect()
+        };
+        let now = match end {
+            Some(end) => self.store.state_at_group(end).await?,
+            None => self.store.current_state(room_id).await?,
+        };
+        let (mut delta, later): (Vec<StoredEvent>, Vec<StoredEvent>) = self
+            .store
+            .get_events(&changed(now))
+            .await?
             .into_iter()
-            .filter(|e| {
-                before.get(&(e.event_type.clone(), e.state_key.clone())) != Some(&e.event_id)
-            })
-            .map(|e| e.event_id)
+            .partition(|e| e.stream_ordering < start);
+        // What changed in the timeline may have changed before it as well.
+        let again: Vec<(StateEventType, String)> = later
+            .iter()
+            .filter_map(|e| e.pdu.state_tuple().map(|(t, k)| (t, k.to_owned())))
             .collect();
-        Ok(self.store.get_events(&changed).await?)
+        if !again.is_empty() {
+            let as_of_start = self.store.state_at_group_filtered(to, &again).await?;
+            delta.extend(self.store.get_events(&changed(as_of_start)).await?);
+        }
+        Ok(delta)
     }
 
     /// The stripped-state subset of a room's current state as full events, for

@@ -159,6 +159,8 @@ pub struct Services {
     pub(crate) remote_profiles: remote_profiles::RemoteProfiles,
     /// The sessions that know which profile fields are not set (see [`sync`]).
     pub(crate) profiles_told: sync::ProfilesTold,
+    /// The members that lazily loading classic syncs were given.
+    pub(crate) members_given: sync::members_given::MembersGiven,
 }
 
 impl std::fmt::Debug for Services {
@@ -249,6 +251,7 @@ impl Services {
             erased: erasure::ErasedCache::default(),
             remote_profiles: remote_profiles::RemoteProfiles::default(),
             profiles_told: sync::ProfilesTold::default(),
+            members_given: sync::members_given::MembersGiven::default(),
         }))
     }
 
