@@ -76,6 +76,10 @@ pub async fn create(
 ) -> Result<create_room::v3::Response> {
     let sender = req.sender()?;
     let b = &req.body;
+    // No room at all, rather than one in which somebody is missing without a word.
+    if !b.invite_3pid.is_empty() {
+        return Err(third_party_invite_refused());
+    }
     let creation_content = b.creation_content.as_ref().map(json_from_raw).transpose()?;
     let pl_override = b
         .power_level_content_override
@@ -393,15 +397,19 @@ pub async fn invite(
                 Err(e) => return Err(e.into()),
             }
         }
-        _ => {
-            return Err(Error::matrix(
-                ruma::api::error::ErrorKind::ThreepidDenied,
-                http::StatusCode::FORBIDDEN,
-                "Third-party invites are not supported.",
-            ));
-        }
+        _ => return Err(third_party_invite_refused()),
     }
     Ok(invite_user::v3::Response::new())
+}
+
+/// Inviting by e-mail address or phone number takes an identity server, which Asaroton does
+/// not talk to.
+fn third_party_invite_refused() -> Error {
+    Error::matrix(
+        ruma::api::error::ErrorKind::ThreepidDenied,
+        http::StatusCode::FORBIDDEN,
+        "Third-party invites are not supported.",
+    )
 }
 
 pub async fn kick(

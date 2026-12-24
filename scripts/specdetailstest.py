@@ -14,6 +14,8 @@
   * the notary looks for a key it is asked for and does not hold, also when it holds another;
   * a room joined and left between two syncs comes with its state as of the leave;
   * `/register` with `inhibit_login` answers with the user ID and does not mention a device;
+  * `createRoom` that invites somebody by e-mail address, which Asaroton cannot do, is refused
+    as `/invite` is, and makes no room;
   * the first device update after the ones that a join sent names one of them as the one before.
 
 Needs what scripts/fedlab.py needs. Takes about fifteen seconds.
@@ -136,6 +138,15 @@ def scenario(hs, peers):
     check(st == 200 and list(r) == ["user_id"], f"only the user ID ({st}, {sorted(r)})")
     st, r = hs.req("POST", f"{API}/register", {"username": "fay", **account})
     check(st == 200 and r.get("device_id") and r.get("access_token"), f"and with one, a device and its token ({st}, {sorted(r)})")
+
+    print("-- inviting by e-mail address")
+    before = ok("GET", "/joined_rooms")
+    person = {"id_server": "id.example.org", "id_access_token": "x", "medium": "email", "address": "someone@example.org"}
+    for what, path, body in (("/invite", f"/rooms/{q(room)}/invite", person), ("createRoom", "/createRoom", {"name": "For two", "invite_3pid": [person]})):
+        st, r = hs.req("POST", API + path, body, a)
+        check((st, r.get("errcode")) == (403, "M_THREEPID_DENIED"), f"{what}: {st} {r.get('errcode')}")
+    check(ok("GET", "/joined_rooms") == before, "and no room was made")
+    ok("POST", "/createRoom", {"name": "For one", "invite_3pid": []})
 
     print("-- another server's error codes")
     answer = {}
