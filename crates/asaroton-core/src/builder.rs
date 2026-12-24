@@ -8,17 +8,54 @@ use ruma::{
     room_version_rules::{
         EventIdFormatVersion, EventsReferenceFormatVersion, RoomIdFormatVersion, RoomVersionRules,
     },
+    signatures::reference_hash,
 };
 
 use crate::{Error, Pdu, Result, SigningKey, canonical, sticky::Sticky};
 
-/// A reference to a prior event: its ID plus, for room versions 1-2, its content hash.
-#[derive(Clone, Debug)]
+/// A reference to a prior event: its ID plus, for room versions 1-2, its reference hash.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EventRef {
     /// The event ID.
     pub event_id: OwnedEventId,
-    /// The `sha256` content hash, only used on the wire by room versions 1-2.
+    /// The `sha256` reference hash, only used on the wire by room versions 1-2.
     pub sha256: Option<String>,
+}
+
+impl EventRef {
+    /// A reference to `pdu` for an event of the same room. In room versions 1-2 an event ID
+    /// says nothing about the event it names, so the reference has the event's hash as well.
+    pub fn to(pdu: &Pdu, rules: &RoomVersionRules) -> Self {
+        let sha256 = match rules.events_reference_format {
+            EventsReferenceFormatVersion::V1 => reference_hash(pdu.raw(), rules).ok(),
+            _ => None,
+        };
+        Self {
+            event_id: pdu.event_id().to_owned(),
+            sha256,
+        }
+    }
+
+    /// The references in the `prev_events` or `auth_events` of an event template from another
+    /// server, as `[event_id, {hashes}]` or as a plain ID. What is neither is left out.
+    pub fn from_template(refs: Option<&serde_json::Value>) -> Vec<Self> {
+        let id = |v: &serde_json::Value| OwnedEventId::try_from(v.as_str()?).ok();
+        let one = |v: &serde_json::Value| {
+            let Some(pair) = v.as_array() else {
+                return id(v).map(Self::from);
+            };
+            Some(Self {
+                event_id: id(pair.first()?)?,
+                sha256: pair
+                    .get(1)
+                    .and_then(|hashes| hashes.get("sha256")?.as_str())
+                    .map(str::to_owned),
+            })
+        };
+        refs.and_then(serde_json::Value::as_array)
+            .map(|refs| refs.iter().filter_map(one).collect())
+            .unwrap_or_default()
+    }
 }
 
 impl From<OwnedEventId> for EventRef {
@@ -212,7 +249,9 @@ impl PduBuilder {
     }
 }
 
-fn event_refs(refs: &[EventRef], rules: &RoomVersionRules) -> CanonicalJsonValue {
+/// The value of `prev_events` or `auth_events` in this room version: `[event_id, {hashes}]`
+/// pairs in versions 1-2, plain event IDs since.
+pub fn event_refs(refs: &[EventRef], rules: &RoomVersionRules) -> CanonicalJsonValue {
     let items = refs
         .iter()
         .map(|r| match rules.events_reference_format {
@@ -250,4 +289,91 @@ pub fn random_room_id(server_name: &ServerName) -> OwnedRoomId {
         .collect();
     OwnedRoomId::try_from(format!("!{local}:{server_name}"))
         .unwrap_or_else(|_| unreachable!("alphanumeric localpart is always a valid room id"))
+}
+
+#[cfg(test)]
+mod tests {
+    use ruma::{RoomVersionId, room_id, server_name, user_id};
+    use serde_json::json;
+
+    use super::*;
+    use crate::room_version;
+
+    fn message(version: &RoomVersionId, prev: Vec<EventRef>) -> Pdu {
+        PduBuilder::new(
+            user_id!("@alice:a.test").to_owned(),
+            TimelineEventType::RoomMessage,
+        )
+        .room_id(room_id!("!room:a.test").to_owned())
+        .content(&json!({ "body": "hello" }))
+        .unwrap()
+        .prev_events(prev)
+        .build(
+            &room_version::rules(version).unwrap(),
+            &SigningKey::generate("t").unwrap(),
+            server_name!("a.test"),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn versions_1_and_2_refer_by_id_and_reference_hash() {
+        for version in [RoomVersionId::V1, RoomVersionId::V2] {
+            let rules = room_version::rules(&version).unwrap();
+            let first = message(&version, Vec::new());
+            let hash = reference_hash(first.raw(), &rules).unwrap();
+            // Not the content hash, which covers what redaction takes away as well.
+            assert_ne!(first.to_federation_json()["hashes"], json_hash(&hash));
+            let second = message(&version, vec![EventRef::to(&first, &rules)]);
+            assert_eq!(
+                canonical::to_json_value(second.to_federation_json())["prev_events"],
+                json!([[first.event_id(), { "sha256": hash }]])
+            );
+        }
+    }
+
+    fn json_hash(hash: &str) -> CanonicalJsonValue {
+        CanonicalJsonValue::Object([("sha256".into(), hash.into())].into())
+    }
+
+    #[test]
+    fn later_versions_refer_by_id() {
+        for version in [RoomVersionId::V3, RoomVersionId::V11] {
+            let rules = room_version::rules(&version).unwrap();
+            let first = message(&version, Vec::new());
+            let second = message(&version, vec![EventRef::to(&first, &rules)]);
+            assert_eq!(EventRef::to(&first, &rules).sha256, None);
+            assert_eq!(
+                canonical::to_json_value(second.to_federation_json())["prev_events"],
+                json!([first.event_id()])
+            );
+        }
+    }
+
+    #[test]
+    fn a_template_gives_its_references_in_either_form() {
+        let refs = json!([
+            ["$pair:a.test", { "sha256": "aGFzaA" }],
+            ["$bare_pair:a.test", {}],
+            "$plain:a.test",
+            [],
+            [7, { "sha256": "aGFzaA" }],
+            "not an event ID",
+            null,
+        ]);
+        let hashes: Vec<_> = EventRef::from_template(Some(&refs))
+            .into_iter()
+            .map(|r| (r.event_id.to_string(), r.sha256))
+            .collect();
+        assert_eq!(
+            hashes,
+            [
+                ("$pair:a.test".to_owned(), Some("aGFzaA".to_owned())),
+                ("$bare_pair:a.test".to_owned(), None),
+                ("$plain:a.test".to_owned(), None),
+            ]
+        );
+        assert_eq!(EventRef::from_template(None), []);
+        assert_eq!(EventRef::from_template(Some(&json!("$x:a.test"))), []);
+    }
 }

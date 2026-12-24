@@ -7,13 +7,17 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use asaroton_core::{Pdu, auth, builder::PduBuilder, room_version};
+use asaroton_core::{
+    Pdu, auth,
+    builder::{EventRef, PduBuilder},
+    room_version,
+};
 use asaroton_store::{CurrentStateDelta, EventState, PersistEvent, StoredEvent};
 use ruma::{
     CanonicalJsonObject, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedUserId,
     RoomId, UInt,
     events::{StateEventType, TimelineEventType},
-    room_version_rules::RoomVersionRules,
+    room_version_rules::{EventsReferenceFormatVersion, RoomVersionRules},
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -91,9 +95,9 @@ pub struct RoomContext {
     pub state: StatePdus,
     pub state_group: Option<i64>,
     pub extremities: Vec<OwnedEventId>,
-    /// The extremities as `prev_events` references (with their content hashes), and the depth
-    /// the next event gets: kept with the context so a send does not reload them.
-    pub prev_refs: Vec<asaroton_core::builder::EventRef>,
+    /// The extremities as `prev_events` references, and the depth the next event gets: kept
+    /// with the context so a send does not reload them.
+    pub prev_refs: Vec<EventRef>,
     pub next_depth: u64,
     /// Extremities that the next event does not name as prev events, because an event may
     /// name only so many. They stay extremities, and later events tie them up.
@@ -124,6 +128,22 @@ impl RoomContext {
 
     pub fn get(&self, ty: StateEventType, key: &str) -> Option<&Pdu> {
         self.state.get(&(ty, key.to_owned()))
+    }
+
+    /// Events of the current state as `auth_events` references.
+    pub fn state_refs(&self, ids: &[OwnedEventId]) -> Vec<EventRef> {
+        let hashed = self.rules.events_reference_format == EventsReferenceFormatVersion::V1;
+        ids.iter()
+            .map(|id| {
+                hashed
+                    .then(|| self.state.values().find(|p| p.event_id() == id))
+                    .flatten()
+                    .map_or_else(
+                        || EventRef::from(id.clone()),
+                        |p| EventRef::to(p, &self.rules),
+                    )
+            })
+            .collect()
     }
 
     pub fn membership(
@@ -267,10 +287,7 @@ impl Services {
             .min(u64::from(ruma::UInt::MAX));
         let prev_refs = prev_pdus
             .iter()
-            .map(|e| asaroton_core::builder::EventRef {
-                event_id: e.pdu.event_id().to_owned(),
-                sha256: content_hash(e.pdu.raw()),
-            })
+            .map(|e| EventRef::to(&e.pdu, &rules))
             .collect();
         Ok(RoomContext {
             room_id: room_id.to_owned(),
@@ -380,7 +397,7 @@ impl Services {
 
         // prev events and depth, as kept with the context
         let depth = ctx.next_depth;
-        let prev_refs: Vec<asaroton_core::builder::EventRef> = ctx.prev_refs.clone();
+        let prev_refs = ctx.prev_refs.clone();
 
         // auth events from current state
         let content_raw = serde_json::value::RawValue::from_string(
@@ -394,17 +411,7 @@ impl Services {
             &ctx.state_map(),
             &rules,
         )?;
-        let auth_refs: Vec<asaroton_core::builder::EventRef> = auth_ids
-            .iter()
-            .map(|id| asaroton_core::builder::EventRef {
-                event_id: id.clone(),
-                sha256: ctx
-                    .state
-                    .values()
-                    .find(|p| p.event_id() == id)
-                    .and_then(|p| content_hash(p.raw())),
-            })
-            .collect();
+        let auth_refs = ctx.state_refs(&auth_ids);
 
         let mut builder = PduBuilder::new(ev.sender.clone(), ev.event_type.clone())
             .content_object(ev.content)
@@ -535,10 +542,7 @@ impl Services {
         ctx.extremities = std::iter::once(pdu.event_id().to_owned())
             .chain(ctx.unreferenced.iter().cloned())
             .collect();
-        ctx.prev_refs = vec![asaroton_core::builder::EventRef {
-            event_id: pdu.event_id().to_owned(),
-            sha256: content_hash(pdu.raw()),
-        }];
+        ctx.prev_refs = vec![EventRef::to(&pdu, &ctx.rules)];
         ctx.next_depth = u64::from(pdu.depth()) + 1;
 
         // side effects
@@ -602,15 +606,6 @@ impl Services {
         self.unread_cache.invalidate(room_id);
         Ok(())
     }
-}
-
-/// The `sha256` content hash of a stored event, for room versions 1-2 event references.
-fn content_hash(raw: &CanonicalJsonObject) -> Option<String> {
-    raw.get("hashes")?
-        .as_object()?
-        .get("sha256")?
-        .as_str()
-        .map(str::to_owned)
 }
 
 #[cfg(test)]

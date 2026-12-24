@@ -3,7 +3,11 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use asaroton_core::{Pdu, auth, builder::PduBuilder, room_version, state};
+use asaroton_core::{
+    Pdu, auth,
+    builder::{EventRef, PduBuilder, event_refs},
+    room_version, state,
+};
 use asaroton_service::federation_hooks::RemoteJoin;
 use asaroton_store::{CurrentStateDelta, EventState, PersistEvent, RoomInfo, now_ts};
 use ruma::{
@@ -200,8 +204,6 @@ impl Federation {
         {
             content["join_authorised_via_users_server"] = v.clone();
         }
-        let prev: Vec<OwnedEventId> = ids_from(template.get("prev_events"));
-        let auth_ids: Vec<OwnedEventId> = ids_from(template.get("auth_events"));
         let depth = template
             .get("depth")
             .and_then(serde_json::Value::as_u64)
@@ -211,8 +213,8 @@ impl Federation {
             .state_key(user_id.as_str())
             .content(&content)?
             .depth(UInt::try_from(depth).unwrap_or(UInt::MAX))
-            .prev_events(prev)
-            .auth_events(auth_ids);
+            .prev_events(EventRef::from_template(template.get("prev_events")))
+            .auth_events(EventRef::from_template(template.get("auth_events")));
         if let Some(ts) = template
             .get("origin_server_ts")
             .and_then(serde_json::Value::as_u64)
@@ -847,8 +849,8 @@ impl Federation {
             .state_key(user_id.as_str())
             .content(&json!({ "membership": "leave" }))?
             .depth(UInt::try_from(depth).unwrap_or(UInt::MAX))
-            .prev_events(ids_from(template.get("prev_events")))
-            .auth_events(ids_from(template.get("auth_events")))
+            .prev_events(EventRef::from_template(template.get("prev_events")))
+            .auth_events(EventRef::from_template(template.get("auth_events")))
             .build(&rules, &services.signing_key, &services.config.server_name)?;
         let pdu_json = asaroton_core::canonical::to_json_value(leave.to_federation_json());
         let sl = create_leave_event::v2::Request::new(
@@ -1017,8 +1019,8 @@ impl Federation {
                 .state_key(user_id.as_str())
                 .content(&content)?
                 .depth(UInt::try_from(depth).unwrap_or(UInt::MAX))
-                .prev_events(ids_from(template.get("prev_events")))
-                .auth_events(ids_from(template.get("auth_events")))
+                .prev_events(EventRef::from_template(template.get("prev_events")))
+                .auth_events(EventRef::from_template(template.get("auth_events")))
                 .build(&rules, &services.signing_key, &services.config.server_name)?;
             let pdu_json = asaroton_core::canonical::to_json_value(knock.to_federation_json());
             let sk = create_knock_event::v1::Request::new(
@@ -1654,8 +1656,6 @@ impl Federation {
         Ok(members.iter().any(|m| self.services.is_local(&m.user_id)))
     }
 
-    /// An unsigned event template (as `make_join`/`make_leave` return) built on the current
-    /// state: prev events, auth events, depth and content filled in.
     /// How `user` may join, as the resident server sees it: what `make_join` answers, and
     /// whether `send_join` may add our signature to a join that names one of our users.
     async fn join_admission(
@@ -1692,6 +1692,8 @@ impl Federation {
         })
     }
 
+    /// An unsigned event template (as `make_join`/`make_leave` return) built on the current
+    /// state: prev events, auth events, depth and content filled in.
     async fn event_template(
         &self,
         ctx: &asaroton_service::rooms::pipeline::RoomContext,
@@ -1723,6 +1725,19 @@ impl Federation {
             &ctx.state_map(),
             &ctx.rules,
         )?;
+        let prev_refs: Vec<EventRef> = ctx
+            .extremities
+            .iter()
+            .map(|id| {
+                prev_pdus
+                    .iter()
+                    .find(|e| e.pdu.event_id() == id)
+                    .map_or_else(
+                        || EventRef::from(id.clone()),
+                        |e| EventRef::to(&e.pdu, &ctx.rules),
+                    )
+            })
+            .collect();
         let mut t = json!({
             "type": event_type.to_string(),
             "sender": sender,
@@ -1731,31 +1746,14 @@ impl Federation {
             "origin": services.config.server_name,
             "origin_server_ts": now_ts(),
             "depth": depth,
-            "prev_events": ctx.extremities,
-            "auth_events": auth_ids,
+            "prev_events": event_refs(&prev_refs, &ctx.rules),
+            "auth_events": event_refs(&ctx.state_refs(&auth_ids), &ctx.rules),
         });
         if let Some(k) = state_key {
             t["state_key"] = json!(k);
         }
         Ok(t)
     }
-}
-
-fn ids_from(v: Option<&Value>) -> Vec<OwnedEventId> {
-    v.and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|e| match e {
-                    Value::String(s) => OwnedEventId::try_from(s.as_str()).ok(),
-                    Value::Array(pair) => pair
-                        .first()
-                        .and_then(|s| s.as_str())
-                        .and_then(|s| OwnedEventId::try_from(s).ok()),
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// Extension used above: the federation JSON with `event_id` included for room versions 1-2.

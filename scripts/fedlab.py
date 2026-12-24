@@ -896,6 +896,40 @@ def signed_event(server, key, key_id, event):
     return "$" + b64(hashlib.sha256(canonical(redacted)).digest(), urlsafe=True), event
 
 
+# What redaction keeps of an event in room versions 1 and 2.
+KEPT_TOP_V1 = (*KEPT_TOP, "event_id", "prev_state", "origin", "membership")
+KEPT_CONTENT_V1 = {
+    "m.room.create": ("creator",),
+    "m.room.member": ("membership",),
+    "m.room.join_rules": ("join_rule",),
+    "m.room.power_levels": ("ban", "events", "events_default", "kick", "redact", "state_default", "users", "users_default"),
+    "m.room.aliases": ("aliases",),
+    "m.room.history_visibility": ("history_visibility",),
+}
+
+
+def redacted_v1(event):
+    """What room versions 1 and 2 keep of an event when redacting it, without `signatures` and
+    `unsigned`: the form that is signed."""
+    keep = KEPT_CONTENT_V1.get(event["type"], ())
+    return {**{k: v for k, v in event.items() if k in KEPT_TOP_V1}, "content": {k: v for k, v in event["content"].items() if k in keep}}
+
+
+def reference_v1(event):
+    """How other events in a room of version 1 or 2 refer to this one: its ID and its hash."""
+    return [event["event_id"], {"sha256": b64(hashlib.sha256(canonical(redacted_v1(event))).digest())}]
+
+
+def signed_event_v1(server, key, key_id, event):
+    """`signed_event` for room versions 1 and 2, where the sender chooses the event's ID: one is
+    made up here if `event` has none. Returns the event."""
+    event.setdefault("event_id", f"${uuid.uuid4().hex}:{server}")
+    bare = {k: v for k, v in event.items() if k not in ("unsigned", "signatures", "hashes")}
+    event["hashes"] = {"sha256": b64(hashlib.sha256(canonical(bare)).digest())}
+    event["signatures"] = {server: {key_id: b64(key.sign(canonical(redacted_v1(event))).signature)}}
+    return event
+
+
 def _cleanup_lab(servers, works, created_databases, *, keep_on_failure):
     """Try every stop before removing any storage a server might still use."""
     stopped = False

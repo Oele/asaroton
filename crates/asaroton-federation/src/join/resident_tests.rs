@@ -4,7 +4,11 @@
 
 use std::sync::Arc;
 
-use asaroton_core::{SigningKey, builder::PduBuilder, room_version};
+use asaroton_core::{
+    SigningKey,
+    builder::{EventRef, PduBuilder},
+    room_version,
+};
 use asaroton_service::{
     Services,
     account::Registration,
@@ -22,7 +26,6 @@ use ruma::{
 };
 use serde_json::{Value, json};
 
-use super::ids_from;
 use crate::{Federation, FederationConfig};
 
 const VERSION: RoomVersionId = RoomVersionId::V12;
@@ -105,12 +108,49 @@ impl Remote {
             .content(&json!({ "membership": membership }))
             .unwrap()
             .depth(UInt::try_from(template["depth"].as_u64().unwrap()).unwrap())
-            .prev_events(ids_from(template.get("prev_events")))
-            .auth_events(ids_from(template.get("auth_events")))
+            .prev_events(EventRef::from_template(template.get("prev_events")))
+            .auth_events(EventRef::from_template(template.get("auth_events")))
             .build(&rules, &self.key, &self.name)
             .unwrap();
         (pdu.event_id().to_owned(), pdu.to_federation_json())
     }
+}
+
+async fn register(services: &Services, localpart: &str) -> OwnedUserId {
+    services
+        .register(Registration {
+            localpart: Some(localpart.into()),
+            ..Registration::default()
+        })
+        .await
+        .unwrap()
+        .user_id
+}
+
+async fn create_room(
+    services: &Services,
+    creator: &UserId,
+    version: RoomVersionId,
+    preset: RoomPreset,
+) -> OwnedRoomId {
+    services
+        .create_room(CreateRoomRequest {
+            creator: creator.to_owned(),
+            room_version: Some(version),
+            visibility: None,
+            preset: Some(preset),
+            name: None,
+            topic: None,
+            room_alias_name: None,
+            invite: Vec::new(),
+            is_direct: false,
+            creation_content: None,
+            power_level_content_override: None,
+            initial_state: Vec::new(),
+            room_id: None,
+        })
+        .await
+        .unwrap()
 }
 
 async fn invite(services: &Services, room_id: &RoomId, inviter: &UserId, invitee: &UserId) {
@@ -194,33 +234,9 @@ async fn a_membership_that_fails_the_current_state_is_refused_and_not_passed_on(
     let fed = Federation::new(Arc::clone(&services), FederationConfig::default()).unwrap();
     let remote = Remote::new(&services, "remote.test").await;
     let other = Remote::new(&services, "other.test").await;
-    let alice = services
-        .register(Registration {
-            localpart: Some("alice".into()),
-            ..Registration::default()
-        })
-        .await
-        .unwrap()
-        .user_id;
+    let alice = register(&services, "alice").await;
     let (bob, carol) = (user_id!("@bob:remote.test"), user_id!("@carol:other.test"));
-    let room_id = services
-        .create_room(CreateRoomRequest {
-            creator: alice.clone(),
-            room_version: Some(VERSION),
-            visibility: None,
-            preset: Some(RoomPreset::PrivateChat),
-            name: None,
-            topic: None,
-            room_alias_name: None,
-            invite: Vec::new(),
-            is_direct: false,
-            creation_content: None,
-            power_level_content_override: None,
-            initial_state: Vec::new(),
-            room_id: None,
-        })
-        .await
-        .unwrap();
+    let room_id = create_room(&services, &alice, VERSION, RoomPreset::PrivateChat).await;
 
     // An invited user of another server joins as ever.
     invite(&services, &room_id, &alice, carol).await;
@@ -295,4 +311,54 @@ async fn a_membership_that_fails_the_current_state_is_refused_and_not_passed_on(
         MembershipState::Ban
     );
     assert!(!queued(&services, &remote.name).await.contains(&stale_id));
+}
+
+/// In room versions 1 and 2 a template refers to events by ID and reference hash, since then by
+/// ID alone.
+#[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+async fn templates_refer_to_events_in_the_form_of_the_room_version(pool: sqlx::PgPool) {
+    let services = Services::new(config(), Arc::new(PostgresStore::from_pool(pool)))
+        .await
+        .unwrap();
+    let fed = Federation::new(Arc::clone(&services), FederationConfig::default()).unwrap();
+    let alice = register(&services, "alice").await;
+    let bob = user_id!("@bob:remote.test");
+    for version in [
+        RoomVersionId::V1,
+        RoomVersionId::V2,
+        RoomVersionId::V3,
+        RoomVersionId::V11,
+    ] {
+        let rules = room_version::rules(&version).unwrap();
+        let room_id = create_room(&services, &alice, version.clone(), RoomPreset::PublicChat).await;
+        let (_, template) = fed
+            .make_join(
+                bob.server_name(),
+                &room_id,
+                bob,
+                std::slice::from_ref(&version),
+            )
+            .await
+            .unwrap();
+        for key in ["auth_events", "prev_events"] {
+            let refs = template[key].as_array().unwrap();
+            assert_ne!(*refs, Vec::<Value>::new());
+            for given in refs {
+                let id = if version == RoomVersionId::V1 || version == RoomVersionId::V2 {
+                    &given[0]
+                } else {
+                    given
+                };
+                let id = OwnedEventId::try_from(id.as_str().unwrap()).unwrap();
+                let named = services.store.get_event(&id).await.unwrap().unwrap();
+                let expected = if version == RoomVersionId::V1 || version == RoomVersionId::V2 {
+                    let hash = ruma::signatures::reference_hash(named.pdu.raw(), &rules).unwrap();
+                    json!([id, { "sha256": hash }])
+                } else {
+                    json!(id)
+                };
+                assert_eq!(*given, expected, "{version} {key}");
+            }
+        }
+    }
 }
