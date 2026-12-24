@@ -139,7 +139,8 @@ impl Services {
 impl Services {
     /// Users whose ID or display name contains `term`, whatever the case, and whether there are
     /// more than `limit`: those who share a room with `searcher` first, then those in a room
-    /// that anyone may join or read, and in both groups the ones with a display name first.
+    /// that anyone may join or read, and in both groups the ones with a display name first. The
+    /// searcher is among them only by a room of the second kind: others would find them too.
     pub async fn search_users(
         &self,
         searcher: &UserId,
@@ -149,8 +150,9 @@ impl Services {
         let term = term.to_lowercase();
         let own = self.store.rooms_for_user(searcher, "join").await?;
         let mut open = self.open_rooms().await?;
+        let mut finds_self = false;
         for room in &own {
-            open.remove(room);
+            finds_self |= open.remove(room);
         }
         let mut seen = HashSet::new();
         let mut found = Vec::new();
@@ -164,7 +166,11 @@ impl Services {
                     .directory_users(&rooms, &term)
                     .await?
                     .into_iter()
-                    .filter(|u| user_matches(u, &term) && seen.insert(u.user_id.clone())),
+                    .filter(|u| {
+                        (finds_self || u.user_id != *searcher)
+                            && user_matches(u, &term)
+                            && seen.insert(u.user_id.clone())
+                    }),
             );
             found[from..].sort_by_key(|u| u.display_name.is_none());
         }

@@ -9,7 +9,7 @@ with four users, and a mock server with one more. Zoe searches and shares no roo
 unless it says so:
 
   * members of a public room that is not in the published list are found, also a remote one, and
-    so is Zoe herself once she is in a room;
+    they find themselves as others do, but not by a room that is not open;
   * they are gone when the join rule changes, back when the history becomes readable to all, gone
     when that ends, and gone when they leave;
   * a published room that people have to be invited to does not show its members;
@@ -70,7 +70,7 @@ def scenario(hs, peers):
     print("-- no longer open, and open in another way")
     state(room, "m.room.join_rules", {"join_rule": "invite"})
     check(search("sender.test") == [], "join rule `invite`: they are gone")
-    check(set(search("sender.test", a)) == {ann, ben}, "but not for a member")
+    check(search("sender.test", a) == [ben], f"but not for a member, who no longer finds herself ({search('sender.test', a)})")
     state(room, "m.room.history_visibility", {"history_visibility": "world_readable"})
     check(set(search("sender.test")) == {ann, ben}, "readable to all: they are back")
     state(room, "m.room.history_visibility", {"history_visibility": "shared"})
@@ -92,11 +92,11 @@ def scenario(hs, peers):
     ok("POST", f"/join/{q(shared)}", {}, c)
     name(cas, c, "")
     found = search("sender.test")
-    check(set(found[:2]) == {zoe, cas} and set(found[2:]) == {ann, ben} and not search.limited, f"a shared room first ({found}, limited {search.limited})")
+    check(found[0] == cas and set(found[1:]) == {ann, ben} and not search.limited, f"a shared room first ({found}, limited {search.limited})")
     found = search("test", limit=2)
-    check(len(found) == 2 and set(found) == {zoe, cas} and search.limited, f"no more than the limit ({found}, limited {search.limited})")
-    found = search("test", limit=4)
-    check(len(found) == 4 and not search.limited, f"exactly as many as there are ({found}, limited {search.limited})")
+    check(len(found) == 2 and found[0] == cas and search.limited, f"no more than the limit ({found}, limited {search.limited})")
+    found = search("test", limit=3)
+    check(len(found) == 3 and not search.limited, f"exactly as many as there are ({found}, limited {search.limited})")
 
     print("-- a new name")
     name(ann, a, "Someone Else")
