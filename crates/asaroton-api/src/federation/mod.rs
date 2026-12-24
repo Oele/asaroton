@@ -798,8 +798,7 @@ pub async fn query_profile(
         return Err(Error::not_found("User is not on this server."));
     }
     let user = app
-        .store
-        .get_user(&req.body.user_id)
+        .local_account(&req.body.user_id)
         .await?
         .ok_or_else(|| Error::not_found("This server has no profile for that account."))?;
     let wanted = req.body.field.as_ref().map(ToString::to_string);

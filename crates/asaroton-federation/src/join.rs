@@ -1687,12 +1687,14 @@ impl Federation {
                 .into());
             }
         }
-        if services
-            .store
-            .get_user(&invitee)
-            .await?
-            .is_none_or(|u| u.is_deactivated)
-        {
+        let known = match services.store.get_user(&invitee).await? {
+            Some(account) => !account.is_deactivated,
+            None => services
+                .query_appservice_user(&invitee)
+                .await
+                .unwrap_or(false),
+        };
+        if !known {
             return Err(Error::Rejected(
                 "This homeserver has no local record of that account.".into(),
             ));

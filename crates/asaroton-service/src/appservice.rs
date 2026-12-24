@@ -244,7 +244,7 @@ impl Services {
         if let Some(account) = self.store.get_user(user).await? {
             return Ok(account);
         }
-        Ok(self
+        let created = self
             .store
             .create_user(asaroton_store::NewUser {
                 user_id: user.to_owned(),
@@ -254,16 +254,39 @@ impl Services {
                 is_guest: false,
                 appservice_id: Some(appservice.id.clone()),
             })
-            .await?)
+            .await;
+        // Another request that needs the user can have been first.
+        if matches!(created, Err(asaroton_store::Error::AlreadyExists(_)))
+            && let Some(account) = self.store.get_user(user).await?
+        {
+            return Ok(account);
+        }
+        Ok(created?)
+    }
+
+    /// The account of one of this server's users. When there is no such account yet, the
+    /// appservice that has the user in its namespace is asked for it.
+    pub async fn local_account(&self, user: &UserId) -> Result<Option<asaroton_store::User>> {
+        let found = self.store.get_user(user).await?;
+        if found.is_none() && self.query_appservice_user(user).await.unwrap_or(false) {
+            return Ok(self.store.get_user(user).await?);
+        }
+        Ok(found)
     }
 
     /// Ask the appservices owning `user`'s namespace whether the user exists; the appservice
-    /// is expected to register it during the query.
+    /// is expected to register it during the query. An appservice's own user is there by its
+    /// registration, without a question.
     pub async fn query_appservice_user(&self, user: &UserId) -> Result<bool> {
+        for a in self.appservices.all() {
+            if a.sender == user {
+                self.ensure_appservice_user(a, user).await?;
+                return Ok(true);
+            }
+        }
         for a in self.appservices.all() {
             if a.url.is_some()
                 && a.controls_user(user)
-                && a.sender != user
                 && self.federation().appservice_query_user(&a.id, user).await?
             {
                 return Ok(true);

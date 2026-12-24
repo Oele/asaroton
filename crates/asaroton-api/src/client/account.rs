@@ -880,19 +880,10 @@ async fn profile_of(
                 .unwrap_or_default(),
         });
     }
-    {
-        let mut user = services.store.get_user(user_id).await?;
-        if user.is_none()
-            && services
-                .query_appservice_user(user_id)
-                .await
-                .unwrap_or(false)
-        {
-            user = services.store.get_user(user_id).await?;
-        }
-        user
-    }
-    .ok_or_else(|| Error::not_found("Profile not found."))
+    services
+        .local_account(user_id)
+        .await?
+        .ok_or_else(|| Error::not_found("Profile not found."))
 }
 
 pub async fn get_profile(

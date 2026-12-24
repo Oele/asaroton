@@ -12,16 +12,19 @@ of aliases that it shares; "logger" follows every alias without having any to it
   namespaces (tracker #475).
 - Who joins, knocks on or looks at a room by an alias that is not there yet has the service that
   it belongs to asked for it (tracker #477).
+- A user in the namespace can be invited, here and by another server, before it has done anything:
+  the service is asked. Its own user is there without a question (tracker #477).
 
 Needs what scripts/fedlab.py needs. Takes a few seconds.
 
 Usage: scripts/appservicetest.py [--keep]
 """
-import atexit, json, os, shutil, sys, tempfile, threading
+import atexit, json, os, shutil, sys, tempfile, threading, time, uuid
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
-from fedlab import SERVER_NAME, check, lab_http_server, run_lab
+from fedlab import SERVER_NAME, check, lab_http_server, run_lab, signed_event
 
 API = "/_matrix/client/v3"
 BRIDGE, LOGGER = "as-token-of-the-bridge", "as-token-of-the-logger"
@@ -203,11 +206,73 @@ def questions_about_aliases(hs, token):
     check(st == 404 and questions("rooms") == [], f"nobody is asked for an alias outside every namespace ({st})")
 
 
+def questions_about_users(hs, mock, token):
+    print("-- users that have done nothing yet")
+    st, r = hs.req("POST", f"{API}/createRoom", {}, token)
+    assert st == 200, r
+    room = r["room_id"]
+
+    def will_make(name):
+        def make():
+            st, r = hs.req("POST", f"{API}/register", {"type": "m.login.application_service", "username": name}, BRIDGE)
+            assert st == 200, r
+        answers[user(name)] = make
+
+    def invite(who):
+        asked.clear()
+        st, r = hs.req("POST", f"{API}/rooms/{quote(room)}/invite", {"user_id": who}, token)
+        return st, r.get("errcode"), [name for _, name in questions("users")]
+
+    got = invite(user("loggerbot"))
+    check(got == (200, None, []), f"the user of a service itself can be invited, without a question {got}")
+    st, r = hs.req("POST", f"{API}/join/{quote(room)}", {}, LOGGER)
+    check(st == 200, f"and it joins ({st}, {r.get('errcode')})")
+    will_make("bridged_ada")
+    got = invite(user("bridged_ada"))
+    check(got == (200, None, [user("bridged_ada")]), f"for a user in its namespace the service is asked {got}")
+    got = invite(user("bridged_nobody"))
+    check(got[0] == 404 and got[2] != [], f"one that it does not know is not found {got}")
+
+    host, now = f"@host:{mock.name}", int(time.time() * 1000)
+
+    def invite_from_afar(who):
+        room = f"!{uuid.uuid4().hex}:{mock.name}"
+        create_id, create = signed_event(mock.name, mock.key, "ed25519:k1", {
+            "type": "m.room.create", "state_key": "", "sender": host, "room_id": room, "content": {"room_version": "11"},
+            "origin_server_ts": now, "depth": 1, "auth_events": [], "prev_events": []})
+        event_id, event = signed_event(mock.name, mock.key, "ed25519:k1", {
+            "type": "m.room.member", "state_key": who, "sender": host, "room_id": room, "content": {"membership": "invite"},
+            "origin_server_ts": now, "depth": 2, "auth_events": [create_id], "prev_events": [create_id]})
+        asked.clear()
+        st, r = mock.fed(hs.fed, "PUT", f"/_matrix/federation/v2/invite/{quote(room, safe='')}/{quote(event_id, safe='')}",
+                         {"room_version": "11", "event": event, "invite_room_state": [create]})
+        return st, r.get("errcode"), [name for _, name in questions("users")]
+
+    will_make("bridged_bob")
+    got = invite_from_afar(user("bridged_bob"))
+    check(got == (200, None, [user("bridged_bob")]), f"another server's invitation has the service asked too {got}")
+    got = invite_from_afar(user("bridgebot"))
+    check(got == (200, None, []), f"and reaches its own user {got}")
+    got = invite_from_afar(user("bridged_nobody"))
+    check(got[0] != 200 and got[2] != [], f"but not a user that the service does not know {got}")
+    will_make("bridged_cas")
+    st, r = mock.fed(hs.fed, "GET", f"/_matrix/federation/v1/query/profile?user_id={quote(user('bridged_cas'))}")
+    check(st == 200, f"another server that looks up a profile finds the user ({st}, {r.get('errcode')})")
+
+    # Sixteen first requests at once: one of them makes the account.
+    for n in range(3):
+        first = f"{API}/account/whoami?user_id={quote(user(f'bridged_first_{n}'))}"
+        with ThreadPoolExecutor(16) as pool:
+            got = sorted({st for st, _ in pool.map(lambda _: hs.req("GET", first, None, BRIDGE), range(16))})
+        check(got == [200], f"a new user can be acted as by sixteen requests at once {got}")
+
+
 def run(hs, peers):
     alice, token = hs.register("alice")
     lookups(hs, token)
     alias_namespaces(hs, token)
     questions_about_aliases(hs, token)
+    questions_about_users(hs, peers["mock"], token)
 
 
 if __name__ == "__main__":
