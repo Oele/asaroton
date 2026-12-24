@@ -79,8 +79,8 @@ pub enum Error {
 impl Error {
     /// Whether this is a passing failure that trying again later may well get past: the pool
     /// timed out or closed, the connection or the disk failed, a write did not finish, or
-    /// the database reported a lock conflict or other transient condition. Data and constraint errors, corrupt rows
-    /// and "not found" are not: they would fail the same way every time.
+    /// the database reported a lock conflict or other transient condition. Data and constraint
+    /// errors, corrupt rows and "not found" are not: they would fail the same way every time.
     #[must_use]
     pub fn is_transient(&self) -> bool {
         match self {
@@ -93,7 +93,13 @@ impl Error {
                 sqlx::Error::Database(d) => {
                     #[cfg(feature = "sqlite")]
                     if let Some(sqlite) = d.try_downcast_ref::<sqlx::sqlite::SqliteError>() {
-                        return sqlite_contention(sqlite);
+                        return sqlite_primary_code(sqlite).is_some_and(transient_sqlite_code);
+                    }
+                    #[cfg(feature = "mysql")]
+                    if let Some(mysql) = d.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+                        && transient_mysql_number(mysql.number())
+                    {
+                        return true;
                     }
                     d.code().is_some_and(|c| transient_sqlstate(&c))
                 }
@@ -105,25 +111,53 @@ impl Error {
     }
 }
 
+/// Another connection has the lock: BUSY or LOCKED.
 #[cfg(feature = "sqlite")]
 pub(crate) fn sqlite_contention(error: &sqlx::sqlite::SqliteError) -> bool {
-    use sqlx::error::DatabaseError as _;
-    // The low byte of an extended result is its primary code (BUSY or LOCKED),
-    // so conditions such as BUSY_SNAPSHOT are also retried.
-    error
-        .code()
-        .and_then(|code| code.parse::<u32>().ok())
-        .is_some_and(|code| matches!(code & 0xff, 5 | 6))
+    sqlite_primary_code(error).is_some_and(|code| matches!(code, 5 | 6))
 }
 
-/// Whether a Postgres SQLSTATE is a passing condition worth a retry: class 08 connection
-/// exception, 53 insufficient resources, 58 system error; 40001 serialization failure, 40P01
-/// deadlock, 55P03 lock not available, 57P01-57P05 shutdown, cannot connect now, idle timeout.
+/// The low byte of an extended result, so that conditions such as `BUSY_SNAPSHOT` count as
+/// what they are a kind of.
+#[cfg(feature = "sqlite")]
+fn sqlite_primary_code(error: &sqlx::sqlite::SqliteError) -> Option<u32> {
+    use sqlx::error::DatabaseError as _;
+    Some(error.code()?.parse::<u32>().ok()? & 0xff)
+}
+
+/// Whether a primary result of `SQLite` says something of the moment and not of the data: BUSY,
+/// LOCKED, NOMEM, READONLY, INTERRUPT, IOERR, FULL, CANTOPEN and PROTOCOL.
+#[cfg(feature = "sqlite")]
+fn transient_sqlite_code(code: u32) -> bool {
+    matches!(code, 5..=10 | 13..=15)
+}
+
+/// Whether a `MySQL` error is a passing condition that its SQLSTATE does not tell: most have the
+/// general `HY000`.
+#[cfg(feature = "mysql")]
+fn transient_mysql_number(number: u16) -> bool {
+    matches!(
+        number,
+        // Reading or writing a file failed, the disk or a table is full.
+        1021 | 1024 | 1026 | 1030 | 1114 | 1180 | 1878 | 3675
+        // Out of memory, connections, locks or transactions.
+        | 1037 | 1038 | 1041 | 1203 | 1206 | 1226 | 1637 | 3015 | 3985
+        // Somebody else holds a lock.
+        | 1205 | 1689 | 3572
+        // The server takes no writes at the moment, or ended the statement or the session.
+        | 1290 | 1317 | 1836 | 1874 | 3169
+    )
+}
+
+/// Whether an SQLSTATE is a passing condition worth a retry: class 08 connection exception, 53
+/// insufficient resources, 58 system error; 25006 read-only (the database is a standby at the
+/// moment), 40001 serialization failure, 40P01 deadlock, 55P03 lock not available, 57P01-57P05
+/// shutdown, cannot connect now, idle timeout.
 fn transient_sqlstate(code: &str) -> bool {
     code.starts_with("08")
         || code.starts_with("53")
         || code.starts_with("58")
-        || matches!(code, "40001" | "40P01" | "55P03")
+        || matches!(code, "25006" | "40001" | "40P01" | "55P03")
         || code.starts_with("57P")
 }
 
@@ -147,7 +181,7 @@ mod tests {
     #[test]
     fn transient_postgres_conditions_and_pool_failures_are_transient() {
         for code in [
-            "08006", "40001", "40P01", "53300", "55P03", "57P01", "58030",
+            "08006", "25006", "40001", "40P01", "53300", "55P03", "57P01", "58030",
         ] {
             assert!(transient_sqlstate(code), "{code}");
         }

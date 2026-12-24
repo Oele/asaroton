@@ -312,6 +312,61 @@ async fn a_write_that_lost_a_deadlock_runs_again() {
     assert!(db.get_access_token("ada's").await.unwrap().is_some());
 }
 
+/// `MySQL` says of these no more than `HY000` or "read-only" in its SQLSTATE.
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_passing_test"]
+async fn a_lock_timeout_and_a_full_table_are_passing_failures() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    let db = MySqlStore::connect(&url, 2).await.unwrap();
+    let database: String = sqlx::query_scalar("SELECT DATABASE()")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(database, "asaroton_passing_test");
+    let mut other = db.pool.begin().await.unwrap();
+    let mut conn = db.pool.acquire().await.unwrap();
+    for setup in [
+        "INSERT INTO server_settings (name,value) VALUES ('test',''),('kept','')",
+        "SET SESSION innodb_lock_wait_timeout=1, SESSION max_heap_table_size=16384",
+        "CREATE TEMPORARY TABLE small (value CHAR(250)) ENGINE=MEMORY",
+    ] {
+        sqlx::query(setup).execute(&mut *conn).await.unwrap();
+    }
+    let lock = "SELECT value FROM server_settings WHERE name='test' FOR UPDATE";
+    sqlx::query(lock).execute(&mut *other).await.unwrap();
+    let nowait = format!("{lock} NOWAIT");
+    let fill = format!("INSERT INTO small VALUES {}('')", "(''),".repeat(5000));
+    for (statement, number, passing) in [
+        (lock, 1205, true),
+        (nowait.as_str(), 3572, true),
+        (fill.as_str(), 1114, true),
+        ("SET SESSION transaction_read_only=1", 0, true),
+        ("DELETE FROM server_settings", 1792, true),
+        ("SET SESSION transaction_read_only=0", 0, true),
+        (
+            "INSERT INTO server_settings (name,value) VALUES ('kept','')",
+            1062,
+            false,
+        ),
+        ("SELECT value FROM nowhere", 1146, false),
+    ] {
+        let result = sqlx::query(sqlx::AssertSqlSafe(statement.to_owned()))
+            .execute(&mut *conn)
+            .await;
+        let Err(error) = result else {
+            assert_eq!(number, 0, "{statement:.80}");
+            continue;
+        };
+        let found = error
+            .as_database_error()
+            .and_then(|e| e.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>())
+            .map(sqlx::mysql::MySqlDatabaseError::number);
+        assert_eq!(found, Some(number), "{error}");
+        let error = crate::Error::from(error);
+        assert_eq!(error.is_transient(), passing, "{error}");
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires an empty, private MySQL 8.4 database named asaroton_test"]
 async fn signing_key_store_and_migration_recovery() {

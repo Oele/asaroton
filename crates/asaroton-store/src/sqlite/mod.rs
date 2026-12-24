@@ -282,6 +282,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_full_disk_is_a_passing_failure() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let db = SqliteStore::connect(&format!(
+            "sqlite://{}",
+            dir.path().join("full.db").display()
+        ))
+        .await?;
+        let write = |name: &'static str| {
+            sqlx::query("INSERT INTO server_settings (name,value) VALUES (?,?)")
+                .bind(name)
+                .bind("x".repeat(100_000))
+                .execute(&db.writer)
+        };
+        // As many pages as there are now, as if the disk had no room for another.
+        sqlx::query("PRAGMA max_page_count=1")
+            .execute(&db.writer)
+            .await?;
+        let full = crate::Error::from(write("full").await.unwrap_err());
+        assert!(full.to_string().contains("full"), "{full}");
+        assert!(full.is_transient(), "{full}");
+        sqlx::query("PRAGMA max_page_count=1000000")
+            .execute(&db.writer)
+            .await?;
+        write("full").await?;
+        let twice = crate::Error::from(write("full").await.unwrap_err());
+        assert!(twice.is_unique_violation(), "{twice}");
+        assert!(!twice.is_transient(), "{twice}");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn mutations_queue_in_order_while_reads_continue() -> Result<()> {
         let dir = tempfile::tempdir().unwrap();
         let db = SqliteStore::connect(&format!(

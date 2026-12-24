@@ -47,7 +47,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 impl Error {
     /// Whether this is a passing failure of this server, which trying again later may well
     /// get past: the database pool timed out or closed, the connection or the disk failed, a
-    /// write did not finish, or Postgres answered with a transient condition (connection
+    /// write did not finish, or the database answered with a transient condition (connection
     /// lost, serialization failure or deadlock, out of resources, shutting down, a lock not
     /// available, a system error). An incoming transaction that meets one is answered with an
     /// error and sent again (tracker issue 114).
