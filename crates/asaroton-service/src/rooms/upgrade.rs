@@ -5,7 +5,7 @@ use ruma::room_version_rules::RoomIdFormatVersion;
 use ruma::{OwnedRoomId, OwnedUserId, RoomId, RoomVersionId, UserId, events::StateEventType};
 use serde_json::{Value, json};
 
-use super::{LocalEvent, create::CreateRoomRequest, pipeline::RoomContext};
+use super::{LocalEvent, create::CreateRoomRequest, pipeline::RoomContext, power::as_i64};
 use crate::{Error, Result, Services};
 
 /// State event types copied into the new room, in the order they are sent.
@@ -153,10 +153,11 @@ impl Services {
         };
         self.persist_built_event_locked(&mut ctx, tombstone).await?;
         if let Some(mut pl) = old_pl {
+            // Above what every member has, or the room would not be closed at all.
+            let closed = as_i64(pl.get("users_default"), 0).saturating_add(1).max(50);
             let bump = |pl: &mut Value, key: &str| {
-                let cur = pl.get(key).and_then(Value::as_i64).unwrap_or(0);
-                if cur < 50 {
-                    pl[key] = json!(50);
+                if as_i64(pl.get(key), 0) < closed {
+                    pl[key] = json!(closed);
                 }
             };
             bump(&mut pl, "events_default");

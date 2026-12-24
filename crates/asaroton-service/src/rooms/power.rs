@@ -16,7 +16,8 @@ fn pl_content(state: &StatePdus) -> Option<serde_json::Value> {
     serde_json::from_str(pdu.content().get()).ok()
 }
 
-fn as_i64(v: Option<&serde_json::Value>, default: i64) -> i64 {
+/// A level as an integer. Room versions 1 to 9 allow it as a string too.
+pub(super) fn as_i64(v: Option<&serde_json::Value>, default: i64) -> i64 {
     match v {
         Some(serde_json::Value::Number(n)) => n.as_i64().unwrap_or(default),
         Some(serde_json::Value::String(s)) => s.parse().unwrap_or(default),

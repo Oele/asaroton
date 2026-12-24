@@ -10,7 +10,8 @@ between room versions 1 to 12, on a throwaway server:
   * into version 12, where the new room's ID is the hash of its create event, there is no
     `event_id` (the spec: it may be left out), and the tombstone names that room;
   * there is one tombstone, the new room has the old one's name and version asked for, and the
-    old room is closed for ordinary members;
+    old room is closed for ordinary members: speaking and inviting there take level 50, or one
+    more than `users_default` where that is higher, and never less than they took before;
   * an upgrade that fails halfway, or that the user may not do, leaves the old room as it was,
     without a tombstone, and no new room; the next one works;
   * in a room with a policy server, the tombstone that is sent has its signature.
@@ -90,6 +91,20 @@ def scenario(hs, peers):
         name = state(r["replacement_room"], "m.room.name")
         check(name is not None and name[1] == {"name": "Old hall"}, f"{what}: the name came along ({name and name[1]})")
         check(say(old, b) == 403 and say(r["replacement_room"], a) == 200, f"{what}: talk goes on in the new room, not in the old one")
+
+    print("-- how far the old room is closed")
+    # What the levels are before the upgrade, and what `events_default` and `invite` are after it.
+    # Room versions 1 to 9 allow a level as a string.
+    for version, levels, closed in (("11", {}, (50, 50)), ("11", {"users_default": 80}, (81, 81)), ("12", {"users_default": 49}, (50, 50)),
+                                    ("12", {"users_default": 50, "invite": 90}, (51, 90)), ("9", {"users_default": "80", "invite": "95"}, (81, "95"))):
+        old = make_room(version)
+        assert hs.req("POST", f"{API}/rooms/{q(old)}/join", {}, b)[0] == 200
+        st, r = hs.req("PUT", f"{API}/rooms/{q(old)}/state/m.room.power_levels/", {**state(old, "m.room.power_levels")[1], "invite": 0, **levels}, a)
+        assert st == 200, r
+        st, r = upgrade(old, version)
+        after = state(old, "m.room.power_levels")[1]
+        got = (after.get("events_default"), after.get("invite"))
+        check(st == 200 and got == closed and say(old, b) == 403, f"version {version} with {levels}: {got} ({st}, {r.get('error', '')})")
 
     print("-- upgrades that do not happen")
     old = make_room("11")
