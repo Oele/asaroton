@@ -793,15 +793,24 @@ impl Services {
                     if (changed_in_window && since.is_some())
                         || (since.is_none() && filter.include_leave) =>
                 {
+                    // Joined and left since the token: the client has nothing of the room, so
+                    // it is shown like one just joined, up to the leave.
+                    let came_and_went = match since {
+                        Some(s) => {
+                            !self.joined_at(&m.room_id, user, s.events).await?
+                                && self.left_as_member(&m.room_id, user).await?
+                        }
+                        None => false,
+                    };
                     if let Some(room) = self
                         .sync_room(
                             req,
                             &m.room_id,
                             since,
                             now,
-                            since.is_none(),
+                            since.is_none() || came_and_went,
                             Some(m.stream_ordering),
-                            false,
+                            came_and_went,
                             &known,
                             &ignored,
                             rules,

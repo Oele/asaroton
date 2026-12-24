@@ -12,6 +12,7 @@
   * a federation request with a fraction in its body, which cannot be signed: 400 M_BAD_JSON;
   * a transaction of more than 50 PDUs or 100 EDUs: 400;
   * the notary looks for a key it is asked for and does not hold, also when it holds another;
+  * a room joined and left between two syncs comes with its state as of the leave;
   * the first device update after the ones that a join sent names one of them as the one before.
 
 Needs what scripts/fedlab.py needs. Takes about fifteen seconds.
@@ -99,6 +100,34 @@ def scenario(hs, peers):
     ok("PUT", f"/user/{q(cat)}/rooms/{q(new)}/tags/u.new", {}, c)
     ok("POST", f"/join/{q(new)}", {}, c)
     check(tags(new, cat, c) == {"u.new": {}}, f"not over newer ones ({tags(new, cat, c)})")
+
+    print("-- joined and left between two syncs")
+    token = ok("GET", "/sync?timeout=0", None, c)["next_batch"]
+    short = ok("POST", "/createRoom", {"preset": "public_chat", "room_version": "11", "name": "Then"})["room_id"]
+    ok("POST", f"/join/{q(short)}", {}, b)
+    ok("POST", f"/join/{q(short)}", {}, c)
+    ok("POST", f"/rooms/{q(short)}/leave", {}, c)
+    ok("PUT", f"/rooms/{q(short)}/state/m.room.name/", {"name": "Later"})
+    say(short, a, "after the leave")
+
+    def left(event_filter):
+        r = ok("GET", f"/sync?timeout=0&since={token}&filter={q(json.dumps(event_filter))}", None, c)
+        part = r["rooms"]["leave"][short]
+        events = part["state"]["events"] + part["timeline"]["events"]
+        state = {(e["type"], e["state_key"]): e["content"] for e in events if "state_key" in e}
+        return part, state
+
+    part, state = left({"room": {"timeline": {"limit": 1}}})
+    check(state.get(("m.room.name", "")) == {"name": "Then"} and ("m.room.create", "") in state, f"its state is there ({len(state)} events)")
+    check([state.get(("m.room.member", u), {}).get("membership") for u in (ann, ben, cat)] == ["join", "join", "leave"], "with its members, and one's own leave")
+    check("Later" not in json.dumps(part) and "after the leave" not in json.dumps(part), "and nothing from after the leave")
+    part, state = left({"room": {"timeline": {"limit": 1}, "state": {"lazy_load_members": True}}})
+    check([k[1] for k in state if k[0] == "m.room.member"] == [cat], f"lazily: only the members it needs ({[k[1] for k in state if k[0] == 'm.room.member']})")
+    token = ok("GET", "/sync?timeout=0", None, c)["next_batch"]
+    ok("POST", f"/rooms/{q(short)}/invite", {"user_id": cat})
+    ok("POST", f"/rooms/{q(short)}/leave", {}, c)
+    part, state = left({})
+    check(set(state) <= {("m.room.member", cat)}, f"a declined invitation gives no state ({sorted(k[0] for k in state)})")
 
     print("-- another server's error codes")
     answer = {}
