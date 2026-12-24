@@ -1681,6 +1681,9 @@ impl Federation {
                         .is_none_or(|id| id.strip_prefix('$') == room_id.as_str().strip_prefix('!'))
             });
             if !create_ok {
+                // MSC4311 made this M_MISSING_PARAM and Complement tests for that. Since v1.18
+                // the specification prefers M_INVALID_PARAM, but does not mandate a code, and
+                // the inviting server has to treat both alike.
                 return Err(asaroton_service::Error::custom(
                     "M_MISSING_PARAM",
                     http::StatusCode::BAD_REQUEST,
