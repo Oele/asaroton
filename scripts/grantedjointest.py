@@ -81,7 +81,8 @@ def scenario(here, there):
     block(here, "{row}event_type = 'm.room.topic'")
     ok(there, "PUT", f"/rooms/{q(room)}/state/m.room.topic", {"topic": "New"}, a)
     topic = lambda: here.req("GET", f"{API}/rooms/{q(room)}/state/m.room.topic", None, n)
-    assert wait_for(lambda: here.log_lines("lab: not now"), 20)
+    # Not the lines in which the other server says it of ours.
+    assert wait_for(lambda: any("failed to process PDU" in line for line in here.log_lines("lab: not now")), 20)
     unblock(here)
     check(topic()[0] == 404, "and a topic that Alice sets does not get here")
 
