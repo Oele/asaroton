@@ -164,6 +164,58 @@ async fn prepare(store: &MySqlStore) {
     }
 }
 
+/// Two rooms name an event before it arrives, in a third.
+async fn prepare_claims(store: &MySqlStore) {
+    let key = SigningKey::from_seed(&[0x41; 32], "graph").unwrap();
+    for (room, local, names) in [
+        (room_id!("!claim:example.org"), "claim", &["later"][..]),
+        (room_id!("!rival:example.org"), "rival", &["later"][..]),
+        (room_id!("!home:example.org"), "later", &[][..]),
+        (room_id!("!home:example.org"), "next", &["later"][..]),
+    ] {
+        let group = if store.get_room(room).await.unwrap().is_none() {
+            create_room(store, room).await
+        } else {
+            store
+                .create_state_group(room, None, &Vec::new())
+                .await
+                .unwrap()
+        };
+        let event = signed(room, local, names, names, 5, &key);
+        store
+            .persist_event(request(event, EventState::Existing(group)))
+            .await
+            .unwrap();
+    }
+}
+
+async fn check_claims(store: &MySqlStore) {
+    let stored = store.get_event(&id("later")).await.unwrap().unwrap();
+    assert_eq!(stored.pdu.room_id(), "!home:example.org");
+    for (local, named) in [
+        ("claim", vec![]),
+        ("rival", vec![]),
+        ("next", ids(&["later"])),
+    ] {
+        assert_eq!(store.auth_events_of(&ids(&[local])).await.unwrap(), named);
+        assert_eq!(store.auth_chain(&ids(&[local])).await.unwrap(), named);
+    }
+    for room in [
+        room_id!("!claim:example.org"),
+        room_id!("!rival:example.org"),
+        room_id!("!home:example.org"),
+    ] {
+        let none = Vec::<OwnedEventId>::new();
+        assert_eq!(store.missing_prev_events(room).await.unwrap(), none);
+        assert_eq!(store.backward_extremities(room).await.unwrap(), none);
+    }
+    let walked = store
+        .backfill_from(room_id!("!claim:example.org"), &ids(&["claim"]), 10)
+        .await
+        .unwrap();
+    assert_eq!(stored_ids(&walked), ids(&["claim"]));
+}
+
 async fn check_gaps(store: &MySqlStore) {
     let room = room_id!("!graph:example.org");
     assert_eq!(
@@ -368,6 +420,7 @@ async fn federation_graph_survives_reopen() {
             assert_eq!((db.as_str(), tables), ("asaroton_event_graph_test", 0));
             let writer = MySqlStore::connect(&url, 1).await.unwrap();
             prepare(&writer).await;
+            prepare_claims(&writer).await;
             writer.close().await;
             MySqlStore::connect(&url, 1).await.unwrap()
         }
@@ -377,5 +430,6 @@ async fn federation_graph_survives_reopen() {
     check_auth(&reader).await;
     check_history(&reader).await;
     check_deep_chain(&reader).await;
+    check_claims(&reader).await;
     reader.close().await;
 }

@@ -47,38 +47,11 @@ pub(super) async fn lookup(
     Ok(row)
 }
 
-pub(super) async fn check_referring_rooms(
-    tx: &mut Transaction<'_, MySql>,
-    room: i64,
-    id: &EventId,
-) -> Result<()> {
-    // Prev and auth edges may be written before their target. Check those
-    // pending edges as well as known targets when establishing room ownership.
-    let bytes = id.as_str().as_bytes();
-    let other_room: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM event_edges p JOIN events e ON e.id=p.event_pk
-                      WHERE p.prev_hash=UNHEX(SHA2(?,256)) AND p.prev_event_id=? AND e.room_pk<>?)
-             OR EXISTS(SELECT 1 FROM event_auth a JOIN events e ON e.id=a.event_pk
-                      WHERE a.auth_hash=UNHEX(SHA2(?,256)) AND a.auth_event_id=? AND e.room_pk<>?)",
-    )
-    .bind(bytes)
-    .bind(bytes)
-    .bind(room)
-    .bind(bytes)
-    .bind(bytes)
-    .bind(room)
-    .fetch_one(&mut **tx)
-    .await?;
-    if other_room {
-        return Err(Error::Refused(
-            "another room references this event ID".into(),
-        ));
-    }
-    Ok(())
-}
-
 pub(super) type Predecessors<'a> = BTreeMap<&'a EventId, Option<i64>>;
 
+/// What the event names. A target that is here has to be of the event's own room. One that is not
+/// here yet can turn out to be another room's: reading leaves such a link out, as the event itself
+/// must not be refused for what somebody else said about its ID (tracker #484).
 pub(super) async fn references<'a>(
     tx: &mut Transaction<'_, MySql>,
     room: i64,
@@ -99,12 +72,10 @@ pub(super) async fn references<'a>(
         if target == pdu.event_id() {
             return Err(Error::Refused("event references itself".into()));
         }
-        if let Some(known) = lookup(tx, room, target).await? {
-            if let Some(topo) = prev.get_mut(target) {
-                *topo = Some(known.topo);
-            }
-        } else {
-            check_referring_rooms(tx, room, target).await?;
+        if let Some(known) = lookup(tx, room, target).await?
+            && let Some(topo) = prev.get_mut(target)
+        {
+            *topo = Some(known.topo);
         }
     }
     Ok((prev, auth))
@@ -193,7 +164,8 @@ impl MySqlStore {
         let ids = sqlx::query_scalar(
             "SELECT CONVERT(m.event_id USING utf8mb4) FROM missing_events m
              JOIN rooms r ON r.id=m.room_pk
-             WHERE r.room_hash=UNHEX(SHA2(?,256)) AND r.room_id=?",
+             LEFT JOIN events e ON e.event_hash=m.event_hash AND e.event_id=m.event_id
+             WHERE r.room_hash=UNHEX(SHA2(?,256)) AND r.room_id=? AND e.id IS NULL",
         )
         .bind(bytes)
         .bind(bytes)

@@ -269,7 +269,6 @@ async fn insert_with_links(
     position: i64,
 ) -> Result<i64> {
     let pdu = &ev.pdu;
-    graph::check_referring_rooms(tx, room, pdu.event_id()).await?;
     let (prev, auth) = graph::references(tx, room, pdu).await?;
     let known_topo = prev.values().copied().flatten().max();
     let topo = match known_topo {

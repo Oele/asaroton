@@ -104,6 +104,8 @@ async fn cross_room(store: &MySqlStore, known: &Pdu, other: &RoomId) {
     let room = known.room_id();
     // Check predecessors and auth edges independently, both before and after the
     // target arrives. A dangling auth reference never counts as a missing prev.
+    // An event that names a known one of another room is refused. One that is named
+    // from another room before it arrives is not (tracker #484).
     for auth_only in [false, true] {
         let start = store.stream_positions().await.unwrap().events;
         let pending = sign(builder(other, &[], &[]), if auth_only { 60 } else { 61 });
@@ -130,18 +132,21 @@ async fn cross_room(store: &MySqlStore, known: &Pdu, other: &RoomId) {
             .await
             .unwrap();
         assert_eq!(accepted.stream_ordering, start + 1);
-        assert!(matches!(
-            store.persist_timeline_event(&write(&pending)).await,
-            Err(Error::Refused(_))
-        ));
-        assert!(store.get_event(pending.event_id()).await.unwrap().is_none());
-        assert_eq!(store.stream_positions().await.unwrap().events, start + 1);
         let missing = store.missing_prev_events(room).await.unwrap();
         assert_eq!(missing.contains(&pending.event_id().to_owned()), !auth_only);
-        assert_eq!(
-            store.missing_prev_events(other).await.unwrap(),
-            Vec::<ruma::OwnedEventId>::new()
-        );
+        let arrived = store
+            .persist_timeline_event(&write(&pending))
+            .await
+            .unwrap();
+        assert_eq!(arrived.stream_ordering, start + 2);
+        let kept = store.get_event(pending.event_id()).await.unwrap().unwrap();
+        assert_eq!(kept.pdu.room_id(), other);
+        for id in [room, other] {
+            assert_eq!(
+                store.missing_prev_events(id).await.unwrap(),
+                Vec::<ruma::OwnedEventId>::new()
+            );
+        }
     }
 }
 
@@ -236,6 +241,6 @@ async fn graph_room_identity_and_missing_predecessors() {
     store.close().await;
     let reopened = MySqlStore::connect(&url, 1).await.unwrap();
     check_links(&reopened, &root, &child, &late).await;
-    assert_eq!(reopened.stream_positions().await.unwrap().events, 5);
+    assert_eq!(reopened.stream_positions().await.unwrap().events, 7);
     reopened.close().await;
 }
