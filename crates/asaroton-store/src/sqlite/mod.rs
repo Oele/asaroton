@@ -93,6 +93,26 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 /// slow disk one commit can take seconds: as long as the other backends wait for a connection.
 const WRITE_QUEUE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Another process may be opening the file as well, and making or changing its tables, which on
+/// a slow disk takes longer than a write: `open` is tried again for as long as a write waits.
+async fn while_opening<T, F>(open: impl Fn() -> F) -> Result<T>
+where
+    F: Future<Output = sqlx::Result<T>>,
+{
+    let retry_until = tokio::time::Instant::now() + WRITE_QUEUE_TIMEOUT;
+    loop {
+        match open().await {
+            Err(sqlx::Error::Database(error))
+                if error.try_downcast_ref().is_some_and(sqlite_contention)
+                    && tokio::time::Instant::now() < retry_until =>
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            opened => return Ok(opened?),
+        }
+    }
+}
+
 /// Immutable SQLite schema revisions, also exposed for the CLI migration manifest.
 pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations-sqlite");
 
@@ -119,24 +139,13 @@ impl SqliteStore {
         let options = file_options(database_url).await?;
         // Simultaneous connections can both try to switch a fresh file to WAL.
         // SQLite may report BUSY immediately in that case, before its busy handler.
-        let retry_until = tokio::time::Instant::now() + BUSY_TIMEOUT;
-        let writer = loop {
-            let opened = SqlitePoolOptions::new()
+        let writer = while_opening(|| {
+            SqlitePoolOptions::new()
                 .max_connections(1)
                 .acquire_timeout(WRITE_QUEUE_TIMEOUT)
                 .connect_with(options.clone())
-                .await;
-            match opened {
-                Ok(pool) => break pool,
-                Err(sqlx::Error::Database(error))
-                    if error.try_downcast_ref().is_some_and(sqlite_contention)
-                        && tokio::time::Instant::now() < retry_until =>
-                {
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-                Err(error) => return Err(error.into()),
-            }
-        };
+        })
+        .await?;
         let store = Self {
             writer,
             readers: SqlitePoolOptions::new()
@@ -159,7 +168,7 @@ impl SqliteStore {
     async fn migrate_schema(&self) -> Result<()> {
         // SQLite's SQLx migrator does not take a migration lock. Reserve the writer
         // before reading applied versions, including when two openers race on a new file.
-        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = while_opening(|| self.writer.begin_with("BEGIN IMMEDIATE")).await?;
         MIGRATOR.run_direct(None, &mut *tx, false).await?;
         let marks = sqlx::query_scalar("SELECT COUNT(*) FROM server_settings WHERE name=?")
             .bind(crate::UNFINISHED_CONVERSION)
@@ -278,6 +287,24 @@ mod tests {
         };
         let (reserved, ()) = tokio::join!(db.reserve_backfill_orderings(1), release);
         reserved?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn opening_waits_for_another_that_makes_the_tables() -> Result<()> {
+        use sqlx::Connection as _;
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("new.db").display());
+        let options = file_options(&url).await?;
+        let mut first = sqlx::SqliteConnection::connect_with(&options).await?;
+        let migration = first.begin_with("BEGIN IMMEDIATE").await?;
+        let finish = async {
+            tokio::time::sleep(BUSY_TIMEOUT + Duration::from_millis(500)).await;
+            migration.commit().await
+        };
+        let (opened, finished) = tokio::join!(SqliteStore::connect(&url), finish);
+        finished?;
+        assert_eq!(opened?.count_users().await?, 0);
         Ok(())
     }
 
