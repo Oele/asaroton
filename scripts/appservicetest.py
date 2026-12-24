@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """What an application service is asked for, and what its namespaces give it.
 
-Three of them listen next to the server. "bridge" has exclusive user and alias namespaces and
+Four of them listen next to the server. "bridge" has exclusive user and alias namespaces and
 ones that it shares; "logger" follows its users and aliases without having any to itself;
-"veteran" knows only the paths from before the specification had a version in them. Checked:
+"veteran" knows only the paths from before the specification had a version in them; "broken"
+answers everything with an error. Checked:
 
 - A third-party lookup passes on the fields of the client's query and nothing that was meant for
   this server: not the access token, nor whom an application service acts as (tracker #474).
+- A service that fails does not keep the answers of the others from the client. When nobody else
+  knows the protocol, the error is the answer.
 - A user in an exclusive namespace is made by the service that has it, and by no other one: 400
   or 403 M_EXCLUSIVE for registering, acting as and logging in as a user that is not there yet.
   Another service that has the user in its namespaces too can act as it once it is there. Only
   who may make a user or an alias is asked for it (tracker #478).
+- A service has to name the user that it registers: 400 M_MISSING_PARAM.
 - An alias in an exclusive namespace is made and deleted by the service that has it, and by
   nobody else: 400 M_EXCLUSIVE for a user and for another service, with `PUT /directory/room` and
   with `room_alias_name`. The service need not be in the room. It makes no aliases outside its
@@ -71,6 +75,8 @@ class Services(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         _, service, path = url.path.split("/", 2)
         path = unquote(path)
+        if service == "broken":
+            return self.reply(500, {})
         if service == "veteran":
             if path.startswith("_matrix/app/v1/"):
                 return self.reply(501, {})
@@ -104,8 +110,9 @@ NAMESPACES = {
     "logger": {"users": [{"exclusive": False, "regex": "@(bridge|guest_of_|logged_).*"}],
                "aliases": [{"exclusive": False, "regex": "#(bridged|shared|logged)_.*"}]},
     "veteran": {"users": [{"exclusive": True, "regex": "@veteran_.*"}], "aliases": [{"exclusive": True, "regex": "#veteran_.*"}]},
+    "broken": {"users": [{"exclusive": True, "regex": "@broken_.*"}], "aliases": []},
 }
-PROTOCOLS = {"bridge": ["irc"], "logger": [], "veteran": ["icq"]}
+PROTOCOLS = {"bridge": ["irc"], "logger": [], "veteran": ["icq"], "broken": ["irc", "broken"]}
 for name, namespaces in NAMESPACES.items():
     with open(os.path.join(REG_DIR, f"{name}.yaml"), "w") as f:
         json.dump({"id": name, "url": f"http://127.0.0.1:{listener.server_port}/{name}", "as_token": f"as-token-of-the-{name}",
@@ -146,10 +153,17 @@ def lookups(hs, token):
             got = [q for _, path, q in asked if path == f"thirdparty/{kind}/irc"]
             names = [[name for name, _ in q] for q in got]
             check(st == 200 and got == [want], f"{kind}, {what}: only the fields go to the service ({st}, {names})")
+    for path, want in (("protocols", ["icq", "irc"]), ("protocol/irc", None)):
+        st, r = hs.req("GET", f"{API}/thirdparty/{path}", None, token)
+        check(st == 200 and (sorted(r) == want if want else "user_fields" in r), f"{path}: the services that work are heard, with a broken one next to them ({st}, {sorted(r)})")
+    st, r = hs.req("GET", f"{API}/thirdparty/protocol/broken", None, token)
+    check(st == 502, f"a protocol of the broken one only: its failure is the answer ({st}, {r.get('errcode')})")
 
 
 def user_namespaces(hs, token):
     print("-- user namespaces")
+    st, r = hs.req("POST", f"{API}/register", {"type": "m.login.application_service"}, BRIDGE)
+    check((st, r.get("errcode")) == (400, "M_MISSING_PARAM"), f"a service has to name the user that it registers ({st}, {r.get('errcode') or r.get('user_id')})")
 
     def register(name, who):
         st, r = hs.req("POST", f"{API}/register", {"type": "m.login.application_service", "username": name}, who)

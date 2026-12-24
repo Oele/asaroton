@@ -7,41 +7,39 @@ use crate::{Error, Result, Services, appservice::Appservice};
 impl Services {
     /// All protocols known to any appservice, with the instances of every appservice merged.
     pub async fn thirdparty_protocols(&self) -> Result<Value> {
-        let mut out: Map<String, Value> = Map::new();
-        for a in self.appservices.all() {
-            for name in &a.protocols {
-                let path = format!("protocol/{}", urlencode(name));
-                let Some(p) = self
-                    .federation()
-                    .appservice_thirdparty(&a.id, &path, &[])
-                    .await?
-                else {
-                    continue;
-                };
-                merge_protocol(&mut out, name, p, a);
-            }
-        }
-        Ok(Value::Object(out))
+        self.merged_protocols(None).await.map(Value::Object)
     }
 
     /// One protocol's definition.
     pub async fn thirdparty_protocol(&self, name: &str) -> Result<Value> {
-        let mut out: Map<String, Value> = Map::new();
-        for a in self.appservices.all() {
-            if !a.protocols.iter().any(|p| p == name) {
-                continue;
-            }
-            let path = format!("protocol/{}", urlencode(name));
-            if let Some(p) = self
-                .federation()
-                .appservice_thirdparty(&a.id, &path, &[])
-                .await?
-            {
-                merge_protocol(&mut out, name, p, a);
+        let mut protocols = self.merged_protocols(Some(name)).await?;
+        protocols
+            .remove(name)
+            .ok_or_else(|| Error::not_found("Unknown protocol"))
+    }
+
+    /// Every protocol, or the one with this name.
+    async fn merged_protocols(&self, wanted: Option<&str>) -> Result<Map<String, Value>> {
+        let (mut names, mut asked) = (Vec::new(), Vec::new());
+        for appservice in self.appservices.all() {
+            for name in &appservice.protocols {
+                if wanted.is_none_or(|wanted| wanted == name) {
+                    names.push((name, appservice));
+                    asked.push((
+                        appservice.id.as_str(),
+                        format!("protocol/{}", urlencode(name)),
+                    ));
+                }
             }
         }
-        out.remove(name)
-            .ok_or_else(|| Error::not_found("Unknown protocol"))
+        let answers = self.thirdparty_answers(asked, &[]).await?;
+        let mut out = Map::new();
+        for ((name, appservice), answer) in names.into_iter().zip(answers) {
+            if let Some(protocol) = answer {
+                merge_protocol(&mut out, name, protocol, appservice);
+            }
+        }
+        Ok(out)
     }
 
     /// Locations or users (`kind`) matching `fields`, from every appservice bridging
@@ -56,25 +54,57 @@ impl Services {
             Some(p) => format!("{kind}/{}", urlencode(p)),
             None => kind.to_owned(),
         };
-        let mut out = Vec::new();
-        for a in self.appservices.all() {
-            if let Some(p) = protocol
-                && !a.protocols.iter().any(|x| x == p)
-            {
-                continue;
-            }
-            if protocol.is_none() && a.protocols.is_empty() {
-                continue;
-            }
-            if let Some(Value::Array(items)) = self
-                .federation()
-                .appservice_thirdparty(&a.id, &path, fields)
-                .await?
-            {
-                out.extend(items.into_iter().filter(Value::is_object));
-            }
+        let bridges = |a: &Appservice| match protocol {
+            Some(protocol) => a.protocols.iter().any(|name| name == protocol),
+            None => !a.protocols.is_empty(),
+        };
+        let appservices = self.appservices.all().iter();
+        let asked = appservices
+            .filter(|a| bridges(a))
+            .map(|a| (a.id.as_str(), path.clone()))
+            .collect();
+        let answers = self.thirdparty_answers(asked, fields).await?;
+        let found = answers
+            .into_iter()
+            .flatten()
+            .filter_map(|answer| match answer {
+                Value::Array(items) => Some(items),
+                _ => None,
+            });
+        Ok(found.flatten().filter(Value::is_object).collect())
+    }
+
+    /// What each appservice says at its path, `None` when it does not know or fails. One that
+    /// fails does not keep the answers of the others from the client: only when nobody has an
+    /// answer is that an error.
+    async fn thirdparty_answers(
+        &self,
+        asked: Vec<(&str, String)>,
+        fields: &[(String, String)],
+    ) -> Result<Vec<Option<Value>>> {
+        let federation = self.federation();
+        let federation = &federation;
+        let answers = asked.into_iter().map(async |(appservice, path)| {
+            let answer = federation.appservice_thirdparty(appservice, &path, fields);
+            answer.await.inspect_err(|error| {
+                tracing::warn!(%appservice, path, %error, "a third-party lookup failed");
+            })
+        });
+        let mut failure = None;
+        let answers: Vec<_> = futures::future::join_all(answers)
+            .await
+            .into_iter()
+            .map(|answer| {
+                answer.unwrap_or_else(|error| {
+                    failure.get_or_insert(error);
+                    None
+                })
+            })
+            .collect();
+        match failure {
+            Some(error) if answers.iter().all(Option::is_none) => Err(error),
+            _ => Ok(answers),
         }
-        Ok(out)
     }
 }
 

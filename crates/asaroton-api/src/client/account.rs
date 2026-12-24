@@ -167,15 +167,19 @@ async fn register_account(
             .as_deref()
             .and_then(|id| services.appservices.by_id(id))
             .ok_or_else(|| Error::forbidden("Unknown appservice."))?;
-        if let Some(username) = &body.username {
-            let candidate = services.validate_localpart(username)?;
-            if !services.appservices.may_make_user(&candidate, &appservice) {
-                return Err(Error::matrix(
-                    ErrorKind::Exclusive,
-                    http::StatusCode::BAD_REQUEST,
-                    "User ID is not in the appservice's namespace, or another one has it to itself.",
-                ));
-            }
+        // A name of the server's choice would be outside its namespaces.
+        let Some(username) = &body.username else {
+            return Err(Error::missing_param(
+                "An application service has to name the user that it registers.",
+            ));
+        };
+        let candidate = services.validate_localpart(username)?;
+        if !services.appservices.may_make_user(&candidate, &appservice) {
+            return Err(Error::matrix(
+                ErrorKind::Exclusive,
+                http::StatusCode::BAD_REQUEST,
+                "User ID is not in the appservice's namespace, or another one has it to itself.",
+            ));
         }
         let user = services
             .register(Registration {
