@@ -3,8 +3,8 @@
 use asaroton_store_macros::retry_deadlocks;
 use async_trait::async_trait;
 use ruma::{
-    DeviceId, EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomAliasId, RoomId, ServerName,
-    UserId,
+    DeviceId, EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomAliasId, RoomId, RoomVersionId,
+    ServerName, UserId,
 };
 
 use super::MySqlStore;
@@ -105,6 +105,10 @@ impl RoomStore for MySqlStore {
 
     async fn set_room_public(&self, room_id: &RoomId, public: bool) -> Result<()> {
         Self::set_room_public(self, room_id, public).await
+    }
+
+    async fn set_room_version(&self, room_id: &RoomId, version: &RoomVersionId) -> Result<()> {
+        Self::set_room_version(self, room_id, version).await
     }
 
     async fn public_room_count(&self) -> Result<i64> {

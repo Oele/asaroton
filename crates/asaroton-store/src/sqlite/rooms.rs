@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use ruma::{
     DeviceId, EventId, OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId,
-    RoomId, ServerName, UserId,
+    RoomId, RoomVersionId, ServerName, UserId,
 };
 use sqlx::Row;
 
@@ -235,6 +235,15 @@ impl RoomStore for SqliteStore {
         sqlx::query("UPDATE rooms SET is_public = ?2 WHERE room_id = ?1")
             .bind(room_id.as_str())
             .bind(public)
+            .execute(&self.writer)
+            .await?;
+        Ok(())
+    }
+
+    async fn set_room_version(&self, room_id: &RoomId, version: &RoomVersionId) -> Result<()> {
+        sqlx::query("UPDATE rooms SET room_version = ?2 WHERE room_id = ?1")
+            .bind(room_id.as_str())
+            .bind(version.as_str())
             .execute(&self.writer)
             .await?;
         Ok(())

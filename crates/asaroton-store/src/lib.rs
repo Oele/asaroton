@@ -49,7 +49,8 @@ use asaroton_core::Pdu;
 use async_trait::async_trait;
 use ruma::{
     DeviceId, EventId, OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId,
-    RoomAliasId, RoomId, ServerName, ServerSigningKeyId, UserId, events::StateEventType,
+    RoomAliasId, RoomId, RoomVersionId, ServerName, ServerSigningKeyId, UserId,
+    events::StateEventType,
 };
 
 pub use error::{Error, Result};
@@ -335,6 +336,9 @@ pub trait RoomStore: Send + Sync {
     async fn get_room(&self, room_id: &RoomId) -> Result<Option<RoomInfo>>;
     async fn room_exists(&self, room_id: &RoomId) -> Result<bool>;
     async fn set_room_public(&self, room_id: &RoomId, public: bool) -> Result<()>;
+    /// Changes the version a known room was registered with. For the caller to judge when that
+    /// is right: the stored events are read by the rules of this version.
+    async fn set_room_version(&self, room_id: &RoomId, version: &RoomVersionId) -> Result<()>;
     async fn public_room_count(&self) -> Result<i64>;
     async fn list_public_rooms(&self, limit: i64, offset: i64) -> Result<Vec<RoomInfo>>;
     /// Name, topic and canonical alias of the public rooms (all of them, or those in `rooms`),

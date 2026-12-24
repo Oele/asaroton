@@ -1,5 +1,8 @@
 use async_trait::async_trait;
-use ruma::{OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId, UserId};
+use ruma::{
+    OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId, RoomVersionId,
+    UserId,
+};
 use sqlx::Row;
 
 use super::PostgresStore;
@@ -129,6 +132,15 @@ impl RoomStore for PostgresStore {
         sqlx::query("UPDATE rooms SET is_public = $2 WHERE room_id = $1")
             .bind(room_id.as_str())
             .bind(public)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn set_room_version(&self, room_id: &RoomId, version: &RoomVersionId) -> Result<()> {
+        sqlx::query("UPDATE rooms SET room_version = $2 WHERE room_id = $1")
+            .bind(room_id.as_str())
+            .bind(version.as_str())
             .execute(&self.pool)
             .await?;
         Ok(())

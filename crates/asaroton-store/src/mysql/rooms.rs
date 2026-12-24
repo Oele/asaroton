@@ -1,6 +1,6 @@
 //! Room registration, visibility and the local alias directory.
 
-use ruma::{RoomAliasId, RoomId};
+use ruma::{RoomAliasId, RoomId, RoomVersionId};
 use sqlx::{MySql, Transaction, mysql::MySqlQueryResult};
 
 use super::MySqlStore;
@@ -94,6 +94,20 @@ impl MySqlStore {
             "UPDATE rooms SET is_public=? WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?",
         )
         .bind(public)
+        .bind(identity)
+        .bind(identity)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Change the version a known room was registered with.
+    pub async fn set_room_version(&self, room_id: &RoomId, version: &RoomVersionId) -> Result<()> {
+        let identity = room_id.as_str().as_bytes();
+        sqlx::query(
+            "UPDATE rooms SET room_version=? WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?",
+        )
+        .bind(version.as_str())
         .bind(identity)
         .bind(identity)
         .execute(&self.pool)

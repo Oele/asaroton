@@ -58,6 +58,10 @@ pub fn routes(router: Router<AppState>) -> Router<AppState> {
     let r = route::<prepare_knock_event::v1::Request, _, _>(r, make_knock);
     let r = route::<create_knock_event::v1::Request, _, _>(r, send_knock);
     let r = route::<create_invite::v2::Request, _, _>(r, invite_v2);
+    let r = r.route(
+        "/_matrix/federation/v1/invite/{room_id}/{event_id}",
+        axum::routing::put(invite_v1_handler),
+    );
     let r = route::<get_event::v1::Request, _, _>(r, event);
     let r = route::<get_room_state::v1::Request, _, _>(r, state);
     let r = route::<get_room_state_ids::v1::Request, _, _>(r, state_ids);
@@ -530,6 +534,35 @@ pub async fn invite_v2(
         serde_json::value::to_raw_value(&asaroton_core::canonical::to_json_value(signed))
             .map_err(|e| Error::internal(e.to_string()))?,
     ))
+}
+
+/// v1, for rooms of version 1 and 2: the body is the event, and the answer is wrapped in
+/// `[200, body]`. Ruma's request type for it wants an `origin`, which not every event has, and
+/// leaves out the hashes and signatures; that of `send_leave` is the one with an event as body.
+async fn invite_v1_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    req: Ruma<create_leave_event::v2::Request>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let result = async {
+        let origin = req.origin()?.clone();
+        let raw = asaroton_core::canonical::from_str(req.body.pdu.get())
+            .map_err(|e| Error::bad_json(e.to_string()))?;
+        let signed = state
+            .fed()?
+            .receive_invite_v1(&origin, &req.body.room_id, raw)
+            .await
+            .map_err(fed_err)?;
+        let event = asaroton_core::canonical::to_json_value(signed);
+        let mut resp = axum::Json(json!([200, { "event": event }])).into_response();
+        crate::extract::add_cors(resp.headers_mut());
+        Ok::<_, Error>(resp)
+    }
+    .await;
+    match result {
+        Ok(resp) => resp,
+        Err(e) => e.into_response(),
+    }
 }
 
 // ---------------------------------------------------------------- events & state

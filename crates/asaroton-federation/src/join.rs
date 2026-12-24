@@ -10,6 +10,7 @@ use asaroton_core::{
 };
 use asaroton_service::federation_hooks::RemoteJoin;
 use asaroton_store::{CurrentStateDelta, EventState, PersistEvent, RoomInfo, now_ts};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use ruma::{
     CanonicalJsonObject, CanonicalJsonValue, OwnedEventId, OwnedServerName, OwnedUserId, RoomId,
     RoomVersionId, ServerName, UInt, UserId,
@@ -498,7 +499,7 @@ impl Federation {
         via: &ServerName,
     ) -> Result<()> {
         let services = &self.services;
-        services
+        let is_new = services
             .register_room(RoomInfo {
                 room_id: room_id.to_owned(),
                 room_version: version.clone(),
@@ -510,6 +511,9 @@ impl Federation {
                 created_ts: now_ts(),
             })
             .await?;
+        if !is_new {
+            services.settle_room_version(room_id, version).await?;
+        }
 
         // What is to be checked and stored: the response's events...
         let mut all: HashMap<OwnedEventId, Pdu> = HashMap::new();
@@ -1208,6 +1212,7 @@ impl Federation {
             .state_key()
             .and_then(|k| OwnedUserId::try_from(k).ok())
             .ok_or_else(|| Error::Protocol("invite without state_key".into()))?;
+        let server = invitee.server_name();
         let pdu_json = asaroton_core::canonical::to_json_value(pdu.to_federation_json());
         let req = create_invite::v2::Request::new(
             pdu.room_id().to_owned(),
@@ -1222,22 +1227,66 @@ impl Federation {
                 })
                 .collect(),
         );
-        let resp = self.client.send(invitee.server_name(), req).await?;
-        let obj = asaroton_core::canonical::from_str(resp.event.get())?;
+        let obj = match self.client.send(server, req).await {
+            Ok(resp) => asaroton_core::canonical::from_str(resp.event.get())?,
+            Err(refusal) if falls_back_to_v1_invite(room_version, &refusal) => {
+                tracing::debug!(%server, error = %refusal, "retrying an invite over version 1 of the API");
+                match self
+                    .send_invite_v1(server, pdu_json, pdu, stripped_state)
+                    .await
+                {
+                    Ok(event) => event,
+                    // No such endpoint: what it said to version 2 is the server's answer.
+                    Err(Error::RemoteError {
+                        status: http::StatusCode::NOT_FOUND,
+                        ..
+                    }) => return Err(refusal),
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) => return Err(e),
+        };
         let signed = self
-            .parse_and_verify_from(
-                invitee.server_name(),
-                obj,
-                &rules,
-                "invite_response",
-                Some(room_version),
-            )
+            .parse_and_verify_from(server, obj, &rules, "invite_response", Some(room_version))
             .await?;
         if signed.event_id() != pdu.event_id() {
             return Err(Error::Protocol(
                 "invitee server returned a different event".into(),
             ));
         }
+        Ok(signed)
+    }
+
+    /// `PUT /v1/invite`, for servers without version 2 of it: the request is the event alone,
+    /// with the room's state in `unsigned`, and the answer is `[200, {"event": …}]`. Returns
+    /// the event as that server signed it, unchecked. Not in ruma: its type for this request
+    /// has only some of an event's fields (no hashes, no signatures).
+    async fn send_invite_v1(
+        &self,
+        server: &ServerName,
+        mut event: Value,
+        pdu: &Pdu,
+        stripped_state: Vec<Value>,
+    ) -> Result<CanonicalJsonObject> {
+        let encoded = |id: &str| utf8_percent_encode(id, NON_ALPHANUMERIC).to_string();
+        let path = format!(
+            "/_matrix/federation/v1/invite/{}/{}",
+            encoded(pdu.room_id().as_str()),
+            encoded(pdu.event_id().as_str())
+        );
+        event["unsigned"]["invite_room_state"] = Value::Array(stripped_state);
+        let mut answer = self
+            .client
+            .send_signed_json(server, http::Method::PUT, &path, Some(&event))
+            .await?;
+        let mut signed = answer
+            .get_mut(1)
+            .and_then(|body| body.get_mut("event"))
+            .map(Value::take)
+            .ok_or_else(|| Error::Protocol(format!("{server}: no event in the invite answer")))
+            .and_then(|event| Ok(asaroton_core::canonical::from_json_value(event)?))?;
+        // Ours had none; the room's state does not belong in the event we keep.
+        signed.remove("unsigned");
         Ok(signed)
     }
 
@@ -1512,7 +1561,36 @@ impl Federation {
         Ok(())
     }
 
-    /// `PUT /invite/v2`: a remote server invites one of our users.
+    /// `PUT /v1/invite`: [`Self::receive_invite`] for the older form of the request, which is
+    /// the event alone. The state that describes the room is in its `unsigned`, and the room's
+    /// version is not given: it is 1 or 2 (see [`v1_invite_room_version`]).
+    pub async fn receive_invite_v1(
+        &self,
+        origin: &ServerName,
+        room_id: &RoomId,
+        mut raw: CanonicalJsonObject,
+    ) -> Result<CanonicalJsonObject> {
+        // Not part of what is signed, checked and kept; the answer has it again, as it came.
+        let unsigned = raw.remove("unsigned");
+        let stripped_state: Option<Vec<Value>> = unsigned
+            .as_ref()
+            .and_then(|u| u.as_object()?.get("invite_room_state")?.as_array())
+            .map(|state| state.iter().cloned().map(Value::from).collect());
+        let known = self.services.store.get_room(room_id).await?;
+        let version = v1_invite_room_version(
+            known.map(|room| room.room_version),
+            stripped_state.as_deref().unwrap_or_default(),
+        )?;
+        let mut signed = self
+            .receive_invite(origin, room_id, &version, raw, stripped_state)
+            .await?;
+        if let Some(unsigned) = unsigned {
+            signed.insert("unsigned".into(), unsigned);
+        }
+        Ok(signed)
+    }
+
+    /// `PUT /v2/invite`: a remote server invites one of our users.
     pub async fn receive_invite(
         &self,
         origin: &ServerName,
@@ -1756,6 +1834,45 @@ impl Federation {
     }
 }
 
+/// Whether an invite that `error` refused goes out again over version 1 of the API: the spec
+/// has us do so after a 400 or 404, for the room versions that API is for.
+fn falls_back_to_v1_invite(room_version: &RoomVersionId, error: &Error) -> bool {
+    matches!(room_version, RoomVersionId::V1 | RoomVersionId::V2)
+        && matches!(
+            error,
+            Error::RemoteError {
+                status: http::StatusCode::BAD_REQUEST | http::StatusCode::NOT_FOUND,
+                ..
+            }
+        )
+}
+
+/// The version of the room that a v1 invite is for. The request does not give one; the spec
+/// has us assume that it is 1 or 2. Which of them: the one this server knows the room by, or
+/// else what the create event in the invite's state says, or else 1, until a join tells (see
+/// `Services::settle_room_version`). A room that is known to be newer is refused: its events
+/// have another form, and in version 1 and 2 the sender chooses an event's ID.
+fn v1_invite_room_version(
+    known: Option<RoomVersionId>,
+    stripped_state: &[Value],
+) -> Result<RoomVersionId> {
+    let version = known.unwrap_or_else(|| {
+        stripped_state
+            .iter()
+            .find(|e| e.get("type").and_then(Value::as_str) == Some("m.room.create"))
+            .and_then(|create| create.get("content")?.get("room_version")?.as_str())
+            .and_then(|version| RoomVersionId::try_from(version).ok())
+            .unwrap_or(RoomVersionId::V1)
+    });
+    match version {
+        RoomVersionId::V1 | RoomVersionId::V2 => Ok(version),
+        newer => Err(Error::IncompatibleRoomVersion {
+            room_version: newer,
+            message: "Version 1 of the invite API is for rooms of version 1 and 2.",
+        }),
+    }
+}
+
 /// Extension used above: the federation JSON with `event_id` included for room versions 1-2.
 pub trait PduFederationJson {
     fn to_federation_json_with_id(&self, rules: &RoomVersionRules) -> CanonicalJsonObject;
@@ -1909,6 +2026,72 @@ fn partial_join_state<'a>(
 
 #[cfg(test)]
 mod resident_tests;
+
+#[cfg(test)]
+mod invite_v1_tests {
+    use super::{falls_back_to_v1_invite, v1_invite_room_version};
+    use crate::Error;
+    use http::StatusCode;
+    use ruma::{RoomVersionId, owned_server_name};
+    use serde_json::{Value, json};
+
+    fn create(content: &Value) -> Vec<Value> {
+        vec![
+            json!({ "type": "m.room.name", "content": { "room_version": "6" } }),
+            json!({ "type": "m.room.create", "content": content }),
+        ]
+    }
+
+    #[test]
+    fn a_v1_invite_is_for_a_room_of_version_1_or_2() {
+        let version = |known: Option<RoomVersionId>, state: &[Value]| {
+            v1_invite_room_version(known, state).map_err(|e| match e {
+                Error::IncompatibleRoomVersion { room_version, .. } => room_version,
+                other => panic!("{other}"),
+            })
+        };
+        let (one, two, eleven) = (RoomVersionId::V1, RoomVersionId::V2, RoomVersionId::V11);
+        assert_eq!(version(None, &[]), Ok(one.clone()));
+        // A create event without a version is of version 1.
+        assert_eq!(version(None, &create(&json!({}))), Ok(one.clone()));
+        let second = create(&json!({ "room_version": "2" }));
+        assert_eq!(version(None, &second), Ok(two.clone()));
+        // What this server knows goes before what the invite says.
+        assert_eq!(version(Some(one.clone()), &second), Ok(one));
+        assert_eq!(version(Some(eleven.clone()), &second), Err(eleven.clone()));
+        let newer = create(&json!({ "room_version": "11" }));
+        assert_eq!(version(None, &newer), Err(eleven));
+        assert_eq!(version(Some(two.clone()), &newer), Ok(two));
+        let unknown = RoomVersionId::try_from("org.example.x").unwrap();
+        let state = create(&json!({ "room_version": "org.example.x" }));
+        assert_eq!(version(None, &state), Err(unknown));
+    }
+
+    #[test]
+    fn an_invite_goes_out_over_v1_after_a_400_or_404_in_version_1_and_2() {
+        let refusal = |status| Error::RemoteError {
+            server: owned_server_name!("old.test"),
+            status,
+            body: "{}".into(),
+        };
+        for version in [RoomVersionId::V1, RoomVersionId::V2] {
+            for status in [StatusCode::BAD_REQUEST, StatusCode::NOT_FOUND] {
+                assert!(falls_back_to_v1_invite(&version, &refusal(status)));
+            }
+            for status in [StatusCode::FORBIDDEN, StatusCode::BAD_GATEWAY] {
+                assert!(!falls_back_to_v1_invite(&version, &refusal(status)));
+            }
+            let other = Error::Protocol("no answer".into());
+            assert!(!falls_back_to_v1_invite(&version, &other));
+        }
+        for version in [RoomVersionId::V3, RoomVersionId::V11, RoomVersionId::V12] {
+            assert!(!falls_back_to_v1_invite(
+                &version,
+                &refusal(StatusCode::NOT_FOUND)
+            ));
+        }
+    }
+}
 
 #[cfg(test)]
 mod private_join_tests {

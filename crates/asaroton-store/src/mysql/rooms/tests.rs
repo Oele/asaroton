@@ -49,10 +49,22 @@ async fn check_room_registration(a: &MySqlStore, b: &MySqlStore, base: &str) -> 
     assert_eq!(a.public_room_count().await.unwrap(), 1);
     a.set_room_public(&winner.room_id, true).await.unwrap();
     assert_eq!(b.public_room_count().await.unwrap(), 2);
-    RoomInfo {
+    b.set_room_version(unknown, &RoomVersionId::V2)
+        .await
+        .unwrap();
+    b.set_room_version(&winner.room_id, &RoomVersionId::V2)
+        .await
+        .unwrap();
+    let changed = RoomInfo {
         is_public: true,
+        room_version: RoomVersionId::V2,
         ..winner
-    }
+    };
+    assert_eq!(
+        a.get_room(&changed.room_id).await.unwrap().as_ref(),
+        Some(&changed)
+    );
+    changed
 }
 
 async fn check_aliases(

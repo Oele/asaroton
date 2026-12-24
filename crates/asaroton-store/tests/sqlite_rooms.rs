@@ -47,8 +47,15 @@ async fn room_metadata_and_case_sensitive_aliases_remain_after_reopening() {
     );
     assert_eq!(db.public_room_count().await.unwrap(), 0);
     db.set_room_public(&room.room_id, true).await.unwrap();
+    db.set_room_version(&room.room_id, &RoomVersionId::V2)
+        .await
+        .unwrap();
+    db.set_room_version(room_id!("!unknown:local.test"), &RoomVersionId::V2)
+        .await
+        .unwrap();
     let room = RoomInfo {
         is_public: true,
+        room_version: RoomVersionId::V2,
         ..room
     };
     let first = RoomAlias {

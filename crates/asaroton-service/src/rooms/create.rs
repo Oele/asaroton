@@ -3,7 +3,7 @@
 use asaroton_core::{builder::random_room_id, room_version};
 use asaroton_store::{RoomAlias, RoomInfo, now_ts};
 use ruma::{
-    OwnedRoomAliasId, OwnedRoomId, OwnedUserId, RoomVersionId, UserId,
+    OwnedRoomAliasId, OwnedRoomId, OwnedUserId, RoomId, RoomVersionId, UserId,
     api::client::room::{Visibility, create_room::v3::RoomPreset},
     events::{StateEventType, TimelineEventType},
     room_version_rules::RoomIdFormatVersion,
@@ -62,6 +62,33 @@ impl Services {
             );
         }
         Ok(is_new)
+    }
+
+    /// Whether a room has version 1 or 2, now that its create event says so. An invitation
+    /// over version 1 of the federation API tells only that it is one of the two, and the room
+    /// may have been registered with the other one. Only for a room nobody here is in yet, and
+    /// only between these two: their events have the same form, so what is stored of the room
+    /// stays valid. (They differ in state resolution.)
+    pub async fn settle_room_version(
+        &self,
+        room_id: &RoomId,
+        version: &RoomVersionId,
+    ) -> Result<()> {
+        let old = |v: &RoomVersionId| matches!(v, RoomVersionId::V1 | RoomVersionId::V2);
+        let Some(known) = self.store.get_room(room_id).await? else {
+            return Ok(());
+        };
+        if known.room_version == *version || !old(&known.room_version) || !old(version) {
+            return Ok(());
+        }
+        let joined = self.store.members(room_id, Some("join")).await?;
+        if joined.iter().any(|m| self.is_local(&m.user_id)) {
+            return Ok(());
+        }
+        tracing::info!(%room_id, was = %known.room_version, now = %version, "the room's create event gives another version than was assumed for its invitation");
+        self.store.set_room_version(room_id, version).await?;
+        self.forget_room_context(room_id);
+        Ok(())
     }
 
     /// Create a room, sending the whole initial event sequence under the room lock.

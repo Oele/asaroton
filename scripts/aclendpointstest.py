@@ -64,6 +64,7 @@ def scenario(hs, peers):
     writes = {
         "make_knock": ("GET", f"{v1}/make_knock/{q(room)}/{user}?ver=11", None),
         "send_knock": ("PUT", f"{v1}/send_knock/{q(room)}/{q('$x')}", no_event),
+        "invite v1": ("PUT", f"{v1}/invite/{q(room)}/{q('$x')}", no_event),
         "invite v2": ("PUT", f"{v2}/invite/{q(room)}/{q('$x')}", {"room_version": "11", "event": no_event, "invite_room_state": []}),
     }
     for version, base in (("v1", v1), ("v2", v2)):
