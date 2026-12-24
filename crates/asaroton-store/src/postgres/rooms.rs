@@ -537,6 +537,16 @@ impl RoomStore for PostgresStore {
         rows.into_iter().map(Membership::try_from).collect()
     }
 
+    async fn joined_memberships_of(&self, users: &[OwnedUserId]) -> Result<Vec<Membership>> {
+        let rows: Vec<MembershipRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships WHERE user_id = ANY($1) AND membership = 'join'"
+        )))
+        .bind(super::strings(users))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(Membership::try_from).collect()
+    }
+
     async fn first_member_positions(
         &self,
         user_id: &UserId,

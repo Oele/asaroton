@@ -1,10 +1,12 @@
 //! Signed local and federated device keys. Identifiers need no local account row.
+use std::collections::{BTreeSet, HashMap};
+
 use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
 use serde_json::Value;
 use sqlx::{AssertSqlSafe, MySql, Transaction, types::Json};
 
-use super::MySqlStore;
-use crate::{Error, Result, now_ts};
+use super::{MySqlStore, device_lists};
+use crate::{Error, Result, UserKeys, UserKeysChange, now_ts};
 
 #[derive(Clone, Copy)]
 pub(super) enum SignedKeys {
@@ -184,6 +186,87 @@ impl MySqlStore {
         key_type: &str,
     ) -> Result<Option<Value>> {
         SignedKeys::CrossSigning.get(self, user, key_type).await
+    }
+
+    pub async fn keys_of_users(
+        &self,
+        users: &[OwnedUserId],
+    ) -> Result<HashMap<OwnedUserId, UserKeys>> {
+        let mut found: HashMap<OwnedUserId, UserKeys> = HashMap::new();
+        if users.is_empty() {
+            return Ok(found);
+        }
+        let wanted: BTreeSet<_> = users.iter().collect();
+        // Both reads see the same state of the tables.
+        let mut tx = self.pool.begin().await?;
+        for keys in [SignedKeys::Device, SignedKeys::CrossSigning] {
+            let (table, name, _) = keys.columns();
+            let rows: Vec<(String, String, Json<Value>)> = sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT CONVERT(k.user_id USING utf8mb4),CONVERT(k.{name} USING utf8mb4),k.key_json FROM {table} k
+                 JOIN JSON_TABLE(?, '$[*]' COLUMNS (id LONGTEXT CHARACTER SET utf8mb4 PATH '$')) wanted
+                   ON k.user_hash=UNHEX(SHA2(CAST(wanted.id AS BINARY),256)) AND k.user_id=CAST(wanted.id AS BINARY)"
+            )))
+            .bind(Json(&wanted))
+            .fetch_all(&mut *tx)
+            .await?;
+            for (user, key, value) in rows {
+                let of = found.entry(decode_user(user)?).or_default();
+                match keys {
+                    SignedKeys::Device => {
+                        of.devices.insert(key.into(), value.0);
+                    }
+                    SignedKeys::CrossSigning => {
+                        of.of_user.insert(key, value.0);
+                    }
+                }
+            }
+        }
+        tx.commit().await?;
+        Ok(found)
+    }
+
+    pub async fn change_user_keys(
+        &self,
+        user: &UserId,
+        change: &UserKeysChange,
+    ) -> Result<Option<i64>> {
+        let mut tx = self.pool.begin().await?;
+        for (device, keys) in &change.devices {
+            match keys {
+                Some(keys) => {
+                    SignedKeys::Device
+                        .set_in(&mut tx, user, device.as_str(), keys)
+                        .await?;
+                }
+                None => Self::delete_device_keys_in(&mut tx, user, device).await?,
+            }
+        }
+        for (key_type, key) in &change.of_user {
+            if let Some(key) = key {
+                SignedKeys::CrossSigning
+                    .set_in(&mut tx, user, key_type, key)
+                    .await?;
+                continue;
+            }
+            let (user, key_type) = (user.as_str().as_bytes(), key_type.as_bytes());
+            sqlx::query(
+                "DELETE FROM cross_signing_keys WHERE user_hash=UNHEX(SHA2(?,256)) AND type_hash=UNHEX(SHA2(?,256))
+                 AND user_id=? AND key_type=?",
+            )
+            .bind(user)
+            .bind(key_type)
+            .bind(user)
+            .bind(key_type)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let at = if change.report {
+            Some(device_lists::record_change(&mut tx, user, None).await?)
+        } else {
+            None
+        };
+        tx.commit().await?;
+        Ok(at)
     }
 
     pub async fn add_key_signature(

@@ -137,4 +137,25 @@ async fn check_user_directory(db: &dyn asaroton_store::Store) {
         [user(far, Some("Far, later")), user(far, Some("Far Élan"))]
     );
     assert_eq!(db.directory_users(&[], "").await.unwrap(), []);
+
+    // The rooms of several users at once: those they are in, not those they left.
+    let mut joined: Vec<_> = db
+        .joined_memberships_of(&[far.to_owned(), ben.to_owned(), user_id!("@no:x").to_owned()])
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| (m.user_id, m.room_id, m.stream_ordering > 0))
+        .collect();
+    joined.sort();
+    let of = |user: &ruma::UserId, room| (user.to_owned(), ids(&[room]).remove(0), true);
+    assert_eq!(
+        joined,
+        [
+            of(ben, "!read:here.test"),
+            of(far, "!left:there.test"),
+            of(far, "!open:here.test"),
+            of(far, "!shut:here.test"),
+        ]
+    );
+    assert_eq!(db.joined_memberships_of(&[]).await.unwrap().len(), 0);
 }

@@ -1982,7 +1982,12 @@ impl Services {
     /// `until`: their membership events in between are joins on top of a join, which only
     /// change the name or the picture. Someone who left and came back, or who accepted an
     /// invitation, came in.
-    async fn joined_all_along(&self, m: &Membership, since: i64, until: i64) -> Result<bool> {
+    pub(crate) async fn joined_all_along(
+        &self,
+        m: &Membership,
+        since: i64,
+        until: i64,
+    ) -> Result<bool> {
         let mut member = if m.stream_ordering > until {
             self.member_event_at(&m.room_id, m.user_id.as_str(), until)
                 .await?

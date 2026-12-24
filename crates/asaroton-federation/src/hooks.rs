@@ -421,41 +421,13 @@ impl FederationHooks for Hooks {
 
     async fn remote_query_keys(
         &self,
+        viewer: &UserId,
         by_server: Vec<(OwnedServerName, Vec<OwnedUserId>)>,
     ) -> asaroton_service::Result<Value> {
-        use ruma::api::federation::keys::get_keys;
-        let mut device_keys = serde_json::Map::new();
-        let mut master_keys = serde_json::Map::new();
-        let mut self_signing_keys = serde_json::Map::new();
-        let mut failures = serde_json::Map::new();
-        for (server, users) in by_server {
-            let req =
-                get_keys::v1::Request::new(users.into_iter().map(|u| (u, Vec::new())).collect());
-            match self.0.client.send(&server, req).await {
-                Ok(resp) => {
-                    for (u, devs) in resp.device_keys {
-                        device_keys.insert(u.to_string(), serde_json::to_value(devs)?);
-                    }
-                    for (u, k) in resp.master_keys {
-                        master_keys.insert(u.to_string(), serde_json::to_value(k)?);
-                    }
-                    for (u, k) in resp.self_signing_keys {
-                        self_signing_keys.insert(u.to_string(), serde_json::to_value(k)?);
-                    }
-                }
-                Err(e) => {
-                    note_key_request_failure(&server, "query", &e);
-                    failures.insert(
-                        server.to_string(),
-                        serde_json::json!({ "error": e.to_string() }),
-                    );
-                }
-            }
-        }
-        Ok(serde_json::json!({
-            "device_keys": device_keys, "master_keys": master_keys,
-            "self_signing_keys": self_signing_keys, "failures": failures,
-        }))
+        self.0
+            .query_keys(viewer, by_server)
+            .await
+            .map_err(asaroton_service::Error::from)
     }
 
     async fn remote_claim_keys(
@@ -572,7 +544,7 @@ fn key_failure_is_warning(e: &crate::Error) -> bool {
     }
 }
 
-fn note_key_request_failure(server: &ruma::ServerName, request: &str, e: &crate::Error) {
+pub(crate) fn note_key_request_failure(server: &ruma::ServerName, request: &str, e: &crate::Error) {
     if key_failure_is_warning(e) {
         tracing::warn!(%server, request, error = %e, "a key request to another server failed: its users get no room keys from this server's clients");
     } else {

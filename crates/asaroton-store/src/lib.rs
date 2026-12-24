@@ -425,6 +425,8 @@ pub trait RoomStore: Send + Sync {
     async fn users_sharing_rooms_with(&self, user_id: &UserId) -> Result<Vec<OwnedUserId>>;
     /// All memberships of a user (any state), for sync.
     async fn memberships_for_user(&self, user_id: &UserId) -> Result<Vec<Membership>>;
+    /// The rooms that these users are joined to, as their memberships.
+    async fn joined_memberships_of(&self, users: &[OwnedUserId]) -> Result<Vec<Membership>>;
     /// For each of `room_ids` where `user_id` was ever joined or invited: the stream position
     /// of the first such membership event (account erasure: who was there before it).
     async fn first_member_positions(
@@ -1108,6 +1110,24 @@ pub trait KeyBackupStore: Send + Sync {
     ) -> Result<(i64, i64)>;
 }
 
+/// The signed keys stored for a user, whatever server the user is on.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UserKeys {
+    pub devices: std::collections::BTreeMap<OwnedDeviceId, serde_json::Value>,
+    /// What is stored for the user rather than for a device, by type: the cross-signing keys
+    /// and, for a user of another server, the note on the device list (`device_list`).
+    pub of_user: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+/// A change to [`UserKeys`]: what to write and, with `None`, what to delete.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UserKeysChange {
+    pub devices: std::collections::BTreeMap<OwnedDeviceId, Option<serde_json::Value>>,
+    pub of_user: std::collections::BTreeMap<String, Option<serde_json::Value>>,
+    /// Add the user to the stream of device list changes.
+    pub report: bool,
+}
+
 #[async_trait]
 pub trait E2eeStore: Send + Sync {
     async fn set_device_keys(
@@ -1170,6 +1190,18 @@ pub trait E2eeStore: Send + Sync {
         user_id: &UserId,
         key_type: &str,
     ) -> Result<Option<serde_json::Value>>;
+    /// The keys of these users, read together; a user of whom nothing is stored is left out.
+    async fn keys_of_users(
+        &self,
+        users: &[OwnedUserId],
+    ) -> Result<std::collections::HashMap<OwnedUserId, UserKeys>>;
+    /// Apply the change in one transaction. Returns the position in the stream of device list
+    /// changes when the change was to be reported there.
+    async fn change_user_keys(
+        &self,
+        user_id: &UserId,
+        change: &UserKeysChange,
+    ) -> Result<Option<i64>>;
     async fn add_key_signature(
         &self,
         target_user: &UserId,

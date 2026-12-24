@@ -123,6 +123,17 @@ impl RoomStore for SqliteStore {
         rows.into_iter().map(Membership::try_from).collect()
     }
 
+    async fn joined_memberships_of(&self, users: &[OwnedUserId]) -> Result<Vec<Membership>> {
+        let rows: Vec<MembershipRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships
+             WHERE user_id IN (SELECT value FROM json_each(?)) AND membership = 'join'"
+        )))
+        .bind(serde_json::to_string(users)?)
+        .fetch_all(&self.readers)
+        .await?;
+        rows.into_iter().map(Membership::try_from).collect()
+    }
+
     async fn first_member_positions(
         &self,
         user: &UserId,

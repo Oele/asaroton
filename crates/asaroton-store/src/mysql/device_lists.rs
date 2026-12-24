@@ -27,7 +27,7 @@ fn range_end(start: i64, size: i64) -> Result<i64> {
         .ok_or_else(|| Error::Refused("device list stream exhausted".into()))
 }
 
-async fn record_change(
+pub(super) async fn record_change(
     tx: &mut Transaction<'_, MySql>,
     user: &UserId,
     device: Option<&DeviceId>,

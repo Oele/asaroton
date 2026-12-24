@@ -146,9 +146,11 @@ pub trait FederationHooks: Send + Sync {
         path: &str,
         query: &[(String, String)],
     ) -> Result<Option<Value>>;
-    /// Fetch remote device keys (`/user/keys/query`): user -> device -> keys, plus cross-signing.
+    /// The keys of users on other servers for `viewer`, who is of this server: user -> device ->
+    /// keys, plus cross-signing keys, and the servers that did not give them.
     async fn remote_query_keys(
         &self,
+        viewer: &UserId,
         by_server: Vec<(OwnedServerName, Vec<OwnedUserId>)>,
     ) -> Result<Value>;
     /// Claim remote one-time keys.
@@ -268,6 +270,7 @@ impl FederationHooks for NoFederation {
     }
     async fn remote_query_keys(
         &self,
+        _: &UserId,
         _: Vec<(OwnedServerName, Vec<OwnedUserId>)>,
     ) -> Result<Value> {
         Ok(Value::Object(serde_json::Map::new()))

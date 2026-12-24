@@ -33,6 +33,7 @@ pub mod openid;
 pub mod presence;
 pub mod profile;
 pub mod push;
+mod remote_devices;
 pub mod remote_profiles;
 pub mod renewal;
 pub mod report_alerts;

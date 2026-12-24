@@ -98,7 +98,7 @@ pub async fn query(
     for (user, k) in result.user_signing_keys {
         resp.user_signing_keys.insert(user, raw(&k)?);
     }
-    // Remote users: ask their servers.
+    // Remote users: from the lists that are kept here, or from their servers.
     let mut by_server: BTreeMap<ruma::OwnedServerName, Vec<OwnedUserId>> = BTreeMap::new();
     for user in req.body.device_keys.keys() {
         if !services.is_local(user) {
@@ -111,7 +111,7 @@ pub async fn query(
     if !by_server.is_empty() {
         let remote = services
             .federation()
-            .remote_query_keys(by_server.into_iter().collect())
+            .remote_query_keys(&sender.user_id, by_server.into_iter().collect())
             .await?;
         if let Some(Value::Object(dk)) = remote.get("device_keys") {
             for (user, devices) in dk {

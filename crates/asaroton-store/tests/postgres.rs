@@ -5744,6 +5744,13 @@ async fn directory_filters_state_and_pagination_match_sqlite(pool: PgPool) {
     check_directory(&PostgresStore::from_pool(pool)).await;
 }
 
+include!("fixtures/user_keys.rs");
+
+#[sqlx::test(migrations = "./migrations")]
+async fn the_keys_of_users_are_read_and_changed_together(pool: PgPool) {
+    check_user_keys(&PostgresStore::from_pool(pool)).await;
+}
+
 include!("fixtures/user_directory.rs");
 
 #[sqlx::test(migrations = "./migrations")]

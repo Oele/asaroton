@@ -1,8 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use async_trait::async_trait;
 use ruma::{DeviceId, EventId, OwnedDeviceId, OwnedServerName, OwnedUserId, ServerName, UserId};
-use sqlx::{PgConnection, Row, postgres::PgRow};
+use sqlx::{Connection, PgConnection, Row, postgres::PgRow};
 
 use super::{
     PostgresStore,
@@ -11,7 +11,7 @@ use super::{
 use crate::SyncStream as Stream;
 use crate::{
     DehydratedDeviceChange, DehydratedDeviceUpload, E2eeStore, Error, OneTimeKeyRow, Pusher,
-    Result, ToDeviceMessage, Ts, now_ts, parse_ids,
+    Result, ToDeviceMessage, Ts, UserKeys, UserKeysChange, now_ts, parse_ids,
 };
 
 async fn remove_device_keys(
@@ -119,6 +119,42 @@ async fn write_device_keys(
     .execute(conn)
     .await?;
     Ok(written.rows_affected() != 0)
+}
+
+async fn write_cross_signing_key(
+    conn: &mut PgConnection,
+    user_id: &UserId,
+    key_type: &str,
+    key: &serde_json::Value,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO cross_signing_keys (user_id, key_type, key_json, updated_ts) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (user_id, key_type) DO UPDATE SET key_json = EXCLUDED.key_json, updated_ts = EXCLUDED.updated_ts",
+    )
+    .bind(user_id.as_str())
+    .bind(key_type)
+    .bind(key)
+    .bind(now_ts())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+async fn write_device_list_change(
+    conn: &mut PgConnection,
+    user_id: &str,
+    device_id: Option<&str>,
+) -> Result<i64> {
+    let row = sqlx::query(
+        "INSERT INTO device_list_changes (stream_id, user_id, device_id, changed_ts)
+         VALUES (nextval('device_lists_seq'), $1, $2, $3) RETURNING stream_id",
+    )
+    .bind(user_id)
+    .bind(device_id)
+    .bind(now_ts())
+    .fetch_one(conn)
+    .await?;
+    Ok(row.get(0))
 }
 
 enum ToDeviceClaim {
@@ -380,17 +416,8 @@ impl E2eeStore for PostgresStore {
         key_type: &str,
         key: &serde_json::Value,
     ) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO cross_signing_keys (user_id, key_type, key_json, updated_ts) VALUES ($1, $2, $3, $4)
-             ON CONFLICT (user_id, key_type) DO UPDATE SET key_json = EXCLUDED.key_json, updated_ts = EXCLUDED.updated_ts",
-        )
-        .bind(user_id.as_str())
-        .bind(key_type)
-        .bind(key)
-        .bind(now_ts())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        let mut conn = self.pool.acquire().await?;
+        write_cross_signing_key(&mut conn, user_id, key_type, key).await
     }
 
     async fn get_cross_signing_key(
@@ -406,6 +433,75 @@ impl E2eeStore for PostgresStore {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(|r| r.get::<serde_json::Value, _>(0)))
+    }
+
+    async fn keys_of_users(&self, users: &[OwnedUserId]) -> Result<HashMap<OwnedUserId, UserKeys>> {
+        let mut found: HashMap<OwnedUserId, UserKeys> = HashMap::new();
+        if users.is_empty() {
+            return Ok(found);
+        }
+        // One statement, so that all of it is of the same moment.
+        let rows = sqlx::query(
+            "SELECT TRUE, user_id, device_id, key_json FROM device_keys WHERE user_id = ANY($1)
+             UNION ALL
+             SELECT FALSE, user_id, key_type, key_json FROM cross_signing_keys WHERE user_id = ANY($1)",
+        )
+        .bind(super::strings(users))
+        .fetch_all(&self.pool)
+        .await?;
+        for row in rows {
+            let user = OwnedUserId::try_from(row.get::<String, _>(1))
+                .map_err(|e| Error::Corrupt(e.to_string()))?;
+            let (of, key, value) = (found.entry(user).or_default(), row.get(2), row.get(3));
+            if row.get(0) {
+                of.devices.insert(OwnedDeviceId::from(key), value);
+            } else {
+                of.of_user.insert(key, value);
+            }
+        }
+        Ok(found)
+    }
+
+    async fn change_user_keys(
+        &self,
+        user_id: &UserId,
+        change: &UserKeysChange,
+    ) -> Result<Option<i64>> {
+        let (user_id, change) = (user_id.to_owned(), change.clone());
+        self.write_to_stream(Stream::DeviceLists, move |conn| {
+            Box::pin(async move {
+                let mut tx = conn.begin().await?;
+                for (device, keys) in &change.devices {
+                    match keys {
+                        Some(keys) => {
+                            write_device_keys(&mut tx, &user_id, device, keys, true).await?;
+                        }
+                        None => remove_device_keys(&mut tx, &user_id, device).await?,
+                    }
+                }
+                for (key_type, key) in &change.of_user {
+                    if let Some(key) = key {
+                        write_cross_signing_key(&mut tx, &user_id, key_type, key).await?;
+                        continue;
+                    }
+                    sqlx::query(
+                        "DELETE FROM cross_signing_keys WHERE user_id = $1 AND key_type = $2",
+                    )
+                    .bind(user_id.as_str())
+                    .bind(key_type)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                let at = if change.report {
+                    Some(write_device_list_change(&mut tx, user_id.as_str(), None).await?)
+                } else {
+                    None
+                };
+                tx.commit().await?;
+                Ok(at)
+            })
+        })
+        .await
     }
 
     async fn add_key_signature(
@@ -464,16 +560,8 @@ impl E2eeStore for PostgresStore {
         let position = self
             .write_to_stream(Stream::DeviceLists, move |conn| {
                 Box::pin(async move {
-                    let row = sqlx::query(
-                        "INSERT INTO device_list_changes (stream_id, user_id, device_id, changed_ts)
-                         VALUES (nextval('device_lists_seq'), $1, $2, $3) RETURNING stream_id",
-                    )
-                    .bind(user)
-                    .bind(device)
-                    .bind(now_ts())
-                    .fetch_one(conn)
-                    .await?;
-                    Ok(Some(row.get::<i64, _>(0)))
+                    let at = write_device_list_change(conn, &user, device.as_deref()).await?;
+                    Ok(Some(at))
                 })
             })
             .await?;

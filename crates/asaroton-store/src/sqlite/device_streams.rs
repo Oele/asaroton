@@ -9,6 +9,33 @@ use sqlx::{Sqlite, Transaction, types::Json};
 use super::{SqliteStore, streams};
 use crate::{Error, Result, SyncStream, ToDeviceMessage, Ts, now_ts, parse_ids};
 
+pub(super) async fn record_change(
+    tx: &mut Transaction<'_, Sqlite>,
+    user: &UserId,
+    device: Option<&DeviceId>,
+) -> Result<i64> {
+    // Imported devices may already have been assigned numbers for federation
+    // without changing their keys. A real update must follow every such number.
+    let at: i64 = sqlx::query_scalar(
+        "UPDATE sync_stream_positions SET position = MAX(position,
+            (SELECT position FROM sync_stream_positions WHERE name = 'reserved_device_list_ids')) + 1
+         WHERE name = 'device_lists' RETURNING position",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO device_list_changes (stream_id, user_id, device_id, changed_ts)
+                 VALUES (?, ?, ?, ?)",
+    )
+    .bind(at)
+    .bind(user.as_str())
+    .bind(device.map(DeviceId::as_str))
+    .bind(now_ts())
+    .execute(&mut **tx)
+    .await?;
+    Ok(at)
+}
+
 impl SqliteStore {
     pub async fn add_device_list_change(
         &self,
@@ -16,23 +43,7 @@ impl SqliteStore {
         device: Option<&DeviceId>,
     ) -> Result<i64> {
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
-        // Imported devices may already have been assigned numbers for federation
-        // without changing their keys. A real update must follow every such number.
-        let at: i64 = sqlx::query_scalar(
-            "UPDATE sync_stream_positions SET position = MAX(position,
-                (SELECT position FROM sync_stream_positions WHERE name = 'reserved_device_list_ids')) + 1
-             WHERE name = 'device_lists' RETURNING position",
-        ).fetch_one(&mut *tx).await?;
-        sqlx::query(
-            "INSERT INTO device_list_changes (stream_id, user_id, device_id, changed_ts)
-                     VALUES (?, ?, ?, ?)",
-        )
-        .bind(at)
-        .bind(user.as_str())
-        .bind(device.map(DeviceId::as_str))
-        .bind(now_ts())
-        .execute(&mut *tx)
-        .await?;
+        let at = record_change(&mut tx, user, device).await?;
         tx.commit().await?;
         Ok(at)
     }

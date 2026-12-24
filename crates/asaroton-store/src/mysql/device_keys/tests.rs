@@ -2,8 +2,20 @@ use ruma::{DeviceId, OwnedDeviceId, UserId, device_id, user_id};
 use serde_json::{Value, json};
 use sqlx::{Connection, MySqlConnection};
 
+use crate as asaroton_store;
 use crate::OneTimeKeyRow;
 use crate::mysql::{MySqlStore, tests::read_only_store};
+
+include!("../../../tests/fixtures/user_keys.rs");
+
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_user_keys_test"]
+async fn the_keys_of_users_are_read_and_changed_together() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    let db = MySqlStore::connect(&url, 2).await.unwrap();
+    check_user_keys(&db).await;
+    db.close().await;
+}
 
 fn owner() -> &'static UserId {
     user_id!("@remote:alpha.test")

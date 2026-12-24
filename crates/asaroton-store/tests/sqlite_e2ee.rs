@@ -10,6 +10,14 @@ use ruma::{DeviceId, UserId, device_id, user_id};
 use serde_json::json;
 use sqlx::{Connection, SqliteConnection};
 
+include!("fixtures/user_keys.rs");
+
+#[tokio::test]
+async fn the_keys_of_users_are_read_and_changed_together() {
+    let (_dir, _url, store) = database().await;
+    check_user_keys(&store).await;
+}
+
 async fn database() -> (tempfile::TempDir, String, SqliteStore) {
     let dir = tempfile::tempdir().unwrap();
     let url = format!("sqlite://{}", dir.path().join("e2ee.db").display());

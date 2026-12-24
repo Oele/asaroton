@@ -1,16 +1,16 @@
 //! Device and cross-signing keys, per-device messaging, and notification destinations.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use async_trait::async_trait;
 use ruma::{DeviceId, EventId, OwnedDeviceId, OwnedServerName, OwnedUserId, ServerName, UserId};
 use serde_json::Value;
 use sqlx::{Row, sqlite::SqliteRow, types::Json};
 
-use super::{SqliteStore, accounts, keys};
+use super::{SqliteStore, accounts, device_streams, keys};
 use crate::{
     DehydratedDeviceChange, DehydratedDeviceUpload, E2eeStore, Error, OneTimeKeyRow, Pusher,
-    Result, ToDeviceMessage, Ts, now_ts,
+    Result, ToDeviceMessage, Ts, UserKeys, UserKeysChange, now_ts,
 };
 
 fn decode_user(value: String) -> Result<OwnedUserId> {
@@ -131,17 +131,8 @@ impl E2eeStore for SqliteStore {
         key_type: &str,
         key: &Value,
     ) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO cross_signing_keys (user_id, key_type, key_json, updated_ts) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (user_id, key_type) DO UPDATE SET key_json = EXCLUDED.key_json, updated_ts = EXCLUDED.updated_ts",
-        )
-        .bind(user_id.as_str())
-        .bind(key_type)
-        .bind(Json(key))
-        .bind(now_ts())
-        .execute(&self.writer)
-        .await?;
-        Ok(())
+        let mut conn = self.writer.acquire().await?;
+        set_cross_signing_key(&mut conn, user_id, key_type, key).await
     }
 
     async fn get_cross_signing_key(
@@ -158,6 +149,72 @@ impl E2eeStore for SqliteStore {
         .fetch_optional(&self.readers)
         .await?;
         Ok(row.map(|json| json.0))
+    }
+
+    async fn keys_of_users(&self, users: &[OwnedUserId]) -> Result<HashMap<OwnedUserId, UserKeys>> {
+        let mut found: HashMap<OwnedUserId, UserKeys> = HashMap::new();
+        if users.is_empty() {
+            return Ok(found);
+        }
+        let users = serde_json::to_string(users)?;
+        // Both reads see the same state of the tables.
+        let mut tx = self.readers.begin().await?;
+        let devices: Vec<(String, String, Json<Value>)> = sqlx::query_as(
+            "SELECT user_id, device_id, key_json FROM device_keys
+             WHERE user_id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(&users)
+        .fetch_all(&mut *tx)
+        .await?;
+        let of_user: Vec<(String, String, Json<Value>)> = sqlx::query_as(
+            "SELECT user_id, key_type, key_json FROM cross_signing_keys
+             WHERE user_id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(&users)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        for (user, device, keys) in devices {
+            let of = found.entry(decode_user(user)?).or_default();
+            of.devices.insert(device.into(), keys.0);
+        }
+        for (user, key_type, key) in of_user {
+            let of = found.entry(decode_user(user)?).or_default();
+            of.of_user.insert(key_type, key.0);
+        }
+        Ok(found)
+    }
+
+    async fn change_user_keys(
+        &self,
+        user_id: &UserId,
+        change: &UserKeysChange,
+    ) -> Result<Option<i64>> {
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
+        for (device, keys) in &change.devices {
+            match keys {
+                Some(keys) => set_device_keys(&mut tx, user_id, device, keys).await?,
+                None => delete_device_keys(&mut tx, user_id, device).await?,
+            }
+        }
+        for (key_type, key) in &change.of_user {
+            if let Some(key) = key {
+                set_cross_signing_key(&mut tx, user_id, key_type, key).await?;
+                continue;
+            }
+            sqlx::query("DELETE FROM cross_signing_keys WHERE user_id = ? AND key_type = ?")
+                .bind(user_id.as_str())
+                .bind(key_type)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let at = if change.report {
+            Some(device_streams::record_change(&mut tx, user_id, None).await?)
+        } else {
+            None
+        };
+        tx.commit().await?;
+        Ok(at)
     }
 
     async fn add_key_signature(
@@ -544,6 +601,25 @@ async fn set_device_keys(
     .bind(user_id.as_str())
     .bind(device_id.as_str())
     .bind(Json(keys))
+    .bind(now_ts())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+async fn set_cross_signing_key(
+    conn: &mut sqlx::SqliteConnection,
+    user_id: &UserId,
+    key_type: &str,
+    key: &Value,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO cross_signing_keys (user_id, key_type, key_json, updated_ts) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (user_id, key_type) DO UPDATE SET key_json = EXCLUDED.key_json, updated_ts = EXCLUDED.updated_ts",
+    )
+    .bind(user_id.as_str())
+    .bind(key_type)
+    .bind(Json(key))
     .bind(now_ts())
     .execute(conn)
     .await?;

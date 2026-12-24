@@ -139,6 +139,24 @@ impl MySqlStore {
         .collect()
     }
 
+    pub async fn joined_memberships_of(&self, users: &[OwnedUserId]) -> Result<Vec<Membership>> {
+        if users.is_empty() {
+            return Ok(Vec::new());
+        }
+        let users: BTreeSet<_> = users.iter().collect();
+        sqlx::query_as::<_, MembershipRow>(sqlx::AssertSqlSafe(format!(
+            "{MEMBERSHIPS} JOIN JSON_TABLE(?, '$[*]' COLUMNS (id LONGTEXT CHARACTER SET utf8mb4 PATH '$')) wanted
+               ON m.user_hash=UNHEX(SHA2(CAST(wanted.id AS BINARY),256)) AND m.user_id=CAST(wanted.id AS BINARY)
+             WHERE CAST(m.membership AS BINARY)=_binary'join'"
+        )))
+        .bind(Json(users))
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(Membership::try_from)
+        .collect()
+    }
+
     pub async fn first_member_positions(
         &self,
         user: &UserId,

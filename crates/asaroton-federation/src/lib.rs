@@ -13,6 +13,7 @@
 pub mod appservice;
 pub mod backfill;
 pub mod client;
+mod device_lists;
 pub mod discovery;
 mod error;
 mod failed_txns;
@@ -121,6 +122,8 @@ pub struct Federation {
     key_misses: dashmap::DashMap<(ruma::OwnedServerName, String), std::time::Instant>,
     /// Policy servers that could not be reached, and when (see `policy`).
     policy_down: dashmap::DashMap<ruma::OwnedServerName, std::time::Instant>,
+    /// What goes on around the device lists of users on other servers.
+    device_lists: device_lists::DeviceLists,
     /// Incoming transactions answered with an error because of a local error (see
     /// `failed_txns`).
     failed_transactions: failed_txns::FailedTransactions,
@@ -180,6 +183,7 @@ impl Federation {
             foreign_room_events: dashmap::DashMap::new(),
             key_misses: dashmap::DashMap::new(),
             policy_down: dashmap::DashMap::new(),
+            device_lists: device_lists::DeviceLists::default(),
             approximated_rooms: dashmap::DashSet::new(),
             failed_transactions: failed_txns::FailedTransactions::default(),
             weak_self: std::sync::OnceLock::new(),
@@ -210,6 +214,7 @@ impl Federation {
                 cache_owner
                     .policy_down
                     .retain(|_, at| at.elapsed() < std::time::Duration::from_mins(5));
+                cache_owner.device_lists.prune();
                 cache_owner
                     .failed_transactions
                     .prune(std::time::Instant::now());

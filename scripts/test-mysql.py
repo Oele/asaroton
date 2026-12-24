@@ -23,6 +23,7 @@ STORE_TESTS = {
     "mysql::auth_rechecks::tests::pending_events_and_consumers_survive_reopen": ("pending", True),
     "mysql::delayed_events::tests::delayed_events_survive_reopen": ("delayed_events", True),
     "mysql::device_keys::tests::device_keys_survive_reopen": ("device_keys", True),
+    "mysql::device_keys::tests::the_keys_of_users_are_read_and_changed_together": ("user_keys", False),
     "mysql::device_lists::tests::device_lists_survive_reopen": ("device_lists", True),
     "mysql::device_settings::tests::sync_inbox_and_device_settings_survive_reopen": ("device_settings", True),
     "mysql::event_graph::tests::federation_graph_survives_reopen": ("event_graph", True),
