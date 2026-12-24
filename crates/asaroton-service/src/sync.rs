@@ -18,7 +18,7 @@ use ruma::{
 use serde_json::{Value, json};
 
 use crate::{
-    Error, Notification, Result, Services, notifier,
+    Error, Notification, Result, Services, glob_match, notifier,
     presence::presence_event,
     push::UnreadRules,
     rooms::timeline::{membership_of, sent_by_ignored},
@@ -123,23 +123,80 @@ impl std::fmt::Display for SyncToken {
     }
 }
 
+/// One of the event filters in a sync filter (the spec's `EventFilter` and `RoomEventFilter`).
+/// The default lets everything through. Its `limit` counts for the timeline alone (see
+/// [`SyncFilter::timeline_limit`]): what a limit kept out of the other parts would never come.
+#[derive(Clone, Debug, Default, Hash)]
+pub struct EventFilter {
+    pub types: Option<Vec<String>>,
+    pub not_types: Vec<String>,
+    pub senders: Option<Vec<OwnedUserId>>,
+    pub not_senders: Vec<OwnedUserId>,
+    pub rooms: Option<Vec<OwnedRoomId>>,
+    pub not_rooms: Vec<OwnedRoomId>,
+    /// Only events that have (`true`) or do not have (`false`) a `url` in their content.
+    pub contains_url: Option<bool>,
+}
+
+impl EventFilter {
+    pub fn allows(&self, ev: &StoredEvent) -> bool {
+        self.room_allowed(ev.pdu.room_id())
+            && self.type_allowed(&ev.pdu.event_type().to_string())
+            && self.sender_allowed(ev.pdu.sender())
+            && self.contains_url.is_none_or(|wanted| {
+                let content = serde_json::from_str::<Value>(ev.pdu.content().get());
+                content.is_ok_and(|c| c.get("url").is_some()) == wanted
+            })
+    }
+
+    /// Whether account data gets through, which has no sender.
+    fn allows_data(&self, ty: &str, content: &Value) -> bool {
+        self.type_allowed(ty)
+            && self
+                .contains_url
+                .is_none_or(|wanted| content.get("url").is_some() == wanted)
+    }
+
+    pub fn type_allowed(&self, ty: &str) -> bool {
+        self.types
+            .as_ref()
+            .is_none_or(|types| types.iter().any(|p| glob_match(p, ty)))
+            && !self.not_types.iter().any(|p| glob_match(p, ty))
+    }
+
+    fn sender_allowed(&self, sender: &UserId) -> bool {
+        self.senders
+            .as_ref()
+            .is_none_or(|senders| senders.iter().any(|s| s == sender))
+            && !self.not_senders.iter().any(|s| s == sender)
+    }
+
+    fn room_allowed(&self, room_id: &RoomId) -> bool {
+        self.rooms
+            .as_ref()
+            .is_none_or(|rooms| rooms.iter().any(|r| r == room_id))
+            && !self.not_rooms.iter().any(|r| r == room_id)
+    }
+}
+
 /// The subset of a sync filter the server applies.
 #[derive(Clone, Debug, Hash)]
 pub struct SyncFilter {
     pub timeline_limit: usize,
-    pub timeline_types: Option<Vec<String>>,
-    pub timeline_not_types: Vec<String>,
-    pub timeline_senders: Option<Vec<OwnedUserId>>,
-    pub timeline_not_senders: Vec<OwnedUserId>,
-    pub state_types: Option<Vec<String>>,
-    pub state_not_types: Vec<String>,
+    pub timeline: EventFilter,
+    pub state: EventFilter,
+    /// Receipts and typing: `senders` are the users they are about.
+    pub ephemeral: EventFilter,
+    pub room_account_data: EventFilter,
+    /// Account data that is not about a room.
+    pub account_data: EventFilter,
+    pub presence: EventFilter,
     pub lazy_load_members: bool,
     pub include_redundant_members: bool,
     pub include_leave: bool,
     pub unread_thread_notifications: bool,
     pub rooms: Option<Vec<OwnedRoomId>>,
     pub not_rooms: Vec<OwnedRoomId>,
-    pub presence_enabled: bool,
     /// Profile fields whose updates the client wants (MSC4429); none by default.
     pub profile_fields: Vec<String>,
 }
@@ -148,12 +205,12 @@ impl Default for SyncFilter {
     fn default() -> Self {
         Self {
             timeline_limit: 10,
-            timeline_types: None,
-            timeline_not_types: Vec::new(),
-            timeline_senders: None,
-            timeline_not_senders: Vec::new(),
-            state_types: None,
-            state_not_types: Vec::new(),
+            timeline: EventFilter::default(),
+            state: EventFilter::default(),
+            ephemeral: EventFilter::default(),
+            room_account_data: EventFilter::default(),
+            account_data: EventFilter::default(),
+            presence: EventFilter::default(),
             lazy_load_members: false,
             include_redundant_members: false,
             include_leave: false,
@@ -161,57 +218,14 @@ impl Default for SyncFilter {
             rooms: None,
             not_rooms: Vec::new(),
             profile_fields: Vec::new(),
-            presence_enabled: true,
         }
-    }
-}
-
-/// Glob match for event type filters (`m.room.*`).
-pub fn type_matches(pattern: &str, ty: &str) -> bool {
-    match pattern.strip_suffix('*') {
-        Some(prefix) => ty.starts_with(prefix),
-        None => pattern == ty,
     }
 }
 
 impl SyncFilter {
-    fn timeline_allows(&self, ev: &StoredEvent) -> bool {
-        let ty = ev.pdu.event_type().to_string();
-        if let Some(types) = &self.timeline_types
-            && !types.iter().any(|p| type_matches(p, &ty))
-        {
-            return false;
-        }
-        if self.timeline_not_types.iter().any(|p| type_matches(p, &ty)) {
-            return false;
-        }
-        if let Some(senders) = &self.timeline_senders
-            && !senders.iter().any(|s| s == ev.pdu.sender())
-        {
-            return false;
-        }
-        !self
-            .timeline_not_senders
-            .iter()
-            .any(|s| s == ev.pdu.sender())
-    }
-
-    fn state_allows(&self, ev: &StoredEvent) -> bool {
-        self.state_type_allowed(&ev.pdu.event_type().to_string())
-    }
-
-    fn state_type_allowed(&self, ty: &str) -> bool {
-        if let Some(types) = &self.state_types
-            && !types.iter().any(|p| type_matches(p, ty))
-        {
-            return false;
-        }
-        !self.state_not_types.iter().any(|p| type_matches(p, ty))
-    }
-
     /// Whether the client asks for members, and only for those it needs.
     fn lazy_members(&self) -> bool {
-        self.lazy_load_members && self.state_type_allowed("m.room.member")
+        self.lazy_load_members && self.state.type_allowed("m.room.member")
     }
 
     fn room_allowed(&self, room_id: &RoomId) -> bool {
@@ -320,6 +334,7 @@ impl SyncResult {
         self.join.is_empty()
             && self.leave.is_empty()
             && self.invite.is_empty()
+            && self.knock.is_empty()
             && self.account_data.is_empty()
             && self.presence.is_empty()
             && self.to_device.is_empty()
@@ -647,7 +662,9 @@ impl Services {
         let rules = self.unread_rules(user, now.thread_subscriptions).await?;
         let pr_stream = rules.stream_id;
         let rules_changed = pr_stream > ad_since && pr_stream <= now.account_data;
-        if since.is_none() || rules_changed {
+        if (since.is_none() || rules_changed)
+            && req.filter.account_data.type_allowed("m.push_rules")
+        {
             out.account_data
                 .push(json!({ "type": "m.push_rules", "content": self.push_rules_account_data(user).await? }));
         }
@@ -670,6 +687,15 @@ impl Services {
             }
             if since.is_some() && ad.room_id.is_none() && ad.data_type == "m.ignored_user_list" {
                 refresh_all_counts = true;
+            }
+            let part = match &ad.room_id {
+                None => &filter.account_data,
+                Some(_) => &filter.room_account_data,
+            };
+            if !part.allows_data(&ad.data_type, &ad.content)
+                || ad.room_id.as_ref().is_some_and(|r| !part.room_allowed(r))
+            {
+                continue;
             }
             let ev = json!({ "type": ad.data_type, "content": ad.content });
             match ad.room_id {
@@ -826,9 +852,9 @@ impl Services {
         }
 
         // Presence of users we share rooms with.
-        if filter.presence_enabled {
+        if filter.presence.type_allowed("m.presence") {
             out.presence = self
-                .sync_presence(user, since, &newly_joined, &changed_in_my_rooms)
+                .sync_presence(user, since, &newly_joined, &changed_in_my_rooms, filter)
                 .await?;
         }
 
@@ -1063,7 +1089,7 @@ impl Services {
                 .await?;
             exhausted = candidates.len() < want;
             for ev in candidates {
-                if filter.timeline_allows(&ev) && !sent_by_ignored(&ev, &ignored.users) {
+                if filter.timeline.allows(&ev) && !sent_by_ignored(&ev, &ignored.users) {
                     events.push(ev);
                     if events.len() > limit {
                         break;
@@ -1096,7 +1122,7 @@ impl Services {
                     exhausted = true;
                     break;
                 }
-                if filter.timeline_allows(&ev) && !sent_by_ignored(&ev, &ignored.users) {
+                if filter.timeline.allows(&ev) && !sent_by_ignored(&ev, &ignored.users) {
                     events.push(ev);
                     if events.len() > limit {
                         break;
@@ -1246,7 +1272,7 @@ impl Services {
         } else {
             Vec::new()
         };
-        state.retain(|e| filter.state_allows(e));
+        state.retain(|e| filter.state.allows(e));
         let lazy = LazyMembers {
             room_id,
             start: if req.use_state_after {
@@ -1303,6 +1329,7 @@ impl Services {
                 });
             } else {
                 self.add_members(&mut state, senders, &lazy).await?;
+                state.retain(|e| filter.state.allows(e));
             }
         }
         if req.use_state_after {
@@ -1311,21 +1338,34 @@ impl Services {
             room.state = state;
         }
 
+        // The user read something, on this device or another: the unread counts are new, also
+        // for a client that wants no receipts.
+        let mut read = false;
         // Ephemeral: receipts and typing (joined rooms only).
         if leave_at.is_none() {
             let rc_since = since.map_or(0, |s| s.receipts);
             // Up to this answer's position and no further: what lies above it comes with
             // the next answer, and would come twice otherwise.
             let mut receipts = self.store.receipts_for_room(room_id, rc_since).await?;
+            let wanted = &filter.ephemeral;
+            let here = wanted.room_allowed(room_id) && wanted.contains_url != Some(true);
             receipts.retain(|r| r.stream_id <= now.receipts);
+            read = receipts.iter().any(|r| r.user_id == *user);
+            receipts.retain(|r| {
+                here && wanted.type_allowed("m.receipt") && wanted.sender_allowed(&r.user_id)
+            });
             if !receipts.is_empty() {
                 let content = receipts_content(receipts, user);
                 room.ephemeral
                     .push(json!({ "type": "m.receipt", "content": content }));
             }
             let typing_since = since.map_or(-1, |s| s.typing);
-            if since.is_none() || self.typing.changed_since(room_id, typing_since) {
-                let users = self.typing.typing_users(room_id);
+            if here
+                && wanted.type_allowed("m.typing")
+                && (since.is_none() || self.typing.changed_since(room_id, typing_since))
+            {
+                let mut users = self.typing.typing_users(room_id);
+                users.retain(|u| wanted.sender_allowed(u));
                 if since.is_some() || !users.is_empty() {
                     room.ephemeral
                         .push(json!({ "type": "m.typing", "content": { "user_ids": users } }));
@@ -1337,6 +1377,7 @@ impl Services {
             if since.is_some()
                 && !full_state
                 && !refresh_counts
+                && !read
                 && room.timeline.is_empty()
                 && room.sticky.is_empty()
                 && room.state.is_empty()
@@ -1409,12 +1450,14 @@ impl Services {
                 let heroes = room.heroes.iter().map(|h| &**h).collect();
                 let block = room.state_after.as_mut().unwrap_or(&mut room.state);
                 self.add_members(block, heroes, &lazy).await?;
+                block.retain(|e| filter.state.allows(e));
             }
         }
 
         let nothing_new = since.is_some()
             && !full_state
             && !refresh_counts
+            && !read
             && leave_at.is_none()
             && room.timeline.is_empty()
             && room.sticky.is_empty()
@@ -1463,7 +1506,9 @@ impl Services {
         since: Option<SyncToken>,
         newly_joined: &[OwnedRoomId],
         changed_in_my_rooms: &[Membership],
+        filter: &SyncFilter,
     ) -> Result<Vec<Value>> {
+        let wanted = |u: &UserId| filter.presence.sender_allowed(u);
         let mut interesting: HashSet<OwnedUserId> = HashSet::new();
         if since.is_none() {
             interesting.extend(self.store.users_sharing_rooms_with(user).await?);
@@ -1477,7 +1522,9 @@ impl Services {
         let mut events = Vec::new();
         let mut emitted: HashSet<OwnedUserId> = HashSet::new();
         for u in &interesting {
-            if let Some(e) = self.presence.get(u) {
+            if wanted(u)
+                && let Some(e) = self.presence.get(u)
+            {
                 events.push(presence_event(u, &e));
                 emitted.insert(u.clone());
             }
@@ -1487,6 +1534,7 @@ impl Services {
             for m in changed_in_my_rooms {
                 if m.membership == MembershipState::Join
                     && m.user_id != *user
+                    && wanted(&m.user_id)
                     && !emitted.contains(&m.user_id)
                     && let Some(e) = self.presence.get(&m.user_id)
                 {
@@ -1500,7 +1548,7 @@ impl Services {
                 return Ok(events);
             }
             for u in self.store.users_sharing_rooms_with(user).await? {
-                if emitted.contains(&u) {
+                if emitted.contains(&u) || !wanted(&u) {
                     continue;
                 }
                 if let Some(e) = self.presence.get(&u)

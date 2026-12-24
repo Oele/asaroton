@@ -3,7 +3,6 @@
 use asaroton_service::report_alerts::Reported;
 use asaroton_service::{
     federation_hooks::{RemoteJoin, RemotePublicRooms},
-    glob_match,
     rooms::{create::CreateRoomRequest, membership::OtherMembership, timeline::StreamToken},
 };
 use asaroton_store::{Direction, StoredEvent};
@@ -737,32 +736,8 @@ pub(super) fn matches_message_filter(
     f: &ruma::api::client::filter::RoomEventFilter,
     rel_filter: &RelTypeFilter,
 ) -> bool {
-    let ty = e.pdu.event_type().to_string();
-    if f.types
-        .as_ref()
-        .is_some_and(|t| !t.iter().any(|p| glob_match(p, &ty)))
-    {
+    if !super::sync::room_event_filter(f).allows(e) {
         return false;
-    }
-    if f.not_types.iter().any(|p| glob_match(p, &ty)) {
-        return false;
-    }
-    if f.senders
-        .as_ref()
-        .is_some_and(|s| !s.iter().any(|u| u == e.pdu.sender()))
-    {
-        return false;
-    }
-    if f.not_senders.iter().any(|u| u == e.pdu.sender()) {
-        return false;
-    }
-    if let Some(want) = f.url_filter {
-        let has_url = serde_json::from_str::<Value>(e.pdu.content().get())
-            .is_ok_and(|c| c.get("url").is_some());
-        let want = matches!(want, ruma::api::client::filter::UrlFilter::EventsWithUrl);
-        if has_url != want {
-            return false;
-        }
     }
     if !rel_filter.is_empty() {
         let rel_type = serde_json::from_str::<Value>(e.pdu.content().get())

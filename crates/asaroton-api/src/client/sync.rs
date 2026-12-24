@@ -3,11 +3,11 @@
 
 use std::time::Duration;
 
-use asaroton_service::sync::{RoomSync, SyncFilter, SyncRequest};
+use asaroton_service::sync::{EventFilter, RoomSync, SyncFilter, SyncRequest};
 use asaroton_store::StoredEvent;
 use axum::{Json, response::IntoResponse};
 use ruma::api::client::{
-    filter::{FilterDefinition, LazyLoadOptions},
+    filter::{EventFormat, FilterDefinition, LazyLoadOptions, RoomEventFilter, UrlFilter},
     sync::sync_events::v3::{self as sync_v3, Filter},
 };
 use serde_json::{Map, Value, json};
@@ -44,41 +44,70 @@ pub fn profile_field_ids(filter: &Value) -> Vec<String> {
     ids
 }
 
-/// Turn a ruma filter into the subset we apply.
-pub fn sync_filter(f: &FilterDefinition) -> SyncFilter {
-    let mut out = SyncFilter::default();
-    let tl = &f.room.timeline;
-    if let Some(l) = tl.limit {
-        out.timeline_limit = usize::try_from(u64::from(l)).unwrap_or(10);
+/// A room event filter as the server applies it.
+pub fn room_event_filter(f: &RoomEventFilter) -> EventFilter {
+    EventFilter {
+        types: f.types.clone(),
+        not_types: f.not_types.clone(),
+        senders: f.senders.clone(),
+        not_senders: f.not_senders.clone(),
+        rooms: f.rooms.clone(),
+        not_rooms: f.not_rooms.clone(),
+        contains_url: f.url_filter.map(|u| matches!(u, UrlFilter::EventsWithUrl)),
     }
-    out.unread_thread_notifications = tl.unread_thread_notifications;
-    {}
-    out.timeline_types.clone_from(&tl.types);
-    out.timeline_not_types.clone_from(&tl.not_types);
-    out.timeline_senders.clone_from(&tl.senders);
-    out.timeline_not_senders.clone_from(&tl.not_senders);
-    out.state_types.clone_from(&f.room.state.types);
-    out.state_not_types.clone_from(&f.room.state.not_types);
-    out.lazy_load_members = matches!(
-        f.room.state.lazy_load_options,
-        LazyLoadOptions::Enabled { .. }
-    ) || matches!(tl.lazy_load_options, LazyLoadOptions::Enabled { .. });
-    out.include_redundant_members = matches!(
-        f.room.state.lazy_load_options,
-        LazyLoadOptions::Enabled {
-            include_redundant_members: true
-        }
-    );
-    out.include_leave = f.room.include_leave;
-    out.rooms.clone_from(&f.room.rooms);
-    out.not_rooms.clone_from(&f.room.not_rooms);
-    out.presence_enabled = f.presence.types.as_ref().is_none_or(|t| !t.is_empty())
-        && !f
-            .presence
-            .not_types
+}
+
+fn event_filter(f: &ruma::api::client::filter::Filter) -> EventFilter {
+    EventFilter {
+        types: f.types.clone(),
+        not_types: f.not_types.clone(),
+        senders: f.senders.clone(),
+        not_senders: f.not_senders.clone(),
+        ..EventFilter::default()
+    }
+}
+
+/// Turn a ruma filter into the subset we apply. `event_fields` is not in it: the spec lets a
+/// server send more fields than a client asks for.
+pub fn sync_filter(f: &FilterDefinition) -> SyncFilter {
+    let room = &f.room;
+    let default = SyncFilter::default();
+    let lazy = [&room.state, &room.timeline].map(|part| &part.lazy_load_options);
+    SyncFilter {
+        timeline_limit: room.timeline.limit.map_or(default.timeline_limit, |l| {
+            usize::try_from(u64::from(l)).unwrap_or(default.timeline_limit)
+        }),
+        timeline: room_event_filter(&room.timeline),
+        state: room_event_filter(&room.state),
+        ephemeral: room_event_filter(&room.ephemeral),
+        room_account_data: room_event_filter(&room.account_data),
+        account_data: event_filter(&f.account_data),
+        presence: event_filter(&f.presence),
+        lazy_load_members: lazy
             .iter()
-            .any(|t| t == "m.presence" || t == "*");
-    out
+            .any(|lazy| matches!(lazy, LazyLoadOptions::Enabled { .. })),
+        include_redundant_members: matches!(
+            room.state.lazy_load_options,
+            LazyLoadOptions::Enabled {
+                include_redundant_members: true
+            }
+        ),
+        include_leave: room.include_leave,
+        unread_thread_notifications: room.timeline.unread_thread_notifications,
+        rooms: room.rooms.clone(),
+        not_rooms: room.not_rooms.clone(),
+        profile_fields: Vec::new(),
+    }
+}
+
+/// An event in the format of the federation API (`event_format` in a filter): as it is signed,
+/// so with its hashes and signatures, and with the event ID and `unsigned` of the client's
+/// format, neither of which is signed.
+fn federation_format(ev: &StoredEvent, client: &mut Value) {
+    let mut event = asaroton_core::canonical::to_json_value(ev.pdu.to_federation_json());
+    event["event_id"] = json!(ev.event_id());
+    event["unsigned"] = client["unsigned"].take();
+    *client = event;
 }
 
 async fn events_json(
@@ -87,6 +116,7 @@ async fn events_json(
     events: &[StoredEvent],
     room: &RoomSync,
     aggregations: bool,
+    format: &EventFormat,
 ) -> Result<Vec<Value>> {
     let mut out = if aggregations {
         services.client_events(events, Some(user)).await?
@@ -110,6 +140,13 @@ async fn events_json(
             u.insert("delay_id".into(), json!(delay_id));
         }
     }
+    if *format == EventFormat::Federation {
+        let copies = services.state_copies_for(user, events).await?;
+        let events = copies.as_deref().unwrap_or(events);
+        for (v, e) in out.iter_mut().zip(events) {
+            federation_format(e, v);
+        }
+    }
     Ok(out)
 }
 
@@ -118,10 +155,11 @@ async fn room_json(
     user: &ruma::UserId,
     room: &RoomSync,
     joined: bool,
+    format: &EventFormat,
 ) -> Result<Value> {
     let mut v = Map::new();
     let mut timeline = json!({
-        "events": events_json(services, user, &room.timeline, room, true).await?,
+        "events": events_json(services, user, &room.timeline, room, true, format).await?,
         "limited": room.limited,
     });
     if let Some(pb) = &room.prev_batch {
@@ -131,8 +169,7 @@ async fn room_json(
     if !room.sticky.is_empty() {
         // Under the spec's name (v1.20) and, the same events, under MSC4354's unstable name,
         // the only one matrix-js-sdk (Element Call) reads.
-        let sticky =
-            json!({ "events": events_json(services, user, &room.sticky, room, true).await? });
+        let sticky = json!({ "events": events_json(services, user, &room.sticky, room, true, format).await? });
         v.insert("msc4354_sticky".into(), sticky.clone());
         v.insert("sticky".into(), sticky);
     }
@@ -140,13 +177,13 @@ async fn room_json(
         Some(after) => {
             v.insert(
                 "state_after".into(),
-                json!({ "events": events_json(services, user, after, room, false).await? }),
+                json!({ "events": events_json(services, user, after, room, false, format).await? }),
             );
         }
         None => {
             v.insert(
                 "state".into(),
-                json!({ "events": events_json(services, user, &room.state, room, false).await? }),
+                json!({ "events": events_json(services, user, &room.state, room, false, format).await? }),
             );
         }
     }
@@ -221,6 +258,10 @@ pub async fn sync(
         }
         _ => None,
     };
+    let format = filter
+        .as_ref()
+        .map(|f| f.event_format.clone())
+        .unwrap_or_default();
     let mut filter = filter.as_ref().map(sync_filter).unwrap_or_default();
     filter.profile_fields = filter_json
         .as_ref()
@@ -248,14 +289,14 @@ pub async fn sync(
     for (room_id, r) in &result.join {
         join.insert(
             room_id.to_string(),
-            room_json(&services, &sender.user_id, r, true).await?,
+            room_json(&services, &sender.user_id, r, true, &format).await?,
         );
     }
     let mut leave = Map::new();
     for (room_id, r) in &result.leave {
         leave.insert(
             room_id.to_string(),
-            room_json(&services, &sender.user_id, r, false).await?,
+            room_json(&services, &sender.user_id, r, false, &format).await?,
         );
     }
     let mut invite = Map::new();
@@ -340,6 +381,52 @@ mod tests {
             })),
             ["m.status", "m.tz"]
         );
+    }
+
+    #[test]
+    fn each_part_of_a_filter_is_taken_over() {
+        let filter = |part: Value| sync_filter(&serde_json::from_value(part).unwrap());
+        let one = json!({
+            "types": ["m.a"], "not_types": ["m.b"],
+            "senders": ["@a:x.test"], "not_senders": ["@b:x.test"],
+        });
+        let of_room = json!({
+            "types": ["m.a"], "not_types": ["m.b"],
+            "senders": ["@a:x.test"], "not_senders": ["@b:x.test"],
+            "rooms": ["!a:x.test"], "not_rooms": ["!b:x.test"], "contains_url": true,
+        });
+        let taken = filter(json!({
+            "account_data": one, "presence": one,
+            "room": { "account_data": of_room, "ephemeral": of_room, "state": of_room, "timeline": of_room },
+        }));
+        for (part, of_a_room) in [
+            (&taken.account_data, false),
+            (&taken.presence, false),
+            (&taken.room_account_data, true),
+            (&taken.ephemeral, true),
+            (&taken.state, true),
+            (&taken.timeline, true),
+        ] {
+            assert_eq!(part.types.as_deref(), Some(&["m.a".to_owned()][..]));
+            assert_eq!(part.not_types, ["m.b"]);
+            assert_eq!(part.senders.as_ref().unwrap(), &["@a:x.test"]);
+            assert_eq!(part.not_senders, ["@b:x.test"]);
+            assert_eq!(part.contains_url, of_a_room.then_some(true));
+            assert_eq!(part.rooms.is_some(), of_a_room);
+            assert_eq!(part.not_rooms.len(), usize::from(of_a_room));
+        }
+        assert_eq!((taken.timeline_limit, taken.lazy_load_members), (10, false));
+
+        // Lazy loading may be asked for in either of the two parts, redundant members in one.
+        for part in ["state", "timeline"] {
+            let lazy = filter(json!({
+                "room": { part: { "lazy_load_members": true, "include_redundant_members": true } },
+            }));
+            assert!(lazy.lazy_load_members);
+            assert_eq!(lazy.include_redundant_members, part == "state");
+        }
+        let limit = filter(json!({ "room": { "timeline": { "limit": 3 } } }));
+        assert_eq!(limit.timeline_limit, 3);
     }
 
     #[test]

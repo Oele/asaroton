@@ -62,18 +62,33 @@ pub use notifier::{Notification, Notifier};
 /// Shell-style glob matching (`*` any run, `?` one character), as used by filters and MSC4155.
 #[must_use]
 pub fn glob_match(pattern: &str, value: &str) -> bool {
-    fn rec(p: &[char], v: &[char]) -> bool {
-        match (p.first(), v.first()) {
-            (None, None) => true,
-            (Some('*'), _) => rec(&p[1..], v) || (!v.is_empty() && rec(p, &v[1..])),
-            (Some('?'), Some(_)) => rec(&p[1..], &v[1..]),
-            (Some(a), Some(b)) if a == b => rec(&p[1..], &v[1..]),
-            _ => false,
-        }
-    }
     let p: Vec<char> = pattern.chars().collect();
     let v: Vec<char> = value.chars().collect();
-    rec(&p, &v)
+    let (mut at, mut seen) = (0, 0);
+    // The last `*`, and how far into the value it reaches so far. Only that one ever has to
+    // take more: what comes before it matched as early as it could.
+    let mut star: Option<(usize, usize)> = None;
+    while seen < v.len() {
+        match p.get(at) {
+            Some('*') => {
+                star = Some((at, seen));
+                at += 1;
+            }
+            Some(c) if *c == '?' || *c == v[seen] => {
+                at += 1;
+                seen += 1;
+            }
+            _ => {
+                let Some((from, reach)) = star else {
+                    return false;
+                };
+                star = Some((from, reach + 1));
+                at = from + 1;
+                seen = reach + 1;
+            }
+        }
+    }
+    p[at..].iter().all(|c| *c == '*')
 }
 
 /// Everything the server's handlers need, behind one `Arc`.
@@ -317,5 +332,34 @@ impl Services {
                 notifier.notify(n);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod glob_tests {
+    use super::glob_match;
+
+    #[test]
+    fn globs_match_anywhere_and_in_no_time() {
+        for (pattern, value, matches) in [
+            ("m.room.*", "m.room.message", true),
+            ("m.room.*", "m.room.", true),
+            ("m.room.*", "m.roomy", false),
+            ("*.message", "m.room.message", true),
+            ("m.*.member", "m.room.member", true),
+            ("m.*.member", "m.room.members", false),
+            ("*room*e*", "m.room.message", true),
+            ("*ab", "aab", true),
+            ("*", "", true),
+            ("", "", true),
+            ("", "x", false),
+            ("m.t?g", "m.tag", true),
+            ("m.t?g", "m.tg", false),
+        ] {
+            assert_eq!(glob_match(pattern, value), matches, "{pattern} {value}");
+        }
+        let started = std::time::Instant::now();
+        assert!(!glob_match(&("*a".repeat(40) + "*b"), &"a".repeat(255)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 }
