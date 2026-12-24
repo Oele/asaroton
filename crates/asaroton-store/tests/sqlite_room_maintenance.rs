@@ -5,6 +5,14 @@ use asaroton_store::sqlite::SqliteStore;
 use sqlx::{Connection, SqliteConnection};
 use tempfile::tempdir;
 include!("fixtures/room_directory.rs");
+include!("fixtures/user_directory.rs");
+
+#[tokio::test]
+async fn the_user_directory_has_the_members_of_open_rooms() {
+    let dir = tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("users.sqlite").display());
+    check_user_directory(&SqliteStore::connect(&url).await.unwrap()).await;
+}
 
 #[tokio::test]
 async fn directory_filters_state_and_pagination_match_postgres() {

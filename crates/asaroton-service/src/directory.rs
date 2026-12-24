@@ -7,12 +7,15 @@
 //! read per event, under a minute for tens of thousands of rooms on a busy disk (a lab that
 //! kept every test's rooms). [`start_warmup`] does that in the background at startup, so that
 //! no search pays for it, nor waits on the lock while another one does.
+//!
+//! The user directory is here too. It has the members of the searcher's own rooms and of every
+//! room that anyone may join or read; which rooms those are is kept in memory in the same way.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use asaroton_store::PublicRoomText;
-use ruma::OwnedRoomId;
+use asaroton_store::{DirectoryUser, PublicRoomText};
+use ruma::{OwnedRoomId, UserId};
 use tokio::sync::Mutex;
 
 use crate::{Result, Services};
@@ -21,6 +24,14 @@ use crate::{Result, Services};
 #[derive(Debug, Default)]
 pub struct DirectoryText {
     snapshot: Mutex<Option<Snapshot>>,
+    open_rooms: Mutex<Option<OpenRooms>>,
+}
+
+/// The rooms that anyone may join or read, as of an event stream position.
+#[derive(Debug)]
+struct OpenRooms {
+    upto: i64,
+    rooms: BTreeSet<OwnedRoomId>,
 }
 
 #[derive(Debug)]
@@ -45,6 +56,9 @@ pub fn start_warmup(services: Arc<Services>) {
             Err(e) => {
                 tracing::warn!(error = %e, "loading the room directory text failed; the first search loads it");
             }
+        }
+        if let Err(e) = services.open_rooms().await {
+            tracing::warn!(error = %e, "loading the open rooms failed; the first user search loads them");
         }
     });
 }
@@ -120,6 +134,75 @@ impl Services {
             .collect();
         Ok(Snapshot { upto: now, rooms })
     }
+}
+
+impl Services {
+    /// Users whose ID or display name contains `term`, whatever the case, and whether there are
+    /// more than `limit`: those who share a room with `searcher` first, then those in a room
+    /// that anyone may join or read, and in both groups the ones with a display name first.
+    pub async fn search_users(
+        &self,
+        searcher: &UserId,
+        term: &str,
+        limit: usize,
+    ) -> Result<(Vec<DirectoryUser>, bool)> {
+        let term = term.to_lowercase();
+        let own = self.store.rooms_for_user(searcher, "join").await?;
+        let mut open = self.open_rooms().await?;
+        for room in &own {
+            open.remove(room);
+        }
+        let mut seen = HashSet::new();
+        let mut found = Vec::new();
+        for rooms in [own, open.into_iter().collect()] {
+            if found.len() > limit {
+                break;
+            }
+            let from = found.len();
+            found.extend(
+                self.store
+                    .directory_users(&rooms, &term)
+                    .await?
+                    .into_iter()
+                    .filter(|u| user_matches(u, &term) && seen.insert(u.user_id.clone())),
+            );
+            found[from..].sort_by_key(|u| u.display_name.is_none());
+        }
+        let limited = found.len() > limit;
+        found.truncate(limit);
+        Ok((found, limited))
+    }
+
+    async fn open_rooms(&self) -> Result<BTreeSet<OwnedRoomId>> {
+        let mut guard = self.directory_text.open_rooms.lock().await;
+        let now = self.store.stream_positions().await?.events;
+        let rooms = match guard.take() {
+            None => self.store.open_rooms(None).await?.into_iter().collect(),
+            Some(old) if now > old.upto => {
+                let changed = self.store.rooms_with_state_changes(old.upto, now).await?;
+                let mut rooms = old.rooms;
+                for room in &changed {
+                    rooms.remove(room);
+                }
+                rooms.extend(self.store.open_rooms(Some(&changed)).await?);
+                rooms
+            }
+            Some(old) => old.rooms,
+        };
+        *guard = Some(OpenRooms {
+            upto: now,
+            rooms: rooms.clone(),
+        });
+        Ok(rooms)
+    }
+}
+
+/// Whether a user's ID or display name contains `term` (lower case).
+fn user_matches(u: &DirectoryUser, term: &str) -> bool {
+    u.user_id.as_str().to_lowercase().contains(term)
+        || u.display_name
+            .as_deref()
+            .is_some_and(|name| name.to_lowercase().contains(term))
 }
 
 /// Whether a public room's name, topic or canonical alias contains `term` (lower case).

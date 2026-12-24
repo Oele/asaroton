@@ -41,6 +41,7 @@ mod room_rows;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 pub mod types;
+mod user_directory;
 
 use std::sync::Arc;
 
@@ -344,6 +345,18 @@ pub trait RoomStore: Send + Sync {
     /// Rooms with a state event or a redaction at a stream position after `since` and up to
     /// `upto`: those whose name, topic or canonical alias may have changed.
     async fn rooms_with_state_changes(&self, since: i64, upto: i64) -> Result<Vec<OwnedRoomId>>;
+    /// The rooms whose members anyone may know (join rule `public`, or `world_readable`
+    /// history) and that a user of this server is in: all of them, or those in `rooms`.
+    async fn open_rooms(&self, rooms: Option<&[OwnedRoomId]>) -> Result<Vec<OwnedRoomId>>;
+    /// The joined members of `rooms` whose user ID or display name may contain `term`, newest
+    /// membership first. Someone in several of the rooms is there several times, and with a
+    /// term that is not ASCII everyone is: the caller compares. A local user has the name and
+    /// picture of the profile, a remote one those of the member event, which is all we know.
+    async fn directory_users(
+        &self,
+        rooms: &[OwnedRoomId],
+        term: &str,
+    ) -> Result<Vec<DirectoryUser>>;
     /// A page of all rooms (admin listing, optionally filtered by ID/alias/name substring
     /// via `search`), newest first, and the total count.
     async fn list_rooms(

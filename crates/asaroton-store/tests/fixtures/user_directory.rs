@@ -1,0 +1,140 @@
+// Every database gets the same rooms and members through the store's own interface, and is asked
+// the same questions.
+async fn check_user_directory(db: &dyn asaroton_store::Store) {
+    use asaroton_core::{SigningKey, builder::PduBuilder, room_version};
+    use asaroton_store::{CurrentStateDelta, DirectoryUser, EventState, NewUser, PersistEvent, RoomInfo};
+    use ruma::{RoomVersionId, events::TimelineEventType, server_name, user_id};
+    use serde_json::json;
+
+    let (ann, ben) = (user_id!("@ann:here.test"), user_id!("@Ben:here.test"));
+    let far = user_id!("@far:there.test");
+    for (user, name) in [(ann, Some("Ann Profile")), (ben, None)] {
+        db.create_user(NewUser {
+            user_id: user.to_owned(),
+            password_hash: None,
+            display_name: name.map(str::to_owned),
+            is_admin: false,
+            is_guest: false,
+            appservice_id: None,
+        })
+        .await
+        .unwrap();
+    }
+
+    let join = |name: &str| json!({ "membership": "join", "displayname": name });
+    let leave = json!({ "membership": "leave", "displayname": "Gone" });
+    let rule = |rule: &str| json!({ "join_rule": rule });
+    let history = |visibility: &str| json!({ "history_visibility": visibility });
+    // Room, state event type, state key, content; a later event replaces an earlier one.
+    let state = [
+        ("!open:here.test", "m.room.join_rules", "", rule("public")),
+        ("!open:here.test", "m.room.member", ann.as_str(), join("Ann of this room")),
+        ("!open:here.test", "m.room.member", far.as_str(), join("Far Élan")),
+        ("!read:here.test", "m.room.join_rules", "", rule("invite")),
+        ("!read:here.test", "m.room.history_visibility", "", history("world_readable")),
+        ("!read:here.test", "m.room.member", ben.as_str(), join("Ben of this room")),
+        ("!shut:here.test", "m.room.join_rules", "", rule("public")),
+        ("!shut:here.test", "m.room.join_rules", "", rule("invite")),
+        ("!shut:here.test", "m.room.history_visibility", "", history("shared")),
+        ("!shut:here.test", "m.room.member", ann.as_str(), join("Ann")),
+        ("!shut:here.test", "m.room.member", far.as_str(), join("Far, later")),
+        // Nobody of this server is left: what is known of its members is old.
+        ("!left:there.test", "m.room.join_rules", "", rule("public")),
+        ("!left:there.test", "m.room.member", far.as_str(), join("Far")),
+        ("!left:there.test", "m.room.member", ben.as_str(), leave),
+    ];
+    let signer = SigningKey::from_seed(&[62; 32], "directory").unwrap();
+    let mut groups = std::collections::BTreeMap::new();
+    for (n, (room, event_type, key, content)) in state.into_iter().enumerate() {
+        let room = ruma::OwnedRoomId::try_from(room).unwrap();
+        if !groups.contains_key(&room) {
+            let info = RoomInfo {
+                room_id: room.clone(),
+                room_version: RoomVersionId::V10,
+                creator: None,
+                is_public: false,
+                created_ts: 1,
+            };
+            assert!(db.create_room(info).await.unwrap());
+        }
+        let sender = if event_type == "m.room.member" { key } else { "@ann:here.test" };
+        let pdu = PduBuilder::new(
+            ruma::OwnedUserId::try_from(sender).unwrap(),
+            TimelineEventType::from(event_type),
+        )
+        .room_id(room.clone())
+        .content(&content)
+        .unwrap()
+        .state_key(key)
+        .depth(u32::try_from(n).unwrap().into())
+        .build(
+            &room_version::rules(&RoomVersionId::V10).unwrap(),
+            &signer,
+            server_name!("here.test"),
+        )
+        .unwrap();
+        let (ty, key) = pdu.state_tuple().unwrap();
+        let delta = vec![((ty, key.to_owned()), pdu.event_id().to_owned())];
+        let saved = db
+            .persist_event(PersistEvent {
+                state: EventState::New {
+                    prev: groups.get(&room).copied(),
+                    delta: delta.clone(),
+                },
+                current_state_delta: Some(CurrentStateDelta {
+                    upsert: delta,
+                    remove: vec![],
+                }),
+                forward_extremities: Some(vec![pdu.event_id().to_owned()]),
+                pdu,
+                soft_failed: false,
+                backfilled: false,
+                stream_ordering: None,
+            })
+            .await
+            .unwrap();
+        groups.insert(room, saved.state_group.unwrap());
+    }
+
+    let ids = |rooms: &[&str]| -> Vec<ruma::OwnedRoomId> {
+        rooms.iter().map(|r| ruma::OwnedRoomId::try_from(*r).unwrap()).collect()
+    };
+    let open = ids(&["!open:here.test", "!read:here.test"]);
+    assert_eq!(db.open_rooms(None).await.unwrap(), open);
+    let some = ids(&["!shut:here.test", "!read:here.test", "!left:there.test", "!unknown:x"]);
+    assert_eq!(db.open_rooms(Some(&some)).await.unwrap(), open[1..]);
+    assert_eq!(db.open_rooms(Some(&[])).await.unwrap(), ids(&[]));
+
+    let user = |id: &ruma::UserId, name: Option<&str>| DirectoryUser {
+        user_id: id.to_owned(),
+        display_name: name.map(str::to_owned),
+        avatar_url: None,
+    };
+    let everyone = [
+        user(ben, None),
+        user(far, Some("Far Élan")),
+        user(ann, Some("Ann Profile")),
+    ];
+    for (term, found) in [
+        ("", &everyone[..]),
+        (":here.test", &[everyone[0].clone(), everyone[2].clone()]),
+        // A local user goes by the profile, and only the case of ASCII letters is the same.
+        ("profile", &everyone[2..]),
+        ("of this room", &[]),
+        ("@ben:", &everyone[..1]),
+        ("lan", &everyone[1..2]),
+        ("%", &[]),
+        ("_", &[]),
+        // The databases do not agree on these: everyone, for the caller to look through.
+        ("élan", &everyone[..]),
+    ] {
+        assert_eq!(db.directory_users(&open, term).await.unwrap(), found, "{term:?}");
+    }
+    // Once for every membership, the newest first.
+    let both = ids(&["!open:here.test", "!shut:here.test"]);
+    assert_eq!(
+        db.directory_users(&both, "far").await.unwrap(),
+        [user(far, Some("Far, later")), user(far, Some("Far Élan"))]
+    );
+    assert_eq!(db.directory_users(&[], "").await.unwrap(), []);
+}

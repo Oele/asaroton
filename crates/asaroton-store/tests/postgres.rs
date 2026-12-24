@@ -5744,6 +5744,13 @@ async fn directory_filters_state_and_pagination_match_sqlite(pool: PgPool) {
     check_directory(&PostgresStore::from_pool(pool)).await;
 }
 
+include!("fixtures/user_directory.rs");
+
+#[sqlx::test(migrations = "./migrations")]
+async fn the_user_directory_has_the_members_of_open_rooms(pool: PgPool) {
+    check_user_directory(&PostgresStore::from_pool(pool)).await;
+}
+
 #[sqlx::test(migrations = "./migrations")]
 async fn rtc_leave_replacement_preserves_the_delegation_when_the_delay_is_missing(pool: PgPool) {
     use asaroton_core::ruma::room_id;

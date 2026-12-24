@@ -5,11 +5,12 @@ use sqlx::Row;
 use super::PostgresStore;
 use crate::SyncStream as Stream;
 use crate::{
-    Error, Membership, PublicRoomText, Result, RoomAlias, RoomInfo, RoomStore, StreamOrdering,
-    now_ts, parse_ids,
+    DirectoryUser, Error, Membership, PublicRoomText, Result, RoomAlias, RoomInfo, RoomStore,
+    StreamOrdering, now_ts, parse_ids,
 };
 
 use crate::room_rows::{MEMBERSHIP_COLUMNS, MembershipRow, ROOM_COLUMNS, RoomRow, decode_alias};
+use crate::user_directory::{self, DirectoryUserRow};
 
 /// An accepted membership event (`e`) that makes its subject joined or invited. jsonb refuses
 /// the escape `\u0000`, which a remote member event may carry in a display name (tracker issue
@@ -234,6 +235,58 @@ impl RoomStore for PostgresStore {
             .into_iter()
             .filter_map(|r| OwnedRoomId::try_from(r.get::<String, _>(0)).ok())
             .collect())
+    }
+
+    async fn open_rooms(&self, rooms: Option<&[OwnedRoomId]>) -> Result<Vec<OwnedRoomId>> {
+        // Two statements, for the reason given in `public_rooms_text`.
+        const SELECT: &str = "SELECT r.room_id, c.event_type, e.json
+             FROM rooms r
+             JOIN current_state_events c ON c.room_id = r.room_id AND c.state_key = ''
+              AND c.event_type IN ('m.room.join_rules', 'm.room.history_visibility')
+             JOIN events e ON e.event_id = c.event_id
+             WHERE EXISTS (SELECT 1 FROM room_memberships m JOIN users u ON u.user_id = m.user_id
+                           WHERE m.room_id = r.room_id AND m.membership = 'join')";
+        let rows = match rooms {
+            None => sqlx::query_as(SELECT).fetch_all(&self.pool).await?,
+            Some(rooms) => {
+                let ids: Vec<&str> = rooms.iter().map(|id| id.as_str()).collect();
+                sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                    "{SELECT} AND r.room_id = ANY($1)"
+                )))
+                .bind(ids)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        user_directory::open_rooms(rows)
+    }
+
+    async fn directory_users(
+        &self,
+        rooms: &[OwnedRoomId],
+        term: &str,
+    ) -> Result<Vec<DirectoryUser>> {
+        let ids: Vec<&str> = rooms.iter().map(|id| id.as_str()).collect();
+        // The "C" collation folds ASCII letters and nothing else, whatever the database's own.
+        let rows: Vec<DirectoryUserRow> = sqlx::query_as(
+            "SELECT user_id, display_name, avatar_url FROM (
+                 SELECT m.user_id, m.stream_ordering,
+                        CASE WHEN u.user_id IS NULL THEN m.display_name ELSE u.display_name END
+                            AS display_name,
+                        CASE WHEN u.user_id IS NULL THEN m.avatar_url ELSE u.avatar_url END
+                            AS avatar_url
+                 FROM room_memberships m LEFT JOIN users u ON u.user_id = m.user_id
+                 WHERE m.room_id = ANY($1) AND m.membership = 'join') members
+             WHERE $2::text IS NULL
+                OR strpos(lower(user_id COLLATE \"C\"), $2) > 0
+                OR strpos(lower(display_name COLLATE \"C\"), $2) > 0
+             ORDER BY stream_ordering DESC, user_id",
+        )
+        .bind(ids)
+        .bind(user_directory::ascii_term(term))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(DirectoryUser::try_from).collect()
     }
 
     async fn list_rooms(

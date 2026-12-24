@@ -40,6 +40,7 @@ STORE_TESTS = {
     "mysql::registration::tests::registration_evidence_survives_reopen": ("registration", True),
     "mysql::relations::tests::relations_and_threads_survive_reopen": ("relations", True),
     "mysql::room_directory::tests::directory_and_purge_survive_reopen": ("directory", True),
+    "mysql::room_directory::tests::the_user_directory_has_the_members_of_open_rooms": ("user_directory", False),
     "mysql::rooms::tests::room_metadata_and_aliases_survive_reopen": ("rooms", False),
     "mysql::rtc::tests::rtc_state_survives_reopen": ("rtc", True),
     "mysql::search::tests::event_search_survives_upgrade_and_restore": ("search", True),

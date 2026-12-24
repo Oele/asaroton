@@ -2,8 +2,9 @@
 
 use super::SqliteStore;
 use crate::{
-    Error, PublicRoomText, Result, RoomInfo,
+    DirectoryUser, Error, PublicRoomText, Result, RoomInfo,
     room_rows::{ROOM_COLUMNS, RoomRow},
+    user_directory::{self, DirectoryUserRow},
 };
 use ruma::OwnedRoomId;
 use sqlx::{Row, types::Json};
@@ -79,6 +80,53 @@ pub(super) async fn public_rooms_text(
             })
         })
         .collect()
+}
+
+pub(super) async fn open_rooms(
+    store: &SqliteStore,
+    rooms: Option<&[OwnedRoomId]>,
+) -> Result<Vec<OwnedRoomId>> {
+    let rows = sqlx::query_as(
+        "SELECT r.room_id, c.event_type, e.json
+         FROM rooms r
+         JOIN current_state_events c ON c.room_id = r.room_id AND c.state_key = ''
+          AND c.event_type IN ('m.room.join_rules', 'm.room.history_visibility')
+         JOIN events e ON e.event_id = c.event_id
+         WHERE (?1 IS NULL OR r.room_id IN (SELECT value FROM json_each(?1)))
+           AND EXISTS (SELECT 1 FROM room_memberships m JOIN users u ON u.user_id = m.user_id
+                       WHERE m.room_id = r.room_id AND m.membership = 'join')",
+    )
+    .bind(rooms.map(Json))
+    .fetch_all(&store.readers)
+    .await?;
+    user_directory::open_rooms(rows)
+}
+
+pub(super) async fn directory_users(
+    store: &SqliteStore,
+    rooms: &[OwnedRoomId],
+    term: &str,
+) -> Result<Vec<DirectoryUser>> {
+    // SQLite's `lower` folds ASCII letters only.
+    let rows: Vec<DirectoryUserRow> = sqlx::query_as(
+        "SELECT user_id, display_name, avatar_url FROM (
+             SELECT m.user_id, m.stream_ordering,
+                    CASE WHEN u.user_id IS NULL THEN m.display_name ELSE u.display_name END
+                        AS display_name,
+                    CASE WHEN u.user_id IS NULL THEN m.avatar_url ELSE u.avatar_url END
+                        AS avatar_url
+             FROM room_memberships m LEFT JOIN users u ON u.user_id = m.user_id
+             WHERE m.room_id IN (SELECT value FROM json_each(?1)) AND m.membership = 'join')
+         WHERE ?2 IS NULL
+            OR instr(lower(user_id), ?2) > 0
+            OR instr(lower(display_name), ?2) > 0
+         ORDER BY stream_ordering DESC, user_id",
+    )
+    .bind(Json(rooms))
+    .bind(user_directory::ascii_term(term))
+    .fetch_all(&store.readers)
+    .await?;
+    rows.into_iter().map(DirectoryUser::try_from).collect()
 }
 
 pub(super) async fn list_rooms(

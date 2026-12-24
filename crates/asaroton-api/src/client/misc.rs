@@ -574,55 +574,21 @@ pub async fn search_users(
     req: Ruma<search_users::v3::Request>,
 ) -> Result<search_users::v3::Response> {
     let sender = req.sender()?;
-    let term = req.body.search_term.to_lowercase();
     let limit = usize::try_from(u64::from(req.body.limit))
         .unwrap_or(10)
         .clamp(1, 100);
-    // Users who share a room with the searcher, plus everyone in public rooms.
-    let mut seen = std::collections::BTreeSet::new();
-    let mut results = Vec::new();
-    let mut rooms = services
-        .store
-        .rooms_for_user(&sender.user_id, "join")
+    let (users, limited) = services
+        .search_users(&sender.user_id, &req.body.search_term, limit)
         .await?;
-    for r in services.store.list_public_rooms(200, 0).await? {
-        if !rooms.contains(&r.room_id) {
-            rooms.push(r.room_id);
-        }
-    }
-    'outer: for room in rooms {
-        for m in services.store.members(&room, Some("join")).await? {
-            if m.user_id == sender.user_id || !seen.insert(m.user_id.clone()) {
-                continue;
-            }
-            // A local user is listed (and found) under the profile's name and picture, the
-            // ones meant for everyone: a member event can carry a name for one room only,
-            // which the directory must not show to the others in that room or anywhere else
-            // (Complement's TestRoomSpecificUsername*). Of a remote user only the member
-            // events are known.
-            let profile = if services.is_local(&m.user_id) {
-                services.store.get_user(&m.user_id).await?
-            } else {
-                None
-            };
-            let (display_name, avatar_url) = match profile {
-                Some(user) => (user.display_name, user.avatar_url),
-                None => (m.display_name, m.avatar_url),
-            };
-            let name = display_name.clone().unwrap_or_default().to_lowercase();
-            if m.user_id.as_str().to_lowercase().contains(&term) || name.contains(&term) {
-                let mut u = search_users::v3::User::new(m.user_id.clone());
-                u.display_name = display_name;
-                u.avatar_url = avatar_url.map(ruma::OwnedMxcUri::from);
-                results.push(u);
-                if results.len() > limit {
-                    break 'outer;
-                }
-            }
-        }
-    }
-    let limited = results.len() > limit;
-    results.truncate(limit);
+    let results = users
+        .into_iter()
+        .map(|user| {
+            let mut u = search_users::v3::User::new(user.user_id);
+            u.display_name = user.display_name;
+            u.avatar_url = user.avatar_url.map(ruma::OwnedMxcUri::from);
+            u
+        })
+        .collect();
     Ok(search_users::v3::Response::new(results, limited))
 }
 

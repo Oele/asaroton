@@ -14,6 +14,16 @@ use crate::{
     Receipt, RoomAlias, RoomInfo, StateStore, ThreadSubscriptionStore, mysql::MySqlStore,
 };
 include!("../../../tests/fixtures/room_directory.rs");
+include!("../../../tests/fixtures/user_directory.rs");
+
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_user_directory_test"]
+async fn the_user_directory_has_the_members_of_open_rooms() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    let db = MySqlStore::connect(&url, 2).await.unwrap();
+    check_user_directory(&db).await;
+    db.close().await;
+}
 
 struct Data {
     name: Pdu,

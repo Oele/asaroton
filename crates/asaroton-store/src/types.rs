@@ -184,6 +184,14 @@ pub struct PublicRoomText {
     pub alias: Option<String>,
 }
 
+/// A user as the user directory shows them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectoryUser {
+    pub user_id: OwnedUserId,
+    pub display_name: Option<String>,
+    pub avatar_url: Option<String>,
+}
+
 /// A third-party identifier (an email address) on an account.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UserThreepid {

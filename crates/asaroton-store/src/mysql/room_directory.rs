@@ -6,7 +6,11 @@ use ruma::OwnedRoomId;
 use sqlx::types::Json;
 
 use super::MySqlStore;
-use crate::{Error, PublicRoomText, Result, RoomInfo, room_rows::RoomRow};
+use crate::{
+    DirectoryUser, Error, PublicRoomText, Result, RoomInfo,
+    room_rows::RoomRow,
+    user_directory::{self, DirectoryUserRow},
+};
 
 #[cfg(test)]
 mod tests;
@@ -22,6 +26,13 @@ const FILTER: &str = "FROM rooms r CROSS JOIN (
     OR EXISTS (SELECT 1 FROM current_state_events c JOIN events e ON e.id=c.event_pk
         WHERE c.room_pk=r.id AND c.event_type='m.room.name'
           AND e.json COLLATE utf8mb4_0900_as_ci LIKE options.pattern ESCAPE '='))";
+
+/// `FROM` the rooms `r` in a bound JSON list. Each is looked up by its hash: a list compared
+/// with every room would be read once per room, seconds for a few thousand.
+const WANTED_ROOMS: &str =
+    "JSON_TABLE(?, '$[*]' COLUMNS(room_id LONGTEXT CHARACTER SET utf8mb4 PATH '$')) w
+     JOIN rooms r ON r.room_hash=UNHEX(SHA2(CAST(w.room_id AS BINARY),256))
+                 AND r.room_id=CAST(w.room_id AS BINARY)";
 
 /// Translate the PostgreSQL backslash escape to an explicit SQL LIKE escape;
 /// retain '%' and '_' wildcards, including the final '%' escaped by a trailing '\'.
@@ -148,6 +159,76 @@ impl MySqlStore {
         Ok((page, total))
     }
 
+    pub async fn open_rooms(&self, rooms: Option<&[OwnedRoomId]>) -> Result<Vec<OwnedRoomId>> {
+        if rooms.is_some_and(<[_]>::is_empty) {
+            return Ok(Vec::new());
+        }
+        let from = if rooms.is_some() {
+            WANTED_ROOMS
+        } else {
+            "rooms r"
+        };
+        let sql = format!(
+            "SELECT CONVERT(r.room_id USING utf8mb4), CONVERT(c.event_type USING utf8mb4), e.json
+             FROM {from}
+             JOIN current_state_events c ON c.room_pk=r.id AND c.state_key=''
+                AND c.event_type IN ('m.room.join_rules','m.room.history_visibility')
+             JOIN events e ON e.id=c.event_pk
+             WHERE EXISTS (SELECT 1 FROM room_memberships m
+                JOIN users u ON u.user_hash=m.user_hash AND u.user_id=m.user_id
+                WHERE m.room_pk=r.id AND CAST(m.membership AS BINARY)=_binary'join')"
+        );
+        let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql));
+        if let Some(rooms) = rooms {
+            query = query.bind(Json(rooms));
+        }
+        user_directory::open_rooms(query.fetch_all(&self.pool).await?)
+    }
+
+    pub async fn directory_users(
+        &self,
+        rooms: &[OwnedRoomId],
+        term: &str,
+    ) -> Result<Vec<DirectoryUser>> {
+        if rooms.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Compared as binary after folding: a collation would let more than ASCII case differ.
+        // The rows are sorted here, not by the database: they hold long texts.
+        let sql = format!(
+            "SELECT stream_ordering, CONVERT(user_id USING utf8mb4) AS user_id,
+                    display_name, avatar_url
+             FROM (SELECT m.user_id, m.stream_ordering,
+                          IF(u.id IS NULL, m.display_name, u.display_name) AS display_name,
+                          IF(u.id IS NULL, m.avatar_url, u.avatar_url) AS avatar_url
+                   FROM {WANTED_ROOMS}
+                   JOIN room_memberships m ON m.room_pk=r.id
+                    AND CAST(m.membership AS BINARY)=_binary'join'
+                   LEFT JOIN users u ON u.user_hash=m.user_hash AND u.user_id=m.user_id) members
+             CROSS JOIN (SELECT CAST(? AS BINARY) AS term) wanted
+             WHERE wanted.term IS NULL
+                OR LOCATE(wanted.term, CAST(LOWER(CONVERT(user_id USING utf8mb4)) AS BINARY)) > 0
+                OR LOCATE(wanted.term, CAST(LOWER(display_name) AS BINARY)) > 0"
+        );
+        let mut rows: Vec<(i64, String, Option<String>, Option<String>)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                .bind(Json(rooms))
+                .bind(user_directory::ascii_term(term))
+                .fetch_all(&self.pool)
+                .await?;
+        rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        rows.into_iter()
+            .map(|(_, user_id, display_name, avatar_url)| {
+                DirectoryUserRow {
+                    user_id,
+                    display_name,
+                    avatar_url,
+                }
+                .try_into()
+            })
+            .collect()
+    }
+
     pub async fn public_rooms_text(
         &self,
         rooms: Option<&[OwnedRoomId]>,
@@ -155,12 +236,8 @@ impl MySqlStore {
         if rooms.is_some_and(<[_]>::is_empty) {
             return Ok(Vec::new());
         }
-        // Look each wanted room up by its hash: a list compared with every public room would be
-        // read once per room, seconds for a few thousand.
         let from = if rooms.is_some() {
-            "JSON_TABLE(?, '$[*]' COLUMNS(room_id LONGTEXT CHARACTER SET utf8mb4 PATH '$')) w
-             JOIN rooms r ON r.room_hash=UNHEX(SHA2(CAST(w.room_id AS BINARY),256))
-                         AND r.room_id=CAST(w.room_id AS BINARY)"
+            WANTED_ROOMS
         } else {
             "rooms r"
         };

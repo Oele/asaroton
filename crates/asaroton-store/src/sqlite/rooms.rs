@@ -11,8 +11,8 @@ use sqlx::Row;
 use super::{SqliteStore, room_directory};
 use crate::room_rows::{MEMBERSHIP_COLUMNS, MembershipRow, ROOM_COLUMNS, RoomRow, decode_alias};
 use crate::{
-    Error, Membership, PublicRoomText, Receipt, Result, RoomAlias, RoomInfo, RoomStore,
-    StreamOrdering, now_ts, parse_ids,
+    DirectoryUser, Error, Membership, PublicRoomText, Receipt, Result, RoomAlias, RoomInfo,
+    RoomStore, StreamOrdering, now_ts, parse_ids,
 };
 
 #[async_trait]
@@ -483,6 +483,18 @@ impl RoomStore for SqliteStore {
         rooms: Option<&[OwnedRoomId]>,
     ) -> Result<Vec<PublicRoomText>> {
         room_directory::public_rooms_text(self, rooms).await
+    }
+
+    async fn open_rooms(&self, rooms: Option<&[OwnedRoomId]>) -> Result<Vec<OwnedRoomId>> {
+        room_directory::open_rooms(self, rooms).await
+    }
+
+    async fn directory_users(
+        &self,
+        rooms: &[OwnedRoomId],
+        term: &str,
+    ) -> Result<Vec<DirectoryUser>> {
+        room_directory::directory_users(self, rooms, term).await
     }
 
     async fn list_rooms(
