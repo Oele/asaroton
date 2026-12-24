@@ -234,6 +234,8 @@ profile fields, including `m.tz`. It also copies sessions, keys and local upload
 can finish a pending upload at its original MXC URI within Asaroton's 24-hour
 window, measured from the time the client reserved the ID on Synapse. The
 comparison script checks each active user's counts of pending and completed uploads.
+The rooms that an application service lists in a directory of its own come along when
+`asaroton.toml` names its registration; the importer reports the services it does not know.
 Synapse's account lock and suspension flags need to be reapplied separately.
 
 ## Federation

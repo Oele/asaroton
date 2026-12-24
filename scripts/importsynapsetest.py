@@ -5,7 +5,8 @@ A real Synapse with its own PostgreSQL server runs in two containers. Two accoun
 while; then it stops and its database is imported three times: straight into PostgreSQL, and into
 SQLite and MySQL by way of a staging database. Checked for each: `compare-synapse.py` finds no
 differences, and the clients go on with the sessions they had on Synapse: rooms, messages, thread,
-redaction, search, alias, filter, account data, upload, keys, password and signing key.
+redaction, search, alias, filter, account data, upload, keys, password and signing key. The room
+directory of an application service comes along when the configuration has its registration.
 
 Needs a binary with both backends and Docker. SYNAPSE_IMAGE names another Synapse.
 """
@@ -47,12 +48,19 @@ enable_registration: true
 enable_registration_without_verification: true
 report_stats: false
 trusted_key_servers: []
+app_service_config_files: [/data/bridge.yaml, /data/forgotten.yaml]
 rc_message: {per_second: 1000, burst_count: 1000}
 rc_registration: {per_second: 1000, burst_count: 1000}
 rc_login:
   address: {per_second: 1000, burst_count: 1000}
   account: {per_second: 1000, burst_count: 1000}
 """
+
+
+def registration(service):
+    """Of an application service that has nothing but a name and a user."""
+    return json.dumps({"id": service, "url": None, "as_token": f"as_{service}", "hs_token": f"hs_{service}",
+                       "sender_localpart": f"{service}-bot", "namespaces": {}})
 
 
 def docker(*args):
@@ -131,6 +139,8 @@ def live(server):
     request(server, "POST", "/keys/upload", a, {"one_time_keys": keys})
     upload = json.loads(raw(server, "POST", "/_matrix/media/v3/upload?filename=box.bin", a, b"\x00box\xff"))
     request(server, "POST", f"/rooms/{q(room)}/receipt/m.read/{q(first)}", b, {})
+    for service, network in (("bridge", "irc"), ("bridge", "xmpp"), ("forgotten", "irc")):
+        request(server, "PUT", f"/directory/list/appservice/{network}/{q(room)}", f"as_{service}", {"visibility": "public"})
     device = request(server, "GET", "/account/whoami", b)["device_id"]
     request(server, "PUT", f"/sendToDevice/m.test/{uuid.uuid4().hex}", a, {"messages": {bob: {device: {"box": 1}}}})
     return dict(alice=alice, a=a, b=b, room=room, first=first, reply=reply, gone=gone, filter=chosen,
@@ -157,6 +167,10 @@ def verify(hs, left, key, where):
     status, thread = hs.req("GET", f"/_matrix/client/v1/rooms/{q(room)}/relations/{q(left['first'])}/m.thread", None, a)
     say(status == 200 and [e["event_id"] for e in thread["chunk"]] == [left["reply"]], "the thread")
     say(request(hs, "GET", f"/directory/room/{q('#moving:' + NAME)}", a)["room_id"] == room, "the alias")
+    listed = lambda network: [r["room_id"] for r in request(
+        hs, "POST", "/publicRooms", a, {"third_party_instance_id": network})["chunk"]]
+    got = [listed(network) for network in ("bridge|irc", "bridge|xmpp", "bridge|other")]
+    say(got == [[room], [room], []], f"the room directories of the application service ({got})")
     say(request(hs, "GET", f"/user/{me}/filter/{left['filter']}", a)["room"]["timeline"] == {"limit": 7}, "the filter")
     say(request(hs, "GET", f"/user/{me}/account_data/org.example.box", a) == {"label": "kitchen \U0001f95e"}, "account data")
     say("m.favourite" in request(hs, "GET", f"/user/{me}/rooms/{q(room)}/tags", a)["tags"], "the tag")
@@ -177,7 +191,9 @@ def bring_over(source, data, kind, work, storages, left, key):
     target = Storage(kind, work, f"asaroton_fedlab_{os.getpid()}_{kind}")
     storages.append(target)
     config = Path(work) / "import.toml"
-    config.write_text(f'server_name = "{NAME}"\ndatabase_url = {json.dumps(target.url)}\ndata_dir = "{work}/data"\n')
+    services = f'\n[appservices]\nregistration_files = ["{data}/bridge.yaml"]\n'
+    config.write_text(
+        f'server_name = "{NAME}"\ndatabase_url = {json.dumps(target.url)}\ndata_dir = "{work}/data"\n{services}')
     command = [fedlab.BINARY, "--config", str(config), "import-synapse", "--from", source.database,
                "--signing-key", str(data / "signing.key"), "--media-src", str(data / "media_store")]
     compared = target
@@ -191,13 +207,15 @@ def bring_over(source, data, kind, work, storages, left, key):
     if done.returncode:
         print(done.stdout[-3000:])
         return
+    check("no registration with that ID" in done.stdout and '"forgotten"' in done.stdout,
+          f"{kind}: the import names the application service that is not configured")
     script = Path(__file__).with_name("compare-synapse.py")
     done = subprocess.run([sys.executable, str(script), source.database, compared.url], stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, text=True, timeout=60)
     check(done.returncode == 0 and "OK" in done.stdout, f"{kind}: compare-synapse.py finds no differences")
     if done.returncode:
         print(done.stdout[-3000:])
-    hs = fedlab.Homeserver(work, [fedlab.Peer("unused")], server_name=NAME)
+    hs = fedlab.Homeserver(work, [fedlab.Peer("unused")], server_name=NAME, extra_config=services)
     hs.storage_url = target.url
     try:
         hs.start()
@@ -213,6 +231,8 @@ def main():
     data = root / "synapse"
     data.mkdir()
     (data / "homeserver.yaml").write_text(CONFIG)
+    for service in ("bridge", "forgotten"):
+        (data / f"{service}.yaml").write_text(registration(service))
     seed = SigningKey.generate()
     key = ("ed25519:a_lab", fedlab.b64(seed.verify_key.encode()))
     (data / "signing.key").write_text(f"ed25519 a_lab {fedlab.b64(seed.encode())}\n")

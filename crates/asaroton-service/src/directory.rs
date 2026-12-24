@@ -30,7 +30,7 @@ use crate::{Error, Result, Services, appservice::Appservice};
 
 /// Account data in a room: `{"networks": [...]}`, the directories of the application service
 /// that the room is in.
-const APPSERVICE_DIRECTORIES: &str = "org.asaroton.appservice_directories";
+pub const APPSERVICE_DIRECTORIES: &str = "org.asaroton.appservice_directories";
 
 /// Which rooms a listing of the directory is limited to.
 #[derive(Debug, Default)]

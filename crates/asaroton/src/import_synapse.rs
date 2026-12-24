@@ -3,6 +3,8 @@
 //! What is taken along: every user row (deactivated accounts as
 //! names only), the rooms a non-deactivated local account is or was a member of, every event of
 //! those rooms, and the sessions, keys, account data, pushers and media of the active accounts.
+//! The room directories of application services come along for the services that the
+//! configuration has a registration of.
 //! Stream orderings and state group ids are kept, so the imported history keeps its order and
 //! the sequences continue past the Synapse maxima.
 
@@ -16,12 +18,13 @@
 )]
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
 };
 
 use anyhow::Context;
 use asaroton_core::Pdu;
+use asaroton_service::{appservice::Registration, directory::APPSERVICE_DIRECTORIES};
 use futures::StreamExt;
 use ruma::{OwnedEventId, OwnedRoomId, RoomVersionId};
 use serde_json::{Value, json};
@@ -141,6 +144,8 @@ async fn import(config: &Config, args: &ImportArgs) -> anyhow::Result<()> {
         println!("import finished");
         return Ok(());
     }
+    // First of all, so that a registration that cannot be read does not end a long import.
+    let appservices = crate::server::load_appservices(config)?;
     imp.select().await?;
     imp.users().await?;
     imp.sessions().await?;
@@ -149,6 +154,7 @@ async fn import(config: &Config, args: &ImportArgs) -> anyhow::Result<()> {
     imp.push_rules().await?;
     imp.pushers().await?;
     imp.rooms().await?;
+    imp.appservice_directories(&appservices).await?;
     imp.events().await?;
     imp.state().await?;
     imp.memberships_and_extremities().await?;
@@ -665,6 +671,49 @@ impl Importer {
                 .execute(&self.dst).await?.rows_affected() as usize;
         }
         println!("rooms: {n}, aliases: {na}");
+        Ok(())
+    }
+
+    /// The rooms that application services list in directories of their own. They are account
+    /// data of the service's user, whom Synapse's database does not name: it is in the
+    /// registration.
+    async fn appservice_directories(&self, appservices: &[Registration]) -> anyhow::Result<()> {
+        let rows = sqlx::query(
+            "SELECT appservice_id, network_id, room_id FROM appservice_room_list WHERE room_id = ANY($1)",
+        )
+        .bind(&self.rooms)
+        .fetch_all(&self.src)
+        .await?;
+        let mut listed: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
+        for r in &rows {
+            listed
+                .entry((r.get("appservice_id"), r.get("room_id")))
+                .or_default()
+                .insert(r.get("network_id"));
+        }
+        let mut n = 0usize;
+        let mut unknown: BTreeSet<String> = BTreeSet::new();
+        for ((id, room), networks) in listed {
+            let Some(service) = appservices.iter().find(|a| a.id == id) else {
+                unknown.insert(id);
+                continue;
+            };
+            let user = format!("@{}:{}", service.sender_localpart, self.server_name);
+            n += self
+                .put_account_data(
+                    &user,
+                    &room,
+                    APPSERVICE_DIRECTORIES,
+                    json!({ "networks": networks }),
+                )
+                .await?;
+        }
+        println!("rooms in the directories of application services: {n}");
+        for id in unknown {
+            println!(
+                "WARNING: application service {id:?} lists rooms of its own, but the configuration has no registration with that ID: they are left out"
+            );
+        }
         Ok(())
     }
 

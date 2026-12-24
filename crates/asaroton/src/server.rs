@@ -1075,7 +1075,7 @@ async fn listen(
 }
 
 /// Read every appservice registration named in the config.
-fn load_appservices(
+pub(crate) fn load_appservices(
     config: &Config,
 ) -> anyhow::Result<Vec<asaroton_service::appservice::Registration>> {
     let mut files: Vec<std::path::PathBuf> = config.appservices.registration_files.clone();
