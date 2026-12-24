@@ -497,13 +497,13 @@ impl Services {
         self.persist_built_event_locked(ctx, signed).await
     }
 
-    /// Kick, ban or unban (`membership` is `leave` or `ban`; unban is `leave` from `ban`).
+    /// Change someone else's membership: kick, ban or unban them.
     pub async fn set_membership_of_other(
         &self,
         room_id: &RoomId,
         sender: &UserId,
         target: &UserId,
-        membership: &str,
+        change: OtherMembership,
         reason: Option<&str>,
     ) -> Result<StoredEvent> {
         let _guard = self.lock_room(room_id).await;
@@ -512,23 +512,18 @@ impl Services {
             return Err(Error::forbidden("You are not in the room."));
         }
         let current = ctx.membership(target);
-        if membership == "leave" && current == Some(MembershipState::Ban) {
-            // unban
-            if !power::can(&ctx.state, sender, "ban", &ctx.rules) {
-                return Err(Error::forbidden(
-                    "You do not have permission to unban users.",
-                ));
-            }
-        } else if membership == "leave"
-            && !matches!(
-                current,
-                Some(MembershipState::Join | MembershipState::Invite | MembershipState::Knock)
-            )
+        change
+            .applies_to(current.as_ref())
+            .map_err(Error::forbidden)?;
+        if change != OtherMembership::Ban
+            && current == Some(MembershipState::Ban)
+            && !power::can(&ctx.state, sender, "ban", &ctx.rules)
         {
             return Err(Error::forbidden(
-                "The selected account has no membership in this room.",
+                "You do not have permission to unban users.",
             ));
         }
+        let membership = change.membership();
         let mut content = json!({ "membership": membership });
         if let Some(r) = reason {
             content["reason"] = json!(r);
@@ -598,6 +593,51 @@ impl Services {
             .get_membership(room_id, user)
             .await?
             .is_some_and(|m| m.membership == MembershipState::Join))
+    }
+}
+
+/// A change to someone else's membership. Kicking and unbanning both send a `leave`, and are
+/// told apart by the membership they start from: a kick must not lift a ban, and an unban must
+/// not remove a member (tracker #451).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OtherMembership {
+    /// `POST /kick`: a member, or someone with an open invite or knock.
+    Kick,
+    /// `POST /ban`: anyone.
+    Ban,
+    /// `POST /unban`: someone who is banned.
+    Unban,
+    /// A `leave` written as a state event, which says neither: whoever has a membership to end.
+    Leave,
+}
+
+impl OtherMembership {
+    fn membership(self) -> &'static str {
+        match self {
+            Self::Ban => "ban",
+            Self::Kick | Self::Unban | Self::Leave => "leave",
+        }
+    }
+
+    /// Whether the change makes sense for someone whose membership is `current`; the message
+    /// for the one who asked when it does not.
+    fn applies_to(
+        self,
+        current: Option<&MembershipState>,
+    ) -> std::result::Result<(), &'static str> {
+        let banned = current == Some(&MembershipState::Ban);
+        let present = matches!(
+            current,
+            Some(MembershipState::Join | MembershipState::Invite | MembershipState::Knock)
+        );
+        match self {
+            Self::Kick if banned => Err("That user is banned. Unban them to lift the ban."),
+            Self::Unban if !banned => Err("That user is not banned."),
+            Self::Kick | Self::Leave if !present && !banned => {
+                Err("The selected account has no membership in this room.")
+            }
+            _ => Ok(()),
+        }
     }
 }
 

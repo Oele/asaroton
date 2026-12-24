@@ -4,7 +4,7 @@ use asaroton_service::report_alerts::Reported;
 use asaroton_service::{
     federation_hooks::{RemoteJoin, RemotePublicRooms},
     glob_match,
-    rooms::{create::CreateRoomRequest, timeline::StreamToken},
+    rooms::{create::CreateRoomRequest, membership::OtherMembership, timeline::StreamToken},
 };
 use asaroton_store::{Direction, StoredEvent};
 use ruma::{
@@ -410,7 +410,7 @@ pub async fn kick(
             &req.body.room_id,
             &sender.user_id,
             &req.body.user_id,
-            "leave",
+            OtherMembership::Kick,
             req.body.reason.as_deref(),
         )
         .await?;
@@ -427,7 +427,7 @@ pub async fn ban(
             &req.body.room_id,
             &sender.user_id,
             &req.body.user_id,
-            "ban",
+            OtherMembership::Ban,
             req.body.reason.as_deref(),
         )
         .await?;
@@ -444,7 +444,7 @@ pub async fn unban(
             &req.body.room_id,
             &sender.user_id,
             &req.body.user_id,
-            "leave",
+            OtherMembership::Unban,
             req.body.reason.as_deref(),
         )
         .await?;

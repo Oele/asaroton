@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use crate::{
     Error, Result, Services,
-    rooms::{pipeline::LocalEvent, power},
+    rooms::{membership::OtherMembership, pipeline::LocalEvent, power},
 };
 
 /// A pagination token: stream position, rendered as `s<N>`.
@@ -186,7 +186,12 @@ impl Services {
                         .await?
                 }
                 ("leave" | "ban", false) => {
-                    self.set_membership_of_other(room_id, sender, &target, membership, reason)
+                    let change = if membership == "ban" {
+                        OtherMembership::Ban
+                    } else {
+                        OtherMembership::Leave
+                    };
+                    self.set_membership_of_other(room_id, sender, &target, change, reason)
                         .await?
                 }
                 _ => return Err(Error::forbidden("Unsupported membership change.")),

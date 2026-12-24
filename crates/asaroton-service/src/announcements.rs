@@ -7,7 +7,10 @@ use ruma::{OwnedMxcUri, OwnedUserId, RoomId, UserId, events::room::member::Membe
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Error, Result, Services, rooms::create::CreateRoomRequest};
+use crate::{
+    Error, Result, Services,
+    rooms::{create::CreateRoomRequest, membership::OtherMembership},
+};
 
 const MANAGEMENT_ACCOUNT: &str = "io.asaroton.internal.announcements";
 
@@ -147,8 +150,14 @@ impl Services {
                         MembershipState::Invite | MembershipState::Join | MembershipState::Knock
                     )
                 {
-                    self.set_membership_of_other(&room, &manager, &m.user_id, "leave", None)
-                        .await?;
+                    self.set_membership_of_other(
+                        &room,
+                        &manager,
+                        &m.user_id,
+                        OtherMembership::Kick,
+                        None,
+                    )
+                    .await?;
                 }
             }
             for (event_type, content) in [

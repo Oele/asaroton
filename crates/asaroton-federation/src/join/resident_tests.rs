@@ -10,7 +10,7 @@ use asaroton_service::{
     account::Registration,
     announcements::AnnouncementConfig,
     config::{LegacyMedia, RateLimits, SearchSettings},
-    rooms::{LocalEvent, create::CreateRoomRequest},
+    rooms::{LocalEvent, create::CreateRoomRequest, membership::OtherMembership},
 };
 use asaroton_store::{OutboxKind, PostgresStore, RemoteVerifyKey, now_ts};
 use ruma::{
@@ -238,7 +238,7 @@ async fn a_membership_that_fails_the_current_state_is_refused_and_not_passed_on(
     invite(&services, &room_id, &alice, bob).await;
     let template = join_template(&fed, &room_id, bob).await;
     services
-        .set_membership_of_other(&room_id, &alice, bob, "leave", None)
+        .set_membership_of_other(&room_id, &alice, bob, OtherMembership::Kick, None)
         .await
         .unwrap();
     let (stale_id, stale) = remote.sign(&template, "join");
@@ -275,7 +275,7 @@ async fn a_membership_that_fails_the_current_state_is_refused_and_not_passed_on(
     // passes against her join, but a banned user cannot leave.
     let (_, template) = fed.make_leave(&other.name, &room_id, carol).await.unwrap();
     services
-        .set_membership_of_other(&room_id, &alice, carol, "ban", None)
+        .set_membership_of_other(&room_id, &alice, carol, OtherMembership::Ban, None)
         .await
         .unwrap();
     let (stale_id, stale) = other.sign(&template, "leave");
