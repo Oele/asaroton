@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""What an application service gets of a third-party lookup.
+"""What an application service is asked for, and what its namespaces give it.
 
 Two of them listen next to the server. "bridge" has exclusive user and alias namespaces and one
 of aliases that it shares; "logger" follows every alias without having any to itself. Checked:
 
 - A third-party lookup passes on the fields of the client's query and nothing that was meant for
   this server: not the access token, nor whom an application service acts as (tracker #474).
+- An alias in an exclusive namespace is made and deleted by the service that has it, and by
+  nobody else: 400 M_EXCLUSIVE for a user and for another service, with `PUT /directory/room` and
+  with `room_alias_name`. The service need not be in the room. It makes no aliases outside its
+  namespaces (tracker #475).
 
 Needs what scripts/fedlab.py needs. Takes a few seconds.
 
@@ -112,9 +116,57 @@ def lookups(hs, token):
             check(st == 200 and got == [want], f"{kind}, {what}: only the fields go to the service ({st}, {names})")
 
 
+def alias_namespaces(hs, token):
+    print("-- alias namespaces")
+    st, r = hs.req("POST", f"{API}/createRoom", {"preset": "public_chat"}, token)
+    assert st == 200, r
+    room = r["room_id"]
+
+    def put(name, who):
+        st, r = hs.req("PUT", f"{API}/directory/room/{quote(alias(name))}", {"room_id": room}, who)
+        return st, r.get("errcode")
+
+    def delete(name, who):
+        st, r = hs.req("DELETE", f"{API}/directory/room/{quote(alias(name))}", None, who)
+        return st, r.get("errcode")
+
+    exclusive = (400, "M_EXCLUSIVE")
+    done = (200, None)
+    for who, by in [(token, "a member of the room"), (LOGGER, "another service")]:
+        got = put("bridged_a", who)
+        check(got == exclusive, f"{by} does not make an alias in an exclusive namespace {got}")
+        st, r = hs.req("POST", f"{API}/createRoom", {"room_alias_name": "bridged_b"}, who)
+        check((st, r.get("errcode")) == exclusive, f"nor a room with one ({st}, {r.get('errcode')})")
+        delete("bridged_a", BRIDGE), delete("bridged_b", BRIDGE)
+    got = put("bridged_a", BRIDGE)
+    check(got == done, f"the service that has it does, and is not in the room {got}")
+    st, r = hs.req("GET", f"{API}/directory/room/{quote(alias('bridged_a'))}")
+    check(st == 200 and r.get("room_id") == room, f"it leads to the room ({st})")
+    for who, by in [(token, "the owner of the room"), (LOGGER, "another service")]:
+        got = delete("bridged_a", who)
+        check(got == exclusive, f"{by} does not delete it {got}")
+        put("bridged_a", BRIDGE)
+    got = delete("bridged_a", BRIDGE)
+    check(got == done, f"the service does {got}")
+    st, r = hs.req("POST", f"{API}/createRoom?user_id={quote(user('bridged_maker'))}", {"room_alias_name": "bridged_c"}, BRIDGE)
+    check(st == 200, f"the service makes a room with such an alias, as one of its users ({st}, {r.get('errcode')})")
+    got = put("elsewhere", BRIDGE)
+    check(got == exclusive, f"it makes none outside its namespaces {got}")
+    st, r = hs.req("PUT", f"{API}/directory/room/{quote(alias('bridged_d'))}", {"room_id": f"!nowhere:{SERVER_NAME}"}, BRIDGE)
+    check(st == 404, f"nor for a room that is not here ({st}, {r.get('errcode')})")
+
+    got = put("shared_a", token)
+    check(got == done, f"in a namespace that is not exclusive a user makes one too {got}")
+    got = delete("shared_a", BRIDGE)
+    check(got == done, f"and the service can delete it {got}")
+    got = [put("ordinary", token), delete("ordinary", token)]
+    check(got == [done, done], f"any other alias is as before {got}")
+
+
 def run(hs, peers):
     alice, token = hs.register("alice")
     lookups(hs, token)
+    alias_namespaces(hs, token)
 
 
 if __name__ == "__main__":

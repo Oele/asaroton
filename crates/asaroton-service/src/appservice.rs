@@ -160,9 +160,37 @@ impl AppserviceRegistry {
         self.list.iter().find(|a| a.owns_user(user)).cloned()
     }
 
-    pub fn exclusive_owner_of_alias(&self, alias: &str) -> Option<Arc<Appservice>> {
-        self.list.iter().find(|a| a.owns_alias(alias)).cloned()
+    /// Whether `alias` is in an exclusive namespace of another application service than
+    /// `appservice` (`None`: an ordinary user). Then only that one makes and deletes it.
+    pub fn alias_is_reserved(&self, alias: &str, appservice: Option<&Appservice>) -> bool {
+        !appservice.is_some_and(|a| a.owns_alias(alias))
+            && self.list.iter().any(|a| a.owns_alias(alias))
     }
+
+    /// Check that `appservice`, or an ordinary user when it is `None`, may make `alias`: not
+    /// one that is reserved, and a service only one that is in its own namespaces.
+    pub fn check_new_alias(&self, alias: &str, appservice: Option<&Appservice>) -> Result<()> {
+        if self.alias_is_reserved(alias, appservice) {
+            return Err(reserved_alias());
+        }
+        if appservice.is_some_and(|a| !a.matches_alias(alias)) {
+            return Err(Error::matrix(
+                ruma::api::error::ErrorKind::Exclusive,
+                http::StatusCode::BAD_REQUEST,
+                "Room alias is not in the appservice's namespace.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The answer to who may not touch an alias ([`AppserviceRegistry::alias_is_reserved`]).
+pub fn reserved_alias() -> Error {
+    Error::matrix(
+        ruma::api::error::ErrorKind::Exclusive,
+        http::StatusCode::BAD_REQUEST,
+        "An application service controls this room alias.",
+    )
 }
 
 impl Services {
@@ -282,5 +310,52 @@ mod tests {
         assert!(reserved(ruma::user_id!("@bridged_alice:example.org")));
         assert!(!reserved(ruma::user_id!("@shared:example.org")));
         assert!(!reserved(ruma::user_id!("@bridge:example.com")));
+    }
+
+    #[test]
+    fn an_exclusive_alias_is_made_by_its_owner_only() {
+        let registration = |id: &str, aliases: serde_json::Value| -> Registration {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "as_token": id, "hs_token": id, "sender_localpart": id,
+                "namespaces": {"aliases": aliases}
+            }))
+            .unwrap()
+        };
+        let registry = AppserviceRegistry::new(
+            &[
+                registration(
+                    "bridge",
+                    serde_json::json!([
+                        {"exclusive": true, "regex": "#bridged_.*"},
+                        {"exclusive": false, "regex": "#shared_.*"}
+                    ]),
+                ),
+                registration(
+                    "logger",
+                    serde_json::json!([{"exclusive": false, "regex": "#.*"}]),
+                ),
+                registration("bot", serde_json::json!([])),
+            ],
+            ruma::server_name!("example.org"),
+        )
+        .unwrap();
+        let may_make = |alias, who: Option<&str>| {
+            let appservice = who.map(|id| registry.by_id(id).unwrap());
+            registry
+                .check_new_alias(alias, appservice.as_deref())
+                .is_ok()
+        };
+        for (alias, makers) in [
+            ("#bridged_a:example.org", [false, true, false, false]),
+            ("#shared_a:example.org", [true, true, true, false]),
+            ("#other:example.org", [true, false, true, false]),
+        ] {
+            for (who, may) in [None, Some("bridge"), Some("logger"), Some("bot")]
+                .into_iter()
+                .zip(makers)
+            {
+                assert_eq!(may_make(alias, who), may, "{alias} {who:?}");
+            }
+        }
     }
 }

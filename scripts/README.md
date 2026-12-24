@@ -258,7 +258,7 @@ rebind its TCP port. Programs outside the lab can still claim the TCP port indep
 | `scripts/reinvitetest.py` | A new invite after one declined and forgotten at once reaches sliding sync, unstable and v4. |
 | `scripts/quarantinetest.py` | Quarantined media is served nowhere, cached thumbnails included. |
 | `scripts/forgettest.py` | `/forget` is refused while an invite or knock is pending and works once rejected or withdrawn. |
-| `scripts/appservicetest.py` | What an application service gets of a third-party lookup: the fields, not the client's access token. |
+| `scripts/appservicetest.py` | What an application service gets of a third-party lookup, and what its namespaces give it: aliases that nobody else makes or deletes. |
 | `scripts/appservicedevicetest.py` | An application service registers a user, creates devices for it (201), acts as one, and deletes them without UIA (v1.17, MSC4190/MSC4326); a normal user still needs UIA. |
 
 ### OAuth SDK lab

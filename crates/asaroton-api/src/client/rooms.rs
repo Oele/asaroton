@@ -1,5 +1,8 @@
 //! Room creation, membership, state and timeline endpoints.
 
+use std::sync::Arc;
+
+use asaroton_service::appservice::Appservice;
 use asaroton_service::report_alerts::Reported;
 use asaroton_service::{
     federation_hooks::{RemoteJoin, RemotePublicRooms},
@@ -56,6 +59,14 @@ fn parse_room_version(v: Option<&ruma::RoomVersionId>) -> Result<Option<ruma::Ro
     }
 }
 
+/// The application service that makes a request, for itself or for one of its users.
+pub(super) fn acting_appservice(
+    services: &AppState,
+    sender: &asaroton_auth::Sender,
+) -> Option<Arc<Appservice>> {
+    services.appservices.by_id(sender.appservice_id.as_deref()?)
+}
+
 pub async fn create(
     services: AppState,
     req: Ruma<create_room::v3::Request>,
@@ -69,6 +80,12 @@ pub async fn create(
         .map(json_from_raw)
         .transpose()?;
     let initial_state = asaroton_service::rooms::create::initial_state_from_raw(&b.initial_state)?;
+    if let Some(name) = &b.room_alias_name {
+        services.appservices.check_new_alias(
+            &format!("#{name}:{}", services.server_name()),
+            acting_appservice(&services, sender).as_deref(),
+        )?;
+    }
     let request = CreateRoomRequest {
         creator: sender.user_id.clone(),
         room_version: parse_room_version(b.room_version.as_ref())?,
@@ -933,9 +950,19 @@ pub async fn create_alias(
     if req.body.room_alias.server_name() != services.server_name() {
         return Err(Error::forbidden("Cannot create aliases on other servers."));
     }
+    let appservice = acting_appservice(&services, sender);
     services
-        .require_joined(&req.body.room_id, &sender.user_id)
-        .await?;
+        .appservices
+        .check_new_alias(req.body.room_alias.as_str(), appservice.as_deref())?;
+    if appservice.is_none() {
+        services
+            .require_joined(&req.body.room_id, &sender.user_id)
+            .await?;
+    } else if !services.store.room_exists(&req.body.room_id).await? {
+        // The aliases of its namespaces are an application service's own: it need not be in
+        // the room.
+        return Err(Error::not_found("This room is unavailable."));
+    }
     services
         .store
         .create_alias(asaroton_store::RoomAlias {
@@ -992,8 +1019,19 @@ pub async fn delete_alias(
         .get_alias(&req.body.room_alias)
         .await?
         .ok_or_else(|| Error::not_found("Room alias not found."))?;
-    let is_creator = a.creator.as_ref() == Some(&sender.user_id);
-    if !is_creator {
+    let appservice = acting_appservice(&services, sender);
+    let alias = req.body.room_alias.as_str();
+    // A server administrator can still take a reserved alias away.
+    if services
+        .appservices
+        .alias_is_reserved(alias, appservice.as_deref())
+        && !sender.can_use_account_admin_role(&services.store).await?
+    {
+        return Err(asaroton_service::appservice::reserved_alias().into());
+    }
+    let is_its_own = a.creator.as_ref() == Some(&sender.user_id)
+        || appservice.is_some_and(|a| a.matches_alias(alias));
+    if !is_its_own {
         let ctx = services.room_context(&a.room_id).await?;
         let can = asaroton_service::rooms::power::user_power_level(
             &ctx.state,
