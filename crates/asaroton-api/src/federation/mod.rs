@@ -233,7 +233,8 @@ async fn rules_for(app: &AppState, room_id: &ruma::RoomId) -> Result<RoomVersion
     Ok(asaroton_core::room_version::rules(&room.room_version)?)
 }
 
-/// Deny unless `origin` currently has a member in the room.
+/// Deny unless `origin` currently has a member in the room. The room's server ACL has been
+/// applied by then ([`Ruma`], for every request with a room in its path).
 async fn require_in_room(
     app: &AppState,
     origin: &ruma::ServerName,
@@ -543,6 +544,8 @@ pub async fn event(
         .await?
         .ok_or_else(|| Error::not_found("This server has no record of that event."))?;
     let room_id = ev.pdu.room_id().to_owned();
+    // The path names no room, so the request itself was not checked against the server ACL.
+    crate::extract::require_server_allowed(&app, &room_id, &origin).await?;
     require_in_room(&app, &origin, &room_id).await?;
     let rules = rules_for(&app, &room_id).await?;
     // The same history-visibility rule as backfill and get_missing_events: an event the

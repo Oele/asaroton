@@ -10,7 +10,7 @@ use axum::{
 };
 use http::{StatusCode, header};
 use ruma::{
-    OwnedServerName,
+    OwnedRoomId, OwnedServerName, RoomId, ServerName,
     api::{
         IncomingRequest, IncomingRequestExt, OutgoingResponse, OutgoingResponseExt,
         auth_scheme::{AccessToken, AccessTokenOptional, AppserviceToken, AppserviceTokenOptional},
@@ -360,9 +360,15 @@ where
 
         // --- path args ------------------------------------------------------------------
         let (mut parts, body) = req.into_parts();
+        let mut federated_room: Option<OwnedRoomId> = None;
         let path_args: Vec<String> =
             match RawPathParams::from_request_parts(&mut parts, services).await {
-                Ok(params) => params.iter().map(|(_, v)| v.to_owned()).collect(),
+                Ok(params) => {
+                    if auth == Auth::Server {
+                        federated_room = room_param(params.iter());
+                    }
+                    params.iter().map(|(_, v)| v.to_owned()).collect()
+                }
                 Err(_) => Vec::new(),
             };
         let mut path_args: Vec<&str> = path_args.iter().map(String::as_str).collect();
@@ -445,6 +451,13 @@ where
             if let Some(who) = &who {
                 who.server(&origin);
             }
+            // The room's server ACL, for every federation endpoint with a room in its path at
+            // once: the spec lists all of these as ones that MUST be protected (tracker #450).
+            // The rest check it where they learn the room: /send per PDU and EDU, /event by
+            // the event's room.
+            if let Some(room_id) = &federated_room {
+                require_server_allowed(services, room_id, &origin).await?;
+            }
             Some(origin)
         } else {
             None
@@ -467,6 +480,34 @@ where
             raw_len,
             query,
         })
+    }
+}
+
+/// The path parameter that names the room.
+const ROOM_PARAM: &str = "room_id";
+
+/// The room a request's path names, if it is a valid room ID (one that is not is refused with
+/// the rest of the request).
+fn room_param<'a>(mut params: impl Iterator<Item = (&'a str, &'a str)>) -> Option<OwnedRoomId> {
+    params
+        .find(|(name, _)| *name == ROOM_PARAM)
+        .and_then(|(_, value)| OwnedRoomId::try_from(value).ok())
+}
+
+/// Refuse a server that the room's `m.room.server_acl` denies: 403 `M_FORBIDDEN`. A room this
+/// server does not know has no ACL here.
+pub(crate) async fn require_server_allowed(
+    services: &AppState,
+    room_id: &RoomId,
+    server: &ServerName,
+) -> Result<(), Error> {
+    if services.server_acl_allows(room_id, server).await? {
+        Ok(())
+    } else {
+        tracing::debug!(%room_id, %server, "refused by the room's server ACL");
+        Err(Error::forbidden(
+            "The room's access control list does not allow your server.",
+        ))
     }
 }
 
@@ -619,6 +660,53 @@ pub(crate) fn add_cors(headers: &mut http::HeaderMap) {
 
 #[cfg(test)]
 mod tests {
+    /// The endpoints the spec lists as ones the server ACL MUST protect are protected by the
+    /// room in their path, so each path has to name it as `room_id`.
+    #[test]
+    fn the_server_acl_sees_the_room_of_every_protected_endpoint() {
+        use ruma::api::{Metadata, federation as f, path_builder::PathBuilder};
+        fn paths<T: Metadata>() -> Vec<&'static str>
+        where
+            T::PathBuilder: PathBuilder,
+        {
+            T::PATH_BUILDER.all_paths().collect()
+        }
+        let protected = [
+            paths::<f::membership::prepare_join_event::v1::Request>(),
+            paths::<f::membership::create_join_event::v2::Request>(),
+            paths::<f::membership::prepare_leave_event::v1::Request>(),
+            paths::<f::membership::create_leave_event::v2::Request>(),
+            paths::<f::membership::prepare_knock_event::v1::Request>(),
+            paths::<f::membership::create_knock_event::v1::Request>(),
+            paths::<f::membership::create_invite::v2::Request>(),
+            paths::<f::event::get_room_state::v1::Request>(),
+            paths::<f::event::get_room_state_ids::v1::Request>(),
+            paths::<f::backfill::get_backfill::v1::Request>(),
+            paths::<f::authorization::get_event_authorization::v1::Request>(),
+            paths::<f::event::get_missing_events::v1::Request>(),
+            paths::<f::event::get_event_by_timestamp::v1::Request>(),
+        ];
+        for path in protected.iter().flatten() {
+            assert!(
+                path.contains(&format!("{{{}}}", super::ROOM_PARAM)),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_room_is_read_from_the_path() {
+        let room = |params: &[(&'static str, &'static str)]| {
+            super::room_param(params.iter().copied()).map(|r| r.to_string())
+        };
+        assert_eq!(
+            room(&[("room_id", "!a:example.org"), ("event_id", "$b")]).as_deref(),
+            Some("!a:example.org")
+        );
+        assert_eq!(room(&[("room_id", "a")]), None);
+        assert_eq!(room(&[("event_id", "$b")]), None);
+    }
+
     #[test]
     fn upload_paths_are_known() {
         for path in [
