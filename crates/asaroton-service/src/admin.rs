@@ -313,6 +313,7 @@ impl Services {
             self.store.move_room_aliases(room_id, new_room).await?;
         }
         self.store.set_room_public(room_id, false).await?;
+        self.leave_appservice_directories(room_id).await?;
         if request.purge && (out.failed_to_kick_users.is_empty() || request.force_purge) {
             self.store.purge_room(room_id).await?;
             self.forget_room_context(room_id);

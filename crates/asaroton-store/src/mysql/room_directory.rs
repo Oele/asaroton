@@ -236,10 +236,10 @@ impl MySqlStore {
         if rooms.is_some_and(<[_]>::is_empty) {
             return Ok(Vec::new());
         }
-        let from = if rooms.is_some() {
-            WANTED_ROOMS
+        let (from, filter) = if rooms.is_some() {
+            (WANTED_ROOMS, "")
         } else {
-            "rooms r"
+            ("rooms r", "WHERE r.is_public")
         };
         let sql = format!(
             "SELECT r.created_ts, CONVERT(r.room_id USING utf8mb4),
@@ -248,7 +248,7 @@ impl MySqlStore {
              LEFT JOIN current_state_events c ON c.room_pk=r.id AND c.state_key=''
                 AND c.event_type IN ('m.room.name','m.room.topic','m.room.canonical_alias')
              LEFT JOIN events e ON e.id=c.event_pk
-             WHERE r.is_public"
+             {filter}"
         );
         let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql));
         if let Some(rooms) = rooms {

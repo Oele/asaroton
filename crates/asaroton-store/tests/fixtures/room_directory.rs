@@ -12,12 +12,13 @@ async fn check_directory(db: &dyn asaroton_store::RoomStore) {
     assert_eq!(all[0].alias.as_deref(), Some("#Public:x"));
     assert_eq!(all[1].room_id, b);
     assert_eq!(all[1].name, None);
-    assert_eq!(
-        db.public_rooms_text(Some(&[c.clone(), a.clone()]))
-            .await
-            .unwrap(),
-        all[..1]
-    );
+    let named = db
+        .public_rooms_text(Some(&[c.clone(), a.clone()]))
+        .await
+        .unwrap();
+    assert_eq!(named[..1], all[..1]);
+    assert_eq!(named.len(), 2, "a room that is asked for need not be public");
+    assert_eq!(named[1].room_id, c);
     assert_eq!(
         db.public_rooms_text(Some(&[])).await.unwrap(),
         Vec::<asaroton_store::PublicRoomText>::new()

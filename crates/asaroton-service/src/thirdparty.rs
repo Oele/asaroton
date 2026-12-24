@@ -2,7 +2,7 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::{Error, Result, Services};
+use crate::{Error, Result, Services, appservice::Appservice};
 
 impl Services {
     /// All protocols known to any appservice, with the instances of every appservice merged.
@@ -18,7 +18,7 @@ impl Services {
                 else {
                     continue;
                 };
-                merge_protocol(&mut out, name, p);
+                merge_protocol(&mut out, name, p, a);
             }
         }
         Ok(Value::Object(out))
@@ -37,7 +37,7 @@ impl Services {
                 .appservice_thirdparty(&a.id, &path, &[])
                 .await?
             {
-                merge_protocol(&mut out, name, p);
+                merge_protocol(&mut out, name, p, a);
             }
         }
         out.remove(name)
@@ -79,15 +79,21 @@ impl Services {
 }
 
 /// Merge one appservice's view of a protocol into the combined map: the first answer
-/// defines the fields, later ones add their instances.
-fn merge_protocol(out: &mut Map<String, Value>, name: &str, p: Value) {
+/// defines the fields, later ones add their instances. An instance also gets the name that its
+/// network has on this server.
+fn merge_protocol(out: &mut Map<String, Value>, name: &str, p: Value, from: &Appservice) {
     let Value::Object(mut p) = p else {
         return;
     };
-    let instances = match p.remove("instances") {
+    let mut instances = match p.remove("instances") {
         Some(Value::Array(i)) => i,
         _ => Vec::new(),
     };
+    for instance in &mut instances {
+        if let Some(network) = instance.get("network_id").and_then(Value::as_str) {
+            instance["instance_id"] = json!(from.instance_id(network));
+        }
+    }
     match out.get_mut(name) {
         Some(Value::Object(existing)) => {
             if let Some(Value::Array(all)) = existing.get_mut("instances") {

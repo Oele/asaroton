@@ -167,6 +167,7 @@ static RULES: LazyLock<HashMap<TypeId, Rule>> = LazyLock::new(|| {
         write::<c::alias::create_alias::v3::Request>(Refuse),
         write::<c::alias::delete_alias::v3::Request>(Refuse),
         write::<c::directory::set_room_visibility::v3::Request>(Refuse),
+        write::<c::appservice::set_room_visibility::v3::Request>(Refuse),
         write::<c::typing::create_typing_event::v3::Request>(Refuse),
         // Uploads: a suspended account has nowhere to post media, and should not be a place
         // to keep files for sharing elsewhere. (A new avatar is refused anyway.)

@@ -24,6 +24,7 @@ use ruma::{
         state::{get_state_event_for_key, get_state_events, send_state_event},
     },
     api::client::{relations, search, threads},
+    directory::RoomNetwork,
     events::room::member::MembershipState,
     serde::Raw,
 };
@@ -1122,6 +1123,49 @@ pub async fn set_visibility(
     Ok(set_room_visibility::v3::Response::new())
 }
 
+/// `PUT /directory/list/appservice/{networkId}/{roomId}`: the directory that an application
+/// service keeps for a network. The service need not be in the room.
+pub async fn set_appservice_visibility(
+    services: AppState,
+    req: Ruma<ruma::api::client::appservice::set_room_visibility::v3::Request>,
+) -> Result<ruma::api::client::appservice::set_room_visibility::v3::Response> {
+    use ruma::api::client::{appservice::set_room_visibility, room::Visibility};
+    let listed = req.body.visibility == Visibility::Public;
+    let (network, room_id) = (&req.body.network_id, &req.body.room_id);
+    list_for_appservice(&services, req.sender()?, network, room_id, listed).await?;
+    Ok(set_room_visibility::v3::Response::new())
+}
+
+/// `DELETE` on the same address: the older way to say `private`, not in the specification.
+pub async fn delete_appservice_visibility(
+    services: &AppState,
+    headers: &http::HeaderMap,
+    query: Option<&str>,
+    network: &str,
+    room_id: &str,
+) -> Result<()> {
+    let sender = crate::extract::optional_sender(services, headers, query)
+        .await?
+        .ok_or_else(Error::missing_token)?;
+    let room_id =
+        OwnedRoomId::try_from(room_id).map_err(|_| Error::invalid_param("Invalid room ID."))?;
+    list_for_appservice(services, &sender, network, &room_id, false).await
+}
+
+async fn list_for_appservice(
+    services: &AppState,
+    sender: &asaroton_auth::Sender,
+    network: &str,
+    room_id: &ruma::RoomId,
+    listed: bool,
+) -> Result<()> {
+    let appservice = acting_appservice(services, sender)
+        .ok_or_else(|| Error::forbidden("This endpoint is for application services only."))?;
+    Ok(services
+        .set_appservice_directory(&appservice, network, room_id, listed)
+        .await?)
+}
+
 pub async fn public_rooms(
     services: AppState,
     req: Ruma<ruma::api::client::directory::get_public_rooms::v3::Request>,
@@ -1134,6 +1178,7 @@ pub async fn public_rooms(
         body.limit,
         body.since,
         ruma::directory::Filter::new(),
+        RoomNetwork::Matrix,
     )
     .await
 }
@@ -1150,6 +1195,7 @@ pub async fn public_rooms_filtered(
         body.limit,
         body.since,
         body.filter,
+        body.room_network,
     )
     .await
 }
@@ -1163,6 +1209,7 @@ async fn directory_page(
     limit: Option<UInt>,
     since: Option<String>,
     filter: ruma::directory::Filter,
+    network: RoomNetwork,
 ) -> Result<RemotePublicRooms> {
     if let Some(server) = server.filter(|s| *s != services.server_name()) {
         // Our own directory is open to anyone; asking another server on somebody's behalf
@@ -1172,7 +1219,7 @@ async fn directory_page(
         }
         return Ok(services
             .federation()
-            .remote_public_rooms(server, limit, since, filter)
+            .remote_public_rooms(server, limit, since, filter, network)
             .await?);
     }
     local_directory_page(
@@ -1180,17 +1227,20 @@ async fn directory_page(
         limit,
         since.as_deref(),
         filter.generic_search_term.as_deref(),
+        &network,
     )
     .await
 }
 
 /// A page of this server's public room directory, for clients and for other servers.
 /// `term` matches name, topic and canonical alias, case-insensitively, before the page is cut.
+/// `network` can ask for the directories of application services, too or instead.
 pub async fn local_directory_page(
     services: &AppState,
     limit: Option<UInt>,
     since: Option<&str>,
     term: Option<&str>,
+    network: &RoomNetwork,
 ) -> Result<RemotePublicRooms> {
     let limit = limit
         .map_or(100, |l| i64::try_from(u64::from(l)).unwrap_or(100))
@@ -1200,13 +1250,10 @@ pub async fn local_directory_page(
         .unwrap_or(0)
         .max(0);
     let term = term.map(str::to_lowercase).filter(|t| !t.is_empty());
-    let (chunk, total) = if let Some(term) = term {
-        // A search has to look at every public room before it cuts a page; it looks only at
-        // the text it matches on, and builds full entries for the rooms on the page.
-        let matching = services.public_rooms_matching(&term).await?;
-        let total = i64::try_from(matching.len()).unwrap_or(i64::MAX);
+    let (chunk, total) = if let Some(rooms) = chosen_rooms(services, term, network).await? {
+        let total = i64::try_from(rooms.len()).unwrap_or(i64::MAX);
         let mut page = Vec::new();
-        for room_id in matching
+        for room_id in rooms
             .into_iter()
             .skip(usize::try_from(offset).unwrap_or(usize::MAX))
             .take(usize::try_from(limit).unwrap_or(0))
@@ -1225,6 +1272,33 @@ pub async fn local_directory_page(
         prev_batch: (offset > 0).then(|| (offset - limit).max(0).to_string()),
         total_room_count_estimate: Some(UInt::try_from(total).unwrap_or(UInt::MAX)),
     })
+}
+
+/// The rooms to cut a directory page from, or `None` for all of this server's own directory.
+/// A search has to look at every room before the page is cut; it looks only at the text it
+/// matches on, and full entries are built for the rooms on the page.
+async fn chosen_rooms(
+    services: &AppState,
+    term: Option<String>,
+    network: &RoomNetwork,
+) -> Result<Option<Vec<OwnedRoomId>>> {
+    let listed = services
+        .appservice_directory(network, term.as_deref())
+        .await?;
+    if matches!(network, RoomNetwork::ThirdParty(_)) {
+        return Ok(Some(listed));
+    }
+    let mut rooms = match term {
+        Some(term) => services.public_rooms_matching(&term).await?,
+        None if listed.is_empty() => return Ok(None),
+        None => {
+            let public = services.store.list_public_rooms(i64::MAX, 0).await?;
+            public.into_iter().map(|room| room.room_id).collect()
+        }
+    };
+    let own: std::collections::HashSet<OwnedRoomId> = rooms.iter().cloned().collect();
+    rooms.extend(listed.into_iter().filter(|room| !own.contains(room)));
+    Ok(Some(rooms))
 }
 
 pub async fn public_rooms_chunk(

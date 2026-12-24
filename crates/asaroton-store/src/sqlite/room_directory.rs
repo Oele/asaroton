@@ -52,7 +52,7 @@ pub(super) async fn public_rooms_text(
     store: &SqliteStore,
     rooms: Option<&[OwnedRoomId]>,
 ) -> Result<Vec<PublicRoomText>> {
-    // Keep public rooms without directory metadata. Parse the strings using serde:
+    // Keep rooms without directory metadata. Parse the strings using serde:
     // names can contain NUL, and invalid or non-string fields are simply absent.
     let rows = sqlx::query(
         "SELECT r.room_id,
@@ -63,7 +63,8 @@ pub(super) async fn public_rooms_text(
                ON c.room_id = r.room_id AND c.state_key = ''
               AND c.event_type IN ('m.room.name', 'm.room.topic', 'm.room.canonical_alias')
              LEFT JOIN events e ON e.event_id = c.event_id AND e.room_id = r.room_id
-             WHERE r.is_public AND (?1 IS NULL OR r.room_id IN (SELECT value FROM json_each(?1)))
+             WHERE CASE WHEN ?1 IS NULL THEN r.is_public
+                        ELSE r.room_id IN (SELECT value FROM json_each(?1)) END
              GROUP BY r.room_id ORDER BY r.created_ts, r.room_id",
     )
     .bind(rooms.map(Json))

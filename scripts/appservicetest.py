@@ -14,6 +14,8 @@ of aliases that it shares; "logger" follows every alias without having any to it
   it belongs to asked for it (tracker #477).
 - A user in the namespace can be invited, here and by another server, before it has done anything:
   the service is asked. Its own user is there without a question (tracker #477).
+- A service lists rooms in a directory of its own, one for each network. `/publicRooms` shows it
+  when it is asked for, to clients and to other servers (tracker #477).
 - A service deactivates the users it made without a password; no other users and not its own
   (tracker #477).
 
@@ -21,12 +23,12 @@ Needs what scripts/fedlab.py needs. Takes a few seconds.
 
 Usage: scripts/appservicetest.py [--keep]
 """
-import atexit, json, os, shutil, sys, tempfile, threading, time, uuid
+import atexit, hashlib, hmac, json, os, shutil, sys, tempfile, threading, time, uuid
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
-from fedlab import SERVER_NAME, check, lab_http_server, run_lab, signed_event
+from fedlab import SERVER_NAME, SHARED_SECRET, check, lab_http_server, run_lab, signed_event
 
 API = "/_matrix/client/v3"
 BRIDGE, LOGGER = "as-token-of-the-bridge", "as-token-of-the-logger"
@@ -269,6 +271,75 @@ def questions_about_users(hs, mock, token):
         check(got == [200], f"a new user can be acted as by sixteen requests at once {got}")
 
 
+def directories(hs, mock, token, admin):
+    print("-- room directories of a service")
+    st, r = hs.req("GET", f"{API}/thirdparty/protocols", None, token)
+    instances = r.get("irc", {}).get("instances", [])
+    instance = instances[0].get("instance_id") if instances else None
+    check(st == 200 and instance and "instance_id" not in instances[1], f"a network has a name on this server ({instance})")
+    instance = instance or "bridge|a-network"
+    other = instance.replace("a-network", "another")
+
+    def create(name, **more):
+        st, r = hs.req("POST", f"{API}/createRoom", {"preset": "public_chat", "name": name, **more}, token)
+        assert st == 200, r
+        return r["room_id"]
+
+    channel, garden, square = create("Channel"), create("Garden channel"), create("Square", visibility="public")
+    ours = {channel, garden, square}
+
+    def listed(ask=hs.req, path=f"{API}/publicRooms", token=(token,), **body):
+        st, r = ask("POST", path, {"limit": 500, **body}, *token)
+        assert st == 200, r
+        rooms = [room["room_id"] for room in r["chunk"] if room["room_id"] in ours]
+        assert len(rooms) == len(set(rooms)), rooms
+        return set(rooms)
+
+    def list_room(room, visibility="public", who=BRIDGE, network="a-network"):
+        st, r = hs.req("PUT", f"{API}/directory/list/appservice/{network}/{quote(room)}", {"visibility": visibility}, who)
+        return st, r.get("errcode")
+
+    got = [list_room(channel), list_room(garden), list_room(garden, network="another"), list_room(square)]
+    check(got == [(200, None)] * 4, f"a service lists rooms that it is not in {got}")
+    got = list_room(channel, who=token)
+    check(got == (403, "M_FORBIDDEN"), f"a user does not {got}")
+    got = list_room(f"!nowhere:{SERVER_NAME}")
+    check(got[0] == 404, f"nor does a service list a room that is not here {got}")
+
+    check(listed() == {square}, "they are not in the server's own directory")
+    check(listed(third_party_instance_id=instance) == ours, "they are in that of the network")
+    check(listed(third_party_instance_id=other) == {garden}, "which is not that of another network")
+    check(listed(third_party_instance_id="no|such") == set(), "a network that does not exist has none")
+    check(listed(include_all_networks=True) == ours, "all of them are in all networks together, each once")
+    term = {"generic_search_term": "chan"}
+    check(listed(third_party_instance_id=instance, filter=term) == {channel, garden}, "a search looks at them")
+    check(listed(include_all_networks=True, filter={"generic_search_term": "GARDEN"}) == {garden}, "in all networks too")
+    check(listed(filter=term) == set(), "and the server's own directory still has none of them")
+
+    seen, since = [], {}
+    for _ in range(9):
+        st, r = hs.req("POST", f"{API}/publicRooms", {"limit": 1, "third_party_instance_id": instance, **since}, token)
+        assert st == 200, r
+        seen += [room["room_id"] for room in r["chunk"]]
+        if "next_batch" not in r:
+            break
+        since = {"since": r["next_batch"]}
+    check(sorted(seen) == sorted(ours) and r["total_room_count_estimate"] == 3, f"in pages of one each comes once ({len(seen)})")
+
+    afar = {"ask": lambda method, path, body: mock.fed(hs.fed, method, path, body), "path": "/_matrix/federation/v1/publicRooms", "token": ()}
+    check(listed(**afar, third_party_instance_id=instance) == ours, "another server can ask for them")
+    check(listed(**afar) == {square}, "and does not get them unasked")
+
+    got = list_room(garden, "private")
+    check(got == (200, None) and listed(third_party_instance_id=instance) == {channel, square}, f"a room can be taken out {got}")
+    check(listed(third_party_instance_id=other) == {garden}, "and stays in the other directory")
+    st, r = hs.req("DELETE", f"{API}/directory/list/appservice/a-network/{quote(square)}", None, BRIDGE)
+    check(st == 200 and listed(third_party_instance_id=instance) == {channel}, f"DELETE does the same ({st})")
+    check(listed() == {square}, "a room that is in the server's own directory stays there")
+    st, r = hs.req("DELETE", f"/_synapse/admin/v1/rooms/{quote(garden)}", {"purge": False}, admin)
+    check(st == 200 and listed(include_all_networks=True) == {channel, square}, f"a room that an administrator closed is gone from it ({st})")
+
+
 def deactivation(hs, token):
     print("-- deactivating users")
 
@@ -300,10 +371,15 @@ def deactivation(hs, token):
 
 def run(hs, peers):
     alice, token = hs.register("alice")
+    st, r = hs.req("GET", "/_synapse/admin/v1/register")
+    mac = hmac.new(SHARED_SECRET.encode(), "\0".join([r["nonce"], "root", "pwpwpwpw", "admin"]).encode(), hashlib.sha1).hexdigest()
+    st, r = hs.req("POST", "/_synapse/admin/v1/register", {"nonce": r["nonce"], "username": "root", "password": "pwpwpwpw", "admin": True, "mac": mac})
+    assert st == 200, r
     lookups(hs, token)
     alias_namespaces(hs, token)
     questions_about_aliases(hs, token)
     questions_about_users(hs, peers["mock"], token)
+    directories(hs, peers["mock"], token, r["access_token"])
     deactivation(hs, token)
 
 

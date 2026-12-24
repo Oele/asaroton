@@ -376,6 +376,21 @@ pub fn routes(router: Router<AppState>) -> Router<AppState> {
     let r = route::<c::room::aliases::v3::Request, _, _>(r, rooms::room_aliases);
     let r = route::<c::directory::get_room_visibility::v3::Request, _, _>(r, rooms::get_visibility);
     let r = route::<c::directory::set_room_visibility::v3::Request, _, _>(r, rooms::set_visibility);
+    let r = route::<c::appservice::set_room_visibility::v3::Request, _, _>(
+        r,
+        rooms::set_appservice_visibility,
+    );
+    let r = [
+        "/_matrix/client/r0/directory/list/appservice/{network_id}/{room_id}",
+        "/_matrix/client/v3/directory/list/appservice/{network_id}/{room_id}",
+    ]
+    .into_iter()
+    .fold(r, |r, path| {
+        r.route(
+            path,
+            axum::routing::delete(delete_appservice_visibility_handler),
+        )
+    });
     let r = admin_accounts::routes(r);
     let r = admin_registration::routes(r);
     let r = admin_rates::routes(r);
@@ -875,6 +890,31 @@ async fn public_rooms_handler(
                 resp.prev_batch.as_deref(),
             );
             let mut r = axum::Json(body).into_response();
+            crate::extract::add_cors(r.headers_mut());
+            r
+        }
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn delete_appservice_visibility_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    headers: axum::http::HeaderMap,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+    axum::extract::Path((network, room_id)): axum::extract::Path<(String, String)>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match rooms::delete_appservice_visibility(
+        &state,
+        &headers,
+        query.as_deref(),
+        &network,
+        &room_id,
+    )
+    .await
+    {
+        Ok(()) => {
+            let mut r = axum::Json(serde_json::json!({})).into_response();
             crate::extract::add_cors(r.headers_mut());
             r
         }

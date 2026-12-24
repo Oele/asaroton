@@ -970,6 +970,7 @@ pub async fn public_rooms(
         req.body.limit,
         req.body.since.as_deref(),
         None,
+        &req.body.room_network,
     )
     .await
 }
@@ -985,6 +986,7 @@ pub async fn public_rooms_filtered(
         req.body.limit,
         req.body.since.as_deref(),
         req.body.filter.generic_search_term.as_deref(),
+        &req.body.room_network,
     )
     .await
 }

@@ -115,6 +115,7 @@ pub trait FederationHooks: Send + Sync {
         limit: Option<ruma::UInt>,
         since: Option<String>,
         filter: ruma::directory::Filter,
+        network: ruma::directory::RoomNetwork,
     ) -> Result<RemotePublicRooms>;
     /// Fetch older history for a room from other servers; returns how many events were stored.
     async fn backfill(&self, room_id: &RoomId, limit: usize) -> Result<usize>;
@@ -234,6 +235,7 @@ impl FederationHooks for NoFederation {
         _: Option<ruma::UInt>,
         _: Option<String>,
         _: ruma::directory::Filter,
+        _: ruma::directory::RoomNetwork,
     ) -> Result<RemotePublicRooms> {
         Err(disabled())
     }

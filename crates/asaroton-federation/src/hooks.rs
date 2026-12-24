@@ -211,6 +211,7 @@ impl FederationHooks for Hooks {
         limit: Option<ruma::UInt>,
         since: Option<String>,
         filter: ruma::directory::Filter,
+        network: ruma::directory::RoomNetwork,
     ) -> asaroton_service::Result<RemotePublicRooms> {
         use ruma::api::federation::directory::{get_public_rooms, get_public_rooms_filtered};
         // A plain listing goes as a GET, which every server answers; a search needs the POST.
@@ -218,6 +219,7 @@ impl FederationHooks for Hooks {
             let mut req = get_public_rooms::v1::Request::new();
             req.limit = limit;
             req.since = since;
+            req.room_network = network;
             let resp = self.0.client.send(server, req).await?;
             Ok(RemotePublicRooms {
                 chunk: resp.chunk,
@@ -230,6 +232,7 @@ impl FederationHooks for Hooks {
             req.limit = limit;
             req.since = since;
             req.filter = filter;
+            req.room_network = network;
             let resp = self.0.client.send(server, req).await?;
             Ok(RemotePublicRooms {
                 chunk: resp.chunk,

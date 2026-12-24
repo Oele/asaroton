@@ -104,6 +104,17 @@ impl Appservice {
             .any(|n| n.exclusive && n.regex.is_match(alias))
     }
 
+    /// The name on this server for one of the networks that the appservice bridges: the
+    /// `instance_id` in `/thirdparty/protocols`, and `third_party_instance_id` in `/publicRooms`.
+    pub fn instance_id(&self, network: &str) -> String {
+        format!("{}|{network}", self.id)
+    }
+
+    /// The network that [`Self::instance_id`] is of, when it is one of this appservice.
+    pub fn network_of_instance<'a>(&self, instance: &'a str) -> Option<&'a str> {
+        instance.strip_prefix(self.id.as_str())?.strip_prefix('|')
+    }
+
     pub fn matches_room(&self, room_id: &RoomId) -> bool {
         self.rooms
             .iter()

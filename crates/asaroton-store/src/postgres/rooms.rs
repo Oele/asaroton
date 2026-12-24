@@ -212,18 +212,18 @@ impl RoomStore for PostgresStore {
                  ON c.room_id = r.room_id AND c.state_key = ''
                 AND c.event_type IN ('m.room.name', 'm.room.topic', 'm.room.canonical_alias')
                LEFT JOIN events e ON e.event_id = c.event_id
-              WHERE r.is_public";
+              WHERE ";
         const ORDER: &str = " ORDER BY r.created_ts, r.room_id";
         let rows = match rooms {
             None => {
-                sqlx::query(sqlx::AssertSqlSafe(format!("{SELECT}{ORDER}")))
+                sqlx::query(sqlx::AssertSqlSafe(format!("{SELECT}r.is_public{ORDER}")))
                     .fetch_all(&self.pool)
                     .await?
             }
             Some(rooms) => {
                 let ids: Vec<&str> = rooms.iter().map(|id| id.as_str()).collect();
                 sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "{SELECT} AND r.room_id = ANY($1){ORDER}"
+                    "{SELECT}r.room_id = ANY($1){ORDER}"
                 )))
                 .bind(ids)
                 .fetch_all(&self.pool)

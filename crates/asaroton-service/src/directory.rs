@@ -8,6 +8,10 @@
 //! kept every test's rooms). [`start_warmup`] does that in the background at startup, so that
 //! no search pays for it, nor waits on the lock while another one does.
 //!
+//! An application service can keep directories of its own, one for each network it bridges
+//! (`PUT /directory/list/appservice/{networkId}/{roomId}`). Which of them a room is in is
+//! written down as account data of the service's own user in that room.
+//!
 //! The user directory is here too. It has the members of the searcher's own rooms and of every
 //! room that anyone may join or read; which rooms those are is kept in memory in the same way.
 
@@ -15,10 +19,15 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use asaroton_store::{DirectoryUser, PublicRoomText};
-use ruma::{OwnedRoomId, UserId};
+use ruma::{OwnedRoomId, RoomId, UserId, directory::RoomNetwork};
+use serde_json::json;
 use tokio::sync::Mutex;
 
-use crate::{Result, Services};
+use crate::{Error, Result, Services, appservice::Appservice};
+
+/// Account data in a room: `{"networks": [...]}`, the directories of the application service
+/// that the room is in.
+const APPSERVICE_DIRECTORIES: &str = "org.asaroton.appservice_directories";
 
 /// The cached text, behind a lock that searches take in turn: each one is short.
 #[derive(Debug, Default)]
@@ -98,6 +107,102 @@ impl Services {
             .collect();
         *guard = Some(snapshot);
         Ok(matching)
+    }
+
+    /// Put a room in the directory that an application service keeps for `network`, or take it
+    /// out.
+    pub async fn set_appservice_directory(
+        &self,
+        appservice: &Appservice,
+        network: &str,
+        room_id: &RoomId,
+        listed: bool,
+    ) -> Result<()> {
+        if !self.store.room_exists(room_id).await? {
+            return Err(Error::not_found("This room is unavailable."));
+        }
+        let (user, room) = (&appservice.sender, Some(room_id));
+        // The networks of a room are read and written as one.
+        let _guard = self.lock_room(room_id).await;
+        let known = self
+            .store
+            .get_account_data(user, room, APPSERVICE_DIRECTORIES)
+            .await?;
+        let mut networks = known.map(|d| networks_in(&d.content)).unwrap_or_default();
+        let changed = if listed {
+            networks.insert(network.to_owned())
+        } else {
+            networks.remove(network)
+        };
+        if !changed {
+            return Ok(());
+        }
+        if networks.is_empty() {
+            self.store
+                .delete_account_data(user, room, APPSERVICE_DIRECTORIES)
+                .await?;
+        } else {
+            self.store
+                .set_account_data(
+                    user,
+                    room,
+                    APPSERVICE_DIRECTORIES,
+                    &json!({ "networks": networks }),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Take a room out of the directories of every application service.
+    pub(crate) async fn leave_appservice_directories(&self, room_id: &RoomId) -> Result<()> {
+        for a in self.appservices.all() {
+            self.store
+                .delete_account_data(&a.sender, Some(room_id), APPSERVICE_DIRECTORIES)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// The rooms that application services list for `network`: in all of their directories, in
+    /// the one that is named, or none for the Matrix network, which is this server's own. With
+    /// `term` (in lower case) those that match it, as in [`Self::public_rooms_matching`].
+    pub async fn appservice_directory(
+        &self,
+        network: &RoomNetwork,
+        term: Option<&str>,
+    ) -> Result<Vec<OwnedRoomId>> {
+        let mut rooms = BTreeSet::new();
+        for a in self.appservices.all() {
+            let wanted = match network {
+                RoomNetwork::All => None,
+                RoomNetwork::ThirdParty(instance) => match a.network_of_instance(instance) {
+                    Some(network) => Some(network),
+                    None => continue,
+                },
+                _ => break,
+            };
+            let listed = self
+                .store
+                .account_data_of_type(&a.sender, APPSERVICE_DIRECTORIES)
+                .await?;
+            rooms.extend(
+                listed
+                    .into_iter()
+                    .filter(|d| wanted.is_none_or(|w| networks_in(&d.content).contains(w)))
+                    .filter_map(|d| d.room_id),
+            );
+        }
+        if rooms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rooms: Vec<OwnedRoomId> = rooms.into_iter().collect();
+        let text = self.store.public_rooms_text(Some(&rooms)).await?;
+        Ok(text
+            .into_iter()
+            .filter(|t| term.is_none_or(|term| text_matches(t, term)))
+            .map(|t| t.room_id)
+            .collect())
     }
 
     async fn refresh_directory_text(&self, old: Snapshot, now: i64) -> Result<Snapshot> {
@@ -201,6 +306,17 @@ impl Services {
         });
         Ok(rooms)
     }
+}
+
+/// The networks in [`APPSERVICE_DIRECTORIES`].
+fn networks_in(content: &serde_json::Value) -> BTreeSet<String> {
+    content
+        .get("networks")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|network| network.as_str().map(str::to_owned))
+        .collect()
 }
 
 /// Whether a user's ID or display name contains `term` (lower case).
