@@ -567,6 +567,14 @@ pub trait EventStore: Send + Sync {
         event: PersistEvent,
         rule: RedactionRule,
     ) -> Result<PersistedEvent>;
+    /// Persist an event that a client sent, together with the transaction ID it sent it with:
+    /// whoever has the event can tell a retry. The rule is for when it is a redaction.
+    async fn persist_sent_event(
+        &self,
+        event: PersistEvent,
+        rule: Option<RedactionRule>,
+        sent: SentAs,
+    ) -> Result<PersistedEvent>;
 
     /// The event closest to `ts` in the given direction (forwards: the earliest event at or
     /// after `ts`; backwards: the latest at or before), ties broken by stream order.

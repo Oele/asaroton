@@ -2477,8 +2477,11 @@ impl Services {
                 .filter(|id| !out.delay_ids.contains_key(*id))
                 .cloned()
                 .collect();
-            out.txn_ids
-                .extend(self.event_txn_ids(&without_delay, user, device_id).await?);
+            out.txn_ids.extend(
+                self.store
+                    .get_event_txn_ids(&without_delay, user, Some(device_id))
+                    .await?,
+            );
         }
 
         // Required state: the whole current state for a first request, or for one that asks

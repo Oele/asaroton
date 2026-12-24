@@ -165,10 +165,8 @@ async fn not_found() -> Response {
 /// The server stops working on a request the moment its connection is gone. For a request
 /// that reads, that is right: nobody is waiting for the answer. A request that writes is a
 /// row of steps that belong together. An event is stored, the room moves on to it, those who
-/// wait for it are woken, it goes out to other servers, and the transaction ID it answers
-/// is noted. Stopped after the first of these, the event was there and none of the rest: the
-/// client that tried again, as a client does when its connection is lost, got its message a
-/// second time, and the next sender built past the event.
+/// wait for it are woken, and it goes out to other servers. Stopped after the first of these,
+/// the event was there and none of the rest, and the next sender built past the event.
 ///
 /// So every request that is not a GET runs in a task of its own, which the connection waits
 /// for and does not take down with it. A client that tries again while the first attempt is

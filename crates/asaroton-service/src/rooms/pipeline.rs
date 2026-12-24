@@ -39,17 +39,8 @@ pub struct LocalEvent {
     pub origin_server_ts: Option<MilliSecondsSinceUnixEpoch>,
     /// Sent as a sticky event (MSC4354).
     pub sticky: Option<asaroton_core::sticky::Sticky>,
-    /// The sending device and the client's transaction ID, echoed in `unsigned` to that
-    /// device from the moment the event can be seen (see `Services::sending_txns`).
-    pub echo_txn: Option<(ruma::OwnedDeviceId, String)>,
-}
-
-/// An event being sent with a client transaction ID (see `Services::sending_txns`).
-pub(crate) struct SendingTxn {
-    user: ruma::OwnedUserId,
-    device: ruma::OwnedDeviceId,
-    txn: String,
-    since: std::time::Instant,
+    /// The request of the client that it answers, stored with it.
+    pub sent_as: Option<asaroton_store::SentAs>,
 }
 
 impl LocalEvent {
@@ -67,7 +58,7 @@ impl LocalEvent {
             redacts: None,
             origin_server_ts: None,
             sticky: None,
-            echo_txn: None,
+            sent_as: None,
         }
     }
 
@@ -319,71 +310,9 @@ impl Services {
         ctx: &mut RoomContext,
         mut ev: LocalEvent,
     ) -> Result<StoredEvent> {
-        let echo = ev.echo_txn.take();
-        let sender = ev.sender.clone();
+        let sent = ev.sent_as.take();
         let pdu = self.build_local_event_locked(ctx, ev)?;
-        // Known before the event can be seen: a sync woken by it echoes the transaction ID
-        // even before the sender's request has saved it. The sender's request removes the
-        // entry once it has (`Services::sent_txn_saved`); a failed write removes it here.
-        let echoed = echo.map(|(device, txn)| {
-            // A request cancelled between storing the event and saving its transaction ID
-            // leaves its entry: drop those once they are surely done.
-            self.sending_txns
-                .retain(|_, s| s.since.elapsed() < std::time::Duration::from_secs(60));
-            let id = pdu.event_id().to_owned();
-            self.sending_txns.insert(
-                id.clone(),
-                SendingTxn {
-                    user: sender,
-                    device,
-                    txn,
-                    since: std::time::Instant::now(),
-                },
-            );
-            id
-        });
-        let persisted = self.persist_built_event_locked(ctx, pdu).await;
-        if persisted.is_err()
-            && let Some(id) = echoed
-        {
-            self.sending_txns.remove(&id);
-        }
-        persisted
-    }
-
-    /// The client transaction ID of an event sent with `LocalEvent::echo_txn` is saved (or
-    /// could not be): from now on the store answers for it.
-    pub fn sent_txn_saved(&self, event_id: &ruma::EventId) {
-        self.sending_txns.remove(event_id);
-    }
-
-    /// The client transaction IDs to echo in `unsigned` for some of the user's own events, to
-    /// the device that sent them: from an event being sent right now, or from the store. Only
-    /// events with a transaction ID for this device are in the answer.
-    pub async fn event_txn_ids(
-        &self,
-        event_ids: &[ruma::OwnedEventId],
-        user: &ruma::UserId,
-        device: &ruma::DeviceId,
-    ) -> Result<HashMap<ruma::OwnedEventId, String>> {
-        let mut out = HashMap::new();
-        let mut stored = Vec::new();
-        for event_id in event_ids {
-            match self.sending_txns.get(event_id) {
-                Some(s) => {
-                    if s.user == user && s.device == device {
-                        out.insert(event_id.clone(), s.txn.clone());
-                    }
-                }
-                None => stored.push(event_id.clone()),
-            }
-        }
-        out.extend(
-            self.store
-                .get_event_txn_ids(&stored, user, Some(device))
-                .await?,
-        );
-        Ok(out)
+        self.persist_own_event_locked(ctx, pdu, sent).await
     }
 
     /// Build and authorise an event against the context without persisting it.
@@ -480,6 +409,15 @@ impl Services {
         ctx: &mut RoomContext,
         pdu: Pdu,
     ) -> Result<StoredEvent> {
+        self.persist_own_event_locked(ctx, pdu, None).await
+    }
+
+    async fn persist_own_event_locked(
+        &self,
+        ctx: &mut RoomContext,
+        pdu: Pdu,
+        sent: Option<asaroton_store::SentAs>,
+    ) -> Result<StoredEvent> {
         let pdu = self.policy_sign_local(ctx, pdu).await?;
         // state bookkeeping
         let (state, delta) = match pdu.state_tuple() {
@@ -533,7 +471,9 @@ impl Services {
                     .collect(),
             ),
         };
-        let persisted = self.persist_checked(event, &ctx.rules, &ctx.state).await?;
+        let persisted = self
+            .persist_checked(event, &ctx.rules, &ctx.state, sent)
+            .await?;
 
         // update the in-memory context for the next event in this batch
         if let Some((ty, key)) = pdu.state_tuple() {
@@ -584,18 +524,21 @@ impl Services {
     /// Persist an event that passed its checks. A redaction is applied in the same write, or
     /// waits there for the event it names; and an event that a redaction waits for is stored
     /// in its redacted form (tracker #461). `state` is what the sender's power is read from.
+    /// What a client sent is stored with the transaction ID it used, `sent` (tracker #470).
     pub async fn persist_checked(
         &self,
         event: PersistEvent,
         rules: &RoomVersionRules,
         state: &StatePdus,
+        sent: Option<asaroton_store::SentAs>,
     ) -> Result<PersistedEvent> {
         let room_id = event.pdu.room_id().to_owned();
         let rule = (event.pdu.event_type() == &TimelineEventType::RoomRedaction)
             .then(|| redaction_rule(&event.pdu, &self.config.server_name, rules, state));
-        let stored = match rule {
-            Some(rule) => self.store.persist_redaction(event, rule).await?,
-            None => self.store.persist_event(event).await?,
+        let stored = match (rule, sent) {
+            (rule, Some(sent)) => self.store.persist_sent_event(event, rule, sent).await?,
+            (Some(rule), None) => self.store.persist_redaction(event, rule).await?,
+            (None, None) => self.store.persist_event(event).await?,
         };
         if (rule.is_some() && !stored.held_back) || stored.redacted.is_some() {
             self.unread_cache.invalidate(&room_id);

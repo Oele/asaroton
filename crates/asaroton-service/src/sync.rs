@@ -1174,8 +1174,11 @@ impl Services {
                 .filter(|id| !room.delay_ids.contains_key(*id))
                 .cloned()
                 .collect();
-            room.txn_ids
-                .extend(self.event_txn_ids(&without_delay, user, device_id).await?);
+            room.txn_ids.extend(
+                self.store
+                    .get_event_txn_ids(&without_delay, user, Some(device_id))
+                    .await?,
+            );
         }
         // Our own leave (or a kick/rejection) of a room we never had state for is an outlier,
         // which the timeline query skips; the client still needs to see it.

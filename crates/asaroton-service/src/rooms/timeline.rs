@@ -124,20 +124,13 @@ impl Services {
         txn_id: &str,
         txn_key: &str,
     ) -> Result<OwnedEventId> {
-        ev.echo_txn = device_id.map(|d| (d.to_owned(), txn_id.to_owned()));
+        ev.sent_as = Some(asaroton_store::SentAs {
+            user_id: ev.sender.clone(),
+            device_id: device_id.map(ToOwned::to_owned),
+            txn_key: txn_key.to_owned(),
+            client_txn_id: txn_id.to_owned(),
+        });
         let stored = self.send_local_event(ev).await?;
-        let saved = self
-            .store
-            .set_txn_event(
-                stored.pdu.sender(),
-                device_id,
-                txn_key,
-                stored.pdu.event_id(),
-                Some(txn_id),
-            )
-            .await;
-        self.sent_txn_saved(stored.pdu.event_id());
-        saved?;
         Ok(stored.pdu.event_id().to_owned())
     }
 

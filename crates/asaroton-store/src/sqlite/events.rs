@@ -13,8 +13,8 @@ use super::{
 };
 use crate::postgres::{EVENT_COLUMNS, EventRow};
 use crate::{
-    Error, EventState, PersistEvent, PersistedEvent, RedactionRule, Result, RoomInfo, StoredEvent,
-    StreamOrdering, now_ts, uint_to_i64,
+    Error, EventState, PersistEvent, PersistedEvent, RedactionRule, Result, RoomInfo, SentAs,
+    StoredEvent, StreamOrdering, now_ts, uint_to_i64,
 };
 
 impl SqliteStore {
@@ -47,7 +47,7 @@ impl SqliteStore {
 
     /// Store the event, its graph and its changes to room state in one transaction.
     pub async fn persist_event(&self, event: PersistEvent) -> Result<PersistedEvent> {
-        self.write_event(&event, None).await
+        self.write_event(&event, None, None).await
     }
 
     /// Store a redaction and apply it, or file it until its target is here.
@@ -56,7 +56,17 @@ impl SqliteStore {
         event: PersistEvent,
         rule: RedactionRule,
     ) -> Result<PersistedEvent> {
-        self.write_event(&event, Some(rule)).await
+        self.write_event(&event, Some(rule), None).await
+    }
+
+    /// Store an event with the transaction ID that its client sent it with.
+    pub async fn persist_sent_event(
+        &self,
+        event: PersistEvent,
+        rule: Option<RedactionRule>,
+        sent: SentAs,
+    ) -> Result<PersistedEvent> {
+        self.write_event(&event, rule, Some(sent)).await
     }
 
     /// Events later in the batch can reference earlier writes, including state groups.
@@ -83,13 +93,14 @@ impl SqliteStore {
                 "expected an accepted non-sticky timeline event".into(),
             ));
         }
-        self.write_event(event, None).await
+        self.write_event(event, None, None).await
     }
 
     async fn write_event(
         &self,
         event: &PersistEvent,
         redaction: Option<RedactionRule>,
+        sent: Option<SentAs>,
     ) -> Result<PersistedEvent> {
         let mut tx =
             crate::begin_event_transaction(self.writer.begin_with("BEGIN IMMEDIATE")).await?;
@@ -100,6 +111,17 @@ impl SqliteStore {
             self.search_plaintext.load(Ordering::Relaxed),
         )
         .await?;
+        if let Some(sent) = sent {
+            super::rooms::record_txn(
+                &mut tx,
+                &sent.user_id,
+                sent.device_id.as_deref(),
+                &sent.txn_key,
+                &stored.event_id,
+                Some(&sent.client_txn_id),
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(stored)
     }

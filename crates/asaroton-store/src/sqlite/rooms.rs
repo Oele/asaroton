@@ -15,6 +15,50 @@ use crate::{
     RoomStore, StreamOrdering, now_ts, parse_ids,
 };
 
+/// Note which event answers a client's transaction ID, and the ID to echo with that event.
+pub(super) async fn record_txn(
+    conn: &mut sqlx::SqliteConnection,
+    user: &UserId,
+    device: Option<&DeviceId>,
+    txn_key: &str,
+    event: &EventId,
+    client_txn_id: Option<&str>,
+) -> Result<()> {
+    let device = device.map_or("", DeviceId::as_str);
+    let ts = now_ts();
+    sqlx::query(
+        "INSERT INTO event_txn_ids (user_id, device_id, txn_id, event_id, created_ts)
+                 VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+    )
+    .bind(user.as_str())
+    .bind(device)
+    .bind(txn_key)
+    .bind(event.as_str())
+    .bind(ts)
+    .execute(&mut *conn)
+    .await?;
+    if let Some(client_txn) = client_txn_id {
+        // Only the accepted event gets the unsigned echo. A retry or racing different
+        // event cannot change the forward association or manufacture a reverse one.
+        sqlx::query(
+            "INSERT INTO event_txn_ids (user_id, device_id, txn_id, event_id, created_ts)
+            SELECT user_id, device_id, ?, ?, ? FROM event_txn_ids
+            WHERE user_id = ? AND device_id = ? AND txn_id = ? AND event_id = ?
+            ON CONFLICT DO NOTHING",
+        )
+        .bind(format!("event:{event}"))
+        .bind(client_txn)
+        .bind(ts)
+        .bind(user.as_str())
+        .bind(device)
+        .bind(txn_key)
+        .bind(event.as_str())
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl RoomStore for SqliteStore {
     async fn admin_room_counts(
@@ -188,38 +232,7 @@ impl RoomStore for SqliteStore {
         client_txn_id: Option<&str>,
     ) -> Result<()> {
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
-        let device = device.map_or("", DeviceId::as_str);
-        let ts = now_ts();
-        sqlx::query(
-            "INSERT INTO event_txn_ids (user_id, device_id, txn_id, event_id, created_ts)
-                     VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
-        )
-        .bind(user.as_str())
-        .bind(device)
-        .bind(txn_key)
-        .bind(event.as_str())
-        .bind(ts)
-        .execute(&mut *tx)
-        .await?;
-        if let Some(client_txn) = client_txn_id {
-            // Only the accepted event gets the unsigned echo. A retry or racing different
-            // event cannot change the forward association or manufacture a reverse one.
-            sqlx::query(
-                "INSERT INTO event_txn_ids (user_id, device_id, txn_id, event_id, created_ts)
-                SELECT user_id, device_id, ?, ?, ? FROM event_txn_ids
-                WHERE user_id = ? AND device_id = ? AND txn_id = ? AND event_id = ?
-                ON CONFLICT DO NOTHING",
-            )
-            .bind(format!("event:{event}"))
-            .bind(client_txn)
-            .bind(ts)
-            .bind(user.as_str())
-            .bind(device)
-            .bind(txn_key)
-            .bind(event.as_str())
-            .execute(&mut *tx)
-            .await?;
-        }
+        record_txn(&mut tx, user, device, txn_key, event, client_txn_id).await?;
         tx.commit().await?;
         Ok(())
     }

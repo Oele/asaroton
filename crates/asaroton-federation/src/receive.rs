@@ -1040,7 +1040,7 @@ impl Federation {
             current_state_delta: delta,
             forward_extremities: extremities,
         };
-        let persisted = services.persist_checked(event, rules, powers).await?;
+        let persisted = services.persist_checked(event, rules, powers, None).await?;
         self.event_cache
             .insert(pdu.event_id().to_owned(), pdu.clone());
         // An event stored before (an outlier, or one rejected then) keeps its old JSON above:

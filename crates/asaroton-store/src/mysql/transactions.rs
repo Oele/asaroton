@@ -85,6 +85,24 @@ impl<'a> Scope<'a> {
     }
 }
 
+/// Note which event answers a client's transaction ID, and the ID to echo with that event.
+pub(super) async fn record(
+    conn: &mut MySqlConnection,
+    user: &UserId,
+    device: Option<&DeviceId>,
+    txn_key: &str,
+    event: &EventId,
+    client_txn_id: Option<&str>,
+) -> Result<()> {
+    let scope = Scope::new(user, device);
+    if scope.record(&mut *conn, txn_key, event, false).await?
+        && let Some(client_id) = client_txn_id
+    {
+        scope.record(conn, client_id, event, true).await?;
+    }
+    Ok(())
+}
+
 /// A client retry must skip delivery even when the existing marker has the same value.
 pub(super) async fn claim_to_device(
     conn: &mut MySqlConnection,
@@ -149,13 +167,8 @@ impl MySqlStore {
         event: &EventId,
         client_txn_id: Option<&str>,
     ) -> Result<()> {
-        let scope = Scope::new(user, device);
         let mut tx = self.pool.begin().await?;
-        if scope.record(&mut tx, txn_key, event, false).await?
-            && let Some(client_id) = client_txn_id
-        {
-            scope.record(&mut tx, client_id, event, true).await?;
-        }
+        record(&mut tx, user, device, txn_key, event, client_txn_id).await?;
         tx.commit().await?;
         Ok(())
     }

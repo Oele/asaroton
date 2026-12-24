@@ -834,7 +834,9 @@ impl Federation {
                 current_state_delta: None,
                 forward_extremities: None,
             };
-            let persisted = services.persist_checked(event, rules, &current).await?;
+            let persisted = services
+                .persist_checked(event, rules, &current, None)
+                .await?;
             services.store.forget_awaiting_auth(p.event_id()).await?;
             self.event_cache
                 .insert(p.event_id().to_owned(), accepted.clone());

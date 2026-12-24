@@ -10,7 +10,7 @@ use sqlx::{MySql, Transaction};
 use super::{MySqlStore, state, streams};
 use crate::postgres::EventRow;
 use crate::{
-    Error, EventState, PersistEvent, PersistedEvent, RedactionRule, Result, StoredEvent,
+    Error, EventState, PersistEvent, PersistedEvent, RedactionRule, Result, SentAs, StoredEvent,
     StreamOrdering, SyncStream, now_ts, uint_to_i64,
 };
 
@@ -28,7 +28,8 @@ pub(super) const EVENT_COLUMNS: &str =
 impl MySqlStore {
     /// Persist one accepted, non-sticky live event at a store-allocated position.
     pub async fn persist_timeline_event(&self, ev: &PersistEvent) -> Result<PersistedEvent> {
-        self.write_one(ev, WriteScope::AcceptedLive, None).await
+        self.write_one(ev, WriteScope::AcceptedLive, None, None)
+            .await
     }
 
     /// Persist accepted live events in order. Any failing event rolls back the entire batch.
@@ -41,7 +42,7 @@ impl MySqlStore {
 
     /// Store an event, including an outlier or historical event, and its projections.
     pub async fn persist_event(&self, ev: PersistEvent) -> Result<PersistedEvent> {
-        self.write_one(&ev, WriteScope::TimelineAndHistory, None)
+        self.write_one(&ev, WriteScope::TimelineAndHistory, None, None)
             .await
     }
 
@@ -51,7 +52,18 @@ impl MySqlStore {
         ev: PersistEvent,
         rule: RedactionRule,
     ) -> Result<PersistedEvent> {
-        self.write_one(&ev, WriteScope::TimelineAndHistory, Some(rule))
+        self.write_one(&ev, WriteScope::TimelineAndHistory, Some(rule), None)
+            .await
+    }
+
+    /// Store an event with the transaction ID that its client sent it with.
+    pub async fn persist_sent_event(
+        &self,
+        ev: PersistEvent,
+        rule: Option<RedactionRule>,
+        sent: SentAs,
+    ) -> Result<PersistedEvent> {
+        self.write_one(&ev, WriteScope::TimelineAndHistory, rule, Some(sent))
             .await
     }
 
@@ -66,10 +78,22 @@ impl MySqlStore {
         ev: &PersistEvent,
         scope: WriteScope,
         redaction: Option<RedactionRule>,
+        sent: Option<SentAs>,
     ) -> Result<PersistedEvent> {
         let mut tx = crate::begin_event_transaction(self.pool.begin()).await?;
         let retain = self.retain_search_plaintext();
         let stored = write_event(&mut tx, ev, scope, redaction, retain).await?;
+        if let Some(sent) = sent {
+            super::transactions::record(
+                &mut tx,
+                &sent.user_id,
+                sent.device_id.as_deref(),
+                &sent.txn_key,
+                &stored.event_id,
+                Some(&sent.client_txn_id),
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(stored)
     }

@@ -3,7 +3,7 @@
 use super::MySqlStore;
 use crate::{
     AuthCiter, AwaitingAuth, Direction, EventStore, PersistEvent, PersistedEvent, RedactionRule,
-    RelationRow, Result, SearchHit, SearchQuery, StateGroupId, StoredEvent, StreamOrdering,
+    RelationRow, Result, SearchHit, SearchQuery, SentAs, StateGroupId, StoredEvent, StreamOrdering,
     StreamPositions, SyncStream, ThreadSummary, Ts,
 };
 use asaroton_core::Pdu;
@@ -55,6 +55,15 @@ impl EventStore for MySqlStore {
         rule: RedactionRule,
     ) -> Result<PersistedEvent> {
         Self::persist_redaction(self, event, rule).await
+    }
+
+    async fn persist_sent_event(
+        &self,
+        event: PersistEvent,
+        rule: Option<RedactionRule>,
+        sent: SentAs,
+    ) -> Result<PersistedEvent> {
+        Self::persist_sent_event(self, event, rule, sent).await
     }
 
     async fn event_at_timestamp(

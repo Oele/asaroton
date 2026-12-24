@@ -8,7 +8,7 @@ use super::{EVENT_COLUMNS, EventRow, PostgresStore, strings};
 use crate::redactions::{Settled, Verdict, WaitingRow, can_be_filed, judge};
 use crate::{
     AuthCiter, AwaitingAuth, Direction, Error, EventState, EventStore, PersistEvent,
-    PersistedEvent, RedactionRule, RelationRow, Result, SearchHit, SearchMode, SearchQuery,
+    PersistedEvent, RedactionRule, RelationRow, Result, SearchHit, SearchMode, SearchQuery, SentAs,
     StoredEvent, StreamOrdering, ThreadSummary, now_ts, parse_ids, uint_to_i64,
 };
 use crate::{SyncStream as Stream, types::substring_terms};
@@ -31,10 +31,11 @@ impl PostgresStore {
         &self,
         events: Vec<PersistEvent>,
         redaction: Option<RedactionRule>,
+        sent: Option<SentAs>,
     ) -> Result<Vec<PersistedEvent>> {
         // Unlike the single-row writers, this is not moved into a task of its own. An event
         // comes with steps that follow its write (the room's context, the wake-ups, sending
-        // it on, the transaction ID it answers), done by the caller under the room's lock.
+        // it on), done by the caller under the room's lock.
         // A caller that is dropped halfway has to take the write down with it, which the
         // transaction does: nothing is stored, and the number it took stays unused. Dropped
         // in the very moment of the commit, the event is stored without those steps. That is
@@ -58,6 +59,17 @@ impl PostgresStore {
         let mut out = Vec::with_capacity(events.len());
         for ev in events {
             out.push(persist_one(&mut tx, ev, redaction, keep).await?);
+        }
+        if let (Some(sent), Some(stored)) = (&sent, out.first()) {
+            super::rooms::record_txn(
+                &mut *tx,
+                &sent.user_id,
+                sent.device_id.as_deref(),
+                &sent.txn_key,
+                &stored.event_id,
+                Some(&sent.client_txn_id),
+            )
+            .await?;
         }
         tx.commit().await?;
         if let Some(writing) = &mut writing {
@@ -811,7 +823,7 @@ impl EventStore for PostgresStore {
     }
 
     async fn persist_events(&self, events: Vec<PersistEvent>) -> Result<Vec<PersistedEvent>> {
-        self.persist_all(events, None).await
+        self.persist_all(events, None, None).await
     }
 
     async fn persist_redaction(
@@ -819,7 +831,19 @@ impl EventStore for PostgresStore {
         event: PersistEvent,
         rule: RedactionRule,
     ) -> Result<PersistedEvent> {
-        self.persist_all(vec![event], Some(rule))
+        self.persist_all(vec![event], Some(rule), None)
+            .await?
+            .pop()
+            .ok_or_else(|| Error::Corrupt("an event was written and nothing came back".into()))
+    }
+
+    async fn persist_sent_event(
+        &self,
+        event: PersistEvent,
+        rule: Option<RedactionRule>,
+        sent: SentAs,
+    ) -> Result<PersistedEvent> {
+        self.persist_all(vec![event], rule, Some(sent))
             .await?
             .pop()
             .ok_or_else(|| Error::Corrupt("an event was written and nothing came back".into()))

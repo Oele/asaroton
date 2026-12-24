@@ -1826,7 +1826,8 @@ async fn add_txn_ids(
                 .cloned()
                 .collect();
             services
-                .event_txn_ids(&without_delay, &sender.user_id, device_id)
+                .store
+                .get_event_txn_ids(&without_delay, &sender.user_id, Some(device_id))
                 .await?
         }
         None => std::collections::HashMap::new(),

@@ -3,7 +3,7 @@
 use asaroton_core::{Pdu, SigningKey, builder::PduBuilder, room_version};
 use asaroton_store::{
     Direction, EventState, PersistEvent, PersistedEvent, RedactionReach, RedactionRule, RoomInfo,
-    Store,
+    SentAs, Store,
 };
 use ruma::{
     MilliSecondsSinceUnixEpoch, OwnedRoomId, RoomId, RoomVersionId, UInt,
@@ -145,6 +145,7 @@ pub(crate) async fn check(db: &dyn Store) {
     not_counted(db).await;
     side_by_side(db).await;
     purged(db).await;
+    sent(db).await;
 }
 
 /// History that is purged and fetched again from other servers does not come back as it was before
@@ -209,6 +210,37 @@ async fn purged(db: &dyn Store) {
 
     // The whole room leaves nothing behind.
     db.purge_room(&room.id).await.unwrap();
+}
+
+/// What a client sends is stored with its transaction ID, also when it is a redaction.
+async fn sent(db: &dyn Store) {
+    let room = Room::new(db, "!sent:here.test").await;
+    let message = room.message("@ann:here.test", "sent by a client");
+    let redaction = room.redaction("@ann:here.test", &message);
+    let sent_as = |txn: &str| SentAs {
+        user_id: message.pdu.sender().to_owned(),
+        device_id: Some("PHONE".into()),
+        txn_key: format!("send:{txn}"),
+        client_txn_id: txn.to_owned(),
+    };
+    for (event, rule, txn) in [(&message, None, "m1"), (&redaction, Some(LATER), "m2")] {
+        let sent = sent_as(txn);
+        (db.persist_sent_event(event.clone(), rule, sent.clone()))
+            .await
+            .unwrap();
+        let id = event.pdu.event_id();
+        for (device, known) in [(sent.device_id.as_deref(), true), (None, false)] {
+            let answer = (db.get_txn_event(&sent.user_id, device, &sent.txn_key))
+                .await
+                .unwrap();
+            assert_eq!(answer, known.then(|| id.to_owned()));
+            let echo = (db.get_event_txn_id(id, &sent.user_id, device))
+                .await
+                .unwrap();
+            assert_eq!(echo, known.then(|| txn.to_owned()));
+        }
+    }
+    assert_eq!(room.redacted_by(&message).await, Some(id(&redaction)));
 }
 
 async fn in_any_order(db: &dyn Store) {

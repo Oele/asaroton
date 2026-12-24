@@ -507,6 +507,17 @@ pub struct PersistEvent {
     pub forward_extremities: Option<Vec<OwnedEventId>>,
 }
 
+/// The request that an event answers: when its client asks again, it gets that event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SentAs {
+    pub user_id: OwnedUserId,
+    pub device_id: Option<OwnedDeviceId>,
+    /// The transaction ID with the endpoint it was used on.
+    pub txn_key: String,
+    /// The transaction ID as the client gave it, echoed in `unsigned`.
+    pub client_txn_id: String,
+}
+
 /// What the store reports after persisting an event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PersistedEvent {

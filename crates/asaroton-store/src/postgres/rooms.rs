@@ -22,6 +22,39 @@ use crate::user_directory::{self, DirectoryUserRow};
 const MEMBER_OR_INVITED: &str = "NOT e.rejected AND NOT e.soft_failed
     AND (replace(e.json, '\\u0000', '\\ufffd')::jsonb -> 'content' ->> 'membership') IN ('join', 'invite')";
 
+/// Note which event answers a client's transaction ID, and the ID to echo with that event.
+pub(super) async fn record_txn(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &UserId,
+    device_id: Option<&ruma::DeviceId>,
+    txn_key: &str,
+    event_id: &ruma::EventId,
+    client_txn_id: Option<&str>,
+) -> Result<()> {
+    // The echo row keys the client's transaction ID by event: `event:<id> -> txn`.
+    sqlx::query(
+        "INSERT INTO event_txn_ids (user_id, device_id, txn_id, event_id, created_ts)
+         SELECT $1, $2, k, v, $5 FROM UNNEST($3::text[], $4::text[]) AS kv(k, v)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(user_id.as_str())
+    .bind(device_id.map_or("", ruma::DeviceId::as_str))
+    .bind(
+        std::iter::once(txn_key.to_owned())
+            .chain(client_txn_id.map(|_| format!("event:{event_id}")))
+            .collect::<Vec<_>>(),
+    )
+    .bind(
+        std::iter::once(event_id.to_string())
+            .chain(client_txn_id.map(str::to_owned))
+            .collect::<Vec<_>>(),
+    )
+    .bind(now_ts())
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
 #[async_trait]
 impl RoomStore for PostgresStore {
     async fn admin_room_counts(
@@ -699,28 +732,15 @@ impl RoomStore for PostgresStore {
         event_id: &ruma::EventId,
         client_txn_id: Option<&str>,
     ) -> Result<()> {
-        // The echo row keys the client's transaction ID by event: `event:<id> -> txn`.
-        sqlx::query(
-            "INSERT INTO event_txn_ids (user_id, device_id, txn_id, event_id, created_ts)
-             SELECT $1, $2, k, v, $5 FROM UNNEST($3::text[], $4::text[]) AS kv(k, v)
-             ON CONFLICT DO NOTHING",
+        record_txn(
+            &self.pool,
+            user_id,
+            device_id,
+            txn_key,
+            event_id,
+            client_txn_id,
         )
-        .bind(user_id.as_str())
-        .bind(device_id.map_or("", ruma::DeviceId::as_str))
-        .bind(
-            std::iter::once(txn_key.to_owned())
-                .chain(client_txn_id.map(|_| format!("event:{event_id}")))
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            std::iter::once(event_id.to_string())
-                .chain(client_txn_id.map(str::to_owned))
-                .collect::<Vec<_>>(),
-        )
-        .bind(now_ts())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        .await
     }
 
     async fn get_event_txn_id(
