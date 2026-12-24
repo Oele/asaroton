@@ -83,6 +83,7 @@ pub async fn create(
         creation_content,
         power_level_content_override: pl_override,
         initial_state,
+        room_id: None,
     };
     // A room is written as a row of events, and one without, say, its encryption event must
     // not be left behind. Like every request that writes, this one goes on to the end when

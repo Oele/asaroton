@@ -260,6 +260,7 @@ impl Services {
                     creation_content: None,
                     power_level_content_override: None,
                     initial_state: vec![],
+                    room_id: None,
                 })
                 .await?;
             self.send_message(&room, owner, None, "shutdown-notice", "m.room.message",

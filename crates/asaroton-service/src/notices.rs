@@ -214,6 +214,7 @@ impl Services {
                         // Only the server talks in this room.
                         power_level_content_override: Some(json!({ "users_default": -10 })),
                         initial_state: Vec::new(),
+                        room_id: None,
                     })
                     .await?;
                 self.tag_notice_room(target, &room).await?;

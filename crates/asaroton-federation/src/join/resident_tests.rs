@@ -217,6 +217,7 @@ async fn a_membership_that_fails_the_current_state_is_refused_and_not_passed_on(
             creation_content: None,
             power_level_content_override: None,
             initial_state: Vec::new(),
+            room_id: None,
         })
         .await
         .unwrap();

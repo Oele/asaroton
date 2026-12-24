@@ -129,6 +129,7 @@ impl Services {
                         is_direct:false,creation_content:Some(json!({"m.federate":false})),
                         power_level_content_override:Some(json!({"events_default":50,"state_default":100,"invite":100,"kick":100,"ban":100,"redact":100})),
                         initial_state:vec![("m.room.history_visibility".into(),String::new(),json!({"history_visibility":"world_readable"}))],
+                        room_id:None,
                     }).await?;
                     self.store
                         .set_account_data(&manager, None, &tag, &json!({"room_id":room}))

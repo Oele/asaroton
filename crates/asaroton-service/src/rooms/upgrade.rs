@@ -1,11 +1,11 @@
 //! Room upgrades: tombstone the old room and create a successor carrying its settings.
 
-use asaroton_core::room_version;
+use asaroton_core::{Pdu, builder::random_room_id, room_version};
 use ruma::room_version_rules::RoomIdFormatVersion;
 use ruma::{OwnedRoomId, OwnedUserId, RoomId, RoomVersionId, UserId, events::StateEventType};
 use serde_json::{Value, json};
 
-use super::{LocalEvent, create::CreateRoomRequest};
+use super::{LocalEvent, create::CreateRoomRequest, pipeline::RoomContext};
 use crate::{Error, Result, Services};
 
 /// State event types copied into the new room, in the order they are sent.
@@ -35,37 +35,39 @@ impl Services {
         self.require_joined(old_room, user).await?;
         let guard = self.lock_room(old_room).await;
         let mut ctx = self.room_context(old_room).await?;
-
-        // Build (but do not yet persist) the tombstone so the successor can point at it; this
-        // also checks the upgrader's power to send it.
-        let tombstone = self.build_local_event_locked(
-            &ctx,
-            LocalEvent::new(
-                old_room.to_owned(),
-                user.to_owned(),
-                ruma::events::TimelineEventType::RoomTombstone,
-            )
-            .state_key("")
-            .content(&json!({
-                "body": "Continue the conversation in the new room.",
-                "replacement_room": "!pending",
-            }))?,
-        )?;
-        let tombstone_id = tombstone.event_id().to_owned();
-        // A room with a policy server (Matrix v1.18): it has to sign the tombstone, which is
-        // sent only after the successor exists. Asking about this first form beforehand
-        // keeps a policy server that refuses or cannot be reached from leaving a successor
-        // behind without a tombstone pointing at it.
-        self.policy_sign_local(&ctx, tombstone).await?;
-
-        // --- the successor --------------------------------------------------------------
         let new_rules =
             room_version::rules(&new_version).map_err(|_| Error::unsupported_room_version())?;
-        let mut creation_content = if new_rules.room_id_format == RoomIdFormatVersion::V1 {
-            json!({ "predecessor": { "room_id": old_room, "event_id": tombstone_id } })
-        } else {
-            json!({ "predecessor": { "room_id": old_room } })
-        };
+
+        // The tombstone names the successor, and the successor's create event names the
+        // tombstone, as the last event of the old room. Up to version 11 a room ID is ours to
+        // choose: it is chosen here, so that the tombstone has its final form before the
+        // successor is made. Since version 12 the ID is the hash of the create event, which
+        // cannot name an event that names that ID: `predecessor` has no `event_id` (the spec
+        // allows that since v1.16; clients look for the tombstone), and the tombstone is made
+        // again once the ID is known.
+        //
+        // Built, not yet stored: this checks the upgrader's power to send it. The lock on the
+        // old room is held until it is sent, so it stays the event that comes next there.
+        let chosen_id = (new_rules.room_id_format == RoomIdFormatVersion::V1)
+            .then(|| random_room_id(&self.config.server_name));
+        let tombstone = self.tombstone(
+            &ctx,
+            user,
+            chosen_id
+                .as_deref()
+                .map_or("!pending", ruma::RoomId::as_str),
+        )?;
+        // A room with a policy server (Matrix v1.18): it has to sign the tombstone, which is
+        // sent only after the successor exists. Asking about it beforehand (since version 12
+        // about its first form) keeps a policy server that refuses or cannot be reached from
+        // leaving a successor behind without a tombstone pointing at it.
+        let tombstone = self.policy_sign_local(&ctx, tombstone).await?;
+
+        // --- the successor --------------------------------------------------------------
+        let mut creation_content = json!({ "predecessor": { "room_id": old_room } });
+        if chosen_id.is_some() {
+            creation_content["predecessor"]["event_id"] = json!(tombstone.event_id());
+        }
         if let Some(old_create) = self
             .state_content(old_room, &StateEventType::RoomCreate, "")
             .await?
@@ -128,6 +130,7 @@ impl Services {
                 creation_content: Some(creation_content),
                 power_level_content_override: new_pl,
                 initial_state,
+                room_id: chosen_id.clone(),
             })
             .await?;
         if self
@@ -140,19 +143,11 @@ impl Services {
         }
 
         // --- tombstone and lock-down of the old room ------------------------------------
-        let tombstone = self.build_local_event_locked(
-            &ctx,
-            LocalEvent::new(
-                old_room.to_owned(),
-                user.to_owned(),
-                ruma::events::TimelineEventType::RoomTombstone,
-            )
-            .state_key("")
-            .content(&json!({
-                "body": "Continue the conversation in the new room.",
-                "replacement_room": new_room,
-            }))?,
-        )?;
+        let tombstone = if chosen_id.is_some() {
+            tombstone
+        } else {
+            self.tombstone(&ctx, user, new_room.as_str())?
+        };
         self.persist_built_event_locked(&mut ctx, tombstone).await?;
         if let Some(mut pl) = old_pl {
             let bump = |pl: &mut Value, key: &str| {
@@ -249,6 +244,23 @@ impl Services {
             );
         }
         Ok(())
+    }
+
+    /// The tombstone `user` leaves in the room of `ctx`, built and authorised, not stored.
+    fn tombstone(&self, ctx: &RoomContext, user: &UserId, successor: &str) -> Result<Pdu> {
+        self.build_local_event_locked(
+            ctx,
+            LocalEvent::new(
+                ctx.room_id.clone(),
+                user.to_owned(),
+                ruma::events::TimelineEventType::RoomTombstone,
+            )
+            .state_key("")
+            .content(&json!({
+                "body": "Continue the conversation in the new room.",
+                "replacement_room": successor,
+            }))?,
+        )
     }
 
     /// Content of a current state event, if present.

@@ -35,6 +35,10 @@ pub struct CreateRoomRequest {
     pub power_level_content_override: Option<Value>,
     /// `(event_type, state_key, content)` triples in client order.
     pub initial_state: Vec<(String, String, Value)>,
+    /// The room's ID, when something had to name the room before it is made (an upgrade's
+    /// tombstone); `None` for a random one. Not used in the room versions that derive the ID
+    /// from the create event.
+    pub room_id: Option<OwnedRoomId>,
 }
 
 impl Services {
@@ -162,7 +166,9 @@ impl Services {
         }
 
         let provisional_room_id = if rules.room_id_format == RoomIdFormatVersion::V1 {
-            random_room_id(&self.config.server_name)
+            req.room_id
+                .clone()
+                .unwrap_or_else(|| random_room_id(&self.config.server_name))
         } else {
             // v12: the real ID comes from the create event; use a placeholder for the request.
             OwnedRoomId::try_from("!pending").map_err(|e| Error::internal(e.to_string()))?
