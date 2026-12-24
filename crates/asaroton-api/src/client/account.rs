@@ -154,11 +154,11 @@ pub async fn register(
             .ok_or_else(|| Error::forbidden("Unknown appservice."))?;
         if let Some(username) = &body.username {
             let candidate = services.validate_localpart(username)?;
-            if !appservice.controls_user(&candidate) {
+            if !services.appservices.may_make_user(&candidate, &appservice) {
                 return Err(Error::matrix(
                     ErrorKind::Exclusive,
                     http::StatusCode::BAD_REQUEST,
-                    "User ID is not in the appservice's namespace.",
+                    "User ID is not in the appservice's namespace, or another one has it to itself.",
                 ));
             }
         }

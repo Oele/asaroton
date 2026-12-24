@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """What an application service is asked for, and what its namespaces give it.
 
-Two of them listen next to the server. "bridge" has exclusive user and alias namespaces and one
-of aliases that it shares; "logger" follows every alias without having any to itself. Checked:
+Two of them listen next to the server. "bridge" has exclusive user and alias namespaces and
+ones that it shares; "logger" follows its users and aliases without having any to itself.
+Checked:
 
 - A third-party lookup passes on the fields of the client's query and nothing that was meant for
   this server: not the access token, nor whom an application service acts as (tracker #474).
+- A user in an exclusive namespace is made by the service that has it, and by no other one: 400
+  or 403 M_EXCLUSIVE for registering, acting as and logging in as a user that is not there yet.
+  Another service that has the user in its namespaces too can act as it once it is there. Only
+  who may make a user or an alias is asked for it (tracker #478).
 - An alias in an exclusive namespace is made and deleted by the service that has it, and by
   nobody else: 400 M_EXCLUSIVE for a user and for another service, with `PUT /directory/room` and
   with `room_alias_name`. The service need not be in the room. It makes no aliases outside its
@@ -38,7 +43,7 @@ answers = {}    # what a service does when it is asked for a user or an alias
 
 
 class Services(BaseHTTPRequestHandler):
-    """Both application services: the first part of the path says which."""
+    """The application services: the first part of the path says which."""
 
     def log_message(self, *args):
         pass
@@ -84,7 +89,8 @@ if "--keep" not in sys.argv:
 NAMESPACES = {
     "bridge": {"users": [{"exclusive": True, "regex": "@bridged_.*"}, {"exclusive": False, "regex": "@guest_of_.*"}],
                "aliases": [{"exclusive": True, "regex": "#bridged_.*"}, {"exclusive": False, "regex": "#shared_.*"}]},
-    "logger": {"aliases": [{"exclusive": False, "regex": "#(bridged|shared|logged)_.*"}]},
+    "logger": {"users": [{"exclusive": False, "regex": "@(bridge|guest_of_|logged_).*"}],
+               "aliases": [{"exclusive": False, "regex": "#(bridged|shared|logged)_.*"}]},
 }
 for name, namespaces in NAMESPACES.items():
     with open(os.path.join(REG_DIR, f"{name}.yaml"), "w") as f:
@@ -123,6 +129,45 @@ def lookups(hs, token):
             got = [q for _, path, q in asked if path == f"thirdparty/{kind}/irc"]
             names = [[name for name, _ in q] for q in got]
             check(st == 200 and got == [want], f"{kind}, {what}: only the fields go to the service ({st}, {names})")
+
+
+def user_namespaces(hs, token):
+    print("-- user namespaces")
+
+    def register(name, who):
+        st, r = hs.req("POST", f"{API}/register", {"type": "m.login.application_service", "username": name}, who)
+        return st, r.get("errcode")
+
+    def act(name, who):
+        st, r = hs.req("GET", f"{API}/account/whoami?user_id={quote(user(name))}", None, who)
+        return st, r.get("errcode")
+
+    def login(name, who):
+        st, r = hs.req("POST", f"{API}/login", {"type": "m.login.application_service", "identifier": {"type": "m.id.user", "user": name}}, who)
+        return st, r.get("errcode")
+
+    for do, how, status in [(register, "register", 400), (act, "act as", 403), (login, "log in as", 403)]:
+        name = f"bridged_to_{do.__name__}"
+        got = do(name, LOGGER)
+        check(got == (status, "M_EXCLUSIVE"), f"another service does not {how} a new user in an exclusive namespace {got}")
+        got = register(name, BRIDGE)
+        check(got == (200, None), f"which is still free for the service that has it {got}")
+    got = act("bridgebot", LOGGER)
+    check(got == (403, "M_EXCLUSIVE"), f"nor does it make the other's own user {got}")
+    got = [act("bridgebot", BRIDGE), act("bridgebot", LOGGER), act("bridged_to_act", LOGGER), login("bridged_to_login", LOGGER)]
+    check(got == [(200, None)] * 4, f"once they are there it can act as those, being in its namespaces too {got}")
+    got = [register("guest_of_both", LOGGER), register("logged_a", LOGGER), act("guest_of_both", BRIDGE), act("logged_a", BRIDGE)]
+    check(got == [(200, None)] * 3 + [(403, "M_EXCLUSIVE")], f"a shared namespace is for both, and nobody's else for its own {got}")
+
+    st, r = hs.req("POST", f"{API}/createRoom", {}, token)
+    assert st == 200, r
+    asked.clear()
+    st, r = hs.req("POST", f"{API}/rooms/{quote(r['room_id'])}/invite", {"user_id": user("bridged_unknown")}, token)
+    by = {service for service, _ in questions("users")}
+    check(st == 404 and by == {"bridge"}, f"only the service that has a namespace to itself is asked for a user ({st}, {sorted(by)})")
+    st, r = hs.req("POST", f"{API}/join/{quote(alias('bridged_unknown'))}", {}, token)
+    by = {service for service, _ in questions("rooms")}
+    check(st == 404 and by == {"bridge"}, f"and for an alias ({st}, {sorted(by)})")
 
 
 def alias_namespaces(hs, token):
@@ -375,6 +420,7 @@ def run(hs, peers):
     mac = hmac.new(SHARED_SECRET.encode(), "\0".join([r["nonce"], "root", "pwpwpwpw", "admin"]).encode(), hashlib.sha1).hexdigest()
     st, r = hs.req("POST", "/_synapse/admin/v1/register", {"nonce": r["nonce"], "username": "root", "password": "pwpwpwpw", "admin": True, "mac": mac})
     assert st == 200, r
+    user_namespaces(hs, token)
     lookups(hs, token)
     alias_namespaces(hs, token)
     questions_about_aliases(hs, token)

@@ -171,6 +171,13 @@ impl AppserviceRegistry {
         self.list.iter().find(|a| a.owns_user(user)).cloned()
     }
 
+    /// Whether `appservice` may make `user`: one that is in its namespaces, and not in what
+    /// another application service has to itself.
+    pub fn may_make_user(&self, user: &UserId, appservice: &Appservice) -> bool {
+        appservice.owns_user(user)
+            || (appservice.controls_user(user) && self.exclusive_owner_of_user(user).is_none())
+    }
+
     /// Whether `alias` is in an exclusive namespace of another application service than
     /// `appservice` (`None`: an ordinary user). Then only that one makes and deletes it.
     pub fn alias_is_reserved(&self, alias: &str, appservice: Option<&Appservice>) -> bool {
@@ -236,7 +243,8 @@ impl Services {
     }
 
     /// Make sure a user an appservice acts as exists (created on first use, no password), and
-    /// return the account.
+    /// return the account. An appservice may act as every user in its namespaces, but in what
+    /// another one has to itself it makes no users.
     pub async fn ensure_appservice_user(
         &self,
         appservice: &Appservice,
@@ -254,6 +262,13 @@ impl Services {
         }
         if let Some(account) = self.store.get_user(user).await? {
             return Ok(account);
+        }
+        if !self.appservices.may_make_user(user, appservice) {
+            return Err(Error::matrix(
+                ruma::api::error::ErrorKind::Exclusive,
+                http::StatusCode::FORBIDDEN,
+                "Another application service controls this Matrix user ID.",
+            ));
         }
         let created = self
             .store
@@ -285,9 +300,9 @@ impl Services {
         Ok(found)
     }
 
-    /// Ask the appservices owning `user`'s namespace whether the user exists; the appservice
-    /// is expected to register it during the query. An appservice's own user is there by its
-    /// registration, without a question.
+    /// Ask the appservices that may make `user` whether it exists; the appservice is expected
+    /// to register it during the query. An appservice's own user is there by its registration,
+    /// without a question.
     pub async fn query_appservice_user(&self, user: &UserId) -> Result<bool> {
         for a in self.appservices.all() {
             if a.sender == user {
@@ -297,7 +312,7 @@ impl Services {
         }
         for a in self.appservices.all() {
             if a.url.is_some()
-                && a.controls_user(user)
+                && self.appservices.may_make_user(user, a)
                 && self.federation().appservice_query_user(&a.id, user).await?
             {
                 return Ok(true);
@@ -319,11 +334,14 @@ impl Services {
         Ok(found)
     }
 
-    /// Ask the appservices for an alias in their namespace; they create it during the query.
+    /// Ask the appservices that may make an alias for it; they create it during the query.
     async fn query_appservice_alias(&self, alias: &ruma::RoomAliasId) -> Result<bool> {
         for a in self.appservices.all() {
             if a.url.is_some()
-                && a.matches_alias(alias.as_str())
+                && self
+                    .appservices
+                    .check_new_alias(alias.as_str(), Some(a))
+                    .is_ok()
                 && self
                     .federation()
                     .appservice_query_alias(&a.id, alias)
@@ -357,6 +375,51 @@ mod tests {
         assert!(reserved(ruma::user_id!("@bridged_alice:example.org")));
         assert!(!reserved(ruma::user_id!("@shared:example.org")));
         assert!(!reserved(ruma::user_id!("@bridge:example.com")));
+    }
+
+    #[test]
+    fn an_exclusive_user_is_made_by_its_owner_only() {
+        let registration = |id: &str, users: serde_json::Value| -> Registration {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "as_token": id, "hs_token": id, "sender_localpart": id,
+                "namespaces": {"users": users}
+            }))
+            .unwrap()
+        };
+        let registry = AppserviceRegistry::new(
+            &[
+                registration(
+                    "bridge",
+                    serde_json::json!([
+                        {"exclusive": true, "regex": "@bridged_.*"},
+                        {"exclusive": false, "regex": "@shared_.*"}
+                    ]),
+                ),
+                registration(
+                    "helper",
+                    serde_json::json!([{"exclusive": false, "regex": "@.*"}]),
+                ),
+            ],
+            ruma::server_name!("example.org"),
+        )
+        .unwrap();
+        for (localpart, bridge, helper) in [
+            ("bridged_a", true, false),
+            ("bridge", true, false),
+            ("shared_a", true, true),
+            ("helper", false, true),
+            ("other", false, true),
+        ] {
+            let user = UserId::parse(format!("@{localpart}:example.org")).unwrap();
+            for (id, may) in [("bridge", bridge), ("helper", helper)] {
+                let appservice = registry.by_id(id).unwrap();
+                assert_eq!(
+                    registry.may_make_user(&user, &appservice),
+                    may,
+                    "{localpart} {id}"
+                );
+            }
+        }
     }
 
     #[test]
