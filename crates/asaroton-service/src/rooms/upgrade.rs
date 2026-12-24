@@ -5,7 +5,12 @@ use ruma::room_version_rules::RoomIdFormatVersion;
 use ruma::{OwnedRoomId, OwnedUserId, RoomId, RoomVersionId, UserId, events::StateEventType};
 use serde_json::{Value, json};
 
-use super::{LocalEvent, create::CreateRoomRequest, pipeline::RoomContext, power::as_i64};
+use super::{
+    LocalEvent,
+    create::CreateRoomRequest,
+    pipeline::RoomContext,
+    power::{as_i64, integer_levels},
+};
 use crate::{Error, Result, Services};
 
 /// State event types copied into the new room, in the order they are sent.
@@ -95,7 +100,7 @@ impl Services {
             .state_content(old_room, &StateEventType::RoomPowerLevels, "")
             .await?;
         // Rooms with privileged creators must not list them in `users`.
-        let mut new_pl = old_pl.clone();
+        let mut new_pl = old_pl.clone().map(integer_levels);
         if new_rules.authorization.explicitly_privilege_room_creators
             && let Some(pl) = new_pl.as_mut()
             && let Some(Value::Object(users)) = pl.get_mut("users")

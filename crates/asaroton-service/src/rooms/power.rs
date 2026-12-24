@@ -20,9 +20,31 @@ fn pl_content(state: &StatePdus) -> Option<serde_json::Value> {
 pub(super) fn as_i64(v: Option<&serde_json::Value>, default: i64) -> i64 {
     match v {
         Some(serde_json::Value::Number(n)) => n.as_i64().unwrap_or(default),
-        Some(serde_json::Value::String(s)) => s.parse().unwrap_or(default),
+        Some(serde_json::Value::String(s)) => s.trim().parse().unwrap_or(default),
         _ => default,
     }
+}
+
+/// The content of an `m.room.power_levels` event with every level as an integer, the only form
+/// that room versions 10 and up allow.
+pub(super) fn integer_levels(mut content: serde_json::Value) -> serde_json::Value {
+    fn convert(level: &mut serde_json::Value) {
+        if let Some(number) = level.as_str().and_then(|s| s.trim().parse::<i64>().ok()) {
+            *level = number.into();
+        }
+    }
+    for value in content
+        .as_object_mut()
+        .into_iter()
+        .flat_map(|c| c.values_mut())
+    {
+        match value {
+            // Levels by user, by event type and for notifications.
+            serde_json::Value::Object(levels) => levels.values_mut().for_each(convert),
+            level => convert(level),
+        }
+    }
+    content
 }
 
 /// Creators of the room (room versions 12+ give them infinite power).
