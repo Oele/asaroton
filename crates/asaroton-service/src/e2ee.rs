@@ -6,7 +6,10 @@
 use std::collections::BTreeMap;
 
 use asaroton_store::OneTimeKeyRow;
-use ruma::{DeviceId, OwnedDeviceId, OwnedServerName, OwnedUserId, ServerName, UserId};
+use ruma::{
+    CanonicalJsonValue, DeviceId, OwnedDeviceId, OwnedServerName, OwnedUserId, ServerName, UserId,
+    serde::Base64, signatures::PublicKeyMap,
+};
 use serde_json::{Value, json};
 
 use crate::{Error, Notification, Result, Services};
@@ -35,6 +38,42 @@ pub const MAX_KEY_VALUE_BYTES: usize = 1024;
 pub const MAX_KEYS_PER_UPLOAD: usize = 200;
 /// One one-time or fallback key as JSON, in bytes.
 pub const MAX_ONE_TIME_KEY_BYTES: usize = 4096;
+
+/// The ID and the public key of a cross-signing key: exactly one, and the ID is its name.
+fn cross_signing_public_key(key: &Value) -> Option<(&str, &str)> {
+    let keys = key.get("keys")?.as_object()?;
+    let (id, public) = keys.iter().next()?;
+    let public = public.as_str()?;
+    (keys.len() == 1 && id.strip_prefix("ed25519:") == Some(public)).then_some((id, public))
+}
+
+/// Whether `key` has a signature of `user`'s master key, and it is right.
+fn signed_by_master(user: &UserId, key: &Value, master: &Value) -> bool {
+    let Some((id, public)) = cross_signing_public_key(master) else {
+        return false;
+    };
+    let Some(signature) = key
+        .get("signatures")
+        .and_then(|s| s.get(user.as_str())?.get(id))
+    else {
+        return false;
+    };
+    // Only this one: others, by devices for instance, say nothing here.
+    let mut object = key.clone();
+    object["signatures"] = json!({ user.as_str(): { id: signature } });
+    let Ok(CanonicalJsonValue::Object(object)) = CanonicalJsonValue::try_from(object) else {
+        return false;
+    };
+    let Ok(public) = Base64::parse(public) else {
+        return false;
+    };
+    let mut known = PublicKeyMap::new();
+    known
+        .entry(user.to_string())
+        .or_default()
+        .insert(id.to_owned(), public);
+    asaroton_core::signing::verify_json(&known, &object).is_ok()
+}
 
 /// Why uploaded device keys are not taken, if so: they must be of the form the spec gives
 /// (`algorithms` a list of names, `keys` and `signatures` maps to strings) and small.
@@ -301,6 +340,8 @@ impl Services {
     }
 
     /// `/keys/device_signing/upload`.
+    /// The self-signing and user-signing keys must be signed by the master key: the one that
+    /// comes with them, or else the one that is stored. Nothing is stored unless all is right.
     pub async fn upload_cross_signing_keys(
         &self,
         user_id: &UserId,
@@ -308,17 +349,69 @@ impl Services {
         self_signing: Option<Value>,
         user_signing: Option<Value>,
     ) -> Result<()> {
-        let mut changed = false;
-        for (ty, key) in [
+        let keys = [
             ("master", master),
             ("self_signing", self_signing),
             ("user_signing", user_signing),
-        ] {
-            if let Some(k) = key {
-                if k.get("user_id").and_then(|v| v.as_str()) != Some(user_id.as_str()) {
-                    return Err(Error::invalid_param(format!("{ty} key user_id mismatch")));
+        ];
+        for (ty, key) in &keys {
+            let Some(key) = key else { continue };
+            if key.get("user_id").and_then(|v| v.as_str()) != Some(user_id.as_str()) {
+                return Err(Error::invalid_param(format!("{ty} key user_id mismatch")));
+            }
+            let usage = key.get("usage").and_then(Value::as_array);
+            if !usage.is_some_and(|u| u.iter().any(|u| u == ty)) {
+                return Err(Error::invalid_param(format!("{ty} key without that usage")));
+            }
+            let Some((_, public)) = cross_signing_public_key(key) else {
+                return Err(Error::invalid_param(format!(
+                    "the {ty} key must have one ed25519 key, named after itself"
+                )));
+            };
+            // Signatures name a device or a key in the same way (spec: 403).
+            if self
+                .store
+                .get_device(user_id, public.into())
+                .await?
+                .is_some()
+            {
+                return Err(Error::forbidden("Key ID in use"));
+            }
+        }
+        if keys[1].1.is_some() || keys[2].1.is_some() {
+            let stored;
+            let master = if let Some(master) = &keys[0].1 {
+                master
+            } else {
+                stored = self
+                    .store
+                    .get_cross_signing_key(user_id, "master")
+                    .await?
+                    .ok_or_else(|| {
+                        Error::matrix(
+                            ruma::api::error::ErrorKind::MissingParam,
+                            http::StatusCode::BAD_REQUEST,
+                            "No master signing key is available.",
+                        )
+                    })?;
+                &stored
+            };
+            for (ty, key) in &keys[1..] {
+                if let Some(key) = key
+                    && !signed_by_master(user_id, key, master)
+                {
+                    return Err(Error::custom(
+                        "M_INVALID_SIGNATURE",
+                        http::StatusCode::BAD_REQUEST,
+                        format!("The {ty} key is not signed by the master key."),
+                    ));
                 }
-                self.store.set_cross_signing_key(user_id, ty, &k).await?;
+            }
+        }
+        let mut changed = false;
+        for (ty, key) in &keys {
+            if let Some(key) = key {
+                self.store.set_cross_signing_key(user_id, ty, key).await?;
                 changed = true;
             }
         }
