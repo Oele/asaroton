@@ -4,7 +4,8 @@
 A bridge registers users in its namespace without UIA, creates devices for them with
 `PUT /devices/{deviceId}`, acts as a given device with `?user_id=&device_id=`, and deletes
 devices with `DELETE /devices/{deviceId}` and `POST /delete_devices` without
-User-Interactive Authentication (it has no password to give). A normal user still needs UIA
+User-Interactive Authentication (it has no password to give). A device that the user does not
+have gives 400 M_UNKNOWN_DEVICE and is not made (tracker #479). A normal user still needs UIA
 to delete a device, and the access token of a user the bridge registered gives no appservice
 powers (before 2026-11-28 it could act as any user in the namespace). The bridge cannot act as a
 user of its namespace that was deactivated (tracker #153).
@@ -56,6 +57,32 @@ def run(hs, peers):
     st, r = hs.req("GET", f"/_matrix/client/v3/account/whoami?{as_user}&device_id=BRIDGEDEV1", None, AS_TOKEN)
     check(st == 200 and r.get("user_id") == user and r.get("device_id") == "BRIDGEDEV1",
           f"the bridge acts as one of them with ?device_id= ({st}, {r})")
+    st, r = hs.req("POST", f"/_matrix/client/v3/keys/upload?{as_user}&device_id=BRIDGEDEV1", {}, AS_TOKEN)
+    check(st == 200, f"also where a device is needed ({st}, {r.get('errcode')})")
+
+    print("-- devices that do not exist")
+
+    def devices(of):
+        st, r = hs.req("GET", f"/_matrix/client/v3/devices?user_id={q(of)}", None, AS_TOKEN)
+        return sorted(d["device_id"] for d in r["devices"])
+
+    def refused(params):
+        st, r = hs.req("GET", f"/_matrix/client/v3/account/whoami?{params}", None, AS_TOKEN)
+        return st == 400 and r.get("errcode") == "M_UNKNOWN_DEVICE", f"({st}, {r.get('errcode')})"
+
+    before = devices(user)
+    other, bot = f"@bridge_other:{SERVER_NAME}", f"@devicebridgebot:{SERVER_NAME}"
+    for params, what in [(f"{as_user}&device_id=NOSUCH", "one that nobody has"),
+                         (f"{as_user}&org.matrix.msc3202.device_id=NOSUCH", "one by the older name of the parameter"),
+                         (f"user_id={q(other)}&device_id=BRIDGEDEV1", "one of another user"),
+                         ("device_id=NOSUCH", "one of the bridge's own user")]:
+        ok, got = refused(params)
+        check(ok, f"the bridge does not act as {what} {got}")
+    st, r = hs.req("PUT", "/_matrix/client/v3/devices/BOTDEV", {}, AS_TOKEN)
+    st2, r2 = hs.req("GET", "/_matrix/client/v3/account/whoami?device_id=BOTDEV", None, AS_TOKEN)
+    check(st == 201 and st2 == 200 and r2.get("device_id") == "BOTDEV", f"its own user has one after PUT /devices, its first request ({st}, {st2}, {r2.get('device_id')})")
+    have = devices(user), devices(other), devices(bot)
+    check(have == (before, [], ["BOTDEV"]), f"and no others were made {have}")
 
     print("-- deleting them without UIA")
     st, r = hs.req("DELETE", f"/_matrix/client/v3/devices/BRIDGEDEV1?{as_user}", {}, AS_TOKEN)
@@ -65,6 +92,8 @@ def run(hs, peers):
     st, r = hs.req("GET", f"/_matrix/client/v3/devices?{as_user}", None, AS_TOKEN)
     left = sorted(d["device_id"] for d in r.get("devices", []))
     check(not ({"BRIDGEDEV1", "BRIDGEDEV2", "BRIDGEDEV3"} & set(left)), f"they are gone ({left})")
+    ok, got = refused(f"{as_user}&device_id=BRIDGEDEV1")
+    check(ok, f"and the bridge no longer acts as one {got}")
 
     print("-- a user's own token gives no appservice powers")
     st, r = hs.req("POST", "/_matrix/client/v3/register", {"type": "m.login.application_service", "username": "bridge_bob"}, AS_TOKEN)
@@ -73,6 +102,8 @@ def run(hs, peers):
                                                        "identifier": {"type": "m.id.user", "user": "bridge_alice"}}, AS_TOKEN)
     check(st == 200 and r.get("access_token"), f"the bridge logs in as its user ({st})")
     alice_token, alice_dev = r.get("access_token"), r.get("device_id")
+    st, r = hs.req("GET", f"/_matrix/client/v3/account/whoami?{as_user}&device_id={q(alice_dev)}", None, AS_TOKEN)
+    check(st == 200 and r.get("device_id") == alice_dev, f"and can act as the device of that login ({st})")
     st, r = hs.req("GET", f"/_matrix/client/v3/account/whoami?user_id={q('@bridge_bob:' + SERVER_NAME)}", None, alice_token)
     check(st == 200 and r.get("user_id") == user, f"with that user's token, ?user_id= does not act as another user ({st}, {r.get('user_id')})")
     st, r = hs.req("DELETE", f"/_matrix/client/v3/devices/{q(alice_dev)}", {}, alice_token)

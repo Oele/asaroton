@@ -116,7 +116,10 @@ def alias(name):
 
 def lookups(hs, token):
     print("-- third-party lookups")
-    as_bridged = f"user_id={quote(user('bridged_asker'))}&device_id=PHONE"
+    asker = f"user_id={quote(user('bridged_asker'))}"
+    st, r = hs.req("PUT", f"{API}/devices/PHONE?{asker}", {}, BRIDGE)
+    assert st == 201, r
+    as_bridged = f"{asker}&device_id=PHONE"
     for kind in ("user", "location"):
         for what, query, header, want in [
             ("a token in the address", f"nickname=ada&access_token={token}", None, [("nickname", "ada")]),

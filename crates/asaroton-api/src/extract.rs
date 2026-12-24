@@ -344,8 +344,8 @@ where
         if sender.as_ref().is_some_and(|s| s.locked) && !allowed_when_locked::<T>() {
             return Err(AuthError::Locked.into());
         }
-        // ... and as a specific device of that user via `?device_id=` (v1.17), created on
-        // first use.
+        // ... and as a specific device of that user via `?device_id=` (v1.17). They make the
+        // devices themselves, with `PUT /devices/{deviceId}` or by logging in.
         if let Some(s) = sender.as_mut()
             && s.appservice_id.is_some()
             && let Some(query) = req.uri().query()
@@ -359,16 +359,13 @@ where
             && !raw_device.is_empty()
         {
             let device_id = ruma::OwnedDeviceId::from(raw_device);
-            if services
-                .store
-                .get_device(&s.user_id, &device_id)
-                .await?
-                .is_none()
-            {
-                services
-                    .store
-                    .create_device(&s.user_id, &device_id, None)
-                    .await?;
+            let known = services.store.get_device(&s.user_id, &device_id).await?;
+            if known.is_none() {
+                return Err(Error::matrix(
+                    ruma::api::error::ErrorKind::UnknownDevice,
+                    http::StatusCode::BAD_REQUEST,
+                    "The user has no such device.",
+                ));
             }
             s.device_id = Some(device_id);
         }

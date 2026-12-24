@@ -810,8 +810,13 @@ pub async fn update_device(
                 .await?;
             Ok(axum::Json(serde_json::json!({})).into_response())
         }
-        // Application services create devices for their users this way (v1.17).
-        Err(asaroton_store::Error::NotFound(_)) if req.sender()?.appservice_id.is_some() => {
+        Err(asaroton_store::Error::NotFound(_)) => {
+            // Application services create devices for their users this way (v1.17).
+            let Some(service) = super::rooms::acting_appservice(&services, req.sender()?) else {
+                return Err(Error::not_found("Device not found."));
+            };
+            // The service's own user has no account before its first use.
+            services.ensure_appservice_user(&service, user_id).await?;
             services
                 .store
                 .create_device(
@@ -825,7 +830,6 @@ pub async fn update_device(
                 .await?;
             Ok((http::StatusCode::CREATED, axum::Json(serde_json::json!({}))).into_response())
         }
-        Err(asaroton_store::Error::NotFound(_)) => Err(Error::not_found("Device not found.")),
         Err(e) => Err(e.into()),
     }
 }
