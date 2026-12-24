@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """What an application service is asked for, and what its namespaces give it.
 
-Two of them listen next to the server. "bridge" has exclusive user and alias namespaces and
-ones that it shares; "logger" follows its users and aliases without having any to itself.
-Checked:
+Three of them listen next to the server. "bridge" has exclusive user and alias namespaces and
+ones that it shares; "logger" follows its users and aliases without having any to itself;
+"veteran" knows only the paths from before the specification had a version in them. Checked:
 
 - A third-party lookup passes on the fields of the client's query and nothing that was meant for
   this server: not the access token, nor whom an application service acts as (tracker #474).
@@ -23,6 +23,8 @@ Checked:
   when it is asked for, to clients and to other servers (tracker #477).
 - A service deactivates the users it made without a password; no other users and not its own
   (tracker #477).
+- A service that answers the paths of the specification with an error is asked at the older ones:
+  for users, aliases and lookups, and for the transactions (tracker #479).
 
 Needs what scripts/fedlab.py needs. Takes a few seconds.
 
@@ -36,10 +38,11 @@ from urllib.parse import parse_qsl, quote, unquote, urlsplit
 from fedlab import SERVER_NAME, SHARED_SECRET, check, lab_http_server, run_lab, signed_event
 
 API = "/_matrix/client/v3"
-BRIDGE, LOGGER = "as-token-of-the-bridge", "as-token-of-the-logger"
+BRIDGE, LOGGER, VETERAN = "as-token-of-the-bridge", "as-token-of-the-logger", "as-token-of-the-veteran"
 
 asked = []      # (service, path, query) of every request but the transactions
 answers = {}    # what a service does when it is asked for a user or an alias
+delivered = []  # (service, path, events) of every transaction that was accepted
 
 
 class Services(BaseHTTPRequestHandler):
@@ -57,13 +60,22 @@ class Services(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_PUT(self):
-        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+        _, service, path = self.path.split("/", 2)
+        if service == "veteran" and path.startswith("_matrix/"):
+            return self.reply(500, {})
+        delivered.append((service, path, body["events"]))
         self.reply(200, {})
 
     def do_GET(self):
         url = urlsplit(self.path)
         _, service, path = url.path.split("/", 2)
-        path = unquote(path).removeprefix("_matrix/app/v1/")
+        path = unquote(path)
+        if service == "veteran":
+            if path.startswith("_matrix/app/v1/"):
+                return self.reply(501, {})
+            path = path.removeprefix("_matrix/app/unstable/")
+        path = path.removeprefix("_matrix/app/v1/")
         if path.startswith("_matrix/app/unstable/") or self.headers.get("Authorization") != f"Bearer hs-token-of-the-{service}":
             return self.reply(404, {})
         asked.append((service, path, parse_qsl(url.query, keep_blank_values=True)))
@@ -91,12 +103,14 @@ NAMESPACES = {
                "aliases": [{"exclusive": True, "regex": "#bridged_.*"}, {"exclusive": False, "regex": "#shared_.*"}]},
     "logger": {"users": [{"exclusive": False, "regex": "@(bridge|guest_of_|logged_).*"}],
                "aliases": [{"exclusive": False, "regex": "#(bridged|shared|logged)_.*"}]},
+    "veteran": {"users": [{"exclusive": True, "regex": "@veteran_.*"}], "aliases": [{"exclusive": True, "regex": "#veteran_.*"}]},
 }
+PROTOCOLS = {"bridge": ["irc"], "logger": [], "veteran": ["icq"]}
 for name, namespaces in NAMESPACES.items():
     with open(os.path.join(REG_DIR, f"{name}.yaml"), "w") as f:
         json.dump({"id": name, "url": f"http://127.0.0.1:{listener.server_port}/{name}", "as_token": f"as-token-of-the-{name}",
                    "hs_token": f"hs-token-of-the-{name}", "sender_localpart": f"{name}bot", "namespaces": namespaces,
-                   "protocols": ["irc"] if name == "bridge" else []}, f)
+                   "protocols": PROTOCOLS[name]}, f)
 
 
 def questions(kind):
@@ -388,6 +402,46 @@ def directories(hs, mock, token, admin):
     check(st == 200 and listed(include_all_networks=True) == {channel, square}, f"a room that an administrator closed is gone from it ({st})")
 
 
+def older_paths(hs, token):
+    print("-- a service that knows only the older paths")
+    st, r = hs.req("POST", f"{API}/createRoom", {"preset": "public_chat"}, token)
+    assert st == 200, r
+    room = r["room_id"]
+
+    def register():
+        st, r = hs.req("POST", f"{API}/register", {"type": "m.login.application_service", "username": "veteran_ada"}, VETERAN)
+        assert st == 200, r
+
+    def make_alias():
+        st, r = hs.req("PUT", f"{API}/directory/room/{quote(alias('veteran_room'))}", {"room_id": room}, VETERAN)
+        assert st == 200, r
+
+    answers[user("veteran_ada")] = register
+    answers[alias("veteran_room")] = make_alias
+    st, r = hs.req("POST", f"{API}/rooms/{quote(room)}/invite", {"user_id": user("veteran_ada")}, token)
+    check(st == 200, f"it is asked for a user ({st}, {r.get('errcode')})")
+    st, r = hs.req("GET", f"{API}/directory/room/{quote(alias('veteran_room'))}")
+    check(st == 200 and r.get("room_id") == room, f"and for an alias ({st}, {r.get('errcode')})")
+    st, r = hs.req("GET", f"{API}/directory/room/{quote(alias('veteran_unknown'))}")
+    check(st == 502 and r.get("errcode") == "M_BAD_STATUS", f"an error is not the same as no such alias ({st}, {r.get('errcode')})")
+    st, r = hs.req("GET", f"{API}/thirdparty/protocol/icq", None, token)
+    check(st == 200 and "user_fields" in r, f"for its protocol ({st}, {r.get('errcode')})")
+    st, r = hs.req("GET", f"{API}/thirdparty/user/icq?nickname=ada", None, token)
+    last = asked[-1] if asked else None
+    check(st == 200 and last == ("veteran", "thirdparty/user/icq", [("nickname", "ada")]), f"and with a lookup ({st}, {last})")
+    st, r = hs.req("PUT", f"{API}/rooms/{quote(room)}/send/m.room.message/{uuid.uuid4().hex}", {"msgtype": "m.text", "body": "hello"}, token)
+    assert st == 200, r
+
+    def has(event_id):
+        return [path for service, path, events in delivered if service == "veteran" and event_id in [e.get("event_id") for e in events]]
+
+    deadline = time.time() + 20
+    while time.time() < deadline and not has(r["event_id"]):
+        time.sleep(0.1)
+    got = has(r["event_id"])
+    check(len(got) == 1 and got[0].startswith("transactions/"), f"it gets the events, once ({got})")
+
+
 def deactivation(hs, token):
     print("-- deactivating users")
 
@@ -429,6 +483,7 @@ def run(hs, peers):
     questions_about_aliases(hs, token)
     questions_about_users(hs, peers["mock"], token)
     directories(hs, peers["mock"], token, r["access_token"])
+    older_paths(hs, token)
     deactivation(hs, token)
 
 

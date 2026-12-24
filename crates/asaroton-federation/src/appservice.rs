@@ -44,24 +44,35 @@ impl Federation {
         Ok((a, url.trim_end_matches('/').to_owned()))
     }
 
+    /// Ask an appservice something: at the path of the specification, and after any other status
+    /// than success at the older one, as the specification says. `None` when neither knows it or
+    /// can be reached; another failure is an error, the first one when both fail.
+    async fn appservice_get(
+        &self,
+        id: &str,
+        paths: [String; 2],
+    ) -> ServiceResult<Option<reqwest::Response>> {
+        let (a, base) = self.appservice_base(id)?;
+        let client = plain_http();
+        let mut failure = None;
+        for path in paths {
+            let url = format!("{base}{path}");
+            match client.get(&url).bearer_auth(&a.hs_token).send().await {
+                Ok(r) if r.status().is_success() => return Ok(Some(r)),
+                Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => {}
+                Ok(r) => failure = failure.or(Some(bad_status(r.status(), None))),
+                Err(e) => tracing::debug!(appservice = id, error = %e, "query failed"),
+            }
+        }
+        failure.map_or(Ok(None), Err)
+    }
+
     /// `GET {url}/_matrix/app/v1/users/{userId}`: 200 means the appservice knows (and has
     /// registered) the user.
     pub async fn appservice_query_user(&self, id: &str, user: &UserId) -> ServiceResult<bool> {
-        let (a, base) = self.appservice_base(id)?;
-        let client = plain_http();
-        for path in [
-            format!("{base}/_matrix/app/v1/users/{}", urlencode(user.as_str())),
-            format!("{base}/users/{}", urlencode(user.as_str())),
-        ] {
-            let resp = client.get(&path).bearer_auth(&a.hs_token).send().await;
-            match resp {
-                Ok(r) if r.status().is_success() => return Ok(true),
-                Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => {}
-                Ok(r) => return Err(bad_status(r.status(), None)),
-                Err(e) => tracing::debug!(appservice = id, error = %e, "user query failed"),
-            }
-        }
-        Ok(false)
+        let path = format!("/users/{}", urlencode(user.as_str()));
+        let paths = [format!("/_matrix/app/v1{path}"), path];
+        Ok(self.appservice_get(id, paths).await?.is_some())
     }
 
     /// `GET {url}/_matrix/app/v1/rooms/{alias}`.
@@ -70,21 +81,9 @@ impl Federation {
         id: &str,
         alias: &RoomAliasId,
     ) -> ServiceResult<bool> {
-        let (a, base) = self.appservice_base(id)?;
-        let client = plain_http();
-        for path in [
-            format!("{base}/_matrix/app/v1/rooms/{}", urlencode(alias.as_str())),
-            format!("{base}/rooms/{}", urlencode(alias.as_str())),
-        ] {
-            let resp = client.get(&path).bearer_auth(&a.hs_token).send().await;
-            match resp {
-                Ok(r) if r.status().is_success() => return Ok(true),
-                Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => {}
-                Ok(r) => return Err(bad_status(r.status(), None)),
-                Err(e) => tracing::debug!(appservice = id, error = %e, "alias query failed"),
-            }
-        }
-        Ok(false)
+        let path = format!("/rooms/{}", urlencode(alias.as_str()));
+        let paths = [format!("/_matrix/app/v1{path}"), path];
+        Ok(self.appservice_get(id, paths).await?.is_some())
     }
 
     /// `GET {url}/_matrix/app/v1/thirdparty/{path}?{query}`.
@@ -94,8 +93,6 @@ impl Federation {
         path: &str,
         query: &[(String, String)],
     ) -> ServiceResult<Option<Value>> {
-        let (a, base) = self.appservice_base(id)?;
-        let client = plain_http();
         let qs: Vec<String> = query
             .iter()
             .map(|(k, v)| format!("{}={}", urlencode(k), urlencode(v)))
@@ -105,23 +102,11 @@ impl Federation {
         } else {
             format!("?{}", qs.join("&"))
         };
-        for url in [
-            format!("{base}/_matrix/app/v1/thirdparty/{path}{qs}"),
-            format!("{base}/_matrix/app/unstable/thirdparty/{path}{qs}"),
-        ] {
-            let resp = client.get(&url).bearer_auth(&a.hs_token).send().await;
-            match resp {
-                Ok(r) if r.status().is_success() => {
-                    return Ok(r.json::<Value>().await.ok());
-                }
-                Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => {}
-                Ok(r) => return Err(bad_status(r.status(), None)),
-                Err(e) => {
-                    tracing::debug!(appservice = id, error = %e, "third-party lookup failed");
-                }
-            }
-        }
-        Ok(None)
+        let paths = ["v1", "unstable"].map(|v| format!("/_matrix/app/{v}/thirdparty/{path}{qs}"));
+        Ok(match self.appservice_get(id, paths).await? {
+            Some(answer) => answer.json::<Value>().await.ok(),
+            None => None,
+        })
     }
 
     /// `POST {url}/_matrix/app/v1/ping`.
@@ -324,6 +309,8 @@ async fn push_pending(
     if !payload.is_empty() || !ephemeral.is_empty() {
         let base = a.url.as_deref().unwrap_or("").trim_end_matches('/');
         let client = plain_http();
+        // As in `appservice_get`: the older path after any failure, whose first status counts.
+        let mut failure = None;
         let mut ok = false;
         // Transaction IDs must be unique per transaction; ephemeral-only ones use the
         // receipt/typing positions so they never collide with event positions.
@@ -353,16 +340,14 @@ async fn push_pending(
                 break;
             }
             if resp.status() != reqwest::StatusCode::NOT_FOUND {
-                return Err(ServiceError::internal(format!(
-                    "appservice answered {}",
-                    resp.status()
-                )));
+                failure = failure.or(Some(resp.status()));
             }
         }
         if !ok {
-            return Err(ServiceError::internal(
-                "appservice does not accept transactions",
-            ));
+            return Err(ServiceError::internal(match failure {
+                Some(status) => format!("appservice answered {status}"),
+                None => "appservice does not accept transactions".to_owned(),
+            }));
         }
         tracing::debug!(appservice = %a.id, events = payload.len(), ephemeral = ephemeral.len(), txn = %txn_id, "appservice transaction sent");
     }
