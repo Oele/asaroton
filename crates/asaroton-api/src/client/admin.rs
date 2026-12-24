@@ -214,6 +214,7 @@ pub async fn put_user(
                                     .and_then(Value::as_str)
                                     .map(str::to_owned),
                                 is_guest: false,
+                                upgrades_guest: false,
                                 is_admin: body
                                     .get("admin")
                                     .and_then(Value::as_bool)

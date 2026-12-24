@@ -74,6 +74,35 @@ pub(super) async fn insert_user_with_pk(
     Ok((pk, row.try_into()?))
 }
 
+/// Make a guest who may log in an ordinary member with this password.
+pub(super) async fn upgrade_guest(
+    tx: &mut Transaction<'_, MySql>,
+    user: &UserId,
+    password_hash: &str,
+) -> Result<(i64, User)> {
+    let identity = user.as_str().as_bytes();
+    let pk = lock_account_id(tx, user)
+        .await?
+        .ok_or(Error::AlreadyExists("user"))?;
+    let upgraded = sqlx::query(
+        "UPDATE users SET is_guest=FALSE,password_hash=?,credential_version=credential_version+1
+         WHERE id=? AND is_guest AND NOT is_deactivated AND NOT is_locked",
+    )
+    .bind(password_hash)
+    .bind(pk)
+    .execute(&mut **tx)
+    .await?;
+    if upgraded.rows_affected() == 0 {
+        return Err(Error::AlreadyExists("user"));
+    }
+    let row = sqlx::query_as::<_, UserRow>(read_user_sql())
+        .bind(identity)
+        .bind(identity)
+        .fetch_one(&mut **tx)
+        .await?;
+    Ok((pk, row.try_into()?))
+}
+
 async fn insert_user(tx: &mut Transaction<'_, MySql>, user: NewUser) -> Result<User> {
     Ok(insert_user_with_pk(tx, user).await?.1)
 }

@@ -5,6 +5,7 @@ use sqlx::{PgConnection, Row};
 use super::{
     PostgresStore, account_email::lock_owned_mailboxes, threepids::attach_registration_email,
 };
+use crate::types::RegisteredAccount;
 use crate::{
     AccessToken, Device, Error, NewDeviceSession, NewUser, OauthAdminAccessState, RefreshRotation,
     RefreshToken, RegistrationEmail, Result, RotatedTokens, StreamOrdering, TokenGrant, Ts, User,
@@ -190,6 +191,22 @@ async fn insert_user(conn: &mut PgConnection, user: NewUser) -> Result<User> {
     })
 }
 
+async fn upgrade_guest(
+    conn: &mut PgConnection,
+    user: &UserId,
+    password_hash: &str,
+) -> Result<User> {
+    let row: Option<UserRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "UPDATE users SET is_guest = FALSE, password_hash = $2, credential_version = credential_version + 1
+         WHERE user_id = $1 AND is_guest AND NOT is_deactivated AND NOT is_locked RETURNING {USER_COLUMNS}"
+    )))
+    .bind(user.as_str())
+    .bind(password_hash)
+    .fetch_optional(conn)
+    .await?;
+    row.ok_or(Error::AlreadyExists("user"))?.try_into()
+}
+
 pub(super) async fn insert_device(
     conn: &mut PgConnection,
     user_id: &UserId,
@@ -239,6 +256,92 @@ pub(super) async fn remove_device(
         .execute(&mut *conn)
         .await?;
     Ok(())
+}
+
+impl PostgresStore {
+    /// Write the account and use up its registration evidence, or neither.
+    async fn store_registration(
+        &self,
+        account: RegisteredAccount<'_>,
+        invitation: Option<&str>,
+        terms: Option<(&str, &str)>,
+        email: Option<RegistrationEmail<'_>>,
+    ) -> Result<Option<User>> {
+        let mut tx = self.begin().await?;
+        let mut managed = None;
+        let mut legacy = None;
+        if let Some(evidence) = invitation {
+            let (digest, claim) = evidence
+                .split_once(':')
+                .map_or((evidence, None), |(digest, claim)| (digest, Some(claim)));
+            if crate::admin_registration::pg::locked(&mut tx, digest).await? {
+                managed = Some((digest, claim));
+            } else if claim.is_some() {
+                return Ok(None);
+            } else {
+                legacy = Some(digest);
+            }
+        }
+        if let Some(digest) = legacy {
+            let valid = sqlx::query_scalar::<_, bool>(
+                "WITH invitation AS MATERIALIZED (
+                    SELECT expires_ts FROM registration_invitations WHERE digest = $1 FOR UPDATE
+                 )
+                 SELECT expires_ts > EXTRACT(EPOCH FROM clock_timestamp()) * 1000 FROM invitation",
+            )
+            .bind(digest)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if valid != Some(true) {
+                return Ok(None);
+            }
+        }
+
+        let user = match account {
+            RegisteredAccount::New(user) => insert_user(&mut tx, user).await?,
+            RegisteredAccount::Guest {
+                user_id,
+                password_hash,
+            } => upgrade_guest(&mut tx, user_id, password_hash).await?,
+        };
+        if let Some((version, url)) = terms {
+            sqlx::query(
+                "INSERT INTO registration_terms_acceptances (user_id, version, url, accepted_ts)
+                 VALUES ($1, $2, $3, FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint)",
+            )
+            .bind(user.user_id.as_str())
+            .bind(version)
+            .bind(url)
+            .execute(&mut *tx)
+            .await?;
+        }
+        if let Some(email) = email {
+            attach_registration_email(&mut tx, &user.user_id, email).await?;
+        }
+        // Account creation can also wait on another transaction. Check the database clock
+        // after those writes, rolling back the account and acceptance if the invitation expired.
+        if let Some(digest) = legacy {
+            let consumed = sqlx::query(
+                "DELETE FROM registration_invitations WHERE digest = $1
+                 AND expires_ts > EXTRACT(EPOCH FROM clock_timestamp()) * 1000",
+            )
+            .bind(digest)
+            .execute(&mut *tx)
+            .await?;
+            if consumed.rows_affected() == 0 {
+                tx.rollback().await?;
+                return Ok(None);
+            }
+        }
+        if let Some((digest, claim)) = managed
+            && !crate::admin_registration::pg::spend(&mut tx, digest, claim).await?
+        {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        tx.commit().await?;
+        Ok(Some(user))
+    }
 }
 
 #[async_trait]
@@ -336,75 +439,24 @@ impl UserStore for PostgresStore {
         if invitation.is_none() && terms.is_none() && email.is_none() {
             return self.create_user(user).await.map(Some);
         }
+        self.store_registration(RegisteredAccount::New(user), invitation, terms, email)
+            .await
+    }
 
-        let mut tx = self.begin().await?;
-        let mut managed = None;
-        let mut legacy = None;
-        if let Some(evidence) = invitation {
-            let (digest, claim) = evidence
-                .split_once(':')
-                .map_or((evidence, None), |(digest, claim)| (digest, Some(claim)));
-            if crate::admin_registration::pg::locked(&mut tx, digest).await? {
-                managed = Some((digest, claim));
-            } else if claim.is_some() {
-                return Ok(None);
-            } else {
-                legacy = Some(digest);
-            }
-        }
-        if let Some(digest) = legacy {
-            let valid = sqlx::query_scalar::<_, bool>(
-                "WITH invitation AS MATERIALIZED (
-                    SELECT expires_ts FROM registration_invitations WHERE digest = $1 FOR UPDATE
-                 )
-                 SELECT expires_ts > EXTRACT(EPOCH FROM clock_timestamp()) * 1000 FROM invitation",
-            )
-            .bind(digest)
-            .fetch_optional(&mut *tx)
-            .await?;
-            if valid != Some(true) {
-                return Ok(None);
-            }
-        }
-
-        let user = insert_user(&mut tx, user).await?;
-        if let Some((version, url)) = terms {
-            sqlx::query(
-                "INSERT INTO registration_terms_acceptances (user_id, version, url, accepted_ts)
-                 VALUES ($1, $2, $3, FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint)",
-            )
-            .bind(user.user_id.as_str())
-            .bind(version)
-            .bind(url)
-            .execute(&mut *tx)
-            .await?;
-        }
-        if let Some(email) = email {
-            attach_registration_email(&mut tx, &user.user_id, email).await?;
-        }
-        // Account creation can also wait on another transaction. Check the database clock
-        // after those writes, rolling back the account and acceptance if the invitation expired.
-        if let Some(digest) = legacy {
-            let consumed = sqlx::query(
-                "DELETE FROM registration_invitations WHERE digest = $1
-                 AND expires_ts > EXTRACT(EPOCH FROM clock_timestamp()) * 1000",
-            )
-            .bind(digest)
-            .execute(&mut *tx)
-            .await?;
-            if consumed.rows_affected() == 0 {
-                tx.rollback().await?;
-                return Ok(None);
-            }
-        }
-        if let Some((digest, claim)) = managed
-            && !crate::admin_registration::pg::spend(&mut tx, digest, claim).await?
-        {
-            tx.rollback().await?;
-            return Ok(None);
-        }
-        tx.commit().await?;
-        Ok(Some(user))
+    async fn upgrade_guest(
+        &self,
+        guest: &UserId,
+        password_hash: &str,
+        invitation: Option<&str>,
+        terms: Option<(&str, &str)>,
+        email: Option<RegistrationEmail<'_>>,
+    ) -> Result<Option<User>> {
+        let account = RegisteredAccount::Guest {
+            user_id: guest,
+            password_hash,
+        };
+        self.store_registration(account, invitation, terms, email)
+            .await
     }
 
     async fn get_user(&self, user_id: &UserId) -> Result<Option<User>> {

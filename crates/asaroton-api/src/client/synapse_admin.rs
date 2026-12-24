@@ -102,6 +102,7 @@ async fn register_inner(
                 password: Some(body.password.clone()),
                 display_name: body.displayname.clone(),
                 is_guest: false,
+                upgrades_guest: false,
                 is_admin: body.admin,
                 appservice_id: None,
             },

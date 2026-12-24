@@ -279,3 +279,15 @@ async fn registration_evidence_survives_reopen() {
     verify(&reader).await;
     reader.close().await;
 }
+
+#[path = "../../../tests/fixtures/guest_upgrade.rs"]
+mod guest_upgrade;
+
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_guest_upgrade_test"]
+async fn a_guest_becomes_an_ordinary_user() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    let db = MySqlStore::connect(&url, 4).await.unwrap();
+    guest_upgrade::check(&db).await;
+    db.close().await;
+}

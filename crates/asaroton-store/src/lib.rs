@@ -138,6 +138,17 @@ pub trait UserStore:
         terms: Option<(&str, &str)>,
         email: Option<RegistrationEmail<'_>>,
     ) -> Result<Option<User>>;
+    /// Make a guest an ordinary member with this password, and store the same evidence with it
+    /// as with a new account. Devices, sessions, rooms and profile stay. `AlreadyExists` if the
+    /// account is not a guest's, or may not log in.
+    async fn upgrade_guest(
+        &self,
+        guest: &UserId,
+        password_hash: &str,
+        invitation: Option<&str>,
+        terms: Option<(&str, &str)>,
+        email: Option<RegistrationEmail<'_>>,
+    ) -> Result<Option<User>>;
     async fn get_user(&self, user_id: &UserId) -> Result<Option<User>>;
     async fn user_exists(&self, user_id: &UserId) -> Result<bool>;
     async fn count_users(&self) -> Result<i64>;

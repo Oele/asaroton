@@ -4,7 +4,11 @@ use std::borrow::Cow;
 use ruma::OwnedUserId;
 use sqlx::{MySql, MySqlConnection, Transaction};
 
-use super::{MySqlStore, accounts::insert_user_with_pk};
+use super::{
+    MySqlStore,
+    accounts::{insert_user_with_pk, upgrade_guest},
+};
+use crate::types::RegisteredAccount;
 use crate::{Error, NewUser, RegistrationEmail, Result, User};
 
 pub(super) const NOW_MS: &str = "TIMESTAMPDIFF(MICROSECOND,'1970-01-01',UTC_TIMESTAMP(3)) DIV 1000";
@@ -105,6 +109,18 @@ impl MySqlStore {
         if invitation.is_none() && terms.is_none() && email.is_none() {
             return self.create_user(user).await.map(Some);
         }
+        self.store_registration(RegisteredAccount::New(user), invitation, terms, email)
+            .await
+    }
+
+    /// Write the account and use up its registration evidence, or neither.
+    pub(super) async fn store_registration(
+        &self,
+        account: RegisteredAccount<'_>,
+        invitation: Option<&str>,
+        terms: Option<(&str, &str)>,
+        email: Option<RegistrationEmail<'_>>,
+    ) -> Result<Option<User>> {
         let mut tx = self.pool.begin().await?;
         let mut managed = None;
         let mut legacy = None;
@@ -133,7 +149,13 @@ impl MySqlStore {
                 return Ok(None);
             }
         }
-        let (pk, user) = insert_user_with_pk(&mut tx, user).await?;
+        let (pk, user) = match account {
+            RegisteredAccount::New(user) => insert_user_with_pk(&mut tx, user).await?,
+            RegisteredAccount::Guest {
+                user_id,
+                password_hash,
+            } => upgrade_guest(&mut tx, user_id, password_hash).await?,
+        };
         if let Some((version, url)) = terms {
             let sql = format!(
                 "INSERT INTO registration_terms_acceptances (user_pk,version,url,accepted_ts) VALUES (?,?,?,{NOW_MS})"

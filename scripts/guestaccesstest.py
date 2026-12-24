@@ -18,7 +18,10 @@ its rooms and has rooms itself:
     may not join, it gets no join; when it does not say, the join that it accepted is withdrawn,
     and an invitation with it. Only for a guest is it asked;
   * a guest whose leave the room's policy server refused leaves at a later attempt;
-  * a guest that a stopped server had not removed yet leaves when it starts again.
+  * a guest that a stopped server had not removed yet leaves when it starts again;
+  * a guest who registers with their access token keeps the account as an ordinary user
+    (#487): in the same rooms, on the same device, with a password, and no longer put out with
+    the guests. Not without the name, for another guest or user, or twice.
 
 Needs what scripts/fedlab.py needs. Runs on every storage (ASAROTON_LAB_BACKEND). Takes about
 ten seconds.
@@ -119,6 +122,51 @@ def scenario(hs, peers):
             after = f", and then: {membership(r['room_id'], gast)}"
         what = body["preset"] + (" and guests allowed" if "initial_state" in body else "")
         check(outcome((st, r)) == REFUSED, f"a guest cannot make a room, with {what}: {outcome((st, r))}{after}")
+
+    print("-- becoming an ordinary user")
+    gast2, g2 = guest()
+    home = room()
+    assert join(home, g2) == 200
+    name = lambda user: user[1:].split(":")[0]
+
+    def upgrade(username, token, **more):
+        body = {"password": "a guest no more 1", "guest_access_token": token, **more}
+        if username:
+            body["username"] = username
+        st, r = hs.req("POST", f"{API}/register", body)
+        if st == 401 and "session" in r:
+            body["auth"] = {"type": "m.login.dummy", "session": r["session"]}
+            st, r = hs.req("POST", f"{API}/register", body)
+        return st, r, body
+
+    for what, username, token, expected in (
+            ("without the name", None, g2, (400, "M_MISSING_PARAM")),
+            ("with the token of another guest", name(gast2), g, (403, "M_FORBIDDEN")),
+            ("with the token of an ordinary user", name(gast2), a, (403, "M_FORBIDDEN")),
+            ("with a token that is not one", name(gast2), "nonsense", (403, "M_FORBIDDEN")),
+            ("to the account of an ordinary user", name(alice), g2, (403, "M_FORBIDDEN")),
+            ("to Alice's with her own token", name(alice), a, (403, "M_FORBIDDEN")),
+            ("to a new name", "newname", g2, (403, "M_FORBIDDEN"))):
+        got = outcome(upgrade(username, token)[:2])
+        check(got == expected, f"a guest does not become a user {what} ({got})")
+    whoami = lambda token: hs.req("GET", f"{API}/account/whoami", None, token)[1]
+    check(whoami(g2).get("is_guest") is True, "and is still a guest then")
+    st, r, body = upgrade(name(gast2), g2, device_id="LAPTOP")
+    check(st == 200 and r.get("user_id") == gast2 and r.get("device_id") == "LAPTOP", f"with the name and token of the guest it is done ({st}, {r.get('user_id')}, {r.get('device_id')}, {r.get('error', '')})")
+    again = hs.req("POST", f"{API}/register", body)
+    check(again == (st, r), f"the last request again gets the same answer ({again[0]})")
+    both = [whoami(token).get("is_guest", False) for token in (g2, r.get("access_token"))]
+    check(both == [False, False], f"neither the old device nor the new one is a guest's now ({both})")
+    st, r = hs.req("POST", f"{API}/login", {"type": "m.login.password", "identifier": {"type": "m.id.user", "user": gast2}, "password": body["password"]})
+    check(st == 200, f"the password works ({st})")
+    got = outcome(upgrade(name(gast2), g2)[:2])
+    check(got == (403, "M_FORBIDDEN"), f"it cannot be done twice ({got})")
+    st, r = hs.req("POST", f"{API}/createRoom", {"preset": "private_chat"}, g2)
+    check(st == 200, f"the user can make a room now ({st})")
+    gast3, g3 = guest()
+    assert join(home, g3) == 200
+    set_access(home, "forbidden")
+    check(leaves(home, gast3) and membership(home, gast2) == "join", f"and stays in a room that puts out its guests ({membership(home, gast3)}, {membership(home, gast2)})")
 
     print("-- a room here that stops allowing guests")
     open_room = room()

@@ -40,6 +40,7 @@ STORE_TESTS = {
     "mysql::one_time_keys::tests::claims_and_fallback_survive_reopen": ("", False),
     "mysql::receipts::tests::receipt_publication_and_reads_survive_reopen": ("receipts", True),
     "mysql::redactions::tests::an_event_and_its_redaction_meet_in_any_order": ("redactions", False),
+    "mysql::registration::tests::a_guest_becomes_an_ordinary_user": ("guest_upgrade", False),
     "mysql::registration::tests::registration_evidence_survives_reopen": ("registration", True),
     "mysql::relations::tests::relations_and_threads_survive_reopen": ("relations", True),
     "mysql::room_directory::tests::directory_and_purge_survive_reopen": ("directory", True),

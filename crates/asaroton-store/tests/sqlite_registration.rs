@@ -301,3 +301,12 @@ async fn email_login_rechecks_exact_mailbox_ownership_and_password_revision() {
             .is_none()
     );
 }
+
+#[path = "fixtures/guest_upgrade.rs"]
+mod guest_upgrade;
+
+#[tokio::test]
+async fn a_guest_becomes_an_ordinary_user() {
+    let (_dir, store, _pool) = database().await;
+    guest_upgrade::check(&store).await;
+}

@@ -95,6 +95,9 @@ pub struct Registration {
     pub password: Option<String>,
     pub display_name: Option<String>,
     pub is_guest: bool,
+    /// The named account is there, as a guest's, and becomes an ordinary one. Whoever asks for
+    /// it has shown to be that guest.
+    pub upgrades_guest: bool,
     pub is_admin: bool,
     pub appservice_id: Option<String>,
 }
@@ -279,7 +282,17 @@ impl Services {
                 is_guest: reg.is_guest,
                 appservice_id: reg.appservice_id.clone(),
             };
-            let created = if invitation_digest.is_some() || terms.is_some() || email.is_some() {
+            let created = if reg.upgrades_guest {
+                let hash = (new_user.password_hash.as_deref())
+                    .ok_or_else(|| Error::invalid_param("A registration needs a password."))?;
+                let upgraded = self
+                    .store
+                    .upgrade_guest(&new_user.user_id, hash, invitation_digest, terms, email)
+                    .await;
+                // Its tokens are known as a guest's.
+                self.auth.forget_user(&new_user.user_id);
+                upgraded
+            } else if invitation_digest.is_some() || terms.is_some() || email.is_some() {
                 self.store
                     .create_user_with_registration_evidence(
                         new_user,

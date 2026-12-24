@@ -55,6 +55,17 @@ pub struct NewUser {
     pub appservice_id: Option<String>,
 }
 
+/// The account that a registration is for.
+#[derive(Clone, Debug)]
+pub(crate) enum RegisteredAccount<'a> {
+    New(NewUser),
+    /// A guest's, which becomes an ordinary one that signs in with this password.
+    Guest {
+        user_id: &'a UserId,
+        password_hash: &'a str,
+    },
+}
+
 /// A device belonging to a user.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {

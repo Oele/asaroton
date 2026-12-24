@@ -5769,6 +5769,14 @@ async fn who_is_put_out_of_a_room_has_left_it(pool: PgPool) {
     departures::check(&PostgresStore::from_pool(pool)).await;
 }
 
+#[path = "fixtures/guest_upgrade.rs"]
+mod guest_upgrade;
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_guest_becomes_an_ordinary_user(pool: PgPool) {
+    guest_upgrade::check(&PostgresStore::from_pool(pool)).await;
+}
+
 include!("fixtures/user_directory.rs");
 
 #[sqlx::test(migrations = "./migrations")]

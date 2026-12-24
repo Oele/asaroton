@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use asaroton_auth::{FinishedAnswer, Sender, StageResult, UiaOutcome, uia::VerifiedEmailSession};
+use asaroton_auth::{
+    AuthError, FinishedAnswer, Sender, StageResult, UiaOutcome, uia::VerifiedEmailSession,
+};
 use asaroton_service::{
     Services,
     account::{Registration, registration_invitation_digest, uia_request_digest},
@@ -187,6 +189,7 @@ async fn register_account(
                 password: None,
                 display_name: body.initial_device_display_name.clone(),
                 is_guest: false,
+                upgrades_guest: false,
                 is_admin: false,
                 appservice_id: sender.appservice_id.clone(),
             })
@@ -230,8 +233,17 @@ async fn register_account(
         return Ok(*answer);
     }
 
+    let upgrades_guest = match &body.guest_access_token {
+        Some(token) => {
+            check_upgrading_guest(&services, token, body.username.as_deref()).await?;
+            true
+        }
+        None => false,
+    };
+
     // Validate the username up front so clients get M_INVALID_USERNAME before UIA.
     if let Some(username) = &body.username
+        && !upgrades_guest
         && !services.is_username_available(username).await?
     {
         return Err(Error::matrix(
@@ -340,6 +352,7 @@ async fn register_account(
     let registration = Registration {
         localpart: body.username.clone(),
         password: Some(password),
+        upgrades_guest,
         ..Registration::default()
     };
     let user = services
@@ -370,6 +383,29 @@ async fn register_account(
     Ok(answer)
 }
 
+/// A guest who registers keeps their account, as an ordinary one: they name it, and show with an
+/// access token that it is theirs.
+async fn check_upgrading_guest(
+    services: &Services,
+    token: &str,
+    username: Option<&str>,
+) -> Result<()> {
+    let Some(username) = username else {
+        return Err(Error::missing_param(
+            "A guest who registers has to give the name of the guest account.",
+        ));
+    };
+    let user_id = services.validate_public_localpart(username)?;
+    match services.auth.authenticate(token).await {
+        Ok(guest) if guest.is_guest && guest.user_id == user_id => Ok(()),
+        Err(error @ (AuthError::Store(_) | AuthError::Unavailable(_))) => Err(error.into()),
+        // Not the error of the token itself, on which a client would log out.
+        Ok(_) | Err(_) => Err(Error::forbidden(
+            "That is not an access token of a guest account with this name.",
+        )),
+    }
+}
+
 /// Everything a registration asks for, apart from the authentication itself.
 fn registration_digest(session: &str, body: &register::v3::Request) -> [u8; 32] {
     let flag = |on: bool| Some(if on { "1" } else { "0" });
@@ -383,6 +419,7 @@ fn registration_digest(session: &str, body: &register::v3::Request) -> [u8; 32] 
             body.initial_device_display_name.as_deref(),
             flag(body.inhibit_login),
             flag(body.refresh_token),
+            body.guest_access_token.as_deref(),
         ],
     )
 }

@@ -7,6 +7,7 @@ use sqlx::SqliteConnection;
 
 use super::SqliteStore;
 use crate::account_rows::{USER_COLUMNS, UserRow};
+use crate::types::RegisteredAccount;
 use crate::{Error, NewUser, RegistrationEmail, Result, User, now_ts};
 
 pub(super) async fn insert_user(conn: &mut SqliteConnection, user: NewUser) -> Result<User> {
@@ -21,6 +22,22 @@ pub(super) async fn insert_user(conn: &mut SqliteConnection, user: NewUser) -> R
     .bind(user.is_guest)
     .bind(user.appservice_id)
     .bind(now_ts())
+    .fetch_optional(conn)
+    .await?;
+    row.ok_or(Error::AlreadyExists("user"))?.try_into()
+}
+
+async fn upgrade_guest(
+    conn: &mut SqliteConnection,
+    user: &UserId,
+    password_hash: &str,
+) -> Result<User> {
+    let row: Option<UserRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "UPDATE users SET is_guest = FALSE, password_hash = ?, credential_version = credential_version + 1
+         WHERE user_id = ? AND is_guest AND NOT is_deactivated AND NOT is_locked RETURNING {USER_COLUMNS}"
+    )))
+    .bind(password_hash)
+    .bind(user.as_str())
     .fetch_optional(conn)
     .await?;
     row.ok_or(Error::AlreadyExists("user"))?.try_into()
@@ -88,6 +105,18 @@ impl SqliteStore {
         if invitation.is_none() && terms.is_none() && email.is_none() {
             return self.create_user(user).await.map(Some);
         }
+        self.store_registration(RegisteredAccount::New(user), invitation, terms, email)
+            .await
+    }
+
+    /// Write the account and use up its registration evidence, or neither.
+    pub(super) async fn store_registration(
+        &self,
+        account: RegisteredAccount<'_>,
+        invitation: Option<&str>,
+        terms: Option<(&str, &str)>,
+        email: Option<RegistrationEmail<'_>>,
+    ) -> Result<Option<User>> {
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let mut managed = None;
         let mut legacy = None;
@@ -108,7 +137,13 @@ impl SqliteStore {
         {
             return Ok(None);
         }
-        let user = insert_user(&mut tx, user).await?;
+        let user = match account {
+            RegisteredAccount::New(user) => insert_user(&mut tx, user).await?,
+            RegisteredAccount::Guest {
+                user_id,
+                password_hash,
+            } => upgrade_guest(&mut tx, user_id, password_hash).await?,
+        };
         if let Some((version, url)) = terms {
             sqlx::query(
                 "INSERT INTO registration_terms_acceptances (user_id, version, url, accepted_ts)

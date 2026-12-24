@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use ruma::{DeviceId, OwnedUserId, UserId};
 
 use super::MySqlStore;
+use crate::types::RegisteredAccount;
 use crate::{
     AccessToken, Device, NewDeviceSession, NewUser, OauthAdminAccessState, RefreshRotation,
     RefreshToken, RegistrationEmail, Result, StreamOrdering, Ts, User, UserListQuery, UserStore,
@@ -74,6 +75,22 @@ impl UserStore for MySqlStore {
         email: Option<RegistrationEmail<'_>>,
     ) -> Result<Option<User>> {
         Self::create_user_with_registration_evidence(self, user, invitation, terms, email).await
+    }
+
+    async fn upgrade_guest(
+        &self,
+        guest: &UserId,
+        password_hash: &str,
+        invitation: Option<&str>,
+        terms: Option<(&str, &str)>,
+        email: Option<RegistrationEmail<'_>>,
+    ) -> Result<Option<User>> {
+        let account = RegisteredAccount::Guest {
+            user_id: guest,
+            password_hash,
+        };
+        self.store_registration(account, invitation, terms, email)
+            .await
     }
 
     async fn get_user(&self, user_id: &UserId) -> Result<Option<User>> {

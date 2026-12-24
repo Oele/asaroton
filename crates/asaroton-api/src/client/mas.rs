@@ -166,6 +166,7 @@ pub async fn provision_user(
                             password: None,
                             display_name: set_name.map(str::to_owned),
                             is_guest: false,
+                            upgrades_guest: false,
                             is_admin: false,
                             appservice_id: None,
                         })
