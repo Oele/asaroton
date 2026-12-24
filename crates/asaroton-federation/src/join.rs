@@ -1102,10 +1102,9 @@ impl Federation {
             Error::Rejected("This homeserver has no local record of the room.".into())
         })?;
         if !versions.is_empty() && !versions.contains(&room.room_version) {
-            return Err(Error::RemoteError {
-                server: origin.to_owned(),
-                status: http::StatusCode::BAD_REQUEST,
-                body: json!({ "errcode": "M_INCOMPATIBLE_ROOM_VERSION", "error": "The joining homeserver cannot use this room version.", "room_version": room.room_version }).to_string(),
+            return Err(Error::IncompatibleRoomVersion {
+                room_version: room.room_version,
+                message: "The joining homeserver cannot use this room version.",
             });
         }
         if !self.we_are_in_room_pub(room_id).await? {
@@ -1261,10 +1260,9 @@ impl Federation {
             Error::Rejected("This homeserver has no local record of the room.".into())
         })?;
         if !versions.is_empty() && !versions.contains(&room.room_version) {
-            return Err(Error::RemoteError {
-                server: origin.to_owned(),
-                status: http::StatusCode::BAD_REQUEST,
-                body: json!({ "errcode": "M_INCOMPATIBLE_ROOM_VERSION", "error": "The joining homeserver cannot use this room version.", "room_version": room.room_version }).to_string(),
+            return Err(Error::IncompatibleRoomVersion {
+                room_version: room.room_version,
+                message: "The joining homeserver cannot use this room version.",
             });
         }
         if !self.we_are_in_room_pub(room_id).await? {
@@ -1522,11 +1520,11 @@ impl Federation {
         stripped_state: Option<Vec<Value>>,
     ) -> Result<CanonicalJsonObject> {
         let services = &self.services;
-        let rules = room_version::rules(room_version).map_err(|_| Error::RemoteError {
-            server: origin.to_owned(),
-            status: http::StatusCode::BAD_REQUEST,
-            body: json!({ "errcode": "M_UNSUPPORTED_ROOM_VERSION", "error": "unsupported room version" }).to_string(),
-        })?;
+        let rules =
+            room_version::rules(room_version).map_err(|_| Error::IncompatibleRoomVersion {
+                room_version: room_version.clone(),
+                message: "This homeserver cannot use this room version.",
+            })?;
         let pdu = self
             .parse_and_verify_from(origin, raw.clone(), &rules, "invite", Some(room_version))
             .await?;

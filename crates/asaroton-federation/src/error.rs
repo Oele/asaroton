@@ -1,6 +1,6 @@
 //! Federation errors.
 
-use ruma::OwnedServerName;
+use ruma::{OwnedServerName, RoomVersionId, ServerName};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -26,6 +26,12 @@ pub enum Error {
     Unauthorized(String),
     #[error("event rejected: {0}")]
     Rejected(String),
+    /// A room version that one of the two servers cannot use, as this server tells the other.
+    #[error("{message} ({room_version})")]
+    IncompatibleRoomVersion {
+        room_version: RoomVersionId,
+        message: &'static str,
+    },
     #[error(transparent)]
     Service(#[from] asaroton_service::Error),
     #[error(transparent)]
@@ -83,6 +89,28 @@ fn shortened(body: &str) -> std::borrow::Cow<'_, str> {
     format!("{}… ({} bytes)", &body[..end], body.len()).into()
 }
 
+/// The body of an `M_INCOMPATIBLE_ROOM_VERSION` error.
+fn incompatible_room_version(room_version: Option<&str>, message: &str) -> serde_json::Value {
+    let mut body =
+        serde_json::json!({ "errcode": "M_INCOMPATIBLE_ROOM_VERSION", "error": message });
+    if let Some(version) = room_version {
+        body["room_version"] = version.into();
+    }
+    body
+}
+
+/// What a client is told when `server` answered `M_INCOMPATIBLE_ROOM_VERSION`: the same, with
+/// the version it gave. `None` for any other answer.
+fn relayed_room_version_error(server: &ServerName, body: &str) -> Option<serde_json::Value> {
+    let answer: serde_json::Value = serde_json::from_str(body).ok()?;
+    if answer.get("errcode")?.as_str()? != "M_INCOMPATIBLE_ROOM_VERSION" {
+        return None;
+    }
+    let text = |key: &str| answer.get(key).and_then(serde_json::Value::as_str);
+    let message = format!("{server}: {}", text("error").unwrap_or_default());
+    Some(incompatible_room_version(text("room_version"), &message))
+}
+
 impl From<Error> for asaroton_service::Error {
     fn from(e: Error) -> Self {
         use ruma::api::error::ErrorKind;
@@ -92,11 +120,26 @@ impl From<Error> for asaroton_service::Error {
             Error::Core(c) => c.into(),
             Error::Store(s) => s.into(),
             Error::Json(j) => j.into(),
+            Error::IncompatibleRoomVersion {
+                room_version,
+                message,
+            } => asaroton_service::Error::Relayed {
+                status: http::StatusCode::BAD_REQUEST,
+                body: incompatible_room_version(Some(room_version.as_str()), message),
+            },
             Error::RemoteError {
                 server,
                 status,
                 body,
             } => {
+                // This one says which version the room has, which a client needs to tell its
+                // user: `room_version` is required with it (tracker #452).
+                if status.is_client_error()
+                    && status != http::StatusCode::UNAUTHORIZED
+                    && let Some(body) = relayed_room_version_error(&server, &body)
+                {
+                    return asaroton_service::Error::Relayed { status, body };
+                }
                 // Pass through Matrix errors from the remote where sensible.
                 let (kind, message) = serde_json::from_str::<serde_json::Value>(&body)
                     .ok()
@@ -115,9 +158,7 @@ impl From<Error> for asaroton_service::Error {
                             let kind = match code.as_str() {
                                 "M_FORBIDDEN" => ErrorKind::Forbidden,
                                 "M_NOT_FOUND" => ErrorKind::NotFound,
-                                "M_UNSUPPORTED_ROOM_VERSION" | "M_INCOMPATIBLE_ROOM_VERSION" => {
-                                    ErrorKind::UnsupportedRoomVersion
-                                }
+                                "M_UNSUPPORTED_ROOM_VERSION" => ErrorKind::UnsupportedRoomVersion,
                                 "M_MISSING_PARAM" => ErrorKind::MissingParam,
                                 "M_INVALID_PARAM" => ErrorKind::InvalidParam,
                                 "M_BAD_JSON" => ErrorKind::BadJson,
@@ -238,6 +279,71 @@ mod tests {
             matches!(e, asaroton_service::Error::Matrix { status, .. } if status == http::StatusCode::FORBIDDEN),
             "{e:?}"
         );
+    }
+
+    #[test]
+    fn an_incompatible_room_version_keeps_its_code_and_version() {
+        use asaroton_service::Error as Service;
+        let own: Service = Error::IncompatibleRoomVersion {
+            room_version: ruma::RoomVersionId::V1,
+            message: "no",
+        }
+        .into();
+        let remote = |status, body: &str| -> Service {
+            Error::RemoteError {
+                server: server_name!("remote.example").to_owned(),
+                status,
+                body: body.to_owned(),
+            }
+            .into()
+        };
+        let refused = r#"{"errcode":"M_INCOMPATIBLE_ROOM_VERSION","error":"upgrade","room_version":"org.example.x"}"#;
+        for (e, version, message) in [
+            (own, "1", "no"),
+            (
+                remote(http::StatusCode::BAD_REQUEST, refused),
+                "org.example.x",
+                "remote.example: upgrade",
+            ),
+        ] {
+            let Service::Relayed { status, body } = e else {
+                panic!("{e:?}");
+            };
+            assert_eq!(status, http::StatusCode::BAD_REQUEST);
+            assert_eq!(
+                body,
+                serde_json::json!({
+                    "errcode": "M_INCOMPATIBLE_ROOM_VERSION", "error": message, "room_version": version,
+                })
+            );
+        }
+        // Never a 401 or a server's failure passed off as the client's.
+        for status in [
+            http::StatusCode::UNAUTHORIZED,
+            http::StatusCode::INTERNAL_SERVER_ERROR,
+        ] {
+            assert_eq!(
+                status_of(&remote(status, refused)),
+                http::StatusCode::BAD_GATEWAY
+            );
+        }
+        let other = remote(
+            http::StatusCode::BAD_REQUEST,
+            r#"{"errcode":"M_UNSUPPORTED_ROOM_VERSION","error":"no"}"#,
+        );
+        assert_eq!(
+            other.to_error_json()["errcode"],
+            "M_UNSUPPORTED_ROOM_VERSION"
+        );
+    }
+
+    fn status_of(e: &asaroton_service::Error) -> http::StatusCode {
+        match e {
+            asaroton_service::Error::Matrix { status, .. }
+            | asaroton_service::Error::Custom { status, .. }
+            | asaroton_service::Error::Relayed { status, .. } => *status,
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
