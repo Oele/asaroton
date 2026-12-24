@@ -434,6 +434,9 @@ pub trait RoomStore: Send + Sync {
     async fn memberships_for_user(&self, user_id: &UserId) -> Result<Vec<Membership>>;
     /// The rooms that these users are joined to, as their memberships.
     async fn joined_memberships_of(&self, users: &[OwnedUserId]) -> Result<Vec<Membership>>;
+    /// The guests of this server that are joined to `room`, or to any room, as their
+    /// memberships.
+    async fn joined_guests(&self, room: Option<&RoomId>) -> Result<Vec<Membership>>;
     /// For each of `room_ids` where `user_id` was ever joined or invited: the stream position
     /// of the first such membership event (account erasure: who was there before it).
     async fn first_member_positions(

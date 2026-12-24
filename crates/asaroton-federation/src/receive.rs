@@ -19,7 +19,7 @@ use std::{
 };
 
 use asaroton_core::{Pdu, auth, redaction, room_version, signing, state};
-use asaroton_service::{Notification, Services};
+use asaroton_service::{Notification, Services, rooms::guests::touches_guest_access};
 use asaroton_store::{CurrentStateDelta, EventState, PersistEvent, StateGroupId, StoredEvent};
 use futures::StreamExt;
 use ruma::{
@@ -1040,6 +1040,7 @@ impl Federation {
         };
 
         let delta_applied = delta.is_some();
+        let guest_access = touches_guest_access(&pdu, &current, delta.as_ref());
         // Someone who has lost the power to redact since may well have redacted old history.
         let powers = if backfilled { &state_before } else { &current };
         let event = PersistEvent {
@@ -1079,6 +1080,9 @@ impl Federation {
             }
         }
         services.notify_released(&persisted);
+        if guest_access {
+            services.recheck_guest_access(&room_id);
+        }
         Ok(if soft_failed {
             Outcome::SoftFailed
         } else {

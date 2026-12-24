@@ -498,6 +498,9 @@ impl Services {
             self.rtc_on_event(&pdu);
         }
         self.notify_released(&persisted);
+        if super::guests::touches_guest_access(&pdu, &ctx.state, None) {
+            self.recheck_guest_access(&ctx.room_id);
+        }
         // Fan out to the other servers in the room.
         let hooks = self.federation();
         let fanout = pdu.clone();

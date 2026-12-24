@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use crate::{
     Error, Result, Services,
     rooms::{
+        guests::{guests_may_join, guests_not_allowed},
         pipeline::{LocalEvent, RoomContext},
         power,
     },
@@ -137,6 +138,11 @@ impl Services {
 
         self.check_room_admission(room_id).await?;
         self.check_federation_members(room_id).await?;
+        if !guests_may_join(ctx.get(StateEventType::RoomGuestAccess, ""))
+            && self.is_guest(user).await?
+        {
+            return Err(guests_not_allowed());
+        }
         let mut content = self
             .join_content(user, reason, extra, client_content_wins)
             .await?;
@@ -392,6 +398,15 @@ impl Services {
     ) -> Result<Option<StoredEvent>> {
         let _guard = self.lock_room(room_id).await;
         let mut ctx = self.room_context(room_id).await?;
+        self.leave_locked(&mut ctx, user, reason).await
+    }
+
+    pub(crate) async fn leave_locked(
+        &self,
+        ctx: &mut RoomContext,
+        user: &UserId,
+        reason: Option<&str>,
+    ) -> Result<Option<StoredEvent>> {
         match ctx.membership(user) {
             Some(MembershipState::Join | MembershipState::Invite | MembershipState::Knock) => {}
             Some(MembershipState::Leave) => return Ok(None),
@@ -401,16 +416,13 @@ impl Services {
             _ => return Err(Error::forbidden("You are not in this room.")),
         }
         let content = self.member_content_for(user, "leave", reason).await?;
+        let room_id = ctx.room_id.clone();
         let ev = self
             .send_local_event_locked(
-                &mut ctx,
-                LocalEvent::new(
-                    room_id.to_owned(),
-                    user.to_owned(),
-                    TimelineEventType::RoomMember,
-                )
-                .state_key(user.as_str())
-                .content(&content)?,
+                ctx,
+                LocalEvent::new(room_id, user.to_owned(), TimelineEventType::RoomMember)
+                    .state_key(user.as_str())
+                    .content(&content)?,
             )
             .await?;
         Ok(Some(ev))

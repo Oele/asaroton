@@ -14,7 +14,7 @@ async fn check_user_directory(db: &dyn asaroton_store::Store) {
             password_hash: None,
             display_name: name.map(str::to_owned),
             is_admin: false,
-            is_guest: false,
+            is_guest: user == ben,
             appservice_id: None,
         })
         .await
@@ -158,4 +158,18 @@ async fn check_user_directory(db: &dyn asaroton_store::Store) {
         ]
     );
     assert_eq!(db.joined_memberships_of(&[]).await.unwrap().len(), 0);
+
+    // Ben is a guest: in one room, and no longer in another.
+    for (room, found) in [
+        (None, 1),
+        (Some("!read:here.test"), 1),
+        (Some("!open:here.test"), 0),
+        (Some("!left:there.test"), 0),
+    ] {
+        let room = room.map(|room| ruma::RoomId::parse(room).unwrap());
+        let guests = db.joined_guests(room.as_deref()).await.unwrap();
+        let guests: Vec<_> = guests.into_iter().map(|m| (m.user_id, m.room_id)).collect();
+        let expected = (ben.to_owned(), ids(&["!read:here.test"]).remove(0));
+        assert_eq!(guests, vec![expected; found], "{room:?}");
+    }
 }

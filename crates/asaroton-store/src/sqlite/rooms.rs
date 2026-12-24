@@ -178,6 +178,22 @@ impl RoomStore for SqliteStore {
         rows.into_iter().map(Membership::try_from).collect()
     }
 
+    async fn joined_guests(&self, room: Option<&RoomId>) -> Result<Vec<Membership>> {
+        let mut sql = format!(
+            "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships
+             WHERE membership = 'join' AND user_id IN (SELECT user_id FROM users WHERE is_guest)"
+        );
+        if room.is_some() {
+            sql.push_str(" AND room_id = ?");
+        }
+        let mut query = sqlx::query_as::<_, MembershipRow>(sqlx::AssertSqlSafe(sql));
+        if let Some(room) = room {
+            query = query.bind(room.as_str());
+        }
+        let rows = query.fetch_all(&self.readers).await?;
+        rows.into_iter().map(Membership::try_from).collect()
+    }
+
     async fn first_member_positions(
         &self,
         user: &UserId,

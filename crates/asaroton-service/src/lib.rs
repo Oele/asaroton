@@ -159,6 +159,8 @@ pub struct Services {
     pub(crate) room_locks: dashmap::DashMap<ruma::OwnedRoomId, Arc<tokio::sync::Mutex<()>>>,
     /// Rooms that `createRoom` is still writing, which sync does not show yet.
     pub(crate) rooms_in_the_making: rooms::making::RoomsInTheMaking,
+    /// Rooms whose guests may have to leave (see [`rooms::guests`]).
+    pub(crate) guest_access: rooms::guests::GuestAccessChanges,
     /// Transaction IDs that requests are answering right now (see [`txn`]).
     pub(crate) txn_turns: txn::Turns,
     pub(crate) announcements:
@@ -256,6 +258,7 @@ impl Services {
             started_at: std::time::Instant::now(),
             room_locks: dashmap::DashMap::new(),
             rooms_in_the_making: rooms::making::RoomsInTheMaking::default(),
+            guest_access: rooms::guests::GuestAccessChanges::default(),
             txn_turns: txn::Turns::default(),
             announcements: std::sync::OnceLock::new(),
             directory_text: directory::DirectoryText::default(),

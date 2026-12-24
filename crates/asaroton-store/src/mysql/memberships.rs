@@ -157,6 +157,22 @@ impl MySqlStore {
         .collect()
     }
 
+    pub async fn joined_guests(&self, room: Option<&RoomId>) -> Result<Vec<Membership>> {
+        let mut sql = format!(
+            "{MEMBERSHIPS} JOIN users u ON u.user_hash=m.user_hash AND u.user_id=m.user_id
+             WHERE u.is_guest AND CAST(m.membership AS BINARY)=_binary'join'"
+        );
+        if room.is_some() {
+            sql.push_str(" AND r.room_hash=UNHEX(SHA2(?,256)) AND r.room_id=?");
+        }
+        let mut query = sqlx::query_as::<_, MembershipRow>(sqlx::AssertSqlSafe(sql));
+        if let Some(room) = room.map(|room| room.as_str().as_bytes()) {
+            query = query.bind(room).bind(room);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        rows.into_iter().map(Membership::try_from).collect()
+    }
+
     pub async fn first_member_positions(
         &self,
         user: &UserId,

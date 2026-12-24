@@ -8,15 +8,21 @@ use asaroton_core::{
     builder::{EventRef, PduBuilder, event_refs},
     room_version, state,
 };
-use asaroton_service::federation_hooks::RemoteJoin;
+use asaroton_service::{
+    federation_hooks::RemoteJoin,
+    rooms::guests::{guests_may_join, guests_not_allowed},
+};
 use asaroton_store::{CurrentStateDelta, EventState, PersistEvent, RoomInfo, now_ts};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use ruma::{
     CanonicalJsonObject, CanonicalJsonValue, OwnedEventId, OwnedServerName, OwnedUserId, RoomId,
     RoomVersionId, ServerName, UInt, UserId,
-    api::federation::membership::{
-        create_invite, create_join_event, create_leave_event, prepare_join_event,
-        prepare_leave_event,
+    api::federation::{
+        membership::{
+            create_invite, create_join_event, create_leave_event, prepare_join_event,
+            prepare_leave_event,
+        },
+        space::get_hierarchy,
     },
     events::{StateEventType, TimelineEventType, room::member::MembershipState},
     room_version_rules::RoomVersionRules,
@@ -199,6 +205,14 @@ impl Federation {
         let rules = room_version::rules(&version)?;
         let template: Value = serde_json::from_str(mj_resp.event.get())?;
 
+        // Only this server knows that the user is a guest. The room's state says whether guests
+        // may join, but that comes with the answer to the join; so ask the resident first, and
+        // spare the room a member that comes and goes.
+        let is_guest = services.is_guest(user_id).await?;
+        if is_guest && self.refuses_guests(server, room_id).await {
+            return Ok(JoinAttempt::Refused(guests_not_allowed().into()));
+        }
+
         // Build our join event from the template, with our profile and timestamp, signed by us.
         let mut content = services.member_content_for(user_id, "join", reason).await?;
         if let Some(c) = template.get("content").and_then(|c| c.as_object())
@@ -241,17 +255,29 @@ impl Federation {
         let room_state = sj_resp.room_state;
         let checking = Instant::now();
 
-        let response = self
+        let mut response = self
             .check_join_response(server, room_id, join, &version, &rules, &room_state)
             .await;
+        let barred_guest = is_guest
+            && matches!(&response, Ok((_, _, state)) if !guests_may_join(
+                state.iter().find(|p| p.state_tuple() == Some((StateEventType::RoomGuestAccess, ""))),
+            ));
+        if barred_guest {
+            response = Err(guests_not_allowed().into());
+        }
         let (join, auth_chain, state_events) = match response {
             Ok(verified) => verified,
-            Err(error) if services.config.allowed_servers.is_some() => {
+            Err(error) if barred_guest || services.config.allowed_servers.is_some() => {
                 // A resident can accept our signed join before we learn who else is
-                // there. Withdraw on that server and do not try a different resident.
-                tracing::warn!(%server, %room_id, %error, "refusing a private federation join");
-                if let Err(e) = self.send_remote_leave(user_id, room_id, server).await {
-                    tracing::warn!(%server, %room_id, error = %e, "could not undo the join on the resident server");
+                // there, or that the room does not allow guests. Withdraw on that server
+                // and do not try a different resident.
+                tracing::warn!(%server, %room_id, %error, "refusing a join that the resident server accepted");
+                match self.send_remote_leave(user_id, room_id, server).await {
+                    Ok(leave) if barred_guest => self.close_invite(user_id, &leave).await?,
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!(%server, %room_id, error = %e, "could not undo the join on the resident server");
+                    }
                 }
                 return Ok(JoinAttempt::Refused(error));
             }
@@ -305,6 +331,15 @@ impl Federation {
             "joined a room on another server"
         );
         Ok(JoinAttempt::Joined)
+    }
+
+    /// Whether a resident server says that a room does not allow guests. It need not tell, so
+    /// this only spares us a join that would be withdrawn.
+    async fn refuses_guests(&self, server: &ServerName, room_id: &RoomId) -> bool {
+        let mut ask = get_hierarchy::v1::Request::new(room_id.to_owned());
+        ask.suggested_only = true;
+        let answer = self.client.send(server, ask).await;
+        answer.is_ok_and(|answer| !answer.room.summary.guest_can_join)
     }
 
     /// Validate the state returned by a resident before writing anything to the room.
@@ -721,6 +756,8 @@ impl Federation {
         if let Err(e) = services.store.hasten_awaiting_auth(room_id, now_ts()).await {
             tracing::warn!(%room_id, error = %e, "could not bring forward the events that were set aside");
         }
+        // The resident's state replaces what this server had of the room, if it was in it.
+        services.recheck_guest_access(room_id);
         Ok(())
     }
 
@@ -946,6 +983,18 @@ impl Federation {
             .auth_events(after)
             .build(&rules, &services.signing_key, &services.config.server_name)?;
         Ok(Some(leave))
+    }
+
+    /// The user left a room that they had joined over an invitation, without this server ever
+    /// being in it: the invitation is gone too.
+    async fn close_invite(&self, user_id: &UserId, leave: &Pdu) -> Result<()> {
+        let member = (self.services.store)
+            .get_membership(leave.room_id(), user_id)
+            .await?;
+        if member.is_some_and(|m| m.membership == MembershipState::Invite) {
+            self.record_remote_leave(user_id, leave).await?;
+        }
+        Ok(())
     }
 
     /// Record a leave from a room we are not in as an outlier that updates membership.
