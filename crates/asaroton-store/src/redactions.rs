@@ -1,0 +1,132 @@
+//! Redactions and the events they redact, whichever of the two is stored first (tracker #461).
+//!
+//! Each backend files a redaction in `waiting_redactions` as it stores it, and looks there
+//! whenever it stores an event. Both are judged in the transaction of that write, so that no
+//! reader finds an event with its content while a valid redaction of it is known.
+
+use asaroton_core::{Pdu, redaction::redact_pdu, room_version};
+use ruma::EventId;
+
+use crate::{Error, PersistEvent, Result, StoredEvent, StreamOrdering, postgres::EventRow};
+
+/// What a redaction may redact. It is decided when the redaction is received, by the power its
+/// sender has then: the event it names can arrive much later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedactionReach {
+    /// Every event of the room.
+    Room,
+    /// The events of all users of the sender's server.
+    Server,
+    /// The sender's own events.
+    Sender,
+}
+
+impl RedactionReach {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Room => "room",
+            Self::Server => "server",
+            Self::Sender => "sender",
+        }
+    }
+
+    fn parse(stored: &str) -> Result<Self> {
+        match stored {
+            "room" => Ok(Self::Room),
+            "server" => Ok(Self::Server),
+            "sender" => Ok(Self::Sender),
+            other => Err(Error::Corrupt(format!("reach of a redaction: {other}"))),
+        }
+    }
+
+    fn covers(self, redaction: &Pdu, target: &Pdu) -> bool {
+        let (by, of) = (redaction.sender(), target.sender());
+        redaction.room_id() == target.room_id()
+            && match self {
+                Self::Room => true,
+                Self::Server => by.server_name() == of.server_name(),
+                Self::Sender => by == of,
+            }
+    }
+}
+
+/// How a redaction is to be stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RedactionRule {
+    pub reach: RedactionReach,
+    /// Whether clients are not to see the redaction until it is applied (room versions 3 and
+    /// up). Before that, it is stored as soft-failed.
+    pub hold_back: bool,
+}
+
+impl RedactionRule {
+    /// The event that this redaction is to be applied to, if it counts at all.
+    pub(crate) fn target(ev: &PersistEvent) -> Option<&EventId> {
+        let accepted = !ev.pdu.rejected() && !ev.soft_failed;
+        // In room versions 1 and 2, where senders choose the event IDs, an event can name
+        // itself. That redacts nothing.
+        (ev.pdu.redacts()).filter(|target| accepted && *target != ev.pdu.event_id())
+    }
+}
+
+/// Whether an event with this ID can ever be stored and looked up. Text columns cannot hold
+/// NUL, and PostgreSQL indexes no very long values.
+pub(crate) fn can_be_filed(target: &EventId) -> bool {
+    target.as_str().len() <= 1024 && !target.as_str().contains('\0')
+}
+
+/// A row of `waiting_redactions` with its event.
+#[derive(sqlx::FromRow)]
+pub(crate) struct WaitingRow {
+    #[sqlx(flatten)]
+    event: EventRow,
+    reach: String,
+}
+
+/// What comes of the redactions that wait for one event.
+#[derive(Default)]
+pub(crate) struct Verdict {
+    /// The event's redacted form, unless it was redacted already or none may redact it.
+    pub(crate) redacted: Option<Pdu>,
+    /// The redactions that need not wait any longer, oldest first.
+    pub(crate) done: Vec<StoredEvent>,
+}
+
+/// Judge the redactions that wait for `target`, given oldest first. The first valid one
+/// redacts it; the others have nothing left to do, and are as valid.
+pub(crate) fn judge(target: EventRow, waiting: Vec<WaitingRow>) -> Result<Verdict> {
+    let rules = room_version::rules(&target.version()?)?;
+    let target = StoredEvent::try_from(target)?;
+    let mut verdict = Verdict::default();
+    for row in waiting {
+        let reach = RedactionReach::parse(&row.reach)?;
+        let redaction = StoredEvent::try_from(row.event)?;
+        if !reach.covers(&redaction.pdu, &target.pdu) {
+            continue;
+        }
+        if !target.redacted && verdict.redacted.is_none() {
+            match redact_pdu(&target.pdu, &rules, Some(&redaction.pdu)) {
+                Ok(redacted) => verdict.redacted = Some(redacted),
+                Err(error) => {
+                    // Not worth losing the event over.
+                    tracing::warn!(event = %target.event_id(), %error, "could not redact");
+                    continue;
+                }
+            }
+        }
+        // A rejected event is not there for clients. It may be accepted later on.
+        if !target.pdu.rejected() {
+            verdict.done.push(redaction);
+        }
+    }
+    Ok(verdict)
+}
+
+/// What a backend has done about the redactions that waited for one event.
+#[derive(Default)]
+pub(crate) struct Settled {
+    pub(crate) redacted: Option<Pdu>,
+    /// The redactions that got a new position, which waiting clients are to hear of.
+    pub(crate) released: Vec<(Pdu, StreamOrdering)>,
+    pub(crate) done: Vec<ruma::OwnedEventId>,
+}

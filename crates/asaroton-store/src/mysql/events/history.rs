@@ -98,6 +98,7 @@ impl MySqlStore {
             "UPDATE events e JOIN JSON_TABLE(?, '$[*]' COLUMNS (pk BIGINT PATH '$')) changed ON e.id=changed.pk
              SET e.rejected=FALSE"
         ).bind(sqlx::types::Json(&keys)).execute(&mut *tx).await?;
+        super::super::redactions::settle_accepted(&mut tx, event_ids).await?;
         let retain = self.retain_search_plaintext();
         for key in keys {
             super::super::search_index::refresh(&mut tx, key, retain).await?;

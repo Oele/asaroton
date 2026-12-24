@@ -357,6 +357,7 @@ impl RoomStore for PostgresStore {
             "DELETE FROM event_edges WHERE event_id IN (SELECT event_id FROM events WHERE room_id = $1)",
             "DELETE FROM event_auth WHERE event_id IN (SELECT event_id FROM events WHERE room_id = $1)",
             "DELETE FROM event_txn_ids WHERE event_id IN (SELECT event_id FROM events WHERE room_id = $1)",
+            "DELETE FROM waiting_redactions WHERE event_id IN (SELECT event_id FROM events WHERE room_id = $1)",
             "DELETE FROM federation_outbox WHERE event_id IN (SELECT event_id FROM events WHERE room_id = $1)",
             "DELETE FROM event_relations WHERE room_id = $1",
             "DELETE FROM event_search WHERE room_id = $1",
@@ -400,6 +401,7 @@ impl RoomStore for PostgresStore {
             "event_relations",
             "event_search",
             "receipts",
+            "waiting_redactions",
         ] {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {table} WHERE event_id IN ({selector})"

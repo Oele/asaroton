@@ -57,6 +57,7 @@ crate::admin_media::impl_admin_media!(
 );
 mod oauth;
 mod receipts;
+mod redactions;
 mod registration;
 mod relations;
 mod room_directory;

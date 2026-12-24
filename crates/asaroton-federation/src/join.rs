@@ -814,31 +814,34 @@ impl Federation {
                 kept += 1;
                 continue;
             }
-            if !aside {
+            // A redaction still has to be applied, so it is taken in anew, like an event that
+            // was set aside.
+            if !aside && p.event_type() != &TimelineEventType::RoomRedaction {
                 restored.push(p.event_id().to_owned());
                 continue;
             }
-            let Some(group) = joined_at else {
+            let Some(group) = (if aside { joined_at } else { ev.state_group }) else {
                 kept += 1;
                 continue;
             };
             let accepted = p.with_rejected(false);
-            let persisted = services
-                .store
-                .persist_event(PersistEvent {
-                    pdu: accepted.clone(),
-                    state: EventState::Existing(group),
-                    soft_failed: false,
-                    backfilled: false,
-                    stream_ordering: None,
-                    current_state_delta: None,
-                    forward_extremities: None,
-                })
-                .await?;
+            let event = PersistEvent {
+                pdu: accepted.clone(),
+                state: EventState::Existing(group),
+                soft_failed: false,
+                backfilled: false,
+                stream_ordering: None,
+                current_state_delta: None,
+                forward_extremities: None,
+            };
+            let persisted = services.persist_checked(event, rules, &current).await?;
             services.store.forget_awaiting_auth(p.event_id()).await?;
             self.event_cache
                 .insert(p.event_id().to_owned(), accepted.clone());
-            services.notify_room_event(&accepted, persisted.stream_ordering);
+            if !persisted.held_back {
+                services.notify_room_event(&accepted, persisted.stream_ordering);
+            }
+            services.notify_released(&persisted);
             placed += 1;
         }
         let cleared = services.store.clear_rejected(&restored).await?;

@@ -5751,6 +5751,14 @@ async fn the_keys_of_users_are_read_and_changed_together(pool: PgPool) {
     check_user_keys(&PostgresStore::from_pool(pool)).await;
 }
 
+#[path = "fixtures/waiting_redactions.rs"]
+mod waiting_redactions;
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_event_and_its_redaction_meet_in_any_order(pool: PgPool) {
+    waiting_redactions::check(&PostgresStore::from_pool(pool)).await;
+}
+
 include!("fixtures/user_directory.rs");
 
 #[sqlx::test(migrations = "./migrations")]

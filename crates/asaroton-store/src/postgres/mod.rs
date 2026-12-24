@@ -50,6 +50,7 @@ crate::admin_media::impl_admin_media!(
     "user_id="
 );
 mod oauth;
+mod room_turns;
 mod rooms;
 mod rtc;
 mod state;
@@ -84,6 +85,7 @@ pub struct PostgresStore {
     search_plaintext: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Which stream positions can be handed out (see [`streams`]); set up at first use.
     streams: std::sync::Arc<tokio::sync::OnceCell<streams::Streams>>,
+    room_turns: std::sync::Arc<room_turns::RoomTurns>,
 }
 
 impl PostgresStore {
@@ -98,6 +100,7 @@ impl PostgresStore {
             pool,
             search_plaintext: std::sync::Arc::default(),
             streams: std::sync::Arc::default(),
+            room_turns: std::sync::Arc::default(),
         })
     }
 
@@ -107,6 +110,7 @@ impl PostgresStore {
             pool,
             search_plaintext: std::sync::Arc::default(),
             streams: std::sync::Arc::default(),
+            room_turns: std::sync::Arc::default(),
         }
     }
 
@@ -354,13 +358,18 @@ pub(crate) struct EventRow {
 pub(crate) const EVENT_COLUMNS: &str = "e.stream_ordering, e.event_id, r.room_version, e.json, \
      e.state_group, e.rejected, e.soft_failed, e.outlier, e.original_json, e.received_ts";
 
+impl EventRow {
+    pub(crate) fn version(&self) -> Result<RoomVersionId> {
+        RoomVersionId::try_from(self.room_version.as_str())
+            .map_err(|e| Error::Corrupt(format!("room version: {e}")))
+    }
+}
+
 impl TryFrom<EventRow> for StoredEvent {
     type Error = Error;
 
     fn try_from(row: EventRow) -> Result<Self> {
-        let version = RoomVersionId::try_from(row.room_version.as_str())
-            .map_err(|e| Error::Corrupt(format!("room version: {e}")))?;
-        let rules = room_version::rules(&version)?;
+        let rules = room_version::rules(&row.version()?)?;
         let event_id = ruma::OwnedEventId::try_from(row.event_id.as_str())
             .map_err(|e| Error::Corrupt(format!("event id: {e}")))?;
         let raw = asaroton_core::canonical::from_str(&row.json)?;
@@ -615,6 +624,10 @@ mod tests {
             (
                 53,
                 "09419c35ae19ec366a8b3a41e12b6f6191c88503e0e6686b8846f14e3d791c3f5c922104b75277d9c60126f25c9b84c3",
+            ),
+            (
+                54,
+                "d0ac714832f720038381d27be18b88c103fd78ade2b349e1dc52584a76f723067b43e926891bd54c3a2c928023b5970e",
             ),
         ];
         let actual: Vec<(i64, String)> = MIGRATOR

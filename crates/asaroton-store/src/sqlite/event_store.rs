@@ -2,9 +2,9 @@
 
 use super::SqliteStore;
 use crate::{
-    AuthCiter, AwaitingAuth, Direction, EventStore, PersistEvent, PersistedEvent, RelationRow,
-    Result, SearchHit, SearchQuery, StateGroupId, StoredEvent, StreamOrdering, StreamPositions,
-    SyncStream, ThreadSummary, Ts,
+    AuthCiter, AwaitingAuth, Direction, EventStore, PersistEvent, PersistedEvent, RedactionRule,
+    RelationRow, Result, SearchHit, SearchQuery, StateGroupId, StoredEvent, StreamOrdering,
+    StreamPositions, SyncStream, ThreadSummary, Ts,
 };
 use asaroton_core::Pdu;
 use async_trait::async_trait;
@@ -45,6 +45,14 @@ impl EventStore for SqliteStore {
 
     async fn persist_events(&self, events: Vec<PersistEvent>) -> Result<Vec<PersistedEvent>> {
         Self::persist_events(self, events).await
+    }
+
+    async fn persist_redaction(
+        &self,
+        event: PersistEvent,
+        rule: RedactionRule,
+    ) -> Result<PersistedEvent> {
+        Self::persist_redaction(self, event, rule).await
     }
 
     async fn event_at_timestamp(

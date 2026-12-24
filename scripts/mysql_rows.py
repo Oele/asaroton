@@ -71,6 +71,7 @@ JOINED = {
         "stream_ordering": "e.stream_ordering"}),
     "to_device_messages": (DEVICE, {"user_id": "u.user_id", "device_id": "v.device_id"}),
     "user_threepids": (USER, {"user_id": "u.user_id"}),
+    "waiting_redactions": (EVENT, {"event_id": "e.event_id"}),
     "users": ("LEFT JOIN {db}.registration_email_signups g ON g.user_pk = t.id",
               {"email_signup": "g.user_pk IS NOT NULL"}),
 }

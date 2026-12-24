@@ -1029,18 +1029,18 @@ impl Federation {
         };
 
         let delta_applied = delta.is_some();
-        let persisted = services
-            .store
-            .persist_event(PersistEvent {
-                pdu: pdu.clone(),
-                state,
-                soft_failed,
-                backfilled,
-                stream_ordering,
-                current_state_delta: delta,
-                forward_extremities: extremities,
-            })
-            .await?;
+        // Someone who has lost the power to redact since may well have redacted old history.
+        let powers = if backfilled { &state_before } else { &current };
+        let event = PersistEvent {
+            pdu: pdu.clone(),
+            state,
+            soft_failed,
+            backfilled,
+            stream_ordering,
+            current_state_delta: delta,
+            forward_extremities: extremities,
+        };
+        let persisted = services.persist_checked(event, rules, powers).await?;
         self.event_cache
             .insert(pdu.event_id().to_owned(), pdu.clone());
         // An event stored before (an outlier, or one rejected then) keeps its old JSON above:
@@ -1049,11 +1049,6 @@ impl Federation {
             self.keep_policy_signature(&pdu, &via).await?;
         }
 
-        if pdu.event_type() == &ruma::events::TimelineEventType::RoomRedaction && !soft_failed {
-            services
-                .apply_redaction(&room_id, &pdu, rules, &current)
-                .await?;
-        }
         if pdu.event_type() == &ruma::events::TimelineEventType::RoomMember
             && pdu
                 .state_key()
@@ -1062,7 +1057,9 @@ impl Federation {
         {
             tracing::info!(event_id = %pdu.event_id(), state_key = ?pdu.state_key(), soft_failed, delta = delta_applied, "membership event for local user stored");
         }
-        if !soft_failed {
+        if persisted.held_back {
+            tracing::debug!(event_id = %pdu.event_id(), %room_id, "a redaction waits for an event that it may redact");
+        } else if !soft_failed {
             services.notify_room_event(&pdu, persisted.stream_ordering);
             services.rtc_on_event(&pdu);
             self.welcome_joining_server(&room_id, &pdu).await;
@@ -1070,6 +1067,7 @@ impl Federation {
                 self.recheck_soft_failed_sticky(&room_id).await;
             }
         }
+        services.notify_released(&persisted);
         Ok(if soft_failed {
             Outcome::SoftFailed
         } else {

@@ -12,7 +12,10 @@ use asaroton_core::{
     builder::{EventRef, PduBuilder},
     room_version,
 };
-use asaroton_store::{CurrentStateDelta, EventState, PersistEvent, StoredEvent};
+use asaroton_store::{
+    CurrentStateDelta, EventState, PersistEvent, PersistedEvent, RedactionReach, RedactionRule,
+    StoredEvent,
+};
 use ruma::{
     CanonicalJsonObject, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedUserId,
     RoomId, UInt,
@@ -517,22 +520,20 @@ impl Services {
             },
         };
 
-        let persisted = self
-            .store
-            .persist_event(PersistEvent {
-                pdu: pdu.clone(),
-                state,
-                soft_failed: false,
-                backfilled: false,
-                stream_ordering: None,
-                current_state_delta: delta,
-                forward_extremities: Some(
-                    std::iter::once(pdu.event_id().to_owned())
-                        .chain(ctx.unreferenced.iter().cloned())
-                        .collect(),
-                ),
-            })
-            .await?;
+        let event = PersistEvent {
+            pdu: pdu.clone(),
+            state,
+            soft_failed: false,
+            backfilled: false,
+            stream_ordering: None,
+            current_state_delta: delta,
+            forward_extremities: Some(
+                std::iter::once(pdu.event_id().to_owned())
+                    .chain(ctx.unreferenced.iter().cloned())
+                    .collect(),
+            ),
+        };
+        let persisted = self.persist_checked(event, &ctx.rules, &ctx.state).await?;
 
         // update the in-memory context for the next event in this batch
         if let Some((ty, key)) = pdu.state_tuple() {
@@ -546,16 +547,17 @@ impl Services {
         ctx.next_depth = u64::from(pdu.depth()) + 1;
 
         // side effects
-        if pdu.event_type() == &TimelineEventType::RoomRedaction {
-            self.apply_redaction(&ctx.room_id, &pdu, &ctx.rules, &ctx.state)
-                .await?;
-            // The redaction may have changed a state event's content behind the context.
+        if pdu.event_type() == &TimelineEventType::RoomRedaction || persisted.redacted.is_some() {
+            // The state in the context may still have the event as it was before.
             self.forget_room_context(&ctx.room_id);
         } else {
             self.cache_room_context(ctx);
         }
-        self.notify_room_event(&pdu, persisted.stream_ordering);
-        self.rtc_on_event(&pdu);
+        if !persisted.held_back {
+            self.notify_room_event(&pdu, persisted.stream_ordering);
+            self.rtc_on_event(&pdu);
+        }
+        self.notify_released(&persisted);
         // Fan out to the other servers in the room.
         let hooks = self.federation();
         let fanout = pdu.clone();
@@ -571,7 +573,7 @@ impl Services {
             pdu,
             stream_ordering: persisted.stream_ordering,
             state_group: persisted.state_group,
-            soft_failed: false,
+            soft_failed: persisted.held_back,
             outlier: false,
             redacted: false,
             redacted_thread_root: None,
@@ -579,38 +581,134 @@ impl Services {
         })
     }
 
-    /// Apply an accepted redaction event to its target if the sender is allowed to.
-    pub async fn apply_redaction(
+    /// Persist an event that passed its checks. A redaction is applied in the same write, or
+    /// waits there for the event it names; and an event that a redaction waits for is stored
+    /// in its redacted form (tracker #461). `state` is what the sender's power is read from.
+    pub async fn persist_checked(
         &self,
-        room_id: &RoomId,
-        redaction: &Pdu,
+        event: PersistEvent,
         rules: &RoomVersionRules,
         state: &StatePdus,
-    ) -> Result<()> {
-        let Some(target_id) = redaction.redacts() else {
-            return Ok(());
+    ) -> Result<PersistedEvent> {
+        let room_id = event.pdu.room_id().to_owned();
+        let rule = (event.pdu.event_type() == &TimelineEventType::RoomRedaction)
+            .then(|| redaction_rule(&event.pdu, &self.config.server_name, rules, state));
+        let stored = match rule {
+            Some(rule) => self.store.persist_redaction(event, rule).await?,
+            None => self.store.persist_event(event).await?,
         };
-        let Some(target) = self.store.get_event(target_id).await? else {
-            return Ok(());
-        };
-        if target.pdu.room_id() != room_id || target.redacted {
-            return Ok(());
+        if (rule.is_some() && !stored.held_back) || stored.redacted.is_some() {
+            self.unread_cache.invalidate(&room_id);
+            // It may have changed a state event's content behind the context.
+            self.forget_room_context(&room_id);
         }
-        let allowed = target.pdu.sender() == redaction.sender()
-            || super::power::can(state, redaction.sender(), "redact", rules);
-        if !allowed {
-            return Ok(());
+        Ok(stored)
+    }
+
+    /// Tell waiting syncs about the redactions that were held back until this event came.
+    pub fn notify_released(&self, stored: &PersistedEvent) {
+        for (redaction, position) in &stored.released {
+            self.notify_room_event(redaction, *position);
         }
-        let redacted = asaroton_core::redaction::redact_pdu(&target.pdu, rules, Some(redaction))?;
-        self.store.redact_event(target_id, &redacted).await?;
-        self.unread_cache.invalidate(room_id);
-        Ok(())
+    }
+}
+
+/// What a redaction that passed its checks may redact, and whether clients may see it before
+/// it is applied.
+fn redaction_rule(
+    redaction: &Pdu,
+    our_server: &ruma::ServerName,
+    rules: &RoomVersionRules,
+    state: &StatePdus,
+) -> RedactionRule {
+    // In room versions 1 and 2 authorization rule 11 compares the redaction with the event it
+    // names: one that passed is valid. Later versions accept every redaction and leave it to
+    // the servers when to apply it.
+    let judged = rules.authorization.special_case_room_redaction;
+    let sender = redaction.sender();
+    let ours = sender.server_name() == our_server;
+    let reach = if (judged && !ours) || super::power::can(state, sender, "redact", rules) {
+        RedactionReach::Room
+    } else if ours {
+        // That a server may redact for all its users is for the others to go by. Here it is
+        // known which of them asks.
+        RedactionReach::Sender
+    } else {
+        RedactionReach::Server
+    };
+    RedactionRule {
+        reach,
+        hold_back: !judged,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_PREV_EVENTS, choose_prev_events};
+    use asaroton_core::{SigningKey, builder::PduBuilder, room_version};
+    use asaroton_store::RedactionReach::{self, Room, Sender, Server};
+    use ruma::{
+        RoomVersionId, event_id,
+        events::{StateEventType, TimelineEventType},
+        room_id, server_name,
+    };
+    use serde_json::json;
+
+    use super::{MAX_PREV_EVENTS, choose_prev_events, redaction_rule};
+
+    #[test]
+    fn what_a_redaction_reaches_depends_on_its_server_and_its_senders_power() {
+        let key = SigningKey::from_seed(&[1; 32], "k1").unwrap();
+        let rule = |version: &RoomVersionId, sender: &str| {
+            let rules = room_version::rules(version).unwrap();
+            let build = |event: PduBuilder| {
+                (event.room_id(room_id!("!r:here.test").to_owned()))
+                    .build(&rules, &key, server_name!("here.test"))
+                    .unwrap()
+            };
+            let levels = build(
+                PduBuilder::new(
+                    "@mod:here.test".try_into().unwrap(),
+                    TimelineEventType::RoomPowerLevels,
+                )
+                .state_key("")
+                .content(&json!({ "users": { "@mod:here.test": 50, "@mod:far.test": 50 } }))
+                .unwrap(),
+            );
+            let redaction = build(
+                PduBuilder::new(sender.try_into().unwrap(), TimelineEventType::RoomRedaction)
+                    .redacts(event_id!("$x:far.test").to_owned()),
+            );
+            let state = [((StateEventType::RoomPowerLevels, String::new()), levels)].into();
+            redaction_rule(&redaction, server_name!("here.test"), &rules, &state)
+        };
+        let expected: [(&str, RedactionReach, RedactionReach); 4] = [
+            // Sender, in versions 1 and 2, and since.
+            ("@mod:here.test", Room, Room),
+            ("@mod:far.test", Room, Room),
+            // One of ours never gets at the events of another of our users this way.
+            ("@user:here.test", Sender, Sender),
+            // What the auth rules let through before version 3 is valid.
+            ("@user:far.test", Room, Server),
+        ];
+        for (sender, before, since) in expected {
+            for version in [RoomVersionId::V1, RoomVersionId::V2] {
+                let rule = rule(&version, sender);
+                assert_eq!(
+                    (rule.reach, rule.hold_back),
+                    (before, false),
+                    "{sender} {version}"
+                );
+            }
+            for version in [RoomVersionId::V3, RoomVersionId::V10, RoomVersionId::V11] {
+                let rule = rule(&version, sender);
+                assert_eq!(
+                    (rule.reach, rule.hold_back),
+                    (since, true),
+                    "{sender} {version}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn an_event_names_at_most_twenty_prev_events() {

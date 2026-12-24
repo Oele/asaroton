@@ -101,6 +101,7 @@ const TABLE_VERSIONS: &[(&str, i64)] = &[
     ("admin_account_types", 41),
     ("account_renewals", 44),
     ("event_resign_plan", 45),
+    ("waiting_redactions", 47),
 ];
 
 pub(super) const CREATE_HISTORY: &str = "CREATE TABLE IF NOT EXISTS asaroton_mysql_migrations (

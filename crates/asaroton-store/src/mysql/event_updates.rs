@@ -1,52 +1,60 @@
 //! Redaction and countersigning preserve the first complete signed PDU.
 use asaroton_core::{Pdu, canonical};
 use ruma::EventId;
+use sqlx::{MySql, Transaction};
 
 use super::{MySqlStore, streams};
 use crate::{Error, Result, SyncStream, types::with_event_signature};
 
+/// Replace the client-visible event and remove what the indexes have of it. The caller holds the
+/// event stream's lock.
+pub(super) async fn write_redacted(
+    tx: &mut Transaction<'_, MySql>,
+    event_id: &EventId,
+    redacted: &Pdu,
+) -> Result<()> {
+    let id = event_id.as_str().as_bytes();
+    let row: Option<(i64, Vec<u8>, String)> = sqlx::query_as(
+        "SELECT e.id,r.room_id,e.json FROM events e JOIN rooms r ON r.id=e.room_pk
+         WHERE e.event_hash=UNHEX(SHA2(?,256)) AND e.event_id=? FOR UPDATE",
+    )
+    .bind(id)
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((pk, room, current)) = row else {
+        return Ok(());
+    };
+    if redacted.event_id() != event_id || room != redacted.room_id().as_str().as_bytes() {
+        return Err(Error::Refused(
+            "redaction does not match stored event and room".into(),
+        ));
+    }
+    // The caller's copy may predate a concurrent countersignature.
+    // Keep the durable signature container on the new visible form.
+    let mut visible = redacted.raw().clone();
+    if let Some(signatures) = canonical::from_str(&current)?.remove("signatures") {
+        visible.insert("signatures".to_owned(), signatures);
+    }
+    sqlx::query("UPDATE events SET original_json=COALESCE(original_json,json), json=? WHERE id=?")
+        .bind(canonical::to_string(&visible))
+        .bind(pk)
+        .execute(&mut **tx)
+        .await?;
+    for delete in [
+        "DELETE FROM event_search WHERE event_pk=?",
+        "DELETE FROM event_relations WHERE event_pk=?",
+    ] {
+        sqlx::query(delete).bind(pk).execute(&mut **tx).await?;
+    }
+    Ok(())
+}
+
 impl MySqlStore {
-    /// Replace the client-visible event and remove the redacted relation in the same transaction.
     pub async fn redact_event(&self, event_id: &EventId, redacted: &Pdu) -> Result<()> {
-        let id = event_id.as_str().as_bytes();
         let mut tx = self.pool.begin().await?;
         streams::lock(&mut tx, SyncStream::Events).await?;
-        let row: Option<(i64, Vec<u8>, String)> = sqlx::query_as(
-            "SELECT e.id,r.room_id,e.json FROM events e JOIN rooms r ON r.id=e.room_pk
-             WHERE e.event_hash=UNHEX(SHA2(?,256)) AND e.event_id=? FOR UPDATE",
-        )
-        .bind(id)
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if let Some((pk, room, current)) = row {
-            if redacted.event_id() != event_id || room != redacted.room_id().as_str().as_bytes() {
-                return Err(Error::Refused(
-                    "redaction does not match stored event and room".into(),
-                ));
-            }
-            // The caller's copy may predate a concurrent countersignature.
-            // Keep the durable signature container on the new visible form.
-            let mut visible = redacted.raw().clone();
-            if let Some(signatures) = canonical::from_str(&current)?.remove("signatures") {
-                visible.insert("signatures".to_owned(), signatures);
-            }
-            sqlx::query(
-                "UPDATE events SET original_json=COALESCE(original_json,json), json=? WHERE id=?",
-            )
-            .bind(canonical::to_string(&visible))
-            .bind(pk)
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query("DELETE FROM event_search WHERE event_pk=?")
-                .bind(pk)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("DELETE FROM event_relations WHERE event_pk=?")
-                .bind(pk)
-                .execute(&mut *tx)
-                .await?;
-        }
+        write_redacted(&mut tx, event_id, redacted).await?;
         tx.commit().await?;
         Ok(())
     }

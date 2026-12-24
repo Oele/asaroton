@@ -935,6 +935,11 @@ pub(super) static TABLES: &[Table] = &[
             ..BY_ROOM_EVENT
         },
     },
+    on_mysql(
+        "waiting_redactions",
+        &[text("event_id"), text("redacts"), text("reach")],
+        BY_EVENT,
+    ),
     plain(
         "events_awaiting_auth",
         &[
@@ -1397,6 +1402,7 @@ pub(super) const REFERENCES: &[(&str, &str, &str, &str, Option<&str>)] = &[
     ),
     ("sticky_events", "event_id", "events", "event_id", None),
     ("soft_failed_sticky", "event_id", "events", "event_id", None),
+    ("waiting_redactions", "event_id", "events", "event_id", None),
 ];
 
 const OWN_ROOM: Option<&str> = Some("t.room_id");

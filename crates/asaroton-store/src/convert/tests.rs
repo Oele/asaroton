@@ -197,6 +197,7 @@ fn value(table: &str, column: Column, n: i64, nullable: bool) -> Value {
         ("admin_room_tasks", "status") => text("complete"),
         ("admin_room_tasks", "active_room" | "outcome" | "failure" | "task_owner") => Value::Null,
         ("moderation_reports", "kind") => text("event"),
+        ("waiting_redactions", "reach") => text("server"),
         ("support_requests", "phase") => text("closed"),
         ("support_reads", "operation") => text("rooms"),
         ("lithostroton_store", "expires_at") if n > 0 => {

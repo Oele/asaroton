@@ -386,7 +386,9 @@ impl SqliteStore {
         let result = sqlx::query_scalar("SELECT MIN(e.stream_ordering) FROM events e
             JOIN event_edges g ON g.event_id = e.event_id LEFT JOIN events p ON p.event_id = g.prev_event_id
             WHERE e.room_id = ? AND e.stream_ordering > ? AND NOT e.rejected AND NOT e.outlier
-              AND NOT e.soft_failed AND (p.event_id IS NULL OR (p.room_id = e.room_id AND p.outlier))")
+              -- A redaction may be held back because its target lies in the gap.
+              AND (NOT e.soft_failed OR EXISTS (SELECT 1 FROM waiting_redactions w WHERE w.event_id = e.event_id))
+              AND (p.event_id IS NULL OR (p.room_id = e.room_id AND p.outlier))")
             .bind(room.as_str())
             .bind(since)
             .fetch_one(&self.readers)

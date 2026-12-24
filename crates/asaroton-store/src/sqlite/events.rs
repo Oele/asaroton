@@ -7,14 +7,14 @@ use ruma::{EventId, OwnedEventId, RoomId};
 use sqlx::SqliteConnection;
 
 use super::{
-    SqliteStore,
+    SqliteStore, redactions,
     search_index::retain_plaintext,
     state::{apply_state_delta, group_for_event},
 };
 use crate::postgres::{EVENT_COLUMNS, EventRow};
 use crate::{
-    Error, EventState, PersistEvent, PersistedEvent, Result, RoomInfo, StoredEvent, StreamOrdering,
-    now_ts, uint_to_i64,
+    Error, EventState, PersistEvent, PersistedEvent, RedactionRule, Result, RoomInfo, StoredEvent,
+    StreamOrdering, now_ts, uint_to_i64,
 };
 
 impl SqliteStore {
@@ -47,7 +47,16 @@ impl SqliteStore {
 
     /// Store the event, its graph and its changes to room state in one transaction.
     pub async fn persist_event(&self, event: PersistEvent) -> Result<PersistedEvent> {
-        self.write_event(&event).await
+        self.write_event(&event, None).await
+    }
+
+    /// Store a redaction and apply it, or file it until its target is here.
+    pub async fn persist_redaction(
+        &self,
+        event: PersistEvent,
+        rule: RedactionRule,
+    ) -> Result<PersistedEvent> {
+        self.write_event(&event, Some(rule)).await
     }
 
     /// Events later in the batch can reference earlier writes, including state groups.
@@ -57,7 +66,7 @@ impl SqliteStore {
         let mut stored = Vec::with_capacity(events.len());
         let keep_plaintext = self.search_plaintext.load(Ordering::Relaxed);
         for event in &events {
-            stored.push(persist_one(&mut tx, event, keep_plaintext).await?);
+            stored.push(persist_one(&mut tx, event, None, keep_plaintext).await?);
         }
         tx.commit().await?;
         Ok(stored)
@@ -74,15 +83,20 @@ impl SqliteStore {
                 "expected an accepted non-sticky timeline event".into(),
             ));
         }
-        self.write_event(event).await
+        self.write_event(event, None).await
     }
 
-    async fn write_event(&self, event: &PersistEvent) -> Result<PersistedEvent> {
+    async fn write_event(
+        &self,
+        event: &PersistEvent,
+        redaction: Option<RedactionRule>,
+    ) -> Result<PersistedEvent> {
         let mut tx =
             crate::begin_event_transaction(self.writer.begin_with("BEGIN IMMEDIATE")).await?;
         let stored = persist_one(
             &mut tx,
             event,
+            redaction,
             self.search_plaintext.load(Ordering::Relaxed),
         )
         .await?;
@@ -127,6 +141,7 @@ impl SqliteStore {
         .bind(sqlx::types::Json(event_ids))
         .fetch_all(&mut *tx)
         .await?;
+        redactions::settle_accepted(&mut tx, event_ids).await?;
         if self.search_plaintext.load(Ordering::Relaxed) && !updated.is_empty() {
             retain_plaintext(&mut tx, &updated).await?;
         }
@@ -195,6 +210,7 @@ struct ExistingEvent {
 async fn persist_one(
     conn: &mut SqliteConnection,
     ev: &PersistEvent,
+    redaction: Option<RedactionRule>,
     keep_plaintext: bool,
 ) -> Result<PersistedEvent> {
     let pdu = &ev.pdu;
@@ -216,11 +232,11 @@ async fn persist_one(
             || (!old.outlier && !newly_accepted)
             || (old.outlier && !old.rejected && pdu.rejected())
         {
-            return Ok(PersistedEvent {
-                event_id: id.to_owned(),
-                stream_ordering: old.stream_ordering,
-                state_group: old.state_group,
-            });
+            return Ok(PersistedEvent::new(
+                id.to_owned(),
+                old.stream_ordering,
+                old.state_group,
+            ));
         }
     }
 
@@ -265,11 +281,9 @@ async fn persist_one(
     if let Some(extremities) = &ev.forward_extremities {
         set_forward_extremities(conn, pdu.room_id(), extremities).await?;
     }
-    Ok(PersistedEvent {
-        event_id: id.to_owned(),
-        stream_ordering: ordering,
-        state_group,
-    })
+    let mut stored = PersistedEvent::new(id.to_owned(), ordering, state_group);
+    redactions::settle_event(conn, ev, redaction, &mut stored).await?;
+    Ok(stored)
 }
 
 async fn set_forward_extremities(

@@ -77,6 +77,7 @@ mod migrations;
 mod oauth;
 mod one_time_keys;
 mod receipts;
+mod redactions;
 mod registration;
 mod relations;
 mod room_directory;

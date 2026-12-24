@@ -130,7 +130,9 @@ impl MySqlStore {
         Ok(sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT MIN(e.stream_ordering) {EVENTS} JOIN event_edges g ON g.event_pk = e.id
              LEFT JOIN events p ON p.event_hash = g.prev_hash AND p.event_id = g.prev_event_id
-             WHERE {ROOM} AND e.stream_ordering > ? AND {VISIBLE}
+             WHERE {ROOM} AND e.stream_ordering > ? AND NOT e.rejected AND NOT e.outlier
+               -- A redaction may be held back because its target lies in the gap.
+               AND (NOT e.soft_failed OR EXISTS (SELECT 1 FROM waiting_redactions w WHERE w.event_pk = e.id))
                AND (p.id IS NULL OR (p.room_pk = e.room_pk AND p.outlier))"
         )))
         .bind(room)

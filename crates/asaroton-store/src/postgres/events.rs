@@ -5,10 +5,11 @@ use sqlx::{FromRow, PgConnection, Row};
 use std::time::{Duration, Instant};
 
 use super::{EVENT_COLUMNS, EventRow, PostgresStore, strings};
+use crate::redactions::{Settled, Verdict, WaitingRow, can_be_filed, judge};
 use crate::{
     AuthCiter, AwaitingAuth, Direction, Error, EventState, EventStore, PersistEvent,
-    PersistedEvent, RelationRow, Result, SearchHit, SearchMode, SearchQuery, StoredEvent,
-    StreamOrdering, ThreadSummary, now_ts, parse_ids, uint_to_i64,
+    PersistedEvent, RedactionRule, RelationRow, Result, SearchHit, SearchMode, SearchQuery,
+    StoredEvent, StreamOrdering, ThreadSummary, now_ts, parse_ids, uint_to_i64,
 };
 use crate::{SyncStream as Stream, types::substring_terms};
 
@@ -25,9 +26,56 @@ fn takes_a_place_in_the_stream(ev: &PersistEvent) -> bool {
     !ev.backfilled && (!matches!(ev.state, EventState::Outlier) || ev.current_state_delta.is_some())
 }
 
+impl PostgresStore {
+    async fn persist_all(
+        &self,
+        events: Vec<PersistEvent>,
+        redaction: Option<RedactionRule>,
+    ) -> Result<Vec<PersistedEvent>> {
+        // Unlike the single-row writers, this is not moved into a task of its own. An event
+        // comes with steps that follow its write (the room's context, the wake-ups, sending
+        // it on, the transaction ID it answers), done by the caller under the room's lock.
+        // A caller that is dropped halfway has to take the write down with it, which the
+        // transaction does: nothing is stored, and the number it took stays unused. Dropped
+        // in the very moment of the commit, the event is stored without those steps. That is
+        // why the requests that send events are not dropped when their client hangs up (the
+        // API's router sees every request that writes through to the end); what is left are
+        // callers that fetch history for a request that reads.
+        let keep = self
+            .search_plaintext
+            .load(std::sync::atomic::Ordering::Relaxed);
+        // An event and its redaction written at the same time would not see each other. The
+        // turns come before the connection: whoever has a turn may still need one.
+        let _turns = self.room_turns.take(&events).await;
+        // The streams before the connection: setting them up needs the pool itself.
+        let streams = self.streams().await?;
+        // The connection before the registration: waiting for one is no part of the write.
+        let mut tx = crate::begin_event_transaction(self.begin()).await?;
+        let mut writing = events
+            .iter()
+            .any(takes_a_place_in_the_stream)
+            .then(|| streams.writing(Stream::Events));
+        let mut out = Vec::with_capacity(events.len());
+        for ev in events {
+            out.push(persist_one(&mut tx, ev, redaction, keep).await?);
+        }
+        tx.commit().await?;
+        if let Some(writing) = &mut writing {
+            for stored in &out {
+                writing.wrote(stored.stream_ordering);
+                for (_, position) in &stored.released {
+                    writing.wrote(*position);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 async fn persist_one(
     conn: &mut PgConnection,
     ev: PersistEvent,
+    redaction: Option<RedactionRule>,
     keep_plaintext: bool,
 ) -> Result<PersistedEvent> {
     let pdu = &ev.pdu;
@@ -35,17 +83,19 @@ async fn persist_one(
 
     // Idempotency: an event we already have is not written twice.
     if let Some(row) = sqlx::query(
-        "SELECT stream_ordering, state_group, outlier, rejected, received_ts FROM events WHERE event_id = $1",
+        "SELECT stream_ordering, state_group, outlier, rejected, received_ts,
+                original_json IS NOT NULL AS redacted
+           FROM events WHERE event_id = $1",
     )
     .bind(pdu.event_id().as_str())
     .fetch_optional(&mut *conn)
     .await?
     {
-        let existing = PersistedEvent {
-            event_id: pdu.event_id().to_owned(),
-            stream_ordering: row.get("stream_ordering"),
-            state_group: row.get("state_group"),
-        };
+        let existing = PersistedEvent::new(
+            pdu.event_id().to_owned(),
+            row.get("stream_ordering"),
+            row.get("state_group"),
+        );
         let placed = !matches!(ev.state, EventState::Outlier);
         let (was_outlier, was_rejected): (bool, bool) = (row.get("outlier"), row.get("rejected"));
         // Stored as rejected, and passing its checks on this later look: what it depends on
@@ -78,38 +128,35 @@ async fn persist_one(
                     .await?
                     .get(0),
             };
-            sqlx::query(
+            let waited_for: bool = sqlx::query_scalar(
                 "UPDATE events SET outlier = FALSE, state_group = $2, soft_failed = $3, stream_ordering = $4,
                         rejected = $5
-                 WHERE event_id = $1",
+                 WHERE event_id = $1
+                 RETURNING EXISTS (SELECT 1 FROM waiting_redactions WHERE redacts = $1)",
             )
             .bind(pdu.event_id().as_str())
             .bind(group)
             .bind(ev.soft_failed)
             .bind(new_ordering)
             .bind(pdu.rejected())
-            .execute(&mut *conn)
+            .fetch_one(&mut *conn)
             .await?;
-            if accepted_after_all {
+            // The text of a redacted event stays out of the indexes, whatever copy came in now.
+            if accepted_after_all && !row.get::<bool, _>("redacted") {
                 index_event(&mut *conn, pdu, new_ordering, keep_plaintext).await?;
             }
             if !ev.soft_failed && !pdu.rejected() {
                 record_sticky(&mut *conn, pdu, new_ordering, row.get("received_ts")).await?;
             }
-            let existing = PersistedEvent {
-                stream_ordering: new_ordering,
-                ..existing
-            };
             if let Some(delta) = &ev.current_state_delta {
                 super::state::apply_current_state_delta(&mut *conn, room_id, delta).await?;
             }
             if let Some(ext) = &ev.forward_extremities {
                 set_forward_extremities(&mut *conn, room_id, ext).await?;
             }
-            return Ok(PersistedEvent {
-                state_group: group,
-                ..existing
-            });
+            let mut placed = PersistedEvent::new(existing.event_id, new_ordering, group);
+            settle_event(&mut *conn, &ev, redaction, waited_for, &mut placed).await?;
+            return Ok(placed);
         }
         return Ok(existing);
     }
@@ -190,9 +237,9 @@ async fn persist_one(
             SELECT $2, $3, ev.stream_ordering, $7, to_tsvector('english', $19), $20 FROM ev
             WHERE $19::text IS NOT NULL AND NOT $11 ON CONFLICT DO NOTHING
          )
-         SELECT stream_ordering FROM ev"
+         SELECT stream_ordering, EXISTS (SELECT 1 FROM waiting_redactions WHERE redacts = $2) FROM ev"
     );
-    let stream_ordering: i64 = sqlx::query(sqlx::AssertSqlSafe(sql))
+    let (stream_ordering, waited_for): (i64, bool) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(ev.stream_ordering)
         .bind(pdu.event_id().as_str())
         .bind(room_id.as_str())
@@ -214,8 +261,7 @@ async fn persist_one(
         .bind(&search_text)
         .bind(search_text.as_deref().filter(|_| keep_plaintext))
         .fetch_one(&mut *conn)
-        .await?
-        .get(0);
+        .await?;
 
     if !outlier && !pdu.rejected() {
         if ev.soft_failed {
@@ -231,11 +277,154 @@ async fn persist_one(
         set_forward_extremities(&mut *conn, room_id, ext).await?;
     }
 
-    Ok(PersistedEvent {
-        event_id: pdu.event_id().to_owned(),
-        stream_ordering,
-        state_group,
-    })
+    let mut stored = PersistedEvent::new(pdu.event_id().to_owned(), stream_ordering, state_group);
+    settle_event(&mut *conn, &ev, redaction, waited_for, &mut stored).await?;
+    Ok(stored)
+}
+
+/// The last step of a write: apply the redactions that waited for the event, and the event
+/// itself if it is a redaction (see `crate::redactions`).
+async fn settle_event(
+    conn: &mut PgConnection,
+    ev: &PersistEvent,
+    redaction: Option<RedactionRule>,
+    waited_for: bool,
+    stored: &mut PersistedEvent,
+) -> Result<()> {
+    if waited_for {
+        let live = !ev.backfilled && !matches!(ev.state, EventState::Outlier);
+        let settled = settle_target(&mut *conn, &stored.event_id, live).await?;
+        stored.redacted = settled.redacted;
+        stored.released = settled.released;
+    }
+    let (Some(rule), Some(target)) = (redaction, RedactionRule::target(ev)) else {
+        return Ok(());
+    };
+    let mut done = Vec::new();
+    if can_be_filed(target) {
+        sqlx::query(
+            "INSERT INTO waiting_redactions (event_id, redacts, reach) VALUES ($1, $2, $3)
+             ON CONFLICT (event_id) DO NOTHING",
+        )
+        .bind(stored.event_id.as_str())
+        .bind(target.as_str())
+        .bind(rule.reach.as_str())
+        .execute(&mut *conn)
+        .await?;
+        done = settle_target(&mut *conn, target, false).await?.done;
+    }
+    if rule.hold_back && !done.contains(&stored.event_id) {
+        sqlx::query("UPDATE events SET soft_failed = TRUE WHERE event_id = $1")
+            .bind(stored.event_id.as_str())
+            .execute(&mut *conn)
+            .await?;
+        stored.held_back = true;
+    }
+    Ok(())
+}
+
+/// Judge the redactions that wait for `target`, if that is here. Those that were held back get
+/// a place in the stream after it if it is `live`: clients are past the place they have.
+async fn settle_target(conn: &mut PgConnection, target: &EventId, live: bool) -> Result<Settled> {
+    let sql = format!(
+        "SELECT {EVENT_COLUMNS}, w.reach FROM waiting_redactions w
+           JOIN events e ON e.event_id = w.event_id JOIN rooms r ON r.room_id = e.room_id
+          WHERE w.redacts = $1 ORDER BY e.stream_ordering"
+    );
+    let waiting: Vec<WaitingRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(target.as_str())
+        .fetch_all(&mut *conn)
+        .await?;
+    if waiting.is_empty() {
+        return Ok(Settled::default());
+    }
+    // Locked, so that a rejection which is being taken back meanwhile is seen here, or the
+    // redaction is seen there.
+    let sql = format!(
+        "SELECT {EVENT_COLUMNS} FROM events e JOIN rooms r ON r.room_id = e.room_id
+          WHERE e.event_id = $1 FOR UPDATE OF e"
+    );
+    let row: Option<EventRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(target.as_str())
+        .fetch_optional(&mut *conn)
+        .await?;
+    let Some(row) = row else {
+        return Ok(Settled::default());
+    };
+    let Verdict { redacted, done } = judge(row, waiting)?;
+    if let Some(redacted) = &redacted {
+        write_redacted(&mut *conn, target, redacted).await?;
+    }
+    let mut settled = Settled {
+        redacted,
+        ..Settled::default()
+    };
+    for redaction in done {
+        let id = redaction.event_id();
+        sqlx::query("DELETE FROM waiting_redactions WHERE event_id = $1")
+            .bind(id.as_str())
+            .execute(&mut *conn)
+            .await?;
+        if redaction.soft_failed {
+            let move_up = live && redaction.stream_ordering > 0;
+            let position: i64 = sqlx::query_scalar(
+                "UPDATE events SET soft_failed = FALSE,
+                        stream_ordering = CASE WHEN $2 THEN nextval('events_stream_seq') ELSE stream_ordering END
+                  WHERE event_id = $1 RETURNING stream_ordering",
+            )
+            .bind(id.as_str())
+            .bind(move_up)
+            .fetch_one(&mut *conn)
+            .await?;
+            if move_up {
+                move_index_rows(&mut *conn, id, position).await?;
+                settled.released.push((redaction.pdu.clone(), position));
+            }
+            record_sticky(&mut *conn, &redaction.pdu, position, redaction.received_ts).await?;
+        }
+        settled.done.push(id.to_owned());
+    }
+    Ok(settled)
+}
+
+/// Replace an event by its redacted form, and take it out of the indexes: a redacted event that
+/// can still be found by its old text, or that still counts as a reaction, is not redacted.
+async fn write_redacted(conn: &mut PgConnection, event_id: &EventId, redacted: &Pdu) -> Result<()> {
+    // The redacted form carries `unsigned.redacted_because`, which clients need; keep it.
+    sqlx::query(
+        "UPDATE events SET original_json = COALESCE(original_json, json), json = $2 WHERE event_id = $1",
+    )
+    .bind(event_id.as_str())
+    .bind(asaroton_core::canonical::to_string(redacted.raw()))
+    .execute(&mut *conn)
+    .await?;
+    for table in ["event_relations", "event_search"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {table} WHERE event_id = $1"
+        )))
+        .bind(event_id.as_str())
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// The index rows of an event carry its position: let them follow it to a new one.
+async fn move_index_rows(
+    conn: &mut PgConnection,
+    event_id: &EventId,
+    stream_ordering: i64,
+) -> Result<()> {
+    for table in ["event_relations", "event_search"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {table} SET stream_ordering = $2 WHERE event_id = $1"
+        )))
+        .bind(event_id.as_str())
+        .bind(stream_ordering)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
 }
 
 /// The most unexpired sticky events one sender may have in a room. Beyond it the oldest stop
@@ -603,16 +792,7 @@ impl EventStore for PostgresStore {
             return Ok(None);
         };
         let stream_ordering: i64 = row.get("stream_ordering");
-        // The index rows were written with the old position.
-        for table in ["event_relations", "event_search"] {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "UPDATE {table} SET stream_ordering = $2 WHERE event_id = $1"
-            )))
-            .bind(ev.event_id().as_str())
-            .bind(stream_ordering)
-            .execute(&mut *tx)
-            .await?;
-        }
+        move_index_rows(&mut tx, ev.event_id(), stream_ordering).await?;
         record_sticky(&mut tx, &ev.pdu, stream_ordering, row.get("received_ts")).await?;
         tx.commit().await?;
         writing.wrote(stream_ordering);
@@ -631,37 +811,18 @@ impl EventStore for PostgresStore {
     }
 
     async fn persist_events(&self, events: Vec<PersistEvent>) -> Result<Vec<PersistedEvent>> {
-        // Unlike the single-row writers, this is not moved into a task of its own. An event
-        // comes with steps that follow its write (the room's context, the wake-ups, sending
-        // it on, the transaction ID it answers), done by the caller under the room's lock.
-        // A caller that is dropped halfway has to take the write down with it, which the
-        // transaction does: nothing is stored, and the number it took stays unused. Dropped
-        // in the very moment of the commit, the event is stored without those steps. That is
-        // why the requests that send events are not dropped when their client hangs up (the
-        // API's router sees every request that writes through to the end); what is left are
-        // callers that fetch history for a request that reads.
-        let keep = self
-            .search_plaintext
-            .load(std::sync::atomic::Ordering::Relaxed);
-        // The streams before the connection: setting them up needs the pool itself.
-        let streams = self.streams().await?;
-        // The connection before the registration: waiting for one is no part of the write.
-        let mut tx = crate::begin_event_transaction(self.begin()).await?;
-        let mut writing = events
-            .iter()
-            .any(takes_a_place_in_the_stream)
-            .then(|| streams.writing(Stream::Events));
-        let mut out = Vec::with_capacity(events.len());
-        for ev in events {
-            out.push(persist_one(&mut tx, ev, keep).await?);
-        }
-        tx.commit().await?;
-        if let Some(writing) = &mut writing {
-            for stored in &out {
-                writing.wrote(stored.stream_ordering);
-            }
-        }
-        Ok(out)
+        self.persist_all(events, None).await
+    }
+
+    async fn persist_redaction(
+        &self,
+        event: PersistEvent,
+        rule: RedactionRule,
+    ) -> Result<PersistedEvent> {
+        self.persist_all(vec![event], Some(rule))
+            .await?
+            .pop()
+            .ok_or_else(|| Error::Corrupt("an event was written and nothing came back".into()))
     }
 
     fn stream_position_reportable(&self, stream: crate::SyncStream, position: i64) -> bool {
@@ -872,21 +1033,39 @@ impl EventStore for PostgresStore {
         if event_ids.is_empty() {
             return Ok(0);
         }
+        let keep = self
+            .search_plaintext
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let mut tx = self.begin().await?;
         let rows = sqlx::query(
             "UPDATE events SET rejected = FALSE WHERE event_id = ANY($1) AND rejected RETURNING event_id",
         )
         .bind(strings(event_ids))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
-        // What was left out of the indexes while the events were rejected.
         let restored = ids_from_rows(rows);
-        let keep = self
-            .search_plaintext
-            .load(std::sync::atomic::Ordering::Relaxed);
-        let mut conn = self.pool.acquire().await?;
-        for ev in self.get_events(&restored).await? {
-            index_event(&mut conn, &ev.pdu, ev.stream_ordering, keep).await?;
+        // Redactions that came while the events were rejected.
+        let waited_for =
+            sqlx::query("SELECT DISTINCT redacts FROM waiting_redactions WHERE redacts = ANY($1)")
+                .bind(strings(&restored))
+                .fetch_all(&mut *tx)
+                .await?;
+        for id in ids_from_rows(waited_for) {
+            settle_target(&mut tx, &id, false).await?;
         }
+        // What was left out of the indexes while the events were rejected.
+        let rows: Vec<EventRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {EVENT_COLUMNS} FROM events e JOIN rooms r ON r.room_id = e.room_id
+              WHERE e.event_id = ANY($1) AND e.original_json IS NULL"
+        )))
+        .bind(strings(&restored))
+        .fetch_all(&mut *tx)
+        .await?;
+        for row in rows {
+            let ev = StoredEvent::try_from(row)?;
+            index_event(&mut tx, &ev.pdu, ev.stream_ordering, keep).await?;
+        }
+        tx.commit().await?;
         Ok(restored.len() as u64)
     }
 
@@ -1038,26 +1217,8 @@ impl EventStore for PostgresStore {
     }
 
     async fn redact_event(&self, event_id: &EventId, redacted: &Pdu) -> Result<()> {
-        // The redacted form carries `unsigned.redacted_because`, which clients need; keep it.
-        let json = asaroton_core::canonical::to_string(redacted.raw());
-        // All or nothing: a redacted event that can still be found by its old text, or that
-        // still counts as a reaction, is not redacted.
         let mut tx = self.begin().await?;
-        sqlx::query(
-            "UPDATE events SET original_json = COALESCE(original_json, json), json = $2 WHERE event_id = $1",
-        )
-        .bind(event_id.as_str())
-        .bind(&json)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query("DELETE FROM event_relations WHERE event_id = $1")
-            .bind(event_id.as_str())
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM event_search WHERE event_id = $1")
-            .bind(event_id.as_str())
-            .execute(&mut *tx)
-            .await?;
+        write_redacted(&mut tx, event_id, redacted).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1540,7 +1701,9 @@ impl EventStore for PostgresStore {
             "SELECT MIN(e.stream_ordering) FROM event_edges g
                JOIN events e ON e.event_id = g.event_id
                LEFT JOIN events p ON p.event_id = g.prev_event_id
-              WHERE e.room_id = $1 AND e.stream_ordering > $2 AND NOT e.outlier AND NOT e.rejected AND NOT e.soft_failed
+              WHERE e.room_id = $1 AND e.stream_ordering > $2 AND NOT e.outlier AND NOT e.rejected
+                -- A redaction may be held back because its target lies in the gap.
+                AND (NOT e.soft_failed OR EXISTS (SELECT 1 FROM waiting_redactions w WHERE w.event_id = e.event_id))
                 AND (p.event_id IS NULL OR p.outlier)",
         )
         .bind(room_id.as_str())

@@ -1,0 +1,421 @@
+//! Every database gets the same events and redactions through the store's own interface, in every
+//! order, and has to come to the same end (tracker #461).
+use asaroton_core::{Pdu, SigningKey, builder::PduBuilder, room_version};
+use asaroton_store::{
+    Direction, EventState, PersistEvent, PersistedEvent, RedactionReach, RedactionRule, RoomInfo,
+    Store,
+};
+use ruma::{
+    MilliSecondsSinceUnixEpoch, OwnedRoomId, RoomId, RoomVersionId, UInt,
+    events::TimelineEventType, server_name,
+};
+use serde_json::{Value, json};
+
+const LATER: RedactionRule = RedactionRule {
+    reach: RedactionReach::Server,
+    hold_back: true,
+};
+
+struct Room<'a> {
+    db: &'a dyn Store,
+    id: OwnedRoomId,
+    group: i64,
+}
+
+impl<'a> Room<'a> {
+    async fn new(db: &'a dyn Store, id: &str) -> Self {
+        let id = RoomId::parse(id).unwrap();
+        let info = RoomInfo {
+            room_id: id.clone(),
+            room_version: RoomVersionId::V11,
+            creator: None,
+            is_public: false,
+            created_ts: 1,
+        };
+        assert!(db.create_room(info).await.unwrap());
+        let group = db.create_state_group(&id, None, &Vec::new()).await.unwrap();
+        Self { db, id, group }
+    }
+
+    /// A message, or a redaction right after the event it `redacts` (in the same room).
+    fn build(&self, sender: &str, content: &Value, redacts: Option<&Pdu>) -> PersistEvent {
+        let kind = match redacts {
+            Some(_) => TimelineEventType::RoomRedaction,
+            None => TimelineEventType::RoomMessage,
+        };
+        let mut builder = PduBuilder::new(sender.try_into().unwrap(), kind)
+            .room_id(self.id.clone())
+            .origin_server_ts(MilliSecondsSinceUnixEpoch(UInt::from(1u32)))
+            .content(content)
+            .unwrap();
+        if let Some(target) = redacts {
+            builder = builder.redacts(target.event_id().to_owned());
+            if target.room_id() == self.id {
+                builder = builder.prev_events([target.event_id().to_owned()]);
+            }
+        }
+        let pdu = builder
+            .build(
+                &room_version::rules(&RoomVersionId::V11).unwrap(),
+                &SigningKey::from_seed(&[46; 32], "redactions").unwrap(),
+                server_name!("far.test"),
+            )
+            .unwrap();
+        PersistEvent {
+            pdu,
+            state: EventState::Existing(self.group),
+            soft_failed: false,
+            backfilled: false,
+            stream_ordering: None,
+            current_state_delta: None,
+            forward_extremities: None,
+        }
+    }
+
+    fn message(&self, sender: &str, body: &str) -> PersistEvent {
+        self.build(sender, &json!({ "msgtype": "m.text", "body": body }), None)
+    }
+
+    fn redaction(&self, sender: &str, target: &PersistEvent) -> PersistEvent {
+        self.build(sender, &json!({}), Some(&target.pdu))
+    }
+
+    async fn put(&self, event: &PersistEvent) -> PersistedEvent {
+        self.db.persist_event(event.clone()).await.unwrap()
+    }
+
+    async fn redact(&self, event: &PersistEvent, rule: RedactionRule) -> PersistedEvent {
+        (self.db.persist_redaction(event.clone(), rule))
+            .await
+            .unwrap()
+    }
+
+    /// Whether the redaction is where clients find it.
+    async fn shown(&self, event: &PersistEvent) -> bool {
+        !self.stored(event).await.soft_failed
+    }
+
+    async fn stored(&self, event: &PersistEvent) -> asaroton_store::StoredEvent {
+        let id = event.pdu.event_id();
+        self.db.get_event(id).await.unwrap().unwrap()
+    }
+
+    /// By which event this one was redacted, after a look at whether it was altogether.
+    async fn redacted_by(&self, event: &PersistEvent) -> Option<String> {
+        redacted_by(&self.stored(event).await)
+    }
+
+    /// What a sync gets that has seen everything up to `after`.
+    async fn news(&self, after: i64) -> Vec<String> {
+        (self.db.events_after(after, 1000).await.unwrap().iter())
+            .filter(|ev| ev.pdu.room_id() == self.id)
+            .map(|ev| ev.event_id().to_string())
+            .collect()
+    }
+
+    async fn position(&self) -> i64 {
+        self.db.stream_positions().await.unwrap().events
+    }
+}
+
+fn id(event: &PersistEvent) -> String {
+    event.pdu.event_id().to_string()
+}
+
+fn redacted_by(stored: &asaroton_store::StoredEvent) -> Option<String> {
+    let json = stored.pdu.to_client_json();
+    let by = json["unsigned"]["redacted_because"]["event_id"]
+        .as_str()
+        .map(str::to_owned);
+    assert_eq!(stored.redacted, by.is_some());
+    assert_eq!(
+        json["content"].get("body").is_none(),
+        by.is_some(),
+        "{json}"
+    );
+    by
+}
+
+pub(crate) async fn check(db: &dyn Store) {
+    in_any_order(db).await;
+    who_may(db).await;
+    history(db).await;
+    rejected(db).await;
+    old_rooms(db).await;
+    not_counted(db).await;
+    side_by_side(db).await;
+}
+
+async fn in_any_order(db: &dyn Store) {
+    let room = Room::new(db, "!order:far.test").await;
+    // The usual order.
+    let message = room.message("@a:far.test", "one");
+    let redaction = room.redaction("@a:far.test", &message);
+    room.put(&message).await;
+    let stored = room.redact(&redaction, LATER).await;
+    assert!(!stored.held_back && stored.redacted.is_none() && stored.released.is_empty());
+    assert_eq!(room.redacted_by(&message).await, Some(id(&redaction)));
+    assert!(room.shown(&redaction).await);
+    // A second one is as valid, and the first stays the reason.
+    let again = room.redaction("@b:far.test", &message);
+    assert!(!room.redact(&again, LATER).await.held_back);
+    assert!(room.shown(&again).await);
+    assert_eq!(room.redacted_by(&message).await, Some(id(&redaction)));
+
+    // Two redactions before their event, and something after them.
+    let mut message = room.message("@a:far.test", "two");
+    let first = room.redaction("@a:far.test", &message);
+    let second = room.redaction("@b:far.test", &message);
+    for redaction in [&first, &second] {
+        assert!(room.redact(redaction, LATER).await.held_back);
+        assert!(!room.shown(redaction).await);
+    }
+    let between = room.put(&room.message("@a:far.test", "three")).await;
+    assert_eq!(room.news(between.stream_ordering - 1).await.len(), 1);
+    assert!(!room.news(0).await.contains(&id(&first)));
+    // Another copy of the same redaction changes nothing.
+    room.redact(&first, LATER).await;
+    assert!(!room.shown(&first).await);
+    let stored = room.put(&message).await;
+    assert_eq!(room.redacted_by(&message).await, Some(id(&first)));
+    let redacted = stored.redacted.as_ref().expect("the caller learns of it");
+    assert_eq!(redacted.to_client_json()["content"], json!({}));
+    let released: Vec<_> = (stored.released.iter())
+        .map(|(pdu, position)| (pdu.event_id().to_string(), *position))
+        .collect();
+    let at = stored.stream_ordering;
+    assert_eq!(released, [(id(&first), at + 1), (id(&second), at + 2)]);
+    // A client that had seen everything until now gets the event first.
+    assert_eq!(
+        room.news(between.stream_ordering).await,
+        [id(&message), id(&first), id(&second)]
+    );
+    assert_eq!(room.position().await, at + 2);
+    // Later copies do not hide it again or bring the text back.
+    room.redact(&first, LATER).await;
+    assert!(room.shown(&first).await);
+    message.backfilled = true;
+    room.put(&message).await;
+    assert_eq!(room.redacted_by(&message).await, Some(id(&first)));
+
+    // A redacted event no longer counts as a reply, whichever came first.
+    let root = room.message("@a:far.test", "root");
+    room.put(&root).await;
+    let thread = json!({ "msgtype": "m.text", "body": "reply",
+        "m.relates_to": { "rel_type": "m.thread", "event_id": root.pdu.event_id() } });
+    let reply = room.build("@a:far.test", &thread, None);
+    room.redact(&room.redaction("@a:far.test", &reply), LATER)
+        .await;
+    room.put(&reply).await;
+    let replies = db
+        .relations(
+            &room.id,
+            root.pdu.event_id(),
+            None,
+            None,
+            false,
+            None,
+            None,
+            Direction::Backwards,
+            10,
+        )
+        .await
+        .unwrap();
+    assert!(replies.is_empty());
+}
+
+async fn who_may(db: &dyn Store) {
+    let room = Room::new(db, "!who:far.test").await;
+    let rule = |reach| RedactionRule { reach, ..LATER };
+    let (server, sender) = (RedactionReach::Server, RedactionReach::Sender);
+    for early in [false, true] {
+        for (by, reach, may) in [
+            ("@a:far.test", sender, true),
+            ("@b:far.test", sender, false),
+            ("@b:far.test", server, true),
+            ("@a:near.test", server, false),
+            ("@a:near.test", RedactionReach::Room, true),
+        ] {
+            let message = room.message("@a:far.test", &format!("{by} {reach:?} {early}"));
+            let redaction = room.redaction(by, &message);
+            if !early {
+                room.put(&message).await;
+            }
+            let held_back = room.redact(&redaction, rule(reach)).await.held_back;
+            assert_eq!(held_back, early || !may, "{by} {reach:?} {early}");
+            if early {
+                let stored = room.put(&message).await;
+                assert_eq!(stored.released.len(), usize::from(may));
+            }
+            assert_eq!(room.shown(&redaction).await, may);
+            assert_eq!(
+                room.redacted_by(&message).await,
+                may.then(|| id(&redaction))
+            );
+            // One that may not leaves the event to another that may.
+            if !may {
+                let valid = room.redaction("@a:far.test", &message);
+                assert!(!room.redact(&valid, rule(sender)).await.held_back);
+                assert_eq!(room.redacted_by(&message).await, Some(id(&valid)));
+                assert!(!room.shown(&redaction).await);
+            }
+        }
+    }
+    // Not across rooms, whoever asks.
+    let other = Room::new(db, "!other:far.test").await;
+    let message = other.message("@a:far.test", "elsewhere");
+    for early in [true, false] {
+        let redaction = room.redaction(if early { "@a:far.test" } else { "@b:far.test" }, &message);
+        assert!(
+            room.redact(&redaction, rule(RedactionReach::Room))
+                .await
+                .held_back
+        );
+        other.put(&message).await;
+        assert!(!room.shown(&redaction).await);
+        assert_eq!(other.redacted_by(&message).await, None);
+    }
+}
+
+async fn history(db: &dyn Store) {
+    let room = Room::new(db, "!history:far.test").await;
+    let mut message = room.message("@a:far.test", "old");
+    message.backfilled = true;
+    let redaction = room.redaction("@a:far.test", &message);
+    let live = room.redact(&redaction, LATER).await;
+    assert!(live.held_back);
+    // Unseen as it is, history goes on behind it.
+    let gap = db.gap_position_since(&room.id, 0).await.unwrap();
+    assert_eq!(gap, Some(live.stream_ordering));
+    // The event comes with older history: clients that read back get both, and the
+    // redaction where it was.
+    let stored = room.put(&message).await;
+    assert!(stored.stream_ordering < 0 && stored.released.is_empty());
+    assert_eq!(room.redacted_by(&message).await, Some(id(&redaction)));
+    assert_eq!(room.news(0).await, [id(&redaction)]);
+    assert_eq!(
+        room.stored(&redaction).await.stream_ordering,
+        live.stream_ordering
+    );
+    assert_eq!(room.position().await, live.stream_ordering);
+
+    // With the room everything goes, also what still waits.
+    let mut message = room.message("@a:far.test", "gone");
+    room.redact(&room.redaction("@a:far.test", &message), LATER)
+        .await;
+    db.purge_room(&room.id).await.unwrap();
+    let room = Room::new(db, "!history:far.test").await;
+    message.state = EventState::Existing(room.group);
+    room.put(&message).await;
+    assert_eq!(room.redacted_by(&message).await, None);
+}
+
+async fn rejected(db: &dyn Store) {
+    let room = Room::new(db, "!rejected:far.test").await;
+    for early in [false, true] {
+        for anew in [false, true] {
+            let accepted = room.message("@a:far.test", &format!("{early} {anew}"));
+            let mut message = accepted.clone();
+            message.pdu = accepted.pdu.with_rejected(true);
+            if anew {
+                message.state = EventState::Outlier;
+            }
+            let redaction = room.redaction("@a:far.test", &accepted);
+            if !early {
+                room.put(&message).await;
+            }
+            assert!(room.redact(&redaction, LATER).await.held_back);
+            if early {
+                room.put(&message).await;
+            }
+            // For clients a rejected event is not there.
+            assert!(!room.shown(&redaction).await);
+            if anew {
+                let stored = room.put(&accepted).await;
+                assert_eq!(stored.released.len(), 1);
+                assert!(stored.released[0].1 > stored.stream_ordering);
+            } else {
+                let ids = [accepted.pdu.event_id().to_owned()];
+                assert_eq!(db.clear_rejected(&ids).await.unwrap(), 1);
+            }
+            assert!(room.shown(&redaction).await);
+            assert_eq!(room.redacted_by(&accepted).await, Some(id(&redaction)));
+        }
+    }
+    // A redaction that is accepted after all counts from then on.
+    for early in [false, true] {
+        let message = room.message("@a:far.test", &format!("redaction {early}"));
+        let accepted = room.redaction("@a:far.test", &message);
+        let mut redaction = accepted.clone();
+        redaction.pdu = accepted.pdu.with_rejected(true);
+        if early {
+            assert!(!room.redact(&redaction, LATER).await.held_back);
+            room.put(&message).await;
+        } else {
+            room.put(&message).await;
+            assert!(!room.redact(&redaction, LATER).await.held_back);
+        }
+        assert_eq!(room.redacted_by(&message).await, None);
+        assert!(!room.redact(&accepted, LATER).await.held_back);
+        assert!(room.shown(&redaction).await);
+        assert_eq!(room.redacted_by(&message).await, Some(id(&redaction)));
+    }
+}
+
+/// Room versions 1 and 2: the auth rules judge a redaction, and clients see it at once.
+async fn old_rooms(db: &dyn Store) {
+    let room = Room::new(db, "!old:far.test").await;
+    let rule = RedactionRule {
+        reach: RedactionReach::Room,
+        hold_back: false,
+    };
+    let message = room.message("@a:far.test", "old");
+    let redaction = room.redaction("@a:far.test", &message);
+    let early = room.redact(&redaction, rule).await;
+    assert!(!early.held_back && room.shown(&redaction).await);
+    let stored = room.put(&message).await;
+    assert!(stored.redacted.is_some() && stored.released.is_empty());
+    assert_eq!(room.redacted_by(&message).await, Some(id(&redaction)));
+    assert_eq!(
+        room.stored(&redaction).await.stream_ordering,
+        early.stream_ordering
+    );
+}
+
+/// A redaction that is not accepted redacts nothing, now or later.
+async fn not_counted(db: &dyn Store) {
+    let room = Room::new(db, "!counted:far.test").await;
+    for early in [false, true] {
+        let message = room.message("@a:far.test", &format!("{early}"));
+        let mut soft_failed = room.redaction("@a:far.test", &message);
+        soft_failed.soft_failed = true;
+        let mut rejected = room.redaction("@b:far.test", &message);
+        rejected.pdu = rejected.pdu.with_rejected(true);
+        if !early {
+            room.put(&message).await;
+        }
+        assert!(!room.redact(&soft_failed, LATER).await.held_back);
+        assert!(!room.redact(&rejected, LATER).await.held_back);
+        if early {
+            room.put(&message).await;
+        }
+        assert_eq!(room.redacted_by(&message).await, None);
+        assert!(!room.shown(&soft_failed).await);
+    }
+}
+
+/// An event and its redaction written at the same moment.
+async fn side_by_side(db: &dyn Store) {
+    let room = Room::new(db, "!race:far.test").await;
+    let pairs = (0..40).map(|n| {
+        let mut message = room.message("@a:far.test", &format!("race {n}"));
+        message.backfilled = n % 2 == 0;
+        let redaction = room.redaction("@a:far.test", &message);
+        (message, redaction)
+    });
+    for (message, redaction) in pairs {
+        tokio::join!(room.put(&message), room.redact(&redaction, LATER));
+        assert_eq!(room.redacted_by(&message).await, Some(id(&redaction)));
+        assert!(room.shown(&redaction).await);
+    }
+}

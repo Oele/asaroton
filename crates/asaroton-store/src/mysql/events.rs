@@ -10,8 +10,8 @@ use sqlx::{MySql, Transaction};
 use super::{MySqlStore, state, streams};
 use crate::postgres::EventRow;
 use crate::{
-    Error, EventState, PersistEvent, PersistedEvent, Result, StoredEvent, StreamOrdering,
-    SyncStream, now_ts, uint_to_i64,
+    Error, EventState, PersistEvent, PersistedEvent, RedactionRule, Result, StoredEvent,
+    StreamOrdering, SyncStream, now_ts, uint_to_i64,
 };
 
 mod graph;
@@ -28,7 +28,7 @@ pub(super) const EVENT_COLUMNS: &str =
 impl MySqlStore {
     /// Persist one accepted, non-sticky live event at a store-allocated position.
     pub async fn persist_timeline_event(&self, ev: &PersistEvent) -> Result<PersistedEvent> {
-        self.write_one(ev, WriteScope::AcceptedLive).await
+        self.write_one(ev, WriteScope::AcceptedLive, None).await
     }
 
     /// Persist accepted live events in order. Any failing event rolls back the entire batch.
@@ -41,7 +41,18 @@ impl MySqlStore {
 
     /// Store an event, including an outlier or historical event, and its projections.
     pub async fn persist_event(&self, ev: PersistEvent) -> Result<PersistedEvent> {
-        self.write_one(&ev, WriteScope::TimelineAndHistory).await
+        self.write_one(&ev, WriteScope::TimelineAndHistory, None)
+            .await
+    }
+
+    /// Store a redaction and apply it, or file it until its target is here.
+    pub async fn persist_redaction(
+        &self,
+        ev: PersistEvent,
+        rule: RedactionRule,
+    ) -> Result<PersistedEvent> {
+        self.write_one(&ev, WriteScope::TimelineAndHistory, Some(rule))
+            .await
     }
 
     /// Store a batch of events atomically, in input order.
@@ -50,9 +61,15 @@ impl MySqlStore {
             .await
     }
 
-    async fn write_one(&self, ev: &PersistEvent, scope: WriteScope) -> Result<PersistedEvent> {
+    async fn write_one(
+        &self,
+        ev: &PersistEvent,
+        scope: WriteScope,
+        redaction: Option<RedactionRule>,
+    ) -> Result<PersistedEvent> {
         let mut tx = crate::begin_event_transaction(self.pool.begin()).await?;
-        let stored = write_event(&mut tx, ev, scope, self.retain_search_plaintext()).await?;
+        let retain = self.retain_search_plaintext();
+        let stored = write_event(&mut tx, ev, scope, redaction, retain).await?;
         tx.commit().await?;
         Ok(stored)
     }
@@ -66,7 +83,7 @@ impl MySqlStore {
         let mut stored = Vec::with_capacity(events.len());
         let retain = self.retain_search_plaintext();
         for event in events {
-            stored.push(write_event(&mut tx, event, scope, retain).await?);
+            stored.push(write_event(&mut tx, event, scope, None, retain).await?);
         }
         tx.commit().await?;
         Ok(stored)
@@ -146,7 +163,7 @@ pub(super) async fn persist_one(
     tx: &mut Transaction<'_, MySql>,
     ev: &PersistEvent,
 ) -> Result<PersistedEvent> {
-    write_event(tx, ev, WriteScope::AcceptedLive, false).await
+    write_event(tx, ev, WriteScope::AcceptedLive, None, false).await
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -159,6 +176,7 @@ async fn write_event(
     tx: &mut Transaction<'_, MySql>,
     ev: &PersistEvent,
     scope: WriteScope,
+    redaction: Option<RedactionRule>,
     retain_plaintext: bool,
 ) -> Result<PersistedEvent> {
     if scope == WriteScope::AcceptedLive {
@@ -181,11 +199,11 @@ async fn write_event(
         let place_outlier = old.outlier && (old.rejected || !pdu.rejected());
         let newly_accepted = old.rejected && !pdu.rejected();
         if outlier || !(place_outlier || newly_accepted) {
-            return Ok(PersistedEvent {
-                event_id: pdu.event_id().to_owned(),
-                stream_ordering: old.stream_ordering,
-                state_group: old.state_group,
-            });
+            return Ok(PersistedEvent::new(
+                pdu.event_id().to_owned(),
+                old.stream_ordering,
+                old.state_group,
+            ));
         }
     }
     let position = history::next_position(tx, ev).await?;
@@ -223,11 +241,9 @@ async fn write_event(
     if let Some(extremities) = &ev.forward_extremities {
         graph::set_extremities(tx, room, extremities).await?;
     }
-    Ok(PersistedEvent {
-        event_id: pdu.event_id().to_owned(),
-        stream_ordering: position,
-        state_group: group,
-    })
+    let mut stored = PersistedEvent::new(pdu.event_id().to_owned(), position, group);
+    super::redactions::settle_event(tx, pk, ev, redaction, &mut stored).await?;
+    Ok(stored)
 }
 
 async fn insert_with_links(

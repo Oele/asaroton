@@ -513,6 +513,30 @@ pub struct PersistedEvent {
     pub event_id: OwnedEventId,
     pub stream_ordering: StreamOrdering,
     pub state_group: Option<StateGroupId>,
+    /// The event is a redaction that could not be applied yet: clients do not see it.
+    pub held_back: bool,
+    /// The event as it was stored, if a redaction was already waiting for it.
+    pub redacted: Option<Pdu>,
+    /// The redactions that were held back until this event came, with the live position each
+    /// got after it: clients are to hear of them now.
+    pub released: Vec<(Pdu, StreamOrdering)>,
+}
+
+impl PersistedEvent {
+    pub(crate) fn new(
+        event_id: OwnedEventId,
+        stream_ordering: StreamOrdering,
+        state_group: Option<StateGroupId>,
+    ) -> Self {
+        Self {
+            event_id,
+            stream_ordering,
+            state_group,
+            held_back: false,
+            redacted: None,
+            released: Vec::new(),
+        }
+    }
 }
 
 /// A row of current state, including the denormalised membership.

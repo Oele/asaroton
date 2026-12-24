@@ -2,23 +2,34 @@
 
 use asaroton_core::{Pdu, canonical};
 use ruma::EventId;
+use sqlx::SqliteConnection;
 
 use super::SqliteStore;
 use crate::{Result, StateGroupId, types::with_event_signature};
 
+/// Replace an event by its redacted form.
+pub(super) async fn write_redacted(
+    conn: &mut SqliteConnection,
+    event_id: &EventId,
+    redacted: &Pdu,
+) -> Result<()> {
+    // The SQLite relation index excludes rows with an original_json. Saving the
+    // original and replacing the visible JSON removes the relation in the same write.
+    sqlx::query(
+        "UPDATE events SET original_json = COALESCE(original_json, json), json = ?
+         WHERE event_id = ?",
+    )
+    .bind(canonical::to_string(redacted.raw()))
+    .bind(event_id.as_str())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 impl SqliteStore {
     pub async fn redact_event(&self, event_id: &EventId, redacted: &Pdu) -> Result<()> {
-        // The SQLite relation index excludes rows with an original_json. Saving the
-        // original and replacing the visible JSON removes the relation in the same write.
-        sqlx::query(
-            "UPDATE events SET original_json = COALESCE(original_json, json), json = ?
-             WHERE event_id = ?",
-        )
-        .bind(canonical::to_string(redacted.raw()))
-        .bind(event_id.as_str())
-        .execute(&self.writer)
-        .await?;
-        Ok(())
+        let mut conn = self.writer.acquire().await?;
+        write_redacted(&mut conn, event_id, redacted).await
     }
 
     pub async fn add_event_signature(

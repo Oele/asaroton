@@ -5,6 +5,10 @@
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+/// The fixtures that every backend's tests share name this crate as those in `tests/` do.
+#[cfg(all(test, feature = "mysql"))]
+extern crate self as asaroton_store;
+
 mod account_rows;
 mod event_resign;
 pub use event_resign::{EventResignStore, ResignSelection};
@@ -35,6 +39,8 @@ pub use support::{SupportRead, SupportRequest, SupportStore, SupportUpdate};
 #[cfg(feature = "mysql")]
 pub mod mysql;
 pub mod postgres;
+mod redactions;
+pub use redactions::{RedactionReach, RedactionRule};
 #[cfg(any(feature = "sqlite", feature = "mysql"))]
 mod room_receipts;
 mod room_rows;
@@ -553,6 +559,13 @@ pub trait EventStore: Send + Sync {
     async fn persist_event(&self, event: PersistEvent) -> Result<PersistedEvent>;
     /// Persist several events in one transaction, in order.
     async fn persist_events(&self, events: Vec<PersistEvent>) -> Result<Vec<PersistedEvent>>;
+    /// Persist a redaction and apply it, in one transaction. If it cannot be applied it waits:
+    /// whichever write stores its target, or accepts it after all, applies it then.
+    async fn persist_redaction(
+        &self,
+        event: PersistEvent,
+        rule: RedactionRule,
+    ) -> Result<PersistedEvent>;
 
     /// The event closest to `ts` in the given direction (forwards: the earliest event at or
     /// after `ts`; backwards: the latest at or before), ties broken by stream order.
@@ -599,7 +612,7 @@ pub trait EventStore: Send + Sync {
     async fn get_events(&self, event_ids: &[OwnedEventId]) -> Result<Vec<StoredEvent>>;
     /// Take back the rejection of events that turn out to pass their checks after all: they
     /// had been rejected because something they depend on could not be obtained or verified
-    /// at the time. Returns how many rows changed.
+    /// at the time. Redactions that waited for them are applied. Returns how many rows changed.
     async fn clear_rejected(&self, event_ids: &[OwnedEventId]) -> Result<u64>;
     /// The rejected events in a room's timeline (outliers are not part of it) that were
     /// received at or after `received_since`, oldest first.
