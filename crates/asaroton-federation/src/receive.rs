@@ -760,15 +760,26 @@ impl Federation {
         let current = self.services.store.get_membership(room_id, &target).await?;
         // Without the room's state we cannot check who may kick; only the user themself or
         // whoever invited them is trusted to end the invite (knocks: only the user).
-        Ok(current
-            .filter(|m| {
-                matches!(
-                    m.membership,
-                    MembershipState::Invite | MembershipState::Knock
-                ) && (pdu.sender() == target
-                    || (m.membership == MembershipState::Invite && *pdu.sender() == m.sender))
-            })
-            .map(|_| new_membership))
+        let Some(current) = current.filter(|m| {
+            matches!(
+                m.membership,
+                MembershipState::Invite | MembershipState::Knock
+            ) && (pdu.sender() == target
+                || (m.membership == MembershipState::Invite && *pdu.sender() == m.sender))
+        }) else {
+            return Ok(None);
+        };
+        // An invitation comes straight to us and can overtake the unban before it, which goes
+        // through a queue. What ends the invitation names it, or is further on in the room (it
+        // may name a newer one that never got here).
+        if !pdu.auth_events().contains(&current.event_id)
+            && let Some(invite) = self.services.store.get_event(&current.event_id).await?
+            && pdu.depth() <= invite.pdu.depth()
+        {
+            tracing::debug!(event_id = %pdu.event_id(), %new_membership, "older than the user's invitation: ignored");
+            return Ok(None);
+        }
+        Ok(Some(new_membership))
     }
 
     pub(crate) async fn we_are_in_room(&self, room_id: &RoomId) -> Result<bool> {
