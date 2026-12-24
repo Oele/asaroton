@@ -725,13 +725,25 @@ pub async fn deactivate(
     req: Ruma<deactivate::v3::Request>,
 ) -> Result<deactivate::v3::Response> {
     let sender = req.sender()?;
-    uia_for_sender(
-        &services,
-        sender,
-        "account/deactivate",
-        req.body.auth.as_ref(),
-    )
-    .await?;
+    // The users that an application service made have no password to confirm it with, and are
+    // the service's to manage. Its own user stays for as long as the registration does.
+    let is_the_services = match super::rooms::acting_appservice(&services, sender) {
+        Some(service) if service.sender != sender.user_id => services
+            .store
+            .get_user(&sender.user_id)
+            .await?
+            .is_some_and(|user| user.appservice_id.as_deref() == Some(service.id.as_str())),
+        _ => false,
+    };
+    if !is_the_services {
+        uia_for_sender(
+            &services,
+            sender,
+            "account/deactivate",
+            req.body.auth.as_ref(),
+        )
+        .await?;
+    }
     services.deactivate(&sender.user_id).await?;
     if req.body.erase {
         services.erase_account(&sender.user_id).await?;

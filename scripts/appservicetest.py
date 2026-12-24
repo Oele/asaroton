@@ -14,6 +14,8 @@ of aliases that it shares; "logger" follows every alias without having any to it
   it belongs to asked for it (tracker #477).
 - A user in the namespace can be invited, here and by another server, before it has done anything:
   the service is asked. Its own user is there without a question (tracker #477).
+- A service deactivates the users it made without a password; no other users and not its own
+  (tracker #477).
 
 Needs what scripts/fedlab.py needs. Takes a few seconds.
 
@@ -267,12 +269,42 @@ def questions_about_users(hs, mock, token):
         check(got == [200], f"a new user can be acted as by sixteen requests at once {got}")
 
 
+def deactivation(hs, token):
+    print("-- deactivating users")
+
+    def deactivate(who, as_token=BRIDGE):
+        st, r = hs.req("POST", f"{API}/account/deactivate" + (f"?user_id={quote(who)}" if who else ""), {}, as_token)
+        return st, "flows" in r
+
+    def acts(who):
+        st, r = hs.req("GET", f"{API}/account/whoami?user_id={quote(who)}", None, BRIDGE)
+        return r.get("errcode") or st
+
+    made = user("bridged_gone")
+    st, r = hs.req("POST", f"{API}/register", {"type": "m.login.application_service", "username": "bridged_gone"}, BRIDGE)
+    assert st == 200, r
+    own = r["access_token"]
+    got = deactivate(None, own)
+    check(got == (401, True), f"with its own token the user is asked for a password {got}")
+    got = deactivate(made)
+    check(got == (200, False) and acts(made) == "M_USER_DEACTIVATED", f"the service deactivates a user that it made {got}")
+    st, r = hs.req("GET", f"{API}/account/whoami", None, own)
+    check(st == 401, f"which is signed out ({st})")
+    human, _ = hs.register("guest_of_bridge")
+    got = deactivate(human)
+    check(got == (401, True) and acts(human) == 200, f"a person in a namespace that is not exclusive stays {got}")
+    got = deactivate(None)
+    st, r = hs.req("GET", f"{API}/profile/{quote(user('bridgebot'))}", None, token)
+    check(got == (401, True) and st == 200, f"and so does the service's own user {got}")
+
+
 def run(hs, peers):
     alice, token = hs.register("alice")
     lookups(hs, token)
     alias_namespaces(hs, token)
     questions_about_aliases(hs, token)
     questions_about_users(hs, peers["mock"], token)
+    deactivation(hs, token)
 
 
 if __name__ == "__main__":
