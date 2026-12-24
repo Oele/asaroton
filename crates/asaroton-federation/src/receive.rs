@@ -203,6 +203,10 @@ fn redact_mismatch(
     Ok(redacted)
 }
 
+/// The most PDUs and EDUs that a transaction may have (server-server API, "Transactions").
+const MAX_TRANSACTION_PDUS: usize = 50;
+const MAX_TRANSACTION_EDUS: usize = 100;
+
 /// At most this many of our sticky events are pushed to a server that joins a room.
 const STICKY_PUSH_MAX: usize = 500;
 
@@ -224,6 +228,12 @@ impl Federation {
             return Err(Error::Unauthorized(
                 "transaction origin does not match signature".into(),
             ));
+        }
+        if req.pdus.len() > MAX_TRANSACTION_PDUS || req.edus.len() > MAX_TRANSACTION_EDUS {
+            return Err(asaroton_service::Error::invalid_param(format!(
+                "A transaction has at most {MAX_TRANSACTION_PDUS} PDUs and {MAX_TRANSACTION_EDUS} EDUs."
+            ))
+            .into());
         }
         let txn_id = req.transaction_id.to_string();
         // Held to the end. A server that got no answer in time sends the transaction again,

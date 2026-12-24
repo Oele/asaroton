@@ -802,6 +802,21 @@ impl Services {
         if servers.is_empty() || !self.is_local(user) {
             return Ok(());
         }
+        // Without any change so far (no keys yet, or a user who was imported) the next update
+        // would have nothing to name as the one before it, although these are.
+        let devices = self.store.list_devices(user).await?;
+        if self
+            .store
+            .previous_device_change(user, i64::MAX)
+            .await?
+            .is_none()
+        {
+            for device in &devices {
+                self.store
+                    .add_device_list_change(user, Some(&device.device_id))
+                    .await?;
+            }
+        }
         // A stream ID of its own for every device: they are to be distinct per user. No
         // `prev_id`: the servers are new to this user, and should fetch the whole list.
         let stream_ids: std::collections::HashMap<_, _> = self
@@ -816,7 +831,7 @@ impl Services {
             .await?
             .into_iter()
             .collect();
-        for device in self.store.list_devices(user).await? {
+        for device in devices {
             let Some(&stream_id) = stream_ids.get(&device.device_id) else {
                 continue;
             };

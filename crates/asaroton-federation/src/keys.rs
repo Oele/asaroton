@@ -565,10 +565,12 @@ impl Federation {
         Ok(())
     }
 
-    /// Notary: the cached key responses we hold for a server (`POST /key/v2/query`).
+    /// Notary: the cached key responses we hold for a server (`POST /key/v2/query`), with the
+    /// keys in `wanted`: one that is not held is looked for, whatever else is.
     pub async fn notary_keys_for(
         &self,
         server_name: &ServerName,
+        wanted: &[String],
         min_valid_until: i64,
     ) -> Result<Vec<CanonicalJsonObject>> {
         crate::check_server(&self.services, server_name)?;
@@ -576,9 +578,15 @@ impl Federation {
             return Ok(vec![self.our_server_keys().await?]);
         }
         let mut cached = self.services.store.remote_verify_keys(server_name).await?;
-        if cached.is_empty() || cached.iter().all(|k| k.valid_until_ts < min_valid_until) {
+        let lacks_one = wanted
+            .iter()
+            .any(|id| !cached.iter().any(|k| k.key_id.as_str() == id));
+        if cached.is_empty()
+            || lacks_one
+            || cached.iter().all(|k| k.valid_until_ts < min_valid_until)
+        {
             let _ = self
-                .fetch_server_keys(server_name, &[], min_valid_until)
+                .fetch_server_keys(server_name, wanted, min_valid_until)
                 .await;
             cached = self.services.store.remote_verify_keys(server_name).await?;
         }

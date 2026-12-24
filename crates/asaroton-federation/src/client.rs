@@ -10,7 +10,9 @@ use ruma::{
         auth_scheme::NoAuthentication,
         error::FromHttpResponseError,
         federation::{
-            authentication::{ServerSignatures, XMatrix, XMatrixSigningInput},
+            authentication::{
+                ServerSignatures, XMatrix, XMatrixSigningInput, XMatrixVerificationError,
+            },
             transactions::send_transaction_message,
         },
         path_builder::{PathBuilder, SinglePath, VersionHistory},
@@ -624,7 +626,16 @@ impl FederationClient {
     ) -> Result<OwnedServerName> {
         let (xm, keys) = self.inbound_keys(fed, request.headers()).await?;
         xm.verify_http_request(request, &self.services.config.server_name, &keys)
-            .map_err(|e| Error::Unauthorized(format!("bad request signature: {e}")))?;
+            .map_err(|e| match e {
+                // Nothing to sign: the body is no canonical JSON, which has no fractions.
+                XMatrixVerificationError::Signature(ruma::signatures::VerificationError::Json(
+                    e,
+                )) => asaroton_service::Error::bad_json(format!(
+                    "The request body is not canonical JSON: {e}"
+                ))
+                .into(),
+                e => Error::Unauthorized(format!("bad request signature: {e}")),
+            })?;
         Ok(xm.origin)
     }
 

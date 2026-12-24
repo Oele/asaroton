@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Small points of the specification, each of which a Sytest test found wrong.
+
+  * `PUT /typing` without a `timeout`, which is optional;
+  * a receipt of a type that does not exist: 400, and nothing is stored;
+  * `/context` with `lazy_load_members`: the members who sent the events that are shown, and the
+    rest of the state;
+  * a user's tags go along to the room that replaces an upgraded one, for whoever upgrades it and
+    for whoever follows, but not over tags they gave the new room;
+  * the error code another server gives for a join reaches the client, unless the client would
+    take it to be about its own session;
+  * a federation request with a fraction in its body, which cannot be signed: 400 M_BAD_JSON;
+  * a transaction of more than 50 PDUs or 100 EDUs: 400;
+  * the notary looks for a key it is asked for and does not hold, also when it holds another;
+  * the first device update after the ones that a join sent names one of them as the one before.
+
+Needs what scripts/fedlab.py needs. Takes about fifteen seconds.
+
+Usage: scripts/specdetailstest.py [--keep]     (--keep leaves the work directory and database)
+"""
+import json
+import re
+import time
+import uuid
+from urllib.parse import quote
+
+from nacl.signing import SigningKey
+
+from fedlab import b64, check, run_lab, wait_for
+
+API, FED = "/_matrix/client/v3", "/_matrix/federation"
+
+
+def scenario(hs, peers):
+    remote = peers["remote"]
+    q = lambda s: quote(s, safe="")
+    ann, a = hs.register("ann")
+    ben, b = hs.register("ben")
+    cat, c = hs.register("cat")
+
+    def ok(method, path, body=None, token=a):
+        st, r = hs.req(method, API + path, body, token)
+        assert st == 200, (method, path, st, r)
+        return r
+
+    def say(room, token, text):
+        return ok("PUT", f"/rooms/{q(room)}/send/m.room.message/{uuid.uuid4().hex}", {"msgtype": "m.text", "body": text}, token)["event_id"]
+
+    room = ok("POST", "/createRoom", {"preset": "public_chat", "room_version": "10", "name": "Details"})["room_id"]
+    for token in (b, c):
+        ok("POST", f"/join/{q(room)}", {}, token)
+
+    print("-- typing")
+    path = f"{API}/rooms/{q(room)}/typing/{q(ann)}"
+
+    def typing():
+        rooms = ok("GET", "/sync?timeout=0", None, b)["rooms"]["join"]
+        return [u for e in rooms[room]["ephemeral"]["events"] if e["type"] == "m.typing" for u in e["content"]["user_ids"]]
+
+    st, r = hs.req("PUT", path, {"typing": True}, a)
+    check(st == 200 and typing() == [ann], f"without a timeout ({st} {r.get('errcode', '')})")
+    st, _ = hs.req("PUT", path, {"typing": False}, a)
+    check(st == 200 and typing() == [], f"and no longer ({st})")
+    st, _ = hs.req("PUT", path, {"typing": True, "timeout": 20000}, a)
+    check(st == 200 and typing() == [ann], f"with a timeout ({st})")
+    st, _ = hs.req("PUT", path, {"timeout": 20000}, a)
+    check(st == 400, f"without `typing` it is refused ({st})")
+
+    print("-- receipts")
+    event = say(room, a, "one")
+    for kind, want in (("m.read", 200), ("m.read.private", 200), ("m.fully_read", 200), ("m.example", 400), ("org.example.read", 400)):
+        st, r = hs.req("POST", f"{API}/rooms/{q(room)}/receipt/{kind}/{q(event)}", {}, b)
+        check(st == want, f"{kind}: {st} {r.get('errcode', '')}")
+    seen = json.dumps(ok("GET", "/sync?timeout=0", None, b))
+    check("m.example" not in seen and "org.example.read" not in seen, "the unknown ones are not kept")
+
+    print("-- context")
+    middle = say(room, b, "two")
+    say(room, a, "three")
+
+    def context(event_filter):
+        r = ok("GET", f"/rooms/{q(room)}/context/{q(middle)}?limit=2&filter={q(json.dumps(event_filter))}")
+        members = sorted(e["state_key"] for e in r["state"] if e["type"] == "m.room.member")
+        return members, sorted(e["type"] for e in r["state"] if e["type"] != "m.room.member")
+
+    everyone, others = context({})
+    check(everyone == sorted([ann, ben, cat]), f"every member without lazy loading ({len(everyone)})")
+    lazily, same = context({"lazy_load_members": True})
+    check(lazily == sorted([ann, ben]) and same == others and "m.room.create" in same, f"the senders with it, and all other state ({lazily}, {len(same)})")
+
+    print("-- tags")
+    tags = lambda room, user, token: ok("GET", f"/user/{q(user)}/rooms/{q(room)}/tags", None, token)["tags"]
+    for user, token in ((ann, a), (ben, b), (cat, c)):
+        ok("PUT", f"/user/{q(user)}/rooms/{q(room)}/tags/u.work", {"order": 0.5}, token)
+    new = ok("POST", f"/rooms/{q(room)}/upgrade", {"new_version": "11"})["replacement_room"]
+    check(tags(new, ann, a) == {"u.work": {"order": 0.5}}, f"for who upgrades the room ({tags(new, ann, a)})")
+    ok("POST", f"/join/{q(new)}", {}, b)
+    check(tags(new, ben, b) == {"u.work": {"order": 0.5}}, f"for who follows ({tags(new, ben, b)})")
+    ok("PUT", f"/user/{q(cat)}/rooms/{q(new)}/tags/u.new", {}, c)
+    ok("POST", f"/join/{q(new)}", {}, c)
+    check(tags(new, cat, c) == {"u.new": {}}, f"not over newer ones ({tags(new, cat, c)})")
+
+    print("-- another server's error codes")
+    answer = {}
+    remote.routes.append((re.compile(FED + "/v1/make_join/"), lambda handler, m: handler.answer(answer["status"], answer["body"])))
+    for code, status, want in (
+            ("M_EXAMPLE_REASON", 403, "M_EXAMPLE_REASON"), ("ORG.EXAMPLE.REASON", 400, "ORG.EXAMPLE.REASON"), ("M_FORBIDDEN", 403, "M_FORBIDDEN"),
+            ("M_UNKNOWN_TOKEN", 403, "M_UNKNOWN"), ("M_USER_LOCKED", 403, "M_UNKNOWN"), ("M_UNRECOGNIZED", 404, "M_UNKNOWN"), ("no code\n", 400, "M_UNKNOWN")):
+        answer.update(status=status, body={"errcode": code, "error": "because"})
+        st, r = hs.req("POST", f"{API}/join/{q('!x:' + remote.name)}?via={q(remote.name)}&server_name={q(remote.name)}", {}, a)
+        check(st == status and r.get("errcode") == want, f"{code!r} becomes {r.get('errcode')} ({st})")
+    remote.routes.pop()
+
+    print("-- a fraction in a federation request")
+    invite = {"room_version": "11", "event": {"type": "m.room.member", "content": {"membership": "invite", "x": 1.5}}, "invite_room_state": []}
+    for what, method, uri in (
+            ("invite", "PUT", f"{FED}/v2/invite/{q('!x:' + remote.name)}/{q('$x')}"),
+            ("send_join", "PUT", f"{FED}/v2/send_join/{q(new)}/{q('$x')}"),
+            ("send_leave", "PUT", f"{FED}/v2/send_leave/{q(new)}/{q('$x')}")):
+        st, r = remote.fed(hs.fed, method, uri, invite)
+        check((st, r.get("errcode")) == (400, "M_BAD_JSON"), f"{what}: {st} {r.get('errcode')}")
+    other = SigningKey.generate()
+    remote.key, kept = other, remote.key
+    st, r = remote.fed(hs.fed, "GET", f"{FED}/v1/query/profile?user_id={q(ann)}")
+    remote.key = kept
+    check(st == 401, f"a request with a wrong signature is still 401 ({st} {r.get('errcode')})")
+
+    print("-- transactions")
+
+    def send(pdus, edus):
+        body = {"origin": remote.name, "origin_server_ts": int(time.time() * 1000), "pdus": [{}] * pdus, "edus": [{"edu_type": "org.example", "content": {}}] * edus}
+        return remote.fed(hs.fed, "PUT", f"{FED}/v1/send/{uuid.uuid4().hex}", body)[0]
+
+    for pdus, edus, want in ((50, 100, 200), (51, 0, 400), (0, 101, 400)):
+        st = send(pdus, edus)
+        check(st == want, f"{pdus} PDUs and {edus} EDUs ({st})")
+
+    print("-- the notary")
+
+    def held(key_id):
+        st, r = remote.fed(hs.fed, "POST", "/_matrix/key/v2/query", {"server_keys": {remote.name: {key_id: {"minimum_valid_until_ts": 0}}}})
+        assert st == 200, r
+        return sorted({k for doc in r["server_keys"] for k in doc["verify_keys"]})
+
+    check(held("ed25519:k1") == ["ed25519:k1"], "it holds the server's key")
+    second, first_keys = SigningKey.generate(), remote.server_keys
+
+    def both_keys():
+        obj = {k: v for k, v in first_keys().items() if k != "signatures"}
+        obj["verify_keys"]["ed25519:k2"] = {"key": b64(bytes(second.verify_key))}
+        obj["signatures"] = {remote.name: {"ed25519:k1": remote.sign(obj)}}
+        return obj
+
+    remote.server_keys = both_keys
+    check(held("ed25519:k1") == ["ed25519:k1"], "it does not look again for that one")
+    got = held("ed25519:k2")
+    check("ed25519:k2" in got, f"it looks for another one of that server ({got})")
+
+    print("-- device updates")
+    dan, d = hs.register("dan")
+    remote.join(hs.fed, new, "rob")
+
+    def updates():
+        edus = [e for request in remote.requests() for e in request["body"].get("edus", [])]
+        return [e["content"] for e in edus if e["edu_type"] == "m.device_list_update" and e["content"]["user_id"] == dan]
+
+    ok("POST", f"/join/{q(new)}", {}, d)
+    check(wait_for(lambda: len(updates()) == 1, 10) and updates()[0]["prev_id"] == [], "the join sends the device, with nothing before it")
+    device = updates()[0]["device_id"]
+    ok("PUT", f"/devices/{q(device)}", {"display_name": "Kitchen"}, d)
+    wait_for(lambda: len(updates()) == 2, 10)
+    check([u["prev_id"] for u in updates()[1:]] == [[updates()[0]["stream_id"]]], f"the next one names it ({[u['prev_id'] for u in updates()[1:]]})")
+
+
+if __name__ == "__main__":
+    run_lab(["remote"], scenario)

@@ -65,14 +65,31 @@ impl Error {
     }
 }
 
-/// An errcode outside the `M_` namespace in a remote error body, kept verbatim for the client.
-fn custom_errcode(body: &str) -> Option<String> {
+/// An errcode of a remote error body that has no kind of its own here, kept verbatim for the
+/// client. Not one that a client takes to be about its own session or this server: it would
+/// log out, or no longer use an endpoint, because of what another server thinks of ours.
+fn relayed_errcode(body: &str) -> Option<String> {
+    const ABOUT_THE_CLIENT: [&str; 9] = [
+        "M_UNKNOWN_TOKEN",
+        "M_MISSING_TOKEN",
+        "M_UNAUTHORIZED",
+        "M_USER_LOCKED",
+        "M_USER_SUSPENDED",
+        "M_USER_DEACTIVATED",
+        "M_CONSENT_NOT_GIVEN",
+        "M_RESOURCE_LIMIT_EXCEEDED",
+        "M_UNRECOGNIZED",
+    ];
     let code = serde_json::from_str::<serde_json::Value>(body)
         .ok()?
         .get("errcode")?
         .as_str()?
         .to_owned();
-    (!code.starts_with("M_")).then_some(code)
+    let is_code = (1..=255).contains(&code.len())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
+    (is_code && !ABOUT_THE_CLIENT.contains(&code.as_str())).then_some(code)
 }
 
 /// The beginning of a remote error answer, for messages and logs: a Matrix error is a short
@@ -179,7 +196,7 @@ impl From<Error> for asaroton_service::Error {
                     http::StatusCode::BAD_GATEWAY
                 };
                 if kind == ErrorKind::Unknown
-                    && let Some(code) = custom_errcode(&body)
+                    && let Some(code) = relayed_errcode(&body)
                 {
                     return asaroton_service::Error::custom(code, status, message);
                 }
@@ -344,6 +361,27 @@ mod tests {
             | asaroton_service::Error::Relayed { status, .. } => *status,
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_remote_code_reaches_the_client_unless_it_is_about_the_client() {
+        let code = |code: &str| {
+            super::relayed_errcode(&serde_json::json!({ "errcode": code }).to_string())
+        };
+        for passed in ["M_EXAMPLE_REASON", "ORG.EXAMPLE.REASON", "M_LIMIT_EXCEEDED"] {
+            assert_eq!(code(passed).as_deref(), Some(passed));
+        }
+        for kept_back in [
+            "M_UNKNOWN_TOKEN",
+            "M_USER_LOCKED",
+            "M_UNRECOGNIZED",
+            "",
+            "no code",
+        ] {
+            assert_eq!(code(kept_back), None, "{kept_back:?}");
+        }
+        assert_eq!(super::relayed_errcode("[]"), None);
+        assert_eq!(super::relayed_errcode(r#"{"errcode":5}"#), None);
     }
 
     #[test]

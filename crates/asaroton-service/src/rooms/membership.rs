@@ -231,9 +231,13 @@ impl Services {
                 .and_then(|p| p.get("room_id"))
                 .and_then(Value::as_str)
             && let Ok(old) = ruma::OwnedRoomId::try_from(pred)
-            && let Err(e) = self.copy_room_push_rules(user, &old, room_id).await
         {
-            tracing::debug!(error = %e, "copying push rules from predecessor failed");
+            if let Err(e) = self.copy_room_push_rules(user, &old, room_id).await {
+                tracing::debug!(error = %e, "copying push rules from predecessor failed");
+            }
+            if let Err(e) = self.copy_room_tags(user, &old, room_id).await {
+                tracing::debug!(error = %e, "copying tags from predecessor failed");
+            }
         }
     }
 

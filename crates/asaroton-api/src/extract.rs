@@ -11,6 +11,7 @@ use axum::{
 use http::{StatusCode, header};
 use ruma::{
     OwnedRoomId, OwnedServerName, RoomId, ServerName,
+    api::client::typing::create_typing_event,
     api::{
         IncomingRequest, IncomingRequestExt, OutgoingResponse, OutgoingResponseExt,
         auth_scheme::{AccessToken, AccessTokenOptional, AppserviceToken, AppserviceTokenOptional},
@@ -91,6 +92,20 @@ impl<T> Ruma<T> {
             )),
         }
     }
+}
+
+/// `PUT /typing` needs only `typing` (ruma wants a `timeout` with it): without one, the user is
+/// typing for as long as clients usually say.
+fn with_typing_timeout(body: Bytes) -> Bytes {
+    const TIMEOUT_MS: u32 = 30_000;
+    let Ok(serde_json::Value::Object(mut fields)) = serde_json::from_slice(&body) else {
+        return body;
+    };
+    if fields.get("timeout").is_some_and(|t| !t.is_null()) {
+        return body;
+    }
+    fields.insert("timeout".to_owned(), TIMEOUT_MS.into());
+    serde_json::to_vec(&fields).map_or(body, Bytes::from)
 }
 
 /// What kind of authentication an endpoint declared.
@@ -441,6 +456,11 @@ where
         if takes_openid_token::<T>() && !has_param(query.as_deref(), "access_token") {
             return Err(Error::missing_token());
         }
+        let bytes = if TypeId::of::<T>() == TypeId::of::<create_typing_event::v3::Request>() {
+            with_typing_timeout(bytes)
+        } else {
+            bytes
+        };
         let http_req = http::Request::from_parts(parts, bytes.as_ref());
         let origin = if auth == Auth::Server {
             let fed = services.fed()?;

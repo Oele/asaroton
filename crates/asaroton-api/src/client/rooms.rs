@@ -829,21 +829,11 @@ pub async fn messages(
     add_txn_ids(&services, sender, &page.events, &mut chunk).await?;
     resp.chunk = chunk.iter().map(raw).collect::<Result<Vec<_>>>()?;
     // Lazy-loaded membership: the member events of everyone who sent something in the chunk.
-    if matches!(
-        req.body.filter.lazy_load_options,
-        ruma::api::client::filter::LazyLoadOptions::Enabled { .. }
-    ) {
-        let senders: std::collections::HashSet<&ruma::UserId> =
-            page.events.iter().map(|e| e.pdu.sender()).collect();
+    if loads_members_lazily(&req.body.filter) {
         let state = services.store.current_state_pdus(&req.body.room_id).await?;
         resp.state = state
             .iter()
-            .filter(|e| {
-                e.pdu.event_type() == &ruma::events::TimelineEventType::RoomMember
-                    && e.pdu
-                        .state_key()
-                        .is_some_and(|k| senders.iter().any(|s| s.as_str() == k))
-            })
+            .filter(|e| is_member(e) && is_member_of_senders(e, &page.events))
             .map(|e| raw(&client_event(e)))
             .collect::<Result<Vec<_>>>()?;
     }
@@ -873,6 +863,28 @@ pub async fn context(
     )
     .await?;
     Ok(get_room_event::v3::Response::new(raw(&v)?))
+}
+
+fn loads_members_lazily(filter: &ruma::api::client::filter::RoomEventFilter) -> bool {
+    matches!(
+        filter.lazy_load_options,
+        ruma::api::client::filter::LazyLoadOptions::Enabled { .. }
+    )
+}
+
+fn is_member(state: &StoredEvent) -> bool {
+    state.pdu.event_type() == &ruma::events::TimelineEventType::RoomMember
+}
+
+/// Whether the state event `member` is about someone who sent one of `events`.
+fn is_member_of_senders<'a>(
+    member: &StoredEvent,
+    events: impl IntoIterator<Item = &'a StoredEvent>,
+) -> bool {
+    let user = member.pdu.state_key();
+    events
+        .into_iter()
+        .any(|e| Some(e.pdu.sender().as_str()) == user)
 }
 
 pub async fn event_context(
@@ -925,8 +937,11 @@ pub async fn event_context(
         .map(raw)
         .collect::<Result<Vec<_>>>()?;
     let state = services.store.current_state_pdus(&req.body.room_id).await?;
+    let lazily = loads_members_lazily(&req.body.filter);
+    let shown = || before.iter().chain(std::iter::once(&ev)).chain(&after);
     resp.state = state
         .iter()
+        .filter(|e| !lazily || !is_member(e) || is_member_of_senders(e, shown()))
         .map(|e| raw(&client_event(e)))
         .collect::<Result<Vec<_>>>()?;
     Ok(resp)

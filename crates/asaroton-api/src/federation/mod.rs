@@ -288,7 +288,7 @@ pub async fn notary_query_single(
     let fed = app.fed()?;
     let min = i64::try_from(u64::from(req.body.minimum_valid_until_ts.0)).unwrap_or(0);
     let keys = fed
-        .notary_keys_for(&req.body.server_name, min)
+        .notary_keys_for(&req.body.server_name, &[], min)
         .await
         .map_err(fed_err)?;
     Ok(get_remote_server_keys::v2::Response::new(
@@ -316,7 +316,8 @@ pub async fn notary_query_batch(
             // The field is optional; without it the notary's current time counts, so that
             // a cached document that has run out is refreshed before it is handed out.
             .unwrap_or_else(asaroton_store::now_ts);
-        if let Ok(keys) = fed.notary_keys_for(server, min).await {
+        let wanted: Vec<String> = criteria.keys().map(ToString::to_string).collect();
+        if let Ok(keys) = fed.notary_keys_for(server, &wanted, min).await {
             for k in keys {
                 if let Ok(raw) =
                     serde_json::value::to_raw_value(&asaroton_core::canonical::to_json_value(k))

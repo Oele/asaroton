@@ -420,6 +420,14 @@ pub async fn receipt(
     services
         .require_joined(&req.body.room_id, &sender.user_id)
         .await?;
+    if !matches!(
+        req.body.receipt_type,
+        create_receipt::v3::ReceiptType::Read
+            | create_receipt::v3::ReceiptType::ReadPrivate
+            | create_receipt::v3::ReceiptType::FullyRead
+    ) {
+        return Err(Error::invalid_param("Unknown receipt type."));
+    }
     let ty = req.body.receipt_type.to_string();
     let thread = match &req.body.thread {
         ReceiptThread::Unthreaded => None,

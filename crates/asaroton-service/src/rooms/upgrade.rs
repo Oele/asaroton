@@ -211,7 +211,44 @@ impl Services {
         }
         drop(guard);
         self.copy_room_push_rules(user, old_room, &new_room).await?;
+        self.copy_room_tags(user, old_room, &new_room).await?;
         Ok(new_room)
+    }
+
+    /// The user's tags on the old room (a favourite, say) go along to the new one, unless it
+    /// has tags already.
+    pub(crate) async fn copy_room_tags(
+        &self,
+        user: &UserId,
+        old_room: &RoomId,
+        new_room: &RoomId,
+    ) -> Result<()> {
+        let tags = async |room| {
+            let data = self.store.get_account_data(user, Some(room), "m.tag").await;
+            data.map(|d| {
+                d.map(|d| d.content).filter(|c| {
+                    c.get("tags")
+                        .and_then(Value::as_object)
+                        .is_some_and(|t| !t.is_empty())
+                })
+            })
+        };
+        if let Some(old) = tags(old_room).await?
+            && tags(new_room).await?.is_none()
+        {
+            let at = self
+                .store
+                .set_account_data(user, Some(new_room), "m.tag", &old)
+                .await?;
+            self.wake_when_reportable(
+                asaroton_store::SyncStream::AccountData,
+                at,
+                vec![crate::Notification::User {
+                    user_id: user.to_owned(),
+                }],
+            );
+        }
+        Ok(())
     }
 
     /// Content of a current state event, if present.

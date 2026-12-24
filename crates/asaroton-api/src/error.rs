@@ -84,6 +84,13 @@ impl Error {
     pub(crate) fn federation_auth(e: asaroton_federation::Error) -> Self {
         match e {
             asaroton_federation::Error::FederationDenied(_) => Self::Service(e.into()),
+            // A body that cannot be signed: there is no signature to say anything about.
+            asaroton_federation::Error::Service(
+                e @ asaroton_service::Error::Matrix {
+                    status: StatusCode::BAD_REQUEST,
+                    ..
+                },
+            ) => Self::Service(e),
             _ => Self::unauthorized(e.to_string()),
         }
     }
