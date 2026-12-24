@@ -1202,15 +1202,7 @@ impl Federation {
             }
             _ => {}
         }
-        let template = self
-            .event_template(
-                &ctx,
-                user_id,
-                TimelineEventType::RoomMember,
-                Some(user_id.as_str()),
-                json!({ "membership": "knock" }),
-            )
-            .await?;
+        let template = self.member_template(&ctx, user_id, &json!({ "membership": "knock" }))?;
         Ok((room.room_version, template))
     }
 
@@ -1401,15 +1393,7 @@ impl Federation {
                 return Err(Error::Rejected("you are not invited to this room".into()));
             }
         }
-        let template = self
-            .event_template(
-                &ctx,
-                user_id,
-                TimelineEventType::RoomMember,
-                Some(user_id.as_str()),
-                content,
-            )
-            .await?;
+        let template = self.member_template(&ctx, user_id, &content)?;
         Ok((room.room_version, template))
     }
 
@@ -1571,15 +1555,7 @@ impl Federation {
             Error::Rejected("This homeserver has no local record of the room.".into())
         })?;
         let ctx = services.room_context(room_id).await?;
-        let template = self
-            .event_template(
-                &ctx,
-                user_id,
-                TimelineEventType::RoomMember,
-                Some(user_id.as_str()),
-                json!({ "membership": "leave" }),
-            )
-            .await?;
+        let template = self.member_template(&ctx, user_id, &json!({ "membership": "leave" }))?;
         Ok((room.room_version, template))
     }
 
@@ -1698,11 +1674,12 @@ impl Federation {
                         .is_none_or(|id| id.strip_prefix('$') == room_id.as_str().strip_prefix('!'))
             });
             if !create_ok {
-                return Err(Error::RemoteError {
-                    server: origin.to_owned(),
-                    status: http::StatusCode::BAD_REQUEST,
-                    body: json!({ "errcode": "M_MISSING_PARAM", "error": "invite_room_state must include the room's m.room.create event" }).to_string(),
-                });
+                return Err(asaroton_service::Error::custom(
+                    "M_MISSING_PARAM",
+                    http::StatusCode::BAD_REQUEST,
+                    "invite_room_state must include the room's m.room.create event",
+                )
+                .into());
             }
         }
         if services
@@ -1716,19 +1693,25 @@ impl Federation {
             ));
         }
 
-        // Sign and store as an outlier that sets the invitee's membership.
-        let mut signed = raw;
-        services
-            .signing_key
-            .sign_event(&services.config.server_name, &mut signed, &rules)?;
-        let pdu = Pdu::from_canonical(signed.clone(), &rules)?;
+        // Sign and store as an outlier that sets the invitee's membership. The inviter gets its
+        // event back; what is kept here is the event as it was verified, so without the content
+        // if that did not match its hash.
+        let sign = |mut event: CanonicalJsonObject| {
+            services
+                .signing_key
+                .sign_event(&services.config.server_name, &mut event, &rules)
+                .map(|()| event)
+        };
+        let signed = sign(raw)?;
+        let pdu = Pdu::from_canonical(sign(pdu.to_federation_json())?, &rules)?;
         let decision = services.invite_decision(&invitee, pdu.sender()).await?;
         if let Some(errcode) = decision.errcode() {
-            return Err(Error::RemoteError {
-                server: origin.to_owned(),
-                status: http::StatusCode::FORBIDDEN,
-                body: json!({ "errcode": errcode, "error": "The invitee does not accept invites from you." }).to_string(),
-            });
+            return Err(asaroton_service::Error::custom(
+                errcode,
+                http::StatusCode::FORBIDDEN,
+                "The invitee does not accept invites from you.",
+            )
+            .into());
         }
         // The inviter sees success; the invitee never sees the invite.
         if decision == asaroton_service::invite_filter::InviteDecision::Ignore {
@@ -1829,67 +1812,43 @@ impl Federation {
         })
     }
 
-    /// An unsigned event template (as `make_join`/`make_leave` return) built on the current
-    /// state: prev events, auth events, depth and content filled in.
-    async fn event_template(
+    /// The unsigned template of a membership event of `user_id` (as `make_join`, `make_leave`
+    /// and `make_knock` give it), built on the current state: prev events, auth events, depth and
+    /// content filled in.
+    fn member_template(
         &self,
         ctx: &asaroton_service::rooms::pipeline::RoomContext,
-        sender: &UserId,
-        event_type: TimelineEventType,
-        state_key: Option<&str>,
-        content: Value,
+        user_id: &UserId,
+        content: &Value,
     ) -> Result<Value> {
         let services = &self.services;
-        let prev_pdus = services.store.get_events(&ctx.extremities).await?;
         // At most the largest integer canonical JSON holds: past it the template would be no
         // valid event (tracker #154), as an event the room's depth had reached there.
-        let depth = prev_pdus
-            .iter()
-            .map(|e| u64::from(e.pdu.depth()))
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1)
-            .min(u64::from(UInt::MAX));
+        let depth = ctx.next_depth.min(u64::from(UInt::MAX));
         let content_obj = asaroton_core::canonical::from_json_value(content.clone())?;
         let content_raw = serde_json::value::RawValue::from_string(
             asaroton_core::canonical::to_string(&content_obj),
         )?;
         let auth_ids = auth::select_auth_events(
-            &event_type,
-            sender,
-            state_key,
+            &TimelineEventType::RoomMember,
+            user_id,
+            Some(user_id.as_str()),
             &content_raw,
             &ctx.state_map(),
             &ctx.rules,
         )?;
-        let prev_refs: Vec<EventRef> = ctx
-            .extremities
-            .iter()
-            .map(|id| {
-                prev_pdus
-                    .iter()
-                    .find(|e| e.pdu.event_id() == id)
-                    .map_or_else(
-                        || EventRef::from(id.clone()),
-                        |e| EventRef::to(&e.pdu, &ctx.rules),
-                    )
-            })
-            .collect();
-        let mut t = json!({
-            "type": event_type.to_string(),
-            "sender": sender,
+        Ok(json!({
+            "type": "m.room.member",
+            "sender": user_id,
+            "state_key": user_id,
             "room_id": ctx.room_id,
             "content": content,
             "origin": services.config.server_name,
             "origin_server_ts": now_ts(),
             "depth": depth,
-            "prev_events": event_refs(&prev_refs, &ctx.rules),
+            "prev_events": event_refs(&ctx.prev_refs, &ctx.rules),
             "auth_events": event_refs(&ctx.state_refs(&auth_ids), &ctx.rules),
-        });
-        if let Some(k) = state_key {
-            t["state_key"] = json!(k);
-        }
-        Ok(t)
+        }))
     }
 }
 

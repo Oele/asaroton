@@ -79,7 +79,10 @@ impl Services {
                 creation_content["m.federate"] = f.clone();
             }
         }
-        if !additional_creators.is_empty() {
+        // The spec has them ignored for a version without such creators.
+        if new_rules.authorization.explicitly_privilege_room_creators
+            && !additional_creators.is_empty()
+        {
             creation_content["additional_creators"] = json!(additional_creators);
         }
         let mut initial_state = Vec::new();

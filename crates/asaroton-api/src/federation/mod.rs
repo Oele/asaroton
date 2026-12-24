@@ -366,6 +366,12 @@ pub async fn make_join(
     Ok(resp)
 }
 
+/// The event in a request's body. What is no JSON object, or has a number that an event may not
+/// have, is the other server's mistake.
+fn event_in(raw: &serde_json::value::RawValue) -> Result<CanonicalJsonObject> {
+    asaroton_core::canonical::from_str(raw.get()).map_err(|e| Error::bad_json(e.to_string()))
+}
+
 /// The event sent to `send_join`/`send_leave`/`send_knock` must be a membership event of the
 /// given kind for its own sender; anything else is a client error.
 fn check_membership_shape(raw: &CanonicalJsonObject, membership: &str) -> Result<()> {
@@ -394,7 +400,7 @@ pub async fn send_join_v2(
 ) -> Result<create_join_event::v2::Response> {
     let origin = req.origin()?.clone();
     let fed = app.fed()?;
-    let raw = asaroton_core::canonical::from_str(req.body.pdu.get())?;
+    let raw = event_in(&req.body.pdu)?;
     check_membership_shape(&raw, "join")?;
     let room_state = fed
         .send_join(&origin, &req.body.room_id, raw, req.body.omit_members)
@@ -458,7 +464,7 @@ pub async fn send_leave_v2(
 ) -> Result<create_leave_event::v2::Response> {
     let origin = req.origin()?.clone();
     let fed = app.fed()?;
-    let raw = asaroton_core::canonical::from_str(req.body.pdu.get())?;
+    let raw = event_in(&req.body.pdu)?;
     check_membership_shape(&raw, "leave")?;
     fed.send_leave(&origin, &req.body.room_id, raw)
         .await
@@ -488,7 +494,7 @@ pub async fn send_knock(
 ) -> Result<create_knock_event::v1::Response> {
     let origin = req.origin()?.clone();
     let fed = app.fed()?;
-    let raw = asaroton_core::canonical::from_str(req.body.pdu.get())?;
+    let raw = event_in(&req.body.pdu)?;
     check_membership_shape(&raw, "knock")?;
     let stripped = fed
         .send_knock(&origin, &req.body.room_id, raw)
@@ -507,7 +513,7 @@ pub async fn invite_v2(
 ) -> Result<create_invite::v2::Response> {
     let origin = req.origin()?.clone();
     let fed = app.fed()?;
-    let raw = asaroton_core::canonical::from_str(req.body.event.get())?;
+    let raw = event_in(&req.body.event)?;
     // Absent and empty stripped state differ: only a present list is validated.
     let json = req.json()?;
     let stripped: Option<Vec<Value>> =
@@ -546,8 +552,7 @@ async fn invite_v1_handler(
     use axum::response::IntoResponse;
     let result = async {
         let origin = req.origin()?.clone();
-        let raw = asaroton_core::canonical::from_str(req.body.pdu.get())
-            .map_err(|e| Error::bad_json(e.to_string()))?;
+        let raw = event_in(&req.body.pdu)?;
         let signed = state
             .fed()?
             .receive_invite_v1(&origin, &req.body.room_id, raw)
