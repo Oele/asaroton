@@ -75,6 +75,27 @@ pub(crate) fn can_be_filed(target: &EventId) -> bool {
     target.as_str().len() <= 1024 && !target.as_str().contains('\0')
 }
 
+/// The redaction that an event was redacted by, from the JSON it is stored with since.
+///
+/// History that is purged can come back from another server, whole if that server knows of no
+/// redaction. So a purge files the redactions that stay behind again (tracker #469).
+pub(crate) fn redacted_by(json: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Event {
+        unsigned: Unsigned,
+    }
+    #[derive(serde::Deserialize)]
+    struct Unsigned {
+        redacted_because: Redaction,
+    }
+    #[derive(serde::Deserialize)]
+    struct Redaction {
+        event_id: String,
+    }
+    let event: Event = serde_json::from_str(json).ok()?;
+    Some(event.unsigned.redacted_because.event_id)
+}
+
 /// A row of `waiting_redactions` with its event.
 #[derive(sqlx::FromRow)]
 pub(crate) struct WaitingRow {

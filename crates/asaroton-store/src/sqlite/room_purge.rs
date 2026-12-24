@@ -2,7 +2,8 @@
 
 use super::SqliteStore;
 use crate::room_receipts::{receipt_targets, remove_receipts};
-use crate::{Result, StreamOrdering};
+use crate::{Result, StreamOrdering, redactions::redacted_by};
+use futures::TryStreamExt;
 use ruma::RoomId;
 use serde_json::Value;
 use sqlx::{SqliteConnection, types::Json};
@@ -35,6 +36,18 @@ impl SqliteStore {
         if before.is_some() && selected.rows_affected() == 0 {
             tx.rollback().await?;
             return Ok(0);
+        }
+        // Pairs of a redaction and the event it redacted.
+        let mut redacted = Vec::new();
+        if before.is_some() {
+            let mut rows = sqlx::query_as::<_, (String, String)>(
+                "SELECT event_id, json FROM events
+                  WHERE original_json IS NOT NULL AND event_id IN purge_event_ids",
+            )
+            .fetch(&mut *tx);
+            while let Some((event, json)) = rows.try_next().await? {
+                redacted.extend(redacted_by(&json).map(|redaction| (redaction, event)));
+            }
         }
         for stmt in [
             "DELETE FROM event_auth WHERE event_id IN purge_event_ids",
@@ -82,6 +95,18 @@ impl SqliteStore {
             .execute(&mut *tx)
             .await?
             .rows_affected();
+        // The redactions that are still here wait for their events again.
+        sqlx::query(
+            "INSERT INTO waiting_redactions (event_id, redacts, reach)
+             SELECT e.event_id, gone.value ->> 1, 'room' FROM json_each(?2) gone
+               JOIN events e ON e.event_id = gone.value ->> 0
+              WHERE e.room_id = ?1 AND NOT e.rejected
+             ON CONFLICT (event_id) DO NOTHING",
+        )
+        .bind(room)
+        .bind(Json(redacted))
+        .execute(&mut *tx)
+        .await?;
         sqlx::query("DROP TABLE temp.purge_event_ids")
             .execute(&mut *tx)
             .await?;

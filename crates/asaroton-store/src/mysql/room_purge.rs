@@ -1,10 +1,11 @@
 //! Atomic deletion of room history and all records owned by a purged room.
 
+use futures::TryStreamExt;
 use ruma::RoomId;
-use sqlx::{MySql, Transaction};
+use sqlx::{MySql, Transaction, types::Json};
 
 use super::{MySqlStore, streams};
-use crate::{Result, StreamOrdering, SyncStream};
+use crate::{Result, StreamOrdering, SyncStream, redactions::redacted_by};
 
 mod outbox;
 
@@ -104,6 +105,23 @@ impl MySqlStore {
                     .await?;
             }
         }
+        // Pairs of a redaction and the event it redacted.
+        let mut redacted = Vec::new();
+        if before.is_some() {
+            let mut rows = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(format!(
+                "SELECT CONVERT(e.event_id USING utf8mb4), e.json FROM events e
+                  WHERE e.original_json IS NOT NULL AND {SELECTED}"
+            )))
+            .bind(pk)
+            .bind(before)
+            .bind(before)
+            .bind(preserve_server)
+            .bind(preserve_server)
+            .fetch(&mut *tx);
+            while let Some((event, json)) = rows.try_next().await? {
+                redacted.extend(redacted_by(&json).map(|redaction| (redaction, event)));
+            }
+        }
         // Outgoing prev/auth edges, missing predecessor records and extremities
         // all reference an event surrogate and cascade on its deletion.
         let count = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -117,6 +135,24 @@ impl MySqlStore {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        // The redactions that are still here wait for their events again.
+        if !redacted.is_empty() {
+            sqlx::query(
+                "INSERT INTO waiting_redactions (event_pk,redacts,reach)
+                 SELECT e.id, CAST(gone.redacted AS BINARY), 'room'
+                   FROM JSON_TABLE(?, '$[*]' COLUMNS (
+                        redaction LONGTEXT CHARACTER SET utf8mb4 PATH '$[0]',
+                        redacted LONGTEXT CHARACTER SET utf8mb4 PATH '$[1]')) gone
+                   JOIN events e ON e.event_hash=UNHEX(SHA2(CAST(gone.redaction AS BINARY),256))
+                    AND e.event_id=CAST(gone.redaction AS BINARY)
+                  WHERE e.room_pk=? AND NOT e.rejected
+                 ON DUPLICATE KEY UPDATE event_pk=waiting_redactions.event_pk",
+            )
+            .bind(Json(redacted))
+            .bind(pk)
+            .execute(&mut *tx)
+            .await?;
+        }
         if before.is_none()
             && let Some(pk) = pk
         {

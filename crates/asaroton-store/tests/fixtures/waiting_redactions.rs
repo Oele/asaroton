@@ -144,6 +144,71 @@ pub(crate) async fn check(db: &dyn Store) {
     old_rooms(db).await;
     not_counted(db).await;
     side_by_side(db).await;
+    purged(db).await;
+}
+
+/// History that is purged and fetched again from other servers does not come back as it was before
+/// its redactions (tracker #469).
+async fn purged(db: &dyn Store) {
+    let room = Room::new(db, "!purged:far.test").await;
+    let mut redacted = Vec::new();
+    // NUL is what some databases cannot read back from JSON.
+    for body in ["one", "two", "a NUL \0 in it"] {
+        let message = room.message("@a:far.test", body);
+        room.put(&message).await;
+        redacted.push(message);
+    }
+    let plain = room.message("@a:far.test", "never redacted");
+    let between = room.put(&plain).await.stream_ordering;
+    let mut redactions = Vec::new();
+    for message in &redacted {
+        // By someone whose own events these are not, which the row must not forget.
+        let redaction = room.build(
+            "@mod:here.test",
+            &json!({ "reason": "\0" }),
+            Some(&message.pdu),
+        );
+        let rule = RedactionRule {
+            reach: RedactionReach::Room,
+            hold_back: true,
+        };
+        assert!(!room.redact(&redaction, rule).await.held_back);
+        redactions.push(redaction);
+    }
+    // Both of these go: the event comes back as it is, and its redaction after or before it.
+    let early = room.message("@a:far.test", "early");
+    let early_redaction = room.redaction("@a:far.test", &early);
+    let mut first = early.clone();
+    first.backfilled = true;
+    let mut second = early_redaction.clone();
+    second.backfilled = true;
+    room.put(&first).await;
+    room.redact(&second, LATER).await;
+    assert_eq!(room.redacted_by(&early).await, Some(id(&early_redaction)));
+
+    let purged = db.purge_history(&room.id, between).await.unwrap();
+    assert_eq!(purged, 5);
+    for message in redacted.iter().chain([&early, &early_redaction]) {
+        assert!((db.get_event(message.pdu.event_id()).await.unwrap()).is_none());
+    }
+    let position = room.position().await;
+    for (message, redaction) in redacted.iter_mut().zip(&redactions) {
+        assert!(room.shown(redaction).await);
+        message.backfilled = true;
+        let stored = room.put(message).await;
+        assert_eq!(room.redacted_by(message).await, Some(id(redaction)));
+        // Clients have that redaction already, so it stays where it is.
+        assert!(stored.redacted.is_some() && stored.released.is_empty());
+        assert!(room.shown(redaction).await);
+    }
+    assert!(room.redact(&second, LATER).await.held_back);
+    room.put(&first).await;
+    assert_eq!(room.redacted_by(&early).await, Some(id(&early_redaction)));
+    assert_eq!(room.redacted_by(&plain).await, None);
+    assert_eq!(room.position().await, position);
+
+    // The whole room leaves nothing behind.
+    db.purge_room(&room.id).await.unwrap();
 }
 
 async fn in_any_order(db: &dyn Store) {

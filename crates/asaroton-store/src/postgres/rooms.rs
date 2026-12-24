@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use futures::TryStreamExt;
 use ruma::{
     OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId, RoomVersionId,
     UserId,
@@ -393,6 +394,23 @@ impl RoomStore for PostgresStore {
              AND ($3::text IS NULL OR substr(sender, strpos(sender,':')+1) <> $3)
              AND state_key IS NULL
              AND event_id NOT IN (SELECT event_id FROM forward_extremities WHERE room_id = $1)";
+        let (mut redactions, mut redacted) = (Vec::new(), Vec::new());
+        {
+            let mut rows = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(format!(
+                "SELECT event_id, json FROM events
+                  WHERE original_json IS NOT NULL AND event_id IN ({selector})"
+            )))
+            .bind(r)
+            .bind(before)
+            .bind(preserve_server)
+            .fetch(&mut *tx);
+            while let Some((event, json)) = rows.try_next().await? {
+                if let Some(redaction) = crate::redactions::redacted_by(&json) {
+                    redactions.push(redaction);
+                    redacted.push(event);
+                }
+            }
+        }
         for table in [
             "event_edges",
             "event_auth",
@@ -421,6 +439,20 @@ impl RoomStore for PostgresStore {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        // The redactions that are still here wait for their events again.
+        sqlx::query(
+            "INSERT INTO waiting_redactions (event_id, redacts, reach)
+             SELECT e.event_id, gone.redacted, 'room'
+               FROM unnest($2::text[], $3::text[]) AS gone(redaction, redacted)
+               JOIN events e ON e.event_id = gone.redaction
+              WHERE e.room_id = $1 AND NOT e.rejected
+             ON CONFLICT (event_id) DO NOTHING",
+        )
+        .bind(r)
+        .bind(redactions)
+        .bind(redacted)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(deleted)
     }

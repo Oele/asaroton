@@ -399,7 +399,8 @@ pub trait RoomStore: Send + Sync {
     /// Remove every trace of a room: events, state, memberships, aliases, receipts...
     async fn purge_room(&self, room_id: &RoomId) -> Result<()>;
     /// Delete non-state events of a room with a stream position below `before` (keeping
-    /// forward extremities); returns how many were deleted.
+    /// forward extremities); returns how many were deleted. Redactions of them that stay are
+    /// applied again if other servers give those events back.
     async fn purge_history(&self, room_id: &RoomId, before: StreamOrdering) -> Result<u64> {
         self.purge_history_filtered(room_id, before, None).await
     }
