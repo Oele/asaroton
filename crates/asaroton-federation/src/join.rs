@@ -887,48 +887,20 @@ impl Federation {
     }
 
     /// Reject an invite (or leave) in a room where we have no other members: `make_leave` /
-    /// `send_leave` through one of the given servers.
+    /// `send_leave` through one of the given servers. An invite can always be rejected: when
+    /// none of them takes the leave (the server is gone, or no longer counts the user as
+    /// invited), it is recorded here alone.
     pub async fn leave_remote_room(
         &self,
         user_id: &UserId,
         room_id: &RoomId,
         via: &[OwnedServerName],
     ) -> Result<()> {
-        let services = &self.services;
         let mut last_err = Error::Rejected("leave failed".into());
-        for server in remote_via_servers(via, &services.config.server_name) {
+        for server in remote_via_servers(via, &self.services.config.server_name) {
             match self.send_remote_leave(user_id, room_id, server).await {
                 Ok(leave) => {
-                    // Record the leave locally as an outlier that updates membership.
-                    let delta = leave.state_tuple().map(|(t, k)| CurrentStateDelta {
-                        upsert: vec![((t, k.to_owned()), leave.event_id().to_owned())],
-                        remove: vec![],
-                    });
-                    // The wake-up waits until a sync can be told about the leave's position
-                    // (see `wake_when_reportable`); without a stored event there is none.
-                    let mut at = 0;
-                    if services.store.room_exists(room_id).await? {
-                        at = services
-                            .store
-                            .persist_event(PersistEvent {
-                                pdu: leave.clone(),
-                                state: EventState::Outlier,
-                                soft_failed: false,
-                                backfilled: false,
-                                stream_ordering: None,
-                                current_state_delta: delta,
-                                forward_extremities: None,
-                            })
-                            .await?
-                            .stream_ordering;
-                    }
-                    services.wake_when_reportable(
-                        asaroton_store::SyncStream::Events,
-                        at,
-                        vec![asaroton_service::Notification::User {
-                            user_id: user_id.to_owned(),
-                        }],
-                    );
+                    self.record_remote_leave(user_id, &leave).await?;
                     self.fan_out_own_event(room_id, leave.event_id(), server)
                         .await;
                     return Ok(());
@@ -936,7 +908,74 @@ impl Federation {
                 Err(e) => last_err = e,
             }
         }
-        Err(last_err)
+        let Some(leave) = self.leave_after_invite(user_id, room_id).await? else {
+            return Err(last_err);
+        };
+        tracing::info!(%room_id, %user_id, error = %last_err, "no server took the rejection of an invite; it is recorded here only");
+        self.record_remote_leave(user_id, &leave).await
+    }
+
+    /// The leave of a user who is invited to a room of which this server has only the invite.
+    async fn leave_after_invite(&self, user_id: &UserId, room_id: &RoomId) -> Result<Option<Pdu>> {
+        let services = &self.services;
+        let Some(room) = services.store.get_room(room_id).await? else {
+            return Ok(None);
+        };
+        let Some(member) = services.store.get_membership(room_id, user_id).await? else {
+            return Ok(None);
+        };
+        if member.membership != MembershipState::Invite {
+            return Ok(None);
+        }
+        let Some(invite) = services.store.get_event(&member.event_id).await? else {
+            return Ok(None);
+        };
+        let rules = room_version::rules(&room.room_version)?;
+        let after = vec![EventRef::to(&invite.pdu, &rules)];
+        let leave = PduBuilder::new(user_id.to_owned(), TimelineEventType::RoomMember)
+            .room_id(room_id.to_owned())
+            .state_key(user_id.as_str())
+            .content(&json!({ "membership": "leave" }))?
+            .depth(invite.pdu.depth().saturating_add(UInt::from(1u32)))
+            .prev_events(after.clone())
+            .auth_events(after)
+            .build(&rules, &services.signing_key, &services.config.server_name)?;
+        Ok(Some(leave))
+    }
+
+    /// Record a leave from a room we are not in as an outlier that updates membership.
+    async fn record_remote_leave(&self, user_id: &UserId, leave: &Pdu) -> Result<()> {
+        let services = &self.services;
+        let delta = leave.state_tuple().map(|(t, k)| CurrentStateDelta {
+            upsert: vec![((t, k.to_owned()), leave.event_id().to_owned())],
+            remove: vec![],
+        });
+        // The wake-up waits until a sync can be told about the leave's position (see
+        // `wake_when_reportable`); without a stored event there is none.
+        let mut at = 0;
+        if services.store.room_exists(leave.room_id()).await? {
+            at = services
+                .store
+                .persist_event(PersistEvent {
+                    pdu: leave.clone(),
+                    state: EventState::Outlier,
+                    soft_failed: false,
+                    backfilled: false,
+                    stream_ordering: None,
+                    current_state_delta: delta,
+                    forward_extremities: None,
+                })
+                .await?
+                .stream_ordering;
+        }
+        services.wake_when_reportable(
+            asaroton_store::SyncStream::Events,
+            at,
+            vec![asaroton_service::Notification::User {
+                user_id: user_id.to_owned(),
+            }],
+        );
+        Ok(())
     }
 
     /// Take in a membership event that another server hands us as a resident server
