@@ -6,6 +6,7 @@ use asaroton_auth::{Sender, StageResult, UiaOutcome, uia::VerifiedEmailSession};
 use asaroton_service::{
     Services,
     account::{Registration, registration_invitation_digest},
+    remote_profiles::Freshness,
 };
 use asaroton_store::{RegistrationEmail, ThreepidPurpose};
 use ruma::api::error::ErrorKind;
@@ -748,10 +749,15 @@ pub async fn delete_devices(
     Ok(delete_devices::v3::Response::new())
 }
 
-async fn local_user(services: &Services, user_id: &OwnedUserId) -> Result<asaroton_store::User> {
+/// A user as profiles show them. `freshness` is about a user of another server only.
+async fn profile_of(
+    services: &Services,
+    user_id: &OwnedUserId,
+    freshness: Freshness,
+) -> Result<asaroton_store::User> {
     if !services.is_local(user_id) {
         // Remote profile over federation, mapped into our user shape.
-        let v = services.federation().remote_profile(user_id).await?;
+        let v = services.remote_profile(user_id, freshness).await?;
         return Ok(asaroton_store::User {
             user_id: user_id.clone(),
             display_name: v
@@ -799,7 +805,7 @@ pub async fn get_profile(
     services: AppState,
     req: Ruma<get_profile::v3::Request>,
 ) -> Result<get_profile::v3::Response> {
-    let user = local_user(&services, &req.body.user_id).await?;
+    let user = profile_of(&services, &req.body.user_id, Freshness::Now).await?;
     let mut resp = get_profile::v3::Response::new();
     if let Some(name) = user.display_name {
         resp.set("displayname".to_owned(), serde_json::Value::String(name));
@@ -835,7 +841,13 @@ pub async fn get_profile_field(
 ) -> Result<axum::response::Response> {
     use axum::response::IntoResponse;
     let key = req.body.field.to_string();
-    let user = local_user(&services, &req.body.user_id).await?;
+    // Clients ask for the custom fields of everyone they show, each on its own and again and
+    // again. Names and pictures are what a client asks for to show the profile as it is now.
+    let freshness = match key.as_str() {
+        "displayname" | "avatar_url" => Freshness::Now,
+        _ => Freshness::Recent,
+    };
+    let user = profile_of(&services, &req.body.user_id, freshness).await?;
     let value = match key.as_str() {
         "displayname" => user.display_name.map(serde_json::Value::String),
         "avatar_url" => user.avatar_url.map(serde_json::Value::String),
@@ -1018,7 +1030,7 @@ pub async fn get_display_name(
     services: AppState,
     req: Ruma<get_display_name::v3::Request>,
 ) -> Result<get_display_name::v3::Response> {
-    let user = local_user(&services, &req.body.user_id).await?;
+    let user = profile_of(&services, &req.body.user_id, Freshness::Now).await?;
     Ok(get_display_name::v3::Response::new(user.display_name))
 }
 
@@ -1040,7 +1052,7 @@ pub async fn get_avatar_url(
     services: AppState,
     req: Ruma<get_avatar_url::v3::Request>,
 ) -> Result<get_avatar_url::v3::Response> {
-    let user = local_user(&services, &req.body.user_id).await?;
+    let user = profile_of(&services, &req.body.user_id, Freshness::Now).await?;
     Ok(get_avatar_url::v3::Response::new(
         user.avatar_url.map(ruma::OwnedMxcUri::from),
     ))

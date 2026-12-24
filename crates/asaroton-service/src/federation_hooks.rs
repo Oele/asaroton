@@ -88,7 +88,8 @@ pub trait FederationHooks: Send + Sync {
         &self,
         alias: &RoomAliasId,
     ) -> Result<(OwnedRoomId, Vec<OwnedServerName>)>;
-    /// Fetch a remote user's profile (`displayname`, `avatar_url`).
+    /// Fetch a remote user's profile from their server ([`crate::Services::remote_profile`] shares
+    /// and remembers the answers).
     async fn remote_profile(&self, user_id: &UserId) -> Result<Value>;
     /// Asks a remote homeserver for a `LiveKit` token for one of our users (MSC4195).
     async fn remote_livekit_token(&self, server: &ServerName, body: Value) -> Result<Value>;

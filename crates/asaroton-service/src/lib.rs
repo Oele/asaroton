@@ -32,6 +32,7 @@ pub mod openid;
 pub mod presence;
 pub mod profile;
 pub mod push;
+pub mod remote_profiles;
 pub mod renewal;
 pub mod report_alerts;
 pub mod rooms;
@@ -154,6 +155,10 @@ pub struct Services {
     pub(crate) directory_text: directory::DirectoryText,
     /// The erased accounts (see [`erasure`]).
     pub(crate) erased: erasure::ErasedCache,
+    /// Profiles of other servers' users, for a few minutes (see [`remote_profiles`]).
+    pub(crate) remote_profiles: remote_profiles::RemoteProfiles,
+    /// The sessions that know which profile fields are not set (see [`sync`]).
+    pub(crate) profiles_told: sync::ProfilesTold,
 }
 
 impl std::fmt::Debug for Services {
@@ -242,6 +247,8 @@ impl Services {
             announcements: std::sync::OnceLock::new(),
             directory_text: directory::DirectoryText::default(),
             erased: erasure::ErasedCache::default(),
+            remote_profiles: remote_profiles::RemoteProfiles::default(),
+            profiles_told: sync::ProfilesTold::default(),
         }))
     }
 

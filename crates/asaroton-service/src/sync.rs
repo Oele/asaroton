@@ -11,7 +11,7 @@ use std::{
 
 use asaroton_store::{Direction, Membership, StoredEvent};
 use ruma::{
-    OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
+    DeviceId, OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
     events::{StateEventType, room::member::MembershipState},
     presence::PresenceState,
 };
@@ -272,8 +272,9 @@ pub struct SyncResult {
     pub device_lists_left: Vec<OwnedUserId>,
     pub one_time_key_counts: BTreeMap<String, u64>,
     pub unused_fallback_key_types: Vec<String>,
-    /// Profile updates per user (MSC4429): the fields that changed, with `null` for one that
-    /// was cleared; `None` for a user whose profile the client can stop tracking.
+    /// Profile updates per user (MSC4429): the fields that changed or that the client may not
+    /// know yet, with `null` for one that is not set; `None` for a user whose profile the
+    /// client can stop tracking.
     pub profile_updates: BTreeMap<OwnedUserId, Option<BTreeMap<String, Value>>>,
 }
 
@@ -288,6 +289,56 @@ impl SyncResult {
             && self.device_lists_changed.is_empty()
             && self.profile_updates.is_empty()
     }
+}
+
+/// More local users than this are not given again to a session that goes on from a token: it
+/// takes a query for each, for every session after a restart. Such a client asks for what it
+/// misses, as before.
+const MOST_PROFILES_AGAIN: usize = 500;
+
+/// How many sessions are remembered as told.
+const MOST_TOLD: std::num::NonZeroUsize = std::num::NonZeroUsize::new(20_000).unwrap();
+
+/// The sessions that were given all profile fields they ask for since this process started. The
+/// longest quiet ones are forgotten first, and are given them once more.
+///
+/// The fields themselves are not part of it: a client that widens its filter gets updates of
+/// the new field from then on and not the old ones (Complement's MSC4429 tests).
+#[derive(Debug)]
+pub(crate) struct ProfilesTold(std::sync::Mutex<lru::LruCache<(OwnedUserId, OwnedDeviceId), ()>>);
+
+impl ProfilesTold {
+    /// Whether this session has yet to be told; from now on it has been.
+    fn is_news(&self, user: &UserId, device: &DeviceId) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .put((user.to_owned(), device.to_owned()), ())
+            .is_none()
+    }
+}
+
+impl Default for ProfilesTold {
+    fn default() -> Self {
+        Self(std::sync::Mutex::new(lru::LruCache::new(MOST_TOLD)))
+    }
+}
+
+/// One field of a profile, the name and picture included.
+fn profile_value(profile: &asaroton_store::User, field: &str) -> Option<Value> {
+    match field {
+        "displayname" => profile.display_name.clone().map(Value::String),
+        "avatar_url" => profile.avatar_url.clone().map(Value::String),
+        other => profile.profile_fields.get(other).cloned(),
+    }
+}
+
+/// Each asked field with its value, `null` when it is not set.
+fn asked_fields(profile: &asaroton_store::User, fields: &[String]) -> BTreeMap<String, Value> {
+    fields
+        .iter()
+        .map(|f| (f.clone(), profile_value(profile, f).unwrap_or(Value::Null)))
+        .collect()
 }
 
 impl Services {
@@ -385,7 +436,38 @@ impl Services {
                 }
             }
         }
+        self.tell_whole_profiles(req, &mut result).await?;
         Ok(result)
+    }
+
+    /// Gives a session that goes on from a token all asked profile fields once, with `null`
+    /// for those that are not set. A token can come from before the client asked for the
+    /// fields, or from an answer that left out the ones not set, and such a client keeps asking
+    /// for them one by one (tracker #448). This goes with whatever answer is due and never
+    /// makes one: a session that is forgotten here is told again, but its long polls stay long.
+    async fn tell_whole_profiles(&self, req: &SyncRequest, out: &mut SyncResult) -> Result<()> {
+        let fields = &req.filter.profile_fields;
+        let Some(device) = &req.device_id else {
+            return Ok(());
+        };
+        if fields.is_empty() || !self.profiles_told.is_news(&req.user_id, device) {
+            return Ok(());
+        }
+        // A first sync has them already.
+        if req.since.is_none() {
+            return Ok(());
+        }
+        let sharing = self.local_users_sharing_with(&req.user_id).await?;
+        if sharing.len() > MOST_PROFILES_AGAIN {
+            return Ok(());
+        }
+        for who in sharing {
+            if let Some(profile) = self.store.get_user(&who).await? {
+                out.profile_updates
+                    .insert(who, Some(asked_fields(&profile, fields)));
+            }
+        }
+        Ok(())
     }
 
     /// The users whose presence or device-list changes a sync can report to `user`: the user
@@ -746,12 +828,20 @@ impl Services {
             out.device_lists_left = left;
         }
         if !req.filter.profile_fields.is_empty() {
+            let newcomers = match since {
+                Some(s) => {
+                    self.local_newcomers(user, s, now, &newly_joined, &changed_in_my_rooms)
+                        .await?
+                }
+                None => HashSet::new(),
+            };
             out.profile_updates = self
                 .profile_updates(
                     user,
                     since,
                     now,
                     &req.filter.profile_fields,
+                    &newcomers,
                     &out.device_lists_left,
                 )
                 .await?;
@@ -762,32 +852,21 @@ impl Services {
 
     /// Profile updates for a sync that asked for them (MSC4429): the requested fields of the
     /// local users who share a room with `user`, and of `user` (for their other devices).
-    /// Without a token that is every such field that is set; with one, the fields that
-    /// changed since, each with its current value or `null` when it was cleared. A user who
-    /// stopped sharing a room in the window is reported as `None`: nothing more will come.
+    /// Without a token that is every such field, with one the fields that changed since: each
+    /// with its current value, or `null` when it is not set. A client that is not told that a
+    /// field is not set asks for it again and again (tracker #448). Every field is given of
+    /// `newcomers` too, who came into a shared room in the window. A user who stopped sharing
+    /// a room in the window is reported as `None`: nothing more will come.
     async fn profile_updates(
         &self,
         user: &UserId,
         since: Option<SyncToken>,
         now: SyncToken,
         fields: &[String],
+        newcomers: &HashSet<OwnedUserId>,
         no_longer_shared: &[OwnedUserId],
     ) -> Result<BTreeMap<OwnedUserId, Option<BTreeMap<String, Value>>>> {
-        let mut sharing: HashSet<OwnedUserId> = self
-            .store
-            .users_sharing_rooms_with(user)
-            .await?
-            .into_iter()
-            .filter(|u| self.is_local(u))
-            .collect();
-        sharing.insert(user.to_owned());
-        let value_of = |profile: &asaroton_store::User, field: &str| -> Option<Value> {
-            match field {
-                "displayname" => profile.display_name.clone().map(Value::String),
-                "avatar_url" => profile.avatar_url.clone().map(Value::String),
-                other => profile.profile_fields.get(other).cloned(),
-            }
-        };
+        let sharing = self.local_users_sharing_with(user).await?;
         let mut out: BTreeMap<OwnedUserId, Option<BTreeMap<String, Value>>> = BTreeMap::new();
         match since {
             None => {
@@ -795,16 +874,15 @@ impl Services {
                     let Some(profile) = self.store.get_user(&who).await? else {
                         continue;
                     };
-                    let set: BTreeMap<String, Value> = fields
-                        .iter()
-                        .filter_map(|f| value_of(&profile, f).map(|v| (f.clone(), v)))
-                        .collect();
-                    if !set.is_empty() {
-                        out.insert(who, Some(set));
-                    }
+                    out.insert(who, Some(asked_fields(&profile, fields)));
                 }
             }
             Some(s) => {
+                for who in newcomers.intersection(&sharing) {
+                    if let Some(profile) = self.store.get_user(who).await? {
+                        out.insert(who.clone(), Some(asked_fields(&profile, fields)));
+                    }
+                }
                 let changed = self
                     .store
                     .profile_updates_between(s.profile, now.profile, Some(fields))
@@ -821,7 +899,7 @@ impl Services {
                     let value = profiles
                         .get(&who)
                         .and_then(Option::as_ref)
-                        .and_then(|p| value_of(p, &field))
+                        .and_then(|p| profile_value(p, &field))
                         .unwrap_or(Value::Null);
                     if let Some(entry) = out.entry(who).or_insert_with(|| Some(BTreeMap::new())) {
                         entry.insert(field, value);
@@ -835,6 +913,53 @@ impl Services {
             }
         }
         Ok(out)
+    }
+
+    /// The local users who came into a room of `user` between `s` and `now`, and those in the
+    /// rooms `user` joined then. A changed name or picture is a join too, of someone who was
+    /// there already: not a newcomer.
+    async fn local_newcomers(
+        &self,
+        user: &UserId,
+        s: SyncToken,
+        now: SyncToken,
+        newly_joined: &[OwnedRoomId],
+        changed_in_my_rooms: &[Membership],
+    ) -> Result<HashSet<OwnedUserId>> {
+        let mut newcomers = HashSet::new();
+        for m in changed_in_my_rooms {
+            if m.membership == MembershipState::Join
+                && m.stream_ordering <= now.events
+                && m.user_id != *user
+                && self.is_local(&m.user_id)
+                && !self.joined_at(&m.room_id, &m.user_id, s.events).await?
+            {
+                newcomers.insert(m.user_id.clone());
+            }
+        }
+        for room in newly_joined {
+            let members = self.store.members(room, Some("join")).await?;
+            newcomers.extend(
+                members
+                    .into_iter()
+                    .map(|m| m.user_id)
+                    .filter(|u| self.is_local(u)),
+            );
+        }
+        Ok(newcomers)
+    }
+
+    /// The local users who share a joined room with `user`, and `user`.
+    async fn local_users_sharing_with(&self, user: &UserId) -> Result<HashSet<OwnedUserId>> {
+        let mut sharing: HashSet<OwnedUserId> = self
+            .store
+            .users_sharing_rooms_with(user)
+            .await?
+            .into_iter()
+            .filter(|u| self.is_local(u))
+            .collect();
+        sharing.insert(user.to_owned());
+        Ok(sharing)
     }
 
     /// One room's delta. `leave_at` bounds the timeline for rooms the user left.
