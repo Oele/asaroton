@@ -2,7 +2,7 @@
 //! `can_join`, and has to leave when that ends. No other server can tell which accounts are
 //! guests, so this one sees to its own, also in rooms that others changed.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use asaroton_core::Pdu;
 use asaroton_store::CurrentStateDelta;
@@ -76,16 +76,18 @@ impl Services {
         self.guest_access.wake.notify_one();
     }
 
-    async fn remove_barred_guests(&self, room_id: &RoomId) -> Result<()> {
+    /// Whether no guest is left in the room, or none that has to go.
+    async fn remove_barred_guests(&self, room_id: &RoomId) -> Result<bool> {
         let guests = self.store.joined_guests(Some(room_id)).await?;
         if guests.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         let _guard = self.lock_room(room_id).await;
         let mut ctx = self.room_context(room_id).await?;
         if guests_may_join(ctx.get(StateEventType::RoomGuestAccess, "")) {
-            return Ok(());
+            return Ok(true);
         }
+        let mut all_gone = true;
         for guest in guests {
             let user = &guest.user_id;
             let reason = Some("This room no longer allows guests.");
@@ -95,12 +97,14 @@ impl Services {
                     tracing::info!(%room_id, %user, "a guest left a room without guest access");
                 }
                 Err(error @ Error::Store(_)) => return Err(error),
+                // By the room's policy server, for instance, which has to sign the leave.
                 Err(error) => {
-                    tracing::warn!(%room_id, %user, %error, "a guest could not be removed from a room without guest access");
+                    all_gone = false;
+                    tracing::warn!(%room_id, %user, %error, "a guest could not be removed from a room without guest access; this will be retried");
                 }
             }
         }
-        Ok(())
+        Ok(all_gone)
     }
 }
 
@@ -108,6 +112,7 @@ impl Services {
 /// guests in it: the server may have stopped between such a change and their removal.
 pub fn start_worker(services: Arc<Services>) {
     const RETRY: Duration = Duration::from_secs(5);
+    const LONGEST_RETRY: Duration = Duration::from_secs(3600);
     tokio::spawn(async move {
         loop {
             match services.store.joined_guests(None).await {
@@ -123,15 +128,35 @@ pub fn start_worker(services: Arc<Services>) {
                 }
             }
         }
+        // Rooms that a guest could not be removed from, and how long until the next attempt.
+        let mut refused = HashSet::new();
+        let mut delay = RETRY;
+        let mut next = tokio::time::Instant::now();
         loop {
-            services.guest_access.wake.notified().await;
             let rooms = &services.guest_access.rooms;
+            tokio::select! {
+                () = services.guest_access.wake.notified() => {}
+                () = tokio::time::sleep_until(next), if !refused.is_empty() => {
+                    for room_id in refused.drain() {
+                        rooms.insert(room_id);
+                    }
+                    delay = (delay * 2).min(LONGEST_RETRY);
+                }
+            }
             let rooms_now: Vec<_> = rooms.iter().map(|room_id| room_id.clone()).collect();
             for room_id in rooms_now {
                 // First, so that a change from now on puts it back.
                 rooms.remove(&room_id);
                 match services.remove_barred_guests(&room_id).await {
-                    Ok(()) => {}
+                    Ok(true) => {
+                        refused.remove(&room_id);
+                    }
+                    Ok(false) => {
+                        if refused.is_empty() {
+                            next = tokio::time::Instant::now() + delay;
+                        }
+                        refused.insert(room_id);
+                    }
                     Err(error @ Error::Store(_)) => {
                         tracing::warn!(%room_id, %error, "removing guests from a room will be retried");
                         services.recheck_guest_access(&room_id);
@@ -141,6 +166,9 @@ pub fn start_worker(services: Arc<Services>) {
                         tracing::warn!(%room_id, %error, "guests could not be removed from a room");
                     }
                 }
+            }
+            if refused.is_empty() {
+                delay = RETRY;
             }
         }
     });

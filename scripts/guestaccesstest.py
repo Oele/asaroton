@@ -17,6 +17,7 @@ its rooms and has rooms itself:
   * the same for joining a room on another server. When that server says beforehand that guests
     may not join, it gets no join; when it does not say, the join that it accepted is withdrawn,
     and an invitation with it. Only for a guest is it asked;
+  * a guest whose leave the room's policy server refused leaves at a later attempt;
   * a guest that a stopped server had not removed yet leaves when it starts again.
 
 Needs what scripts/fedlab.py needs. Runs on every storage (ASAROTON_LAB_BACKEND). Takes about
@@ -25,6 +26,7 @@ ten seconds.
 Usage: scripts/guestaccesstest.py [--keep]     (--keep leaves the work directory and database)
 """
 import re
+import threading
 import time
 import uuid
 from urllib.parse import quote, unquote
@@ -160,6 +162,36 @@ def scenario(hs, peers):
     assert st == 200 and not any("error" in result for result in r["pdus"].values()), (st, r)
     check(leaves(open_room, gast), f"and when another server forbids guests ({membership(open_room, gast)})")
     check(membership(open_room, bob) == "join", "Bob is still there")
+
+    print("-- a policy server that does not let the guest go at once")
+    is_leave = lambda event: event["type"] == "m.room.member" and event["content"]["membership"] == "leave"
+    refusing, answer = threading.Event(), remote.policy_answer
+
+    def choose(handler, event):
+        remote.policy_mode = "refuse" if refusing.is_set() and is_leave(event) else "sign"
+        answer(handler, event)
+    remote.policy_answer = choose
+    watched = room()
+    remote.join(hs.fed, watched, "guard")
+    st, r = hs.req("PUT", f"{API}/rooms/{q(watched)}/state/m.room.policy/", remote.policy_content(), a)
+    assert st == 200, r
+    assert join(watched, g) == 200
+    set_access(watched, "forbidden")
+    check(leaves(watched, gast), f"with a policy server that signs, the guest leaves ({membership(watched, gast)})")
+    set_access(watched, "can_join")
+    assert join(watched, g) == 200
+
+    def leaves_asked():
+        return sum(map(is_leave, remote.policy_asked(seen)))
+    seen = len(remote.policy_asked())
+    refusing.set()
+    set_access(watched, "forbidden")
+    wait_for(leaves_asked, SOON)
+    time.sleep(QUIET)
+    check(leaves_asked() == 1 and membership(watched, gast) == "join", f"a leave that it refuses does not happen ({leaves_asked()} asked, {membership(watched, gast)})")
+    refusing.clear()
+    gone = wait_for(lambda: membership(watched, gast) == "leave", 5 + SOON)
+    check(gone, f"and is tried again without anything happening in the room ({leaves_asked()} asked, {membership(watched, gast)})")
 
     print("-- a room on another server")
     rooms, asked, left = {}, [], []
