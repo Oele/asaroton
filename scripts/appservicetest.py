@@ -10,6 +10,8 @@ of aliases that it shares; "logger" follows every alias without having any to it
   nobody else: 400 M_EXCLUSIVE for a user and for another service, with `PUT /directory/room` and
   with `room_alias_name`. The service need not be in the room. It makes no aliases outside its
   namespaces (tracker #475).
+- Who joins, knocks on or looks at a room by an alias that is not there yet has the service that
+  it belongs to asked for it (tracker #477).
 
 Needs what scripts/fedlab.py needs. Takes a few seconds.
 
@@ -163,10 +165,49 @@ def alias_namespaces(hs, token):
     check(got == [done, done], f"any other alias is as before {got}")
 
 
+def questions_about_aliases(hs, token):
+    print("-- aliases that are not there yet")
+    st, r = hs.req("POST", f"{API}/createRoom", {"preset": "public_chat"}, BRIDGE)
+    assert st == 200, r
+    public = r["room_id"]
+    st, r = hs.req("POST", f"{API}/createRoom", {"initial_state": [
+        {"type": "m.room.join_rules", "state_key": "", "content": {"join_rule": "knock"}}]}, BRIDGE)
+    assert st == 200, r
+    closed = r["room_id"]
+
+    def will_make(name, room):
+        def make():
+            st, r = hs.req("PUT", f"{API}/directory/room/{quote(alias(name))}", {"room_id": room}, BRIDGE)
+            assert st == 200, r
+        answers[alias(name)] = make
+        return quote(alias(name))
+
+    eve, e = hs.register("eve")
+    for what, method, path, room in [
+        ("join/", "POST", "/_matrix/client/v3/join/", public),
+        ("knock/", "POST", "/_matrix/client/v3/knock/", closed),
+        ("room_summary/", "GET", "/_matrix/client/v1/room_summary/", public),
+        ("directory/room/", "GET", "/_matrix/client/v3/directory/room/", public),
+    ]:
+        name = f"bridged_for_{what.split('/')[0]}"
+        target = will_make(name, room)
+        asked.clear()
+        st, r = hs.req(method, path + target, {} if method == "POST" else None, e)
+        by = questions("rooms")
+        check(st == 200 and r.get("room_id") == room and ("bridge", alias(name)) in by,
+              f"{what}: the service is asked and makes the alias ({st}, {r.get('errcode')}, asked {[s for s, _ in by]})")
+    asked.clear()
+    st, r = hs.req("POST", f"{API}/join/{quote(alias('bridged_unknown'))}", {}, e)
+    check(st == 404 and questions("rooms") != [], f"an alias that the service does not know is not found ({st})")
+    st, r = hs.req("POST", f"{API}/join/{quote(alias('nobodys'))}", {}, e)
+    check(st == 404 and questions("rooms") == [], f"nobody is asked for an alias outside every namespace ({st})")
+
+
 def run(hs, peers):
     alice, token = hs.register("alice")
     lookups(hs, token)
     alias_namespaces(hs, token)
+    questions_about_aliases(hs, token)
 
 
 if __name__ == "__main__":

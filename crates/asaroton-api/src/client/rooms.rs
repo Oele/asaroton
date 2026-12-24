@@ -222,35 +222,41 @@ async fn try_to_join(
         .await?)
 }
 
+/// The room that a request names by its ID or an alias. The servers that an alias of another
+/// server comes with are added to `via`.
+async fn named_room(
+    services: &AppState,
+    room: &ruma::RoomOrAliasId,
+    via: &mut Vec<ruma::OwnedServerName>,
+) -> Result<OwnedRoomId> {
+    if let Ok(id) = <&ruma::RoomId>::try_from(room.as_str()) {
+        return Ok(id.to_owned());
+    }
+    let alias = <&ruma::RoomAliasId>::try_from(room.as_str())
+        .map_err(|_| Error::invalid_param("Invalid room ID or alias."))?;
+    if alias.server_name() == services.server_name() {
+        return Ok(services
+            .local_alias(alias)
+            .await?
+            .ok_or_else(|| Error::not_found("Room alias not found."))?
+            .room_id);
+    }
+    let (room_id, servers) = services.federation().resolve_alias(alias).await?;
+    for s in servers {
+        if !via.contains(&s) {
+            via.push(s);
+        }
+    }
+    Ok(room_id)
+}
+
 pub async fn join_by_id_or_alias(
     services: AppState,
     req: Ruma<join_room_by_id_or_alias::v3::Request>,
 ) -> Result<join_room_by_id_or_alias::v3::Response> {
     let sender = req.sender()?;
     let mut via = req.body.via.clone();
-    let room_id: OwnedRoomId = match <&ruma::RoomId>::try_from(req.body.room_id_or_alias.as_str()) {
-        Ok(id) => id.to_owned(),
-        Err(_) => {
-            let alias = <&ruma::RoomAliasId>::try_from(req.body.room_id_or_alias.as_str())
-                .map_err(|_| Error::invalid_param("Invalid room ID or alias."))?;
-            if alias.server_name() == services.server_name() {
-                services
-                    .store
-                    .get_alias(alias)
-                    .await?
-                    .ok_or_else(|| Error::not_found("Room alias not found."))?
-                    .room_id
-            } else {
-                let (room_id, servers) = services.federation().resolve_alias(alias).await?;
-                for s in servers {
-                    if !via.contains(&s) {
-                        via.push(s);
-                    }
-                }
-                room_id
-            }
-        }
-    };
+    let room_id = named_room(&services, &req.body.room_id_or_alias, &mut via).await?;
     join_room(
         &services,
         sender,
@@ -269,29 +275,7 @@ pub async fn knock(
 ) -> Result<ruma::api::client::knock::knock_room::v3::Response> {
     let sender = req.sender()?;
     let mut via = req.body.via.clone();
-    let room_id: OwnedRoomId = match <&ruma::RoomId>::try_from(req.body.room_id_or_alias.as_str()) {
-        Ok(id) => id.to_owned(),
-        Err(_) => {
-            let alias = <&ruma::RoomAliasId>::try_from(req.body.room_id_or_alias.as_str())
-                .map_err(|_| Error::invalid_param("Invalid room ID or alias."))?;
-            if alias.server_name() == services.server_name() {
-                services
-                    .store
-                    .get_alias(alias)
-                    .await?
-                    .ok_or_else(|| Error::not_found("Room alias not found."))?
-                    .room_id
-            } else {
-                let (room_id, servers) = services.federation().resolve_alias(alias).await?;
-                for s in servers {
-                    if !via.contains(&s) {
-                        via.push(s);
-                    }
-                }
-                room_id
-            }
-        }
-    };
+    let room_id = named_room(&services, &req.body.room_id_or_alias, &mut via).await?;
     let local = services.store.room_exists(&room_id).await?
         && services
             .store
@@ -997,11 +981,10 @@ pub(super) async fn lookup_alias(
         let (room_id, servers) = services.federation().resolve_alias(alias).await?;
         return Ok(alias::get_alias::v3::Response::new(room_id, servers));
     }
-    let mut found = services.store.get_alias(alias).await?;
-    if found.is_none() && services.query_appservice_alias(alias).await? {
-        found = services.store.get_alias(alias).await?;
-    }
-    let a = found.ok_or_else(|| Error::not_found("Room alias not found."))?;
+    let a = services
+        .local_alias(alias)
+        .await?
+        .ok_or_else(|| Error::not_found("Room alias not found."))?;
     let mut servers = services.store.servers_in_room(&a.room_id).await?;
     if servers.is_empty() {
         servers.push(services.config.server_name.clone());
@@ -2043,25 +2026,7 @@ pub async fn room_summary(
 ) -> Result<axum::response::Response> {
     use axum::response::IntoResponse;
     let mut via = req.body.via.clone();
-    let room_id: OwnedRoomId = match <&ruma::RoomId>::try_from(req.body.room_id_or_alias.as_str()) {
-        Ok(id) => id.to_owned(),
-        Err(_) => {
-            let alias = <&ruma::RoomAliasId>::try_from(req.body.room_id_or_alias.as_str())
-                .map_err(|_| Error::invalid_param("Invalid room ID or alias."))?;
-            if alias.server_name() == services.server_name() {
-                services
-                    .store
-                    .get_alias(alias)
-                    .await?
-                    .ok_or_else(|| Error::not_found("Room alias not found."))?
-                    .room_id
-            } else {
-                let (room_id, servers) = services.federation().resolve_alias(alias).await?;
-                via.extend(servers);
-                room_id
-            }
-        }
-    };
+    let room_id = named_room(&services, &req.body.room_id_or_alias, &mut via).await?;
     let user = req.sender.as_ref().map(|s| s.user_id.clone());
     let local = services.store.room_exists(&room_id).await?
         && !services.store.current_state(&room_id).await?.is_empty();

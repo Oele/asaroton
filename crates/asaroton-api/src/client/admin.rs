@@ -715,8 +715,7 @@ pub async fn force_join(
                     let alias = ruma::OwnedRoomAliasId::try_from(room.as_str())
                         .map_err(|_| Error::invalid_param("Invalid room ID or alias."))?;
                     services
-                        .store
-                        .get_alias(&alias)
+                        .local_alias(&alias)
                         .await?
                         .map(|a| a.room_id)
                         .ok_or_else(|| Error::not_found("Alias not found"))?

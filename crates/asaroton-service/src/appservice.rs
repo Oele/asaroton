@@ -272,8 +272,21 @@ impl Services {
         Ok(false)
     }
 
+    /// One of this server's aliases. When there is no such alias yet, the appservice that has it
+    /// in its namespace is asked for it.
+    pub async fn local_alias(
+        &self,
+        alias: &ruma::RoomAliasId,
+    ) -> Result<Option<asaroton_store::RoomAlias>> {
+        let found = self.store.get_alias(alias).await?;
+        if found.is_none() && self.query_appservice_alias(alias).await? {
+            return Ok(self.store.get_alias(alias).await?);
+        }
+        Ok(found)
+    }
+
     /// Ask the appservices for an alias in their namespace; they create it during the query.
-    pub async fn query_appservice_alias(&self, alias: &ruma::RoomAliasId) -> Result<bool> {
+    async fn query_appservice_alias(&self, alias: &ruma::RoomAliasId) -> Result<bool> {
         for a in self.appservices.all() {
             if a.url.is_some()
                 && a.matches_alias(alias.as_str())
