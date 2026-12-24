@@ -13,6 +13,9 @@ server in whose room are the members of twelve servers that take a connection an
   * a second join by the same user and one by another user, both during the first, wait for it and
     succeed, without a second join at the other server;
   * when the first one fails, the one that waited for it makes an attempt of its own;
+  * a join and a knock through several servers go to the next one when the first does not answer.
+    One that answers and then does not let the user in is no end either. When nobody lets the
+    user in, the client hears what a server said, not that another one was silent;
   * the summary of a room (what a client shows before joining) comes from the second server when
     the first does not answer.
 
@@ -113,12 +116,14 @@ def run(hs, peers):
     dead = [DeadServer() for _ in range(DEAD_SERVERS)]
     alice, a = hs.register("alice")
     bob, b = hs.register("bob")
-    large, small, fickle = (Room(resident, "large", [*dead, *living]), Room(resident, "small"), Room(resident, "fickle"))
-    joins, gate, broken = serve_joins(resident, {room.id: room for room in (large, small, fickle)})
+    large, small, fickle, around, onward, shut = rooms = (
+        Room(resident, "large", [*dead, *living]), *(Room(resident, name) for name in ("small", "fickle", "around", "onward", "shut")))
+    joins, gate, broken = serve_joins(resident, {room.id: room for room in rooms})
 
-    def join(room, token):
+    def join(room, token, via=(resident,), verb="join"):
         started = time.monotonic()
-        status, answer = hs.req("POST", f"/_matrix/client/v3/join/{quote(room.id)}?server_name={quote(resident.name)}", {}, token)
+        servers = "&".join(f"server_name={quote(server.name)}" for server in via)
+        status, answer = hs.req("POST", f"/_matrix/client/v3/{verb}/{quote(room.id)}?{servers}", {}, token)
         return status, answer, time.monotonic() - started
 
     def members(room, token):
@@ -165,15 +170,53 @@ def run(hs, peers):
     check(answers[1][0] == 200, f"and the one that waited succeeds by itself ({answers[1]})")
     check([user for room, user in joins if room == fickle.id] == [alice, bob], "the other server got a join from each")
 
+    print("-- through a server that does not answer, and another")
+    silence = 12
+
+    def silent(handler, _match):
+        time.sleep(silence)
+        handler.answer(500, {})
+
+    def forbidden(handler, _match):
+        handler.answer(403, {"errcode": "M_FORBIDDEN", "error": "not you"})
+    living[0].routes.append((re.compile(r"/_matrix/federation/v1/make_(join|knock)/"), silent))
+    status, answer, seconds = join(around, a, (living[0], resident))
+    check(status == 200 and seconds < 8, f"a join succeeds while the first server is still silent ({status} {answer}, {seconds:.1f} s)")
+
+    others, _, failing = serve_joins(living[1], {onward.id: onward})
+    failing.add(onward.id)
+    status, answer, seconds = join(onward, a, (living[0], living[1], resident))
+    check(status == 200 and others == [(onward.id, alice)] and seconds < 8,
+          f"also when the second one takes the join and gives no good answer ({status} {answer}, {len(others)} joins there, {seconds:.1f} s)")
+
+    def make_knock(handler, match):
+        handler.answer(200, {"room_version": "11", "event": {
+            "type": "m.room.member", "room_id": shut.id, "sender": bob, "state_key": bob, "content": {"membership": "knock"},
+            "auth_events": shut.auth, "prev_events": [shut.last], "depth": 9, "origin_server_ts": int(time.time() * 1000)}})
+    knocks = []
+
+    def send_knock(handler, _match, body):
+        knocks.append(body["sender"])
+        handler.answer(200, {"knock_room_state": []})
+    resident.routes.append((re.compile(r"/_matrix/federation/v1/make_knock/"), make_knock))
+    resident.put_routes.append((re.compile(r"/_matrix/federation/v1/send_knock/"), send_knock))
+    status, answer, seconds = join(shut, b, (living[0], resident), "knock")
+    check(status == 200 and knocks == [bob] and seconds < 8, f"and so does a knock ({status} {answer}, {seconds:.1f} s)")
+
+    # From here on nobody joins through the resident any more.
+    resident.routes.insert(0, (re.compile(r"/_matrix/federation/v1/make_join/"), forbidden))
+    silence = 4
+    for via in ((living[0], resident), (resident, living[0])):
+        status, answer, seconds = join(shut, a, via)
+        check((status, answer.get("errcode")) == (403, "M_FORBIDDEN"), f"a refusal by one and silence of the other is a refusal ({status} {answer}, {seconds:.1f} s)")
+    silence = 12
+
     print("-- the summary of a room")
 
     def hierarchy(handler, _match):
         handler.answer(200, {"room": {"room_id": "!shown:" + resident.name, "name": "Shown", "num_joined_members": 3, "guest_can_join": False,
                                       "world_readable": True, "join_rule": "public", "children_state": []}, "children": [], "inaccessible_children": []})
 
-    def silent(handler, _match):
-        time.sleep(12)
-        handler.answer(500, {})
     pattern = re.compile(r"/_matrix/federation/v1/hierarchy/")
     resident.routes.append((pattern, hierarchy))
     living[0].routes.append((pattern, silent))

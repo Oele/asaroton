@@ -103,7 +103,7 @@ rebind its TCP port. Programs outside the lab can still claim the TCP port indep
 | `scripts/invitestatetest.py` | The stripped state another server sends with an invite reaches the invitee only in the spec's form: no entries without a sender or with a non-object content, none over 16 KiB, one per type and state key, at most 50 |
 | `scripts/joinhistorytest.py` | After joining a room over federation whose newest event was a state event, the joiner still pages back through the history before the join (two Asaroton servers) |
 | `scripts/joininboxtest.py` | Messages arriving during a remote join, failed join recovery and transaction retries |
-| `scripts/slowjointest.py` | Joining a room with many servers that are gone: their keys are asked for once and at the same time; joins during a join wait for it; a summary does not hang on one server |
+| `scripts/slowjointest.py` | Joining a room with many servers that are gone: their keys are asked for once and at the same time; joins during a join wait for it; a join, a knock and a summary do not hang on one server that is silent |
 | `scripts/keyformtest.py` | Uploaded keys have the spec's form and a sensible size: malformed or oversized device keys, more than 200 one-time keys in one upload, or one over 4 KiB are refused; a real set is taken and served |
 | `scripts/mediacachetest.py` | Other servers' media is fetched once at a time (ten requests at once, one fetch), and the copies keep to `media.remote_cache_max_mib`: the oldest are removed and fetched again when asked for |
 | `scripts/passwordlimittest.py` | Wrong passwords for one account are limited wherever they are tried (interactive auth, /login): ten, then one every six seconds; a right one clears the count |

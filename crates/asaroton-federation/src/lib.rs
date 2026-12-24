@@ -11,6 +11,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod appservice;
+mod ask;
 pub mod backfill;
 pub mod client;
 mod device_lists;

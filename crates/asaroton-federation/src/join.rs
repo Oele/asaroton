@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 
 use crate::{
     Error, Federation, Result,
+    ask::{NEXT_SERVER_AFTER, first_answer, most_telling},
     keys::{GatheredKeys, KeySource},
 };
 
@@ -131,7 +132,8 @@ fn remote_via_servers<'a>(
 impl Federation {
     // ------------------------------------------------------------------ outbound join
 
-    /// Join a remote room on behalf of a local user: `make_join` then `send_join`.
+    /// Join a remote room on behalf of a local user: `make_join`, which any of the servers can
+    /// answer, then `send_join` to the one that did.
     ///
     /// One join per room at a time. A second one waits for the first to end and then tells the
     /// caller so: with this server in the room, there may be nothing left to ask others for.
@@ -164,30 +166,62 @@ impl Federation {
         }
 
         let started = Instant::now();
-        let mut last_err = Error::Rejected("join failed".into());
-        for (index, server) in candidates.into_iter().enumerate() {
-            if !services.config.allows_federation_with(server) {
-                last_err = Error::FederationDenied(server.to_owned());
-                continue;
+        let mut failed = None;
+        candidates.retain(|server| {
+            let allowed = services.config.allows_federation_with(server);
+            if !allowed {
+                failed = Some(Error::FederationDenied((*server).to_owned()));
             }
+            allowed
+        });
+        let suggested = candidates.len();
+        let note = |server: &ServerName, error: &Error| {
+            tracing::warn!(%server, %room_id, %error, "join attempt failed");
+        };
+        let make_join = async |server| {
+            let mut mj =
+                prepare_join_event::v1::Request::new(room_id.to_owned(), user_id.to_owned());
+            mj.ver = asaroton_core::SUPPORTED_ROOM_VERSIONS.to_vec();
+            let answer = self.client.send(server, mj).await;
+            answer.inspect_err(|error| note(server, error))
+        };
+        loop {
+            let (server, template) =
+                match first_answer(&mut candidates, NEXT_SERVER_AFTER, make_join).await {
+                    Ok(answer) => answer,
+                    Err(error) => {
+                        return Err(most_telling(failed, error)
+                            .unwrap_or_else(|| Error::Rejected("join failed".into())));
+                    }
+                };
+            let via_attempts = suggested - candidates.len();
             match self
-                .try_join_via(server, user_id, room_id, reason, started, index + 1)
+                .try_join_via(
+                    server,
+                    template,
+                    user_id,
+                    room_id,
+                    reason,
+                    started,
+                    via_attempts,
+                )
                 .await
             {
                 Ok(JoinAttempt::Joined) => return Ok(RemoteJoin::Joined),
                 Ok(JoinAttempt::Refused(error)) => return Err(error),
-                Err(e) => {
-                    tracing::warn!(%server, %room_id, error = %e, "join attempt failed");
-                    last_err = e;
+                Err(error) => {
+                    note(server, &error);
+                    failed = most_telling(failed, Some(error));
                 }
             }
         }
-        Err(last_err)
     }
 
+    #[expect(clippy::too_many_arguments)]
     async fn try_join_via(
         &self,
         server: &ServerName,
+        mj_resp: prepare_join_event::v1::Response,
         user_id: &UserId,
         room_id: &RoomId,
         reason: Option<&str>,
@@ -196,10 +230,6 @@ impl Federation {
     ) -> Result<JoinAttempt> {
         let services = &self.services;
 
-        // make_join
-        let mut mj = prepare_join_event::v1::Request::new(room_id.to_owned(), user_id.to_owned());
-        mj.ver = asaroton_core::SUPPORTED_ROOM_VERSIONS.to_vec();
-        let mj_resp = self.client.send(server, mj).await?;
         let version = mj_resp.room_version.unwrap_or(RoomVersionId::V1);
         self.check_room_version(room_id, &version).await?;
         let rules = room_version::rules(&version)?;
@@ -1108,21 +1138,26 @@ impl Federation {
     ) -> Result<()> {
         use ruma::api::federation::membership::{create_knock_event, prepare_knock_event};
         let services = &self.services;
-        let mut last_err = Error::Rejected("knock failed".into());
-        for server in remote_via_servers(via, &services.config.server_name) {
+        let mut failed = None;
+        let mut candidates = remote_via_servers(via, &services.config.server_name).collect();
+        let make_knock = |server| {
             let mut mk =
                 prepare_knock_event::v1::Request::new(room_id.to_owned(), user_id.to_owned());
             mk.ver = asaroton_core::SUPPORTED_ROOM_VERSIONS.to_vec();
-            let mk_resp = match self.client.send(server, mk).await {
-                Ok(r) => r,
-                Err(e) => {
-                    last_err = e;
-                    continue;
-                }
-            };
+            self.client.send(server, mk)
+        };
+        loop {
+            let (server, mk_resp) =
+                match first_answer(&mut candidates, NEXT_SERVER_AFTER, make_knock).await {
+                    Ok(answer) => answer,
+                    Err(error) => {
+                        return Err(most_telling(failed, error)
+                            .unwrap_or_else(|| Error::Rejected("knock failed".into())));
+                    }
+                };
             let version = mk_resp.room_version;
             if let Err(e) = self.check_room_version(room_id, &version).await {
-                last_err = e;
+                failed = most_telling(failed, Some(e));
                 continue;
             }
             let rules = room_version::rules(&version)?;
@@ -1199,10 +1234,9 @@ impl Federation {
                         .await;
                     return Ok(());
                 }
-                Err(e) => last_err = e,
+                Err(e) => failed = most_telling(failed, Some(e)),
             }
         }
-        Err(last_err)
     }
 
     /// `make_knock`: a knock template for a remote user.
