@@ -30,7 +30,7 @@ use ruma::{
     },
 };
 
-use crate::{AppState, Error, Result, Ruma};
+use crate::{AppState, Error, Result, Ruma, RumaResponse};
 
 /// Run UIA for an endpoint that authenticates the *current* user (password change, device
 /// deletion, deactivation): the password stage must match the sender. `operation` is the call:
@@ -129,7 +129,22 @@ pub(super) async fn check_stage(
     }
 }
 
+/// `POST /register`. With `inhibit_login` there is no device, and the answer does not mention
+/// one: ruma's response always has the key, as `null`.
 pub async fn register(
+    services: AppState,
+    req: Ruma<register::v3::Request>,
+) -> Result<axum::response::Response> {
+    use axum::response::IntoResponse as _;
+    let answer = register_account(services, req).await?;
+    Ok(if answer.device_id.is_some() {
+        RumaResponse(answer).into_response()
+    } else {
+        axum::Json(serde_json::json!({ "user_id": answer.user_id })).into_response()
+    })
+}
+
+async fn register_account(
     services: AppState,
     req: Ruma<register::v3::Request>,
 ) -> Result<register::v3::Response> {

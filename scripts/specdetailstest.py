@@ -13,6 +13,7 @@
   * a transaction of more than 50 PDUs or 100 EDUs: 400;
   * the notary looks for a key it is asked for and does not hold, also when it holds another;
   * a room joined and left between two syncs comes with its state as of the leave;
+  * `/register` with `inhibit_login` answers with the user ID and does not mention a device;
   * the first device update after the ones that a join sent names one of them as the one before.
 
 Needs what scripts/fedlab.py needs. Takes about fifteen seconds.
@@ -128,6 +129,13 @@ def scenario(hs, peers):
     ok("POST", f"/rooms/{q(short)}/leave", {}, c)
     part, state = left({})
     check(set(state) <= {("m.room.member", cat)}, f"a declined invitation gives no state ({sorted(k[0] for k in state)})")
+
+    print("-- registration without a login")
+    account = {"password": "pwpwpwpw", "auth": {"type": "m.login.dummy"}}
+    st, r = hs.req("POST", f"{API}/register", {"username": "eve", "inhibit_login": True, **account})
+    check(st == 200 and list(r) == ["user_id"], f"only the user ID ({st}, {sorted(r)})")
+    st, r = hs.req("POST", f"{API}/register", {"username": "fay", **account})
+    check(st == 200 and r.get("device_id") and r.get("access_token"), f"and with one, a device and its token ({st}, {sorted(r)})")
 
     print("-- another server's error codes")
     answer = {}

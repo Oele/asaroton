@@ -128,7 +128,11 @@ pub fn routes(router: Router<AppState>) -> Router<AppState> {
     let r = route::<c::session::logout_all::v3::Request, _, _>(r, session::logout_all);
     let r = route::<c::session::refresh_token::v3::Request, _, _>(r, session::refresh);
     // account
-    let r = route::<c::account::register::v3::Request, _, _>(r, account::register);
+    let r = crate::router::route_raw::<c::account::register::v3::Request, _, _>(
+        r,
+        &[],
+        account::register,
+    );
     let r =
         route::<c::account::get_username_availability::v3::Request, _, _>(r, account::available);
     let r = route::<c::account::request_registration_token_via_email::v3::Request, _, _>(
