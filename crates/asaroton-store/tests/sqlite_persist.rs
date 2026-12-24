@@ -56,6 +56,7 @@ fn accept_state(pdu: &Pdu, prev: Option<i64>) -> PersistEvent {
         current_state_delta: Some(CurrentStateDelta {
             upsert: delta.clone(),
             remove: vec![],
+            left: vec![],
         }),
         forward_extremities: Some(vec![pdu.event_id().to_owned()]),
         ..write(pdu, EventState::New { prev, delta })

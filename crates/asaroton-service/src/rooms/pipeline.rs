@@ -443,6 +443,7 @@ impl Services {
                     Some(CurrentStateDelta {
                         upsert: d,
                         remove: vec![],
+                        left: vec![],
                     }),
                 )
             }

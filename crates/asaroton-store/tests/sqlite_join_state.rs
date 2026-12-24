@@ -117,6 +117,7 @@ async fn federated_join_preserves_the_invited_state_and_only_the_join_enters_the
             current_state_delta: Some(CurrentStateDelta {
                 upsert: state_delta([&invite]),
                 remove: vec![],
+                left: vec![],
             }),
             ..outlier(&invite)
         })
@@ -166,6 +167,7 @@ async fn federated_join_preserves_the_invited_state_and_only_the_join_enters_the
             current_state_delta: Some(CurrentStateDelta {
                 upsert: current,
                 remove: vec![],
+                left: vec![],
             }),
             forward_extremities: Some(vec![join.event_id().to_owned()]),
             ..outlier(&join)
@@ -207,4 +209,14 @@ async fn federated_join_preserves_the_invited_state_and_only_the_join_enters_the
     let changed = db.memberships_changed_since(bob, invited_at).await.unwrap();
     assert_eq!(changed.len(), 1);
     assert_eq!(changed[0].stream_ordering, joined.stream_ordering);
+}
+
+#[path = "fixtures/departures.rs"]
+mod departures;
+
+#[tokio::test]
+async fn who_is_put_out_of_a_room_has_left_it() {
+    let dir = tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("left.db").display());
+    departures::check(&SqliteStore::connect(&url).await.unwrap()).await;
 }

@@ -73,6 +73,7 @@ impl Fixture {
                 current_state_delta: Some(CurrentStateDelta {
                     upsert: delta,
                     remove: vec![],
+                    left: vec![],
                 }),
                 forward_extremities: Some(vec![create.event_id().to_owned()]),
             })
@@ -321,6 +322,7 @@ async fn late_failure_rolls_back_event_state_graph_and_position() {
         current_state_delta: Some(CurrentStateDelta {
             upsert: delta,
             remove: vec![],
+            left: vec![],
         }),
         forward_extremities: Some(vec![join.event_id().to_owned()]),
         backfilled: false,
@@ -476,6 +478,7 @@ impl Fixture {
                 current_state_delta: Some(CurrentStateDelta {
                     upsert: delta,
                     remove: vec![],
+                    left: vec![],
                 }),
                 forward_extremities: Some(vec![pdu.event_id().to_owned()]),
                 soft_failed: false,
@@ -613,6 +616,7 @@ async fn state_store_reads_inherited_and_current_state_at_each_revision() {
             &CurrentStateDelta {
                 upsert: duplicates,
                 remove: vec![name.clone()],
+                left: vec![],
             },
         )
         .await
@@ -667,7 +671,8 @@ async fn state_store_requires_the_same_room_and_exact_state_tuple() {
                 other,
                 &CurrentStateDelta {
                     upsert: foreign,
-                    remove: vec![]
+                    remove: vec![],
+                    left: vec![],
                 }
             )
             .await
@@ -695,6 +700,7 @@ async fn state_store_requires_the_same_room_and_exact_state_tuple() {
                 &CurrentStateDelta {
                     upsert: mismatch,
                     remove: vec![(StateEventType::RoomCreate, String::new())],
+                    left: vec![],
                 }
             )
             .await

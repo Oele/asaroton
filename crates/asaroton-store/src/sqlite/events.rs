@@ -76,6 +76,9 @@ impl SqliteStore {
         let mut stored = Vec::with_capacity(events.len());
         let keep_plaintext = self.search_plaintext.load(Ordering::Relaxed);
         for event in &events {
+            for leave in event.departures() {
+                persist_one(&mut tx, &leave, None, keep_plaintext).await?;
+            }
             stored.push(persist_one(&mut tx, event, None, keep_plaintext).await?);
         }
         tx.commit().await?;
@@ -104,13 +107,11 @@ impl SqliteStore {
     ) -> Result<PersistedEvent> {
         let mut tx =
             crate::begin_event_transaction(self.writer.begin_with("BEGIN IMMEDIATE")).await?;
-        let stored = persist_one(
-            &mut tx,
-            event,
-            redaction,
-            self.search_plaintext.load(Ordering::Relaxed),
-        )
-        .await?;
+        let keep_plaintext = self.search_plaintext.load(Ordering::Relaxed);
+        for leave in event.departures() {
+            persist_one(&mut tx, &leave, None, keep_plaintext).await?;
+        }
+        let stored = persist_one(&mut tx, event, redaction, keep_plaintext).await?;
         if let Some(sent) = sent {
             super::settle_sent(&mut tx, &sent, &stored.event_id).await?;
         }

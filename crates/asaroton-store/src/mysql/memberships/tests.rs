@@ -66,6 +66,7 @@ fn member(room: &RoomId, user: &UserId, membership: &str, time: u32) -> PersistE
         current_state_delta: Some(CurrentStateDelta {
             upsert: delta,
             remove: vec![],
+            left: vec![],
         }),
         forward_extremities: None,
     }
@@ -290,4 +291,16 @@ async fn memberships_and_changes_survive_reopen() {
     check_current(&store, &f).await;
     check_visibility(&store, &f).await;
     store.close().await;
+}
+
+#[path = "../../../tests/fixtures/departures.rs"]
+mod departures;
+
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_departures_test"]
+async fn who_is_put_out_of_a_room_has_left_it() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    let db = MySqlStore::connect(&url, 4).await.unwrap();
+    departures::check(&db).await;
+    db.close().await;
 }

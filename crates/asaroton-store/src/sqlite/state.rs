@@ -127,6 +127,11 @@ pub(super) async fn apply_state_delta(
                 .await?;
         }
     }
+    for leave in &delta.left {
+        if let Some(user) = leave.state_key() {
+            update_membership(conn, room, user, leave.event_id()).await?;
+        }
+    }
     Ok(())
 }
 

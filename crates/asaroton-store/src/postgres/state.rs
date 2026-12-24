@@ -85,10 +85,20 @@ pub(crate) async fn apply_current_state_delta(
     // their JSON to jsonb in SQL: jsonb cannot hold a NUL character, and one anywhere in a
     // state event (a display name, a topic) made the whole statement fail and the room stall
     // (tracker issue 67). The text columns get the strings without NUL.
-    let member_ids: Vec<&str> = upserts
+    let mut members: std::collections::HashMap<&str, &str> = upserts
         .iter()
         .filter(|((t, _), _)| t.to_string() == "m.room.member")
-        .map(|(_, id)| id.as_str())
+        .map(|((_, user), id)| (id.as_str(), user.as_str()))
+        .collect();
+    members.extend(delta.departed());
+    let member_ids: Vec<&str> = members.keys().copied().collect();
+    let gone: Vec<&str> = delta
+        .remove
+        .iter()
+        .filter(|(t, user)| {
+            t.to_string() == "m.room.member" && !delta.departed().any(|(_, u)| u == user)
+        })
+        .map(|(_, user)| user.as_str())
         .collect();
     let rows = if member_ids.is_empty() {
         Vec::new()
@@ -103,6 +113,7 @@ pub(crate) async fn apply_current_state_delta(
     let no_nul = |s: &str| s.replace('\0', "");
     let (mut m_ids, mut m_memberships, mut m_senders) = (Vec::new(), Vec::new(), Vec::new());
     let (mut m_names, mut m_avatars, mut m_orderings) = (Vec::new(), Vec::new(), Vec::new());
+    let mut m_users: Vec<&str> = Vec::new();
     for row in &rows {
         let json: String = row.get("json");
         let Ok(event) = serde_json::from_str::<serde_json::Value>(&json) else {
@@ -119,7 +130,12 @@ pub(crate) async fn apply_current_state_delta(
         let Some(membership) = text("membership") else {
             continue;
         };
-        m_ids.push(row.get::<String, _>("event_id"));
+        let event_id = row.get::<String, _>("event_id");
+        let Some(user) = members.get(event_id.as_str()) else {
+            continue;
+        };
+        m_users.push(user);
+        m_ids.push(event_id);
         m_memberships.push(membership);
         m_senders.push(row.get::<String, _>("sender"));
         m_names.push(text("displayname"));
@@ -131,14 +147,13 @@ pub(crate) async fn apply_current_state_delta(
             SELECT * FROM UNNEST($2::text[], $3::text[], $4::text[]) AS u(event_type, state_key, event_id)
          ),
          m AS (
-            SELECT * FROM UNNEST($7::text[], $8::text[], $9::text[], $10::text[], $11::text[], $12::bigint[])
-                AS m(event_id, membership, sender, display_name, avatar_url, stream_ordering)
+            SELECT * FROM UNNEST($7::text[], $8::text[], $9::text[], $10::text[], $11::text[], $12::bigint[], $13::text[])
+                AS m(event_id, membership, sender, display_name, avatar_url, stream_ordering, user_id)
          ),
          mem AS (
             INSERT INTO room_memberships (room_id, user_id, membership, event_id, sender, display_name, avatar_url, stream_ordering)
-            SELECT $1, up.state_key, m.membership, m.event_id, m.sender, m.display_name, m.avatar_url, m.stream_ordering
-            FROM up JOIN m ON m.event_id = up.event_id
-            WHERE up.event_type = 'm.room.member'
+            SELECT $1, m.user_id, m.membership, m.event_id, m.sender, m.display_name, m.avatar_url, m.stream_ordering
+            FROM m
             ON CONFLICT (room_id, user_id) DO UPDATE SET membership = EXCLUDED.membership,
                 event_id = EXCLUDED.event_id, sender = EXCLUDED.sender,
                 display_name = EXCLUDED.display_name, avatar_url = EXCLUDED.avatar_url,
@@ -158,8 +173,7 @@ pub(crate) async fn apply_current_state_delta(
             DELETE FROM current_state_events
             WHERE room_id = $1 AND (event_type, state_key) IN (SELECT t, k FROM UNNEST($5::text[], $6::text[]) AS r(t, k))
          )
-         DELETE FROM room_memberships
-         WHERE room_id = $1 AND user_id IN (SELECT k FROM UNNEST($5::text[], $6::text[]) AS r(t, k) WHERE t = 'm.room.member')",
+         DELETE FROM room_memberships WHERE room_id = $1 AND user_id = ANY($14)",
     )
     .bind(room_id.as_str())
     .bind(&up_types)
@@ -173,6 +187,8 @@ pub(crate) async fn apply_current_state_delta(
     .bind(&m_names)
     .bind(&m_avatars)
     .bind(&m_orderings)
+    .bind(&m_users)
+    .bind(&gone)
     .execute(&mut *conn)
     .await?;
     Ok(())

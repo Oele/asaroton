@@ -1,0 +1,156 @@
+//! State resolution takes a user of this server out of a room, and their leave is stored with the
+//! event that brought it about. Every database has to come to the same end (tracker #483).
+use asaroton_core::{Pdu, SigningKey, builder::PduBuilder, room_version};
+use asaroton_store::{CurrentStateDelta, EventState, PersistEvent, RoomInfo, Store};
+use ruma::{
+    RoomId, RoomVersionId, UserId,
+    events::{StateEventType, TimelineEventType, room::member::MembershipState},
+    room_id, server_name, user_id,
+};
+use serde_json::{Value, json};
+
+fn state(
+    room: &RoomId,
+    sender: &UserId,
+    kind: &str,
+    key: &str,
+    content: &Value,
+    depth: u32,
+) -> Pdu {
+    PduBuilder::new(sender.to_owned(), TimelineEventType::from(kind))
+        .room_id(room.to_owned())
+        .state_key(key)
+        .content(content)
+        .unwrap()
+        .depth(depth.into())
+        .build(
+            &room_version::rules(&RoomVersionId::V10).unwrap(),
+            &SigningKey::from_seed(&[0x53; 32], "departures").unwrap(),
+            server_name!("example.org"),
+        )
+        .unwrap()
+}
+
+fn write(pdu: &Pdu, group: i64, delta: CurrentStateDelta) -> PersistEvent {
+    PersistEvent {
+        pdu: pdu.clone(),
+        state: EventState::Existing(group),
+        soft_failed: false,
+        backfilled: false,
+        stream_ordering: None,
+        current_state_delta: Some(delta),
+        forward_extremities: None,
+    }
+}
+
+fn sets(pdu: &Pdu) -> CurrentStateDelta {
+    let (kind, key) = pdu.state_tuple().unwrap();
+    CurrentStateDelta {
+        upsert: vec![((kind, key.to_owned()), pdu.event_id().to_owned())],
+        ..CurrentStateDelta::default()
+    }
+}
+
+pub(crate) async fn check(db: &dyn Store) {
+    take_out(db, room_id!("!one:example.org"), false).await;
+    take_out(db, room_id!("!several:example.org"), true).await;
+}
+
+/// `together`: the event is stored as one of several.
+async fn take_out(db: &dyn Store, room: &RoomId, together: bool) {
+    let alice = user_id!("@alice:remote.test");
+    let bob = user_id!("@bob:example.org");
+    let carol = user_id!("@carol:remote.test");
+    let info = RoomInfo {
+        room_id: room.to_owned(),
+        room_version: RoomVersionId::V10,
+        creator: Some(alice.to_owned()),
+        is_public: false,
+        created_ts: 1,
+    };
+    assert!(db.create_room(info).await.unwrap());
+    let group = db
+        .create_state_group(room, None, &Vec::new())
+        .await
+        .unwrap();
+    let join = json!({ "membership": "join" });
+    for (user, depth) in [(alice, 1), (bob, 2), (carol, 3)] {
+        let joined = state(room, user, "m.room.member", user.as_str(), &join, depth);
+        let event = write(&joined, group, sets(&joined));
+        db.persist_event(event).await.unwrap();
+    }
+    let since = db.stream_positions().await.unwrap().events;
+
+    let member = |user: &UserId| (StateEventType::RoomMember, user.to_string());
+    let gone = json!({ "membership": "leave" });
+    let leave = state(room, bob, "m.room.member", bob.as_str(), &gone, 4);
+    let closed = json!({ "join_rule": "invite" });
+    let closing = state(room, alice, "m.room.join_rules", "", &closed, 3);
+    let delta = CurrentStateDelta {
+        remove: vec![member(bob), member(carol)],
+        left: vec![leave.clone()],
+        ..sets(&closing)
+    };
+    let event = write(&closing, group, delta);
+    let topic = state(room, alice, "m.room.topic", "", &json!({ "topic": "b" }), 5);
+    let stored = if together {
+        let both = vec![event, write(&topic, group, sets(&topic))];
+        let stored = db.persist_events(both).await.unwrap();
+        assert_eq!(
+            stored.len(),
+            2,
+            "one answer for each event that was asked for"
+        );
+        assert_eq!(stored[1].stream_ordering, since + 3);
+        stored[0].stream_ordering
+    } else {
+        db.persist_event(event).await.unwrap().stream_ordering
+    };
+    assert_eq!(stored, since + 2, "the leave comes before the event");
+
+    // Bob is told, by an event that can be read but is in no timeline.
+    let told = db.memberships_changed_since(bob, since).await.unwrap();
+    let told: Vec<_> = told.iter().filter(|m| m.room_id == room).collect();
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].membership, MembershipState::Leave);
+    assert_eq!(told[0].event_id, leave.event_id());
+    assert_eq!(told[0].stream_ordering, since + 1);
+    let read = db.event_at_stream_ordering(since + 1).await.unwrap();
+    assert_eq!(read.unwrap().pdu.event_id(), leave.event_id());
+    let positions = db.stream_positions().await.unwrap().events;
+    assert_eq!(positions, since + if together { 3 } else { 2 });
+
+    // It is no part of the room's state, and who is not from here has nothing left.
+    let current = db.current_state(room).await.unwrap();
+    let mut keys: Vec<_> = current
+        .iter()
+        .filter(|entry| entry.event_type == StateEventType::RoomMember)
+        .map(|entry| entry.state_key.as_str())
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, [alice.as_str()]);
+    assert!(
+        current
+            .iter()
+            .any(|entry| entry.event_id == closing.event_id())
+    );
+    assert!(
+        current
+            .iter()
+            .all(|entry| entry.event_id != leave.event_id())
+    );
+    assert!(db.get_membership(room, carol).await.unwrap().is_none());
+    assert_eq!(db.joined_member_count(room).await.unwrap(), 1);
+    assert_eq!(
+        db.servers_in_room(room).await.unwrap(),
+        [server_name!("remote.test")]
+    );
+
+    // A new join counts as any other.
+    let back = state(room, bob, "m.room.member", bob.as_str(), &join, 9);
+    let event = write(&back, group, sets(&back));
+    db.persist_event(event).await.unwrap();
+    let now = db.get_membership(room, bob).await.unwrap().unwrap();
+    assert_eq!(now.membership, MembershipState::Join);
+    assert_eq!(now.event_id, back.event_id());
+}

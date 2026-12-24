@@ -366,17 +366,17 @@ class Peer:
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read() or b"{}")
 
-    def make_join_event(self, hs_fed, room_id, localpart):
-        """Ask the homeserver for a join template (room version 11) and sign it as a user of
-        this mock server. Returns (user_id, event_id, event); nothing is sent yet."""
-        return self.make_membership_event(hs_fed, room_id, localpart, "join")
+    def make_join_event(self, hs_fed, room_id, localpart, version="11"):
+        """Ask the homeserver for a join template (room version 10 to 12) and sign it as a user
+        of this mock server. Returns (user_id, event_id, event); nothing is sent yet."""
+        return self.make_membership_event(hs_fed, room_id, localpart, "join", version)
 
-    def make_membership_event(self, hs_fed, room_id, localpart, kind):
+    def make_membership_event(self, hs_fed, room_id, localpart, kind, version="11"):
         """`make_join` or `make_leave` (`kind`), signed as a user of this mock server.
         Returns (user_id, event_id, event); nothing is sent yet."""
         user = f"@{localpart}:{self.name}"
         q = urllib.parse.quote
-        ver = "?ver=11" if kind == "join" else ""
+        ver = f"?ver={version}" if kind == "join" else ""
         st, r = self.fed(hs_fed, "GET", f"/_matrix/federation/v1/make_{kind}/{q(room_id, safe='')}/{q(user, safe='')}{ver}")
         assert st == 200, (st, r)
         ev = r["event"]
@@ -391,9 +391,9 @@ class Peer:
         event_id = "$" + b64(hashlib.sha256(canonical(redacted)).digest(), urlsafe=True)
         return user, event_id, ev
 
-    def join(self, hs_fed, room_id, localpart):
-        """Join a public room (version 11) as a user of this mock server."""
-        user, event_id, ev = self.make_join_event(hs_fed, room_id, localpart)
+    def join(self, hs_fed, room_id, localpart, version="11"):
+        """Join a public room as a user of this mock server."""
+        user, event_id, ev = self.make_join_event(hs_fed, room_id, localpart, version)
         q = urllib.parse.quote
         st, r = self.fed(hs_fed, "PUT", f"/_matrix/federation/v2/send_join/{q(room_id, safe='')}/{q(event_id, safe='')}", ev)
         assert st == 200, (st, r)

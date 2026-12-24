@@ -219,6 +219,7 @@ async fn seed(db: &MySqlStore, f: &Data, events: Vec<Pdu>) {
                 current_state_delta: Some(CurrentStateDelta {
                     upsert: delta,
                     remove: vec![],
+                    left: vec![],
                 }),
                 forward_extremities: ext,
             })
@@ -328,6 +329,7 @@ async fn seed_memberships(db: &MySqlStore, f: &Data) {
             current_state_delta: Some(CurrentStateDelta {
                 upsert: delta,
                 remove: vec![],
+                left: vec![],
             }),
             forward_extremities: None,
             backfilled: false,

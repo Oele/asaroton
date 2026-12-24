@@ -117,6 +117,7 @@ impl RoomDriver {
                 Some(CurrentStateDelta {
                     upsert: d,
                     remove: vec![],
+                    left: vec![],
                 }),
             )
         } else {
@@ -3967,6 +3968,7 @@ async fn a_membership_stored_as_an_outlier_holds_the_position_too(pool: PgPool) 
             invitation.event_id().to_owned(),
         )],
         remove: vec![],
+        left: vec![],
     };
 
     // The membership is written after the event has its number; that is where it waits.
@@ -5757,6 +5759,14 @@ mod waiting_redactions;
 #[sqlx::test(migrations = "./migrations")]
 async fn an_event_and_its_redaction_meet_in_any_order(pool: PgPool) {
     waiting_redactions::check(&PostgresStore::from_pool(pool)).await;
+}
+
+#[path = "fixtures/departures.rs"]
+mod departures;
+
+#[sqlx::test(migrations = "./migrations")]
+async fn who_is_put_out_of_a_room_has_left_it(pool: PgPool) {
+    departures::check(&PostgresStore::from_pool(pool)).await;
 }
 
 include!("fixtures/user_directory.rs");

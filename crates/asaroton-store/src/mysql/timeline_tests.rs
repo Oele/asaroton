@@ -51,6 +51,7 @@ fn state_write(pdu: &Pdu, prev: Option<i64>) -> PersistEvent {
         current_state_delta: Some(CurrentStateDelta {
             upsert: delta.clone(),
             remove: vec![],
+            left: vec![],
         }),
         ..write(pdu, EventState::New { prev, delta })
     }

@@ -9,7 +9,8 @@ that sends the invitations.
 
   * after such an invitation (version 1 or 10 for a room of version 11, 11 for one of version 1), a
     join gives the room its real version, and messages go both ways;
-  * another user with such an invitation can still sync;
+  * another user with such an invitation can still sync, and is told that it is over: the room knows
+    nothing of it (tracker #468);
   * of two invitations that disagree the last one counts, and both users can see and decline theirs;
   * the room's own invitation after it is shown, can be taken back, and can be accepted;
   * the same for a room that a user knocks on;
@@ -26,6 +27,7 @@ import urllib.parse
 from fedlab import Peer, check, run_pair, signed_event, signed_event_v1, wait_for
 
 API, FED = "/_matrix/client/v3", "/_matrix/federation"
+SLIDING = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"
 q = lambda s: urllib.parse.quote(s, safe="")
 
 
@@ -63,6 +65,12 @@ def scenario(here, there, mock):
             seen.append(st == 200 and wait_for(arrived, 10))
         return seen
 
+    def slide(token, pos=None):
+        st, r = here.req("POST", f"{SLIDING}?timeout=0" + (f"&pos={q(pos)}" if pos else ""), {"conn_id": "one", "lists": {"all": {
+            "ranges": [[0, 20]], "timeline_limit": 1, "required_state": [["m.room.member", "$ME"]]}}}, token)
+        assert st == 200, (st, r)
+        return r
+
     version_here = lambda room: here.query(f"SELECT room_version FROM rooms WHERE room_id = '{room}'")
     join = lambda room, token: here.req("POST", f"{API}/join/{q(room)}?via={q(there.name)}&server_name={q(there.name)}", {}, token)
 
@@ -74,6 +82,8 @@ def scenario(here, there, mock):
         for user in (ann, cas):
             st, r = wrong_invite(room, user, told)
             check(st == 200, f"{user} gets it ({st}, {r.get('error', '')})")
+        before, position = ok(here, "GET", "/sync?timeout=0", None, c)["next_batch"], slide(c)
+        check(room in position["rooms"], f"{cas} has it in both kinds of sync")
         st, r = join(room, a)
         check(st == 200, f"{ann} joins the room ({st}, {r.get('error', '')})")
         check(version_here(room) == [[real]], f"which has its own version here ({version_here(room)})")
@@ -81,6 +91,10 @@ def scenario(here, there, mock):
         check(seen == [True, True], f"what they say gets through, both ways ({seen})")
         found = rooms(c)
         check("error" not in found and room not in found.get("invite", {}), f"{cas}'s sync works, without the invitation: the room has none for them ({found.get('error') or list(found)})")
+        told_so = ok(here, "GET", f"/sync?timeout=0&since={q(before)}", None, c)["rooms"]
+        check(room in told_so.get("leave", {}), f"and an app that was showing it hears that it is over ({ {k: list(v) for k, v in told_so.items()} })")
+        own = [e["content"].get("membership") for e in slide(c, position["pos"])["rooms"].get(room, {}).get("required_state", [])]
+        check(own == ["leave"], f"with sliding sync too ({own})")
         st, r = wrong_invite(room, cas, told)
         check(st == 400 and room not in rooms(c).get("invite", {}), f"the same invitation again is refused: the version is certain now ({st}, {r})")
 

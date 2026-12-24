@@ -262,6 +262,7 @@ async fn check_pusher_rejection(store: &dyn asaroton_store::Store) -> asaroton_s
                 current_state_delta: Some(asaroton_store::CurrentStateDelta {
                     upsert: delta,
                     remove: vec![],
+                    left: vec![],
                 }),
                 forward_extremities: None,
                 soft_failed: false,

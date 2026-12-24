@@ -57,7 +57,11 @@ impl PostgresStore {
             .any(takes_a_place_in_the_stream)
             .then(|| streams.writing(Stream::Events));
         let mut out = Vec::with_capacity(events.len());
+        let mut left = Vec::new();
         for ev in events {
+            for leave in ev.departures() {
+                left.push(persist_one(&mut tx, leave, None, keep).await?);
+            }
             out.push(persist_one(&mut tx, ev, redaction, keep).await?);
         }
         if let (Some(sent), Some(stored)) = (&sent, out.first()) {
@@ -65,7 +69,7 @@ impl PostgresStore {
         }
         tx.commit().await?;
         if let Some(writing) = &mut writing {
-            for stored in &out {
+            for stored in left.iter().chain(&out) {
                 writing.wrote(stored.stream_ordering);
                 for (_, position) in &stored.released {
                     writing.wrote(*position);

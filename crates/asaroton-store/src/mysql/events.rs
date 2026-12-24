@@ -82,6 +82,16 @@ impl MySqlStore {
     ) -> Result<PersistedEvent> {
         let mut tx = crate::begin_event_transaction(self.pool.begin()).await?;
         let retain = self.retain_search_plaintext();
+        for leave in ev.departures() {
+            write_event(
+                &mut tx,
+                &leave,
+                WriteScope::TimelineAndHistory,
+                None,
+                retain,
+            )
+            .await?;
+        }
         let stored = write_event(&mut tx, ev, scope, redaction, retain).await?;
         if let Some(sent) = sent {
             super::settle_sent(&mut tx, &sent, &stored.event_id).await?;
@@ -99,6 +109,16 @@ impl MySqlStore {
         let mut stored = Vec::with_capacity(events.len());
         let retain = self.retain_search_plaintext();
         for event in events {
+            for leave in event.departures() {
+                write_event(
+                    &mut tx,
+                    &leave,
+                    WriteScope::TimelineAndHistory,
+                    None,
+                    retain,
+                )
+                .await?;
+            }
             stored.push(write_event(&mut tx, event, scope, None, retain).await?);
         }
         tx.commit().await?;

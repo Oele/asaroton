@@ -549,6 +549,7 @@ impl Federation {
                     current_state_delta: Some(asaroton_store::CurrentStateDelta {
                         upsert: vec![((ty, key.clone()), pdu.event_id().to_owned())],
                         remove: vec![],
+                        left: vec![],
                     }),
                     forward_extremities: None,
                 })
@@ -1032,11 +1033,15 @@ impl Federation {
         // without it and silently drop it from the current state.
         self.event_cache
             .insert(pdu.event_id().to_owned(), pdu.clone());
-        let (delta, extremities) = if soft_failed || backfilled {
+        let (mut delta, extremities) = if soft_failed || backfilled {
             (None, None)
         } else {
             self.new_current_state(&room_id, &pdu, rules, &state_before)
                 .await?
+        };
+        let departed = match &mut delta {
+            Some(delta) => self.add_departures(&room_id, rules, delta).await,
+            None => Vec::new(),
         };
 
         let delta_applied = delta.is_some();
@@ -1055,6 +1060,7 @@ impl Federation {
         let persisted = services.persist_checked(event, rules, powers, None).await?;
         self.event_cache
             .insert(pdu.event_id().to_owned(), pdu.clone());
+        self.wake_departed(departed, persisted.stream_ordering);
         // An event stored before (an outlier, or one rejected then) keeps its old JSON above:
         // the signature goes in by itself.
         if let Some(via) = newly_signed_by {

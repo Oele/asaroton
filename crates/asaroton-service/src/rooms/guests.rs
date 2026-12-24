@@ -241,6 +241,7 @@ mod tests {
         let mut delta = CurrentStateDelta {
             upsert: vec![set(StateEventType::RoomTopic, &topic)],
             remove: vec![],
+            left: vec![],
         };
         assert!(!touches_guest_access(&topic, &state, Some(&delta)));
         delta.remove.push(key);

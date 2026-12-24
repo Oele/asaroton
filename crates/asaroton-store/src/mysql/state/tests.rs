@@ -60,6 +60,7 @@ async fn append(
             current_state_delta: Some(CurrentStateDelta {
                 upsert: delta(&pdu),
                 remove: Vec::new(),
+                left: vec![],
             }),
             forward_extremities: None,
             soft_failed: false,
@@ -197,6 +198,7 @@ async fn deep_branches_and_exact_state_keys() {
     let mut change = CurrentStateDelta {
         upsert: delta(&old),
         remove: vec![(ty.clone(), upper.clone())],
+        left: vec![],
     };
     change.upsert[0].0.0 = StateEventType::RoomTopic;
     assert!(

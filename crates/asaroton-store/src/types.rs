@@ -488,6 +488,11 @@ pub struct CurrentStateDelta {
     pub upsert: StateDelta,
     /// Entries to remove (only happens after state resolution reverts something).
     pub remove: Vec<(StateEventType, String)>,
+    /// Leaves for users of this server whose membership is among `remove`: that they are out
+    /// of the room is told by these. They are stored as outliers before the event itself and
+    /// make up the user's membership from then on. They are no part of the room's state:
+    /// only this server has them, so no event may name them as an auth event.
+    pub left: Vec<Pdu>,
 }
 
 /// Everything the store needs to persist one event atomically. The service layer computes all
@@ -507,6 +512,35 @@ pub struct PersistEvent {
     pub current_state_delta: Option<CurrentStateDelta>,
     /// New set of forward extremities for the room, if changed.
     pub forward_extremities: Option<Vec<OwnedEventId>>,
+}
+
+impl CurrentStateDelta {
+    /// The leaves of [`Self::left`], as event ID and user.
+    pub(crate) fn departed(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.left
+            .iter()
+            .filter_map(|leave| Some((leave.event_id().as_str(), leave.state_key()?)))
+    }
+}
+
+impl PersistEvent {
+    /// The leaves that the event's change of the room's state comes with, to be stored
+    /// before it.
+    pub(crate) fn departures(&self) -> Vec<Self> {
+        self.current_state_delta
+            .iter()
+            .flat_map(|delta| &delta.left)
+            .map(|leave| Self {
+                pdu: leave.clone(),
+                state: EventState::Outlier,
+                soft_failed: false,
+                backfilled: false,
+                stream_ordering: None,
+                current_state_delta: None,
+                forward_extremities: None,
+            })
+            .collect()
+    }
 }
 
 /// What an event was sent for. It is settled in the transaction that stores the event.

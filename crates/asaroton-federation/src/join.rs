@@ -755,8 +755,23 @@ impl Federation {
         let mut delta = CurrentStateDelta {
             upsert: state_map.into_iter().collect(),
             remove: vec![],
+            left: vec![],
         };
         delta.upsert.extend(after.iter().cloned());
+        // What this server had of the room, from an invitation or from when it was in it, and
+        // the room does not have.
+        let kept: HashSet<&(StateEventType, String)> =
+            delta.upsert.iter().map(|(key, _)| key).collect();
+        let stale: Vec<(StateEventType, String)> = services
+            .store
+            .current_state(room_id)
+            .await?
+            .into_iter()
+            .map(|entry| (entry.event_type, entry.state_key))
+            .filter(|key| !kept.contains(key))
+            .collect();
+        delta.remove = stale;
+        let departed = self.add_departures(room_id, rules, &mut delta).await;
         let persisted = services
             .store
             .persist_event(PersistEvent {
@@ -775,6 +790,7 @@ impl Federation {
         self.event_cache
             .insert(join.event_id().to_owned(), join.clone());
         services.notify_room_event(&join, persisted.stream_ordering);
+        self.wake_departed(departed, persisted.stream_ordering);
         if let Err(e) = self
             .reauthorise_rejected(room_id, rules, persisted.state_group)
             .await
@@ -993,26 +1009,9 @@ impl Federation {
         let Some(room) = services.store.get_room(room_id).await? else {
             return Ok(None);
         };
-        let Some(member) = services.store.get_membership(room_id, user_id).await? else {
-            return Ok(None);
-        };
-        if member.membership != MembershipState::Invite {
-            return Ok(None);
-        }
-        let Some(invite) = services.store.get_event(&member.event_id).await? else {
-            return Ok(None);
-        };
         let rules = room_version::rules(&room.room_version)?;
-        let after = vec![EventRef::to(&invite.pdu, &rules)];
-        let leave = PduBuilder::new(user_id.to_owned(), TimelineEventType::RoomMember)
-            .room_id(room_id.to_owned())
-            .state_key(user_id.as_str())
-            .content(&json!({ "membership": "leave" }))?
-            .depth(invite.pdu.depth().saturating_add(UInt::from(1u32)))
-            .prev_events(after.clone())
-            .auth_events(after)
-            .build(&rules, &services.signing_key, &services.config.server_name)?;
-        Ok(Some(leave))
+        self.leave_after_membership(user_id, room_id, &rules, |m| *m == MembershipState::Invite)
+            .await
     }
 
     /// The user left a room that they had joined over an invitation, without this server ever
@@ -1033,6 +1032,7 @@ impl Federation {
         let delta = leave.state_tuple().map(|(t, k)| CurrentStateDelta {
             upsert: vec![((t, k.to_owned()), leave.event_id().to_owned())],
             remove: vec![],
+            left: vec![],
         });
         // The wake-up waits until a sync can be told about the leave's position (see
         // `wake_when_reportable`); without a stored event there is none.
@@ -1198,6 +1198,7 @@ impl Federation {
                     let delta = knock.state_tuple().map(|(t, k)| CurrentStateDelta {
                         upsert: vec![((t, k.to_owned()), knock.event_id().to_owned())],
                         remove: vec![],
+                        left: vec![],
                     });
                     let participating = self.we_are_in_room_pub(room_id).await?;
                     let at = services
@@ -1824,6 +1825,7 @@ impl Federation {
         let delta = pdu.state_tuple().map(|(t, k)| CurrentStateDelta {
             upsert: vec![((t, k.to_owned()), pdu.event_id().to_owned())],
             remove: vec![],
+            left: vec![],
         });
         let _guard = services.lock_room(room_id).await;
         // Only let the invite drive current state if we are not already participating.

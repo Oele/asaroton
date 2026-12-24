@@ -159,6 +159,12 @@ pub(super) async fn apply_state_delta(
         .execute(&mut *conn)
         .await?;
     }
+    for leave in &delta.left {
+        if let Some(user) = leave.state_key() {
+            let event = state_event(conn, room, "m.room.member", user, leave.event_id()).await?;
+            memberships::project(conn, room, user, event).await?;
+        }
+    }
     Ok(())
 }
 

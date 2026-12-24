@@ -14,6 +14,7 @@ pub mod appservice;
 mod ask;
 pub mod backfill;
 pub mod client;
+mod departures;
 mod device_lists;
 pub mod discovery;
 mod error;

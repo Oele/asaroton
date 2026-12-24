@@ -141,6 +141,7 @@ async fn append_state(
         current_state_delta: Some(CurrentStateDelta {
             upsert: delta,
             remove: vec![],
+            left: vec![],
         }),
     })
     .await

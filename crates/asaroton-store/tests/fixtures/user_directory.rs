@@ -84,6 +84,7 @@ async fn check_user_directory(db: &dyn asaroton_store::Store) {
                 current_state_delta: Some(CurrentStateDelta {
                     upsert: delta,
                     remove: vec![],
+                    left: vec![],
                 }),
                 forward_extremities: Some(vec![pdu.event_id().to_owned()]),
                 pdu,
