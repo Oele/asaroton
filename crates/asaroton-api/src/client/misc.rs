@@ -653,8 +653,22 @@ pub async fn thirdparty_protocol(
     Ok(axum::Json(services.thirdparty_protocol(&req.body.protocol).await?).into_response())
 }
 
-fn fields_query(fields: &std::collections::BTreeMap<String, String>) -> Vec<(String, String)> {
-    fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+/// The fields of a lookup, to send to the application services: the query without what is for
+/// this server. That is the client's access token, which is nobody else's business, and when
+/// an application service asks, whom it acts as.
+fn fields_query(
+    fields: std::collections::BTreeMap<String, String>,
+    sender: &asaroton_auth::Sender,
+) -> Vec<(String, String)> {
+    let ours = |name: &str| {
+        name == "access_token"
+            || (sender.appservice_id.is_some()
+                && matches!(
+                    name,
+                    "user_id" | "device_id" | "org.matrix.msc3202.device_id"
+                ))
+    };
+    fields.into_iter().filter(|(name, _)| !ours(name)).collect()
 }
 
 /// `GET /_matrix/client/v3/thirdparty/location/{protocol}`.
@@ -663,13 +677,9 @@ pub async fn thirdparty_location(
     req: Ruma<c::thirdparty::get_location_for_protocol::v3::Request>,
 ) -> Result<axum::response::Response> {
     use axum::response::IntoResponse;
-    req.sender()?;
+    let fields = fields_query(req.body.fields.clone(), req.sender()?);
     let items = services
-        .thirdparty_lookup(
-            "location",
-            Some(&req.body.protocol),
-            &fields_query(&req.body.fields),
-        )
+        .thirdparty_lookup("location", Some(&req.body.protocol), &fields)
         .await?;
     Ok(axum::Json(Value::Array(items)).into_response())
 }
@@ -680,13 +690,9 @@ pub async fn thirdparty_user(
     req: Ruma<c::thirdparty::get_user_for_protocol::v3::Request>,
 ) -> Result<axum::response::Response> {
     use axum::response::IntoResponse;
-    req.sender()?;
+    let fields = fields_query(req.body.fields.clone(), req.sender()?);
     let items = services
-        .thirdparty_lookup(
-            "user",
-            Some(&req.body.protocol),
-            &fields_query(&req.body.fields),
-        )
+        .thirdparty_lookup("user", Some(&req.body.protocol), &fields)
         .await?;
     Ok(axum::Json(Value::Array(items)).into_response())
 }
