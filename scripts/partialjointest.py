@@ -6,7 +6,9 @@ A server that joins with `omit_members=true` gets the state before its join with
 memberships, and fetches those afterwards with `/state_ids`. On a throwaway server, with mock
 servers that join its rooms:
 
-  * a join without the flag gets every membership, as before;
+  * a join without the flag gets every membership, and an `auth_chain` that is complete by
+    itself: every auth event of the join, of the state and of the chain, also those that are in
+    `state` too, and nothing that no event cites;
   * a partial join of a named room gets no memberships, says so (`members_omitted`), names the
     servers with joined members before the join (`servers_in_room`), and sends nothing twice:
     no event of `state` is repeated in `auth_chain`;
@@ -102,11 +104,13 @@ def run(hs, peers):
     dave = f"@dave:{other.name}"
 
     # ---- without the flag: everything, as before
-    _, _, full = send_join(joiner, hs, named, "fred")
+    _, join_event, full = send_join(joiner, hs, named, "fred")
     members = sorted(key(e) for e in full["state"] if e["type"] == "m.room.member")
     check(members == sorted(f"m.room.member|{u}" for u in (alice, bob, dave)) and not full.get("members_omitted"), f"a join without omit_members gets every membership ({members})")
     initial = {event_id(e) for e in full["state"]}
     check(len({key(e) for e in full["state"]}) == len(full["state"]), "the full state has one event per type and state key")
+    check_ids("its auth chain has every event that is cited, whether in the state or not, and no other",
+              [event_id(e) for e in full["auth_chain"]], auth_ids(full["state"] + full["auth_chain"] + [join_event]))
     fred_left = joiner.leave(hs.fed, named, "fred")
 
     # ---- carol was in the room and left; she comes back with a partial join
@@ -148,10 +152,12 @@ def run(hs, peers):
     check(r.get("members_omitted") is True and members == sorted(f"m.room.member|{u}" for u in (alice, bob, dave)), f"a room without a name keeps its heroes' memberships ({members})")
 
     # ---- v1 ignores the flag
-    _, _, r = send_join(joiner, hs, named, "gina", "?omit_members=true", version="v1")
+    _, join_event, r = send_join(joiner, hs, named, "gina", "?omit_members=true", version="v1")
     check(not r.get("members_omitted"), "send_join v1 ignores omit_members")
     check_ids("v1 gives the full state before Gina joins, with Carol back in the room",
               [event_id(e) for e in r["state"]], initial | {fred_left, join_id})
+    check_ids("and an auth chain with every event that is cited",
+              [event_id(e) for e in r["auth_chain"]], auth_ids(r["state"] + r["auth_chain"] + [join_event]))
 
 
 if __name__ == "__main__":

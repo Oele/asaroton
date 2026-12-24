@@ -1513,14 +1513,16 @@ impl Federation {
             .iter()
             .map(|e| e.pdu.event_id().to_owned())
             .collect();
-        // The auth chain of what is returned; with members left out, also that of the join
-        // itself, whose auth events may include an omitted membership (an invite).
+        // The auth chain of what is returned and of the join itself, whose auth events may
+        // include a membership that is not in the state (an omitted one, or an invite replaced
+        // since). What is in `state` already may be left out only with `omit_members`; servers
+        // that do not ask for that may look for an auth event in `auth_chain` alone.
         let mut seeds = state_ids.clone();
-        if omit_members {
-            seeds.push(pdu.event_id().to_owned());
-        }
+        seeds.push(pdu.event_id().to_owned());
         let mut chain_ids = services.store.auth_chain(&seeds).await?;
-        chain_ids.retain(|id| !state_ids.contains(id));
+        if omit_members {
+            chain_ids.retain(|id| !state_ids.contains(id));
+        }
         let chain = services.store.get_events(&chain_ids).await?;
         crate::warn_if_chain_incomplete(room_id, "send_join", &chain_ids, &chain);
         let to_raw = |p: &Pdu| {
