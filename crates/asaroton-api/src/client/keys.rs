@@ -1,6 +1,6 @@
 //! E2EE key endpoints and to-device messaging.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 use asaroton_auth::UiaOutcome;
 use asaroton_service::sync::SyncToken;
@@ -200,6 +200,8 @@ pub async fn claim(
     }
     let mut resp = claim_keys::v3::Response::new(one_time_keys);
     if !by_server.is_empty() {
+        let timeout = req.body.timeout.unwrap_or(Duration::from_secs(10));
+        let timeout = timeout.clamp(Duration::from_secs(1), Duration::from_secs(30));
         let remote = services
             .federation()
             .remote_claim_keys(
@@ -207,6 +209,7 @@ pub async fn claim(
                     .into_iter()
                     .map(|(s, m)| (s, Value::Object(m)))
                     .collect(),
+                timeout,
             )
             .await?;
         if let Some(Value::Object(otk)) = remote.get("one_time_keys") {

@@ -4,7 +4,10 @@
 //! Instead the binary installs an implementation of [`FederationHooks`] at startup; with
 //! federation disabled the [`NoFederation`] stand-in is used.
 
-use std::sync::{Arc, OnceLock};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use asaroton_core::Pdu;
 use async_trait::async_trait;
@@ -154,8 +157,13 @@ pub trait FederationHooks: Send + Sync {
         viewer: &UserId,
         by_server: Vec<(OwnedServerName, Vec<OwnedUserId>)>,
     ) -> Result<Value>;
-    /// Claim remote one-time keys.
-    async fn remote_claim_keys(&self, by_server: Vec<(OwnedServerName, Value)>) -> Result<Value>;
+    /// Claim remote one-time keys, from all these servers at once. Those that have not answered
+    /// after `timeout` are among the failures.
+    async fn remote_claim_keys(
+        &self,
+        by_server: Vec<(OwnedServerName, Value)>,
+        timeout: Duration,
+    ) -> Result<Value>;
     /// Download remote media: `(bytes, content_type, filename)`.
     async fn remote_media(
         &self,
@@ -277,7 +285,11 @@ impl FederationHooks for NoFederation {
     ) -> Result<Value> {
         Ok(Value::Object(serde_json::Map::new()))
     }
-    async fn remote_claim_keys(&self, _: Vec<(OwnedServerName, Value)>) -> Result<Value> {
+    async fn remote_claim_keys(
+        &self,
+        _: Vec<(OwnedServerName, Value)>,
+        _: Duration,
+    ) -> Result<Value> {
         Ok(Value::Object(serde_json::Map::new()))
     }
     async fn remote_media(

@@ -13,10 +13,13 @@ use ruma::{
 use serde_json::Value;
 
 use crate::{
-    Federation,
+    Error, Federation,
     ask::{NEXT_SERVER_AFTER, first_answer},
     sender::servers_except_self,
 };
+
+/// How many servers are asked for one-time keys at the same time.
+const CLAIMS_AT_ONCE: usize = 256;
 
 /// Wraps the federation handle for installation into the services.
 #[derive(Debug)]
@@ -405,20 +408,34 @@ impl FederationHooks for Hooks {
     async fn remote_claim_keys(
         &self,
         by_server: Vec<(OwnedServerName, Value)>,
+        timeout: Duration,
     ) -> asaroton_service::Result<Value> {
         use ruma::api::federation::keys::claim_keys;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let claim = async |server: &ruma::ServerName, claims| {
+            let request = claim_keys::v1::Request::new(serde_json::from_value(claims)?);
+            tokio::time::timeout_at(deadline, self.0.client.send(server, request))
+                .await
+                .unwrap_or_else(|_| {
+                    let late = "no answer within the time that the client gives".to_owned();
+                    Err(Error::Transport(server.to_owned(), late))
+                })
+        };
+        let mut answers = futures::stream::iter(by_server)
+            .map(async |(server, claims)| {
+                let answer = claim(&server, claims).await;
+                (server, answer)
+            })
+            .buffer_unordered(CLAIMS_AT_ONCE);
         let mut one_time_keys = serde_json::Map::new();
         let mut failures = serde_json::Map::new();
-        for (server, claims) in by_server {
-            let Ok(claims) = serde_json::from_value(claims) else {
-                continue;
-            };
-            let req = claim_keys::v1::Request::new(claims);
-            match self.0.client.send(&server, req).await {
+        while let Some((server, answer)) = answers.next().await {
+            match answer {
                 Ok(resp) => {
-                    if let Ok(Value::Object(m)) = serde_json::to_value(resp.one_time_keys) {
-                        for (k, v) in m {
-                            one_time_keys.insert(k, v);
+                    // A server speaks for its own users only.
+                    for (user, keys) in resp.one_time_keys {
+                        if user.server_name() == server {
+                            one_time_keys.insert(user.to_string(), serde_json::to_value(keys)?);
                         }
                     }
                 }

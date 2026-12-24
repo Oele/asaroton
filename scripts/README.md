@@ -104,6 +104,7 @@ rebind its TCP port. Programs outside the lab can still claim the TCP port indep
 | `scripts/joinhistorytest.py` | After joining a room over federation whose newest event was a state event, the joiner still pages back through the history before the join (two Asaroton servers) |
 | `scripts/joininboxtest.py` | Messages arriving during a remote join, failed join recovery and transaction retries |
 | `scripts/slowjointest.py` | Joining a room with many servers that are gone: their keys are asked for once and at the same time; joins during a join wait for it; a join, a knock and a summary do not hang on one server that is silent |
+| `scripts/claimkeystest.py` | One-time keys are claimed from all servers at once: those that are gone take no longer than the client's `timeout` and are among the failures, and a server gives keys of its own users only |
 | `scripts/keyformtest.py` | Uploaded keys have the spec's form and a sensible size: malformed or oversized device keys, more than 200 one-time keys in one upload, or one over 4 KiB are refused; a real set is taken and served |
 | `scripts/mediacachetest.py` | Other servers' media is fetched once at a time (ten requests at once, one fetch), and the copies keep to `media.remote_cache_max_mib`: the oldest are removed and fetched again when asked for |
 | `scripts/passwordlimittest.py` | Wrong passwords for one account are limited wherever they are tried (interactive auth, /login): ten, then one every six seconds; a right one clears the count |
