@@ -2,12 +2,12 @@
 //! order, and has to come to the same end (tracker #461).
 use asaroton_core::{Pdu, SigningKey, builder::PduBuilder, room_version};
 use asaroton_store::{
-    Direction, EventState, PersistEvent, PersistedEvent, RedactionReach, RedactionRule, RoomInfo,
-    SentAs, Store,
+    DelayedEvent, Direction, Error, EventState, PersistEvent, PersistedEvent, RedactionReach,
+    RedactionRule, RoomInfo, SentAs, Store,
 };
 use ruma::{
     MilliSecondsSinceUnixEpoch, OwnedRoomId, RoomId, RoomVersionId, UInt,
-    events::TimelineEventType, server_name,
+    events::TimelineEventType, server_name, user_id,
 };
 use serde_json::{Value, json};
 
@@ -146,6 +146,7 @@ pub(crate) async fn check(db: &dyn Store) {
     side_by_side(db).await;
     purged(db).await;
     sent(db).await;
+    delayed(db).await;
 }
 
 /// History that is purged and fetched again from other servers does not come back as it was before
@@ -239,6 +240,59 @@ async fn sent(db: &dyn Store) {
         }
     }
     assert_eq!(room.redacted_by(&message).await, Some(id(&redaction)));
+}
+
+/// A delayed event is sent once, while it is pending and due, or nothing of it is stored
+/// (tracker #471).
+async fn delayed(db: &dyn Store) {
+    let room = Room::new(db, "!delayed:here.test").await;
+    for id in ["leave", "cancelled"] {
+        db.add_delayed_event(&DelayedEvent {
+            delay_id: id.into(),
+            user_id: user_id!("@ann:here.test").to_owned(),
+            device_id: None,
+            room_id: room.id.clone(),
+            event_type: "m.room.message".into(),
+            state_key: None,
+            content: json!({}),
+            delay_ms: 20,
+            running_since: 100,
+            txn_id: None,
+            finalised: None,
+            sticky: None,
+        })
+        .await
+        .unwrap();
+    }
+    assert!(db.finalise_delayed_event("cancelled", 110).await.unwrap());
+    // The worker sends what is due (at 120), and a client may be before that.
+    for (id, now, due, goes) in [
+        ("leave", 119, true, false),
+        ("leave", 119, false, true),
+        ("leave", 130, true, false),
+        ("leave", 130, false, false),
+        ("cancelled", 130, true, false),
+        ("cancelled", 130, false, false),
+    ] {
+        let event = room.message("@ann:here.test", &format!("{id} at {now}, {due}"));
+        let event_id = event.pdu.event_id().to_owned();
+        let sent = SentAs::Delayed {
+            delay_id: id.into(),
+            now,
+            due,
+        };
+        match db.persist_sent_event(event, None, sent).await {
+            Ok(_) => assert!(goes, "{id} at {now}, {due}"),
+            Err(Error::NotPending) => assert!(!goes, "{id} at {now}, {due}"),
+            Err(e) => panic!("{id} at {now}, {due}: {e}"),
+        }
+        assert_eq!(db.get_event(&event_id).await.unwrap().is_some(), goes);
+        if goes {
+            let end = db.get_delayed_event_any(id).await.unwrap().unwrap();
+            let end = end.finalised.unwrap();
+            assert_eq!((end.ts, end.event_id), (now, Some(event_id.to_string())));
+        }
+    }
 }
 
 async fn in_any_order(db: &dyn Store) {
