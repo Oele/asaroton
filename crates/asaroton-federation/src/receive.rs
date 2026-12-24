@@ -1876,6 +1876,9 @@ impl Federation {
             .await?;
         let mut all: Vec<OwnedEventId> = resp.auth_chain_ids.clone();
         all.extend(resp.pdu_ids.iter().cloned());
+        // An event of the state that another one cites is in both lists.
+        let mut once = HashSet::new();
+        all.retain(|id| once.insert(id.clone()));
         let have: HashSet<OwnedEventId> = self
             .services
             .store

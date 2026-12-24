@@ -628,8 +628,9 @@ async fn state_and_auth_at(
     };
     let state_ids: Vec<OwnedEventId> = entries.into_iter().map(|e| e.event_id).collect();
     let state_ids = only_in_room(app, room_id, state_ids).await?;
-    let mut chain = app.store.auth_chain(&state_ids).await?;
-    chain.retain(|id| !state_ids.contains(id));
+    // Also what is in the state itself, when another event cites it: the specification has the
+    // whole chain in the answer.
+    let chain = app.store.auth_chain(&state_ids).await?;
     let chain = only_in_room(app, room_id, chain).await?;
     Ok((state_ids, chain))
 }

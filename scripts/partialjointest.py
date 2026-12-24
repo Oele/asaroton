@@ -141,9 +141,9 @@ def run(hs, peers):
     check_ids("/state_ids gives the state before Carol returns", ids["pdu_ids"], before_carol)
     check_ids("/state gives the state before Carol returns", [event_id(e) for e in whole["pdus"]], before_carol)
     # Check references too, in case both endpoints omit the same auth event.
-    required = auth_ids(whole["pdus"] + whole["auth_chain"]) - before_carol
-    check_ids("/state gives the auth chain of the full state", [event_id(e) for e in whole["auth_chain"]], required)
-    check_ids("/state_ids gives the auth chain of the full state", ids["auth_chain_ids"], required)
+    required = auth_ids(whole["pdus"] + whole["auth_chain"])
+    check_ids("/state gives the whole auth chain, with what is in the state too", [event_id(e) for e in whole["auth_chain"]], required)
+    check_ids("/state_ids gives the whole auth chain, with what is in the state too", ids["auth_chain_ids"], required)
 
     # ---- a room without a name keeps the memberships of its heroes
     unnamed = room()
