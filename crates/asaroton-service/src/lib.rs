@@ -27,6 +27,7 @@ pub mod invite_filter;
 pub mod media;
 pub mod notices;
 pub mod notifications;
+mod notified;
 pub mod notifier;
 pub mod openid;
 pub mod presence;

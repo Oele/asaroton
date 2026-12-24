@@ -722,6 +722,7 @@ pub fn routes(router: Router<AppState>) -> Router<AppState> {
         &[],
         push::get_pushers,
     );
+    let r = route::<c::push::get_notifications::v3::Request, _, _>(r, push::get_notifications);
     route::<c::push::set_pusher::v3::Request, _, _>(r, push::set_pusher)
 }
 

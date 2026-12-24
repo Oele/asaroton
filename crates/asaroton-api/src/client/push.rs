@@ -3,9 +3,9 @@
 use asaroton_store::Pusher;
 use ruma::{
     api::client::push::{
-        delete_pushrule, get_pushers, get_pushrule, get_pushrule_actions, get_pushrule_enabled,
-        get_pushrules_all, get_pushrules_global_scope, set_pusher, set_pushrule,
-        set_pushrule_actions, set_pushrule_enabled,
+        delete_pushrule, get_notifications, get_pushers, get_pushrule, get_pushrule_actions,
+        get_pushrule_enabled, get_pushrules_all, get_pushrules_global_scope, set_pusher,
+        set_pushrule, set_pushrule_actions, set_pushrule_enabled,
     },
     push::{InsertPushRuleError, RemovePushRuleError, RuleKind},
 };
@@ -165,6 +165,57 @@ pub async fn set_actions(
     }
     services.save_push_rules(user_id, &rules).await?;
     Ok(set_pushrule_actions::v3::Response::new())
+}
+
+/// The most notifications in one answer, and how many when the client names no number.
+const MOST_NOTIFICATIONS: usize = 100;
+const NOTIFICATIONS: usize = 20;
+
+pub async fn get_notifications(
+    services: AppState,
+    req: Ruma<get_notifications::v3::Request>,
+) -> Result<get_notifications::v3::Response> {
+    let user = &req.sender()?.user_id;
+    let before = match req.body.from.as_deref() {
+        None | Some("") => None,
+        Some(token) => Some(
+            token
+                .parse::<i64>()
+                .ok()
+                .filter(|at| (1..i64::MAX).contains(at))
+                .ok_or_else(|| Error::invalid_param("Invalid from token."))?,
+        ),
+    };
+    let limit = req.body.limit.map_or(NOTIFICATIONS, |l| {
+        usize::try_from(u64::from(l)).unwrap_or(MOST_NOTIFICATIONS)
+    });
+    let highlights = req.body.only.as_deref() == Some("highlight");
+    let (found, next) = services
+        .notified_events(user, before, limit.clamp(1, MOST_NOTIFICATIONS), highlights)
+        .await?;
+    let events: Vec<_> = found.iter().map(|n| n.event.clone()).collect();
+    let rendered = services.client_events(&events, Some(user)).await?;
+    let notifications = found
+        .into_iter()
+        .zip(&rendered)
+        .map(|(n, event)| {
+            Ok(get_notifications::v3::Notification::new(
+                n.actions,
+                super::rooms::raw(event)?,
+                n.read,
+                n.event.pdu.room_id().to_owned(),
+                ruma::MilliSecondsSinceUnixEpoch(
+                    u64::try_from(n.event.received_ts)
+                        .ok()
+                        .and_then(|ts| ruma::UInt::try_from(ts).ok())
+                        .unwrap_or(n.event.pdu.origin_server_ts().0),
+                ),
+            ))
+        })
+        .collect::<Result<_>>()?;
+    let mut response = get_notifications::v3::Response::new(notifications);
+    response.next_token = next.map(|at| at.to_string());
+    Ok(response)
 }
 
 pub async fn get_pushers(

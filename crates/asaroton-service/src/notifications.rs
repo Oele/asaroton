@@ -63,6 +63,19 @@ fn notification_highlight(actions: &[Action]) -> Option<bool> {
     notify.then_some(highlight)
 }
 
+/// What the user's push rules do for `ev`, and whether it is highlighted; `None` when it does not
+/// notify.
+pub(crate) async fn notifying_actions(
+    ruleset: &ruma::push::Ruleset,
+    ctx: &PushConditionRoomCtx,
+    ev: &StoredEvent,
+) -> Option<(Vec<Action>, bool)> {
+    let raw = serde_json::value::to_raw_value(&ev.pdu.to_client_json()).ok()?;
+    let actions = actions_of(ruleset, &Raw::from_json(raw), ctx).await;
+    let highlight = notification_highlight(actions)?;
+    Some((actions.to_vec(), highlight))
+}
+
 /// Notification and highlight counts.
 #[derive(Debug, Clone, Default)]
 pub struct Counts {
@@ -160,14 +173,14 @@ impl Services {
 /// A user's read positions in a room, from their read receipts: unthreaded receipts cover
 /// everything, "main" the main timeline, and a thread receipt only that thread.
 #[derive(Debug, Default)]
-struct ReadMarks {
+pub(crate) struct ReadMarks {
     unthreaded: Option<StreamOrdering>,
     main: Option<StreamOrdering>,
     threads: BTreeMap<String, StreamOrdering>,
 }
 
 impl ReadMarks {
-    fn add(&mut self, thread: Option<&str>, pos: StreamOrdering) {
+    pub(crate) fn add(&mut self, thread: Option<&str>, pos: StreamOrdering) {
         let bump = |slot: &mut Option<StreamOrdering>| {
             if slot.is_none_or(|s| s < pos) {
                 *slot = Some(pos);
@@ -183,6 +196,18 @@ impl ReadMarks {
                 }
             }
         }
+    }
+
+    /// Whether a receipt covers `ev`, which one for another thread does not.
+    pub(crate) fn covers(&self, ev: &StoredEvent) -> bool {
+        let pos = ev.stream_ordering;
+        let in_thread = match ev.read_thread_root() {
+            None => self.main,
+            Some(root) => self.threads.get(root.as_str()).copied(),
+        };
+        self.unthreaded
+            .max(in_thread)
+            .is_some_and(|mark| pos <= mark)
     }
 
     /// Only an unthreaded receipt covers the whole room. Even the earliest scoped

@@ -707,6 +707,18 @@ impl Services {
         })
     }
 
+    /// What `user` was in the room when `ev` was sent.
+    pub(crate) async fn membership_at(
+        &self,
+        ev: &StoredEvent,
+        user: &UserId,
+    ) -> Result<Option<MembershipState>> {
+        let Some(group) = self.state_group_for_visibility(ev).await? else {
+            return Ok(None);
+        };
+        Ok(self.visibility_context_at(group, user).await?.membership)
+    }
+
     /// Whether `user` may see `ev` under the room's history visibility rules, and does not
     /// ignore its sender (see `sent_by_ignored`).
     pub async fn event_visible_to(&self, ev: &StoredEvent, user: &UserId) -> Result<bool> {
