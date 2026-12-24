@@ -1,4 +1,5 @@
 """Exercise transaction echoes with queued sync responses and no server."""
+import itertools
 import sys
 import unittest
 from pathlib import Path
@@ -15,15 +16,21 @@ REDACTION = 2 * ROUNDS + 2  # After the target message.
 
 
 class TransactionEcho(unittest.TestCase):
-    def outcomes(self, *, copies=None, reuse=None, early=(), other=None, error_at=None, wrong_txn=None):
+    def outcomes(self, *, copies=None, reuse=None, early=(), other=None, error_at=None, wrong_txn=None, delayed=None):
         pending = Queue()
         sent = []
+        delays = itertools.count()
 
         def request(method, path, body=None, token=None):
             if path.endswith("/login"):
                 return 200, {"user_id": "@ada:test", "access_token": "second"}
             if path.endswith("/createRoom"):
                 return 200, {"room_id": "!room:test"}
+            if "msc4140.delay=" in path:
+                delay_id = f"delay-{next(delays)}"
+                unsigned = (delayed or (lambda known: known))({"delay_id": delay_id})
+                pending.put([{"event_id": f"${delay_id}", "content": body, "unsigned": unsigned}])
+                return 200, {"delay_id": delay_id}
             if method == "PUT":
                 n = len(sent) + 1
                 txn = path.rsplit("/", 1)[1]
@@ -63,11 +70,11 @@ class TransactionEcho(unittest.TestCase):
             lab.run(hs, {})
         self.assertEqual(len(sent), REDACTION)
         self.assertTrue(pending.empty())
-        self.assertEqual(check.call_count, 4)
+        self.assertEqual(check.call_count, 6)
         return [bool(call.args[0]) for call in check.call_args_list]
 
     def test_early_wake_allows_one_catch_up(self):
-        self.assertEqual(self.outcomes(early=(1, ROUNDS + 1, REDACTION)), [True] * 4)
+        self.assertEqual(self.outcomes(early=(1, ROUNDS + 1, REDACTION)), [True] * 6)
 
     def test_duplicate_cannot_hide_missing_echo(self):
         for i, first in enumerate((1, ROUNDS + 1)):
@@ -98,6 +105,16 @@ class TransactionEcho(unittest.TestCase):
 
     def test_duplicate_redaction(self):
         self.assertFalse(self.outcomes(copies={REDACTION: 2})[3])
+
+    def test_delayed_event_needs_its_delay_id_and_no_transaction_id(self):
+        changes = {
+            "no delay ID": lambda known: {},
+            "another one's": lambda known: {"delay_id": "delay-x"},
+            "transaction ID": lambda known: {**known, "transaction_id": "invented"},
+        }
+        for name, change in changes.items():
+            with self.subTest(change=name):
+                self.assertEqual(self.outcomes(delayed=change), [True] * 4 + [False] * 2)
 
     def test_poll_failure_reaches_caller(self):
         for n in (1, ROUNDS + 1, REDACTION):

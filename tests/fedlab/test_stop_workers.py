@@ -33,7 +33,7 @@ class StopWorkers(unittest.TestCase):
         rng.Random.return_value.random.return_value = 1  # always wait for a reply
         self.enterContext(redirect_stdout(io.StringIO()))
         self.enterContext(patch.object(fedlab, "failures", []))
-        self.enterContext(patch.multiple(lab, ROUNDS=1, WRITERS=2, time=clock, random=rng, query=self.query))
+        self.enterContext(patch.multiple(lab, ROUNDS=1, KILLS=0, WRITERS=2, time=clock, random=rng, query=self.query, wait_for=Mock()))
 
     def before_stop(self, seconds):
         self.pending.wait()

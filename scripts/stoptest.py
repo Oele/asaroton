@@ -79,9 +79,6 @@ def run(hs, peers):
 
     for rnd in range(ROUNDS + KILLS):
         kill = rnd >= ROUNDS
-        if rnd == ROUNDS:
-            # A commit under way when its server is killed can land after the next one looked.
-            forks = int(query("SELECT count(*) FROM (SELECT prev_event_id FROM event_edges GROUP BY 1 HAVING count(*) > 1) AS forked")[0][0])
         # Carol is in no room, so nothing happens to her and her two syncs really wait.
         st, r = hs.req("GET", "/_matrix/client/v3/sync?timeout=0", None, c)
         assert st == 200, r
@@ -160,6 +157,10 @@ def run(hs, peers):
             said.append(len(hs.log_lines("stopped: every request was finished")))
         hs.proc = None
         hs.start()
+        if rnd == ROUNDS - 1:
+            # Before the kills: a commit under way when its server is killed can land after the
+            # next one looked.
+            forks = int(query("SELECT count(*) FROM (SELECT prev_event_id FROM event_edges GROUP BY 1 HAVING count(*) > 1) AS forked")[0][0])
 
     print(f"-- {ROUNDS} stops, each with {WRITERS} clients writing and two waiting for news")
     check(all(e == 0 for e in exits[:ROUNDS]), f"the server ends by itself, with exit status 0 ({exits[:ROUNDS]})")
