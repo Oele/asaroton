@@ -175,13 +175,15 @@ pub struct RoomInfo {
 }
 
 /// What a room directory search looks at in one public room: the `name`, `topic` and
-/// canonical `alias` from its current state (each `None` when the room has none).
+/// canonical `alias` from its current state and the type that it was created with (each `None`
+/// when the room has none).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicRoomText {
     pub room_id: OwnedRoomId,
     pub name: Option<String>,
     pub topic: Option<String>,
     pub alias: Option<String>,
+    pub room_type: Option<String>,
 }
 
 /// A user as the user directory shows them.

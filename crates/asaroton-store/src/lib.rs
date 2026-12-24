@@ -347,8 +347,8 @@ pub trait RoomStore: Send + Sync {
     async fn set_room_version(&self, room_id: &RoomId, version: &RoomVersionId) -> Result<()>;
     async fn public_room_count(&self) -> Result<i64>;
     async fn list_public_rooms(&self, limit: i64, offset: i64) -> Result<Vec<RoomInfo>>;
-    /// Name, topic and canonical alias of every public room, or of the rooms in `rooms`, public
-    /// or not, in the order of [`list_public_rooms`](Self::list_public_rooms): what a directory
+    /// Name, topic, canonical alias and type of every public room, or of the rooms in `rooms`,
+    /// public or not, in the order of [`list_public_rooms`](Self::list_public_rooms): what a directory
     /// search matches on.
     async fn public_rooms_text(&self, rooms: Option<&[OwnedRoomId]>)
     -> Result<Vec<PublicRoomText>>;

@@ -210,7 +210,8 @@ impl RoomStore for PostgresStore {
                FROM rooms r
                LEFT JOIN current_state_events c
                  ON c.room_id = r.room_id AND c.state_key = ''
-                AND c.event_type IN ('m.room.name', 'm.room.topic', 'm.room.canonical_alias')
+                AND c.event_type IN ('m.room.name', 'm.room.topic', 'm.room.canonical_alias',
+                                     'm.room.create')
                LEFT JOIN events e ON e.event_id = c.event_id
               WHERE ";
         const ORDER: &str = " ORDER BY r.created_ts, r.room_id";
@@ -240,6 +241,7 @@ impl RoomStore for PostgresStore {
                     name: None,
                     topic: None,
                     alias: None,
+                    room_type: None,
                 });
             }
             let (Some(event_type), Some(json)) = (
@@ -248,21 +250,18 @@ impl RoomStore for PostgresStore {
             ) else {
                 continue;
             };
-            let (field, key) = match event_type.as_str() {
-                "m.room.name" => (0, "name"),
-                "m.room.topic" => (1, "topic"),
-                _ => (2, "alias"),
+            let Some(last) = out.last_mut() else {
+                continue;
             };
-            let value = serde_json::from_str::<serde_json::Value>(&json)
+            let (field, key) = match event_type.as_str() {
+                "m.room.name" => (&mut last.name, "name"),
+                "m.room.topic" => (&mut last.topic, "topic"),
+                "m.room.canonical_alias" => (&mut last.alias, "alias"),
+                _ => (&mut last.room_type, "type"),
+            };
+            *field = serde_json::from_str::<serde_json::Value>(&json)
                 .ok()
                 .and_then(|v| v.get("content")?.get(key)?.as_str().map(str::to_owned));
-            if let Some(last) = out.last_mut() {
-                match field {
-                    0 => last.name = value,
-                    1 => last.topic = value,
-                    _ => last.alias = value,
-                }
-            }
         }
         Ok(out)
     }

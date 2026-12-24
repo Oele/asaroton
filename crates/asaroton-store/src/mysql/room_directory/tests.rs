@@ -113,6 +113,14 @@ fn fixture() -> (Data, Vec<Pdu>) {
         6,
         &[],
     );
+    let space = signed(
+        room_id!("!new:x"),
+        TimelineEventType::RoomCreate,
+        Some(""),
+        &json!({"type":"m.space"}),
+        10,
+        &[],
+    );
     let old = signed(
         a,
         TimelineEventType::RoomMessage,
@@ -147,6 +155,7 @@ fn fixture() -> (Data, Vec<Pdu>) {
         old.clone(),
         tip.clone(),
         keep.clone(),
+        space,
     ];
     (
         Data {

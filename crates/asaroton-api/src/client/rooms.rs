@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use asaroton_service::appservice::Appservice;
+use asaroton_service::directory::Wanted;
 use asaroton_service::report_alerts::Reported;
 use asaroton_service::{
     federation_hooks::{RemoteJoin, RemotePublicRooms},
@@ -26,6 +27,7 @@ use ruma::{
     api::client::{relations, search, threads},
     directory::RoomNetwork,
     events::room::member::MembershipState,
+    room::RoomType,
     serde::Raw,
 };
 use serde_json::{Value, json};
@@ -1217,29 +1219,30 @@ async fn directory_page(
         if !signed_in {
             return Err(Error::missing_token());
         }
-        return Ok(services
+        let wanted = Wanted::from_filter(&filter);
+        let mut page = services
             .federation()
             .remote_public_rooms(server, limit, since, filter, network)
-            .await?);
+            .await?;
+        // That server may be too old to know room types (before v1.4).
+        if let Some(wanted) = wanted {
+            page.chunk
+                .retain(|room| wanted.has_type(room.room_type.as_ref().map(RoomType::as_str)));
+        }
+        return Ok(page);
     }
-    local_directory_page(
-        services,
-        limit,
-        since.as_deref(),
-        filter.generic_search_term.as_deref(),
-        &network,
-    )
-    .await
+    local_directory_page(services, limit, since.as_deref(), &filter, &network).await
 }
 
 /// A page of this server's public room directory, for clients and for other servers.
-/// `term` matches name, topic and canonical alias, case-insensitively, before the page is cut.
-/// `network` can ask for the directories of application services, too or instead.
+/// `filter` has a term to find in name, topic or canonical alias, whatever the case, and types of
+/// rooms; both count before the page is cut. `network` can ask for the directories of
+/// application services, too or instead.
 pub async fn local_directory_page(
     services: &AppState,
     limit: Option<UInt>,
     since: Option<&str>,
-    term: Option<&str>,
+    filter: &ruma::directory::Filter,
     network: &RoomNetwork,
 ) -> Result<RemotePublicRooms> {
     let limit = limit
@@ -1249,8 +1252,8 @@ pub async fn local_directory_page(
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0)
         .max(0);
-    let term = term.map(str::to_lowercase).filter(|t| !t.is_empty());
-    let (chunk, total) = if let Some(rooms) = chosen_rooms(services, term, network).await? {
+    let wanted = Wanted::from_filter(filter);
+    let (chunk, total) = if let Some(rooms) = chosen_rooms(services, wanted, network).await? {
         let total = i64::try_from(rooms.len()).unwrap_or(i64::MAX);
         let mut page = Vec::new();
         for room_id in rooms
@@ -1275,21 +1278,21 @@ pub async fn local_directory_page(
 }
 
 /// The rooms to cut a directory page from, or `None` for all of this server's own directory.
-/// A search has to look at every room before the page is cut; it looks only at the text it
-/// matches on, and full entries are built for the rooms on the page.
+/// A search, or a listing of some types, has to look at every room before the page is cut; it
+/// looks only at what it matches on, and full entries are built for the rooms on the page.
 async fn chosen_rooms(
     services: &AppState,
-    term: Option<String>,
+    wanted: Option<Wanted>,
     network: &RoomNetwork,
 ) -> Result<Option<Vec<OwnedRoomId>>> {
     let listed = services
-        .appservice_directory(network, term.as_deref())
+        .appservice_directory(network, wanted.as_ref())
         .await?;
     if matches!(network, RoomNetwork::ThirdParty(_)) {
         return Ok(Some(listed));
     }
-    let mut rooms = match term {
-        Some(term) => services.public_rooms_matching(&term).await?,
+    let mut rooms = match wanted {
+        Some(wanted) => services.public_rooms_matching(&wanted).await?,
         None if listed.is_empty() => return Ok(None),
         None => {
             let public = services.store.list_public_rooms(i64::MAX, 0).await?;

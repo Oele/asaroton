@@ -1,10 +1,10 @@
-//! The text a room directory search matches on: name, topic and canonical alias of every public
+//! What a room directory search matches on: name, topic, canonical alias and type of every public
 //! room, kept in memory. Each search first brings it up to date from what changed since the
 //! previous one (rooms with new state events or redactions, rooms that became public or stopped
 //! being public), so a search among thousands of public rooms reads only the changes.
 //!
-//! Filling it the first time reads the name, topic and alias events of every public room: one
-//! read per event, under a minute for tens of thousands of rooms on a busy disk (a lab that
+//! Filling it the first time reads the name, topic, alias and create events of every public room:
+//! one read per event, under a minute for tens of thousands of rooms on a busy disk (a lab that
 //! kept every test's rooms). [`start_warmup`] does that in the background at startup, so that
 //! no search pays for it, nor waits on the lock while another one does.
 //!
@@ -19,7 +19,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use asaroton_store::{DirectoryUser, PublicRoomText};
-use ruma::{OwnedRoomId, RoomId, UserId, directory::RoomNetwork};
+use ruma::{
+    OwnedRoomId, RoomId, UserId,
+    directory::{Filter, RoomNetwork},
+};
 use serde_json::json;
 use tokio::sync::Mutex;
 
@@ -28,6 +31,37 @@ use crate::{Error, Result, Services, appservice::Appservice};
 /// Account data in a room: `{"networks": [...]}`, the directories of the application service
 /// that the room is in.
 const APPSERVICE_DIRECTORIES: &str = "org.asaroton.appservice_directories";
+
+/// Which rooms a listing of the directory is limited to.
+#[derive(Debug, Default)]
+pub struct Wanted {
+    /// What the name, topic or canonical alias contains, in lower case.
+    term: Option<String>,
+    /// The types, `None` for rooms without one. An empty list is every type.
+    types: Vec<Option<String>>,
+}
+
+impl Wanted {
+    /// What `filter` asks for, or `None` when that is every room.
+    pub fn from_filter(filter: &Filter) -> Option<Self> {
+        let term = filter.generic_search_term.as_deref().map(str::to_lowercase);
+        let types = filter.room_types.iter();
+        let wanted = Self {
+            term: term.filter(|term| !term.is_empty()),
+            types: types.map(|t| t.as_str().map(str::to_owned)).collect(),
+        };
+        (wanted.term.is_some() || !wanted.types.is_empty()).then_some(wanted)
+    }
+
+    pub fn has_type(&self, room_type: Option<&str>) -> bool {
+        self.types.is_empty() || self.types.iter().any(|t| t.as_deref() == room_type)
+    }
+
+    fn matches(&self, room: &PublicRoomText) -> bool {
+        self.has_type(room.room_type.as_deref())
+            && self.term.as_deref().is_none_or(|t| text_matches(room, t))
+    }
+}
 
 /// The cached text, behind a lock that searches take in turn: each one is short.
 #[derive(Debug, Default)]
@@ -87,9 +121,8 @@ impl Services {
         Ok(Some(count))
     }
 
-    /// The public rooms whose name, topic or canonical alias contains `term` (in lower case),
-    /// in directory order.
-    pub async fn public_rooms_matching(&self, term: &str) -> Result<Vec<OwnedRoomId>> {
+    /// The public rooms that are `wanted`, in directory order.
+    pub async fn public_rooms_matching(&self, wanted: &Wanted) -> Result<Vec<OwnedRoomId>> {
         let mut guard = self.directory_text.snapshot.lock().await;
         let now = self.store.stream_positions().await?.events;
         let snapshot = match guard.take() {
@@ -102,7 +135,7 @@ impl Services {
         let matching = snapshot
             .rooms
             .iter()
-            .filter(|t| text_matches(t, term))
+            .filter(|t| wanted.matches(t))
             .map(|t| t.room_id.clone())
             .collect();
         *guard = Some(snapshot);
@@ -165,16 +198,16 @@ impl Services {
     }
 
     /// The rooms that application services list for `network`: in all of their directories, in
-    /// the one that is named, or none for the Matrix network, which is this server's own. With
-    /// `term` (in lower case) those that match it, as in [`Self::public_rooms_matching`].
+    /// the one that is named, or none for the Matrix network, which is this server's own. When
+    /// something is `wanted`, only the rooms that are.
     pub async fn appservice_directory(
         &self,
         network: &RoomNetwork,
-        term: Option<&str>,
+        wanted: Option<&Wanted>,
     ) -> Result<Vec<OwnedRoomId>> {
         let mut rooms = BTreeSet::new();
         for a in self.appservices.all() {
-            let wanted = match network {
+            let network = match network {
                 RoomNetwork::All => None,
                 RoomNetwork::ThirdParty(instance) => match a.network_of_instance(instance) {
                     Some(network) => Some(network),
@@ -189,7 +222,7 @@ impl Services {
             rooms.extend(
                 listed
                     .into_iter()
-                    .filter(|d| wanted.is_none_or(|w| networks_in(&d.content).contains(w)))
+                    .filter(|d| network.is_none_or(|n| networks_in(&d.content).contains(n)))
                     .filter_map(|d| d.room_id),
             );
         }
@@ -200,7 +233,7 @@ impl Services {
         let text = self.store.public_rooms_text(Some(&rooms)).await?;
         Ok(text
             .into_iter()
-            .filter(|t| term.is_none_or(|term| text_matches(t, term)))
+            .filter(|t| wanted.is_none_or(|w| w.matches(t)))
             .map(|t| t.room_id)
             .collect())
     }

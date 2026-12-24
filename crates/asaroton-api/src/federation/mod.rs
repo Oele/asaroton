@@ -969,7 +969,7 @@ pub async fn public_rooms(
         &app,
         req.body.limit,
         req.body.since.as_deref(),
-        None,
+        &ruma::directory::Filter::new(),
         &req.body.room_network,
     )
     .await
@@ -985,7 +985,7 @@ pub async fn public_rooms_filtered(
         &app,
         req.body.limit,
         req.body.since.as_deref(),
-        req.body.filter.generic_search_term.as_deref(),
+        &req.body.filter,
         &req.body.room_network,
     )
     .await

@@ -246,7 +246,8 @@ impl MySqlStore {
                     CONVERT(c.event_type USING utf8mb4), e.json
              FROM {from}
              LEFT JOIN current_state_events c ON c.room_pk=r.id AND c.state_key=''
-                AND c.event_type IN ('m.room.name','m.room.topic','m.room.canonical_alias')
+                AND c.event_type IN ('m.room.name','m.room.topic','m.room.canonical_alias',
+                                     'm.room.create')
              LEFT JOIN events e ON e.id=c.event_pk
              {filter}"
         );
@@ -267,11 +268,13 @@ impl MySqlStore {
                     name: None,
                     topic: None,
                     alias: None,
+                    room_type: None,
                 });
             let (field, key) = match ty.as_deref() {
                 Some("m.room.name") => (&mut entry.name, "name"),
                 Some("m.room.topic") => (&mut entry.topic, "topic"),
                 Some("m.room.canonical_alias") => (&mut entry.alias, "alias"),
+                Some("m.room.create") => (&mut entry.room_type, "type"),
                 _ => continue,
             };
             *field = event

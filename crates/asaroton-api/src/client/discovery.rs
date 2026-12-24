@@ -36,6 +36,9 @@ pub async fn versions(
         ("org.matrix.msc3391".to_owned(), true),
         // Relation-type filtering of /messages.
         ("org.matrix.msc3874".to_owned(), true),
+        // Room types in the filter of /publicRooms. In the specification since v1.4, but the MSC
+        // has clients look for this.
+        ("org.matrix.msc3827.stable".to_owned(), true),
         // Push rules for polls.
         ("org.matrix.msc3930".to_owned(), true),
         // Invite filtering.

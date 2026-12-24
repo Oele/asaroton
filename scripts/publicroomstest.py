@@ -5,8 +5,10 @@ A client that names another server in `/publicRooms?server=` (Element's Explore 
 that server's directory, fetched over federation, and not ours. Asking another server on
 somebody's behalf takes a signed-in user, so that the homeserver is no open relay; our own
 directory stays open to anyone. A search (`filter.generic_search_term`) looks at every public
-room before it cuts a page. Over federation the GET lists the directory and the POST searches
-it.
+room before it cuts a page, and so does a listing of some room types (`filter.room_types`, with
+null for rooms without one; tracker #479). Over federation the GET lists the directory and the
+POST searches it. Of another server that ignores the types only the rooms that have them get to
+the client.
 
 The lab: Alice publishes three rooms and keeps a fourth private; a mock server has a directory
 of its own.
@@ -80,6 +82,40 @@ def run(hs, peers):
         check(st == 200 and ids(r) == want, f"a search for {term!r} finds exactly its {len(want)} room(s) ({st}, {len(ids(r))})")
     ours |= {cafe, quoted, percent}
 
+    # Room types: a space, a room of a type of its own, and all the others, which have none.
+    kiln = create({"preset": "public_chat", "visibility": "public", "name": "Kiln works", "creation_content": {"type": "m.space"}})
+    shelf = create({"preset": "public_chat", "visibility": "public", "name": "Shelf", "creation_content": {"type": "org.example.shelf"}})
+    plain = set(ours)
+    ours |= {kiln, shelf}
+
+    def listed(limit=50, ask=hs.req, path="/_matrix/client/v3/publicRooms", token=(token,), **filter):
+        """The rooms of all pages with this filter, and the count that the first page gives."""
+        rooms, count, since = [], None, {}
+        while True:
+            st, r = ask("POST", path, {"limit": limit, "filter": filter, **since}, *token)
+            assert st == 200, r
+            rooms += [room["room_id"] for room in r["chunk"]]
+            count = r["total_room_count_estimate"] if count is None else count
+            if "next_batch" not in r:
+                return rooms, count
+            since = {"since": r["next_batch"]}
+
+    everything, _ = listed()
+    for types, want in ((["m.space"], {kiln}), ([None], plain), ([None, "m.space"], plain | {kiln}),
+                        (["org.example.shelf"], {shelf}), (["org.example.other"], set()), ([], ours)):
+        rooms, count = listed(room_types=types)
+        check(rooms == [r for r in everything if r in want] and count == len(want),
+              f"room_types {json.dumps(types)}: exactly those {len(want)} rooms, in the usual order ({len(rooms)}, counted {count})")
+    rooms, count = listed(limit=2, room_types=[None])
+    check(rooms == [r for r in everything if r in plain] and count == len(plain), f"in pages of two each comes once ({len(rooms)}, counted {count})")
+    check(listed(room_types=["m.space"], generic_search_term="kiln") == ([kiln], 1), "with a term, only the space that has it")
+    check(listed(room_types=[None], generic_search_term="kiln") == ([quoted], 1), "or only the room that has it")
+    afar = {"ask": lambda method, path, body: mock.fed(hs.fed, method, path, body), "path": "/_matrix/federation/v1/publicRooms", "token": ()}
+    check(listed(**afar, room_types=["m.space"]) == ([kiln], 1), "another server gets the types that it asks for")
+    check(set(listed(**afar, room_types=[None])[0]) == plain, "rooms without one too")
+    st, r = hs.req("GET", "/_matrix/client/versions")
+    check(r.get("unstable_features", {}).get("org.matrix.msc3827.stable") is True, "/versions says so")
+
     # Another server asks us over federation: GET lists, POST searches; unsigned is refused.
     st, r = mock.fed(hs.fed, "GET", "/_matrix/federation/v1/publicRooms?limit=10")
     check(st == 200 and ids(r) == ours, f"a signed federation GET lists our directory ({st}, {len(ids(r))})")
@@ -126,6 +162,13 @@ def run(hs, peers):
                    {"filter": {"generic_search_term": "nothing like it"}}, token)
     check(st == 200 and ids(r) == set(), f"and nothing when it has no match ({st}, {len(ids(r))})")
 
+    # The mock server answers without a look at the types, as servers did before v1.4.
+    st, r = hs.req("POST", f"/_matrix/client/v3/publicRooms?server={q(mock.name)}", {"filter": {"room_types": [None]}}, token)
+    check(st == 200 and ids(r) == {lounge["room_id"]} and asked[-1][3].get("filter") == {"room_types": [None]},
+          f"another server is asked for the types ({st}, {asked[-1][3]})")
+    st, r = hs.req("POST", f"/_matrix/client/v3/publicRooms?server={q(mock.name)}", {"filter": {"room_types": ["m.space"]}}, token)
+    check(st == 200 and ids(r) == set(), f"and a room of another type that it sends is left out ({st}, {len(ids(r))})")
+
     before = len(asked)
     st, r = hs.req("GET", f"/_matrix/client/v3/publicRooms?server={q(mock.name)}")
     check(st == 401 and r.get("errcode") == "M_MISSING_TOKEN" and len(asked) == before,
@@ -141,19 +184,24 @@ def run(hs, peers):
         query("INSERT INTO rooms (room_id, room_version, is_public, created_ts) VALUES "
               + ", ".join(f"('!bulk{n}:sender.test', '11', true, {now + n})" for n in range(start, start + 500)))
     st, r = hs.req("GET", "/_matrix/client/v3/publicRooms?limit=5", None, token)
-    check(st == 200 and r.get("total_room_count_estimate") == 3006, f"with 3000 more public rooms the directory counts 3006 ({st}, {r.get('total_room_count_estimate')})")
+    check(st == 200 and r.get("total_room_count_estimate") == 3008, f"with 3000 more public rooms the directory counts 3008 ({st}, {r.get('total_room_count_estimate')})")
     took = []
     for _ in range(3):
         t0 = time.monotonic()
         st, r = hs.req("POST", "/_matrix/client/v3/publicRooms", {"limit": 20, "filter": {"generic_search_term": "garden"}}, token)
         took.append(time.monotonic() - t0)
         check(st == 200 and ids(r) == {garden, kitchen} and r.get("total_room_count_estimate") == 2,
-              f"a search among 3006 public rooms still finds the two gardens ({st}, {len(ids(r))})")
+              f"a search among 3008 public rooms still finds the two gardens ({st}, {len(ids(r))})")
     check(max(took) < 1.0, f"each within a second ({', '.join(f'{x:.2f}s' for x in took)})")
     t0 = time.monotonic()
     st, r = mock.fed(hs.fed, "POST", "/_matrix/federation/v1/publicRooms", {"limit": 20, "filter": {"generic_search_term": "workshop"}})
     took = time.monotonic() - t0
     check(st == 200 and ids(r) == {workshop} and took < 1.0, f"and so does a search from another server ({st}, {len(ids(r))}, {took:.2f}s)")
+
+    t0 = time.monotonic()
+    rooms, count = listed(room_types=["m.space"])
+    took = time.monotonic() - t0
+    check((rooms, count) == ([kiln], 1) and took < 1.0, f"and so does a listing of the spaces ({len(rooms)}, {took:.2f}s)")
 
     # The search keeps up with changes between searches: a new name, a redacted topic, a room
     # leaving the directory, a new public room.

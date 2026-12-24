@@ -58,10 +58,12 @@ pub(super) async fn public_rooms_text(
         "SELECT r.room_id,
                     MAX(CASE WHEN c.event_type = 'm.room.name' THEN e.json END) AS name,
                     MAX(CASE WHEN c.event_type = 'm.room.topic' THEN e.json END) AS topic,
-                    MAX(CASE WHEN c.event_type = 'm.room.canonical_alias' THEN e.json END) AS alias
+                    MAX(CASE WHEN c.event_type = 'm.room.canonical_alias' THEN e.json END) AS alias,
+                    MAX(CASE WHEN c.event_type = 'm.room.create' THEN e.json END) AS creation
              FROM rooms r LEFT JOIN current_state_events c
                ON c.room_id = r.room_id AND c.state_key = ''
-              AND c.event_type IN ('m.room.name', 'm.room.topic', 'm.room.canonical_alias')
+              AND c.event_type IN ('m.room.name', 'm.room.topic', 'm.room.canonical_alias',
+                                   'm.room.create')
              LEFT JOIN events e ON e.event_id = c.event_id AND e.room_id = r.room_id
              WHERE CASE WHEN ?1 IS NULL THEN r.is_public
                         ELSE r.room_id IN (SELECT value FROM json_each(?1)) END
@@ -78,6 +80,7 @@ pub(super) async fn public_rooms_text(
                 name: directory_field(r.try_get("name")?, "name"),
                 topic: directory_field(r.try_get("topic")?, "topic"),
                 alias: directory_field(r.try_get("alias")?, "alias"),
+                room_type: directory_field(r.try_get("creation")?, "type"),
             })
         })
         .collect()
