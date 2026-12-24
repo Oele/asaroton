@@ -11,7 +11,7 @@ import tempfile
 
 # CI invokes this script using Python isolated mode.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mysql_lab import disposable_mysql
+from mysql_lab import FAST, disposable_mysql
 
 ROOT = Path(__file__).resolve().parents[1]
 # Each fixture guards its exact database name. The flag marks fixtures that can
@@ -35,6 +35,7 @@ STORE_TESTS = {
     "mysql::key_backup::tests::key_backup_survives_reopen": ("key_backup", True),
     "mysql::media::tests::media_metadata_survives_reopen": ("media", True),
     "mysql::memberships::tests::memberships_and_changes_survive_reopen": ("memberships", True),
+    "mysql::memberships::tests::who_is_put_out_of_a_room_has_left_it": ("departures", False),
     "mysql::oauth::tests::oauth_entries_survive_reopen": ("oauth_kv", True),
     "mysql::one_time_keys::tests::claims_and_fallback_survive_reopen": ("", False),
     "mysql::receipts::tests::receipt_publication_and_reads_survive_reopen": ("receipts", True),
@@ -147,7 +148,7 @@ def main():
     binaries = build_binaries()
     with tempfile.TemporaryDirectory(prefix='asaroton-mysql-') as name:
         work = Path(name)
-        with disposable_mysql(work) as db:
+        with disposable_mysql(work, *FAST) as db:
             exercise(db, work, *binaries)
 
 
