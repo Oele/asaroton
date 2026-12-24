@@ -94,9 +94,10 @@ def scenario(hs, peers):
 
     print("-- how far the old room is closed")
     # What the levels are before the upgrade, and what `events_default` and `invite` are after it.
-    # Room versions 1 to 9 allow a level as a string.
+    # Room versions 1 to 9 allow a level as a string. No level can be higher than `highest`.
+    highest = 2**53 - 1
     for version, levels, closed in (("11", {}, (50, 50)), ("11", {"users_default": 80}, (81, 81)), ("12", {"users_default": 49}, (50, 50)),
-                                    ("12", {"users_default": 50, "invite": 90}, (51, 90)), ("9", {"users_default": "80", "invite": "95"}, (81, "95"))):
+                                    ("12", {"users_default": 50, "invite": 90}, (51, 90)), ("9", {"users_default": "80", "invite": "95"}, (81, "95")), ("12", {"users_default": highest}, (highest, highest))):
         old = make_room(version)
         assert hs.req("POST", f"{API}/rooms/{q(old)}/join", {}, b)[0] == 200
         st, r = hs.req("PUT", f"{API}/rooms/{q(old)}/state/m.room.power_levels/", {**state(old, "m.room.power_levels")[1], "invite": 0, **levels}, a)
@@ -104,7 +105,8 @@ def scenario(hs, peers):
         st, r = upgrade(old, version)
         after = state(old, "m.room.power_levels")[1]
         got = (after.get("events_default"), after.get("invite"))
-        check(st == 200 and got == closed and say(old, b) == 403, f"version {version} with {levels}: {got} ({st}, {r.get('error', '')})")
+        speaking = 200 if levels.get("users_default") == highest else 403
+        check(st == 200 and got == closed and say(old, b) == speaking, f"version {version} with {levels}: {got} ({st}, {r.get('error', '')})")
 
     print("-- upgrades that do not happen")
     old = make_room("11")

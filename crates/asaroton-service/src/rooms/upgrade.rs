@@ -153,8 +153,11 @@ impl Services {
         };
         self.persist_built_event_locked(&mut ctx, tombstone).await?;
         if let Some(mut pl) = old_pl {
-            // Above what every member has, or the room would not be closed at all.
-            let closed = as_i64(pl.get("users_default"), 0).saturating_add(1).max(50);
+            // Above what every member has, or the room would not be closed at all; but an event
+            // cannot have a higher integer than this.
+            let closed = as_i64(pl.get("users_default"), 0)
+                .saturating_add(1)
+                .clamp(50, ruma::Int::MAX.into());
             let bump = |pl: &mut Value, key: &str| {
                 if as_i64(pl.get(key), 0) < closed {
                     pl[key] = json!(closed);
