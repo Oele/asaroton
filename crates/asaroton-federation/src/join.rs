@@ -33,6 +33,7 @@ use crate::{
     Error, Federation, Result,
     ask::{NEXT_SERVER_AFTER, first_answer, most_telling},
     keys::{GatheredKeys, KeySource},
+    receive::Outcome,
 };
 
 /// How a user may join a room this server is in (see `Federation::join_admission`).
@@ -318,16 +319,26 @@ impl Federation {
         let _guard = services.lock_room(room_id).await;
         let storing = Instant::now();
         let join_event_id = join.event_id().to_owned();
-        self.persist_joined_room(
-            room_id,
-            &version,
-            &rules,
-            auth_chain,
-            state_events,
-            join,
-            server,
-        )
-        .await?;
+        if self.we_are_in_room(room_id).await? {
+            // Only to have the join granted (a restricted room) did it go through another
+            // server. What that server knows of the room can be older than what is here, so it
+            // is an event like any other, and not a new start (tracker #485).
+            let taken = self.take_granted_join(server, join, &rules).await?;
+            if matches!(taken, JoinAttempt::Refused(_)) {
+                return Ok(taken);
+            }
+        } else {
+            self.persist_joined_room(
+                room_id,
+                &version,
+                &rules,
+                auth_chain,
+                state_events,
+                join,
+                server,
+            )
+            .await?;
+        }
         let stored = storing.elapsed();
         // We tell the other servers about our join ourselves (the resident server does not
         // forward events from other servers). In a room with a policy server, only with its
@@ -565,6 +576,26 @@ impl Federation {
                 None
             }
         }
+    }
+
+    /// Take in a join of ours that another server granted, for a room that this server is in
+    /// already. Caller holds the room lock.
+    async fn take_granted_join(
+        &self,
+        via: &ServerName,
+        join: Pdu,
+        rules: &RoomVersionRules,
+    ) -> Result<JoinAttempt> {
+        let event_id = join.event_id().to_owned();
+        let refusal = match self.process_pdu(via, join, rules, false).await? {
+            Outcome::Accepted | Outcome::AlreadyKnown => return Ok(JoinAttempt::Joined),
+            Outcome::Rejected(reason) => reason,
+            Outcome::SoftFailed => "the room's state here does not allow it".to_owned(),
+        };
+        tracing::warn!(%event_id, %via, %refusal, "a join that another server granted does not hold here");
+        Ok(JoinAttempt::Refused(Error::Rejected(format!(
+            "{via} granted the join, but it does not hold here: {refusal}"
+        ))))
     }
 
     /// Store the auth chain and state from a join (or an invite's resolved state), compute the

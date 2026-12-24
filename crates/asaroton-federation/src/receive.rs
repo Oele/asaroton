@@ -789,7 +789,7 @@ impl Federation {
     }
 
     /// The main pipeline for a verified PDU in a known room. Caller holds the room lock.
-    async fn process_pdu(
+    pub(crate) async fn process_pdu(
         &self,
         origin: &ServerName,
         pdu: Pdu,
