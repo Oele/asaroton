@@ -5834,6 +5834,34 @@ async fn the_user_directory_has_the_members_of_open_rooms(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn an_openid_token_keeps_the_service_it_is_for(pool: PgPool) {
+    use asaroton_store::{OpenIdOwner, RtcStore};
+
+    let store = PostgresStore::from_pool(pool);
+    let alice = user_id!("@alice:example.org");
+    let service = "https://calls.example.org/Livekit/jwt/";
+    let owner = |audience: Option<&str>| OpenIdOwner {
+        user_id: alice.to_owned(),
+        audience: audience.map(str::to_owned),
+    };
+    for (token, audience) in [("any", None), ("one", Some(service))] {
+        (store.add_openid_token(token, alice, audience, 25).await).unwrap();
+        assert_eq!(
+            store.openid_token_owner(token, 24).await.unwrap(),
+            Some(owner(audience))
+        );
+        assert_eq!(store.openid_token_owner(token, 25).await.unwrap(), None);
+    }
+    assert!(
+        store
+            .add_openid_token("one", alice, None, 50)
+            .await
+            .is_err()
+    );
+    assert_eq!(store.purge_expired_openid_tokens(25).await.unwrap(), 2);
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn rtc_leave_replacement_preserves_the_delegation_when_the_delay_is_missing(pool: PgPool) {
     use asaroton_core::ruma::room_id;
     use asaroton_store::{DelayedEvent, DelayedEventStore, DelegatedLeave, RtcStore};

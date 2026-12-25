@@ -543,7 +543,7 @@ impl FederationClient {
             .map_err(|e| Error::Protocol(format!("{destination}: bad JSON: {e}")))
     }
 
-    /// Unsigned `GET` returning JSON (server keys).
+    /// Unsigned `GET` returning JSON (server keys, `openid/userinfo`).
     pub async fn get_json(
         &self,
         destination: &ServerName,

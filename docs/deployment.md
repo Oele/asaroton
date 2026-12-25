@@ -1029,6 +1029,9 @@ is connected and sends it the moment the SFU reports the disconnection (webhook,
 every fifteen seconds as the fallback), and removes participants who leave or are kicked from
 the Matrix room. Older clients that still expect a separate LiveKit JWT service find one at the
 same URL prefix, including the OpenID token exchange it relies on; no `lk-jwt-service` is needed.
+A website that serves `.well-known/matrix/client` in Asaroton's place has to name the same
+`livekit_service_url` as Asaroton does there: an OpenID token that a client asked for another
+address (`net.oele.openid_audience`) is refused.
 
 ### Clients without UDP (VPNs, strict firewalls)
 

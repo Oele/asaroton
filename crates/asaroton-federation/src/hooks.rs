@@ -4,8 +4,10 @@ use std::{sync::Arc, time::Duration};
 
 use asaroton_core::Pdu;
 use asaroton_service::federation_hooks::{FederationHooks, RemoteJoin, RemotePublicRooms};
+use asaroton_store::OpenIdOwner;
 use async_trait::async_trait;
 use futures::StreamExt;
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use ruma::{
     OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId, UserId,
     api::federation::query::{get_profile_information, get_room_information},
@@ -335,17 +337,17 @@ impl FederationHooks for Hooks {
         &self,
         server: &ruma::ServerName,
         access_token: &str,
-    ) -> asaroton_service::Result<OwnedUserId> {
-        let req = ruma::api::federation::openid::get_openid_userinfo::v1::Request::new(
-            access_token.to_owned(),
-        );
-        let resp = self
+    ) -> asaroton_service::Result<OpenIdOwner> {
+        // Ruma's response type leaves out what the token is for.
+        let token = utf8_percent_encode(access_token, NON_ALPHANUMERIC);
+        let path = format!("/_matrix/federation/v1/openid/userinfo?access_token={token}");
+        let answer = self
             .0
             .client
-            .send_unauthenticated(server, req)
+            .get_json(server, &path)
             .await
             .map_err(asaroton_service::Error::from)?;
-        Ok(resp.sub)
+        Ok(serde_json::from_value(answer)?)
     }
 
     async fn backfill(

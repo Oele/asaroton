@@ -5,7 +5,7 @@ use ruma::{OwnedRoomId, OwnedUserId, RoomId, UserId};
 use sqlx::{AssertSqlSafe, Row, mysql::MySqlRow};
 
 use super::MySqlStore;
-use crate::{DelegatedLeave, Error, Result, RtcParticipant, RtcStore};
+use crate::{DelegatedLeave, Error, OpenIdOwner, Result, RtcParticipant, RtcStore};
 
 #[cfg(test)]
 mod tests;
@@ -109,19 +109,29 @@ async fn register_leave(store: &MySqlStore, leave: &DelegatedLeave) -> Result<bo
 #[retry_deadlocks]
 #[async_trait]
 impl RtcStore for MySqlStore {
-    async fn add_openid_token(&self, token: &str, user_id: &UserId, expires_ts: i64) -> Result<()> {
-        sqlx::query("INSERT INTO openid_tokens (token,user_id,expires_ts) VALUES (?,?,?)")
-            .bind(token.as_bytes())
-            .bind(user_id.as_str().as_bytes())
-            .bind(expires_ts)
-            .execute(&self.pool)
-            .await?;
+    async fn add_openid_token(
+        &self,
+        token: &str,
+        user_id: &UserId,
+        audience: Option<&str>,
+        expires_ts: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO openid_tokens (token,user_id,audience,expires_ts) VALUES (?,?,?,?)",
+        )
+        .bind(token.as_bytes())
+        .bind(user_id.as_str().as_bytes())
+        .bind(audience.map(str::as_bytes))
+        .bind(expires_ts)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
-    async fn openid_token_owner(&self, token: &str, now: i64) -> Result<Option<OwnedUserId>> {
-        let owner: Option<String> = sqlx::query_scalar(
-            "SELECT CONVERT(user_id USING utf8mb4) FROM openid_tokens
+    async fn openid_token_owner(&self, token: &str, now: i64) -> Result<Option<OpenIdOwner>> {
+        let owner: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT CONVERT(user_id USING utf8mb4), CONVERT(audience USING utf8mb4)
+             FROM openid_tokens
              WHERE token_hash=UNHEX(SHA2(?,256)) AND token=? AND expires_ts>?",
         )
         .bind(token.as_bytes())
@@ -130,9 +140,13 @@ impl RtcStore for MySqlStore {
         .fetch_optional(&self.pool)
         .await?;
         owner
-            .map(OwnedUserId::try_from)
+            .map(|(user_id, audience)| {
+                Ok(OpenIdOwner {
+                    user_id: user_id.try_into().map_err(corrupt)?,
+                    audience,
+                })
+            })
             .transpose()
-            .map_err(corrupt)
     }
 
     async fn purge_expired_openid_tokens(&self, now: i64) -> Result<u64> {

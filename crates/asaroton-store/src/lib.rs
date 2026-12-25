@@ -1057,9 +1057,16 @@ pub trait DelayedEventStore: Send + Sync {
 /// `OpenID` tokens and `MatrixRTC` over `LiveKit` (MSC4195).
 #[async_trait]
 pub trait RtcStore: Send + Sync {
-    async fn add_openid_token(&self, token: &str, user_id: &UserId, expires_ts: i64) -> Result<()>;
+    /// `audience` is the service the token is for, if that is known.
+    async fn add_openid_token(
+        &self,
+        token: &str,
+        user_id: &UserId,
+        audience: Option<&str>,
+        expires_ts: i64,
+    ) -> Result<()>;
     /// The owner of a still valid `OpenID` token.
-    async fn openid_token_owner(&self, token: &str, now: i64) -> Result<Option<OwnedUserId>>;
+    async fn openid_token_owner(&self, token: &str, now: i64) -> Result<Option<OpenIdOwner>>;
     async fn purge_expired_openid_tokens(&self, now: i64) -> Result<u64>;
 
     /// Records (or refreshes) a participant a token was issued to.

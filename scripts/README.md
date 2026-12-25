@@ -261,7 +261,7 @@ rebind its TCP port. Programs outside the lab can still claim the TCP port indep
 | `scripts/delayedstabletest.py` | Delayed events through the stable API: schedule, GET with `finalised`, send/cancel/restart with the 200 and 409 cases, a failed send left scheduled, the worker sending and cancelling with the error, and looking again soon when the database fails, `unsigned.delay_id` for the sender only (`/messages`, `/sync`, sliding sync); the unstable API unchanged |
 | `scripts/keyuploadtest.py [URL]` | A device is visible to others only once its one-time keys are there |
 | `scripts/rtctest.py` | The MatrixRTC endpoints against a local LiveKit (see the note on its key in the script) |
-| `scripts/fedrtctest.py` | A call across two homeservers: tokens for the other server's SFU (in-process), the legacy flow, the errors (fedlab's `run_pair`) |
+| `scripts/fedrtctest.py` | A call across two homeservers: tokens for the other server's SFU (in-process), the legacy flow, which token service an OpenID token is for, the errors (fedlab's `run_pair`) |
 | `scripts/forgetleavetest.py` | A room left and forgotten on one device is shown as left, once, to another device's sliding sync connection; invite and joined, both dialects. |
 | `scripts/reinvitetest.py` | A new invite after one declined and forgotten at once reaches sliding sync, unstable and v4. |
 | `scripts/quarantinetest.py` | Quarantined media is served nowhere, cached thumbnails included. |

@@ -5,14 +5,18 @@ hs1 runs the SFU in its own process (Musivum, `in_process`), hs2 has none. Check
 publishing policy for local and remote members through federation and both OpenID flows.
 Also check the errors for a wrong URL, a missing SFU and an unsigned federation request.
 
+An OpenID token can say which token service it is for (`net.oele.openid_audience`, tracker #501).
+`openid/userinfo` gives that back, and hs1's legacy endpoints take a token of either server, or of
+a third that is a mock, only if it is for hs1's own address or says nothing.
+
 Runs on two throwaway servers (scripts/fedlab.py's run_pair). Needs what scripts/fedlab.py
 needs. Takes a few seconds.
 
 Usage: scripts/fedrtctest.py [--keep]     (--keep leaves the work directories and databases)
 """
-import base64, hashlib, hmac, json, time, urllib.error, urllib.parse, urllib.request
+import base64, hashlib, hmac, json, re, time, urllib.error, urllib.parse, urllib.request
 
-from fedlab import check, free_port, run_pair
+from fedlab import Peer, check, free_port, run_pair
 
 # A throwaway key for the lab's own SFU, which listens on 127.0.0.1 only: public, for this
 # test only.
@@ -79,11 +83,80 @@ def unsigned_federation(hs, path, body):
         return e.code
 
 
+def userinfo(hs, token):
+    """Who `hs` says over federation that an OpenID token belongs to."""
+    with urllib.request.urlopen(f"{hs.fed}/_matrix/federation/v1/openid/userinfo?access_token={urllib.parse.quote(token)}", timeout=30) as resp:
+        return json.loads(resp.read())
+
+
+def audiences(hs1, hs2, peer, room, slot, participants):
+    """Which token service an OpenID token is for."""
+    st, r = hs1.req("GET", "/.well-known/matrix/client")
+    service = r["org.matrix.msc4143.rtc_foci"][0]["livekit_service_url"]
+    scheme, rest = service.split("://")
+    check(service == hs1.url + PREFIX, f"hs1's token service is {service}")
+    ours = (service, service + "/", f"{scheme.upper()}://{rest}")
+    others = ("https://elsewhere.example/livekit/jwt", hs2.url + PREFIX, service + "/sfu", "elsewhere")
+
+    def shown(openid_token, user, device, mid):
+        """The answers of hs1's legacy endpoints to an OpenID token."""
+        member = {"id": mid, "claimed_user_id": user, "claimed_device_id": device}
+        slotted = {"room_id": room, "slot_id": slot, "openid_token": openid_token, "member": member}
+        for path, body in (
+            ("/sfu/get", {"room": room, "openid_token": openid_token, "device_id": device}),
+            ("/get_token", slotted),
+            ("/delegate_delayed_leave", {**slotted, "delay_id": "nope"}),
+        ):
+            st, r = hs1.req("POST", PREFIX + path, body)
+            yield path, st, r.get("errcode")
+
+    def expect(openid_token, user, device, mid, accepted, what):
+        # Past the token, a delegation fails on its delay_id, or for a user of another server.
+        past = (400, "M_INVALID_PARAM") if user.endswith(f":{hs1.name}") else (403, "M_FORBIDDEN")
+        for path, st, code in shown(openid_token, user, device, mid):
+            wanted = (403, "M_FORBIDDEN") if not accepted else past if path == "/delegate_delayed_leave" else (200, None)
+            check((st, code) == wanted, f"{path} {'takes' if accepted else 'refuses'} {what} ({st} {code})")
+
+    for home, user, auth, mid, device, _ in participants:
+        def ask(body):
+            return home.req("POST", f"/_matrix/client/v3/user/{urllib.parse.quote(user)}/openid/request_token", body, auth)
+
+        for body in ({}, {"net.oele.openid_audience": None}):
+            st, oid = ask(body)
+            assert st == 200, (st, oid)
+            told = userinfo(home, oid["access_token"])
+            check(told == {"sub": user}, f"userinfo says only whose a token is that names no service ({told})")
+            expect(oid, user, device, mid, True, f"{user}'s token that names no service")
+        for audience in ours + others:
+            st, oid = ask({"net.oele.openid_audience": audience})
+            assert st == 200, (st, oid)
+            told = userinfo(home, oid["access_token"])
+            check(told == {"sub": user, "net.oele.openid_audience": audience}, f"userinfo says what the token is for ({told})")
+            expect(oid, user, device, mid, audience in ours, f"{user}'s token for {audience}")
+        for bad, code in ((1, "M_BAD_JSON"), ([service], "M_BAD_JSON"), ("", "M_INVALID_PARAM"), ("x" * 2049, "M_INVALID_PARAM")):
+            st, r = ask({"net.oele.openid_audience": bad})
+            check((st, r.get("errcode")) == (400, code), f"no token for {str(bad)[:20]!r} ({st} {r.get('errcode')})")
+    refusals = hs1.log_lines("OpenID token is for another service")
+    check(len(refusals) == 2 * 3 * len(others) and service in refusals[0] and others[0] in refusals[0], f"hs1 logs why it refused them ({len(refusals)} lines)")
+
+    # Whatever another server may answer.
+    answer = {}
+    peer.destination = hs1.name
+    peer.routes.append((re.compile(r"/_matrix/federation/v1/openid/userinfo\?access_token=t%2B1$"), lambda h, _: h.answer(200, answer)))
+    carol = peer.join(hs1.fed, room, "carol", version="12")
+    oid = {"access_token": "t+1", "matrix_server_name": peer.name}
+    for audience, accepted in ((service, True), (None, True), (others[0], False), (1, False), ("x" * 5000, False)):
+        answer.update({"sub": carol, "net.oele.openid_audience": audience})
+        expect(oid, carol, "DEV", "carolmember", accepted, f"a third server's token for {str(audience)[:60]}")
+    check(all(len(line) < 1000 for line in hs1.log_lines("OpenID token is for another service")), "a long answer does not fill the log")
+
+
 def main():
-    run_pair(run, hs1_config=sfu_config())
+    peer = Peer("third")
+    run_pair(lambda hs1, hs2: run(hs1, hs2, peer), hs1_config=sfu_config(), hs1_peers=[peer])
 
 
-def run(hs1, hs2):
+def run(hs1, hs2, peer):
     q = urllib.parse.quote
     alice, atok = hs1.register("alice")
     bob, btok = hs2.register("bob")
@@ -113,6 +186,7 @@ def run(hs1, hs2):
         st, oid = home.req("POST", f"/_matrix/client/v3/user/{q(user)}/openid/request_token", {}, auth)
         check(st == 200 and oid.get("matrix_server_name") == home.name, f"OpenID from {home.name} ({st})")
         participants.append((home, user, auth, mid, device, oid))
+    audiences(hs1, hs2, peer, room, slot, participants)
 
     # Both servers have the same host and different ports. Only hs2.name should match Bob.
     # Restart only the SFU host, keeping the joined accounts and the room.
