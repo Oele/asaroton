@@ -23,6 +23,8 @@ from fedlab import KEPT_TOP, SERVER_NAME, SHARED_SECRET, canonical, check, free_
 
 def run_interrupted(command, ready, *, timeout=60):
     """Interrupt the child once ready, sharing one deadline across both waits."""
+    # A shell starts what runs in its background with this signal ignored, and a child inherits that.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     deadline = time.monotonic() + timeout
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
         interrupted = False
