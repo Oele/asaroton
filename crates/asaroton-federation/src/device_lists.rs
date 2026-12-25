@@ -49,7 +49,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore, SemaphorePermit, watch};
 
 use self::list::{
-    Content, List, MASTER, NOTE, Note, Placed, SELF_SIGNING, Update, apply, changes_keys,
+    Content, List, MASTER, NOTE, Note, Placed, SELF_SIGNING, Size, Update, apply, changes_keys,
     difference, kept, place, same_keys, settle, signing_key, usable,
 };
 use crate::{Error, Federation, Result};
@@ -224,7 +224,7 @@ impl Following {
 struct Reach {
     requests: Semaphore,
     unasked: Semaphore,
-    /// Until when it is left alone, and for how long that was.
+    /// Until when it is left alone, and for how long that is.
     rests: parking_lot::Mutex<Option<(Instant, Duration)>>,
 }
 
@@ -235,14 +235,18 @@ impl Reach {
             .is_some_and(|(until, _)| Instant::now() < until)
     }
 
-    fn note(&self, answered: bool) {
+    /// Take in how a request ended that was made at `asked`.
+    fn note(&self, asked: Instant, answered: bool) {
         let mut rests = self.rests.lock();
-        *rests = if answered {
-            None
-        } else {
-            let last = rests.map_or(REST.0 / 2, |(_, last)| last);
-            let rest = (last * 2).min(REST.1);
-            Some((Instant::now() + rest, rest))
+        *rests = match *rests {
+            _ if answered => None,
+            // From before the rest was over, so it is about the same outage. Requests are made
+            // several at a time, also during the rest when clients need them.
+            Some((until, rest)) if asked < until => Some((until, rest)),
+            last => {
+                let rest = last.map_or(REST.0, |(_, last)| (last * 2).min(REST.1));
+                Some((Instant::now() + rest, rest))
+            }
         };
     }
 }
@@ -391,9 +395,9 @@ impl Federation {
 
     async fn take_device_update(&self, user: &UserId, update: Update) -> Result<()> {
         let mut following = self.device_lists.following(user).await;
-        let rows = self.keys_held(user).await?;
-        let kept = kept(&rows);
-        let placed = match (&kept, &update) {
+        let rows = self.keys_named_in(user, &update).await?;
+        let held = kept(&rows);
+        let placed = match (&held, &update) {
             (Some((note, list)), _) => place(note, list, &update),
             // A device without keys is in no answer to a key query, before or after. Such an
             // update comes when a user joins a room and their server announces all their
@@ -415,9 +419,20 @@ impl Federation {
         if following.fetching().is_some() || following.queued || !settled {
             following.remember(update.clone());
         }
-        match (placed, kept) {
+        let is_held = held.is_some();
+        match (placed, held) {
             (Placed::Next, Some((mut note, mut list))) => {
+                if note.size.is_none() {
+                    let all = kept(&self.keys_held(user).await?);
+                    note.size = all.map(|(_, all)| all.size());
+                }
                 let changed = apply(&mut note, &mut list, &update);
+                if !note.size.is_some_and(Size::is_small) {
+                    // From now on its server is asked whenever a client wants it.
+                    let at = self.give_up(user, &mut following).await?;
+                    self.report(at.map(|at| (at, user.to_owned())));
+                    return Ok(());
+                }
                 let mut change = difference(&rows, &list, &note)?;
                 change.report = changed;
                 let at = self.services.store.change_user_keys(user, &change).await?;
@@ -438,6 +453,10 @@ impl Federation {
             .is_empty()
         {
             following.open.clear();
+            if is_held {
+                let at = self.give_up(user, &mut following).await?;
+                self.report(at.map(|at| (at, user.to_owned())));
+            }
             return Ok(());
         }
         if placed == Placed::Changed {
@@ -478,6 +497,28 @@ impl Federation {
         Ok(found.remove(&user[0]).unwrap_or_default())
     }
 
+    /// The rows that say where an update stands. There can be many of them, so not the user's
+    /// other devices.
+    async fn keys_named_in(&self, user: &UserId, update: &Update) -> Result<UserKeys> {
+        let store = &self.services.store;
+        let mut found = UserKeys::default();
+        let of_user: &[&str] = match update {
+            Update::Device { .. } => &[NOTE],
+            Update::SigningKeys { .. } => &[NOTE, MASTER, SELF_SIGNING],
+        };
+        for key_type in of_user {
+            if let Some(key) = store.get_cross_signing_key(user, key_type).await? {
+                found.of_user.insert((*key_type).to_owned(), key);
+            }
+        }
+        if let Update::Device { device, .. } = update
+            && let Some(keys) = store.get_device_keys(user, device).await?
+        {
+            found.devices.insert(device.clone(), keys);
+        }
+        Ok(found)
+    }
+
     /// Wake the syncs that have to tell of these changes to device lists.
     fn report(&self, changes: impl IntoIterator<Item = (i64, OwnedUserId)>) {
         let (positions, wake): (Vec<i64>, Vec<Notification>) = changes
@@ -511,6 +552,17 @@ impl Federation {
         following.owed = false;
         following.told = true;
         Ok(at)
+    }
+
+    /// [`Self::stop_using`], for a list that is not kept again soon either: its devices are
+    /// deleted. The signing keys stay, as a local user can only sign what is here.
+    async fn give_up(&self, user: &UserId, following: &mut Following) -> Result<Option<i64>> {
+        let rows = self.keys_held(user).await?;
+        let change = UserKeysChange {
+            devices: rows.devices.into_keys().map(|d| (d, None)).collect(),
+            ..UserKeysChange::default()
+        };
+        self.stop_using(user, following, change).await
     }
 
     // ---- fetching
@@ -603,8 +655,9 @@ impl Federation {
         let (since, mut answers) = if fetches.iter().any(Fetch::is_wanted) {
             match self.about_to_ask(&users).await {
                 Ok(since) => {
+                    let asked = Instant::now();
                     let lists = self.query_lists(&server, users).await;
-                    (since, answered(&server, &reach, lists))
+                    (since, answered(&server, &reach, asked, lists))
                 }
                 Err(e) => (0, Err(our_fault(&e))),
             }
@@ -676,7 +729,9 @@ impl Federation {
                 // of a user who does not exist.
                 let gone = matches!(outcome, Outcome::Unknown)
                     && self.keys_held(user).await?.of_user.contains_key(NOTE);
-                let report = if following.owed || gone {
+                let report = if gone {
+                    self.give_up(user, following).await?
+                } else if following.owed {
                     self.stop_using(user, following, UserKeysChange::default())
                         .await?
                 } else {
@@ -692,6 +747,7 @@ impl Federation {
             stream_id,
             applied: None,
             shared_since: since,
+            size: None,
         };
         let settled = settle(&mut note, &mut list, &following.open);
         if !settled && round < ROUNDS {
@@ -705,7 +761,8 @@ impl Federation {
             .shared_ever_since(None, &asked)
             .await?
             .is_empty();
-        let report = if settled && shared && list.is_small() {
+        let keep = shared && list.size().is_small();
+        let report = if settled && keep {
             // An answer without a number that says the same leaves the old number right.
             if stream_id.is_none()
                 && let Some((old, held)) = &before
@@ -715,6 +772,7 @@ impl Federation {
                 note.applied = old.applied;
                 list = held.clone();
             }
+            note.size = Some(list.size());
             let mut change = difference(&rows, &list, &note)?;
             // From here on clients are told of every change. So they are told now as well, if
             // this is not what was here: what they have can be from any time before.
@@ -723,12 +781,20 @@ impl Federation {
             following.confirmed = Some(Instant::now());
             following.owed = false;
             report
-        } else if !settled || before.is_some() || following.owed {
+        } else if !settled
+            || before.is_some()
+            || following.owed
+            || !(keep || rows.devices.is_empty())
+        {
             // Whoever waits for this list gets it, and has to ask again when it may not include
             // everything.
             following.told &= settled;
-            self.stop_using(user, following, UserKeysChange::default())
-                .await?
+            if keep {
+                self.stop_using(user, following, UserKeysChange::default())
+                    .await?
+            } else {
+                self.give_up(user, following).await?
+            }
         } else {
             None
         };
@@ -741,6 +807,7 @@ impl Federation {
 
     async fn ask_for_one(&self, reach: &Reach, user: &UserId) -> Answered {
         let server = user.server_name();
+        let asked = Instant::now();
         let path = format!(
             "/_matrix/federation/v1/user/devices/{}",
             percent_encoding::utf8_percent_encode(
@@ -768,7 +835,7 @@ impl Federation {
             }
             answer => answer,
         };
-        answered(server, reach, answer)
+        answered(server, reach, asked, answer)
     }
 
     /// `POST /user/keys/query`. A user whom the other server does not mention is not known there.
@@ -867,6 +934,15 @@ impl Federation {
                 Ok(Some(list)) => answer.add(&user, &list),
                 Ok(None) => {}
                 Err(e) => answer.fail(user.server_name(), &e),
+            }
+        }
+        // The viewer's own signatures, by which their devices know whom they verified. The
+        // other server has never seen them.
+        for (user, key) in &mut answer.master_keys {
+            if let Ok(user) = <&UserId>::try_from(user.as_str()) {
+                self.services
+                    .add_master_key_signatures(user, Some(viewer), key)
+                    .await?;
             }
         }
         Ok(answer.into_json())
@@ -1007,9 +1083,15 @@ fn refused(e: &Error) -> bool {
     }
 }
 
-/// Note whether the server can be reached, and give the reason for the clients if not.
-fn answered<T>(server: &ServerName, reach: &Reach, answer: Result<T>) -> Result<T, Arc<str>> {
-    reach.note(answer.as_ref().err().is_none_or(refused));
+/// Note whether the server, which was asked at `asked`, can be reached, and give the reason for
+/// the clients if not.
+fn answered<T>(
+    server: &ServerName,
+    reach: &Reach,
+    asked: Instant,
+    answer: Result<T>,
+) -> Result<T, Arc<str>> {
+    reach.note(asked, answer.as_ref().err().is_none_or(refused));
     answer.map_err(|e| {
         crate::hooks::note_key_request_failure(server, "query", &e);
         e.to_string().into()
@@ -1056,3 +1138,6 @@ impl KeysAnswer {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

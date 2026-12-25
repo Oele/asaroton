@@ -2,13 +2,15 @@
 
 use std::collections::BTreeMap;
 
+use asaroton_core::canonical;
 use asaroton_store::{UserKeys, UserKeysChange};
-use ruma::{OwnedDeviceId, UserId};
+use ruma::{DeviceId, OwnedDeviceId, UserId};
 use serde_json::{Value, json};
 
 use crate::Result;
 
-/// A list with more devices than this, or more bytes, is passed on and not kept.
+/// A list with more devices than this, or more bytes, is passed on and not kept, however it came
+/// to be that large.
 pub(super) const MOST_DEVICES: usize = 1000;
 pub(super) const MOST_BYTES: usize = 1024 * 1024;
 /// The longest device name that is kept, in bytes.
@@ -29,6 +31,37 @@ pub(super) struct Note {
     pub(super) applied: Option<i64>,
     /// The position in the stream of events when the list was asked for.
     pub(super) shared_since: i64,
+    /// How large the list is, so that an update does not have to read all of it to know. Older
+    /// builds did not write this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) size: Option<Size>,
+}
+
+/// How much a list holds: its devices, and the bytes of their IDs and keys.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct Size {
+    pub(super) devices: usize,
+    pub(super) bytes: usize,
+}
+
+impl Size {
+    fn add(&mut self, device: &DeviceId, keys: &Value) {
+        self.devices += 1;
+        self.bytes += bytes_of(device, keys);
+    }
+
+    fn remove(&mut self, device: &DeviceId, keys: &Value) {
+        self.devices = self.devices.saturating_sub(1);
+        self.bytes = self.bytes.saturating_sub(bytes_of(device, keys));
+    }
+
+    pub(super) fn is_small(self) -> bool {
+        self.devices <= MOST_DEVICES && self.bytes <= MOST_BYTES
+    }
+}
+
+fn bytes_of(device: &DeviceId, keys: &Value) -> usize {
+    device.as_str().len() + keys.to_string().len()
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -150,7 +183,8 @@ pub(super) fn place(note: &Note, list: &List, update: &Update) -> Placed {
     }
 }
 
-/// Take in an update that comes next. Returns whether the list is different for it.
+/// Take in an update that comes next. Of the devices, `list` needs to have only the one that the
+/// update is about. Returns whether the list is different for it.
 pub(super) fn apply(note: &mut Note, list: &mut List, update: &Update) -> bool {
     let Update::Device {
         device,
@@ -162,13 +196,23 @@ pub(super) fn apply(note: &mut Note, list: &mut List, update: &Update) -> bool {
         return false;
     };
     note.applied = Some(*id);
-    match content {
-        Content::Keys(keys) => {
-            list.devices.insert(device.clone(), keys.clone()).as_ref() != Some(keys)
+    let (before, now) = match content {
+        Content::Keys(keys) => (
+            list.devices.insert(device.clone(), keys.clone()),
+            Some(keys),
+        ),
+        Content::Deleted => (list.devices.remove(device), None),
+        Content::Nothing | Content::Unusable => return false,
+    };
+    if let Some(size) = &mut note.size {
+        if let Some(before) = &before {
+            size.remove(device, before);
         }
-        Content::Deleted => list.devices.remove(device).is_some(),
-        Content::Nothing | Content::Unusable => false,
+        if let Some(now) = now {
+            size.add(device, now);
+        }
     }
+    before.as_ref() != now
 }
 
 /// Bring a list that was just fetched up to date with the updates that came around that time;
@@ -262,7 +306,9 @@ pub(super) fn kept(rows: &UserKeys) -> Option<(Note, List)> {
 /// `None` when they are not fit to keep or to pass on. Whether they are any good is for the
 /// clients to judge, who check the signatures. What is refused here is a value that is not of
 /// the right form, that is very large, or that names someone else than whose keys it is said to
-/// be: another server speaks for its own users, and a device for itself.
+/// be: another server speaks for its own users, and a device for itself. A value that has no
+/// canonical form, such as one with a fraction in it, is refused as well: nobody can have signed
+/// that, and a database can give the number back written in another way, and so longer.
 pub(super) fn usable(
     user: &UserId,
     device: Option<&str>,
@@ -295,7 +341,7 @@ pub(super) fn usable(
         keys.insert("unsigned".into(), json!({ "device_display_name": name }));
     }
     let keys = Value::Object(keys);
-    let text = keys.to_string();
+    let text = canonical::to_string(&canonical::from_json_value(keys.clone()).ok()?);
     // PostgreSQL does not store a NUL character.
     (text.len() <= asaroton_service::e2ee::MAX_DEVICE_KEYS_BYTES && !text.contains("\\u0000"))
         .then_some(keys)
@@ -332,14 +378,12 @@ impl List {
         }
     }
 
-    pub(super) fn is_small(&self) -> bool {
-        self.devices.len() <= MOST_DEVICES
-            && self
-                .devices
-                .values()
-                .map(|k| k.to_string().len())
-                .sum::<usize>()
-                <= MOST_BYTES
+    pub(super) fn size(&self) -> Size {
+        let mut size = Size::default();
+        for (device, keys) in &self.devices {
+            size.add(device, keys);
+        }
+        size
     }
 }
 

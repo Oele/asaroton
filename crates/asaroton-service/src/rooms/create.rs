@@ -84,6 +84,7 @@ impl Services {
     /// Registers a room by what is now known of its version, also when an earlier invitation
     /// told another one. The version that is certain (see
     /// [`certain_room_version`](Self::certain_room_version)) stays; the caller has compared.
+    /// Caller holds the room lock: the version becomes certain only at the end of a join.
     pub async fn register_room_version(&self, room: RoomInfo) -> Result<()> {
         let (room_id, version) = (room.room_id.clone(), room.room_version.clone());
         if self.register_room(room).await? {

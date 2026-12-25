@@ -303,12 +303,9 @@ impl Federation {
                 // there, or that the room does not allow guests. Withdraw on that server
                 // and do not try a different resident.
                 tracing::warn!(%server, %room_id, %error, "refusing a join that the resident server accepted");
-                match self.send_remote_leave(user_id, room_id, server).await {
-                    Ok(leave) if barred_guest => self.close_invite(user_id, &leave).await?,
-                    Ok(_) => {}
-                    Err(e) => {
-                        tracing::warn!(%server, %room_id, error = %e, "could not undo the join on the resident server");
-                    }
+                let leave = self.withdraw_join(user_id, room_id, server).await;
+                if let Some(leave) = leave.filter(|_| barred_guest) {
+                    self.close_invite(user_id, &leave).await?;
                 }
                 return Ok(JoinAttempt::Refused(error));
             }
@@ -316,7 +313,7 @@ impl Federation {
         };
         let checked = checking.elapsed();
         let (state_count, chain_count) = (state_events.len(), auth_chain.len());
-        let _guard = services.lock_room(room_id).await;
+        let guard = services.lock_room(room_id).await;
         let storing = Instant::now();
         let join_event_id = join.event_id().to_owned();
         if self.we_are_in_room(room_id).await? {
@@ -325,6 +322,10 @@ impl Federation {
             // is an event like any other, and not a new start (tracker #485).
             let taken = self.take_granted_join(server, join, &rules).await?;
             if matches!(taken, JoinAttempt::Refused(_)) {
+                // Not under the lock: that server can be waiting for us to take an invitation,
+                // with the room locked there.
+                drop(guard);
+                self.withdraw_join(user_id, room_id, server).await;
                 return Ok(taken);
             }
         } else {
@@ -1005,6 +1006,22 @@ impl Federation {
         Ok(leave)
     }
 
+    /// Take back a join that a resident server accepted and that is refused here, or the other
+    /// servers would have a member who is not in the room here. Returns the leave.
+    async fn withdraw_join(
+        &self,
+        user_id: &UserId,
+        room_id: &RoomId,
+        server: &ServerName,
+    ) -> Option<Pdu> {
+        self.send_remote_leave(user_id, room_id, server)
+            .await
+            .inspect_err(|error| {
+                tracing::warn!(%server, %room_id, %error, "could not undo the join on the resident server");
+            })
+            .ok()
+    }
+
     /// Reject an invite (or leave) in a room where we have no other members: `make_leave` /
     /// `send_leave` through one of the given servers. An invite can always be rejected: when
     /// none of them takes the leave (the server is gone, or no longer counts the user as
@@ -1217,6 +1234,12 @@ impl Federation {
             );
             match self.client.send(server, sk).await {
                 Ok(resp) => {
+                    // As for an invitation: not while a join of the room is being stored.
+                    let _guard = services.lock_room(room_id).await;
+                    if let Err(e) = self.check_room_version(room_id, &version).await {
+                        failed = most_telling(failed, Some(e));
+                        continue;
+                    }
                     services
                         .register_room_version(RoomInfo {
                             room_id: room_id.to_owned(),
@@ -1844,6 +1867,10 @@ impl Federation {
         if decision == asaroton_service::invite_filter::InviteDecision::Ignore {
             return Ok(signed);
         }
+        // A join of the room that is being stored holds this, and what version the room has is
+        // certain when it is done. So it is looked at again.
+        let _guard = services.lock_room(room_id).await;
+        self.check_room_version(room_id, room_version).await?;
         services
             .register_room_version(RoomInfo {
                 room_id: room_id.to_owned(),
@@ -1858,7 +1885,6 @@ impl Federation {
             remove: vec![],
             left: vec![],
         });
-        let _guard = services.lock_room(room_id).await;
         // Only let the invite drive current state if we are not already participating.
         let participating = self.we_are_in_room_pub(room_id).await?;
         tracing::info!(%room_id, invitee = %invitee, participating, "federation invite received");
@@ -2171,7 +2197,7 @@ fn partial_join_state<'a>(
 }
 
 #[cfg(test)]
-mod resident_tests;
+pub(crate) mod resident_tests;
 
 #[cfg(test)]
 mod invite_v1_tests {
