@@ -10,7 +10,7 @@ homeserver with three users.
   * `only=highlight` gives the mentions;
   * `read` follows the read receipts, of the room and of a thread;
   * `limit` and `from` page through all of it without a gap or a repeat, also over many events
-    that do not notify;
+    that do not notify; the list ends where the user came to their rooms;
   * a wrong `from` is refused.
 
 Needs what scripts/fedlab.py needs. Takes about fifteen seconds.
@@ -118,6 +118,11 @@ def scenario(hs, _peers):
     found, n = pages(limit=5)
     took = time.time() - started
     check(found == got and 2 < n < 10, f"the rest is still found behind them, in {n} pages and {took:.1f} s ({found})")
+    dee, d = hs.register("dee")
+    ok("POST", f"/join/{q(rooms[0])}", {}, d)
+    say(rooms[0], b, "hello dee")
+    r = ok("GET", "/notifications", None, d)
+    check(texts(r) == ["hello dee"] and "next_token" not in r, f"who came after them gets what was said since, and need not go on through the rest ({texts(r)}, {r.get('next_token')})")
 
 
 if __name__ == "__main__":
