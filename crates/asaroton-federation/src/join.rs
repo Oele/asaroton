@@ -410,12 +410,12 @@ impl Federation {
                 let signed = self
                     .parse_and_verify_from(server, obj, rules, "join_response", Some(version))
                     .await?;
-                if expected_joins.is_some()
-                    && (signed.event_id() != join.event_id()
-                        || signed.room_id() != room_id
-                        || signed.sender() != join.sender()
-                        || signed.state_key() != join.state_key()
-                        || !is_join(&signed))
+                // Everything after this goes by what the event says, its room too.
+                if signed.event_id() != join.event_id()
+                    || signed.room_id() != room_id
+                    || signed.sender() != join.sender()
+                    || signed.state_key() != join.state_key()
+                    || !is_join(&signed)
                 {
                     return Err(Error::Rejected(
                         "resident returned a different join event".into(),
