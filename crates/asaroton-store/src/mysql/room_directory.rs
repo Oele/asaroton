@@ -24,7 +24,8 @@ const FILTER: &str = "FROM rooms r CROSS JOIN (
     OR EXISTS (SELECT 1 FROM room_aliases a WHERE a.room_hash=r.room_hash AND a.room_id=r.room_id
         AND CONVERT(a.alias USING utf8mb4) COLLATE utf8mb4_0900_as_ci LIKE options.pattern ESCAPE '=')
     OR EXISTS (SELECT 1 FROM current_state_events c JOIN events e ON e.id=c.event_pk
-        WHERE c.room_pk=r.id AND c.event_type='m.room.name'
+        WHERE c.room_pk=r.id AND c.type_hash=UNHEX(SHA2('m.room.name',256))
+          AND c.event_type='m.room.name'
           AND e.json COLLATE utf8mb4_0900_as_ci LIKE options.pattern ESCAPE '='))";
 
 /// `FROM` the rooms `r` in a bound JSON list. Each is looked up by its hash: a list compared
@@ -33,6 +34,21 @@ const WANTED_ROOMS: &str =
     "JSON_TABLE(?, '$[*]' COLUMNS(room_id LONGTEXT CHARACTER SET utf8mb4 PATH '$')) w
      JOIN rooms r ON r.room_hash=UNHEX(SHA2(CAST(w.room_id AS BINARY),256))
                  AND r.room_id=CAST(w.room_id AS BINARY)";
+
+/// `JOIN` to each room `r` its state events `c` of these types with an empty key. The index gives
+/// each of them at once; asked for all types together it goes through the state of the whole
+/// room, with an entry for every member.
+fn join_state(join: &str, types: &[&str]) -> String {
+    let types: Vec<_> = types.iter().map(|ty| format!("ROW('{ty}')")).collect();
+    let types = types.join(",");
+    format!(
+        "CROSS JOIN (VALUES {types}) wanted_state (event_type)
+         {join} current_state_events c ON c.room_pk=r.id
+            AND c.type_hash=UNHEX(SHA2(wanted_state.event_type,256))
+            AND c.event_type=CAST(wanted_state.event_type AS BINARY)
+            AND c.key_hash=UNHEX(SHA2('',256)) AND c.state_key=''"
+    )
+}
 
 /// Translate the PostgreSQL backslash escape to an explicit SQL LIKE escape;
 /// retain '%' and '_' wildcards, including the final '%' escaped by a trailing '\'.
@@ -168,11 +184,11 @@ impl MySqlStore {
         } else {
             "rooms r"
         };
+        let state = join_state("JOIN", &["m.room.join_rules", "m.room.history_visibility"]);
         let sql = format!(
             "SELECT CONVERT(r.room_id USING utf8mb4), CONVERT(c.event_type USING utf8mb4), e.json
              FROM {from}
-             JOIN current_state_events c ON c.room_pk=r.id AND c.state_key=''
-                AND c.event_type IN ('m.room.join_rules','m.room.history_visibility')
+             {state}
              JOIN events e ON e.id=c.event_pk
              WHERE EXISTS (SELECT 1 FROM room_memberships m
                 JOIN users u ON u.user_hash=m.user_hash AND u.user_id=m.user_id
@@ -241,13 +257,20 @@ impl MySqlStore {
         } else {
             ("rooms r", "WHERE r.is_public")
         };
+        let state = join_state(
+            "LEFT JOIN",
+            &[
+                "m.room.name",
+                "m.room.topic",
+                "m.room.canonical_alias",
+                "m.room.create",
+            ],
+        );
         let sql = format!(
             "SELECT r.created_ts, CONVERT(r.room_id USING utf8mb4),
                     CONVERT(c.event_type USING utf8mb4), e.json
              FROM {from}
-             LEFT JOIN current_state_events c ON c.room_pk=r.id AND c.state_key=''
-                AND c.event_type IN ('m.room.name','m.room.topic','m.room.canonical_alias',
-                                     'm.room.create')
+             {state}
              LEFT JOIN events e ON e.id=c.event_pk
              {filter}"
         );

@@ -92,8 +92,16 @@ impl Backend {
             "substr(m.user_id,instr(m.user_id,':')+1)"
         };
         let prop = |ty: &str, field: &str| {
+            // Without the hashes that its index has, MySQL goes through all state of the room.
+            let hashes = if mysql {
+                format!(
+                    " AND c.type_hash=UNHEX(SHA2('{ty}',256)) AND c.key_hash=UNHEX(SHA2('',256))"
+                )
+            } else {
+                String::new()
+            };
             format!(
-                "(SELECT {} FROM current_state_events c JOIN events e ON {event_join} WHERE c.{ck}={rk} AND c.state_key='' AND c.event_type='{ty}')",
+                "(SELECT {} FROM current_state_events c JOIN events e ON {event_join} WHERE c.{ck}={rk} AND c.state_key='' AND c.event_type='{ty}'{hashes})",
                 self.json(field)
             )
         };

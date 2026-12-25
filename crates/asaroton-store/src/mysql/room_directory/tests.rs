@@ -23,6 +23,65 @@ async fn the_user_directory_has_the_members_of_open_rooms() {
     let db = MySqlStore::connect(&url, 2).await.unwrap();
     check_user_directory(&db).await;
     db.close().await;
+    state_is_looked_up(&url).await;
+}
+
+/// What is asked about a room does not cost more in a room with many members (tracker #495).
+async fn state_is_looked_up(url: &str) {
+    const MEMBERS: i64 = 500;
+    // The counts are those of the one session.
+    let db = MySqlStore::connect(url, 1).await.unwrap();
+    for sql in [
+        "INSERT INTO events (stream_ordering,event_id,room_pk,event_type,state_key,sender,
+                             origin_server_ts,depth,topo,received_ts,json)
+         WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<500)
+         SELECT 1000+i, CONCAT('$many',i), (SELECT id FROM rooms WHERE room_id='!open:here.test'),
+                'm.room.member', CONCAT('@many',i,':x'), CONCAT('@many',i,':x'), 1, 1, 1, 1, '{}'
+           FROM n",
+        "INSERT INTO current_state_events (room_pk,event_type,state_key,event_pk,membership)
+         SELECT room_pk,event_type,state_key,id,'join' FROM events WHERE stream_ordering>1000",
+        "UPDATE rooms SET is_public=TRUE",
+        "ANALYZE TABLE events, current_state_events",
+    ] {
+        sqlx::query(sql).execute(&db.pool).await.unwrap();
+    }
+    let rows_read = async || {
+        let (_, count): (String, String) =
+            sqlx::query_as("SHOW SESSION STATUS LIKE 'Handler_read_next'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        count.parse::<i64>().unwrap()
+    };
+    let room = [room_id!("!open:here.test").to_owned()];
+    let by_name = crate::AdminRoomQuery {
+        term: Some("term".into()),
+        public: None,
+        empty: None,
+        order: crate::RoomOrder::Name,
+        reverse: false,
+        limit: 10,
+        offset: 0,
+    };
+    let mut before = rows_read().await;
+    for question in 0..6 {
+        match question {
+            0 => drop(db.public_rooms_text(None).await.unwrap()),
+            1 => drop(db.public_rooms_text(Some(&room)).await.unwrap()),
+            2 => drop(db.open_rooms(None).await.unwrap()),
+            3 => drop(db.open_rooms(Some(&room)).await.unwrap()),
+            4 => drop(db.list_rooms(Some("term"), 10, 0).await.unwrap()),
+            _ => drop(
+                crate::RoomStore::admin_rooms(&db, "here.test", &by_name)
+                    .await
+                    .unwrap(),
+            ),
+        }
+        let after = rows_read().await;
+        assert!(after - before < MEMBERS, "{question}: {}", after - before);
+        before = after;
+    }
+    db.close().await;
 }
 
 struct Data {
