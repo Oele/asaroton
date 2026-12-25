@@ -100,9 +100,14 @@ pub(crate) async fn read_error_body(mut resp: reqwest::Response) -> String {
     String::from_utf8_lossy(&body).into_owned()
 }
 
-/// An error with its sources, as reqwest's top-level message hides the actual cause.
+/// An error with its sources, as reqwest's top-level message hides the actual cause. The address
+/// it names goes without its query, which may hold a token.
 pub(crate) fn error_chain(e: &reqwest::Error) -> String {
-    let mut parts = vec![e.to_string()];
+    let mut message = e.to_string();
+    if let Some(query) = e.url().and_then(reqwest::Url::query) {
+        message = message.replace(&format!("?{query}"), "");
+    }
+    let mut parts = vec![message];
     let mut source = std::error::Error::source(e);
     while let Some(s) = source {
         parts.push(s.to_string());
@@ -682,6 +687,19 @@ mod tests {
 
     use super::*;
     use crate::discovery::Resolved;
+
+    #[tokio::test]
+    async fn an_error_does_not_tell_the_query() {
+        // Nothing listens on a port that was free a moment ago.
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = free.local_addr().unwrap();
+        drop(free);
+        let url = format!("http://{address}/openid/userinfo?access_token=secret%2Ftoken");
+        let refused = reqwest::Client::new().get(url).send().await.unwrap_err();
+        let told = error_chain(&refused);
+        assert!(told.contains("/openid/userinfo"), "{told}");
+        assert!(!told.contains("secret") && !told.contains('?'), "{told}");
+    }
 
     /// A self-signed certificate for the made-up name `delegated.test` and its key, generated
     /// for this test. Nothing trusts it except the client this test builds.
