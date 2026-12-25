@@ -12,7 +12,11 @@ comes due during the stop, and the next server has to send it.
 Then a server is killed while it sends one, which leaves it no time for anything. The next server
 has to send that one too, once (tracker #471).
 
-Needs what scripts/fedlab.py needs.
+Last, the policy server does not answer for a while. An event that comes due then is still sent when
+it answers again within half a minute, which is how late the specification lets one be. After that it
+is given up, with the error (tracker #492).
+
+Needs what scripts/fedlab.py needs. Takes about a minute and a half.
 
 Usage: scripts/stopdelayedtest.py
 """
@@ -38,8 +42,8 @@ def run(hs, peers):
     peer.join(hs.fed, room, "carol")
 
     def schedule(key, delay):
-        request("PUT", f"unstable/org.matrix.msc4140/rooms/{q(room)}/delayed_event/{TYPE}/{key}",
-                {"delay_ms": delay, "state_key": key, "content": {"sent": key}})
+        return request("PUT", f"unstable/org.matrix.msc4140/rooms/{q(room)}/delayed_event/{TYPE}/{key}",
+                       {"delay_ms": delay, "state_key": key, "content": {"sent": key}})["delay_id"]
     pending = lambda: len(request("GET", "unstable/org.matrix.msc4140/delayed_events")["delayed_events"])
 
     def in_room(key):
@@ -84,6 +88,20 @@ def run(hs, peers):
     time.sleep(1)
     stored = query(f"SELECT count(*) FROM events WHERE event_type = '{TYPE}' AND state_key = 'third'")[0][0]
     check(int(stored) == 1 and pending() == 0, f"once ({stored} times, {pending()} on the list)")
+
+    # A policy server that did not answer is not asked again for half a minute.
+    peer.policy_mode, peer.policy_hang = "hang", 7
+    started = time.time()
+    fourth = schedule("fourth", 300)
+    ended = lambda delay_id: request("GET", f"v1/delayed_events/{delay_id}").get("finalised")
+    check(not wait_for(lambda: ended(fourth), 20, 0.5), "an event is not given up at once when the policy server does not answer")
+    check(wait_for(lambda: ended(fourth), 20, 0.5) and "policy server" in ended(fourth).get("error", {}).get("error", ""),
+          f"but it is after half a minute, with the error ({time.time() - started:.0f} s, {ended(fourth)})")
+    peer.policy_mode = "sign"
+    asked = len(peer.policy_requests)
+    fifth = schedule("fifth", 300)
+    check(wait_for(lambda: ended(fifth), 35, 0.5) and in_room("fifth"),
+          f"one that comes due while it is taken to be away is sent when it is asked again ({len(peer.policy_requests) - asked} requests, {ended(fifth)})")
 
 
 if __name__ == "__main__":

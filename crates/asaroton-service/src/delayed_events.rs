@@ -24,6 +24,10 @@ const PRUNE_EVERY: Duration = Duration::from_hours(1);
 /// How soon the worker looks again at a due event it left to a restart still being handled,
 /// if that restart has not woken it before.
 const RESTART_RECHECK: Duration = Duration::from_millis(250);
+/// How soon the worker tries again after a failure that may pass.
+const RETRY_AFTER: Duration = Duration::from_secs(1);
+/// How late a delayed event may be sent: the specification allows 30 seconds.
+const MAY_BE_LATE_MS: i64 = 30 * 1000;
 
 /// Which API a request came through: the merged spec's stable endpoints (v1.20) answer some
 /// cases differently from the proposal's unstable ones, which keep their old behaviour.
@@ -347,15 +351,26 @@ impl Services {
         let _turn = self.delayed_turn(&ev.user_id, &delay_id).await;
         // It may have been sent, cancelled or restarted since the worker read it.
         let now = now_ts();
-        let Some(ev) = (self.store.get_delayed_event(&delay_id).await?)
-            .filter(|ev| ev.running_since.saturating_add(ev.delay_ms) <= now)
+        let due_at = |ev: &DelayedEvent| ev.running_since.saturating_add(ev.delay_ms);
+        let Some(ev) =
+            (self.store.get_delayed_event(&delay_id).await?).filter(|ev| due_at(ev) <= now)
         else {
             return Ok(());
         };
+        let last_try = due_at(&ev).saturating_add(MAY_BE_LATE_MS) <= now;
         match self.fire_delayed(ev, true).await {
             Ok(()) | Err(Error::Store(asaroton_store::Error::NotPending)) => {}
             // A database that is busy or away says nothing about the event: it stays due.
             Err(Error::Store(e)) if e.is_transient() => return Err(e.into()),
+            // Nor does a server that has a say in it and could not be reached, such as the
+            // room's policy server. The specification sets a limit to this one: an event that
+            // cannot be sent in time is cancelled.
+            Err(
+                e @ Error::Matrix {
+                    status: http::StatusCode::BAD_GATEWAY,
+                    ..
+                },
+            ) if !last_try => return Err(e),
             Err(e) => {
                 tracing::debug!(delay_id, error = %e, "delayed event not sent: cancelled");
                 self.store
@@ -448,12 +463,17 @@ fn ends_something(ev: &DelayedEvent) -> bool {
 pub fn start_worker(services: Arc<Services>) {
     tokio::spawn(async move {
         let mut last_prune: Option<tokio::time::Instant> = None;
+        // The events that could not be sent just now, and when each is tried again.
+        let mut failed: HashMap<String, tokio::time::Instant> = HashMap::new();
         loop {
             let mut left_for_later = false;
+            failed.retain(|_, again| *again > tokio::time::Instant::now());
             match services.store.due_delayed_events(now_ts()).await {
                 Ok(due) => {
                     for ev in due {
-                        if services.delayed.restart_in_flight(&ev.delay_id) {
+                        if services.delayed.restart_in_flight(&ev.delay_id)
+                            || failed.contains_key(&ev.delay_id)
+                        {
                             left_for_later = true;
                             continue;
                         }
@@ -465,6 +485,7 @@ pub fn start_worker(services: Arc<Services>) {
                         let delay_id = ev.delay_id.clone();
                         if let Err(e) = services.send_due(ev).await {
                             tracing::warn!(delay_id, error = %e, "sending a due delayed event failed");
+                            failed.insert(delay_id, tokio::time::Instant::now() + RETRY_AFTER);
                             left_for_later = true;
                         }
                     }
