@@ -126,7 +126,7 @@ pub(crate) fn decode_report(id: i64, text: &str) -> Result<Value> {
 }
 
 macro_rules! impl_admin_media {
-    ($store:ident, $db:ident, $read:ident, $write:ident, $origin:literal, $media_id:literal, $cast:literal, $own:literal) => {
+    ($store:ident, $db:ident, $read:ident, $write:ident, $origin:literal, $media_id:literal, $cast:literal, $own:literal, $unflushed:expr) => {
         #[cfg_attr(feature = "mysql", asaroton_store_macros::retry_deadlocks)]
         #[async_trait::async_trait]
         impl crate::AdminMediaStore for $store {
@@ -458,6 +458,7 @@ macro_rules! impl_admin_media {
             async fn mark_media_accessed(&self, origin: &str, id: &str, ts: i64) -> crate::Result<()> {
                 let mut q = sqlx::QueryBuilder::<sqlx::$db>::new("UPDATE media SET last_access_ts=");
                 q.push_bind(ts)
+                    .push($unflushed)
                     .push(" WHERE server_name=")
                     .push_bind(origin)
                     .push(" AND media_id=")

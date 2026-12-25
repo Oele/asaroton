@@ -70,7 +70,8 @@ crate::admin_media::impl_admin_media!(
     "CONVERT(server_name USING utf8mb4)",
     "CONVERT(media_id USING utf8mb4)",
     "SIGNED",
-    "BINARY user_id="
+    "BINARY user_id=",
+    ""
 );
 mod memberships;
 mod migrations;

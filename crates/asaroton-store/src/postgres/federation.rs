@@ -214,13 +214,15 @@ impl FederationStore for PostgresStore {
         destination: &ServerName,
         state: &DestinationState,
     ) -> Result<()> {
-        sqlx::query(
+        // Without the last of these, a server that is away is tried again somewhat early.
+        sqlx::query(concat!(
             "INSERT INTO federation_destinations (destination, failure_ts, retry_last_ts, retry_interval_ms, last_successful_ts, last_failure)
-             VALUES ($1, $2, $3, $4, $5, $6)
-             ON CONFLICT (destination) DO UPDATE SET failure_ts = EXCLUDED.failure_ts, retry_last_ts = EXCLUDED.retry_last_ts,
+             SELECT $1, $2, $3, $4, $5, $6 FROM ",
+            unflushed!(),
+            " ON CONFLICT (destination) DO UPDATE SET failure_ts = EXCLUDED.failure_ts, retry_last_ts = EXCLUDED.retry_last_ts,
                 retry_interval_ms = EXCLUDED.retry_interval_ms, last_successful_ts = EXCLUDED.last_successful_ts,
                 last_failure = EXCLUDED.last_failure",
-        )
+        ))
         .bind(destination.as_str())
         .bind(state.failure_ts)
         .bind(state.retry_last_ts)
@@ -251,10 +253,13 @@ impl FederationStore for PostgresStore {
         txn_id: &str,
         response: &serde_json::Value,
     ) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO federation_received_transactions (origin, transaction_id, response, received_ts) VALUES ($1, $2, $3, $4)
-             ON CONFLICT (origin, transaction_id) DO UPDATE SET response = EXCLUDED.response",
-        )
+        // What the transaction brought is stored by now, and does no harm when it comes again.
+        sqlx::query(concat!(
+            "INSERT INTO federation_received_transactions (origin, transaction_id, response, received_ts)
+             SELECT $1, $2, $3, $4 FROM ",
+            unflushed!(),
+            " ON CONFLICT (origin, transaction_id) DO UPDATE SET response = EXCLUDED.response",
+        ))
         .bind(origin.as_str())
         .bind(txn_id)
         .bind(response)
@@ -291,12 +296,13 @@ impl FederationStore for PostgresStore {
     }
 
     async fn set_discovery(&self, e: &DiscoveryEntry) -> Result<()> {
-        sqlx::query(
+        sqlx::query(concat!(
             "INSERT INTO federation_server_discovery (server_name, host, port, host_header, tls_name, expires_ts)
-             VALUES ($1, $2, $3, $4, $5, $6)
-             ON CONFLICT (server_name) DO UPDATE SET host = EXCLUDED.host, port = EXCLUDED.port,
+             SELECT $1, $2, $3, $4, $5, $6 FROM ",
+            unflushed!(),
+            " ON CONFLICT (server_name) DO UPDATE SET host = EXCLUDED.host, port = EXCLUDED.port,
                 host_header = EXCLUDED.host_header, tls_name = EXCLUDED.tls_name, expires_ts = EXCLUDED.expires_ts",
-        )
+        ))
         .bind(e.server_name.as_str())
         .bind(&e.host)
         .bind(i32::from(e.port))

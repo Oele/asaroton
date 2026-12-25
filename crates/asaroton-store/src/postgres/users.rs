@@ -1040,11 +1040,13 @@ impl UserStore for PostgresStore {
         ip: Option<&str>,
         user_agent: Option<&str>,
     ) -> Result<()> {
-        sqlx::query(
+        sqlx::query(concat!(
             "UPDATE devices SET last_seen_ts = $3, last_seen_ip = COALESCE($4, last_seen_ip),
                     last_seen_user_agent = COALESCE($5, last_seen_user_agent)
-             WHERE user_id = $1 AND device_id = $2",
-        )
+             FROM ",
+            unflushed!(),
+            " WHERE user_id = $1 AND device_id = $2",
+        ))
         .bind(user_id.as_str())
         .bind(device_id.as_str())
         .bind(now_ts())

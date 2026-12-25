@@ -5926,3 +5926,125 @@ async fn a_restart_still_being_committed_keeps_the_leave_from_the_worker(pool: P
         assert_eq!(store.get_event(&id).await.unwrap().is_some(), sent);
     }
 }
+
+/// What may be lost in a crash of the database server is committed without waiting for the disk,
+/// and nothing else is, also not on the same connection.
+#[sqlx::test(migrations = "./migrations")]
+async fn only_what_may_be_lost_does_not_wait_for_the_disk(pool: PgPool) {
+    use asaroton_store::{AdminMediaStore, DestinationState, DiscoveryEntry, FederationStore};
+
+    // Runs as the transaction is committed, and notes how.
+    sqlx::raw_sql(
+        "CREATE TABLE commits (of TEXT NOT NULL, waits TEXT NOT NULL);
+         CREATE FUNCTION note_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+             INSERT INTO commits VALUES (TG_TABLE_NAME, current_setting('synchronous_commit'));
+             RETURN NULL;
+         END $$;
+         DO $$ DECLARE t TEXT; BEGIN
+             FOREACH t IN ARRAY ARRAY['devices', 'media', 'federation_destinations',
+                 'federation_received_transactions', 'federation_server_discovery'] LOOP
+                 EXECUTE format('CREATE CONSTRAINT TRIGGER note AFTER INSERT OR UPDATE ON %I
+                     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION note_commit()', t);
+             END LOOP;
+         END $$",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let one = sqlx::pool::PoolOptions::new()
+        .max_connections(1)
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let store = PostgresStore::from_pool(one);
+    let commits = async |of: &str| {
+        let waits: Vec<String> = sqlx::query_scalar(
+            "WITH seen AS (DELETE FROM commits RETURNING *) SELECT waits FROM seen WHERE of = $1",
+        )
+        .bind(of)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        waits
+    };
+
+    let (alice, device) = (user_id!("@alice:example.org"), device_id!("DEV"));
+    store
+        .create_user(NewUser {
+            user_id: alice.to_owned(),
+            password_hash: None,
+            display_name: None,
+            is_admin: false,
+            is_guest: false,
+            appservice_id: None,
+        })
+        .await
+        .unwrap();
+    store.create_device(alice, device, None).await.unwrap();
+    assert_eq!(commits("devices").await, ["on"]);
+    store
+        .touch_device(alice, device, Some("127.0.0.1"), None)
+        .await
+        .unwrap();
+    assert_eq!(commits("devices").await, ["off"]);
+    store
+        .update_device(alice, device, Some("Laptop"))
+        .await
+        .unwrap();
+    assert_eq!(commits("devices").await, ["on"]);
+
+    let other = server_name!("other.example");
+    for n in 1..=2 {
+        let answer = json!({ "n": n });
+        store
+            .store_received_transaction(other, "txn", &answer)
+            .await
+            .unwrap();
+        assert_eq!(
+            commits("federation_received_transactions").await,
+            ["off"],
+            "{n}"
+        );
+        let stored = store.received_transaction(other, "txn").await.unwrap();
+        assert_eq!(stored, Some(answer));
+
+        let state = DestinationState {
+            failure_ts: Some(n),
+            last_failure: (n == 2).then(|| "away".to_owned()),
+            ..DestinationState::default()
+        };
+        store.set_destination_state(other, &state).await.unwrap();
+        assert_eq!(commits("federation_destinations").await, ["off"], "{n}");
+        let stored = store.destination_state(other).await.unwrap();
+        assert_eq!(
+            (stored.failure_ts, stored.last_failure),
+            (Some(n), state.last_failure)
+        );
+
+        let entry = DiscoveryEntry {
+            server_name: other.to_owned(),
+            host: "host.example".into(),
+            port: 8448,
+            host_header: "other.example".into(),
+            tls_name: "other.example".into(),
+            expires_ts: n,
+        };
+        store.set_discovery(&entry).await.unwrap();
+        assert_eq!(commits("federation_server_discovery").await, ["off"], "{n}");
+        let stored = store.get_discovery(other).await.unwrap().unwrap();
+        assert_eq!((stored.port, stored.expires_ts), (8448, n));
+    }
+
+    sqlx::query(
+        "INSERT INTO media (server_name, media_id, created_ts) VALUES ('example.org', 'm', 1)",
+    )
+    .execute(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(commits("media").await, ["on"]);
+    store
+        .mark_media_accessed("example.org", "m", 5)
+        .await
+        .unwrap();
+    assert_eq!(commits("media").await, ["off"]);
+}
