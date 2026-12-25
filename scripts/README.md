@@ -102,6 +102,7 @@ rebind its TCP port. Programs outside the lab can still claim the TCP port indep
 | `scripts/invitedreadtest.py` | Someone who is only invited reads a room's state and members (`/state`, `/members`) only where its history is visible to the invited (`invited` or `world_readable`); joined members always |
 | `scripts/invitestatetest.py` | The stripped state another server sends with an invite reaches the invitee only in the spec's form: no entries without a sender or with a non-object content, none over 16 KiB, one per type and state key, at most 50 |
 | `scripts/joinhistorytest.py` | After joining a room over federation whose newest event was a state event, the joiner still pages back through the history before the join (two Asaroton servers) |
+| `scripts/joinanswertest.py` | What a resident server gives back for a join is the join that was sent, with the signatures it added, or the join fails; other rooms keep their state |
 | `scripts/joininboxtest.py` | Messages arriving during a remote join, failed join recovery and transaction retries |
 | `scripts/slowjointest.py` | Joining a room with many servers that are gone: their keys are asked for once and at the same time; joins during a join wait for it; a join, a knock and a summary do not hang on one server that is silent |
 | `scripts/claimkeystest.py` | One-time keys are claimed from all servers at once: those that are gone take no longer than the client's `timeout` and are among the failures, and a server gives keys of its own users only |
