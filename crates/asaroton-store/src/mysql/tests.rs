@@ -381,6 +381,11 @@ async fn a_lock_timeout_and_a_full_table_are_passing_failures() {
         (lock, 1205, true),
         (nowait.as_str(), 3572, true),
         (fill.as_str(), 1114, true),
+        (
+            "SELECT /*+ MAX_EXECUTION_TIME(10) */ name FROM server_settings WHERE SLEEP(5)",
+            3024,
+            true,
+        ),
         ("SET SESSION transaction_read_only=1", 0, true),
         ("DELETE FROM server_settings", 1792, true),
         ("SET SESSION transaction_read_only=0", 0, true),

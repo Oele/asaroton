@@ -145,19 +145,23 @@ fn transient_mysql_number(number: u16) -> bool {
         // Somebody else holds a lock.
         | 1205 | 1689 | 3572
         // The server takes no writes at the moment, or ended the statement or the session.
-        | 1290 | 1317 | 1836 | 1874 | 3169
+        | 1290 | 1317 | 1836 | 1874 | 3024 | 3169
     )
 }
 
 /// Whether an SQLSTATE is a passing condition worth a retry: class 08 connection exception, 53
 /// insufficient resources, 58 system error; 25006 read-only (the database is a standby at the
-/// moment), 40001 serialization failure, 40P01 deadlock, 55P03 lock not available, 57P01-57P05
-/// shutdown, cannot connect now, idle timeout.
+/// moment), 25P03 and 25P04 a transaction that idled or took too long, 40001 serialization
+/// failure, 40P01 deadlock, 55P03 lock not available, 57014 statement cancelled or timed out,
+/// 57P01-57P05 shutdown, cannot connect now, idle timeout.
 fn transient_sqlstate(code: &str) -> bool {
     code.starts_with("08")
         || code.starts_with("53")
         || code.starts_with("58")
-        || matches!(code, "25006" | "40001" | "40P01" | "55P03")
+        || matches!(
+            code,
+            "25006" | "25P03" | "25P04" | "40001" | "40P01" | "55P03" | "57014"
+        )
         || code.starts_with("57P")
 }
 
@@ -181,7 +185,8 @@ mod tests {
     #[test]
     fn transient_postgres_conditions_and_pool_failures_are_transient() {
         for code in [
-            "08006", "25006", "40001", "40P01", "53300", "55P03", "57P01", "58030",
+            "08006", "25006", "25P03", "25P04", "40001", "40P01", "53300", "55P03", "57014",
+            "57P01", "58030",
         ] {
             assert!(transient_sqlstate(code), "{code}");
         }
