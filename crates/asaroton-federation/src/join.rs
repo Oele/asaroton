@@ -1217,6 +1217,12 @@ impl Federation {
             );
             match self.client.send(server, sk).await {
                 Ok(resp) => {
+                    // As for an invitation: not while a join of the room is being stored.
+                    let _guard = services.lock_room(room_id).await;
+                    if let Err(e) = self.check_room_version(room_id, &version).await {
+                        failed = most_telling(failed, Some(e));
+                        continue;
+                    }
                     services
                         .register_room_version(RoomInfo {
                             room_id: room_id.to_owned(),
@@ -1844,6 +1850,10 @@ impl Federation {
         if decision == asaroton_service::invite_filter::InviteDecision::Ignore {
             return Ok(signed);
         }
+        // A join of the room that is being stored holds this, and what version the room has is
+        // certain when it is done. So it is looked at again.
+        let _guard = services.lock_room(room_id).await;
+        self.check_room_version(room_id, room_version).await?;
         services
             .register_room_version(RoomInfo {
                 room_id: room_id.to_owned(),
@@ -1858,7 +1868,6 @@ impl Federation {
             remove: vec![],
             left: vec![],
         });
-        let _guard = services.lock_room(room_id).await;
         // Only let the invite drive current state if we are not already participating.
         let participating = self.we_are_in_room_pub(room_id).await?;
         tracing::info!(%room_id, invitee = %invitee, participating, "federation invite received");

@@ -16,7 +16,10 @@ use asaroton_service::{
     config::{LegacyMedia, RateLimits, SearchSettings},
     rooms::{LocalEvent, create::CreateRoomRequest, membership::OtherMembership},
 };
-use asaroton_store::{OutboxKind, PostgresStore, RemoteVerifyKey, RoomInfo, now_ts};
+use asaroton_store::{
+    CurrentStateDelta, EventState, OutboxKind, PersistEvent, PostgresStore, RemoteVerifyKey,
+    RoomInfo, now_ts,
+};
 use ruma::{
     CanonicalJsonObject, OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomId,
     RoomVersionId, ServerName, UInt, UserId,
@@ -407,4 +410,100 @@ async fn a_room_keeps_its_version_only_once_it_is_certain(pool: sqlx::PgPool) {
     assert_eq!(version(&ours).await, Some(RoomVersionId::V10));
     let certain = services.certain_room_version(&ours).await.unwrap();
     assert_eq!(certain, Some(RoomVersionId::V10));
+}
+
+/// A join has the room locked until it is stored, and only then the version it came with is
+/// certain. An invitation that comes in the meantime waits for that.
+#[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+async fn an_invitation_does_not_settle_the_version_during_a_join(pool: sqlx::PgPool) {
+    let services = Services::new(config(), Arc::new(PostgresStore::from_pool(pool)))
+        .await
+        .unwrap();
+    let fed = Federation::new(Arc::clone(&services), FederationConfig::default()).unwrap();
+    let remote = Remote::new(&services, "remote.test").await;
+    let bob = register(&services, "bob").await;
+    let (eve, room_id) = (
+        user_id!("@eve:remote.test"),
+        ruma::room_id!("!busy:remote.test"),
+    );
+    let (real, wrong) = (RoomVersionId::V11, RoomVersionId::V10);
+    let build = |event_type, state_key: &str, content: Value, version: &RoomVersionId| {
+        PduBuilder::new(eve.to_owned(), event_type)
+            .room_id(room_id.to_owned())
+            .state_key(state_key)
+            .content(&content)
+            .unwrap()
+            .build(
+                &room_version::rules(version).unwrap(),
+                &remote.key,
+                &remote.name,
+            )
+            .unwrap()
+    };
+    let version = async || {
+        let room = services.store.get_room(room_id).await.unwrap();
+        room.map(|room| room.room_version)
+    };
+
+    // What a join does first.
+    let joining = services.lock_room(room_id).await;
+    services
+        .register_room_version(RoomInfo {
+            room_id: room_id.to_owned(),
+            room_version: real.clone(),
+            creator: None,
+            is_public: false,
+            created_ts: now_ts(),
+        })
+        .await
+        .unwrap();
+    let invite = build(
+        TimelineEventType::RoomMember,
+        bob.as_str(),
+        json!({ "membership": "invite" }),
+        &wrong,
+    );
+    let mut invited = std::pin::pin!(fed.receive_invite(
+        &remote.name,
+        room_id,
+        &wrong,
+        invite.to_federation_json(),
+        None
+    ));
+    let early = tokio::time::timeout(std::time::Duration::from_secs(1), &mut invited).await;
+    assert!(early.is_err(), "{early:?}");
+    assert_eq!(version().await, Some(real.clone()));
+    // And last.
+    let create = build(
+        TimelineEventType::RoomCreate,
+        "",
+        json!({ "room_version": real }),
+        &real,
+    );
+    let key = create.state_tuple().map(|(t, k)| (t, k.to_owned()));
+    let current = CurrentStateDelta {
+        upsert: vec![(key.unwrap(), create.event_id().to_owned())],
+        remove: Vec::new(),
+        left: Vec::new(),
+    };
+    services
+        .store
+        .persist_event(PersistEvent {
+            pdu: create,
+            state: EventState::Outlier,
+            soft_failed: false,
+            backfilled: false,
+            stream_ordering: None,
+            current_state_delta: Some(current),
+            forward_extremities: None,
+        })
+        .await
+        .unwrap();
+    drop(joining);
+
+    let refused = asaroton_service::Error::from(invited.await.unwrap_err());
+    assert_eq!(refused.to_error_json()["errcode"], "M_INVALID_PARAM");
+    assert_eq!(version().await, Some(real));
+    let membership = services.store.get_membership(room_id, &bob).await.unwrap();
+    assert!(membership.is_none());
 }
