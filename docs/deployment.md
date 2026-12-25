@@ -109,6 +109,11 @@ host. The receiver uses its standard library to flush the verified dump to disk 
 publishing it, then flushes the backup directory before starting the candidate.
 The receiver logs the final path and retains earlier dumps.
 
+A dump is a complete copy of the database, with everything that is deleted from it later. Set
+`BACKUP_KEEP_DAYS=30` in `/etc/default/asaroton-deploy` to have dumps of more than thirty days old
+removed at the end of each healthy deploy. The newest dump always stays, and so do files with
+other names. Without the setting they all stay.
+
 The receiver starts the candidate only after the dump succeeds. If the dump fails,
 it removes the partial file and resumes the previously running service. Clients can
 reconnect once the service has restarted. The archive includes committed writes up

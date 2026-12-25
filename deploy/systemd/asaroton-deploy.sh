@@ -30,6 +30,9 @@ HEALTH_TIMEOUT=60
 INCOMING=/var/lib/asaroton-deploy
 LOG=/var/log/asaroton-deploy.log
 MAX_BYTES=1073741824
+# After how many days a pre-upgrade dump goes, at the end of a healthy deploy. The newest one
+# always stays. Empty: they all stay.
+BACKUP_KEEP_DAYS=
 RESTART_CMD='systemctl restart "$UNIT"'
 STOP_CMD='systemctl stop "$UNIT"'
 RESET_CMD='systemctl reset-failed "$UNIT"'
@@ -233,6 +236,36 @@ prepare_upgrade() {
   say "Saved pre-upgrade database dump at $published (schema $schema_version)"
 }
 
+# A dump is a complete copy of the database, with what has been deleted from it since. Only runs
+# with the lock held, so a partial dump that is still here is left over from a run that was killed.
+# The deploy has succeeded by now: a failure here is told, and changes nothing about that.
+prune_dumps() {
+  local minutes name count=0
+  [ -n "$BACKUP_KEEP_DAYS" ] || return 0
+  if ! [[ "$BACKUP_KEEP_DAYS" =~ ^[1-9][0-9]{0,4}$ ]]; then
+    say "BACKUP_KEEP_DAYS has to be a number of days from 1 to 99999; no dumps removed"
+    return 0
+  fi
+  [ -e "$BACKUP_DIR" ] || return 0
+  if [ -L "$BACKUP_DIR" ] || [ "$(stat -c '%u:%a' -- "$BACKUP_DIR")" != "$EUID:700" ]; then
+    say "the backup directory is not a private one of the deploy user; no dumps removed: $BACKUP_DIR"
+    return 0
+  fi
+  minutes=$((BACKUP_KEEP_DAYS * 1440))
+  while IFS= read -r name; do
+    if rm -f -- "$BACKUP_DIR/$name"; then count=$((count + 1)); else say "could not remove $BACKUP_DIR/$name"; fi
+  done < <(
+    # Of the complete ones all but the newest, then those of them that are old enough.
+    find "$BACKUP_DIR" -maxdepth 1 -type f -name 'schema-*-????????T??????Z-????????.dump' -printf '%T@ %f\n' |
+      sort -rn | tail -n +2 | cut -d' ' -f2 |
+      while IFS= read -r name; do
+        find "$BACKUP_DIR/$name" -maxdepth 0 -mmin "+$minutes" -printf '%f\n'
+      done
+    find "$BACKUP_DIR" -maxdepth 1 -type f -name '.schema-*-????????T??????Z-????????' -mmin "+$minutes" -printf '%f\n'
+  )
+  [ "$count" = 0 ] || say "Removed $count pre-upgrade database dump(s) of more than $BACKUP_KEEP_DAYS days old from $BACKUP_DIR"
+}
+
 swap_in() {   # swap_in FILE: install FILE as the binary and restart
   install -m 0755 "$1" "$BIN.new" && mv -f "$BIN.new" "$BIN" || return 1
   resume_binary=''
@@ -327,6 +360,7 @@ deploy() {
       finish_backup "$got" "$saved"
     fi
     say "$(short "$got") is already installed and healthy on $(hostname)"
+    prune_dumps
     status
     return 0
   fi
@@ -361,6 +395,7 @@ deploy() {
     finish_backup "$got" "$saved"
     read_schema
     say "deployed $(short "$got") on $(hostname): healthy after $(( $(date +%s) - started ))s (previous $(short "$(sha_of "$BIN.previous")"), schema $schema_version)"
+    prune_dumps
     return 0
   fi
   read_schema
