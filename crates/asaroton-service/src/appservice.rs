@@ -3,10 +3,14 @@
 
 use std::sync::Arc;
 
-use ruma::{OwnedUserId, RoomId, UserId};
+use asaroton_store::{Membership, StoredEvent};
+use ruma::{
+    OwnedUserId, RoomId, UserId,
+    events::{StateEventType, TimelineEventType},
+};
 use serde::Deserialize;
 
-use crate::{Error, Result, Services};
+use crate::{Error, Result, Services, rooms::timeline::membership_of};
 
 /// A registration file (`id`, tokens, `url`, `sender_localpart`, `namespaces`).
 #[derive(Debug, Clone, Deserialize)]
@@ -211,35 +215,100 @@ pub fn reserved_alias() -> Error {
     )
 }
 
+/// What makes an appservice interested in a room.
+#[derive(Debug)]
+pub struct RoomInterest {
+    /// Its ID or one of its aliases, and so in everything that happens there.
+    in_all: bool,
+    /// The memberships of the users that the appservice controls, ended ones too.
+    members: Vec<Membership>,
+}
+
+impl RoomInterest {
+    /// Whether the appservice is interested in what happens in the room now.
+    pub fn now(&self) -> bool {
+        self.in_all || self.members.iter().any(|m| is_in(m.membership.as_str()))
+    }
+}
+
+/// Whether a user with this membership makes its appservice interested in the room.
+fn is_in(membership: &str) -> bool {
+    matches!(membership, "join" | "invite")
+}
+
 impl Services {
-    /// Whether an appservice cares about a room: a room namespace match, an alias match, or a
-    /// member (joined or invited) it controls.
-    pub async fn appservice_interested_in_room(
+    /// What makes an appservice interested in a room: a room namespace match, an alias match, or
+    /// the members (joined or invited) it controls.
+    pub async fn appservice_interest(
         &self,
         appservice: &Appservice,
         room_id: &RoomId,
+    ) -> Result<RoomInterest> {
+        let mut in_all = appservice.matches_room(room_id);
+        if !in_all && !appservice.aliases.is_empty() {
+            let aliases = self.store.aliases_for_room(room_id).await?;
+            in_all = aliases
+                .iter()
+                .any(|a| appservice.matches_alias(a.alias.as_str()));
+        }
+        let mut members = Vec::new();
+        if !in_all {
+            members = self.store.members(room_id, None).await?;
+            members.retain(|m| appservice.controls_user(&m.user_id));
+        }
+        Ok(RoomInterest { in_all, members })
+    }
+
+    /// Whether an appservice is interested in an event of a room. Its users count as they were
+    /// in the room when the event was sent: the event can have waited, and the last of them can
+    /// be gone by now. An event about one of them it always gets, so also the one that ends its
+    /// interest.
+    pub async fn appservice_interested_in_event(
+        &self,
+        appservice: &Appservice,
+        interest: &RoomInterest,
+        event: &StoredEvent,
     ) -> Result<bool> {
-        if appservice.matches_room(room_id) {
+        if interest.in_all {
             return Ok(true);
         }
-        for m in self.store.members(room_id, None).await? {
-            use ruma::events::room::member::MembershipState;
-            if matches!(
-                m.membership,
-                MembershipState::Join | MembershipState::Invite
-            ) && appservice.controls_user(&m.user_id)
-            {
-                return Ok(true);
-            }
+        if event.pdu.event_type() == &TimelineEventType::RoomMember
+            && event
+                .pdu
+                .state_key()
+                .and_then(|user| <&UserId>::try_from(user).ok())
+                .is_some_and(|user| appservice.controls_user(user))
+        {
+            return Ok(true);
         }
-        if !appservice.aliases.is_empty() {
-            for a in self.store.aliases_for_room(room_id).await? {
-                if appservice.matches_alias(a.alias.as_str()) {
-                    return Ok(true);
-                }
-            }
+        let (same, changed): (Vec<_>, Vec<_>) = interest
+            .members
+            .iter()
+            .partition(|m| m.stream_ordering <= event.stream_ordering);
+        if same.iter().any(|m| is_in(m.membership.as_str())) {
+            return Ok(true);
         }
-        Ok(false)
+        if changed.is_empty() {
+            return Ok(false);
+        }
+        // What the others were at the time, the room's state at the event tells.
+        let group = if event.pdu.is_state() {
+            let before = self.store.state_group_before(event.event_id()).await?;
+            before.or(event.state_group)
+        } else {
+            event.state_group
+        };
+        let Some(group) = group else {
+            return Ok(false);
+        };
+        let keys: Vec<_> = changed
+            .iter()
+            .map(|m| (StateEventType::RoomMember, m.user_id.to_string()))
+            .collect();
+        let state = self.store.state_at_group_filtered(group, &keys).await?;
+        let ids: Vec<_> = state.into_iter().map(|entry| entry.event_id).collect();
+        let members = self.store.get_events(&ids).await?;
+        Ok(members.iter().any(|m| is_in(&membership_of(m))))
     }
 
     /// Make sure a user an appservice acts as exists (created on first use, no password), and

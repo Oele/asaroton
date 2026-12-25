@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use ruma::{EventId, OwnedEventId, OwnedRoomId};
+use ruma::{EventId, OwnedEventId, OwnedRoomId, ServerName};
 use sqlx::{AssertSqlSafe, types::Json};
 
 use super::{MySqlStore, events::EVENT_COLUMNS};
@@ -114,6 +114,30 @@ impl MySqlStore {
             "WHERE e.stream_ordering > ? AND {VISIBLE} ORDER BY e.stream_ordering LIMIT ?"
         )))
         .bind(after.max(0))
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await?;
+        decoded(rows)
+    }
+
+    pub async fn events_for_appservices(
+        &self,
+        after: StreamOrdering,
+        upto: Option<StreamOrdering>,
+        limit: usize,
+        server: &ServerName,
+    ) -> Result<Vec<StoredEvent>> {
+        let rows = sqlx::query_as::<_, EventRow>(event_query(
+            "WHERE e.stream_ordering > ? AND e.stream_ordering <= ?
+             AND NOT e.rejected AND NOT e.soft_failed
+             AND (NOT e.outlier OR (e.event_type = _binary'm.room.member'
+                 AND SUBSTRING(e.state_key,LOCATE(0x3a,e.state_key)+1) = ?
+                 AND EXISTS (SELECT 1 FROM room_memberships m WHERE m.event_pk = e.id)))
+             ORDER BY e.stream_ordering LIMIT ?",
+        ))
+        .bind(after.max(0))
+        .bind(upto.unwrap_or(i64::MAX))
+        .bind(server.as_str().as_bytes())
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(&self.pool)
         .await?;

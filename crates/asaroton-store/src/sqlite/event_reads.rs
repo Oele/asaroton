@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId};
+use ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId, ServerName};
 use sqlx::{AssertSqlSafe, types::Json};
 
 use super::SqliteStore;
@@ -197,6 +197,32 @@ impl SqliteStore {
                 ORDER BY e.stream_ordering LIMIT ?",
             ))
             .bind(after.max(0))
+            .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+            .fetch_all(&self.readers)
+            .await?,
+        )
+    }
+
+    pub async fn events_for_appservices(
+        &self,
+        after: StreamOrdering,
+        upto: Option<StreamOrdering>,
+        limit: usize,
+        server: &ServerName,
+    ) -> Result<Vec<StoredEvent>> {
+        decoded(
+            sqlx::query_as::<_, EventRow>(event_select(
+                "WHERE e.stream_ordering > ? AND e.stream_ordering <= ?
+                AND NOT e.rejected AND NOT e.soft_failed
+                AND (NOT e.outlier OR (e.event_type = 'm.room.member'
+                    AND substr(e.state_key, instr(e.state_key, ':') + 1) = ?
+                    AND e.event_id = (SELECT m.event_id FROM room_memberships AS m
+                                       WHERE m.room_id = e.room_id AND m.user_id = e.state_key)))
+                ORDER BY e.stream_ordering LIMIT ?",
+            ))
+            .bind(after.max(0))
+            .bind(upto.unwrap_or(i64::MAX))
+            .bind(server.as_str())
             .bind(i64::try_from(limit).unwrap_or(i64::MAX))
             .fetch_all(&self.readers)
             .await?,

@@ -4,7 +4,7 @@
 Four of them listen next to the server. "bridge" has exclusive user and alias namespaces and
 ones that it shares; "logger" follows its users and aliases without having any to itself;
 "veteran" knows only the paths from before the specification had a version in them; "broken"
-answers everything with an error. Checked:
+answers every question with an error. Checked:
 
 - A third-party lookup passes on the fields of the client's query and nothing that was meant for
   this server: not the access token, nor whom an application service acts as (tracker #474).
@@ -31,9 +31,12 @@ answers everything with an error. Checked:
   for users, aliases and lookups, and for the transactions (tracker #479).
 - A service that fails does not keep a user or an alias of another one from being found, and one
   that nobody knows is not found. In a namespace that it has to itself its failure is the answer.
-- While a service takes its time to answer for a user, the room goes on (tracker #497).
+- While a service takes its time to answer for a user, the room goes on.
+- The end of a room for a service is told: what came before the last of its users left, was kicked
+  or was banned, that event itself, and nothing after it. So is an invitation from another server,
+  and that state resolution put a user out of the room (all tracker #497).
 
-Needs what scripts/fedlab.py needs. Takes a few seconds.
+Needs what scripts/fedlab.py needs. Takes about half a minute.
 
 Usage: scripts/appservicetest.py [--keep]
 """
@@ -50,6 +53,8 @@ BRIDGE, LOGGER, VETERAN = "as-token-of-the-bridge", "as-token-of-the-logger", "a
 asked = []      # (service, path, query) of every request but the transactions
 answers = {}    # what a service does when it is asked for a user or an alias
 delivered = []  # (service, path, events) of every transaction that was accepted
+losing = set()  # the services that take a transaction and whose answer does not arrive
+lost = []       # (service, transaction ID, event IDs) of those
 
 
 class Services(BaseHTTPRequestHandler):
@@ -71,6 +76,9 @@ class Services(BaseHTTPRequestHandler):
         _, service, path = self.path.split("/", 2)
         if service == "veteran" and path.startswith("_matrix/"):
             return self.reply(500, {})
+        if service in losing:
+            lost.append((service, path.rpartition("/")[2], [e["event_id"] for e in body["events"]]))
+            return self.reply(503, {})
         delivered.append((service, path, body["events"]))
         self.reply(200, {})
 
@@ -129,6 +137,11 @@ def questions(kind):
     found = [(service, path.partition("/")[2]) for service, path, _ in asked if path.partition("/")[0] == kind]
     asked.clear()
     return found
+
+
+def told(service="bridge", room=None):
+    """The events that a service got, of one room or of all, in order."""
+    return [e for name, _, events in list(delivered) if name == service for e in events if room in (None, e["room_id"])]
 
 
 def user(name):
@@ -335,6 +348,8 @@ def questions_about_users(hs, mock, token):
     will_make("bridged_bob")
     got = invite_from_afar(user("bridged_bob"))
     check(got == (200, None, [user("bridged_bob")]), f"another server's invitation has the service asked too {got}")
+    invited = lambda: [e["sender"] for e in told() if e.get("state_key") == user("bridged_bob") and e["content"]["membership"] == "invite"]
+    check(wait_for(invited, 10) and invited() == [host], f"which is told of the invitation {invited()}")
     got = invite_from_afar(user("bridgebot"))
     check(got == (200, None, []), f"and reaches its own user {got}")
     got = invite_from_afar(user("bridged_nobody"))
@@ -518,6 +533,80 @@ def a_slow_answer(hs, token, admin):
     check(st == 404 and rooms() == before, f"no room is made for someone who does not exist ({st}, {rooms() - before} rooms)")
 
 
+def room_with(hs, token, name, version="11"):
+    """A public room with a new user of the bridge in it, once the bridge has heard of that."""
+    st, r = hs.req("POST", f"{API}/createRoom", {"preset": "public_chat", "room_version": version}, token)
+    assert st == 200, r
+    room = r["room_id"]
+    st, r = hs.req("POST", f"{API}/join/{quote(room)}?user_id={quote(user(name))}", {}, BRIDGE)
+    assert st == 200, r
+    assert wait_for(lambda: told(room=room), 10), "the bridge does not hear of its user's join"
+    return room
+
+
+def say(hs, token, room, text):
+    st, r = hs.req("PUT", f"{API}/rooms/{quote(room)}/send/m.room.message/{uuid.uuid4().hex}", {"msgtype": "m.text", "body": text}, token)
+    assert st == 200, r
+    return r["event_id"]
+
+
+def last_leaves(hs, mock, token):
+    print("-- the end of a room for a service")
+    ends = [("left", "leave", BRIDGE), ("was kicked", "kick", token), ("was banned", "ban", token)]
+    rooms = [room_with(hs, token, f"bridged_{path}") for _, path, _ in ends]
+    other = room_with(hs, token, "bridged_stays")
+    lost.clear()
+    losing.add("bridge")
+    say(hs, token, other, "this one is on its way")
+    assert wait_for(lambda: lost, 10), "the bridge gets nothing"
+    wanted = []
+    for room, (_, path, who) in zip(rooms, ends):
+        member = user(f"bridged_{path}")
+        texts = [say(hs, token, room, "one"), say(hs, token, room, "two")]
+        if path == "leave":
+            st, r = hs.req("POST", f"{API}/rooms/{quote(room)}/leave?user_id={quote(member)}", {}, who)
+        else:
+            st, r = hs.req("POST", f"{API}/rooms/{quote(room)}/{path}", {"user_id": member}, who)
+        assert st == 200, r
+        say(hs, token, room, "among ourselves")
+        wanted.append((texts, member))
+    last = say(hs, token, other, "last")
+    losing.clear()
+    assert wait_for(lambda: last in [e["event_id"] for e in told()], 30), "the bridge gets nothing any more"
+    for room, (texts, member), (what, path, _) in zip(rooms, wanted, ends):
+        got = [e.get("content", {}).get("body") or e["content"].get("membership") for e in told(room=room)]
+        end = "ban" if path == "ban" else "leave"
+        check(got == ["join", "one", "two", end], f"its only user {what}: it gets what was said before, that event, and nothing after it {got}")
+
+    # Someone closes the room on another server before this one has the join. State resolution then
+    # has it that the user is not in the room, and there is no event of the room that says so.
+    st, r = hs.req("POST", f"{API}/createRoom", {"preset": "public_chat", "room_version": "11"}, token)
+    assert st == 200, r
+    room = r["room_id"]
+    here = f"{API}/rooms/{quote(room)}"
+    bob = mock.join(hs.fed, room, "bob")
+    levels = hs.req("GET", f"{here}/state/m.room.power_levels", None, token)[1]
+    levels["users"][bob] = 90
+    st, r = hs.req("PUT", f"{here}/state/m.room.power_levels", levels, token)
+    assert st == 200, r
+    before = say(hs, token, room, "before")
+    state = {(e["type"], e["state_key"]): e["event_id"] for e in hs.req("GET", f"{here}/state", None, token)[1]}
+    member = user("bridged_put_out")
+    st, r = hs.req("POST", f"{API}/join/{quote(room)}?user_id={quote(member)}", {}, BRIDGE)
+    assert st == 200, r
+    now = int(time.time() * 1000) + 1000
+    closed, event = signed_event(mock.name, mock.key, "ed25519:k1", {
+        "type": "m.room.join_rules", "state_key": "", "room_id": room, "sender": bob, "content": {"join_rule": "invite"},
+        "auth_events": [state[k] for k in (("m.room.create", ""), ("m.room.power_levels", ""), ("m.room.member", bob))],
+        "prev_events": [before], "depth": 50, "origin_server_ts": now})
+    st, r = mock.fed(hs.fed, "PUT", f"/_matrix/federation/v1/send/{uuid.uuid4().hex}",
+                     {"origin": mock.name, "origin_server_ts": now, "pdus": [event], "edus": []})
+    assert st == 200 and r["pdus"][closed] == {}, (st, r)
+    own = lambda: [e["content"]["membership"] for e in told(room=room) if e.get("state_key") == member]
+    wait_for(lambda: own()[-1:] == ["leave"], 10)
+    check(own() == ["join", "leave"], f"its user is put out of the room by state resolution: it hears of that too {own()}")
+
+
 def deactivation(hs, token):
     print("-- deactivating users")
 
@@ -562,6 +651,7 @@ def run(hs, peers):
     older_paths(hs, token)
     next_to_a_broken_one(hs, token)
     a_slow_answer(hs, token, r["access_token"])
+    last_leaves(hs, peers["mock"], token)
     deactivation(hs, token)
 
 

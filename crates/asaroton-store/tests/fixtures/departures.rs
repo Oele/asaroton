@@ -120,6 +120,49 @@ async fn take_out(db: &dyn Store, room: &RoomId, together: bool) {
     let positions = db.stream_positions().await.unwrap().events;
     assert_eq!(positions, since + if together { 3 } else { 2 });
 
+    // Application services are told of it too, and of nothing else outside the timeline.
+    let dave = user_id!("@dave:remote.test");
+    let theirs = state(room, dave, "m.room.member", dave.as_str(), &join, 6);
+    let invited = user_id!("@erin:example.org");
+    let invite = json!({ "membership": "invite" });
+    let ours = state(room, alice, "m.room.member", invited.as_str(), &invite, 6);
+    let replaced = user_id!("@fred:example.org");
+    let old = state(room, alice, "m.room.member", replaced.as_str(), &invite, 6);
+    let new = state(room, alice, "m.room.member", replaced.as_str(), &gone, 7);
+    for pdu in [&theirs, &ours, &old, &new] {
+        let event = PersistEvent {
+            state: EventState::Outlier,
+            ..write(pdu, group, sets(pdu))
+        };
+        db.persist_event(event).await.unwrap();
+    }
+    let here = server_name!("example.org");
+    let mut expected = vec![leave.event_id(), closing.event_id()];
+    if together {
+        expected.push(topic.event_id());
+    }
+    let last = since + if together { 3 } else { 2 };
+    let events = async |after, upto, limit| {
+        let events = db.events_for_appservices(after, upto, limit, here).await;
+        let of_the_room = |e: &asaroton_store::StoredEvent| e.pdu.room_id() == room;
+        let events: Vec<_> = events.unwrap().into_iter().filter(of_the_room).collect();
+        let ids = events.iter().map(|e| e.event_id().to_owned());
+        ids.collect::<Vec<_>>()
+    };
+    assert_eq!(events(since, Some(last), 100).await, expected);
+    assert_eq!(events(since, Some(since + 1), 100).await, expected[..1]);
+    assert_eq!(events(since, None, 1).await, expected[..1]);
+    assert_eq!(events(since + 1, Some(last), 100).await, expected[1..]);
+    expected.extend([ours.event_id(), new.event_id()]);
+    assert_eq!(events(since, None, 100).await, expected);
+    for user in [dave, invited, replaced] {
+        let delta = CurrentStateDelta {
+            remove: vec![member(user)],
+            ..CurrentStateDelta::default()
+        };
+        db.apply_current_state_delta(room, &delta).await.unwrap();
+    }
+
     // It is no part of the room's state, and who is not from here has nothing left.
     let current = db.current_state(room).await.unwrap();
     let mut keys: Vec<_> = current
