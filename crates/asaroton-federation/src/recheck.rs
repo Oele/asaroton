@@ -309,8 +309,7 @@ impl Federation {
             return Ok(false);
         }
         self.services.store.clear_rejected(&[id.to_owned()]).await?;
-        self.event_cache
-            .insert(id.to_owned(), ev.pdu.with_rejected(false));
+        self.cache_event(id.to_owned(), ev.pdu.with_rejected(false));
         tracing::info!(event_id = %id, "an auth event that had been rejected passes its checks now");
         Ok(true)
     }

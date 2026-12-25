@@ -33,6 +33,10 @@ use crate::{
     receive::{AUTH_MISS_TTL, Arrival, LeftOut, auth_event_ids},
 };
 
+/// What the events that are missing in a room may take in memory together. An ordinary event
+/// takes some 5 KB.
+const MAX_MISSING_MEMORY: usize = 256 * 1024 * 1024;
+
 /// How many events one request asks for: the most that this server gives in an answer.
 const PER_REQUEST: usize = 20;
 /// How many events are fetched for one transaction.
@@ -59,6 +63,7 @@ pub(crate) struct Allowance {
     events: usize,
     time: Duration,
     lookups: usize,
+    memory: usize,
     /// Whether the room that is being worked on has had its first request.
     asked: bool,
 }
@@ -69,6 +74,7 @@ impl Default for Allowance {
             events: MAX_EVENTS,
             time: MAX_TIME,
             lookups: MAX_LOOKUPS,
+            memory: MAX_MISSING_MEMORY,
             asked: false,
         }
     }
@@ -79,6 +85,7 @@ impl Allowance {
     /// request is made for it: without that its events would be refused.
     pub(crate) fn next_room(&mut self) {
         self.lookups = MAX_LOOKUPS;
+        self.memory = MAX_MISSING_MEMORY;
         self.asked = false;
     }
 
@@ -334,7 +341,15 @@ impl Federation {
                 )
                 .await
             {
-                Ok(p) => events.push(p),
+                Ok(p) => {
+                    let memory = asaroton_core::canonical::memory_of(p.raw());
+                    let Some(left) = allowance.memory.checked_sub(memory) else {
+                        tracing::warn!(%origin, %room_id, "not taking in the rest of the missing events: they are too large together");
+                        break;
+                    };
+                    allowance.memory = left;
+                    events.push(p);
+                }
                 Err(e) if e.is_local() => return Err(e),
                 Err(e) => left_out.note(&e),
             }
@@ -433,7 +448,7 @@ impl Federation {
             )));
         }
         match self.fetch_state_at(origin, room_id, event_id, rules).await {
-            Ok((state, _)) => Ok(state),
+            Ok(state) => Ok(state),
             Err(e) => {
                 // A server that does not answer is not waited for again.
                 if matches!(e, Error::Transport(..) | Error::Discovery(..)) {

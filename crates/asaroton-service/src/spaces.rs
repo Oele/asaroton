@@ -555,7 +555,13 @@ impl Services {
 /// Evaluate an ACL content object for a server name.
 pub fn acl_permits(acl: &Value, server: &ServerName) -> bool {
     let host = server.host();
-    let is_ip_literal = host.parse::<std::net::IpAddr>().is_ok()
+    // `127.1` and `2130706433` are addresses too: a domain name does not end in a number.
+    let last = host.trim_end_matches('.').rsplit('.').next().unwrap_or("");
+    let last = last.to_ascii_lowercase();
+    let ends_in_number = last.starts_with(|c: char| c.is_ascii_digit())
+        && (last.chars().all(|c| c.is_ascii_digit()) || last.starts_with("0x"));
+    let is_ip_literal = ends_in_number
+        || host.parse::<std::net::IpAddr>().is_ok()
         || host
             .trim_start_matches('[')
             .trim_end_matches(']')
@@ -691,6 +697,20 @@ mod acl_tests {
         assert!(!ok("sub.bad.example"));
         assert!(!ok("1.2.3.4"));
         assert!(!ok("1.2.3.4:8448"));
+        // Other spellings of an address.
+        for address in [
+            "127.1",
+            "2130706433:8448",
+            "1.2.3.4.",
+            "0x7f.0x1",
+            "0X7F000001",
+            "[::1]",
+        ] {
+            assert!(!ok(address), "{address}");
+        }
+        for name in ["1.example.org", "3com.example", "example.0xyz.org"] {
+            assert!(ok(name), "{name}");
+        }
         let strict = json!({ "allow": ["good.example"] });
         assert!(acl_permits(
             &strict,

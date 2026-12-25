@@ -22,8 +22,15 @@ use ruma::{
 
 use crate::{Error, Federation, Result};
 
+/// The largest key response that is taken from a server: they are a few KB.
+const MAX_KEY_DOCUMENT_BYTES: usize = 64 * 1024;
+/// What the keys of one response may take in the database.
+const MAX_STORED_KEY_BYTES: usize = 1024 * 1024;
+/// What all the keys of one server may take there, those it no longer has included.
+const MAX_STORED_SERVER_KEY_BYTES: usize = 4 * 1024 * 1024;
+
 /// How long a key that could not be found is not looked for again.
-const KEY_MISS_TTL: Duration = Duration::from_mins(10);
+pub(crate) const KEY_MISS_TTL: Duration = Duration::from_mins(10);
 
 /// How many servers are asked for their keys at the same time for a room that is being joined.
 const GATHER_PARALLEL: usize = 64;
@@ -495,6 +502,13 @@ impl Federation {
         fetched_from: &ServerName,
         keys: CanonicalJsonObject,
     ) -> Result<()> {
+        let key_json = asaroton_core::canonical::to_string(&keys);
+        if key_json.len() > MAX_KEY_DOCUMENT_BYTES {
+            return Err(Error::Protocol(format!(
+                "the key response of {server_name} is too large: {} bytes",
+                key_json.len()
+            )));
+        }
         let parsed: ServerSigningKeys =
             serde_json::from_value(asaroton_core::canonical::to_json_value(keys.clone()))?;
         if parsed.server_name != server_name {
@@ -535,7 +549,14 @@ impl Federation {
         } else {
             effective_valid_until
         };
-        let key_json = asaroton_core::canonical::to_string(&keys);
+        // Every key is stored with the document. A server has a few keys.
+        let count = parsed.verify_keys.len() + parsed.old_verify_keys.len();
+        if count.saturating_mul(key_json.len()) > MAX_STORED_KEY_BYTES {
+            return Err(Error::Protocol(format!(
+                "the key response of {server_name} is too large: {count} keys in {} bytes",
+                key_json.len()
+            )));
+        }
         let mut rows = Vec::new();
         for (id, k) in &parsed.verify_keys {
             rows.push(RemoteVerifyKey {
@@ -560,6 +581,18 @@ impl Federation {
                 fetched_from: fetched_from.to_owned(),
                 key_json: key_json.clone(),
             });
+        }
+        // Keys that a server no longer has are kept, for the events they signed: up to a limit.
+        let _turn = self.services.server_keys_turn(server_name).await;
+        let held = self.services.store.remote_verify_keys(server_name).await?;
+        let kept = held
+            .iter()
+            .filter(|k| !rows.iter().any(|r| r.key_id == k.key_id));
+        let kept: usize = kept.map(|k| k.key_json.len()).sum();
+        if kept + rows.len() * key_json.len() > MAX_STORED_SERVER_KEY_BYTES {
+            return Err(Error::Protocol(format!(
+                "{server_name} has more keys here than are kept for one server"
+            )));
         }
         self.services.store.store_remote_verify_keys(rows).await?;
         Ok(())

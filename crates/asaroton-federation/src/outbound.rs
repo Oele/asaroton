@@ -79,6 +79,21 @@ impl IpRange {
     }
 }
 
+/// The address that a host name in a URL is, if it is one. The HTTP client takes more spellings
+/// for an address than the usual one (`127.1`, `2130706433`, `0x7f.1`, a dot at the end), and
+/// connects to it without a look in the DNS.
+pub(crate) fn literal_address(host: &str) -> Option<IpAddr> {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse() {
+        return Some(ip);
+    }
+    match url::Host::parse(host).ok()? {
+        url::Host::Ipv4(ip) => Some(IpAddr::V4(ip)),
+        url::Host::Ipv6(ip) => Some(IpAddr::V6(ip)),
+        url::Host::Domain(_) => None,
+    }
+}
+
 /// An IPv4 address written as IPv6 (`::ffff:10.0.0.1`) is that IPv4 address.
 fn plain(ip: IpAddr) -> IpAddr {
     match ip {
@@ -388,6 +403,26 @@ mod tests {
             "::ffff:0:808:808",
         ] {
             assert!(is_public(ip(public)), "{public}");
+        }
+    }
+
+    #[test]
+    fn every_spelling_of_an_address_is_one() {
+        for local in [
+            "127.0.0.1",
+            "127.1",
+            "2130706433",
+            "0x7f000001",
+            "0x7f.1",
+            "0177.0.0.1",
+            "127.0.0.1.",
+            "[::ffff:127.0.0.1]",
+        ] {
+            let found = literal_address(local).map(plain);
+            assert_eq!(found, Some(ip("127.0.0.1")), "{local}");
+        }
+        for name in ["example.org", "localhost", "1.example.org", "127.0.0.1.nl"] {
+            assert_eq!(literal_address(name), None, "{name}");
         }
     }
 

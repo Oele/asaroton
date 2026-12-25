@@ -108,14 +108,13 @@ pub struct Federation {
     /// Recently seen events, so auth checks and state resolution can look events up
     /// synchronously. Bounded by periodic clearing.
     event_cache: dashmap::DashMap<ruma::OwnedEventId, asaroton_core::Pdu>,
-    /// `/state_ids` answers fetched while processing events, keyed by event: the state at a
-    /// gap is needed more than once while the events around it are processed.
+    /// What went into `event_cache` since it was last looked through, in memory.
+    event_cache_added: std::sync::atomic::AtomicUsize,
     /// URL previews made in the last hour, by URL, with when they were made.
     pub(crate) preview_cache: dashmap::DashMap<String, (std::time::Instant, serde_json::Value)>,
-    state_at_cache: dashmap::DashMap<
-        ruma::OwnedEventId,
-        (asaroton_core::state::StateMap, Vec<ruma::OwnedEventId>),
-    >,
+    /// The state of `/state_ids` answers fetched while processing events, keyed by event: the
+    /// state at a gap is needed more than once while the events around it are processed.
+    state_at_cache: dashmap::DashMap<ruma::OwnedEventId, asaroton_core::state::StateMap>,
     /// Auth events a server could not give us, and when that was last tried.
     auth_misses: dashmap::DashMap<(ruma::OwnedServerName, ruma::OwnedEventId), std::time::Instant>,
     /// Events refused since the last hourly report because they were for a room this server
@@ -180,6 +179,7 @@ impl Federation {
             joins_in_progress: remote_joins::RemoteJoins::default(),
             sender,
             event_cache: dashmap::DashMap::new(),
+            event_cache_added: std::sync::atomic::AtomicUsize::new(0),
             preview_cache: dashmap::DashMap::new(),
             state_at_cache: dashmap::DashMap::new(),
             auth_misses: dashmap::DashMap::new(),
@@ -210,10 +210,14 @@ impl Federation {
                 if cache_owner.event_cache.len() > 50_000 {
                     cache_owner.event_cache.clear();
                 }
+                cache_owner.trim_event_cache();
                 cache_owner.state_at_cache.clear();
                 cache_owner
                     .auth_misses
                     .retain(|_, at| at.elapsed() < receive::AUTH_MISS_TTL);
+                cache_owner
+                    .key_misses
+                    .retain(|_, at| at.elapsed() < keys::KEY_MISS_TTL);
                 cache_owner
                     .policy_down
                     .retain(|_, at| at.elapsed() < std::time::Duration::from_mins(5));

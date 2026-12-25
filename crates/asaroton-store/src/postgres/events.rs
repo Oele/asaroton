@@ -594,8 +594,10 @@ fn relation_in(content: &serde_json::Value) -> Option<(String, String)> {
     let rel = content.get("m.relates_to")?;
     let rel_type = rel.get("rel_type")?.as_str()?;
     let target = rel.get("event_id")?.as_str()?;
-    // Text columns cannot hold NUL (tracker issue 67): such a relation is not indexed.
-    if rel_type.contains('\0') || target.contains('\0') {
+    // Text columns cannot hold NUL (tracker issue 67), and an index entry has a largest size:
+    // such a relation is not indexed.
+    let fits = |text: &str| text.len() <= 255 && !text.contains('\0');
+    if !fits(rel_type) || !fits(target) {
         return None;
     }
     ruma::EventId::parse(target).ok()?;

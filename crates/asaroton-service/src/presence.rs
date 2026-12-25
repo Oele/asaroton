@@ -64,6 +64,12 @@ const PUSHES_PER_EDU: usize = 50;
 /// [`FEDERATION_PING_INTERVAL_MS`]) repeat a present user's presence within it.
 pub const REMOTE_TIMEOUT_MS: i64 = 30 * 60 * 1000;
 
+/// Users of other servers whose presence is taken in without asking whether they share a room
+/// with anyone here. Their servers can send it before their join is known here.
+const MAX_UNSEEN_REMOTE: usize = 20_000;
+/// The longest status message that is taken in from another server.
+const MAX_STATUS_BYTES: usize = 4096;
+
 /// A user's allowance of presence pushes to other servers.
 #[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 struct PushSlot {
@@ -280,6 +286,12 @@ impl PresenceMap {
         self.apply(user, aggregate, status_msg)
     }
 
+    /// Whether a user of another server can be added without a look at who could see them. A
+    /// server can name any number of users.
+    pub fn has_room_for(&self, user: &UserId) -> bool {
+        self.remote_heard.len() < MAX_UNSEEN_REMOTE || self.remote_heard.contains_key(user)
+    }
+
     /// Presence of a user of another server, as that server reported it.
     pub fn set_remote(
         &self,
@@ -298,6 +310,7 @@ impl PresenceMap {
         now: i64,
     ) -> bool {
         self.remote_heard.insert(user.to_owned(), now);
+        let status_msg = status_msg.filter(|text| text.len() <= MAX_STATUS_BYTES);
         self.apply(user, state, Some(status_msg))
     }
 
@@ -700,6 +713,21 @@ mod tests {
 
     fn user(id: &str) -> OwnedUserId {
         OwnedUserId::try_from(id).unwrap()
+    }
+
+    #[test]
+    fn users_of_other_servers_are_added_freely_only_so_far() {
+        let map = PresenceMap::default();
+        for n in 0..MAX_UNSEEN_REMOTE {
+            let far = user(&format!("@u{n}:y.test"));
+            assert!(map.has_room_for(&far));
+            map.set_remote(&far, PresenceState::Online, None);
+        }
+        assert!(!map.has_room_for(&user("@one-more:y.test")));
+        assert!(map.has_room_for(&user("@u0:y.test")));
+        let long = "x".repeat(MAX_STATUS_BYTES + 1);
+        map.set_remote(&user("@u0:y.test"), PresenceState::Online, Some(long));
+        assert_eq!(map.get(&user("@u0:y.test")).unwrap().status_msg, None);
     }
 
     #[test]

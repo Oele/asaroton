@@ -40,9 +40,11 @@ const MAX_TRANSACTION_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_LONG_RESPONSE_BYTES: usize = 512 * 1024 * 1024;
 /// Backfill and missing events: a hundred PDUs of at most 64 KiB, with room to spare.
 pub(crate) const MAX_SMALL_LONG_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-/// Answers parsed into a JSON value (a server's own keys, a token for calls): small by nature,
-/// while a JSON value takes many times its text (tracker #156).
+/// Answers parsed into a JSON value (an invite over version 1, a token for calls): small by
+/// nature, while a JSON value takes many times its text (tracker #156).
 const MAX_JSON_VALUE_RESPONSE_BYTES: usize = 1024 * 1024;
+/// A server's own keys: a few KB.
+const MAX_KEY_RESPONSE_BYTES: usize = 128 * 1024;
 /// The most of an error answer that is read and kept: a Matrix error is a short JSON object.
 /// The whole of it was read up to the endpoint's limit (512 MiB for joins), kept in the error
 /// and written into every log line about it (tracker #156).
@@ -570,7 +572,7 @@ impl FederationClient {
                 body: read_error_body(resp).await,
             });
         }
-        let bytes = read_body(destination, resp, Some(MAX_JSON_VALUE_RESPONSE_BYTES)).await?;
+        let bytes = read_body(destination, resp, Some(MAX_KEY_RESPONSE_BYTES)).await?;
         serde_json::from_slice(&bytes)
             .map_err(|e| Error::Protocol(format!("{destination}: bad JSON: {e}")))
     }
@@ -618,13 +620,13 @@ impl FederationClient {
         Ok((bytes.to_vec(), content_type, disposition))
     }
 
-    /// Verify an incoming request's `X-Matrix` signature. Returns the origin server.
-    pub async fn verify_inbound(
+    /// Verify the `X-Matrix` signature of an incoming request, with the keys that
+    /// [`Self::inbound_keys`] found for its headers. Returns the origin server.
+    pub fn verify_inbound(
         &self,
-        fed: &crate::Federation,
+        InboundKeys(xm, keys): InboundKeys,
         request: &http::Request<&[u8]>,
     ) -> Result<OwnedServerName> {
-        let (xm, keys) = self.inbound_keys(fed, request.headers()).await?;
         xm.verify_http_request(request, &self.services.config.server_name, &keys)
             .map_err(|e| match e {
                 // Nothing to sign: the body is no canonical JSON, which has no fractions.
@@ -639,20 +641,12 @@ impl FederationClient {
         Ok(xm.origin)
     }
 
-    /// The first half of [`Self::verify_inbound`], which needs no body.
-    pub async fn origin_key_known(
+    /// The keys to verify an incoming request with.
+    pub async fn inbound_keys(
         &self,
         fed: &crate::Federation,
         headers: &http::HeaderMap,
-    ) -> Result<()> {
-        self.inbound_keys(fed, headers).await.map(|_| ())
-    }
-
-    async fn inbound_keys(
-        &self,
-        fed: &crate::Federation,
-        headers: &http::HeaderMap,
-    ) -> Result<(XMatrix, ruma::signatures::PublicKeyMap)> {
+    ) -> Result<InboundKeys> {
         let xm = XMatrix::extract_from_http_headers(headers)
             .map_err(|e| Error::Unauthorized(format!("invalid X-Matrix header: {e}")))?;
         if let Some(dest) = &xm.destination
@@ -669,9 +663,13 @@ impl FederationClient {
                 asaroton_store::now_ts(),
             )
             .await?;
-        Ok((xm, keys))
+        Ok(InboundKeys(xm, keys))
     }
 }
+
+/// Who an incoming request says it is from, and the keys of that server.
+#[derive(Debug)]
+pub struct InboundKeys(XMatrix, ruma::signatures::PublicKeyMap);
 
 #[cfg(test)]
 mod tests {

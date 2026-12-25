@@ -29,9 +29,16 @@ pub fn check_format(pdu: &Pdu, rules: &RoomVersionRules) -> Result<()> {
     Ok(())
 }
 
+/// The size of an event at most, as canonical JSON.
+pub const MAX_EVENT_BYTES: usize = 65_536;
+
 /// Size limits the spec puts on individual fields (bytes). Exceeding them makes an event
 /// *rejected* like any other auth failure, so (as in the reference implementation) it is
 /// kept as a rejected event that later events can still build on.
+///
+/// The specification counts the signatures in the size of the whole event. An event that other
+/// servers accept is to be accepted here, and not all count alike to the byte: here they are left
+/// out.
 pub fn check_size_limits(pdu: &Pdu) -> Result<()> {
     let too_long = |what: &str, len: usize, max: usize| -> Result<()> {
         if len > max {
@@ -49,7 +56,8 @@ pub fn check_size_limits(pdu: &Pdu) -> Result<()> {
     if let Some(key) = pdu.state_key() {
         too_long("state_key", key.len(), 255)?;
     }
-    Ok(())
+    let whole = crate::signing::signable_string(pdu.raw()).len();
+    too_long("the whole event", whole, MAX_EVENT_BYTES)
 }
 
 /// Whether the event can be stored at all: its type, state key and IDs go into text columns,
