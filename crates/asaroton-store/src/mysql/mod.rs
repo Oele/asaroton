@@ -9,7 +9,7 @@ use std::{
 };
 
 use sqlx::{
-    Connection, MySqlPool,
+    Executor, MySqlPool,
     mysql::{MySqlConnectOptions, MySqlPoolOptions},
 };
 
@@ -156,10 +156,16 @@ impl MySqlStore {
             // waits for that without end: for as long as the query runs, and for ever if the
             // query was only half prepared. The pool would lose the connection. So close one
             // that does not answer; the server then rolls its transaction back.
+            //
+            // sqlx rolls a dropped transaction back itself, but not one that was dropped between
+            // sending BEGIN and reading the answer: it counts a transaction only after that. The
+            // next user of the connection would write in it, unseen by the others, and nobody
+            // would commit that. So end whatever is open. Here, and not where transactions begin,
+            // it holds for all of them.
             .after_release(|conn, _| {
                 Box::pin(async move {
-                    match tokio::time::timeout(RELEASE_TIMEOUT, conn.ping()).await {
-                        Ok(answered) => answered.map(|()| true),
+                    match tokio::time::timeout(RELEASE_TIMEOUT, conn.execute("ROLLBACK")).await {
+                        Ok(answered) => answered.map(|_| true),
                         Err(_) => Err(sqlx::Error::Protocol(
                             "a returned connection did not answer".into(),
                         )),

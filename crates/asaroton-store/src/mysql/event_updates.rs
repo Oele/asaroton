@@ -6,8 +6,8 @@ use sqlx::{MySql, Transaction};
 use super::{MySqlStore, streams};
 use crate::{Error, Result, SyncStream, types::with_event_signature};
 
-/// Replace the client-visible event and remove what the indexes have of it. The caller holds the
-/// event stream's lock.
+/// Replace the client-visible event and remove what the indexes and the list of members have of
+/// it. The caller holds the event stream's lock.
 pub(super) async fn write_redacted(
     tx: &mut Transaction<'_, MySql>,
     event_id: &EventId,
@@ -41,11 +41,12 @@ pub(super) async fn write_redacted(
         .bind(pk)
         .execute(&mut **tx)
         .await?;
-    for delete in [
+    for remove in [
         "DELETE FROM event_search WHERE event_pk=?",
         "DELETE FROM event_relations WHERE event_pk=?",
+        "UPDATE room_memberships SET display_name=NULL, avatar_url=NULL WHERE event_pk=?",
     ] {
-        sqlx::query(delete).bind(pk).execute(&mut **tx).await?;
+        sqlx::query(remove).bind(pk).execute(&mut **tx).await?;
     }
     Ok(())
 }

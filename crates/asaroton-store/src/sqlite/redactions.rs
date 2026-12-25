@@ -5,7 +5,9 @@ use sqlx::{AssertSqlSafe, SqliteConnection, types::Json};
 
 use super::{event_updates::write_redacted, sticky::record_sticky, streams};
 use crate::postgres::{EVENT_COLUMNS, EventRow};
-use crate::redactions::{Settled, Verdict, WaitingRow, can_be_filed, judge};
+use crate::redactions::{
+    Settled, WaitingReach, WaitingRow, can_be_filed, is_waited_for_already, judge,
+};
 use crate::{
     EventState, PersistEvent, PersistedEvent, RedactionRule, Result, SyncStream, parse_ids,
 };
@@ -18,24 +20,40 @@ pub(super) async fn settle_event(
     redaction: Option<RedactionRule>,
     stored: &mut PersistedEvent,
 ) -> Result<()> {
-    let live = !ev.backfilled && !matches!(ev.state, EventState::Outlier);
-    let settled = settle_target(conn, &stored.event_id, live).await?;
-    stored.redacted = settled.redacted;
-    stored.released = settled.released;
+    let waited_for: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM waiting_redactions WHERE redacts = ?)")
+            .bind(stored.event_id.as_str())
+            .fetch_one(&mut *conn)
+            .await?;
+    if waited_for {
+        let live = !ev.backfilled && !matches!(ev.state, EventState::Outlier);
+        let settled = settle_target(conn, &stored.event_id, live).await?;
+        stored.redacted = settled.redacted;
+        stored.released = settled.released;
+    }
     let (Some(rule), Some(target)) = (redaction, RedactionRule::target(ev)) else {
         return Ok(());
     };
     let mut done = Vec::new();
     if can_be_filed(target) {
-        sqlx::query(
-            "INSERT INTO waiting_redactions (event_id, redacts, reach) VALUES (?, ?, ?)
-             ON CONFLICT (event_id) DO NOTHING",
+        let waiting: Vec<WaitingReach> = sqlx::query_as(
+            "SELECT w.reach, e.room_id, e.sender FROM waiting_redactions w
+               JOIN events e ON e.event_id = w.event_id WHERE w.redacts = ?",
         )
-        .bind(stored.event_id.as_str())
         .bind(target.as_str())
-        .bind(rule.reach.as_str())
-        .execute(&mut *conn)
+        .fetch_all(&mut *conn)
         .await?;
+        if !is_waited_for_already(&ev.pdu, rule.reach, &waiting)? {
+            sqlx::query(
+                "INSERT INTO waiting_redactions (event_id, redacts, reach) VALUES (?, ?, ?)
+                 ON CONFLICT (event_id) DO NOTHING",
+            )
+            .bind(stored.event_id.as_str())
+            .bind(target.as_str())
+            .bind(rule.reach.as_str())
+            .execute(&mut *conn)
+            .await?;
+        }
         done = settle_target(conn, target, false).await?.done;
     }
     if rule.hold_back && !done.contains(&stored.event_id) {
@@ -74,17 +92,6 @@ async fn settle_target(
     live: bool,
 ) -> Result<Settled> {
     let mut settled = Settled::default();
-    let waiting: Vec<WaitingRow> = sqlx::query_as(AssertSqlSafe(format!(
-        "SELECT {EVENT_COLUMNS}, w.reach FROM waiting_redactions w
-           JOIN events e ON e.event_id = w.event_id JOIN rooms r ON r.room_id = e.room_id
-          WHERE w.redacts = ? ORDER BY e.stream_ordering"
-    )))
-    .bind(target.as_str())
-    .fetch_all(&mut *conn)
-    .await?;
-    if waiting.is_empty() {
-        return Ok(settled);
-    }
     let row: Option<EventRow> = sqlx::query_as(AssertSqlSafe(format!(
         "SELECT {EVENT_COLUMNS} FROM events e JOIN rooms r ON r.room_id = e.room_id
           WHERE e.event_id = ?"
@@ -95,17 +102,27 @@ async fn settle_target(
     let Some(row) = row else {
         return Ok(settled);
     };
-    let Verdict { redacted, done } = judge(row, waiting)?;
-    if let Some(redacted) = &redacted {
+    let waiting: Vec<WaitingRow> = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT {EVENT_COLUMNS}, w.reach FROM waiting_redactions w
+           JOIN events e ON e.event_id = w.event_id JOIN rooms r ON r.room_id = e.room_id
+          WHERE w.redacts = ? ORDER BY e.stream_ordering"
+    )))
+    .bind(target.as_str())
+    .fetch_all(&mut *conn)
+    .await?;
+    let verdict = judge(row, waiting)?;
+    if let Some(redacted) = &verdict.redacted {
         write_redacted(conn, target, redacted).await?;
     }
-    settled.redacted = redacted;
-    for redaction in done {
-        let id = redaction.event_id();
+    for id in verdict.settled() {
         sqlx::query("DELETE FROM waiting_redactions WHERE event_id = ?")
             .bind(id.as_str())
             .execute(&mut *conn)
             .await?;
+    }
+    settled.redacted = verdict.redacted;
+    for redaction in verdict.done {
+        let id = redaction.event_id();
         if redaction.soft_failed {
             let mut position = redaction.stream_ordering;
             if live && position > 0 {

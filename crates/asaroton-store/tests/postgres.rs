@@ -5758,7 +5758,56 @@ mod waiting_redactions;
 
 #[sqlx::test(migrations = "./migrations")]
 async fn an_event_and_its_redaction_meet_in_any_order(pool: PgPool) {
-    waiting_redactions::check(&PostgresStore::from_pool(pool)).await;
+    let db = PostgresStore::from_pool(pool.clone());
+    waiting_redactions::check_piles(&db, async |target| {
+        sqlx::query_scalar("SELECT count(*) FROM waiting_redactions WHERE redacts = $1")
+            .bind(target)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    })
+    .await;
+    waiting_redactions::check_leftovers(&db, async |filed, named| {
+        for (redaction, target, reach) in filed {
+            sqlx::query(
+                "INSERT INTO waiting_redactions (event_id, redacts, reach) VALUES ($1, $2, $3)",
+            )
+            .bind(redaction)
+            .bind(target)
+            .bind(reach)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        for (user, name, picture) in named {
+            sqlx::query(
+                "UPDATE room_memberships SET display_name = $1, avatar_url = $2 WHERE user_id = $3",
+            )
+            .bind(name)
+            .bind(picture)
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let migration = (asaroton_store::postgres::MIGRATOR.iter())
+            .find(|m| m.version == 55)
+            .unwrap();
+        for _ in 0..2 {
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::raw_sql(migration.sql.clone())
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        sqlx::query_scalar("SELECT event_id FROM waiting_redactions")
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+    })
+    .await;
+    waiting_redactions::check(&db).await;
 }
 
 #[path = "fixtures/departures.rs"]

@@ -211,6 +211,47 @@ async fn a_dropped_query_does_not_keep_its_connection() {
     assert_eq!(answer.expect("the pool lost its connection").unwrap(), 7);
 }
 
+/// A call can also be dropped between sending BEGIN and reading the answer. What the next user of
+/// that connection writes must not end up in the transaction that nobody is going to commit.
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_begin_test"]
+async fn a_call_dropped_while_its_transaction_begins_leaves_the_connection_clean() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    // One connection, so that each write gets the one that the dropped call had.
+    let db = MySqlStore::connect(&url, 1).await.unwrap();
+    let elsewhere = MySqlPool::connect(&url).await.unwrap();
+    let database: String = sqlx::query_scalar("SELECT DATABASE()")
+        .fetch_one(&elsewhere)
+        .await
+        .unwrap();
+    assert_eq!(database, "asaroton_begin_test");
+    // Dropped after one step, after two, and so on, with time in between for the database to
+    // answer: one of them is the step that leaves BEGIN sent and not yet answered.
+    for steps in 1..=8 {
+        {
+            let mut call = Box::pin(db.pool.begin());
+            for _ in 0..steps {
+                if futures::poll!(call.as_mut()).is_ready() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        let name = format!("step {steps}");
+        sqlx::query("INSERT INTO server_settings (name,value) VALUES (?,'')")
+            .bind(&name)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let there: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM server_settings WHERE name=?")
+            .bind(&name)
+            .fetch_one(&elsewhere)
+            .await
+            .unwrap();
+        assert_eq!(there, 1, "written after a call dropped at step {steps}");
+    }
+}
+
 /// Two sessions can hold the same gap in an index, and each then waits for the other to insert
 /// there. `InnoDB` ends one of the two. If it is the store's, its caller must not notice.
 #[tokio::test]
@@ -340,6 +381,11 @@ async fn a_lock_timeout_and_a_full_table_are_passing_failures() {
         (lock, 1205, true),
         (nowait.as_str(), 3572, true),
         (fill.as_str(), 1114, true),
+        (
+            "SELECT /*+ MAX_EXECUTION_TIME(10) */ name FROM server_settings WHERE SLEEP(5)",
+            3024,
+            true,
+        ),
         ("SET SESSION transaction_read_only=1", 0, true),
         ("DELETE FROM server_settings", 1792, true),
         ("SET SESSION transaction_read_only=0", 0, true),

@@ -2,12 +2,13 @@
 //! order, and has to come to the same end (tracker #461).
 use asaroton_core::{Pdu, SigningKey, builder::PduBuilder, room_version};
 use asaroton_store::{
-    DelayedEvent, Direction, Error, EventState, PersistEvent, PersistedEvent, RedactionReach,
-    RedactionRule, RoomInfo, SentAs, Store,
+    CurrentStateDelta, DelayedEvent, Direction, Error, EventState, PersistEvent, PersistedEvent,
+    RedactionReach, RedactionRule, RoomInfo, SentAs, Store,
 };
 use ruma::{
     MilliSecondsSinceUnixEpoch, OwnedRoomId, RoomId, RoomVersionId, UInt,
-    events::TimelineEventType, server_name, user_id,
+    events::{StateEventType, TimelineEventType},
+    server_name, user_id,
 };
 use serde_json::{Value, json};
 
@@ -44,8 +45,6 @@ impl<'a> Room<'a> {
             None => TimelineEventType::RoomMessage,
         };
         let mut builder = PduBuilder::new(sender.try_into().unwrap(), kind)
-            .room_id(self.id.clone())
-            .origin_server_ts(MilliSecondsSinceUnixEpoch(UInt::from(1u32)))
             .content(content)
             .unwrap();
         if let Some(target) = redacts {
@@ -54,7 +53,13 @@ impl<'a> Room<'a> {
                 builder = builder.prev_events([target.event_id().to_owned()]);
             }
         }
+        self.sign(builder)
+    }
+
+    fn sign(&self, builder: PduBuilder) -> PersistEvent {
         let pdu = builder
+            .room_id(self.id.clone())
+            .origin_server_ts(MilliSecondsSinceUnixEpoch(UInt::from(1u32)))
             .build(
                 &room_version::rules(&RoomVersionId::V11).unwrap(),
                 &SigningKey::from_seed(&[46; 32], "redactions").unwrap(),
@@ -74,6 +79,31 @@ impl<'a> Room<'a> {
 
     fn message(&self, sender: &str, body: &str) -> PersistEvent {
         self.build(sender, &json!({ "msgtype": "m.text", "body": body }), None)
+    }
+
+    /// The membership of someone who joins, as part of the room's state.
+    fn join(&self, user: &str, name: &str) -> PersistEvent {
+        let content = json!({ "membership": "join", "displayname": name,
+            "avatar_url": "mxc://far.test/picture" });
+        let builder = PduBuilder::new(user.try_into().unwrap(), TimelineEventType::RoomMember)
+            .state_key(user)
+            .content(&content)
+            .unwrap();
+        let mut event = self.sign(builder);
+        let entry = (
+            (StateEventType::RoomMember, user.to_owned()),
+            event.pdu.event_id().to_owned(),
+        );
+        event.state = EventState::New {
+            prev: Some(self.group),
+            delta: vec![entry.clone()],
+        };
+        event.current_state_delta = Some(CurrentStateDelta {
+            upsert: vec![entry],
+            remove: Vec::new(),
+            left: Vec::new(),
+        });
+        event
     }
 
     fn redaction(&self, sender: &str, target: &PersistEvent) -> PersistEvent {
@@ -144,9 +174,208 @@ pub(crate) async fn check(db: &dyn Store) {
     old_rooms(db).await;
     not_counted(db).await;
     side_by_side(db).await;
+    members(db).await;
     purged(db).await;
     sent(db).await;
     delayed(db).await;
+}
+
+/// What waits for one event stays small, however often it is named, and nobody is in the way of a
+/// redaction that reaches further (tracker #496). `filed` tells how many redactions wait for the
+/// event with that ID.
+pub(crate) async fn check_piles(db: &dyn Store, filed: impl AsyncFn(String) -> i64) {
+    let room = Room::new(db, "!piles:far.test").await;
+    let elsewhere = Room::new(db, "!piles:bad.test").await;
+    let (all, server, sender) = (
+        RedactionReach::Room,
+        RedactionReach::Server,
+        RedactionReach::Sender,
+    );
+    let rule = |reach| RedactionRule { reach, ..LATER };
+
+    let message = room.message("@a:far.test", "not here yet");
+    let mut redactions = Vec::new();
+    for (n, (from, by, reach, waiting)) in [
+        (&room, "@a:bad.test", server, 1),
+        (&room, "@a:bad.test", server, 1),
+        (&room, "@b:bad.test", server, 1),
+        (&elsewhere, "@a:far.test", all, 2),
+        (&elsewhere, "@a:far.test", server, 3),
+        (&room, "@a:here.test", sender, 4),
+        (&room, "@b:here.test", sender, 5),
+        (&room, "@b:here.test", sender, 5),
+        // These two are what the event is redacted by.
+        (&room, "@b:far.test", server, 6),
+        (&room, "@b:here.test", all, 7),
+        // As good as those, so there is nothing left for them to do.
+        (&room, "@a:far.test", server, 7),
+        (&room, "@a:bad.test", all, 7),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let redaction = from.build(by, &json!({ "reason": n }), Some(&message.pdu));
+        assert!(from.redact(&redaction, rule(reach)).await.held_back);
+        assert_eq!(filed(id(&message)).await, waiting, "{n}");
+        redactions.push(redaction);
+    }
+    let stored = room.put(&message).await;
+    let released: Vec<_> = (stored.released.iter())
+        .map(|(pdu, _)| pdu.event_id().to_string())
+        .collect();
+    assert_eq!(released, [id(&redactions[8]), id(&redactions[9])]);
+    assert_eq!(room.redacted_by(&message).await, Some(released[0].clone()));
+    assert_eq!(filed(id(&message)).await, 0);
+    for (n, redaction) in redactions.iter().enumerate() {
+        assert_eq!(room.shown(redaction).await, n == 8 || n == 9, "{n}");
+    }
+
+    // One that does not reach an event that is here never will.
+    for rejected in [false, true] {
+        let accepted = room.message("@a:far.test", &format!("here, {rejected}"));
+        let mut message = accepted.clone();
+        message.pdu = accepted.pdu.with_rejected(rejected);
+        room.put(&message).await;
+        for n in 0..3 {
+            let redaction = room.redaction(&format!("@user{n}:bad.test"), &message);
+            assert!(room.redact(&redaction, LATER).await.held_back);
+            assert_eq!(filed(id(&message)).await, 0);
+        }
+        let valid = room.redaction("@a:far.test", &message);
+        assert_eq!(room.redact(&valid, LATER).await.held_back, rejected);
+        assert_eq!(filed(id(&message)).await, i64::from(rejected));
+        if rejected {
+            let again = room.redaction("@b:far.test", &message);
+            assert!(room.redact(&again, LATER).await.held_back);
+            assert_eq!(filed(id(&message)).await, 1);
+            let ids = [accepted.pdu.event_id().to_owned()];
+            assert_eq!(db.clear_rejected(&ids).await.unwrap(), 1);
+            assert_eq!(filed(id(&message)).await, 0);
+        }
+        assert_eq!(room.redacted_by(&message).await, Some(id(&valid)));
+    }
+}
+
+/// A row of `waiting_redactions`: the redaction, the event it names and the reach.
+pub(crate) type Filed = (String, String, &'static str);
+/// A user with the name and the picture that `room_memberships` has.
+pub(crate) type Named = (String, Option<&'static str>, Option<&'static str>);
+
+/// What is there from before the server settled it itself goes with a migration (tracker #496).
+/// `migrate` puts these rows in, runs the statements of that migration twice, as after a stop
+/// halfway, and gives the redactions that still wait.
+pub(crate) async fn check_leftovers(
+    db: &dyn Store,
+    migrate: impl AsyncFn(Vec<Filed>, Vec<Named>) -> Vec<String>,
+) {
+    let room = Room::new(db, "!leftovers:far.test").await;
+    let elsewhere = Room::new(db, "!leftovers:bad.test").await;
+    let mut here = room.message("@a:far.test:8448", "here");
+    here.pdu = here.pdu.with_rejected(true);
+    room.put(&here).await;
+    let gone = room.message("@a:far.test:8448", "not here");
+    let (mut filed, mut stay) = (Vec::new(), Vec::new());
+    for (n, (target, from, by, reach, stays)) in [
+        (&here, &room, "@b:far.test:8448", "server", true),
+        (&here, &room, "@b:far.test", "server", false),
+        (&here, &room, "@a:bad.test:8448", "server", false),
+        (&here, &elsewhere, "@a:far.test:8448", "room", false),
+        (&here, &room, "@b:far.test:8448", "sender", false),
+        (&here, &room, "@a:far.test:8448", "sender", true),
+        (&here, &room, "@a:bad.test", "room", true),
+        (&here, &room, "@b:here.test", "room", false),
+        (&here, &room, "@c:far.test:8448", "server", false),
+        (&gone, &room, "@a:bad.test", "server", true),
+        (&gone, &room, "@b:bad.test", "server", false),
+        (&gone, &room, "@a:bad.test:8448", "server", true),
+        (&gone, &elsewhere, "@a:bad.test", "server", true),
+        (&gone, &room, "@a:bad.test", "room", true),
+        (&gone, &room, "@b:here.test", "room", false),
+        (&gone, &room, "@a:here.test", "sender", true),
+        (&gone, &room, "@b:here.test", "sender", true),
+        (&gone, &room, "@B:here.test", "sender", true),
+        (&gone, &room, "@b:here.test", "sender", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut redaction = from.build(by, &json!({ "reason": n }), Some(&target.pdu));
+        redaction.soft_failed = true;
+        from.put(&redaction).await;
+        filed.push((id(&redaction), id(target), reach));
+        if stays {
+            stay.push(id(&redaction));
+        }
+    }
+
+    // Two are redacted, one had that done to an older membership, and one is as it was.
+    let users = ["@name", "@picture", "@again", "@whole"].map(|name| format!("{name}:far.test"));
+    for user in &users[..3] {
+        let join = room.join(user, "old");
+        room.put(&join).await;
+        room.redact(&room.redaction(user, &join), LATER).await;
+    }
+    for user in &users[2..] {
+        room.put(&room.join(user, "new")).await;
+    }
+    let named = vec![
+        (users[0].clone(), Some("old"), None),
+        (users[1].clone(), None, Some("mxc://far.test/picture")),
+    ];
+
+    let mut left = migrate(filed, named).await;
+    left.sort();
+    stay.sort();
+    assert_eq!(left, stay);
+    let members = db.members(&room.id, Some("join")).await.unwrap();
+    assert_eq!(members.len(), users.len());
+    for member in members {
+        let whole = users[2..].contains(&member.user_id.to_string());
+        let shown = (member.display_name.as_deref(), member.avatar_url.as_deref());
+        let expected = if whole {
+            (Some("new"), Some("mxc://far.test/picture"))
+        } else {
+            (None, None)
+        };
+        assert_eq!(shown, expected, "{}", member.user_id);
+    }
+}
+
+/// A redacted membership takes the name and the picture along from the list of members.
+async fn members(db: &dyn Store) {
+    let room = Room::new(db, "!members:far.test").await;
+    let user = user_id!("@a:far.test");
+    let listed = async || {
+        let members = db.members(&room.id, Some("join")).await.unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].user_id, user);
+        (members[0].display_name.clone()).zip(members[0].avatar_url.clone())
+    };
+    let shown = |name: &str| Some((name.to_owned(), "mxc://far.test/picture".to_owned()));
+
+    let first = room.join(user.as_str(), "first");
+    room.put(&first).await;
+    assert_eq!(listed().await, shown("first"));
+    room.redact(&room.redaction(user.as_str(), &first), LATER)
+        .await;
+    assert_eq!(listed().await, None);
+
+    let second = room.join(user.as_str(), "second");
+    room.redact(&room.redaction(user.as_str(), &second), LATER)
+        .await;
+    room.put(&second).await;
+    assert_eq!(listed().await, None);
+
+    // The redaction of an older one leaves the newest as it is.
+    let (third, fourth) = (
+        room.join(user.as_str(), "third"),
+        room.join(user.as_str(), "fourth"),
+    );
+    room.put(&third).await;
+    room.put(&fourth).await;
+    room.redact(&room.redaction(user.as_str(), &third), LATER)
+        .await;
+    assert_eq!(listed().await, shown("fourth"));
 }
 
 /// History that is purged and fetched again from other servers does not come back as it was before
@@ -314,9 +543,13 @@ async fn in_any_order(db: &dyn Store) {
     // Two redactions before their event, and something after them.
     let mut message = room.message("@a:far.test", "two");
     let first = room.redaction("@a:far.test", &message);
-    let second = room.redaction("@b:far.test", &message);
-    for redaction in [&first, &second] {
-        assert!(room.redact(redaction, LATER).await.held_back);
+    let second = room.redaction("@mod:near.test", &message);
+    let moderator = RedactionRule {
+        reach: RedactionReach::Room,
+        ..LATER
+    };
+    for (redaction, rule) in [(&first, LATER), (&second, moderator)] {
+        assert!(room.redact(redaction, rule).await.held_back);
         assert!(!room.shown(redaction).await);
     }
     let between = room.put(&room.message("@a:far.test", "three")).await;

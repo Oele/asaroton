@@ -5,7 +5,7 @@
 //! reader finds an event with its content while a valid redaction of it is known.
 
 use asaroton_core::{Pdu, redaction::redact_pdu, room_version};
-use ruma::EventId;
+use ruma::{EventId, OwnedEventId, UserId};
 
 use crate::{Error, PersistEvent, Result, StoredEvent, StreamOrdering, postgres::EventRow};
 
@@ -40,13 +40,16 @@ impl RedactionReach {
     }
 
     fn covers(self, redaction: &Pdu, target: &Pdu) -> bool {
-        let (by, of) = (redaction.sender(), target.sender());
         redaction.room_id() == target.room_id()
-            && match self {
-                Self::Room => true,
-                Self::Server => by.server_name() == of.server_name(),
-                Self::Sender => by == of,
-            }
+            && self.is_the_same_for(redaction.sender(), target.sender())
+    }
+
+    fn is_the_same_for(self, one: &UserId, other: &UserId) -> bool {
+        match self {
+            Self::Room => true,
+            Self::Server => one.server_name() == other.server_name(),
+            Self::Sender => one == other,
+        }
     }
 }
 
@@ -73,6 +76,33 @@ impl RedactionRule {
 /// NUL, and PostgreSQL indexes no very long values.
 pub(crate) fn can_be_filed(target: &EventId) -> bool {
     target.as_str().len() <= 1024 && !target.as_str().contains('\0')
+}
+
+/// The reach, the room and the sender of a redaction that waits.
+pub(crate) type WaitingReach = (String, String, String);
+
+/// Whether one of the redactions that wait for an event would do all that this one could.
+///
+/// Any number of redactions can name an event that is not here. Of those that reach the same, only
+/// the first waits: one for the room, one for each server in it and one for each of our own
+/// users. Whoever sent the event, that one counts if the others do, and it never keeps out one
+/// that reaches further. The others stay hidden from clients: the event is redacted without them.
+pub(crate) fn is_waited_for_already(
+    redaction: &Pdu,
+    reach: RedactionReach,
+    waiting: &[WaitingReach],
+) -> Result<bool> {
+    for (its_reach, room, sender) in waiting {
+        let sender = <&UserId>::try_from(sender.as_str())
+            .map_err(|e| Error::Corrupt(format!("sender of a redaction: {e}")))?;
+        if its_reach == reach.as_str()
+            && room == redaction.room_id().as_str()
+            && reach.is_the_same_for(redaction.sender(), sender)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The redaction that an event was redacted by, from the JSON it is stored with since.
@@ -109,8 +139,18 @@ pub(crate) struct WaitingRow {
 pub(crate) struct Verdict {
     /// The event's redacted form, unless it was redacted already or none may redact it.
     pub(crate) redacted: Option<Pdu>,
-    /// The redactions that need not wait any longer, oldest first.
+    /// The redactions that count, oldest first.
     pub(crate) done: Vec<StoredEvent>,
+    /// The redactions that may not redact this event, and never will.
+    void: Vec<OwnedEventId>,
+}
+
+impl Verdict {
+    /// The redactions that need not wait any longer.
+    pub(crate) fn settled(&self) -> impl Iterator<Item = &EventId> {
+        let void = self.void.iter().map(|id| &**id);
+        void.chain(self.done.iter().map(StoredEvent::event_id))
+    }
 }
 
 /// Judge the redactions that wait for `target`, given oldest first. The first valid one
@@ -123,6 +163,7 @@ pub(crate) fn judge(target: EventRow, waiting: Vec<WaitingRow>) -> Result<Verdic
         let reach = RedactionReach::parse(&row.reach)?;
         let redaction = StoredEvent::try_from(row.event)?;
         if !reach.covers(&redaction.pdu, &target.pdu) {
+            verdict.void.push(redaction.event_id().to_owned());
             continue;
         }
         if !target.redacted && verdict.redacted.is_none() {
@@ -149,5 +190,5 @@ pub(crate) struct Settled {
     pub(crate) redacted: Option<Pdu>,
     /// The redactions that got a new position, which waiting clients are to hear of.
     pub(crate) released: Vec<(Pdu, StreamOrdering)>,
-    pub(crate) done: Vec<ruma::OwnedEventId>,
+    pub(crate) done: Vec<OwnedEventId>,
 }

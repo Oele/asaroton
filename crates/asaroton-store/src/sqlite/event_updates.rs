@@ -21,15 +21,29 @@ pub(super) async fn write_redacted(
     )
     .bind(canonical::to_string(redacted.raw()))
     .bind(event_id.as_str())
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
+    // Lists of members show the name and the picture from here.
+    if let Some(user) = redacted.state_key() {
+        sqlx::query(
+            "UPDATE room_memberships SET display_name = NULL, avatar_url = NULL
+              WHERE room_id = ? AND user_id = ? AND event_id = ?",
+        )
+        .bind(redacted.room_id().as_str())
+        .bind(user)
+        .bind(event_id.as_str())
+        .execute(conn)
+        .await?;
+    }
     Ok(())
 }
 
 impl SqliteStore {
     pub async fn redact_event(&self, event_id: &EventId, redacted: &Pdu) -> Result<()> {
-        let mut conn = self.writer.acquire().await?;
-        write_redacted(&mut conn, event_id, redacted).await
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
+        write_redacted(&mut tx, event_id, redacted).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn add_event_signature(

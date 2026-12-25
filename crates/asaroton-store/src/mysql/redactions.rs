@@ -6,7 +6,9 @@ use sqlx::{AssertSqlSafe, MySql, Transaction, types::Json};
 
 use super::{event_updates::write_redacted, events::EVENT_COLUMNS, sticky::record_sticky, streams};
 use crate::postgres::EventRow;
-use crate::redactions::{Settled, Verdict, WaitingRow, can_be_filed, judge};
+use crate::redactions::{
+    Settled, WaitingReach, WaitingRow, can_be_filed, is_waited_for_already, judge,
+};
 use crate::{
     EventState, PersistEvent, PersistedEvent, RedactionRule, Result, SyncStream, parse_ids,
 };
@@ -23,24 +25,48 @@ pub(super) async fn settle_event(
     redaction: Option<RedactionRule>,
     stored: &mut PersistedEvent,
 ) -> Result<()> {
-    let live = !ev.backfilled && !matches!(ev.state, EventState::Outlier);
-    let settled = settle_target(tx, &stored.event_id, live).await?;
-    stored.redacted = settled.redacted;
-    stored.released = settled.released;
+    let own = stored.event_id.as_str().as_bytes();
+    let waited_for: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM waiting_redactions
+                         WHERE redacts_hash=UNHEX(SHA2(?,256)) AND redacts=?)",
+    )
+    .bind(own)
+    .bind(own)
+    .fetch_one(&mut **tx)
+    .await?;
+    if waited_for {
+        let live = !ev.backfilled && !matches!(ev.state, EventState::Outlier);
+        let settled = settle_target(tx, &stored.event_id, live).await?;
+        stored.redacted = settled.redacted;
+        stored.released = settled.released;
+    }
     let (Some(rule), Some(target)) = (redaction, RedactionRule::target(ev)) else {
         return Ok(());
     };
     let mut done = Vec::new();
     if can_be_filed(target) {
-        sqlx::query(
-            "INSERT INTO waiting_redactions (event_pk,redacts,reach) VALUES (?,?,?)
-             ON DUPLICATE KEY UPDATE event_pk=waiting_redactions.event_pk",
+        let bytes = target.as_str().as_bytes();
+        let waiting: Vec<WaitingReach> = sqlx::query_as(
+            "SELECT w.reach, CONVERT(r.room_id USING utf8mb4), CONVERT(e.sender USING utf8mb4)
+               FROM waiting_redactions w
+               JOIN events e ON e.id=w.event_pk JOIN rooms r ON r.id=e.room_pk
+              WHERE w.redacts_hash=UNHEX(SHA2(?,256)) AND w.redacts=?",
         )
-        .bind(pk)
-        .bind(target.as_str().as_bytes())
-        .bind(rule.reach.as_str())
-        .execute(&mut **tx)
+        .bind(bytes)
+        .bind(bytes)
+        .fetch_all(&mut **tx)
         .await?;
+        if !is_waited_for_already(&ev.pdu, rule.reach, &waiting)? {
+            sqlx::query(
+                "INSERT INTO waiting_redactions (event_pk,redacts,reach) VALUES (?,?,?)
+                 ON DUPLICATE KEY UPDATE event_pk=waiting_redactions.event_pk",
+            )
+            .bind(pk)
+            .bind(bytes)
+            .bind(rule.reach.as_str())
+            .execute(&mut **tx)
+            .await?;
+        }
         done = settle_target(tx, target, false).await?.done;
     }
     if rule.hold_back && !done.contains(&stored.event_id) {
@@ -81,19 +107,6 @@ async fn settle_target(
 ) -> Result<Settled> {
     let mut settled = Settled::default();
     let bytes = target.as_str().as_bytes();
-    let waiting: Vec<WaitingRow> = sqlx::query_as(AssertSqlSafe(format!(
-        "SELECT {EVENT_COLUMNS}, w.reach FROM waiting_redactions w
-         JOIN events e ON e.id=w.event_pk JOIN rooms r ON r.id=e.room_pk
-         WHERE w.redacts_hash=UNHEX(SHA2(?,256)) AND w.redacts=?
-         ORDER BY e.stream_ordering"
-    )))
-    .bind(bytes)
-    .bind(bytes)
-    .fetch_all(&mut **tx)
-    .await?;
-    if waiting.is_empty() {
-        return Ok(settled);
-    }
     let row: Option<EventRow> = sqlx::query_as(AssertSqlSafe(format!(
         "SELECT {EVENT_COLUMNS} FROM events e JOIN rooms r ON r.id=e.room_pk
          WHERE e.event_hash=UNHEX(SHA2(?,256)) AND e.event_id=?"
@@ -105,25 +118,42 @@ async fn settle_target(
     let Some(row) = row else {
         return Ok(settled);
     };
-    let Verdict { redacted, done } = judge(row, waiting)?;
-    if let Some(redacted) = &redacted {
+    let waiting: Vec<WaitingRow> = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT {EVENT_COLUMNS}, w.reach FROM waiting_redactions w
+         JOIN events e ON e.id=w.event_pk JOIN rooms r ON r.id=e.room_pk
+         WHERE w.redacts_hash=UNHEX(SHA2(?,256)) AND w.redacts=?
+         ORDER BY e.stream_ordering"
+    )))
+    .bind(bytes)
+    .bind(bytes)
+    .fetch_all(&mut **tx)
+    .await?;
+    let verdict = judge(row, waiting)?;
+    if let Some(redacted) = &verdict.redacted {
         write_redacted(tx, target, redacted).await?;
     }
-    settled.redacted = redacted;
-    for redaction in done {
-        let id = redaction.event_id().as_str().as_bytes();
-        let (pk, room): (i64, i64) = sqlx::query_as(
-            "SELECT id,room_pk FROM events WHERE event_hash=UNHEX(SHA2(?,256)) AND event_id=?",
+    for id in verdict.settled() {
+        let id = id.as_str().as_bytes();
+        sqlx::query(
+            "DELETE w FROM waiting_redactions w JOIN events e ON e.id=w.event_pk
+              WHERE e.event_hash=UNHEX(SHA2(?,256)) AND e.event_id=?",
         )
         .bind(id)
         .bind(id)
-        .fetch_one(&mut **tx)
+        .execute(&mut **tx)
         .await?;
-        sqlx::query("DELETE FROM waiting_redactions WHERE event_pk=?")
-            .bind(pk)
-            .execute(&mut **tx)
-            .await?;
+    }
+    settled.redacted = verdict.redacted;
+    for redaction in verdict.done {
         if redaction.soft_failed {
+            let id = redaction.event_id().as_str().as_bytes();
+            let (pk, room): (i64, i64) = sqlx::query_as(
+                "SELECT id,room_pk FROM events WHERE event_hash=UNHEX(SHA2(?,256)) AND event_id=?",
+            )
+            .bind(id)
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await?;
             let mut position = redaction.stream_ordering;
             if live && position > 0 {
                 position = streams::advance(tx, SyncStream::Events).await?;

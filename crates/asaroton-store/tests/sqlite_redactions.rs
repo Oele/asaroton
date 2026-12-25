@@ -3,7 +3,7 @@
 #![cfg(feature = "sqlite")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use asaroton_store::sqlite::SqliteStore;
+use asaroton_store::sqlite::{MIGRATOR, SqliteStore};
 use tempfile::tempdir;
 
 #[path = "fixtures/waiting_redactions.rs"]
@@ -16,5 +16,53 @@ async fn an_event_and_its_redaction_meet_in_any_order() {
         "sqlite://{}",
         dir.path().join("redactions.sqlite").display()
     );
-    waiting_redactions::check(&SqliteStore::connect(&url).await.unwrap()).await;
+    let db = SqliteStore::connect(&url).await.unwrap();
+    let sql = sqlx::SqlitePool::connect(&url).await.unwrap();
+    waiting_redactions::check_piles(&db, async |target| {
+        sqlx::query_scalar("SELECT count(*) FROM waiting_redactions WHERE redacts = ?")
+            .bind(target)
+            .fetch_one(&sql)
+            .await
+            .unwrap()
+    })
+    .await;
+    waiting_redactions::check_leftovers(&db, async |filed, named| {
+        for (redaction, target, reach) in filed {
+            sqlx::query(
+                "INSERT INTO waiting_redactions (event_id, redacts, reach) VALUES (?, ?, ?)",
+            )
+            .bind(redaction)
+            .bind(target)
+            .bind(reach)
+            .execute(&sql)
+            .await
+            .unwrap();
+        }
+        for (user, name, picture) in named {
+            sqlx::query(
+                "UPDATE room_memberships SET display_name = ?, avatar_url = ? WHERE user_id = ?",
+            )
+            .bind(name)
+            .bind(picture)
+            .bind(user)
+            .execute(&sql)
+            .await
+            .unwrap();
+        }
+        let migration = MIGRATOR.iter().find(|m| m.version == 41).unwrap();
+        for _ in 0..2 {
+            let mut tx = sql.begin().await.unwrap();
+            sqlx::raw_sql(migration.sql.clone())
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        sqlx::query_scalar("SELECT event_id FROM waiting_redactions")
+            .fetch_all(&sql)
+            .await
+            .unwrap()
+    })
+    .await;
+    waiting_redactions::check(&db).await;
 }
