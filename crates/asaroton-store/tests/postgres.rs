@@ -6000,9 +6000,13 @@ async fn only_what_may_be_lost_does_not_wait_for_the_disk(pool: PgPool) {
     .execute(&pool)
     .await
     .unwrap();
+    // scripts/check.sh has no test wait for the disk.
+    let waiting = (*pool.connect_options())
+        .clone()
+        .options([("synchronous_commit", "on")]);
     let one = sqlx::pool::PoolOptions::new()
         .max_connections(1)
-        .connect_with((*pool.connect_options()).clone())
+        .connect_with(waiting)
         .await
         .unwrap();
     let store = PostgresStore::from_pool(one);

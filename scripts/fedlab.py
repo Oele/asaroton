@@ -19,6 +19,10 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BINARY = os.environ.get("ASAROTON_BIN") or os.path.join(REPO, "target", "debug", "asaroton")
 ADMIN_DB = os.environ.get("DATABASE_URL", "postgres://asaroton:asaroton@localhost/asaroton")
 DATABASE = f"asaroton_fedlab_{os.getpid()}"
+# A lab database is thrown away, so a commit in it need not wait until the disk has it. On a busy
+# disk that took seconds, which failed the scripts that measure how long something takes, and held
+# up whatever else uses the same PostgreSQL.
+PGOPTIONS = f"{os.environ.get('PGOPTIONS', '')} -c synchronous_commit=off".strip()
 SERVER_NAME = "sender.test"
 KEEP = "--keep" in sys.argv
 
@@ -501,7 +505,8 @@ filter = "info,asaroton=debug,ruma_state_res=warn"
             command = ["sh", "-c", 'exec 3<&0 0</dev/null; LISTEN_FDS=1 LISTEN_PID=$$ exec "$0" "$@"', *command]
         with open(self.log, "ab") as out:
             self.proc = subprocess.Popen(command, stdin=self.client_socket, stdout=out,
-                                         stderr=subprocess.STDOUT, env={**os.environ, "NO_COLOR": "1"})
+                                         stderr=subprocess.STDOUT,
+                                         env={**os.environ, "NO_COLOR": "1", "PGOPTIONS": PGOPTIONS})
         started = time.monotonic()
 
         def ours():
