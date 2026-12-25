@@ -4,8 +4,8 @@
 //! asked for with `/get_missing_events`, and taken in oldest first as if it had been pushed:
 //! clients then get the missed messages in their place, before the event that led to them.
 //! An answer holds some twenty events, so this goes on in rounds, each walking back from the
-//! last, until everything the event builds on is here or its [`Allowance`] is used up. What is
-//! still missing then stays a gap: the oldest event that was fetched is taken in with the
+//! last, until everything the event builds on is here, the other server has no more to give or
+//! the [`Allowance`] is used up. What is still missing then stays a gap: the oldest event that was fetched is taken in with the
 //! state the other server gives for that point, sync says `limited` there, and a client gets
 //! the events before it by paging back.
 //!
@@ -234,8 +234,8 @@ impl Federation {
                     }),
             };
             allowance.time = allowance.time.saturating_sub(started.elapsed());
-            let answer = match answer {
-                Ok(events) => events,
+            let (answer, given) = match answer {
+                Ok(answer) => answer,
                 Err(e) if e.is_local() => return Err(e),
                 Err(e) => {
                     tracing::warn!(%origin, %room_id, found = found.len(), error = %e, "get_missing_events failed");
@@ -272,11 +272,14 @@ impl Federation {
                     found.insert(id, p);
                 }
             }
-            if found.len() == before {
-                break;
-            }
             missing.extend(self.not_stored(&cited).await?);
             missing.retain(|id| !found.contains_key(id));
+            // The other server walks back by itself, until its answer is full or it meets what we
+            // have. One that gives far less than was asked for has no more. (Not every server
+            // fills an answer up to our limit, so half of that counts as full.)
+            if found.len() == before || given * 2 < limit {
+                break;
+            }
             // The next request walks back from the events whose prev events are still missing.
             latest = found
                 .values()
@@ -292,7 +295,8 @@ impl Federation {
         Ok(events)
     }
 
-    /// One `/get_missing_events` request: the events of the answer that are in order.
+    /// One `/get_missing_events` request: the events of the answer that are in order, and how
+    /// many it held.
     async fn ask_for_missing(
         &self,
         origin: &ServerName,
@@ -300,7 +304,7 @@ impl Federation {
         request: get_missing_events::v1::Request,
         rules: &RoomVersionRules,
         allowance: &mut Allowance,
-    ) -> Result<Vec<Pdu>> {
+    ) -> Result<(Vec<Pdu>, usize)> {
         // A server that gives more than was asked for pays for it out of the allowance.
         let most = allowance.events.max(PER_REQUEST);
         let mut answer = self
@@ -314,8 +318,9 @@ impl Federation {
             .await?
             .events;
         answer.truncate(most);
-        allowance.events = allowance.events.saturating_sub(answer.len());
-        let mut events = Vec::with_capacity(answer.len());
+        let given = answer.len();
+        allowance.events = allowance.events.saturating_sub(given);
+        let mut events = Vec::with_capacity(given);
         let mut left_out = LeftOut::default();
         for raw in answer {
             match self
@@ -335,7 +340,7 @@ impl Federation {
             }
         }
         left_out.report(origin, room_id, "get_missing_events");
-        Ok(events)
+        Ok((events, given))
     }
 
     /// Take in one of the events that a pushed event builds on; what those before it brought
@@ -376,37 +381,67 @@ impl Federation {
     ) -> Result<StatesAt> {
         let room_id = pdu.room_id();
         let mut states = StatesAt::new();
-        for prev in self.prevs_without_state(pdu).await? {
-            if !allowance.lookup() {
-                return Err(Error::Rejected(format!(
-                    "the state at {prev} is missing, and {origin} is not asked for more"
-                )));
-            }
-            match self.fetch_state_at(origin, room_id, &prev, rules).await {
-                Ok((state, _)) => {
-                    states.insert(prev, state);
-                }
-                Err(e) => {
-                    // A server that does not answer is not waited for again.
-                    if matches!(e, Error::Transport(..) | Error::Discovery(..)) {
-                        allowance.lookups = 0;
-                    }
+        let without_state = self.prevs_without_state(pdu).await?;
+        let missing = self.not_stored(&without_state).await?;
+        let (missing, placed): (Vec<_>, Vec<_>) = without_state
+            .into_iter()
+            .partition(|id| missing.contains(id));
+        // The state at a gap comes with its auth chain, which holds most auth events.
+        for prev in missing {
+            let state = self
+                .state_at_gap(origin, room_id, &prev, rules, allowance)
+                .await?;
+            states.insert(prev, state);
+        }
+        if self.lacks_auth_events(pdu, rules).await? {
+            if allowance.lookup()
+                && let Err(e) = self
+                    .ensure_auth_events(origin, room_id, pdu, rules, 0, AUTH_MISS_TTL)
+                    .await
+            {
+                if e.is_local() {
                     return Err(e);
                 }
+                tracing::debug!(event_id = %pdu.event_id(), %origin, error = %e, "auth events could not be obtained");
+            }
+            // An event that is set aside needs no state.
+            if self.lacks_auth_events(pdu, rules).await? {
+                return Ok(states);
             }
         }
-        if self.lacks_auth_events(pdu, rules).await?
-            && allowance.lookup()
-            && let Err(e) = self
-                .ensure_auth_events(origin, room_id, pdu, rules, 0, AUTH_MISS_TTL)
-                .await
-        {
-            if e.is_local() {
-                return Err(e);
-            }
-            tracing::debug!(event_id = %pdu.event_id(), %origin, error = %e, "auth events could not be obtained");
+        for prev in placed {
+            let state = self
+                .state_at_gap(origin, room_id, &prev, rules, allowance)
+                .await?;
+            states.insert(prev, state);
         }
         Ok(states)
+    }
+
+    /// The room's state at an event, from `origin`, if it may still be asked for.
+    async fn state_at_gap(
+        &self,
+        origin: &ServerName,
+        room_id: &RoomId,
+        event_id: &ruma::EventId,
+        rules: &RoomVersionRules,
+        allowance: &mut Allowance,
+    ) -> Result<StateMap<OwnedEventId>> {
+        if !allowance.lookup() {
+            return Err(Error::Rejected(format!(
+                "the state at {event_id} is missing, and {origin} is not asked for more"
+            )));
+        }
+        match self.fetch_state_at(origin, room_id, event_id, rules).await {
+            Ok((state, _)) => Ok(state),
+            Err(e) => {
+                // A server that does not answer is not waited for again.
+                if matches!(e, Error::Transport(..) | Error::Discovery(..)) {
+                    allowance.lookups = 0;
+                }
+                Err(e)
+            }
+        }
     }
 
     /// The prev events of `pdu` at which only another server can tell the room's state: we do
