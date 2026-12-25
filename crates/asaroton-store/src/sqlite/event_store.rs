@@ -77,6 +77,16 @@ impl EventStore for SqliteStore {
         Self::events_after(self, after, limit).await
     }
 
+    async fn events_for_appservices(
+        &self,
+        after: StreamOrdering,
+        upto: Option<StreamOrdering>,
+        limit: usize,
+        server: &ServerName,
+    ) -> Result<Vec<StoredEvent>> {
+        Self::events_for_appservices(self, after, upto, limit, server).await
+    }
+
     async fn latest_stream_orderings(
         &self,
         room_ids: &[OwnedRoomId],

@@ -143,6 +143,12 @@ impl Services {
             ));
         }
 
+        // No room is made for an invitation that cannot be sent, nor kept waiting by an
+        // appservice that is asked for one of its users.
+        for invitee in &req.invite {
+            self.check_invitee(invitee).await?;
+        }
+
         let preset = req.preset.clone().unwrap_or(match req.visibility {
             Some(Visibility::Public) => RoomPreset::PublicChat,
             _ => RoomPreset::PrivateChat,

@@ -601,6 +601,17 @@ pub trait EventStore: Send + Sync {
     ) -> Result<Option<StoredEvent>>;
     /// Live (non-backfilled, non-outlier, non-rejected) events after a global stream position.
     async fn events_after(&self, after: StreamOrdering, limit: usize) -> Result<Vec<StoredEvent>>;
+    /// What application services are told of: [`Self::events_after`], up to `upto` when that is
+    /// given, and in between the outliers that are the present membership of a user of `server`.
+    /// Those are in no room's timeline: an invitation from another server, its end, and a leave
+    /// that only this server has ([`CurrentStateDelta::left`]).
+    async fn events_for_appservices(
+        &self,
+        after: StreamOrdering,
+        upto: Option<StreamOrdering>,
+        limit: usize,
+        server: &ServerName,
+    ) -> Result<Vec<StoredEvent>>;
     /// Newest live stream ordering per room, optionally counting only the given event types.
     async fn latest_stream_orderings(
         &self,

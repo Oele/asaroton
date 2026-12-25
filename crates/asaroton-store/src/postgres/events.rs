@@ -908,6 +908,40 @@ impl EventStore for PostgresStore {
         rows.into_iter().map(StoredEvent::try_from).collect()
     }
 
+    async fn events_for_appservices(
+        &self,
+        after: StreamOrdering,
+        upto: Option<StreamOrdering>,
+        limit: usize,
+        server: &ServerName,
+    ) -> Result<Vec<StoredEvent>> {
+        // As in `events_after`: not past an event that is still being written.
+        let committed: i64 = sqlx::query("SELECT COALESCE(MAX(stream_ordering), 0) FROM events")
+            .fetch_one(&self.pool)
+            .await?
+            .get(0);
+        let settled = self.streams().await?.settled(Stream::Events, committed);
+        // The membership is compared and not asked for with EXISTS, which the planner may
+        // answer by reading all memberships there are.
+        let rows: Vec<EventRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {EVENT_COLUMNS} FROM events e JOIN rooms r ON r.room_id = e.room_id
+              WHERE e.stream_ordering > $1 AND e.stream_ordering <= $2
+                AND NOT e.rejected AND NOT e.soft_failed
+                AND (NOT e.outlier OR (e.event_type = 'm.room.member'
+                    AND right(e.state_key, length($3) + 1) = ':' || $3
+                    AND e.event_id = (SELECT m.event_id FROM room_memberships m
+                                       WHERE m.room_id = e.room_id AND m.user_id = e.state_key)))
+              ORDER BY e.stream_ordering ASC LIMIT $4"
+        )))
+        .bind(after.max(0))
+        .bind(upto.map_or(settled, |upto| upto.min(settled)))
+        .bind(server.as_str())
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(StoredEvent::try_from).collect()
+    }
+
     async fn latest_stream_orderings(
         &self,
         room_ids: &[OwnedRoomId],

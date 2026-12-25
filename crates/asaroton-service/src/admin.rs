@@ -75,6 +75,11 @@ impl Services {
         room_id: &RoomId,
         target: &UserId,
     ) -> Result<()> {
+        // An appservice that is asked for the user answers in its own time. The room does not
+        // wait for that.
+        let exists = !self.is_local(target)
+            || self.store.get_user(target).await?.is_some()
+            || self.query_appservice_user(target).await?;
         let _guard = self.lock_room(room_id).await;
         let mut ctx = self.room_context(room_id).await.map_err(|e| match e {
             Error::Matrix {
@@ -111,10 +116,7 @@ impl Services {
                 "The room administrator cannot invite this user.",
             ));
         }
-        if self.is_local(target)
-            && self.store.get_user(target).await?.is_none()
-            && !self.query_appservice_user(target).await?
-        {
+        if !exists {
             return Err(Error::not_found("Target user does not exist."));
         }
 

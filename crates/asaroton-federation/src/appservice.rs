@@ -1,9 +1,16 @@
 //! Talking to application services: queries, pings and the transaction stream of events.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    sync::Arc,
+    time::Duration,
+};
 
-use asaroton_service::{Error as ServiceError, Result as ServiceResult, Services};
-use ruma::{RoomAliasId, UserId};
+use asaroton_service::{
+    Error as ServiceError, Result as ServiceResult, Services,
+    appservice::{Appservice, RoomInterest},
+};
+use ruma::{OwnedRoomId, RoomAliasId, RoomId, UserId};
 use serde_json::{Value, json};
 
 use crate::{Federation, url_preview::plain_http};
@@ -25,10 +32,7 @@ fn bad_status(status: reqwest::StatusCode, body: Option<String>) -> ServiceError
 }
 
 impl Federation {
-    fn appservice_base(
-        &self,
-        id: &str,
-    ) -> ServiceResult<(Arc<asaroton_service::appservice::Appservice>, String)> {
+    fn appservice_base(&self, id: &str) -> ServiceResult<(Arc<Appservice>, String)> {
         let a = self
             .services
             .appservices
@@ -169,14 +173,28 @@ pub fn start(services: &Arc<Services>) {
 
 /// Positions of the ephemeral streams an appservice has been sent (not persisted: ephemeral
 /// data is best effort and a restart simply starts from "now").
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct EphemeralCursor {
     typing: i64,
     receipts: i64,
     presence: i64,
 }
 
-async fn worker(services: Arc<Services>, a: Arc<asaroton_service::appservice::Appservice>) {
+/// What an appservice is told next: a part of the event stream, with the ephemeral data that has
+/// come up meanwhile.
+#[derive(Debug)]
+struct Batch {
+    /// The transaction's ID and body; `None` when nothing in it is for this appservice.
+    transaction: Option<(String, Value)>,
+    /// Where the event stream goes on after it, when it has events.
+    upto: Option<i64>,
+    /// Where the ephemeral streams go on after it.
+    ephemeral: EphemeralCursor,
+    /// Whether more events may be waiting.
+    more: bool,
+}
+
+async fn worker(services: Arc<Services>, a: Arc<Appservice>) {
     let services: &Services = &services;
     let mut rx = services.notifier.subscribe();
     let mut retry = MIN_RETRY;
@@ -189,8 +207,9 @@ async fn worker(services: Arc<Services>, a: Arc<asaroton_service::appservice::Ap
             .map_or(0, |p| p.receipts),
         presence: services.presence.position(),
     };
+    let mut open = None;
     loop {
-        match push_pending(services, &a, &mut ephemeral).await {
+        match push_pending(services, &a, &mut ephemeral, &mut open).await {
             Ok(true) => {
                 // More may be waiting: go straight round again.
                 retry = MIN_RETRY;
@@ -213,50 +232,108 @@ async fn worker(services: Arc<Services>, a: Arc<asaroton_service::appservice::Ap
 }
 
 /// Send the next batch of interesting events; `Ok(true)` if there may be more.
+///
+/// A batch that did not arrive stays `open`, and goes out again as it was before anything else
+/// does: the appservice may have it already, and knows it by its ID.
 async fn push_pending(
     services: &Services,
-    a: &asaroton_service::appservice::Appservice,
+    a: &Appservice,
     cursor: &mut EphemeralCursor,
+    open: &mut Option<Batch>,
 ) -> ServiceResult<bool> {
+    let batch = match open {
+        Some(batch) => batch,
+        None => open.insert(next_batch(services, a, *cursor).await?),
+    };
+    if let Some((id, body)) = &batch.transaction {
+        send_transaction(a, id, body).await?;
+    }
+    if let Some(upto) = batch.upto {
+        services.store.set_appservice_position(&a.id, upto).await?;
+    }
+    *cursor = batch.ephemeral;
+    let more = batch.more;
+    *open = None;
+    Ok(more)
+}
+
+/// Under which name the stream position is kept that the last transaction with events goes up
+/// to. While that is past the position of the appservice itself, the transaction may be on its
+/// way, and a server that starts again has to send the same events with the same ID.
+fn open_transaction_key(a: &Appservice) -> String {
+    format!("{} (open transaction)", a.id)
+}
+
+/// Why an appservice is interested in the rooms that a batch is about.
+struct Interests<'a> {
+    services: &'a Services,
+    appservice: &'a Appservice,
+    rooms: HashMap<OwnedRoomId, RoomInterest>,
+}
+
+impl Interests<'_> {
+    async fn of_room(&mut self, room: &RoomId) -> ServiceResult<&RoomInterest> {
+        Ok(match self.rooms.entry(room.to_owned()) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(new) => {
+                let interest = self.services.appservice_interest(self.appservice, room);
+                new.insert(interest.await?)
+            }
+        })
+    }
+}
+
+/// Read what comes next for an appservice.
+async fn next_batch(
+    services: &Services,
+    a: &Appservice,
+    cursor: EphemeralCursor,
+) -> ServiceResult<Batch> {
     let position = services.store.appservice_position(&a.id).await?;
-    let events = services.store.events_after(position, BATCH).await?;
-    let last_pos = events.last().map_or(position, |e| e.stream_ordering);
-    let mut interest: HashMap<ruma::OwnedRoomId, bool> = HashMap::new();
+    let open_key = open_transaction_key(a);
+    let open_upto = services.store.appservice_position(&open_key).await?;
+    let open_upto = (open_upto > position).then_some(open_upto);
+    let events = services
+        .store
+        .events_for_appservices(position, open_upto, BATCH, &services.config.server_name)
+        .await?;
+    let full = events.len() == BATCH;
+    let last = events.last().map(|e| e.stream_ordering);
+    // The last event of an open transaction need not be there any more.
+    let upto = if full { last } else { open_upto.or(last) };
+    let mut interests = Interests {
+        services,
+        appservice: a,
+        rooms: HashMap::new(),
+    };
     let mut payload: Vec<Value> = Vec::new();
     for ev in &events {
-        let room = ev.pdu.room_id().to_owned();
-        let interested = match interest.get(&room) {
-            Some(i) => *i,
-            None => {
-                let i = services.appservice_interested_in_room(a, &room).await?;
-                interest.insert(room, i);
-                i
-            }
-        };
-        if interested {
+        let interest = interests.of_room(ev.pdu.room_id()).await?;
+        if services
+            .appservice_interested_in_event(a, interest, ev)
+            .await?
+        {
             payload.push(services.client_event_plain(ev));
         }
     }
     // Ephemeral data (typing, receipts, presence) for appservices that asked for it.
     let mut ephemeral: Vec<Value> = Vec::new();
-    let (typing_now, receipts_now, presence_now) = (
-        services.typing.position(),
-        // Not the newest receipt there is: one that is still being written may get a lower
-        // number than one that is done, and would be passed over.
-        services.store.stream_positions().await?.receipts,
-        services.presence.position(),
-    );
-    if a.receive_ephemeral {
+    let now = if open_upto.is_some() {
+        // What an earlier server put into this transaction is not known any more, and what is
+        // new would be passed over by an appservice that has had it: that comes next.
+        cursor
+    } else {
+        EphemeralCursor {
+            typing: services.typing.position(),
+            // Not the newest receipt there is: one that is still being written may get a lower
+            // number than one that is done, and would be passed over.
+            receipts: services.store.stream_positions().await?.receipts,
+            presence: services.presence.position(),
+        }
+    };
+    if a.receive_ephemeral && open_upto.is_none() {
         for room in services.typing.rooms_changed_since(cursor.typing) {
-            let interested = match interest.get(&room) {
-                Some(i) => *i,
-                None => {
-                    let i = services.appservice_interested_in_room(a, &room).await?;
-                    interest.insert(room.clone(), i);
-                    i
-                }
-            };
-            if interested {
+            if interests.of_room(&room).await?.now() {
                 ephemeral.push(json!({
                     "type": "m.typing",
                     "room_id": room,
@@ -264,24 +341,16 @@ async fn push_pending(
                 }));
             }
         }
-        let mut by_room: HashMap<ruma::OwnedRoomId, Vec<asaroton_store::Receipt>> = HashMap::new();
+        let mut by_room: HashMap<OwnedRoomId, Vec<asaroton_store::Receipt>> = HashMap::new();
         for r in services.store.receipts_since(cursor.receipts, 1000).await? {
             // Not past the position the cursor moves to: what lies above it comes next time.
-            if r.receipt_type == "m.read.private" || r.stream_id > receipts_now {
+            if r.receipt_type == "m.read.private" || r.stream_id > now.receipts {
                 continue;
             }
             by_room.entry(r.room_id.clone()).or_default().push(r);
         }
         for (room, receipts) in by_room {
-            let interested = match interest.get(&room) {
-                Some(i) => *i,
-                None => {
-                    let i = services.appservice_interested_in_room(a, &room).await?;
-                    interest.insert(room.clone(), i);
-                    i
-                }
-            };
-            if interested {
+            if interests.of_room(&room).await?.now() {
                 let content = asaroton_service::sync::receipts_content(receipts, &a.sender);
                 if !content.is_empty() {
                     ephemeral
@@ -306,59 +375,62 @@ async fn push_pending(
             }
         }
     }
-    if !payload.is_empty() || !ephemeral.is_empty() {
-        let base = a.url.as_deref().unwrap_or("").trim_end_matches('/');
-        let client = plain_http();
-        // As in `appservice_get`: the older path after any failure, whose first status counts.
-        let mut failure = None;
-        let mut ok = false;
-        // Transaction IDs must be unique per transaction; ephemeral-only ones use the
-        // receipt/typing positions so they never collide with event positions.
-        let txn_id = if payload.is_empty() {
-            format!("e{receipts_now}-{typing_now}-{presence_now}")
-        } else {
-            last_pos.to_string()
-        };
+    // Transaction IDs must be unique per transaction; ephemeral-only ones use the
+    // receipt/typing positions so they never collide with event positions.
+    let id = match upto {
+        Some(upto) if !payload.is_empty() => {
+            if open_upto != Some(upto) {
+                let store = &services.store;
+                store.set_appservice_position(&open_key, upto).await?;
+            }
+            upto.to_string()
+        }
+        _ => format!("e{}-{}-{}", now.receipts, now.typing, now.presence),
+    };
+    let transaction = (!payload.is_empty() || !ephemeral.is_empty()).then(|| {
+        tracing::debug!(appservice = %a.id, events = payload.len(), ephemeral = ephemeral.len(), txn = %id, "appservice transaction made");
         let mut body = json!({ "events": payload });
         if a.receive_ephemeral {
             body["ephemeral"] = json!(ephemeral);
             body["de.sorunome.msc2409.ephemeral"] = json!(ephemeral);
         }
-        for path in [
-            format!("{base}/_matrix/app/v1/transactions/{txn_id}"),
-            format!("{base}/transactions/{txn_id}"),
-        ] {
-            let resp = client
-                .put(&path)
-                .bearer_auth(&a.hs_token)
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e| ServiceError::internal(format!("appservice request: {e}")))?;
-            if resp.status().is_success() {
-                ok = true;
-                break;
-            }
-            if resp.status() != reqwest::StatusCode::NOT_FOUND {
-                failure = failure.or(Some(resp.status()));
-            }
+        (id, body)
+    });
+    Ok(Batch {
+        transaction,
+        upto,
+        ephemeral: now,
+        more: full || open_upto.is_some(),
+    })
+}
+
+/// `PUT {url}/_matrix/app/v1/transactions/{txnId}`, until the appservice has taken it.
+async fn send_transaction(a: &Appservice, id: &str, body: &Value) -> ServiceResult<()> {
+    let base = a.url.as_deref().unwrap_or("").trim_end_matches('/');
+    let client = plain_http();
+    // As in `appservice_get`: the older path after any failure, whose first status counts.
+    let mut failure = None;
+    for path in [
+        format!("{base}/_matrix/app/v1/transactions/{id}"),
+        format!("{base}/transactions/{id}"),
+    ] {
+        let resp = client
+            .put(&path)
+            .bearer_auth(&a.hs_token)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| ServiceError::internal(format!("appservice request: {e}")))?;
+        if resp.status().is_success() {
+            tracing::debug!(appservice = %a.id, txn = %id, "appservice transaction sent");
+            return Ok(());
         }
-        if !ok {
-            return Err(ServiceError::internal(match failure {
-                Some(status) => format!("appservice answered {status}"),
-                None => "appservice does not accept transactions".to_owned(),
-            }));
+        if resp.status() != reqwest::StatusCode::NOT_FOUND {
+            failure = failure.or(Some(resp.status()));
         }
-        tracing::debug!(appservice = %a.id, events = payload.len(), ephemeral = ephemeral.len(), txn = %txn_id, "appservice transaction sent");
     }
-    cursor.typing = typing_now;
-    cursor.receipts = receipts_now;
-    cursor.presence = presence_now;
-    if last_pos != position {
-        services
-            .store
-            .set_appservice_position(&a.id, last_pos)
-            .await?;
-    }
-    Ok(events.len() == BATCH)
+    Err(ServiceError::internal(match failure {
+        Some(status) => format!("appservice answered {status}"),
+        None => "appservice does not accept transactions".to_owned(),
+    }))
 }

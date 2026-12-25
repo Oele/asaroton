@@ -38,6 +38,8 @@ struct Room {
     ahead: VecDeque<StoredEvent>,
     /// How many to read next.
     page: usize,
+    /// Where the user first came to the room, once that has been looked up.
+    first: Option<StreamOrdering>,
     rules: Option<(Ruleset, PushConditionRoomCtx)>,
 }
 
@@ -83,8 +85,12 @@ impl Services {
             let room = rooms.entry(room_id.clone()).or_insert_with(|| Room {
                 ahead: VecDeque::new(),
                 page: FIRST_PAGE,
+                first: None,
                 rules: None,
             });
+            if room.first.is_some_and(|first| at < first) {
+                continue;
+            }
             if room.ahead.is_empty() {
                 let page = self
                     .store
@@ -125,9 +131,18 @@ impl Services {
             else {
                 continue;
             };
-            if (highlights_only && !highlight)
-                || self.membership_at(&event, user).await? != Some(MembershipState::Join)
-            {
+            if highlights_only && !highlight {
+                continue;
+            }
+            let membership = self.membership_at(&event, user).await?;
+            if membership != Some(MembershipState::Join) {
+                // No membership at all: this is probably from before the user first came to the
+                // room, and then nothing older is for them either.
+                if membership.is_none() && room.first.is_none() {
+                    let rooms = std::slice::from_ref(&room_id);
+                    let first = self.store.first_member_positions(user, rooms).await?;
+                    room.first = Some(first.get(&room_id).copied().unwrap_or(1));
+                }
                 continue;
             }
             found.push(Notified {
