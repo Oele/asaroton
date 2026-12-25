@@ -146,8 +146,14 @@ lto = "thin"
 codegen-units = 1
 debug = 1
 
+# Enough for a backtrace with line numbers. Full debug information made each test program a
+# gigabyte or more, and a build kept the disk busy for minutes.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 opt-level = 2
+debug = false
 
 # Musivum builds against patched copies of four webrtc-rs crates (its third_party/); a patch
 # applies only from the workspace that is built, so it is repeated here, from the same rev.

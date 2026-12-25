@@ -60,4 +60,6 @@ python3 -I tests/loadtest/test_arguments.py
 python3 -I tests/migration/test_compare_synapse.py
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo nextest run --locked --workspace
+# The test databases are thrown away: no commit in them has to wait for the disk. sqlx reads
+# this like libpq does.
+PGOPTIONS="${PGOPTIONS:-} -c synchronous_commit=off" cargo nextest run --locked --workspace
