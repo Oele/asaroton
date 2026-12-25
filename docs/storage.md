@@ -18,6 +18,29 @@ later, and [a Synapse homeserver](deployment.md#migrating-from-synapse) can move
 Each database has migrations of its own, which `asaroton migrate` and `asaroton serve` apply. See
 [upgrading](deployment.md#upgrading-an-existing-asaroton-database).
 
+## PostgreSQL
+
+The Compose example comes with a PostgreSQL server that is ready for use. On a server of your own,
+create an account and an empty database, as a superuser and with a password of your choice:
+
+```sql
+CREATE ROLE asaroton LOGIN PASSWORD 'PASSWORD';
+CREATE DATABASE asaroton OWNER asaroton;
+REVOKE ALL ON DATABASE asaroton FROM PUBLIC;
+```
+
+```toml
+database_url = "postgres://asaroton:PASSWORD@127.0.0.1/asaroton"
+```
+
+Without the last statement every account on that server can connect to the database, though not
+read its tables. An existing database can still be given it, while Asaroton runs. Give other
+accounts that need the database, for a backup for example, `CONNECT` on it by name.
+
+The extension `pg_trgm` has to be available on the server. Asaroton switches it on itself. It is
+part of PostgreSQL's additional modules, which some distributions put in a package of their own,
+such as `postgresql-contrib`.
+
 ## SQLite
 
 The file is created on first use, readable to its owner only. The directory must be writable,
