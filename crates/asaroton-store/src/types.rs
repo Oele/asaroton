@@ -750,6 +750,21 @@ pub struct DelayedEventFinalised {
 
 // ------------------------------------------------------------------ rtc (MSC4195)
 
+/// Who an `OpenID` token belongs to, as `GET /_matrix/federation/v1/openid/userinfo` says it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OpenIdOwner {
+    #[serde(rename = "sub")]
+    pub user_id: OwnedUserId,
+    /// The address of the service the token is for, when the client that asked for it said so.
+    /// Not in the specification.
+    #[serde(
+        rename = "net.oele.openid_audience",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub audience: Option<String>,
+}
+
 /// A participant this server issued a `LiveKit` token to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RtcParticipant {

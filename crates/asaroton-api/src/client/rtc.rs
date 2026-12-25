@@ -144,6 +144,25 @@ pub async fn sfu_webhook(
     }
 }
 
+/// The longest `net.oele.openid_audience`, in bytes: the length of a URL that works everywhere.
+const MAX_OPENID_AUDIENCE: usize = 2048;
+
+/// The service a new `OpenID` token is for: `net.oele.openid_audience` in the request's body, which
+/// is not in the specification. An error rather than a token for any service when it makes no
+/// sense.
+fn openid_audience(body: Option<&Value>) -> Result<Option<&str>> {
+    match body.and_then(|b| b.get("net.oele.openid_audience")) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if (1..=MAX_OPENID_AUDIENCE).contains(&s.len()) => Ok(Some(s)),
+        Some(Value::String(_)) => Err(Error::invalid_param(format!(
+            "net.oele.openid_audience must have 1 to {MAX_OPENID_AUDIENCE} bytes."
+        ))),
+        Some(_) => Err(Error::bad_json(
+            "net.oele.openid_audience must be a string.",
+        )),
+    }
+}
+
 /// `POST /_matrix/client/v3/user/{userId}/openid/request_token`
 pub async fn request_openid_token(
     services: AppState,
@@ -153,7 +172,10 @@ pub async fn request_openid_token(
     if sender.user_id != req.body.user_id {
         return Err(Error::forbidden("Cannot request a token for another user."));
     }
-    let token = services.create_openid_token(&sender.user_id).await?;
+    let body = req.json()?;
+    let token = services
+        .create_openid_token(&sender.user_id, openid_audience(body.as_ref())?)
+        .await?;
     Ok(request_openid_token::v3::Response::new(
         token,
         ruma::authentication::TokenType::Bearer,
@@ -183,5 +205,36 @@ pub async fn federation_get_token(State(app): State<AppState>, request: Request)
     match result {
         Ok(v) => json_response(v),
         Err(e) => e.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_an_openid_token_is_for_is_text_of_a_sensible_length() {
+        let read = |v: Value| {
+            let body = json!({ "net.oele.openid_audience": v });
+            openid_audience(Some(&body))
+                .map(|a| a.map(str::to_owned))
+                .map_err(|e| e.into_response().status())
+        };
+        assert!(matches!(openid_audience(None), Ok(None)));
+        assert!(matches!(openid_audience(Some(&json!({}))), Ok(None)));
+        assert!(matches!(openid_audience(Some(&json!([]))), Ok(None)));
+        assert_eq!(read(Value::Null), Ok(None));
+        for good in ["https://example.org/livekit/jwt/", &"x".repeat(2048)] {
+            assert_eq!(read(good.into()), Ok(Some(good.to_owned())));
+        }
+        for bad in [
+            json!(""),
+            json!("x".repeat(2049)),
+            json!(1),
+            json!(["https://example.org"]),
+            json!({}),
+        ] {
+            assert_eq!(read(bad), Err(http::StatusCode::BAD_REQUEST));
+        }
     }
 }

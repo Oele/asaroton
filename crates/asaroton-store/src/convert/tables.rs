@@ -461,7 +461,12 @@ pub(super) static TABLES: &[Table] = &[
     ),
     plain(
         "openid_tokens",
-        &[text("token"), text("user_id"), int("expires_ts")],
+        &[
+            text("token"),
+            text("user_id"),
+            text("audience"),
+            int("expires_ts"),
+        ],
     ),
     plain(
         "account_data",

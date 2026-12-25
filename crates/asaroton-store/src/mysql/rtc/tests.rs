@@ -5,7 +5,9 @@ use serde_json::json;
 use sqlx::{Connection, MySqlConnection};
 
 use crate::mysql::{MySqlStore, tests::read_only_store};
-use crate::{DelayedEvent, DelayedEventStore, DelegatedLeave, Result, RtcParticipant, RtcStore};
+use crate::{
+    DelayedEvent, DelayedEventStore, DelegatedLeave, OpenIdOwner, Result, RtcParticipant, RtcStore,
+};
 
 fn long(suffix: &str) -> String {
     format!("{}\0{suffix}", "雪".repeat(1500))
@@ -27,25 +29,36 @@ fn transferred(mut p: RtcParticipant) -> RtcParticipant {
     p
 }
 
+fn owner(user_id: &OwnedUserId, audience: Option<String>) -> OpenIdOwner {
+    OpenIdOwner {
+        user_id: user_id.clone(),
+        audience,
+    }
+}
+
 async fn tokens_and_participants(store: &dyn RtcStore) -> Result<()> {
     let a = participant("Room", "A", 9);
     let b = participant("Room", "a", 10);
-    store.add_openid_token(&long("A"), &a.user_id, 10).await?;
+    store
+        .add_openid_token(&long("A"), &a.user_id, Some(&long("Service")), 10)
+        .await?;
     assert!(
         store
-            .add_openid_token(&long("A"), user_id!("@other:test"), 100)
+            .add_openid_token(&long("A"), user_id!("@other:test"), None, 100)
             .await
             .unwrap_err()
             .is_unique_violation()
     );
     assert_eq!(
         store.openid_token_owner(&long("A"), 9).await?,
-        Some(a.user_id.clone())
+        Some(owner(&a.user_id, Some(long("Service"))))
     );
     assert_eq!(store.openid_token_owner(&long("A"), 10).await?, None);
-    store.add_openid_token(&long("a"), &b.user_id, 100).await?;
     store
-        .add_openid_token(&long("a "), user_id!("@Bob:test"), 101)
+        .add_openid_token(&long("a"), &b.user_id, None, 100)
+        .await?;
+    store
+        .add_openid_token(&long("a "), user_id!("@Bob:test"), Some(&long("b")), 101)
         .await?;
     assert_eq!(store.purge_expired_openid_tokens(10).await?, 1);
     assert_eq!(store.purge_expired_openid_tokens(10).await?, 0);
@@ -235,11 +248,11 @@ async fn verify(db: &dyn RtcStore) -> Result<()> {
     assert_eq!(db.openid_token_owner(&long("A"), 0).await?, None);
     assert_eq!(
         db.openid_token_owner(&long("a"), 99).await?,
-        Some(alice.clone())
+        Some(owner(&alice, None))
     );
     assert_eq!(
         db.openid_token_owner(&long("a "), 100).await?,
-        Some(bob.clone())
+        Some(owner(&bob, Some(long("b"))))
     );
     assert_eq!(db.openid_token_owner(&long("a "), 101).await?, None);
     let b = participant("Room", "a", 10);

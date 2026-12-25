@@ -10,6 +10,7 @@ use std::{
 };
 
 use asaroton_core::Pdu;
+use asaroton_store::OpenIdOwner;
 use async_trait::async_trait;
 use ruma::{OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId, ServerName, UserId};
 use serde_json::Value;
@@ -101,7 +102,7 @@ pub trait FederationHooks: Send + Sync {
         &self,
         server: &ServerName,
         access_token: &str,
-    ) -> Result<OwnedUserId>;
+    ) -> Result<OpenIdOwner>;
     /// A room's hierarchy summary from one of `servers` (federation `/hierarchy`), as the
     /// raw response object.
     async fn remote_hierarchy(
@@ -231,7 +232,7 @@ impl FederationHooks for NoFederation {
     async fn remote_livekit_token(&self, _: &ServerName, _: Value) -> Result<Value> {
         Err(disabled())
     }
-    async fn remote_openid_userinfo(&self, _: &ServerName, _: &str) -> Result<OwnedUserId> {
+    async fn remote_openid_userinfo(&self, _: &ServerName, _: &str) -> Result<OpenIdOwner> {
         Err(disabled())
     }
     async fn remote_hierarchy(&self, _: &[OwnedServerName], _: &RoomId, _: bool) -> Result<Value> {

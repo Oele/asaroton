@@ -5,7 +5,7 @@ use ruma::{OwnedUserId, RoomId, UserId};
 use sqlx::Row;
 
 use super::SqliteStore;
-use crate::{DelegatedLeave, Error, Result, RtcParticipant, RtcStore};
+use crate::{DelegatedLeave, Error, OpenIdOwner, Result, RtcParticipant, RtcStore};
 
 fn participant_from_row(r: &sqlx::sqlite::SqliteRow) -> Result<RtcParticipant> {
     let corrupt = |e: ruma::IdParseError| Error::Corrupt(e.to_string());
@@ -38,26 +38,40 @@ const LEAVE_COLUMNS: &str =
 
 #[async_trait]
 impl RtcStore for SqliteStore {
-    async fn add_openid_token(&self, token: &str, user_id: &UserId, expires_ts: i64) -> Result<()> {
-        sqlx::query("INSERT INTO openid_tokens (token, user_id, expires_ts) VALUES (?1, ?2, ?3)")
-            .bind(token)
-            .bind(user_id.as_str())
-            .bind(expires_ts)
-            .execute(&self.writer)
-            .await?;
+    async fn add_openid_token(
+        &self,
+        token: &str,
+        user_id: &UserId,
+        audience: Option<&str>,
+        expires_ts: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO openid_tokens (token, user_id, audience, expires_ts)
+             VALUES (?1, ?2, ?3, ?4)",
+        )
+        .bind(token)
+        .bind(user_id.as_str())
+        .bind(audience)
+        .bind(expires_ts)
+        .execute(&self.writer)
+        .await?;
         Ok(())
     }
 
-    async fn openid_token_owner(&self, token: &str, now: i64) -> Result<Option<OwnedUserId>> {
-        let row =
-            sqlx::query("SELECT user_id FROM openid_tokens WHERE token = ?1 AND expires_ts > ?2")
-                .bind(token)
-                .bind(now)
-                .fetch_optional(&self.readers)
-                .await?;
+    async fn openid_token_owner(&self, token: &str, now: i64) -> Result<Option<OpenIdOwner>> {
+        let row = sqlx::query(
+            "SELECT user_id, audience FROM openid_tokens WHERE token = ?1 AND expires_ts > ?2",
+        )
+        .bind(token)
+        .bind(now)
+        .fetch_optional(&self.readers)
+        .await?;
         row.map(|r| {
-            OwnedUserId::try_from(r.try_get::<String, _>("user_id")?)
-                .map_err(|e| Error::Corrupt(e.to_string()))
+            Ok(OpenIdOwner {
+                user_id: OwnedUserId::try_from(r.try_get::<String, _>("user_id")?)
+                    .map_err(|e| Error::Corrupt(e.to_string()))?,
+                audience: r.try_get("audience")?,
+            })
         })
         .transpose()
     }

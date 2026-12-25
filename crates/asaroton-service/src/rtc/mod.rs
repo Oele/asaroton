@@ -19,6 +19,7 @@ use std::sync::Arc;
 use asaroton_core::Pdu;
 use asaroton_store::{DelegatedLeave, RtcParticipant, now_ts};
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+use reqwest::Url;
 use ruma::{OwnedRoomId, OwnedServerName, OwnedUserId, RoomId, ServerName, UserId};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -227,6 +228,13 @@ pub struct LegacyDelegateRequest {
     pub openid_token: OpenIdToken,
     pub member: LegacyMember,
     pub delay_id: String,
+}
+
+/// Whether two addresses are the same, a slash at the end aside.
+fn same_address(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim_end_matches('/'), b.trim_end_matches('/'));
+    // Parsing takes care of the case of the scheme and the host, and of a default port.
+    a == b || matches!((Url::parse(a), Url::parse(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// The part of a member event's content the SFU integration looks at.
@@ -526,7 +534,9 @@ impl Services {
 
     // ------------------------------------------------------------ legacy (OpenID) endpoints
 
-    /// Who an `OpenID` token belongs to, asking the issuing server when it is not us.
+    /// Who an `OpenID` token belongs to, asking the issuing server when it is not us. A token
+    /// that says which service it is for has to be for this one, by the address that clients
+    /// get from us. The request's own `Host` proves nothing: whoever shows the token chooses it.
     async fn verify_openid(&self, token: &OpenIdToken) -> Result<OwnedUserId> {
         let owner = if token.matrix_server_name == self.config.server_name {
             self.openid_token_owner(&token.access_token).await?
@@ -540,11 +550,20 @@ impl Services {
                 })
                 .ok()
         };
-        let user = owner.ok_or_else(|| Error::forbidden("Invalid OpenID token."))?;
-        if user.server_name() != token.matrix_server_name {
+        let owner = owner.ok_or_else(|| Error::forbidden("Invalid OpenID token."))?;
+        if owner.user_id.server_name() != token.matrix_server_name {
             return Err(Error::forbidden("Invalid OpenID token."));
         }
-        Ok(user)
+        if let Some(audience) = &owner.audience {
+            let ours = self.legacy_service_url();
+            if !same_address(audience, &ours) {
+                // Another server's answer can be long.
+                let audience: String = audience.chars().take(200).collect();
+                tracing::debug!(user_id = %owner.user_id, audience, ours, "OpenID token is for another service");
+                return Err(Error::forbidden("Invalid OpenID token."));
+            }
+        }
+        Ok(owner.user_id)
     }
 
     fn sfu_token(&self, jwt: String) -> Result<SfuToken> {
@@ -864,6 +883,39 @@ mod tests {
             "J+T45tGruxc+HrUOqJJlyQSV33m728Cme4+vt8/SWrU"
         );
         assert_eq!(legacy_identity(alice, "DEV"), "@alice:example.com:DEV");
+    }
+
+    #[test]
+    fn addresses_are_compared_as_addresses() {
+        let ours = "https://matrix.example.org/_matrix/rtc/livekit";
+        for same in [
+            ours,
+            "https://matrix.example.org/_matrix/rtc/livekit/",
+            "https://matrix.example.org/_matrix/rtc/livekit//",
+            "HTTPS://Matrix.Example.ORG/_matrix/rtc/livekit",
+            "https://matrix.example.org:443/_matrix/rtc/livekit",
+        ] {
+            assert!(same_address(same, ours), "{same}");
+            assert!(same_address(ours, same), "{same}");
+        }
+        for other in [
+            "",
+            "/",
+            "https://matrix.example.org",
+            "https://matrix.example.org/_matrix/RTC/livekit",
+            "https://matrix.example.org/_matrix/rtc/livekit/get_token",
+            "https://matrix.example.org/_matrix/rtc/livekit?x=/",
+            "https://matrix.example.org:8448/_matrix/rtc/livekit",
+            "http://matrix.example.org/_matrix/rtc/livekit",
+            "https://matrix.example.org.example.com/_matrix/rtc/livekit",
+            "https://matrix.example.org@example.com/_matrix/rtc/livekit",
+            "https://example.com/_matrix/rtc/livekit",
+            "matrix.example.org/_matrix/rtc/livekit",
+        ] {
+            assert!(!same_address(other, ours), "{other}");
+        }
+        // Whatever we give out as our address is ours.
+        assert!(same_address("not a url/", "not a url"));
     }
 
     #[test]

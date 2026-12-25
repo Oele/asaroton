@@ -3,7 +3,8 @@
 #![allow(clippy::unwrap_used)]
 
 use asaroton_store::{
-    DelayedEvent, DelayedEventStore, DelegatedLeave, RtcParticipant, RtcStore, sqlite::SqliteStore,
+    DelayedEvent, DelayedEventStore, DelegatedLeave, OpenIdOwner, RtcParticipant, RtcStore,
+    sqlite::SqliteStore,
 };
 use ruma::{room_id, user_id};
 use serde_json::json;
@@ -16,12 +17,18 @@ async fn token_expiry_and_participant_refresh_survive_reopen() {
     let alice = user_id!("@alice:x");
     let bob = user_id!("@bob:x");
     let room = room_id!("!call:x");
-    db.add_openid_token("one", alice, 25).await.unwrap();
-    db.add_openid_token("two", bob, 50).await.unwrap();
-    assert!(db.add_openid_token("one", bob, 50).await.is_err());
+    let service = "https://calls.x/Livekit/jwt/";
+    db.add_openid_token("one", alice, None, 25).await.unwrap();
+    db.add_openid_token("two", bob, Some(service), 50)
+        .await
+        .unwrap();
+    assert!(db.add_openid_token("one", bob, None, 50).await.is_err());
     assert_eq!(
-        db.openid_token_owner("one", 24).await.unwrap().as_deref(),
-        Some(alice)
+        db.openid_token_owner("one", 24).await.unwrap(),
+        Some(OpenIdOwner {
+            user_id: alice.to_owned(),
+            audience: None,
+        })
     );
     assert_eq!(db.openid_token_owner("one", 25).await.unwrap(), None);
     assert_eq!(db.purge_expired_openid_tokens(25).await.unwrap(), 1);
@@ -47,8 +54,11 @@ async fn token_expiry_and_participant_refresh_survive_reopen() {
     db.close().await;
     let db = SqliteStore::connect(&url).await.unwrap();
     assert_eq!(
-        db.openid_token_owner("two", 25).await.unwrap().as_deref(),
-        Some(bob)
+        db.openid_token_owner("two", 25).await.unwrap(),
+        Some(OpenIdOwner {
+            user_id: bob.to_owned(),
+            audience: Some(service.to_owned()),
+        })
     );
     assert_eq!(
         db.rtc_participant("sfu", "desktop").await.unwrap().as_ref(),
