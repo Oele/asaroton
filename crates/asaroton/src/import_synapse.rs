@@ -829,7 +829,8 @@ impl Importer {
                                 o.remove("unsigned");
                                 (
                                     asaroton_core::canonical::to_string(&o),
-                                    Some(original.clone()),
+                                    // As when this server redacts: the content is gone.
+                                    Some(asaroton_store::kept_of_redacted(&original)),
                                 )
                             }
                             Err(_) => (original.clone(), None),

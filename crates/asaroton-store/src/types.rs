@@ -427,7 +427,19 @@ impl ReadContent {
     }
 }
 
-/// Recover only the read position from the original JSON already in the store row.
+/// What a redaction leaves of the event from before it, for `original_json`: the thread it was in,
+/// which unread counts need, and nothing else. That there is something says it is redacted.
+pub fn kept_of_redacted(original: &str) -> String {
+    match redacted_thread_root(original) {
+        None => "{}".to_owned(),
+        Some(root) => serde_json::json!({
+            "content": { "m.relates_to": { "event_id": root, "rel_type": "m.thread" } }
+        })
+        .to_string(),
+    }
+}
+
+/// The thread a redacted event was in, from its `original_json`.
 pub(crate) fn redacted_thread_root(original: &str) -> Option<OwnedEventId> {
     #[derive(serde::Deserialize)]
     struct Original {

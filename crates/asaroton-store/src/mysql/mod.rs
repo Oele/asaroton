@@ -42,6 +42,7 @@ crate::event_resign::resign_store!(
     "CONVERT(key_id USING utf8mb4)",
     " FOR UPDATE"
 );
+crate::forget_redacted::forget_redacted_store!(MySqlStore, MySql, pool, pool);
 crate::background::background_store!(
     MySqlStore,
     MySql,

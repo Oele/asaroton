@@ -89,6 +89,18 @@ docker run --rm --mount "type=bind,source=$PWD,target=/data" -p 127.0.0.1:8008:8
 For MySQL, join the Docker network of the database with `--network`, use its host name in
 `database_url`, and create the account for connections from that network.
 
+## Deleted messages
+
+When a message is deleted (redacted), the database keeps only what the Matrix specification leaves
+of the event, and which thread it was in, as unread counts need that. The text is gone from the
+tables at once. Versions before this one kept the whole event next to it. After the upgrade a
+background job takes that out, a batch at a time while the server runs, and logs one line with the
+number of events when it is done.
+
+The text can outlive that in two places: in backups made before the deletion, and in the free space
+of the database files until the database uses that space again. Pictures and other uploaded files
+are not deleted with the message that shows them.
+
 ## Backup and restore
 
 Before an upgrade, stop the homeserver and leave MySQL running if used. Save the

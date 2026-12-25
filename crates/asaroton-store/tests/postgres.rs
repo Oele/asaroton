@@ -2509,7 +2509,7 @@ async fn a_signature_added_later_is_kept_with_the_stored_event(pool: PgPool) {
         "the content is untouched"
     );
 
-    // A redacted event gets it in both copies, and stays redacted.
+    // A redacted event gets it too, and stays redacted. Its content is nowhere any more.
     let (json, original): (String, Option<String>) =
         sqlx::query_as("SELECT json, original_json FROM events WHERE event_id = $1")
             .bind(hi.event_id().as_str())
@@ -2520,10 +2520,7 @@ async fn a_signature_added_later_is_kept_with_the_stored_event(pool: PgPool) {
         signatures(&json)["ps.example.org"]["ed25519:policy_server"],
         "c2ln"
     );
-    assert_eq!(
-        signatures(&original.unwrap())["ps.example.org"]["ed25519:policy_server"],
-        "c2ln"
-    );
+    assert_eq!(original.as_deref(), Some("{}"));
     assert!(
         store
             .get_event(hi.event_id())
@@ -5808,6 +5805,31 @@ async fn an_event_and_its_redaction_meet_in_any_order(pool: PgPool) {
     })
     .await;
     waiting_redactions::check(&db).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn the_content_of_a_redacted_event_is_forgotten(pool: PgPool) {
+    let db = PostgresStore::from_pool(pool.clone());
+    let migration = (asaroton_store::postgres::MIGRATOR.iter())
+        .find(|m| m.version == 57)
+        .unwrap();
+    waiting_redactions::check_forgotten(
+        &db,
+        migration.sql.as_str(),
+        async |sql| {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .unwrap();
+        },
+        async |sql| {
+            sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        },
+    )
+    .await;
 }
 
 #[path = "fixtures/departures.rs"]

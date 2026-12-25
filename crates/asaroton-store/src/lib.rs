@@ -12,6 +12,8 @@ extern crate self as asaroton_store;
 mod account_rows;
 mod event_resign;
 pub use event_resign::{EventResignStore, ResignSelection};
+mod forget_redacted;
+pub use forget_redacted::ForgetRedactedStore;
 mod background;
 pub use background::{BackgroundJob, BackgroundStore};
 mod admin_maintenance;
@@ -106,6 +108,7 @@ pub trait UserStore:
     + RenewalStore
     + BackgroundStore
     + EventResignStore
+    + ForgetRedactedStore
     + Send
     + Sync
 {

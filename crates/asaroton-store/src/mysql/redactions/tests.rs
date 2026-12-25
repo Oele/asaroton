@@ -55,5 +55,23 @@ async fn an_event_and_its_redaction_meet_in_any_order() {
     })
     .await;
     waiting_redactions::check(&db).await;
+    let migration = MIGRATOR.iter().find(|m| m.version == 51).unwrap();
+    waiting_redactions::check_forgotten(
+        &db,
+        migration.sql.as_str(),
+        async |sql| {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        },
+        async |sql| {
+            sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                .fetch_one(&db.pool)
+                .await
+                .unwrap()
+        },
+    )
+    .await;
     db.close().await;
 }

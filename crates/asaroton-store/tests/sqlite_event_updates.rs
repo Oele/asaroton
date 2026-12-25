@@ -52,7 +52,7 @@ async fn stored(state: EventState) -> (TempDir, String, SqliteStore, Pdu) {
 }
 
 #[tokio::test]
-async fn repeated_redaction_preserves_the_original_and_signers_update_both_copies() {
+async fn repeated_redaction_forgets_the_content_and_signers_update_what_is_left() {
     let (_dir, url, writer, event) = stored(EventState::New {
         prev: None,
         delta: vec![],
@@ -95,7 +95,11 @@ async fn repeated_redaction_preserves_the_original_and_signers_update_both_copie
     let visible: Value = serde_json::from_str(&visible).unwrap();
     let mut expected = canonical::to_json_value(event.raw().clone());
     expected["signatures"]["policy.test"] = json!({"ed25519:a":"a", "ed25519:b":"b"});
-    assert_eq!(serde_json::from_str::<Value>(&original).unwrap(), expected);
+    // Of the event from before only the thread is left.
+    assert_eq!(
+        serde_json::from_str::<Value>(&original).unwrap(),
+        json!({"content":{"m.relates_to":{"rel_type":"m.thread", "event_id":"$root"}}})
+    );
     assert_eq!(visible["signatures"], expected["signatures"]);
     assert_eq!(visible["content"], json!({}));
     assert_eq!(

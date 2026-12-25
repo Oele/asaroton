@@ -409,12 +409,18 @@ async fn settle_target(conn: &mut PgConnection, target: &EventId, live: bool) ->
 /// Replace an event by its redacted form, and take it out of the indexes: a redacted event that
 /// can still be found by its old text, or that still counts as a reaction, is not redacted.
 async fn write_redacted(conn: &mut PgConnection, event_id: &EventId, redacted: &Pdu) -> Result<()> {
+    let current: Option<String> =
+        sqlx::query_scalar("SELECT json FROM events WHERE event_id = $1 FOR UPDATE")
+            .bind(event_id.as_str())
+            .fetch_optional(&mut *conn)
+            .await?;
     // The redacted form carries `unsigned.redacted_because`, which clients need; keep it.
     sqlx::query(
-        "UPDATE events SET original_json = COALESCE(original_json, json), json = $2 WHERE event_id = $1",
+        "UPDATE events SET original_json = COALESCE(original_json, $3), json = $2 WHERE event_id = $1",
     )
     .bind(event_id.as_str())
     .bind(asaroton_core::canonical::to_string(redacted.raw()))
+    .bind(current.as_deref().map(crate::kept_of_redacted))
     .execute(&mut *conn)
     .await?;
     for table in ["event_relations", "event_search"] {
@@ -1716,33 +1722,22 @@ impl EventStore for PostgresStore {
         signature: &str,
     ) -> Result<()> {
         let mut tx = self.begin().await?;
-        let Some(row) =
-            sqlx::query("SELECT json, original_json FROM events WHERE event_id = $1 FOR UPDATE")
-                .bind(event_id.as_str())
-                .fetch_optional(&mut *tx)
-                .await?
+        let Some(row) = sqlx::query("SELECT json FROM events WHERE event_id = $1 FOR UPDATE")
+            .bind(event_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await?
         else {
             return Ok(());
         };
-        let signed = |json: &str| {
-            crate::types::with_event_signature(json, event_id, server, key_id, signature)
-        };
-        let json = signed(row.get::<&str, _>("json"))?;
-        let original = row
-            .get::<Option<&str>, _>("original_json")
-            .map(signed)
-            .transpose()?
-            .flatten();
-        if json.is_some() || original.is_some() {
-            sqlx::query(
-                "UPDATE events SET json = COALESCE($2, json), original_json = COALESCE($3, original_json)
-                 WHERE event_id = $1",
-            )
-            .bind(event_id.as_str())
-            .bind(json)
-            .bind(original)
-            .execute(&mut *tx)
-            .await?;
+        let json: &str = row.get("json");
+        if let Some(json) =
+            crate::types::with_event_signature(json, event_id, server, key_id, signature)?
+        {
+            sqlx::query("UPDATE events SET json = $2 WHERE event_id = $1")
+                .bind(event_id.as_str())
+                .bind(json)
+                .execute(&mut *tx)
+                .await?;
         }
         tx.commit().await?;
         Ok(())

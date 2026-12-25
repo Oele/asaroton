@@ -233,9 +233,9 @@ impl UserStore for SqliteStore {
         invites: bool,
     ) -> Result<i64> {
         let sql = if invites {
-            "SELECT COUNT(*) FROM events WHERE event_type='m.room.member' AND sender=? AND received_ts>=? AND NOT rejected AND NOT soft_failed AND json_extract(COALESCE(original_json,json),'$.content.membership')='invite'"
+            "SELECT COUNT(*) FROM events WHERE event_type='m.room.member' AND sender=? AND received_ts>=? AND NOT rejected AND NOT soft_failed AND json_extract(json,'$.content.membership')='invite'"
         } else {
-            "SELECT COUNT(DISTINCT room_id) FROM events WHERE event_type='m.room.member' AND state_key=? AND received_ts>=? AND NOT rejected AND NOT soft_failed AND json_extract(COALESCE(original_json,json),'$.content.membership')='join'"
+            "SELECT COUNT(DISTINCT room_id) FROM events WHERE event_type='m.room.member' AND state_key=? AND received_ts>=? AND NOT rejected AND NOT soft_failed AND json_extract(json,'$.content.membership')='join'"
         };
         Ok(sqlx::query_scalar(sql)
             .bind(user.as_str())

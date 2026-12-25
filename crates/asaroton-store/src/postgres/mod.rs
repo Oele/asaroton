@@ -31,6 +31,7 @@ crate::event_resign::resign_store!(
     "key_id",
     " FOR UPDATE"
 );
+crate::forget_redacted::forget_redacted_store!(PostgresStore, Postgres, pool, pool);
 crate::background::background_store!(
     PostgresStore,
     Postgres,
@@ -682,6 +683,10 @@ mod tests {
             (
                 56,
                 "685c249cf532f5c247b4eb468d444a0ce8fe031dfba2dfc23db7f038ed4dbc08acbfdb80a77553c332e67bf839da14f6",
+            ),
+            (
+                57,
+                "c9da0af36c9270fa6cd0a0026c06a75812a64dfb8fbf4471c302a61b26510ac76e78dbdadcc522a251dff3fb0383f1ea",
             ),
         ];
         let actual: Vec<(i64, String)> = MIGRATOR

@@ -345,10 +345,11 @@ async fn verify(store: &MySqlStore) {
     let (original, remaining): (String, i64) = sqlx::query_as(
         "SELECT original_json,(SELECT COUNT(*) FROM event_relations WHERE event_pk=e.id) FROM events e WHERE e.event_id=?"
     ).bind(relation.event_id().as_str().as_bytes()).fetch_one(&store.pool).await.unwrap();
-    let original_expected = relation
-        .with_signature("policy.test", "ed25519:a", "a".into())
-        .with_signature("policy.test", "ed25519:b", "b".into());
-    assert_eq!(original, canonical::to_string(original_expected.raw()));
+    assert_eq!(
+        original,
+        crate::kept_of_redacted(&canonical::to_string(relation.raw()))
+    );
+    assert!(!original.contains("related"));
     assert_eq!(remaining, 0);
     let active = store
         .sticky_events(primary(), base, 0, i64::MAX, 100)

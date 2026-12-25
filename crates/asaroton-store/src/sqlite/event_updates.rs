@@ -13,12 +13,17 @@ pub(super) async fn write_redacted(
     event_id: &EventId,
     redacted: &Pdu,
 ) -> Result<()> {
-    // The SQLite relation index excludes rows with an original_json. Saving the
-    // original and replacing the visible JSON removes the relation in the same write.
+    let current: Option<String> = sqlx::query_scalar("SELECT json FROM events WHERE event_id = ?")
+        .bind(event_id.as_str())
+        .fetch_optional(&mut *conn)
+        .await?;
+    // The SQLite relation index excludes rows with an original_json. Setting that and
+    // replacing the visible JSON removes the relation in the same write.
     sqlx::query(
-        "UPDATE events SET original_json = COALESCE(original_json, json), json = ?
+        "UPDATE events SET original_json = COALESCE(original_json, ?), json = ?
          WHERE event_id = ?",
     )
+    .bind(current.as_deref().map(crate::kept_of_redacted))
     .bind(canonical::to_string(redacted.raw()))
     .bind(event_id.as_str())
     .execute(&mut *conn)
@@ -55,27 +60,18 @@ impl SqliteStore {
     ) -> Result<()> {
         // Acquire the writer before reading so independent signers keep each other's keys.
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
-        let row: Option<(String, Option<String>)> =
-            sqlx::query_as("SELECT json, original_json FROM events WHERE event_id = ?")
-                .bind(event_id.as_str())
-                .fetch_optional(&mut *tx)
-                .await?;
-        if let Some((json, original)) = row {
-            let signed =
-                |json: &str| with_event_signature(json, event_id, server, key_id, signature);
-            let json = signed(&json)?;
-            let original = original.as_deref().map(signed).transpose()?.flatten();
-            if json.is_some() || original.is_some() {
-                sqlx::query(
-                    "UPDATE events SET json = COALESCE(?, json), original_json = COALESCE(?, original_json)
-                     WHERE event_id = ?",
-                )
+        let json: Option<String> = sqlx::query_scalar("SELECT json FROM events WHERE event_id = ?")
+            .bind(event_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await?;
+        if let Some(json) = json
+            && let Some(json) = with_event_signature(&json, event_id, server, key_id, signature)?
+        {
+            sqlx::query("UPDATE events SET json = ? WHERE event_id = ?")
                 .bind(json)
-                .bind(original)
                 .bind(event_id.as_str())
                 .execute(&mut *tx)
                 .await?;
-            }
         }
         tx.commit().await?;
         Ok(())

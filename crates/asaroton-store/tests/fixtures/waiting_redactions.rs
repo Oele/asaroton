@@ -256,6 +256,103 @@ pub(crate) async fn check_piles(db: &dyn Store, filed: impl AsyncFn(String) -> i
     }
 }
 
+/// The content of a redacted event is gone from the database: at once, and where an earlier
+/// version kept it, by the job that `migration` queues. `run` executes a statement, `read` one
+/// that gives a text.
+pub(crate) async fn check_forgotten(
+    db: &dyn Store,
+    migration: &str,
+    run: impl AsyncFn(String),
+    read: impl AsyncFn(String) -> Option<String>,
+) {
+    let room = Room::new(db, "!forget:far.test").await;
+    let original = async |id: &str| {
+        read(format!(
+            "SELECT original_json FROM events WHERE event_id='{id}'"
+        ))
+        .await
+    };
+    let everything = async |id: &str| {
+        let json = read(format!("SELECT json FROM events WHERE event_id='{id}'")).await;
+        format!("{} {:?}", json.unwrap(), original(id).await)
+    };
+    let root = room.message("@ann:far.test", "the root");
+    room.put(&root).await;
+    let thread = root.pdu.event_id();
+    let in_thread = json!({ "msgtype": "m.text", "body": "secret", "m.relates_to": {
+        "rel_type": "m.thread", "event_id": thread, "is_falling_back": true,
+        "m.in_reply_to": { "event_id": thread } } });
+    let gone = [
+        room.message("@ann:far.test", "secret"),
+        room.build("@ann:far.test", &in_thread, None),
+    ];
+    for event in &gone {
+        room.put(event).await;
+        room.redact(&room.redaction("@ann:far.test", event), LATER)
+            .await;
+        let left = everything(&id(event)).await;
+        assert!(!left.contains("secret"), "{left}");
+    }
+    let kept = [original(&id(&gone[0])).await, original(&id(&gone[1])).await];
+    assert_eq!(kept[0].as_deref(), Some("{}"));
+    assert_eq!(room.stored(&gone[0]).await.read_thread_root(), None);
+    assert_eq!(
+        room.stored(&gone[1]).await.read_thread_root().as_deref(),
+        Some(thread)
+    );
+
+    // As an earlier version left them, with more events in between than one batch reads, and one
+    // from before position 0, as history of another server is.
+    for n in 0..510 {
+        room.put(&room.message("@ann:far.test", &format!("number {n}")))
+            .await;
+    }
+    let last = room.message("@ann:far.test", "secret of the last");
+    room.put(&last).await;
+    room.redact(&room.redaction("@ann:far.test", &last), LATER)
+        .await;
+    let whole = asaroton_core::canonical::to_string(gone[1].pdu.raw());
+    for (event, before) in [
+        (&gone[0], "no JSON, but secret"),
+        (&gone[1], whole.as_str()),
+        (&last, "{\"content\":{\"body\":\"secret\"}}"),
+    ] {
+        let id = id(event);
+        run(format!(
+            "UPDATE events SET original_json='{before}' WHERE event_id='{id}'"
+        ))
+        .await;
+        assert!(everything(&id).await.contains("secret"));
+    }
+    run(format!(
+        "UPDATE events SET stream_ordering=-50000 WHERE event_id='{}'",
+        id(&gone[0])
+    ))
+    .await;
+    run("DELETE FROM background_jobs WHERE job_name='forget_redacted'".to_owned()).await;
+    run(migration.to_owned()).await;
+
+    db.set_background_enabled(false).await.unwrap();
+    assert!(!db.forget_redacted_step().await.unwrap());
+    db.set_background_enabled(true).await.unwrap();
+    let mut steps = 0;
+    while db.forget_redacted_step().await.unwrap() {
+        steps += 1;
+    }
+    assert_eq!(steps, 2, "batches");
+    assert_eq!(
+        [original(&id(&gone[0])).await, original(&id(&gone[1])).await],
+        kept
+    );
+    assert_eq!(original(&id(&last)).await.as_deref(), Some("{}"));
+    assert_eq!(original(&id(&root)).await, None);
+    assert!(room.stored(&last).await.redacted);
+    assert!(everything(&id(&root)).await.contains("the root"));
+    let jobs = db.background_jobs().await.unwrap();
+    let job = (jobs.iter().find(|j| j.job_name == "forget_redacted")).unwrap();
+    assert_eq!((job.phase.as_str(), job.repaired), ("complete", 3));
+}
+
 /// A row of `waiting_redactions`: the redaction, the event it names and the reach.
 pub(crate) type Filed = (String, String, &'static str);
 /// A user with the name and the picture that `room_memberships` has.

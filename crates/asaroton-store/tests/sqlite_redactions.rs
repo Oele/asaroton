@@ -66,3 +66,29 @@ async fn an_event_and_its_redaction_meet_in_any_order() {
     .await;
     waiting_redactions::check(&db).await;
 }
+
+#[tokio::test]
+async fn the_content_of_a_redacted_event_is_forgotten() {
+    let dir = tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("forgotten.sqlite").display());
+    let db = SqliteStore::connect(&url).await.unwrap();
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    let migration = MIGRATOR.iter().find(|m| m.version == 43).unwrap();
+    waiting_redactions::check_forgotten(
+        &db,
+        migration.sql.as_str(),
+        async |sql| {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .unwrap();
+        },
+        async |sql| {
+            sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        },
+    )
+    .await;
+}

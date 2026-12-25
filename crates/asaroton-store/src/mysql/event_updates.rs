@@ -1,4 +1,4 @@
-//! Redaction and countersigning preserve the first complete signed PDU.
+//! Redaction and countersigning of stored events.
 use asaroton_core::{Pdu, canonical};
 use ruma::EventId;
 use sqlx::{MySql, Transaction};
@@ -36,7 +36,8 @@ pub(super) async fn write_redacted(
     if let Some(signatures) = canonical::from_str(&current)?.remove("signatures") {
         visible.insert("signatures".to_owned(), signatures);
     }
-    sqlx::query("UPDATE events SET original_json=COALESCE(original_json,json), json=? WHERE id=?")
+    sqlx::query("UPDATE events SET original_json=COALESCE(original_json,?), json=? WHERE id=?")
+        .bind(crate::kept_of_redacted(&current))
         .bind(canonical::to_string(&visible))
         .bind(pk)
         .execute(&mut **tx)
@@ -60,7 +61,7 @@ impl MySqlStore {
         Ok(())
     }
 
-    /// Add or replace one server/key signature on the visible and original JSON.
+    /// Add or replace one server/key signature.
     pub async fn add_event_signature(
         &self,
         event_id: &EventId,
@@ -70,18 +71,21 @@ impl MySqlStore {
     ) -> Result<()> {
         let id = event_id.as_str().as_bytes();
         let mut tx = self.pool.begin().await?;
-        let row: Option<(i64, String, Option<String>)> = sqlx::query_as(
-            "SELECT id,json,original_json FROM events WHERE event_hash=UNHEX(SHA2(?,256)) AND event_id=? FOR UPDATE"
-        ).bind(id).bind(id).fetch_optional(&mut *tx).await?;
-        if let Some((pk, visible, original)) = row {
-            let signed =
-                |json: &str| with_event_signature(json, event_id, server, key_id, signature);
-            let visible = signed(&visible)?;
-            let original = original.as_deref().map(signed).transpose()?.flatten();
-            if visible.is_some() || original.is_some() {
-                sqlx::query("UPDATE events SET json=COALESCE(?,json),original_json=COALESCE(?,original_json) WHERE id=?")
-                    .bind(visible).bind(original).bind(pk).execute(&mut *tx).await?;
-            }
+        let row: Option<(i64, String)> = sqlx::query_as(
+            "SELECT id,json FROM events WHERE event_hash=UNHEX(SHA2(?,256)) AND event_id=? FOR UPDATE",
+        )
+        .bind(id)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((pk, json)) = row
+            && let Some(json) = with_event_signature(&json, event_id, server, key_id, signature)?
+        {
+            sqlx::query("UPDATE events SET json=? WHERE id=?")
+                .bind(json)
+                .bind(pk)
+                .execute(&mut *tx)
+                .await?;
         }
         tx.commit().await?;
         Ok(())

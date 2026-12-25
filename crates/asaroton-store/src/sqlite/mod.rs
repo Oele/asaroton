@@ -25,6 +25,7 @@ crate::event_resign::resign_store!(
     "key_id",
     ""
 );
+crate::forget_redacted::forget_redacted_store!(SqliteStore, Sqlite, readers, writer);
 crate::background::background_store!(
     SqliteStore,
     Sqlite,

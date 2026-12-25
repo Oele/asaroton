@@ -512,9 +512,9 @@ impl UserStore for PostgresStore {
         invites: bool,
     ) -> Result<i64> {
         let sql = if invites {
-            "SELECT COUNT(*) FROM events WHERE event_type='m.room.member' AND sender=$1 AND received_ts>=$2 AND NOT rejected AND NOT soft_failed AND (COALESCE(original_json,json)::json -> 'content' ->> 'membership')='invite'"
+            "SELECT COUNT(*) FROM events WHERE event_type='m.room.member' AND sender=$1 AND received_ts>=$2 AND NOT rejected AND NOT soft_failed AND (json::json -> 'content' ->> 'membership')='invite'"
         } else {
-            "SELECT COUNT(DISTINCT room_id) FROM events WHERE event_type='m.room.member' AND state_key=$1 AND received_ts>=$2 AND NOT rejected AND NOT soft_failed AND (COALESCE(original_json,json)::json -> 'content' ->> 'membership')='join'"
+            "SELECT COUNT(DISTINCT room_id) FROM events WHERE event_type='m.room.member' AND state_key=$1 AND received_ts>=$2 AND NOT rejected AND NOT soft_failed AND (json::json -> 'content' ->> 'membership')='join'"
         };
         Ok(sqlx::query_scalar(sql)
             .bind(user.as_str())
