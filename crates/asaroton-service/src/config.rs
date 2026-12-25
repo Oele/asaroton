@@ -29,6 +29,8 @@ pub struct Config {
     /// Remote Matrix identities this server may federate with. None means unrestricted.
     pub allowed_servers: Option<std::collections::BTreeSet<OwnedServerName>>,
     pub federation_whitelist_endpoint_enabled: bool,
+    /// Whether other servers are told the names of local users' devices.
+    pub share_device_names: bool,
     pub trusted_key_servers: Vec<OwnedServerName>,
     pub rate_limits: RateLimits,
     /// Users made server admins at startup.

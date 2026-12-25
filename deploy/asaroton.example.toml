@@ -52,6 +52,9 @@ bind = "0.0.0.0:8448"
 # trusted_key_servers = ["north.example.org"]
 # Let authenticated local users read the list via the Synapse-compatible client endpoint.
 # whitelist_endpoint_enabled = true
+# Tell other servers what the devices of local users are called, such as "Firefox on Linux".
+# Users of this server see each other's device names either way.
+# share_device_names = true
 # Serve .well-known/matrix/server so other servers use the reverse proxy on 443 instead of 8448.
 # well_known_server = "matrix.example.org:443"
 # Ceiling on outbound transactions per minute that carry only presence, typing, receipts or

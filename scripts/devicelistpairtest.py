@@ -4,7 +4,7 @@
 Bob is on the second server, alice on the first asks for his keys. Whatever he does to his
 devices, she is told and gets what his own server has, for hardly any requests to his server:
 a new device, a new name, a master key, a logout, changes while alice's server is down, and
-changes between leaving and coming back.
+changes between leaving and coming back. His server is set to share the names of devices.
 
 Needs what scripts/fedlab.py needs. Takes about half a minute.
 
@@ -105,5 +105,9 @@ def run(here, there):
     check(sorted(ask(here, a)["device_keys"]) == [phone], "a device that went while no room was shared is gone")
 
 
+def configure(_here, there):
+    there.federation_extra = "share_device_names = true"
+
+
 if __name__ == "__main__":
-    run_pair(run)
+    run_pair(run, configure=configure)

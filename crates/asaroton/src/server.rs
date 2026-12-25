@@ -289,6 +289,7 @@ pub(super) fn service_config(
         federation_disabled: config.federation.is_disabled(),
         allowed_servers: config.federation.allowed_servers.clone(),
         federation_whitelist_endpoint_enabled: config.federation.whitelist_endpoint_enabled,
+        share_device_names: config.federation.share_device_names,
         trusted_key_servers: trusted,
         rate_limits: {
             let rl = &config.rate_limiting;

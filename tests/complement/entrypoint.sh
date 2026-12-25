@@ -82,6 +82,8 @@ tls_key = "/etc/asaroton/tls.key"
 extra_ca_certs = ["/complement/ca/ca.crt"]
 # Everything in a Complement run lives on private Docker networks.
 allowed_internal_ranges = ["0.0.0.0/0", "::/0"]
+# A test expects the name of a device on another server, as Synapse's image is set to give it.
+share_device_names = true
 
 [registration]
 enabled = true

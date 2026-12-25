@@ -870,7 +870,7 @@ pub async fn user_devices(
             .store
             .get_device(&req.body.user_id, &device_id)
             .await?
-            .and_then(|d| d.display_name);
+            .and_then(|d| app.device_name_for_servers(d));
         resp.devices.push(d);
     }
     if let Some(k) = app
