@@ -10,7 +10,8 @@
 - `POST /v1/delayed_events/{delayId}/restart|send|cancel`: sending a sent one or cancelling a
   cancelled one succeeds, the opposite or a restart is a 409; a send that fails answers with
   the error and leaves the event scheduled.
-- The worker sends a due state event, and cancels one it cannot send, storing the error.
+- The worker sends a due state event, and cancels one it cannot send, storing the error. When the
+  database fails as it looks for due events, it looks again soon after (tracker #492).
 - An event sent from a delayed event carries `unsigned.delay_id` for its sender (in `/messages`,
   `/sync` and sliding sync, on every device), no `transaction_id`, and nothing for other users.
 - The unstable API is unchanged: an event that was sent or cancelled is gone there (404), and
@@ -22,7 +23,7 @@ Usage: scripts/delayedstabletest.py [--keep]
 """
 import json, time, urllib.parse, uuid
 
-from fedlab import check, run_lab
+from fedlab import base, check, query, run_lab, wait_for
 
 q = urllib.parse.quote
 UNSTABLE = "/_matrix/client/unstable/org.matrix.msc4140"
@@ -142,6 +143,15 @@ def run(hs, peers):
     err = v4.get("finalised", {}).get("error", {})
     check("event_id" not in v4.get("finalised", {}) and err.get("errcode") == "M_FORBIDDEN",
           f"one bob may not send is cancelled with the error ({v4.get('finalised')})")
+
+    # The database fails while an event comes due. Nothing else wakes the worker here.
+    st, r = schedule(a, "m.room.topic", {"delay_ms": 1500, "state_key": "", "content": {"topic": "set after a failure"}})
+    d6 = r.get("delay_id")
+    query(f"ALTER TABLE {base('delayed_events')} RENAME TO {base('delayed_events_away')}")
+    failed = wait_for(lambda: hs.log_lines("loading due delayed events failed"), 10)
+    query(f"ALTER TABLE {base('delayed_events_away')} RENAME TO {base('delayed_events')}")
+    sent = wait_for(lambda: "event_id" in get(a, d6)[1].get("finalised", {}), 10, 0.25)
+    check(failed and sent, f"one that came due while the database failed is sent soon after ({failed}, {get(a, d6)[1].get('finalised')})")
 
     # Errors and the unstable list.
     st, r = schedule(a, "m.room.message", {"delay_ms": 10 ** 12, "content": {}})

@@ -466,7 +466,7 @@ pub fn start_worker(services: Arc<Services>) {
         // The events that could not be sent just now, and when each is tried again.
         let mut failed: HashMap<String, tokio::time::Instant> = HashMap::new();
         loop {
-            let mut left_for_later = false;
+            let (mut left_for_later, mut known) = (false, true);
             failed.retain(|_, again| *again > tokio::time::Instant::now());
             match services.store.due_delayed_events(now_ts()).await {
                 Ok(due) => {
@@ -490,7 +490,10 @@ pub fn start_worker(services: Arc<Services>) {
                         }
                     }
                 }
-                Err(e) => tracing::warn!(error = %e, "loading due delayed events failed"),
+                Err(e) => {
+                    tracing::warn!(error = %e, "loading due delayed events failed");
+                    known = false;
+                }
             }
             if last_prune.is_none_or(|t| t.elapsed() >= PRUNE_EVERY) {
                 last_prune = Some(tokio::time::Instant::now());
@@ -507,10 +510,15 @@ pub fn start_worker(services: Arc<Services>) {
                     Err(e) => tracing::warn!(error = %e, "pruning delayed events failed"),
                 }
             }
-            let next = services.store.next_delayed_event_due().await.ok().flatten();
-            let mut wait = next.map_or(Duration::from_secs(60), |due| {
-                Duration::from_millis(u64::try_from(due - now_ts()).unwrap_or(0))
-            });
+            let mut wait = match services.store.next_delayed_event_due().await {
+                Ok(Some(due)) if known => {
+                    Duration::from_millis(u64::try_from(due - now_ts()).unwrap_or(0))
+                }
+                Ok(None) if known => Duration::from_secs(60),
+                // The database did not tell what is due: nothing else may wake the worker for
+                // an event that is.
+                _ => RETRY_AFTER,
+            };
             if left_for_later {
                 // Still due in the store: until the restart is written, which wakes the worker
                 // when it is done, or as long as the store fails. Don't spin on it meanwhile.
