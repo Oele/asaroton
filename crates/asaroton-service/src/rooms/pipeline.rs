@@ -434,22 +434,21 @@ impl Services {
         let (state, delta) = match pdu.state_tuple() {
             Some((ty, key)) => {
                 let d = vec![((ty, key.to_owned()), pdu.event_id().to_owned())];
-                let prev = ctx.state_group;
-                let base_delta = if prev.is_none() {
-                    // No reusable group: new full group from the current state plus this event.
-                    let mut full: std::collections::BTreeMap<_, _> =
-                        ctx.state_map().into_iter().collect();
-                    for (k, v) in d.clone() {
-                        full.insert(k, v);
+                // The state after several events has no group yet: it gets one. What the event
+                // replaces, and who may see it, is asked of the state before it.
+                let prev = match ctx.state_group {
+                    Some(group) => Some(group),
+                    None if ctx.state.is_empty() => None,
+                    None => {
+                        let before = ctx.state_map().into_iter().collect();
+                        let room = pdu.room_id();
+                        Some(self.store.create_state_group(room, None, &before).await?)
                     }
-                    full.into_iter().collect()
-                } else {
-                    d.clone()
                 };
                 (
                     EventState::New {
                         prev,
-                        delta: base_delta,
+                        delta: d.clone(),
                     },
                     Some(CurrentStateDelta {
                         upsert: d,

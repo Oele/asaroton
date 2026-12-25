@@ -1028,17 +1028,24 @@ impl Federation {
 
         // persist with state group
         let state = match pdu.state_tuple() {
-            Some((ty, key)) => EventState::New {
-                prev: before_group,
-                delta: match before_group {
-                    Some(_) => vec![((ty, key.to_owned()), pdu.event_id().to_owned())],
+            Some((ty, key)) => {
+                // The state before an event with several prev events has no group yet. It gets
+                // one: what the event replaces, and who may see it, is asked of that state.
+                let prev = match before_group {
+                    Some(group) => Some(group),
+                    None if state_before.is_empty() => None,
                     None => {
-                        let mut full = state::state_map_from_pdus(state_before.values());
-                        full.insert((ty, key.to_owned()), pdu.event_id().to_owned());
-                        full.into_iter().collect()
+                        let before = state::state_map_from_pdus(state_before.values());
+                        let before = before.into_iter().collect();
+                        let store = &self.services.store;
+                        Some(store.create_state_group(&room_id, None, &before).await?)
                     }
-                },
-            },
+                };
+                EventState::New {
+                    prev,
+                    delta: vec![((ty, key.to_owned()), pdu.event_id().to_owned())],
+                }
+            }
             None => match before_group {
                 Some(g) => EventState::Existing(g),
                 None => EventState::New {

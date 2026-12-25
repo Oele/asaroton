@@ -629,7 +629,9 @@ async fn state_and_auth_at(
     };
     let entries = match before {
         Some(g) => app.store.state_at_group(g).await?,
-        None => Vec::new(),
+        None if ev.pdu.event_type() == &ruma::events::TimelineEventType::RoomCreate => Vec::new(),
+        // An earlier version did not keep the state before an event with several prev events.
+        None => return Err(Error::not_found("State at this event is not known.")),
     };
     let state_ids: Vec<OwnedEventId> = entries.into_iter().map(|e| e.event_id).collect();
     let state_ids = only_in_room(app, room_id, state_ids).await?;
