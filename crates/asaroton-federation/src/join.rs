@@ -2171,7 +2171,7 @@ fn partial_join_state<'a>(
 }
 
 #[cfg(test)]
-mod resident_tests;
+pub(crate) mod resident_tests;
 
 #[cfg(test)]
 mod invite_v1_tests {

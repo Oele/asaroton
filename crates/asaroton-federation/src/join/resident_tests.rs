@@ -30,7 +30,7 @@ use crate::{Federation, FederationConfig};
 
 const VERSION: RoomVersionId = RoomVersionId::V12;
 
-fn config() -> asaroton_service::Config {
+pub(crate) fn config() -> asaroton_service::Config {
     asaroton_service::Config {
         server_name: owned_server_name!("resident.test"),
         default_room_version: VERSION,

@@ -14,6 +14,8 @@ asks it for his devices (`GET /user/devices`, or `POST /user/keys/query` for man
   - New cross-signing keys (`m.signing_key_update`) reach alice.
   - A server speaks for its own users only, and keys that name another user or device than
     the one they are listed under are not taken.
+  - A list that updates make too large is deleted. alice gets it from bob's server each time, until
+    it is small enough again.
   - While the other server is away alice gets what is here, without a `failures` entry, unless
     it is known to be out of date: then there are no keys and there is a `failures` entry.
   - After a restart the list is compared with the other server's once, or used as it is when
@@ -319,6 +321,38 @@ def run(hs, peers):
     server.gate.set()
     names, _, _ = ask(a_token, carol)
     check(names.get(carol) == held(carol) and server.count() == mark + 2, f"after one with a gap it is fetched once more ({names.get(carol)}, {server.count() - mark} requests)")
+
+    print("-- a list that gets too large to keep")
+    gina = mock.join(hs.fed, room, "gina")
+    rows = lambda: int(hs.query(f"SELECT COUNT(*) FROM device_keys WHERE user_id = '{gina}'")[0][0])
+
+    def grow(count):
+        for _ in range(count):
+            device, before = f"G{len(held(gina))}", server.user(gina)["stream_id"]
+            update(server.set(gina, device, keys=server.keys(gina, device, padding="x" * 15000)), before)
+
+    server.set(gina, "G0")
+    ask(a_token, gina)
+    since = sync(a_token, since)["next_batch"]
+    mark = server.count()
+    grow(60)
+    names, _, _ = ask(a_token, gina)
+    check(names.get(gina) == held(gina) and rows() == 61 and server.count() == mark, f"sixty large devices come with updates alone ({rows()} kept)")
+    since = sync(a_token, since)["next_batch"]
+    while rows() and len(held(gina)) < 100:
+        grow(1)
+    check(rows() == 0, f"with {len(held(gina))} of them none are kept any more ({rows()})")
+    got, since = told(a_token, since, gina)
+    names = [ask(a_token, gina)[0].get(gina) for _ in range(2)]
+    # Too large as well for what is read of the first kind of answer, so there is a second request.
+    fetches = [kind for kind, _ in server.asked[mark:]].count("devices")
+    check(got and names == [held(gina)] * 2 and fetches == 2, f"alice is told, and gets them all from their server each time ({[len(n or ()) for n in names]}, {fetches} times)")
+    check(rows() == 0, "which does not bring them back here")
+    for device in list(held(gina))[1:]:
+        server.remove(gina, device)
+    mark = server.count()
+    names = [ask(a_token, gina)[0].get(gina) for _ in range(2)]
+    check(names == [held(gina)] * 2 and rows() == 1 and server.count() == mark + 1, f"when there is only one left the list is kept again ({names}, {server.count() - mark} requests)")
 
     print("-- the other server is away")
     since = sync(a_token, since)["next_batch"]

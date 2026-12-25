@@ -22,6 +22,7 @@ fn note(stream_id: impl Into<Option<i64>>, applied: impl Into<Option<i64>>) -> N
         stream_id: stream_id.into(),
         applied: applied.into(),
         shared_since: 1,
+        size: None,
     }
 }
 
@@ -178,6 +179,7 @@ fn a_list_is_read_without_what_is_not_that_users() {
             { "device_id": "GOOD4", "keys": { "keys": ["k"] } },
             { "device_id": "GOOD5", "keys": { "keys": { "ed25519:GOOD5": "k\0" } } },
             { "device_id": "GOOD6", "keys": { "keys": { "ed25519:GOOD6": "k".repeat(20_000) } } },
+            { "device_id": "GOOD7", "keys": { "keys": {}, "number": 1e18 } },
             { "keys": good },
         ],
         "master_key": { "user_id": "@bea:example.org", "keys": { "ed25519:M": "M" } },
