@@ -416,7 +416,7 @@ impl Federation {
         // The resident server may have added its signature (restricted joins); prefer their copy.
         let join = match &room_state.event {
             Some(raw) => {
-                let obj = asaroton_core::canonical::from_str(raw.get())?;
+                let obj = crate::receive::event_object(raw.get())?;
                 let signed = self
                     .parse_and_verify_from(server, obj, rules, "join_response", Some(version))
                     .await?;
@@ -441,7 +441,7 @@ impl Federation {
         let keys = self
             .gather_keys(
                 events.filter_map(|raw| {
-                    let event = asaroton_core::canonical::from_str(raw.get()).ok()?;
+                    let event = crate::receive::event_object(raw.get()).ok()?;
                     Pdu::from_canonical(event, rules).ok()
                 }),
                 rules,
@@ -545,7 +545,7 @@ impl Federation {
     ) -> Option<Pdu> {
         // Nothing in here waits any more, and there can be tens of thousands of these.
         tokio::task::yield_now().await;
-        let obj = match asaroton_core::canonical::from_str(raw) {
+        let obj = match crate::receive::event_object(raw) {
             Ok(obj) => obj,
             Err(e) => {
                 tracing::warn!(%room_id, %server, error = %e, "leaving out a malformed event of the join response");
@@ -743,8 +743,7 @@ impl Federation {
             } else {
                 rejected.insert(p.event_id().to_owned());
             }
-            self.event_cache
-                .insert(p.event_id().to_owned(), p.with_rejected(!ok));
+            self.cache_event(p.event_id().to_owned(), p.with_rejected(!ok));
             batch.push(PersistEvent {
                 pdu: p.with_rejected(!ok),
                 state: EventState::Outlier,
@@ -829,8 +828,7 @@ impl Federation {
                 forward_extremities: Some(vec![join.event_id().to_owned()]),
             })
             .await?;
-        self.event_cache
-            .insert(join.event_id().to_owned(), join.clone());
+        self.cache_event(join.event_id().to_owned(), join.clone());
         services.notify_room_event(&join, persisted.stream_ordering);
         self.wake_departed(departed, persisted.stream_ordering);
         if let Err(e) = self
@@ -963,8 +961,7 @@ impl Federation {
                 .persist_checked(event, rules, &current, None)
                 .await?;
             services.store.forget_awaiting_auth(p.event_id()).await?;
-            self.event_cache
-                .insert(p.event_id().to_owned(), accepted.clone());
+            self.cache_event(p.event_id().to_owned(), accepted.clone());
             if !persisted.held_back {
                 services.notify_room_event(&accepted, persisted.stream_ordering);
             }
@@ -1155,7 +1152,7 @@ impl Federation {
                         "membership event was rejected before".into(),
                     ));
                 }
-                Some(known) => known.soft_failed,
+                Some(known) => known.soft_failed || !self.still_holds(room_id, pdu).await?,
                 None => false,
             },
         };
@@ -1164,6 +1161,21 @@ impl Federation {
             return Err(Error::Rejected(SOFT_FAILED.into()));
         }
         Ok(())
+    }
+
+    /// Whether the membership that `pdu` gave its user is the one they have now. One that comes a
+    /// second time is answered as the first time only then.
+    async fn still_holds(&self, room_id: &RoomId, pdu: &Pdu) -> Result<bool> {
+        let Some(user) = pdu.state_key().and_then(|k| <&UserId>::try_from(k).ok()) else {
+            return Ok(false);
+        };
+        let content: Value = serde_json::from_str(pdu.content().get())?;
+        let now = self.services.room_context(room_id).await?.membership(user);
+        let given = content["membership"].as_str();
+        // A knock has not lapsed because it was answered in the meantime.
+        let answered = given == Some("knock")
+            && matches!(now, Some(MembershipState::Invite | MembershipState::Join));
+        Ok(answered || given == now.as_ref().map(MembershipState::as_str))
     }
 
     /// After a membership event of ours was accepted by a resident server, tell the other
@@ -1371,6 +1383,9 @@ impl Federation {
             Error::Rejected("This homeserver has no local record of the room.".into())
         })?;
         let rules = room_version::rules(&room.room_version)?;
+        if !self.we_are_in_room_pub(room_id).await? {
+            return Err(Error::Rejected("this server is not in the room".into()));
+        }
         let pdu = self
             .parse_and_verify_from(origin, raw, &rules, "send_knock", Some(&room.room_version))
             .await?;
@@ -1434,7 +1449,7 @@ impl Federation {
                 .collect(),
         );
         let obj = match self.client.send(server, req).await {
-            Ok(resp) => asaroton_core::canonical::from_str(resp.event.get())?,
+            Ok(resp) => crate::receive::event_object(resp.event.get())?,
             Err(refusal) if falls_back_to_v1_invite(room_version, &refusal) => {
                 tracing::debug!(%server, error = %refusal, "retrying an invite over version 1 of the API");
                 match self
@@ -1566,6 +1581,9 @@ impl Federation {
             Error::Rejected("This homeserver has no local record of the room.".into())
         })?;
         let rules = room_version::rules(&room.room_version)?;
+        if !self.we_are_in_room_pub(room_id).await? {
+            return Err(Error::Rejected("this server is not in the room".into()));
+        }
         // Restricted joins: a join we authorised must carry our signature too, so add it
         // before the signature check that requires it. Only where make_join would have
         // vouched for the joiner: the auth rules check the named user's power, not whether
@@ -1632,24 +1650,23 @@ impl Federation {
         self.fan_out_own_event(room_id, pdu.event_id(), origin)
             .await;
 
-        // Respond with the state and auth chain *before* the join (its state group's parent).
-        let state_before = match services.store.state_group_before(pdu.event_id()).await? {
-            Some(group) => {
-                let ids: Vec<OwnedEventId> = services
-                    .store
-                    .state_at_group(group)
-                    .await?
-                    .into_iter()
-                    .map(|e| e.event_id)
-                    .collect();
-                services.store.get_events(&ids).await?
-            }
-            None => {
-                let mut s = services.store.current_state_pdus(room_id).await?;
-                s.retain(|e| e.pdu.event_id() != pdu.event_id());
-                s
-            }
+        // Respond with the state and auth chain *before* the join: its state group's parent. A join
+        // with several prev events that an earlier version stored has none; there it is the join's
+        // own group without the join. Never the room's current state, which can be of any time
+        // after the join.
+        let group = match services.store.state_group_before(pdu.event_id()).await? {
+            Some(group) => Some(group),
+            None => (services.store.get_event(pdu.event_id()).await?).and_then(|e| e.state_group),
         };
+        let Some(group) = group else {
+            return Err(Error::Rejected("the state at the join is not known".into()));
+        };
+        let ids: Vec<OwnedEventId> = (services.store.state_at_group(group).await?)
+            .into_iter()
+            .map(|e| e.event_id)
+            .filter(|id| id != pdu.event_id())
+            .collect();
+        let state_before = services.store.get_events(&ids).await?;
         let (state_before, servers_in_room) = if omit_members {
             let (state, servers) = partial_join_state(&state_before, pdu.sender());
             let state: Vec<asaroton_store::StoredEvent> = state.into_iter().cloned().collect();
@@ -1710,6 +1727,15 @@ impl Federation {
             Error::Rejected("This homeserver has no local record of the room.".into())
         })?;
         let ctx = services.room_context(room_id).await?;
+        let may_leave = match ctx.membership(user_id) {
+            Some(MembershipState::Join) => self.we_are_in_room_pub(room_id).await?,
+            // Also after the last of our users left: whom they invited can decline.
+            Some(MembershipState::Invite | MembershipState::Knock) => true,
+            _ => false,
+        };
+        if !may_leave {
+            return Err(Error::Rejected("user is not in the room".into()));
+        }
         let template = self.member_template(&ctx, user_id, &json!({ "membership": "leave" }))?;
         Ok((room.room_version, template))
     }

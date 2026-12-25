@@ -184,20 +184,23 @@ pub async fn request_openid_token(
     ))
 }
 
+/// The largest request for a call token: it names a room, a member and a proof of who asks.
+const MAX_TOKEN_REQUEST: usize = 64 * 1024;
+
 /// `POST /_matrix/federation/{v1,unstable/io.element.msc4195}/rtc/livekit/get_token`
 pub async fn federation_get_token(State(app): State<AppState>, request: Request) -> Response {
     let result = async {
         let (parts, body) = request.into_parts();
-        let bytes = axum::body::to_bytes(body, crate::extract::MAX_BODY_BYTES)
-            .await
-            .map_err(|e| Error::bad_json(e.to_string()))?;
+        let fed = app.fed()?;
+        // As for the other requests of servers: who asks comes before what they ask.
+        let keys = (fed.origin_keys(&parts.headers).await).map_err(Error::federation_auth)?;
+        let (bytes, memory) = crate::extract::federation_body(body, MAX_TOKEN_REQUEST).await?;
         let http_req = http::Request::from_parts(parts, bytes.as_ref());
-        let origin = app
-            .fed()?
-            .authenticate_request(&http_req)
-            .await
+        let origin = fed
+            .authenticate_request(keys, &http_req)
             .map_err(Error::federation_auth)?;
         let req: FederationGetTokenRequest = parse(&bytes)?;
+        drop(memory);
         let jwt = app.rtc_federation_get_token(&origin, req).await?;
         Ok::<_, Error>(json!({ "jwt": jwt }))
     }

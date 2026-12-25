@@ -348,7 +348,10 @@ impl Federation {
         let user = update.user_id;
         let device = update.device_id;
         // A server speaks for its own users only.
-        if user.server_name() != origin || device.as_str().contains('\0') {
+        if user.server_name() != origin
+            || user.as_str().len() > crate::receive::MAX_ID_BYTES
+            || device.as_str().contains('\0')
+        {
             return Ok(());
         }
         let content = if update.deleted == Some(true) {
@@ -377,7 +380,7 @@ impl Federation {
         update: SigningKeyUpdateContent,
     ) -> Result<()> {
         let user = update.user_id;
-        if user.server_name() != origin {
+        if user.server_name() != origin || user.as_str().len() > crate::receive::MAX_ID_BYTES {
             return Ok(());
         }
         let read = |json: &str| {

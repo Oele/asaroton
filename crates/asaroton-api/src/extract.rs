@@ -40,6 +40,35 @@ const MAX_FEDERATION_BODY_BYTES: usize = 20 * 1024 * 1024;
 /// takes up to ~40 times the size of its text (a 64 MiB array of zeros took 2.4 GB).
 const MAX_JSON_VALUE_BYTES: usize = 1024 * 1024;
 
+/// What the JSON of the federation requests that are checked at the same time may take in memory
+/// together, in units of [`MEMORY_UNIT`]. One request may take all of it.
+const MEMORY_SLOTS: usize = 512;
+const MEMORY_UNIT: usize = 1024 * 1024;
+static MEMORY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MEMORY_SLOTS);
+
+/// The body of a request that another server says it sent. To check its signature the body has to
+/// be read as values, before it is known who sent it. So its size is limited, and so is what is
+/// held for that at the same time: a small body passes at once, a large one may wait. Hold on to
+/// the permit while the signature is checked, and not while anything is waited for.
+pub(crate) async fn federation_body(
+    body: axum::body::Body,
+    limit: usize,
+) -> Result<(Bytes, Option<tokio::sync::SemaphorePermit<'static>>), Error> {
+    let too_large = |message: String| {
+        Error::matrix(ErrorKind::TooLarge, StatusCode::PAYLOAD_TOO_LARGE, message)
+    };
+    let bytes = (axum::body::to_bytes(body, limit).await).map_err(|e| too_large(e.to_string()))?;
+    let permit = match asaroton_core::canonical::memory_as_values(&bytes) / MEMORY_UNIT {
+        0 => None,
+        slots if slots <= MEMORY_SLOTS => {
+            let slots = u32::try_from(slots).unwrap_or(u32::MAX);
+            MEMORY.acquire_many(slots).await.ok()
+        }
+        _ => return Err(too_large("The request body holds too many values.".into())),
+    };
+    Ok((bytes, permit))
+}
+
 /// A literal final path segment used as a parameter by the Ruma endpoint.
 #[derive(Clone, Copy)]
 pub(crate) struct StaticPathArg(pub &'static str);
@@ -401,12 +430,10 @@ where
         // --- body -----------------------------------------------------------------------
         // A server is asked for its key before its body is read: a made-up origin then costs
         // no more than a cached key miss (tracker #141).
+        let mut origin_keys = None;
         if auth == Auth::Server {
-            services
-                .fed()?
-                .origin_key_known(&parts.headers)
-                .await
-                .map_err(Error::federation_auth)?;
+            let keys = services.fed()?.origin_keys(&parts.headers).await;
+            origin_keys = Some(keys.map_err(Error::federation_auth)?);
         }
         let limit = match auth {
             Auth::Server => MAX_FEDERATION_BODY_BYTES,
@@ -418,13 +445,20 @@ where
             _ if sender.is_some() => MAX_BODY_BYTES,
             _ => MAX_UNAUTHENTICATED_BODY_BYTES,
         };
-        let bytes = axum::body::to_bytes(body, limit).await.map_err(|e| {
-            Error::matrix(
-                ErrorKind::TooLarge,
-                StatusCode::PAYLOAD_TOO_LARGE,
-                e.to_string(),
-            )
-        })?;
+        let mut memory = None;
+        let bytes = if auth == Auth::Server {
+            let (bytes, permit) = federation_body(body, limit).await?;
+            memory = permit;
+            bytes
+        } else {
+            axum::body::to_bytes(body, limit).await.map_err(|e| {
+                Error::matrix(
+                    ErrorKind::TooLarge,
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    e.to_string(),
+                )
+            })?
+        };
         // Clients routinely send POST/PUT with no body where the spec body is all-optional.
         let bytes =
             if bytes.is_empty() && matches!(parts.method, http::Method::POST | http::Method::PUT) {
@@ -459,12 +493,12 @@ where
             bytes
         };
         let http_req = http::Request::from_parts(parts, bytes.as_ref());
-        let origin = if auth == Auth::Server {
+        let origin = if let Some(keys) = origin_keys {
             let fed = services.fed()?;
             let origin = fed
-                .authenticate_request(&http_req)
-                .await
+                .authenticate_request(keys, &http_req)
                 .map_err(Error::federation_auth)?;
+            drop(memory);
             if let Some(who) = &who {
                 who.server(&origin);
             }

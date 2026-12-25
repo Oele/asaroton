@@ -112,6 +112,13 @@ impl Services {
             .await
     }
 
+    /// Waits for the turn to add up the keys that are held of a server, and to store more.
+    pub async fn server_keys_turn(&self, server: &ServerName) -> TxnTurn<'_> {
+        self.txn_turns
+            .take(format!("\nserver keys\n{server}"))
+            .await
+    }
+
     /// Waits for the turn of a call in an interactive authentication session. A client that got
     /// no answer sends the last stage again, perhaps while the first is still being worked on.
     pub async fn uia_turn(&self, session: &str) -> TxnTurn<'_> {

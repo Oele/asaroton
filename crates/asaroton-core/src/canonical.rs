@@ -9,6 +9,54 @@ use serde::Serialize;
 
 use crate::{Error, Result};
 
+/// Memory that an object of one key takes at least, whatever its text takes.
+const OBJECT: usize = 640;
+/// Memory that any other value takes, or a key.
+const VALUE: usize = 64;
+
+/// About what the JSON text `json` takes in memory once it is read as values, at most.
+pub fn memory_as_values(json: &[u8]) -> usize {
+    let mut memory = json.len();
+    let (mut in_text, mut escaped, mut opened) = (false, false, false);
+    for byte in json {
+        if in_text {
+            in_text = escaped || *byte != b'"';
+            escaped = !escaped && *byte == b'\\';
+            continue;
+        }
+        match byte {
+            b'"' => in_text = true,
+            b'{' => memory += OBJECT,
+            // An empty object takes no more than another value.
+            b'}' if opened => memory -= OBJECT - VALUE,
+            b',' | b'[' | b':' => memory += VALUE,
+            _ => {}
+        }
+        if !byte.is_ascii_whitespace() {
+            opened = *byte == b'{';
+        }
+    }
+    memory
+}
+
+/// About what `object` takes in memory, at most.
+pub fn memory_of(object: &CanonicalJsonObject) -> usize {
+    fn of(value: &CanonicalJsonValue) -> usize {
+        VALUE
+            + match value {
+                CanonicalJsonValue::String(text) => text.len(),
+                CanonicalJsonValue::Array(items) => items.iter().map(of).sum(),
+                CanonicalJsonValue::Object(object) => memory_of(object),
+                _ => 0,
+            }
+    }
+    if object.is_empty() {
+        return 0;
+    }
+    let entries = object.iter().map(|(key, value)| key.len() + of(value));
+    OBJECT + entries.sum::<usize>()
+}
+
 /// Parse a JSON document into a canonical JSON object.
 pub fn from_slice(bytes: &[u8]) -> Result<CanonicalJsonObject> {
     let value: serde_json::Value = serde_json::from_slice(bytes)?;
@@ -79,6 +127,22 @@ fn canonical_type_name(v: &CanonicalJsonValue) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_is_estimated_from_the_values_and_not_from_the_texts() {
+        let objects = format!("[{}]", vec![r#"{"":0}"#; 1000].join(","));
+        assert!(memory_as_values(objects.as_bytes()) > 1000 * OBJECT);
+        // What looks like values inside a text is text, also after an escaped quote.
+        let text = format!(
+            r#"{{"body":"\"{}\\","n":[{{}},{{ }}]}}"#,
+            "{[:,".repeat(1000)
+        );
+        let read = from_str(&text).unwrap();
+        assert!(memory_as_values(text.as_bytes()) < text.len() + 2 * OBJECT);
+        assert!(memory_of(&read) < text.len() + 2 * OBJECT);
+        let nested = from_str(&format!(r#"{{"a":{objects}}}"#)).unwrap();
+        assert!(memory_of(&nested) > 1000 * OBJECT);
+    }
 
     #[test]
     fn sorts_keys_and_strips_whitespace() {

@@ -9,11 +9,7 @@
 //! (`allowed_internal_ranges`), as for URL previews (tracker #144). The servers listed in
 //! `insecure_http_servers` (test servers) are exempt: the operator named them.
 
-use std::{
-    net::{IpAddr, SocketAddr},
-    sync::Arc,
-    time::Duration,
-};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use asaroton_service::Services;
 use asaroton_store::{DiscoveryEntry, now_ts};
@@ -199,12 +195,7 @@ impl Discovery {
     /// hook.
     async fn install_override(&self, server_name: &ServerName, r: &Resolved) -> Result<()> {
         let exempt = self.insecure.iter().any(|s| s == server_name);
-        let literal = r
-            .host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<IpAddr>()
-            .ok();
+        let literal = outbound::literal_address(&r.host);
         if let Some(ip) = literal
             && !exempt
             && !outbound::permitted(&self.allowed, ip)
@@ -251,11 +242,7 @@ impl Discovery {
         let explicit_port = server_name.port();
 
         // 1. IP literal.
-        if let Ok(ip) = host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<IpAddr>()
-        {
+        if let Some(ip) = outbound::literal_address(host) {
             let port = explicit_port.unwrap_or(8448);
             return Ok((
                 Resolved {
@@ -285,11 +272,7 @@ impl Discovery {
         match self.well_known(server_name, insecure).await {
             Ok(Some((delegated, ttl))) => {
                 let d_host = delegated.host();
-                if let Ok(ip) = d_host
-                    .trim_start_matches('[')
-                    .trim_end_matches(']')
-                    .parse::<IpAddr>()
-                {
+                if let Some(ip) = outbound::literal_address(d_host) {
                     let port = delegated.port().unwrap_or(8448);
                     return Ok((
                         Resolved {
@@ -380,11 +363,7 @@ impl Discovery {
             &self.http_exempt
         } else {
             // A literal address in the URL is not resolved, so not checked by the client.
-            if let Ok(ip) = server_name
-                .host()
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .parse::<IpAddr>()
+            if let Some(ip) = outbound::literal_address(server_name.host())
                 && !outbound::permitted(&self.allowed, ip)
             {
                 return Err(Error::Discovery(

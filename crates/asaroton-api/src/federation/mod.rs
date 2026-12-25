@@ -374,7 +374,14 @@ pub async fn make_join(
 /// The event in a request's body. What is no JSON object, or has a number that an event may not
 /// have, is the other server's mistake.
 fn event_in(raw: &serde_json::value::RawValue) -> Result<CanonicalJsonObject> {
-    asaroton_core::canonical::from_str(raw.get()).map_err(|e| Error::bad_json(e.to_string()))
+    asaroton_federation::receive::event_object(raw.get()).map_err(|e| match e {
+        asaroton_federation::Error::Rejected(why) => Error::matrix(
+            ruma::api::error::ErrorKind::TooLarge,
+            http::StatusCode::PAYLOAD_TOO_LARGE,
+            why,
+        ),
+        e => Error::bad_json(e.to_string()),
+    })
 }
 
 /// The event sent to `send_join`/`send_leave`/`send_knock` must be a membership event of the
