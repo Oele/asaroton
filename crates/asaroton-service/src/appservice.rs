@@ -312,6 +312,9 @@ impl Services {
     /// Ask the appservices that may make `user` whether it exists; the appservice is expected
     /// to register it during the query. An appservice's own user is there by its registration,
     /// without a question.
+    ///
+    /// The failure of one is the answer only when the user is in a namespace that it has to
+    /// itself, so that no other can know. Otherwise the next one is asked.
     pub async fn query_appservice_user(&self, user: &UserId) -> Result<bool> {
         for a in self.appservices.all() {
             if a.sender == user {
@@ -320,11 +323,16 @@ impl Services {
             }
         }
         for a in self.appservices.all() {
-            if a.url.is_some()
-                && self.appservices.may_make_user(user, a)
-                && self.federation().appservice_query_user(&a.id, user).await?
-            {
-                return Ok(true);
+            if a.url.is_none() || !self.appservices.may_make_user(user, a) {
+                continue;
+            }
+            match self.federation().appservice_query_user(&a.id, user).await {
+                Ok(true) => return Ok(true),
+                Err(error) if a.owns_user(user) => return Err(error),
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(appservice = %a.id, %user, %error, "the question for a user failed");
+                }
             }
         }
         Ok(false)
@@ -343,20 +351,21 @@ impl Services {
         Ok(found)
     }
 
-    /// Ask the appservices that may make an alias for it; they create it during the query.
+    /// Ask the appservices that may make an alias for it; they create it during the query. The
+    /// failure of one counts as in [`Self::query_appservice_user`].
     async fn query_appservice_alias(&self, alias: &ruma::RoomAliasId) -> Result<bool> {
         for a in self.appservices.all() {
-            if a.url.is_some()
-                && self
-                    .appservices
-                    .check_new_alias(alias.as_str(), Some(a))
-                    .is_ok()
-                && self
-                    .federation()
-                    .appservice_query_alias(&a.id, alias)
-                    .await?
-            {
-                return Ok(true);
+            let may_make = self.appservices.check_new_alias(alias.as_str(), Some(a));
+            if a.url.is_none() || may_make.is_err() {
+                continue;
+            }
+            match self.federation().appservice_query_alias(&a.id, alias).await {
+                Ok(true) => return Ok(true),
+                Err(error) if a.owns_alias(alias.as_str()) => return Err(error),
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(appservice = %a.id, %alias, %error, "the question for an alias failed");
+                }
             }
         }
         Ok(false)

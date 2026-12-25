@@ -29,6 +29,8 @@ answers everything with an error. Checked:
   (tracker #477).
 - A service that answers the paths of the specification with an error is asked at the older ones:
   for users, aliases and lookups, and for the transactions (tracker #479).
+- A service that fails does not keep a user or an alias of another one from being found, and one
+  that nobody knows is not found. In a namespace that it has to itself its failure is the answer.
 - While a service takes its time to answer for a user, the room goes on (tracker #497).
 
 Needs what scripts/fedlab.py needs. Takes a few seconds.
@@ -111,7 +113,8 @@ NAMESPACES = {
     "logger": {"users": [{"exclusive": False, "regex": "@(bridge|guest_of_|logged_).*"}],
                "aliases": [{"exclusive": False, "regex": "#(bridged|shared|logged)_.*"}]},
     "veteran": {"users": [{"exclusive": True, "regex": "@veteran_.*"}], "aliases": [{"exclusive": True, "regex": "#veteran_.*"}]},
-    "broken": {"users": [{"exclusive": True, "regex": "@broken_.*"}], "aliases": []},
+    "broken": {"users": [{"exclusive": True, "regex": "@broken_.*"}, {"exclusive": False, "regex": "@logged_.*"}],
+               "aliases": [{"exclusive": False, "regex": "#logged_.*"}]},
 }
 PROTOCOLS = {"bridge": ["irc"], "logger": [], "veteran": ["icq"], "broken": ["irc", "broken"]}
 for name, namespaces in NAMESPACES.items():
@@ -457,6 +460,32 @@ def older_paths(hs, token):
     check(len(got) == 1 and got[0].startswith("transactions/"), f"it gets the events, once ({got})")
 
 
+def next_to_a_broken_one(hs, token):
+    print("-- a service that fails next to one that answers")
+    st, r = hs.req("POST", f"{API}/createRoom", {"preset": "public_chat"}, token)
+    assert st == 200, r
+    room = r["room_id"]
+
+    def register():
+        st, r = hs.req("POST", f"{API}/register", {"type": "m.login.application_service", "username": "logged_ada"}, LOGGER)
+        assert st == 200, r
+
+    def make_alias():
+        st, r = hs.req("PUT", f"{API}/directory/room/{quote(alias('logged_room'))}", {"room_id": room}, LOGGER)
+        assert st == 200, r
+
+    answers[user("logged_ada")] = register
+    answers[alias("logged_room")] = make_alias
+    st, r = hs.req("POST", f"{API}/rooms/{quote(room)}/invite", {"user_id": user("logged_ada")}, token)
+    check(st == 200, f"a user of the other one can be invited ({st}, {r.get('errcode')})")
+    st, r = hs.req("GET", f"{API}/directory/room/{quote(alias('logged_room'))}")
+    check(st == 200 and r.get("room_id") == room, f"and an alias of it leads to the room ({st}, {r.get('errcode')})")
+    st, r = hs.req("GET", f"{API}/directory/room/{quote(alias('logged_unknown'))}")
+    check(st == 404, f"an alias that the other one does not know is not found ({st}, {r.get('errcode')})")
+    st, r = hs.req("POST", f"{API}/rooms/{quote(room)}/invite", {"user_id": user("logged_unknown")}, token)
+    check(st == 404, f"nor is such a user ({st}, {r.get('errcode')})")
+
+
 def a_slow_answer(hs, token, admin):
     print("-- a service that takes its time to answer")
     st, r = hs.req("POST", f"{API}/createRoom", {}, token)
@@ -531,6 +560,7 @@ def run(hs, peers):
     questions_about_users(hs, peers["mock"], token)
     directories(hs, peers["mock"], token, r["access_token"])
     older_paths(hs, token)
+    next_to_a_broken_one(hs, token)
     a_slow_answer(hs, token, r["access_token"])
     deactivation(hs, token)
 
