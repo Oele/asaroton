@@ -423,15 +423,16 @@ impl SqliteStore {
         ))
     }
 
-    pub async fn gap_position_since(&self, room: &RoomId, since: i64) -> Result<Option<i64>> {
-        let result = sqlx::query_scalar("SELECT MIN(e.stream_ordering) FROM events e
+    pub async fn newest_gap(&self, room: &RoomId, after: i64, upto: i64) -> Result<Option<i64>> {
+        let result = sqlx::query_scalar("SELECT MAX(e.stream_ordering) FROM events e
             JOIN event_edges g ON g.event_id = e.event_id LEFT JOIN events p ON p.event_id = g.prev_event_id
-            WHERE e.room_id = ? AND e.stream_ordering > ? AND NOT e.rejected AND NOT e.outlier
+            WHERE e.room_id = ? AND e.stream_ordering > ? AND e.stream_ordering <= ? AND NOT e.rejected AND NOT e.outlier
               -- A redaction may be held back because its target lies in the gap.
               AND (NOT e.soft_failed OR EXISTS (SELECT 1 FROM waiting_redactions w WHERE w.event_id = e.event_id))
               AND (p.event_id IS NULL OR (p.room_id = e.room_id AND p.outlier))")
             .bind(room.as_str())
-            .bind(since)
+            .bind(after)
+            .bind(upto)
             .fetch_one(&self.readers)
             .await?;
         Ok(result)

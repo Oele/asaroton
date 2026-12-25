@@ -277,7 +277,14 @@ impl FederationHooks for Hooks {
         let ordering = services.store.reserve_backfill_orderings(1).await?.pop();
         match self
             .0
-            .process_pdu_inner(&server, pdu, &rules, true, false, ordering)
+            .process_pdu_inner(
+                &server,
+                pdu,
+                &rules,
+                true,
+                crate::receive::Arrival::Alone,
+                ordering,
+            )
             .await
         {
             Ok(_) => Ok(Some((event_id, t))),

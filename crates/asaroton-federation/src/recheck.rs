@@ -19,7 +19,7 @@ use ruma::{EventId, OwnedEventId, OwnedServerName, RoomId, room_version_rules::R
 
 use crate::{
     Federation, Result,
-    receive::{AUTH_UNAVAILABLE, Outcome, auth_event_ids},
+    receive::{AUTH_UNAVAILABLE, Arrival, Outcome, auth_event_ids},
 };
 
 /// How many listed events one round looks at.
@@ -188,7 +188,7 @@ impl Federation {
             return Ok(());
         }
         let outcome = self
-            .process_pdu_inner(via, pdu.clone(), &rules, false, false, None)
+            .process_pdu_inner(via, pdu.clone(), &rules, false, Arrival::Alone, None)
             .await?;
         match outcome {
             Outcome::Rejected(reason) if reason.starts_with(AUTH_UNAVAILABLE) => {
@@ -251,7 +251,9 @@ impl Federation {
                 continue;
             }
             let pdu = ev.pdu.with_rejected(false);
-            match Box::pin(self.process_pdu_inner(&origin, pdu, rules, false, false, None)).await {
+            match Box::pin(self.process_pdu_inner(&origin, pdu, rules, false, Arrival::Alone, None))
+                .await
+            {
                 Ok(Outcome::Accepted | Outcome::SoftFailed) => restored += 1,
                 Ok(_) => {}
                 Err(e) => {

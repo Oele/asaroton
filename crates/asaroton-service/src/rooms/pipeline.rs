@@ -158,9 +158,20 @@ impl Services {
     /// when the wait began, and an invitation, or a room created or joined on another device,
     /// concerns a room that was not among them yet.
     pub fn notify_room_event(&self, pdu: &Pdu, stream_ordering: i64) {
+        self.wake_for_room_event(pdu, stream_ordering, true);
+    }
+
+    /// Like [`Self::notify_room_event`], but devices are not notified: for all but the newest
+    /// of the events that were missed for a while and come in together.
+    pub fn notify_missed_room_event(&self, pdu: &Pdu, stream_ordering: i64) {
+        self.wake_for_room_event(pdu, stream_ordering, false);
+    }
+
+    fn wake_for_room_event(&self, pdu: &Pdu, stream_ordering: i64, push: bool) {
         let mut wake = vec![Notification::RoomEvent {
             room_id: pdu.room_id().to_owned(),
             stream_ordering,
+            push,
         }];
         if pdu.event_type() == &TimelineEventType::RoomMember
             && let Some(user) = pdu.state_key().and_then(|k| OwnedUserId::try_from(k).ok())

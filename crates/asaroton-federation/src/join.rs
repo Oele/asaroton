@@ -33,6 +33,7 @@ use crate::{
     Error, Federation, Result,
     ask::{NEXT_SERVER_AFTER, first_answer, most_telling},
     keys::{GatheredKeys, KeySource},
+    missing::{Allowance, Prepared, StatesAt},
     receive::Outcome,
 };
 
@@ -313,6 +314,12 @@ impl Federation {
         };
         let checked = checking.elapsed();
         let (state_count, chain_count) = (state_events.len(), auth_chain.len());
+        let prepared = if self.we_are_in_room(room_id).await? {
+            self.fetch_missing(server, &join, &rules, &mut Allowance::default())
+                .await?
+        } else {
+            Prepared::default()
+        };
         let guard = services.lock_room(room_id).await;
         let storing = Instant::now();
         let join_event_id = join.event_id().to_owned();
@@ -320,7 +327,9 @@ impl Federation {
             // Only to have the join granted (a restricted room) did it go through another
             // server. What that server knows of the room can be older than what is here, so it
             // is an event like any other, and not a new start (tracker #485).
-            let taken = self.take_granted_join(server, join, &rules).await?;
+            let taken = self
+                .take_granted_join(server, join, &rules, &prepared.states)
+                .await?;
             if matches!(taken, JoinAttempt::Refused(_)) {
                 // Not under the lock: that server can be waiting for us to take an invitation,
                 // with the room locked there.
@@ -586,9 +595,10 @@ impl Federation {
         via: &ServerName,
         join: Pdu,
         rules: &RoomVersionRules,
+        states: &StatesAt,
     ) -> Result<JoinAttempt> {
         let event_id = join.event_id().to_owned();
-        let refusal = match self.process_pdu(via, join, rules, false).await? {
+        let refusal = match self.process_pdu(via, join, rules, states).await? {
             Outcome::Accepted | Outcome::AlreadyKnown => return Ok(JoinAttempt::Joined),
             Outcome::Rejected(reason) => reason,
             Outcome::SoftFailed => "the room's state here does not allow it".to_owned(),
@@ -1132,7 +1142,7 @@ impl Federation {
                 origin,
                 room_id,
                 pdu.to_federation_json_with_id(rules),
-                false,
+                &mut Allowance::default(),
             )
             .await?;
         let soft_failed = match outcome {
@@ -1919,6 +1929,7 @@ impl Federation {
                 asaroton_service::Notification::RoomEvent {
                     room_id: room_id.to_owned(),
                     stream_ordering: at,
+                    push: true,
                 },
             ],
         );

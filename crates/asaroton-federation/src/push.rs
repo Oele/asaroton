@@ -244,6 +244,7 @@ impl Live {
                     let Notification::RoomEvent {
                         room_id,
                         stream_ordering,
+                        push,
                     } = &*n
                     else {
                         continue;
@@ -261,6 +262,9 @@ impl Live {
                         if let Some(oldest) = self.seen.pop_first() {
                             self.floor = self.floor.max(oldest);
                         }
+                    }
+                    if !push {
+                        continue;
                     }
                     self.with_pushers.refresh(&self.services).await;
                     if self.with_pushers.users.is_empty() {
