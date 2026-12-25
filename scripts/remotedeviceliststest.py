@@ -14,6 +14,7 @@ asks it for his devices (`GET /user/devices`, or `POST /user/keys/query` for man
   - New cross-signing keys (`m.signing_key_update`) reach alice.
   - A server speaks for its own users only, and keys that name another user or device than
     the one they are listed under are not taken.
+  - alice's own signature on bob's master key comes with it, for her and for nobody else.
   - A list that updates make too large is deleted. alice gets it from bob's server each time, until
     it is small enough again.
   - While the other server is away alice gets what is here, without a `failures` entry, unless
@@ -288,6 +289,15 @@ def run(hs, peers):
     check(got and server.count() == mark, f"after many updates that need a request alice is told without one ({server.count() - mark})")
     names, _, _ = ask(a_token, bob)
     check(names.get(bob) == held(bob) and server.count() == mark + 1, f"and it is made when she asks ({server.count() - mark})")
+
+    print("-- alice verifies bob")
+    master = server.user(bob)["cross"]["master_key"]
+    signed = {alice: {"ed25519:USER_SIGNING": b64(os.urandom(64))}}
+    st, r = hs.req("POST", "/_matrix/client/v3/keys/signatures/upload", {bob: {next(iter(master["keys"].values())): {**master, "signatures": signed}}}, a_token)
+    assert st == 200 and not r.get("failures"), r
+    erin, e_token = hs.register("erin")
+    seen = [ask(token, bob)[1]["master_keys"][bob] for token in (a_token, e_token)]
+    check(seen == [{**master, "signatures": signed}, master], f"her signature on his master key is there for her, and not for erin ({[k.get('signatures') for k in seen]})")
 
     print("-- updates during a fetch")
     carol = mock.join(hs.fed, room, "carol")

@@ -930,6 +930,15 @@ impl Federation {
                 Err(e) => answer.fail(user.server_name(), &e),
             }
         }
+        // The viewer's own signatures, by which their devices know whom they verified. The
+        // other server has never seen them.
+        for (user, key) in &mut answer.master_keys {
+            if let Ok(user) = <&UserId>::try_from(user.as_str()) {
+                self.services
+                    .add_master_key_signatures(user, Some(viewer), key)
+                    .await?;
+            }
+        }
         Ok(answer.into_json())
     }
 

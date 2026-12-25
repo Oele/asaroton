@@ -882,12 +882,25 @@ impl Services {
         let Some(mut key) = self.store.get_cross_signing_key(user, "master").await? else {
             return Ok(None);
         };
+        self.add_master_key_signatures(user, viewer, &mut key)
+            .await?;
+        Ok(Some(key))
+    }
+
+    /// Adds the signatures to the master key of a user, of this server or of another one, that
+    /// are kept here and that `viewer` may see.
+    pub async fn add_master_key_signatures(
+        &self,
+        user: &UserId,
+        viewer: Option<&UserId>,
+        key: &mut Value,
+    ) -> Result<()> {
         for (signer, key_id, sig) in self.store.key_signatures(user, "master").await? {
             if signer == *user || viewer == Some(signer.as_ref()) {
                 key["signatures"][signer.as_str()][key_id] = json!(sig);
             }
         }
-        Ok(Some(key))
+        Ok(())
     }
 
     /// Sends every device of a local user that carries its owner's signature to the servers
