@@ -256,6 +256,91 @@ pub(crate) async fn check_piles(db: &dyn Store, filed: impl AsyncFn(String) -> i
     }
 }
 
+/// A row of `waiting_redactions`: the redaction, the event it names and the reach.
+pub(crate) type Filed = (String, String, &'static str);
+/// A user with the name and the picture that `room_memberships` has.
+pub(crate) type Named = (String, Option<&'static str>, Option<&'static str>);
+
+/// What is there from before the server settled it itself goes with a migration (tracker #496).
+/// `migrate` puts these rows in, runs the statements of that migration twice, as after a stop
+/// halfway, and gives the redactions that still wait.
+pub(crate) async fn check_leftovers(
+    db: &dyn Store,
+    migrate: impl AsyncFn(Vec<Filed>, Vec<Named>) -> Vec<String>,
+) {
+    let room = Room::new(db, "!leftovers:far.test").await;
+    let elsewhere = Room::new(db, "!leftovers:bad.test").await;
+    let mut here = room.message("@a:far.test:8448", "here");
+    here.pdu = here.pdu.with_rejected(true);
+    room.put(&here).await;
+    let gone = room.message("@a:far.test:8448", "not here");
+    let (mut filed, mut stay) = (Vec::new(), Vec::new());
+    for (n, (target, from, by, reach, stays)) in [
+        (&here, &room, "@b:far.test:8448", "server", true),
+        (&here, &room, "@b:far.test", "server", false),
+        (&here, &room, "@a:bad.test:8448", "server", false),
+        (&here, &elsewhere, "@a:far.test:8448", "room", false),
+        (&here, &room, "@b:far.test:8448", "sender", false),
+        (&here, &room, "@a:far.test:8448", "sender", true),
+        (&here, &room, "@a:bad.test", "room", true),
+        (&here, &room, "@b:here.test", "room", false),
+        (&here, &room, "@c:far.test:8448", "server", false),
+        (&gone, &room, "@a:bad.test", "server", true),
+        (&gone, &room, "@b:bad.test", "server", false),
+        (&gone, &room, "@a:bad.test:8448", "server", true),
+        (&gone, &elsewhere, "@a:bad.test", "server", true),
+        (&gone, &room, "@a:bad.test", "room", true),
+        (&gone, &room, "@b:here.test", "room", false),
+        (&gone, &room, "@a:here.test", "sender", true),
+        (&gone, &room, "@b:here.test", "sender", true),
+        (&gone, &room, "@B:here.test", "sender", true),
+        (&gone, &room, "@b:here.test", "sender", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut redaction = from.build(by, &json!({ "reason": n }), Some(&target.pdu));
+        redaction.soft_failed = true;
+        from.put(&redaction).await;
+        filed.push((id(&redaction), id(target), reach));
+        if stays {
+            stay.push(id(&redaction));
+        }
+    }
+
+    // Two are redacted, one had that done to an older membership, and one is as it was.
+    let users = ["@name", "@picture", "@again", "@whole"].map(|name| format!("{name}:far.test"));
+    for user in &users[..3] {
+        let join = room.join(user, "old");
+        room.put(&join).await;
+        room.redact(&room.redaction(user, &join), LATER).await;
+    }
+    for user in &users[2..] {
+        room.put(&room.join(user, "new")).await;
+    }
+    let named = vec![
+        (users[0].clone(), Some("old"), None),
+        (users[1].clone(), None, Some("mxc://far.test/picture")),
+    ];
+
+    let mut left = migrate(filed, named).await;
+    left.sort();
+    stay.sort();
+    assert_eq!(left, stay);
+    let members = db.members(&room.id, Some("join")).await.unwrap();
+    assert_eq!(members.len(), users.len());
+    for member in members {
+        let whole = users[2..].contains(&member.user_id.to_string());
+        let shown = (member.display_name.as_deref(), member.avatar_url.as_deref());
+        let expected = if whole {
+            (Some("new"), Some("mxc://far.test/picture"))
+        } else {
+            (None, None)
+        };
+        assert_eq!(shown, expected, "{}", member.user_id);
+    }
+}
+
 /// A redacted membership takes the name and the picture along from the list of members.
 async fn members(db: &dyn Store) {
     let room = Room::new(db, "!members:far.test").await;
