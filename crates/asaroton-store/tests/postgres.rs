@@ -5758,7 +5758,16 @@ mod waiting_redactions;
 
 #[sqlx::test(migrations = "./migrations")]
 async fn an_event_and_its_redaction_meet_in_any_order(pool: PgPool) {
-    waiting_redactions::check(&PostgresStore::from_pool(pool)).await;
+    let db = PostgresStore::from_pool(pool.clone());
+    waiting_redactions::check_piles(&db, async |target| {
+        sqlx::query_scalar("SELECT count(*) FROM waiting_redactions WHERE redacts = $1")
+            .bind(target)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    })
+    .await;
+    waiting_redactions::check(&db).await;
 }
 
 #[path = "fixtures/departures.rs"]
