@@ -13,7 +13,10 @@ On two throwaway servers, with a room of the other one:
     that they stay on their way. A topic that Alice sets there does not get here in the same way;
   * Carl joins, which only the other server can grant: Dave is still in the room, can send, and
     his app hears nothing of a leave; Ann's new name stays, and the topic comes along;
-  * once the other server stores events again, both agree on the members, and messages go both ways.
+  * once the other server stores events again, both agree on the members, and messages go both ways;
+  * in another room Bea has removed Alice, which the other server does not know yet. It grants Dora's
+    join in Alice's name. That does not hold here, so Dora gets an error, and the other server hears
+    that she is not in the room after all.
 
 Needs what scripts/fedlab.py needs. Takes about 20 seconds.
 
@@ -108,6 +111,26 @@ def scenario(here, there):
     check(wait_for(lambda: {"dave-is-here", "carl-is-here"} <= bodies(there, a), 60, 0.5), f"what they say arrives at the other server ({bodies(there, a)})")
     check(wait_for(lambda: set(members(there, a)) == {alice, ann, carl, dave}, 20, 0.5), f"which has all four as well ({sorted(members(there, a))})")
     check(say(there, a, "alice-is-here")[0] == 200 and wait_for(lambda: "alice-is-here" in bodies(here, d), 20, 0.5), "and what Alice says arrives here")
+
+    (bea, e), (dora, o) = here.register("bea"), here.register("dora")
+    room = ok(there, "POST", "/createRoom", {
+        "preset": "private_chat", "room_version": "11", "power_level_content_override": {"invite": 50, "events": {}, "users": {alice: 60, bea: 100}},
+        "initial_state": [{"type": "m.room.join_rules", "state_key": "", "content": {
+            "join_rule": "restricted", "allow": [{"type": "m.room_membership", "room_id": allowed}]}}]}, a)["room_id"]
+    assert [join(allowed, token)[0] for token in (e, o)] == [200, 200]
+    assert wait_for(lambda: {bea, dora} <= set(ok(there, "GET", f"/rooms/{q(allowed)}/joined_members", None, a)["joined"]), 20)
+    st, r = join(room, e)
+    assert st == 200, (st, r)
+    block(there, f"({{row}}event_type = 'm.room.power_levels' OR {{row}}event_type = 'm.room.member' AND {{row}}state_key = '{alice}')")
+    ok(here, "POST", f"/rooms/{q(room)}/kick", {"user_id": alice}, e)
+    # Nobody here can vouch for a join any more.
+    ok(here, "PUT", f"/rooms/{q(room)}/state/m.room.power_levels", {"invite": 50, "users": {alice: 60}}, e)
+    check(set(members(there, a)) == {alice, bea} and set(members(here, e)) == {bea}, "Bea removes Alice from another room, which the other server does not know yet")
+    st, r = join(room, o)
+    check(st == 403 and set(members(here, e)) == {bea}, f"it grants Dora's join in the name of Alice, which does not hold here ({st}, {r})")
+    check(any("does not hold here" in line for line in here.log_lines("another server granted")), "for that reason")
+    check(set(members(there, a)) == {alice, bea}, f"and she is no member at the other server either ({sorted(members(there, a))})")
+    unblock(there)
 
 
 if __name__ == "__main__":
