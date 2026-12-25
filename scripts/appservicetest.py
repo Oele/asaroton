@@ -32,6 +32,8 @@ answers every question with an error. Checked:
 - A service that fails does not keep a user or an alias of another one from being found, and one
   that nobody knows is not found. In a namespace that it has to itself its failure is the answer.
 - While a service takes its time to answer for a user, the room goes on.
+- A transaction whose answer is lost comes again as it was, with the same ID, also from a server
+  that was started again. What happened meanwhile comes in the next one.
 - The end of a room for a service is told: what came before the last of its users left, was kicked
   or was banned, that event itself, and nothing after it. So is an invitation from another server,
   and that state resolution put a user out of the room (all tracker #497).
@@ -550,6 +552,32 @@ def say(hs, token, room, text):
     return r["event_id"]
 
 
+def lost_answers(hs, token):
+    print("-- a transaction whose answer is lost")
+    room = room_with(hs, token, "bridged_reader")
+    lost.clear()
+    losing.add("bridge")
+    texts = [say(hs, token, room, "first")]
+    assert wait_for(lambda: lost, 10), "the bridge gets nothing"
+    txn = lost[0][1]
+    texts.append(say(hs, token, room, "second"))
+    # Each time the service is tried at two paths.
+    check(wait_for(lambda: len(lost) >= 6, 20), f"it is tried again ({len(lost)} requests)")
+    same = [("bridge", txn, texts[:1])]
+    check(all([got] == same for got in lost), f"with the same ID and the same event, not with what was said meanwhile {lost}")
+    hs.stop()
+    lost.clear()
+    hs.start()
+    texts.append(say(hs, token, room, "third"))
+    check(wait_for(lambda: len(lost) >= 4, 20) and all([got] == same for got in lost), f"also by a server that was started again {lost}")
+    before = len(delivered)
+    losing.clear()
+    check(wait_for(lambda: len(told(room=room)) >= 4, 20), "it arrives in the end")
+    got = [(path.rpartition("/")[2], [e["event_id"] for e in events]) for service, path, events in delivered[before:] if service == "bridge"]
+    check(got[:1] == [(txn, texts[:1])] and [e for _, events in got for e in events] == texts and len({i for i, _ in got}) == len(got),
+          f"and what was said meanwhile after it, once and with IDs of its own {got}")
+
+
 def last_leaves(hs, mock, token):
     print("-- the end of a room for a service")
     ends = [("left", "leave", BRIDGE), ("was kicked", "kick", token), ("was banned", "ban", token)]
@@ -651,6 +679,7 @@ def run(hs, peers):
     older_paths(hs, token)
     next_to_a_broken_one(hs, token)
     a_slow_answer(hs, token, r["access_token"])
+    lost_answers(hs, token)
     last_leaves(hs, peers["mock"], token)
     deactivation(hs, token)
 
