@@ -28,6 +28,22 @@ pub(super) async fn write_redacted(
     .bind(event_id.as_str())
     .execute(&mut *conn)
     .await?;
+    // The event that this one redacted holds a copy of it.
+    for target in crate::redactions::named_targets(current.as_deref().unwrap_or_default()) {
+        let json: Option<String> = sqlx::query_scalar("SELECT json FROM events WHERE event_id = ?")
+            .bind(&target)
+            .fetch_optional(&mut *conn)
+            .await?;
+        if let Some(json) =
+            json.and_then(|json| crate::redactions::with_redacted_redaction(&json, redacted))
+        {
+            sqlx::query("UPDATE events SET json = ? WHERE event_id = ?")
+                .bind(json)
+                .bind(&target)
+                .execute(&mut *conn)
+                .await?;
+        }
+    }
     // What was sent with a delay is kept there for some days, for its sender.
     sqlx::query(
         "UPDATE delayed_events SET content = '{}'

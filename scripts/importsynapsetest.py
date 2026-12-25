@@ -130,6 +130,13 @@ def live(server):
     reply = send(server, b, room, "in the thread", "t2", **{"m.relates_to": {"rel_type": "m.thread", "event_id": first}})
     gone = send(server, a, room, "a secret pelican", "t3")
     request(server, "PUT", f"/rooms/{q(room)}/redact/{q(gone)}/t4", a, {})
+    # Synapse also keeps a redaction by someone who may not redact the event it names: Bob's
+    # is made to name a message of Alice.
+    own = send(server, b, room, "bob takes this back", "t5")
+    by_bob = request(server, "PUT", f"/rooms/{q(room)}/redact/{q(own)}/t6", b, {})["event_id"]
+    kept = send(server, a, room, "alice keeps this", "t7")
+    subprocess.run(["psql", "-qX", "-v", "ON_ERROR_STOP=1", server.database, "-c",
+                    f"UPDATE redactions SET redacts = '{kept}' WHERE event_id = '{by_bob}'"], check=True)
     request(server, "PUT", f"/user/{me}/account_data/org.example.box", a, {"label": "kitchen \U0001f95e"})
     request(server, "PUT", f"/user/{me}/rooms/{q(room)}/tags/m.favourite", a, {"order": 0.5})
     chosen = request(server, "POST", f"/user/{me}/filter", a, {"room": {"timeline": {"limit": 7}}})["filter_id"]
@@ -143,7 +150,7 @@ def live(server):
         request(server, "PUT", f"/directory/list/appservice/{network}/{q(room)}", f"as_{service}", {"visibility": "public"})
     device = request(server, "GET", "/account/whoami", b)["device_id"]
     request(server, "PUT", f"/sendToDevice/m.test/{uuid.uuid4().hex}", a, {"messages": {bob: {device: {"box": 1}}}})
-    return dict(alice=alice, a=a, b=b, room=room, first=first, reply=reply, gone=gone, filter=chosen,
+    return dict(alice=alice, a=a, b=b, room=room, first=first, reply=reply, gone=gone, kept=kept, filter=chosen,
                 media=urllib.parse.urlsplit(upload["content_uri"]))
 
 
@@ -153,7 +160,8 @@ def verify(hs, left, key, where):
     ours, theirs = request(hs, "GET", "/sync?timeout=0", a), request(hs, "GET", "/sync?timeout=0", b)
     seen = [event["content"].get("body") for event in ours["rooms"]["join"][room]["timeline"]["events"]
             if event["type"] == "m.room.message"]
-    say(seen == ["the walrus was running", "in the thread", None], f"the session of before, with the messages ({seen})")
+    say(seen == ["the walrus was running", "in the thread", None, "bob takes this back",
+                   "alice keeps this"], f"the session of before, with the messages ({seen})")
     inbox = [event["content"] for event in theirs.get("to_device", {}).get("events", [])]
     say(inbox == [{"box": 1}], "the to-device message that was waiting")
     new = send(hs, b, room, "from the new house", "n1")
@@ -164,6 +172,8 @@ def verify(hs, left, key, where):
         "room_events": {"search_term": words}}})["search_categories"]["room_events"]["results"]]
     say(found("walrus run") == [left["first"]] and found("pelican") == [], "search")
     say(request(hs, "GET", f"/rooms/{q(room)}/event/{q(left['gone'])}", a)["content"] == {}, "the redaction holds")
+    say(request(hs, "GET", f"/rooms/{q(room)}/event/{q(left['kept'])}", a)["content"]["body"] == "alice keeps this",
+        "a redaction by someone who may not redact the event does nothing")
     status, thread = hs.req("GET", f"/_matrix/client/v1/rooms/{q(room)}/relations/{q(left['first'])}/m.thread", None, a)
     say(status == 200 and [e["event_id"] for e in thread["chunk"]] == [left["reply"]], "the thread")
     say(request(hs, "GET", f"/directory/room/{q('#moving:' + NAME)}", a)["room_id"] == room, "the alias")
@@ -209,6 +219,7 @@ def bring_over(source, data, kind, work, storages, left, key):
         return
     check("no registration with that ID" in done.stdout and '"forgotten"' in done.stdout,
           f"{kind}: the import names the application service that is not configured")
+    check("may not redact the event: 1\n" in done.stdout, f"{kind}: the import counts the redaction it left out")
     script = Path(__file__).with_name("compare-synapse.py")
     done = subprocess.run([sys.executable, str(script), source.database, compared.url], stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, text=True, timeout=60)

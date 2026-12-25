@@ -431,6 +431,23 @@ async fn write_redacted(conn: &mut PgConnection, event_id: &EventId, redacted: &
         .execute(&mut *conn)
         .await?;
     }
+    // The event that this one redacted holds a copy of it.
+    for target in crate::redactions::named_targets(current.as_deref().unwrap_or_default()) {
+        let json: Option<String> =
+            sqlx::query_scalar("SELECT json FROM events WHERE event_id = $1 FOR UPDATE")
+                .bind(&target)
+                .fetch_optional(&mut *conn)
+                .await?;
+        if let Some(json) =
+            json.and_then(|json| crate::redactions::with_redacted_redaction(&json, redacted))
+        {
+            sqlx::query("UPDATE events SET json = $2 WHERE event_id = $1")
+                .bind(&target)
+                .bind(json)
+                .execute(&mut *conn)
+                .await?;
+        }
+    }
     // What was sent with a delay is kept there for some days, for its sender.
     sqlx::query(
         "UPDATE delayed_events SET content = '{}'

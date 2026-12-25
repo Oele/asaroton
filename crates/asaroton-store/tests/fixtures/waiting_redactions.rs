@@ -301,6 +301,31 @@ pub(crate) async fn check_forgotten(
         Some(thread)
     );
 
+    // A redaction that is redacted: its reason goes, also from the event it redacted, which
+    // stays redacted.
+    let target = room.message("@ann:far.test", "something");
+    room.put(&target).await;
+    let reason = json!({ "reason": "secret reason" });
+    let redaction = room.build("@ann:far.test", &reason, Some(&target.pdu));
+    room.redact(&redaction, LATER).await;
+    assert!(everything(&id(&target)).await.contains("secret reason"));
+    let other = room.message("@ann:far.test", "something else");
+    room.put(&other).await;
+    room.redact(&room.redaction("@ann:far.test", &other), LATER)
+        .await;
+    let untouched = everything(&id(&other)).await;
+    room.redact(&room.redaction("@ann:far.test", &redaction), LATER)
+        .await;
+    for event in [&target, &redaction] {
+        let left = everything(&id(event)).await;
+        assert!(!left.contains("secret"), "{left}");
+    }
+    assert_eq!(
+        redacted_by(&room.stored(&target).await),
+        Some(id(&redaction))
+    );
+    assert_eq!(everything(&id(&other)).await, untouched);
+
     // As an earlier version left them, with more events in between than one batch reads, and one
     // from before position 0, as history of another server is.
     for n in 0..510 {

@@ -4,8 +4,8 @@
 //! whenever it stores an event. Both are judged in the transaction of that write, so that no
 //! reader finds an event with its content while a valid redaction of it is known.
 
-use asaroton_core::{Pdu, redaction::redact_pdu, room_version};
-use ruma::{EventId, OwnedEventId, UserId};
+use asaroton_core::{Pdu, canonical, redaction::redact_pdu, room_version};
+use ruma::{CanonicalJsonValue, EventId, OwnedEventId, UserId};
 
 use crate::{Error, PersistEvent, Result, StoredEvent, StreamOrdering, postgres::EventRow};
 
@@ -39,7 +39,8 @@ impl RedactionReach {
         }
     }
 
-    fn covers(self, redaction: &Pdu, target: &Pdu) -> bool {
+    /// Whether `redaction`, which reaches this far, may redact `target`.
+    pub fn covers(self, redaction: &Pdu, target: &Pdu) -> bool {
         redaction.room_id() == target.room_id()
             && self.is_the_same_for(redaction.sender(), target.sender())
     }
@@ -124,6 +125,39 @@ pub(crate) fn redacted_by(json: &str) -> Option<String> {
     }
     let event: Event = serde_json::from_str(json).ok()?;
     Some(event.unsigned.redacted_because.event_id)
+}
+
+/// The events that a stored event names as the one it redacts, from its JSON: a room version looks
+/// in one of two places, and nobody checked what the other one holds.
+pub(crate) fn named_targets(json: &str) -> Vec<String> {
+    let Ok(event) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    if event["type"] != "m.room.redaction" {
+        return Vec::new();
+    }
+    let mut named: Vec<String> = [&event["redacts"], &event["content"]["redacts"]]
+        .into_iter()
+        .filter_map(|id| id.as_str().map(str::to_owned))
+        .collect();
+    named.dedup();
+    named
+}
+
+/// The JSON of an event that `redaction` redacted, after that was redacted itself: the copy of it
+/// in `unsigned.redacted_because` loses its reason too. None if another redaction is there.
+pub(crate) fn with_redacted_redaction(target: &str, redaction: &Pdu) -> Option<String> {
+    let mut event = canonical::from_str(target).ok()?;
+    let Some(CanonicalJsonValue::Object(unsigned)) = event.get_mut("unsigned") else {
+        return None;
+    };
+    let by = unsigned.get("redacted_because")?.as_object()?;
+    if by.get("event_id")?.as_str()? != redaction.event_id().as_str() {
+        return None;
+    }
+    let now = canonical::from_json_value(redaction.to_client_json()).ok()?;
+    unsigned.insert("redacted_because".to_owned(), now.into());
+    Some(canonical::to_string(&event))
 }
 
 /// A row of `waiting_redactions` with its event.

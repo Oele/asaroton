@@ -24,7 +24,11 @@ use std::{
 
 use anyhow::Context;
 use asaroton_core::Pdu;
-use asaroton_service::{appservice::Registration, directory::APPSERVICE_DIRECTORIES};
+use asaroton_service::{
+    appservice::Registration,
+    directory::APPSERVICE_DIRECTORIES,
+    rooms::{pipeline::redaction_rule, power::StatePdus},
+};
 use futures::StreamExt;
 use ruma::{OwnedEventId, OwnedRoomId, RoomVersionId};
 use serde_json::{Value, json};
@@ -724,10 +728,12 @@ impl Importer {
               WHERE e.room_id = ANY($1) AND NOT EXISTS (SELECT 1 FROM rejections x WHERE x.event_id = r.event_id)",
         )
         .bind(&self.rooms).fetch_all(&self.src).await?;
-        let redactions: HashMap<String, String> = rows
-            .iter()
-            .map(|r| (r.get("redacts"), r.get("event_id")))
-            .collect();
+        let mut redactions: HashMap<String, Vec<String>> = HashMap::new();
+        for r in &rows {
+            let of_target = redactions.entry(r.get("redacts")).or_default();
+            of_target.push(r.get("event_id"));
+        }
+        let mut without_power = 0usize;
         let mut after = i64::MIN;
         let (mut total, mut skipped, mut redacted, mut rel, mut searchable) =
             (0usize, 0usize, 0usize, 0usize, 0usize);
@@ -819,9 +825,21 @@ impl Importer {
                 let mut json_obj = pdu.raw().clone();
                 json_obj.remove("unsigned");
                 let original = asaroton_core::canonical::to_string(&json_obj);
-                let (json, original_json) = match redactions.get(&event_id) {
-                    Some(by) => {
-                        let because = self.load_pdu(by, rules).await;
+                let mut because = None;
+                for by in redactions.get(&event_id).into_iter().flatten() {
+                    let by = self.load_pdu(by, rules).await;
+                    // One that cannot be read was applied by Synapse as far as anyone knows.
+                    if let Some(by) = &by
+                        && !self.may_redact(by, &pdu, rules).await?
+                    {
+                        without_power += 1;
+                        continue;
+                    }
+                    because = Some(by);
+                    break;
+                }
+                let (json, original_json) = match because {
+                    Some(because) => {
                         match asaroton_core::redaction::redact_pdu(&pdu, rules, because.as_ref()) {
                             Ok(red) => {
                                 redacted += 1;
@@ -994,7 +1012,38 @@ impl Importer {
         println!(
             "events: {total} imported, {skipped} skipped, {redacted} redacted, {rel} relations, {searchable} searchable"
         );
+        println!("redactions left out, as their senders may not redact the event: {without_power}");
         Ok(())
+    }
+
+    /// Whether this server lets `redaction` redact `target`: Synapse keeps every redaction it
+    /// received, and in room versions 3 and up the authorization rules let through those of
+    /// people who may not redact the event. Judged by the power its sender had then.
+    async fn may_redact(
+        &self,
+        redaction: &Pdu,
+        target: &Pdu,
+        rules: &ruma::room_version_rules::RoomVersionRules,
+    ) -> anyhow::Result<bool> {
+        // Rooms of version 12 do not name the create event among those that authorize.
+        let create: Option<String> = sqlx::query_scalar(
+            "SELECT event_id FROM current_state_events WHERE room_id = $1 AND type = 'm.room.create'",
+        )
+        .bind(redaction.room_id().as_str())
+        .fetch_optional(&self.src)
+        .await?;
+        let mut state = StatePdus::new();
+        let named = redaction.auth_events().iter().map(ToString::to_string);
+        for id in create.into_iter().chain(named) {
+            if let Some(event) = self.load_pdu(&id, rules).await
+                && let Some(key) = event.state_key().map(str::to_owned)
+            {
+                state.insert((event.event_type().to_string().into(), key), event);
+            }
+        }
+        let server = <&ruma::ServerName>::try_from(self.server_name.as_str())?;
+        let rule = redaction_rule(redaction, server, rules, &state);
+        Ok(rule.reach.covers(redaction, target))
     }
 
     async fn load_pdu(

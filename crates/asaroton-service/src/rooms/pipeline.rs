@@ -573,7 +573,7 @@ impl Services {
 
 /// What a redaction that passed its checks may redact, and whether clients may see it before
 /// it is applied.
-fn redaction_rule(
+pub fn redaction_rule(
     redaction: &Pdu,
     our_server: &ruma::ServerName,
     rules: &RoomVersionRules,
