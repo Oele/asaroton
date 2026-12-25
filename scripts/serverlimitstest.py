@@ -12,6 +12,7 @@ server with two mock homeservers, `member` (with a user in a room here) and `out
     here are taken in beyond that;
   * a request of a server is limited in size, and in what it takes in memory, before its
     signature is checked, and the request for a call token comes from a known server;
+  * large requests that do not end leave no room for more of them, while small ones are answered;
   * an event over 64 KiB is refused and not stored, whatever makes it that large;
   * what another server writes in an event's `unsigned` does not reach clients;
   * answers to `/state_ids` that repeat one ID a million times are not kept;
@@ -21,7 +22,7 @@ Needs what scripts/fedlab.py needs. Takes about a minute.
 
 Usage: scripts/serverlimitstest.py
 """
-import inspect, json, pathlib, random, re, string, time, urllib.error, urllib.parse, urllib.request
+import inspect, json, pathlib, random, re, select, socket, string, time, urllib.error, urllib.parse, urllib.request
 
 import fedlab
 from fedlab import b64, check, query, run_lab, signed_event, wait_for
@@ -246,6 +247,31 @@ def run(hs, peers):
     check(st in (401, 403), f"and a small one needs a right signature ({st})")
     st, r = member.fed(hs.fed, "POST", path, {"room_id": public})
     check(st not in (401, 413) and json.dumps(r) != "{}", f"a small one with a right signature is read ({st} {str(r)[:120]})")
+
+    print("\n== large requests that do not end")
+    port = urllib.parse.urlsplit(hs.fed).port
+    held = []
+    for n in range(40):
+        s = socket.create_connection(("127.0.0.1", port))
+        s.sendall(f"PUT /_matrix/federation/v1/send/held{n} HTTP/1.1\r\nHost: {fedlab.SERVER_NAME}\r\nAuthorization: {wrong}\r\n"
+                  f"Content-Type: application/json\r\nContent-Length: {20 * MIB}\r\n\r\n".encode() + b"[" + b"0," * (600 * 1024))
+        held.append(s)
+    time.sleep(1)
+    began = time.time()
+    small, ev = say("a small one meanwhile", after)
+    st, r = send(member, [ev])
+    check(st == 200 and r["pdus"].get(small) == {} and time.time() - began < 3, f"a small request is answered meanwhile ({st}, {time.time() - began:.1f} s)")
+    time.sleep(12)
+    answered = select.select(held, [], [], 0)[0]
+    told = [s.recv(200).split(b"\r\n")[0].decode() for s in answered]
+    check(len(told) == 15 and all("429" in line for line in told), f"of forty requests of 20 MB each, 25 may go on and the others are to come back ({len(told)}: {told[:2]})")
+    for s in held:
+        s.close()
+
+    def large_one():
+        return send(member, x=["x" * 1000] * 3000)[0] == 200
+
+    check(wait_for(large_one, 30, 0.5), "a request of 3 MB is taken when they are gone")
     check(hs.proc.poll() is None, "the server is still running")
 
 

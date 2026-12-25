@@ -64,6 +64,9 @@ const PUSHES_PER_EDU: usize = 50;
 /// [`FEDERATION_PING_INTERVAL_MS`]) repeat a present user's presence within it.
 pub const REMOTE_TIMEOUT_MS: i64 = 30 * 60 * 1000;
 
+/// How long a user of another server who is offline is remembered without word from their server.
+const REMOTE_FORGET_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
 /// Users of other servers whose presence is taken in without asking whether they share a room
 /// with anyone here. Their servers can send it before their join is known here.
 const MAX_UNSEEN_REMOTE: usize = 20_000;
@@ -316,16 +319,29 @@ impl PresenceMap {
 
     /// Takes offline the users of other servers (all but those `is_local` tells) who are
     /// online or unavailable and whose server has said nothing about them for
-    /// [`REMOTE_TIMEOUT_MS`]; returns them.
+    /// [`REMOTE_TIMEOUT_MS`]; returns them. Forgets who has been silent for
+    /// [`REMOTE_FORGET_MS`], which makes room for others (see [`Self::has_room_for`]).
     fn expire_remote_at(&self, now: i64, is_local: impl Fn(&UserId) -> bool) -> Vec<OwnedUserId> {
         let mut silent = Vec::new();
         for entry in &self.users {
-            if entry.state == PresenceState::Offline || is_local(entry.key()) {
+            if is_local(entry.key()) {
                 continue;
             }
             let heard = *self.remote_heard.entry(entry.key().clone()).or_insert(now);
-            if now - heard > REMOTE_TIMEOUT_MS {
+            if entry.state != PresenceState::Offline && now - heard > REMOTE_TIMEOUT_MS {
                 silent.push(entry.key().clone());
+            }
+        }
+        let forget: Vec<OwnedUserId> = (self.remote_heard.iter())
+            .filter(|heard| now - *heard.value() > REMOTE_FORGET_MS)
+            .map(|heard| heard.key().clone())
+            .collect();
+        for user in forget {
+            let offline =
+                |_: &OwnedUserId, entry: &PresenceEntry| entry.state == PresenceState::Offline;
+            self.users.remove_if(&user, offline);
+            if !self.users.contains_key(&user) {
+                self.remote_heard.remove(&user);
             }
         }
         // Applied once the iteration is over: `apply` writes to the map iterated above.
@@ -1018,6 +1034,18 @@ mod tests {
         let expired = map.expire_remote_at(later + REMOTE_TIMEOUT_MS + 1, local);
         assert_eq!(expired, vec![far.clone()]);
         assert_eq!(map.get(&far).unwrap().status_msg.as_deref(), Some("away"));
+        // A week later the three are forgotten, and Ada is not.
+        assert_eq!(
+            map.expire_remote_at(later + REMOTE_FORGET_MS, local),
+            nothing
+        );
+        assert_eq!((map.users.len(), map.remote_heard.len()), (2, 1));
+        assert_eq!(
+            map.expire_remote_at(later + REMOTE_FORGET_MS + 1, local),
+            nothing
+        );
+        assert_eq!((map.users.len(), map.remote_heard.len()), (1, 0));
+        assert!(map.get(&ada).is_some());
         // A user restored from a snapshot, never heard of in this process, gets the full time.
         let restored = PresenceMap::default();
         restored.users.insert(
@@ -1033,7 +1061,10 @@ mod tests {
         assert_eq!(restored.expire_remote_at(t, local), nothing);
         assert_eq!(
             restored.expire_remote_at(t + REMOTE_TIMEOUT_MS + 1, local),
-            vec![gone]
+            vec![gone.clone()]
         );
+        // One who was offline already is not kept for good either.
+        restored.expire_remote_at(t + REMOTE_FORGET_MS + 1, local);
+        assert!(restored.users.is_empty() && restored.remote_heard.is_empty());
     }
 }

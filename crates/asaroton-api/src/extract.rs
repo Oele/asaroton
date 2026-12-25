@@ -1,13 +1,15 @@
 //! Bridging axum and ruma: the [`Ruma<T>`] extractor and the [`RumaResponse<T>`] responder.
 
-use std::any::TypeId;
+use std::{any::TypeId, time::Duration};
 
 use asaroton_auth::{AuthError, Sender};
 use axum::{
-    body::Bytes,
+    body::{Body, Bytes, HttpBody as _},
     extract::{FromRequest, FromRequestParts, RawPathParams, Request},
     response::{IntoResponse, Response},
 };
+use bytes::BytesMut;
+use futures::StreamExt as _;
 use http::{StatusCode, header};
 use ruma::{
     OwnedRoomId, OwnedServerName, RoomId, ServerName,
@@ -15,10 +17,15 @@ use ruma::{
     api::{
         IncomingRequest, IncomingRequestExt, OutgoingResponse, OutgoingResponseExt,
         auth_scheme::{AccessToken, AccessTokenOptional, AppserviceToken, AppserviceTokenOptional},
-        error::{DeserializationError, ErrorKind, FromHttpRequestError},
+        error::{
+            DeserializationError, ErrorKind, FromHttpRequestError, LimitExceededErrorData,
+            RetryAfter,
+        },
         federation::authentication::ServerSignatures,
     },
 };
+
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::{AppState, Error};
 
@@ -44,29 +51,99 @@ const MAX_JSON_VALUE_BYTES: usize = 1024 * 1024;
 /// together, in units of [`MEMORY_UNIT`]. One request may take all of it.
 const MEMORY_SLOTS: usize = 512;
 const MEMORY_UNIT: usize = 1024 * 1024;
-static MEMORY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MEMORY_SLOTS);
+static MEMORY: Semaphore = Semaphore::const_new(MEMORY_SLOTS);
 
-/// The body of a request that another server says it sent. To check its signature the body has to
-/// be read as values, before it is known who sent it. So its size is limited, and so is what is
-/// held for that at the same time: a small body passes at once, a large one may wait. Hold on to
-/// the permit while the signature is checked, and not while anything is waited for.
-pub(crate) async fn federation_body(
-    body: axum::body::Body,
-    limit: usize,
-) -> Result<(Bytes, Option<tokio::sync::SemaphorePermit<'static>>), Error> {
-    let too_large = |message: String| {
-        Error::matrix(ErrorKind::TooLarge, StatusCode::PAYLOAD_TOO_LARGE, message)
-    };
-    let bytes = (axum::body::to_bytes(body, limit).await).map_err(|e| too_large(e.to_string()))?;
-    let permit = match asaroton_core::canonical::memory_as_values(&bytes) / MEMORY_UNIT {
+/// A body of a request of a server up to this size passes at once. A larger one, which is rare,
+/// takes its place among [`LARGE_BODIES`], from before it is read until the request is done.
+const SMALL_BODY: usize = 1024 * 1024;
+/// What the larger bodies may take together as text, in units of [`MEMORY_UNIT`].
+static LARGE_BODIES: Semaphore = Semaphore::const_new(512);
+/// How long a larger body waits for its place, and how long it then may take to arrive.
+const LARGE_BODY_WAIT: Duration = Duration::from_secs(10);
+const LARGE_BODY_TIME: Duration = Duration::from_secs(60);
+
+/// The body of a request that another server says it sent.
+pub(crate) struct ServerBody {
+    pub(crate) bytes: Bytes,
+    /// Hold on to this while the signature is checked, and not while anything is waited for.
+    pub(crate) values: Option<SemaphorePermit<'static>>,
+    /// Hold on to this for as long as the request is worked on.
+    pub(crate) place: Option<SemaphorePermit<'static>>,
+}
+
+/// Reads the body of a request that another server says it sent. To check its signature the body
+/// has to be read as values, before it is known who sent it. So its size is limited, and so is what
+/// is held at the same time: a small body passes at once, a large one may wait.
+pub(crate) async fn federation_body(body: Body, limit: usize) -> Result<ServerBody, Error> {
+    let (bytes, place) = server_text(body, limit).await?;
+    let values = match asaroton_core::canonical::memory_as_values(&bytes) / MEMORY_UNIT {
         0 => None,
         slots if slots <= MEMORY_SLOTS => {
             let slots = u32::try_from(slots).unwrap_or(u32::MAX);
             MEMORY.acquire_many(slots).await.ok()
         }
-        _ => return Err(too_large("The request body holds too many values.".into())),
+        _ => return Err(too_large("The request body holds too many values.")),
     };
-    Ok((bytes, permit))
+    Ok(ServerBody {
+        bytes,
+        values,
+        place,
+    })
+}
+
+fn too_large(message: &str) -> Error {
+    Error::matrix(ErrorKind::TooLarge, StatusCode::PAYLOAD_TOO_LARGE, message)
+}
+
+async fn server_text(
+    body: Body,
+    limit: usize,
+) -> Result<(Bytes, Option<SemaphorePermit<'static>>), Error> {
+    let over = || too_large("The request body is too large.");
+    // What the request says its length is. Without that it can be anything up to the limit.
+    let most = body.size_hint().upper().unwrap_or(limit as u64);
+    let most = usize::try_from(most).unwrap_or(usize::MAX);
+    if body.size_hint().lower() > limit as u64 {
+        return Err(over());
+    }
+    let mut chunks = body.into_data_stream();
+    let mut bytes = BytesMut::new();
+    let mut place = None;
+    let mut until = None;
+    loop {
+        let chunk = match until {
+            None => chunks.next().await,
+            Some(until) => (tokio::time::timeout_at(until, chunks.next()).await)
+                .map_err(|_| not_now("The request body took too long to arrive."))?,
+        };
+        let Some(chunk) = chunk else { break };
+        let chunk = chunk.map_err(|e| Error::unknown(e.to_string()))?;
+        let length = bytes.len() + chunk.len();
+        if length > limit {
+            return Err(over());
+        }
+        if length > SMALL_BODY && place.is_none() {
+            let slots = u32::try_from(most.min(limit).div_ceil(MEMORY_UNIT)).unwrap_or(u32::MAX);
+            let permit = tokio::time::timeout(LARGE_BODY_WAIT, LARGE_BODIES.acquire_many(slots));
+            place = (permit.await)
+                .map_err(|_| not_now("Too many large requests at the same time."))?
+                .ok();
+            until = Some(tokio::time::Instant::now() + LARGE_BODY_TIME);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok((bytes.freeze(), place))
+}
+
+/// The other server is to try again later, which it does by itself.
+fn not_now(message: &str) -> Error {
+    let mut limit = LimitExceededErrorData::new();
+    limit.retry_after = Some(RetryAfter::Delay(Duration::from_secs(30)));
+    Error::matrix(
+        ErrorKind::LimitExceeded(limit),
+        StatusCode::TOO_MANY_REQUESTS,
+        message,
+    )
 }
 
 /// A literal final path segment used as a parameter by the Ruma endpoint.
@@ -89,6 +166,8 @@ pub struct Ruma<T> {
     raw_len: usize,
     /// The raw query string, for parameters ruma's request type does not model.
     pub query: Option<String>,
+    /// The place of a server's large request, for as long as it is worked on.
+    _place: Option<SemaphorePermit<'static>>,
 }
 
 impl<T> Ruma<T> {
@@ -445,11 +524,11 @@ where
             _ if sender.is_some() => MAX_BODY_BYTES,
             _ => MAX_UNAUTHENTICATED_BODY_BYTES,
         };
-        let mut memory = None;
+        let (mut values, mut place) = (None, None);
         let bytes = if auth == Auth::Server {
-            let (bytes, permit) = federation_body(body, limit).await?;
-            memory = permit;
-            bytes
+            let body = federation_body(body, limit).await?;
+            (values, place) = (body.values, body.place);
+            body.bytes
         } else {
             axum::body::to_bytes(body, limit).await.map_err(|e| {
                 Error::matrix(
@@ -498,7 +577,7 @@ where
             let origin = fed
                 .authenticate_request(keys, &http_req)
                 .map_err(Error::federation_auth)?;
-            drop(memory);
+            drop(values);
             if let Some(who) = &who {
                 who.server(&origin);
             }
@@ -530,6 +609,7 @@ where
             raw,
             raw_len,
             query,
+            _place: place,
         })
     }
 }

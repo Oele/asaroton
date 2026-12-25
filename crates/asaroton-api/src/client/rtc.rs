@@ -194,13 +194,13 @@ pub async fn federation_get_token(State(app): State<AppState>, request: Request)
         let fed = app.fed()?;
         // As for the other requests of servers: who asks comes before what they ask.
         let keys = (fed.origin_keys(&parts.headers).await).map_err(Error::federation_auth)?;
-        let (bytes, memory) = crate::extract::federation_body(body, MAX_TOKEN_REQUEST).await?;
-        let http_req = http::Request::from_parts(parts, bytes.as_ref());
+        let body = crate::extract::federation_body(body, MAX_TOKEN_REQUEST).await?;
+        let http_req = http::Request::from_parts(parts, body.bytes.as_ref());
         let origin = fed
             .authenticate_request(keys, &http_req)
             .map_err(Error::federation_auth)?;
-        let req: FederationGetTokenRequest = parse(&bytes)?;
-        drop(memory);
+        let req: FederationGetTokenRequest = parse(&body.bytes)?;
+        drop(body);
         let jwt = app.rtc_federation_get_token(&origin, req).await?;
         Ok::<_, Error>(json!({ "jwt": jwt }))
     }
