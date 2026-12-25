@@ -437,12 +437,14 @@ impl Services {
         reason: Option<&str>,
         is_direct: bool,
     ) -> Result<StoredEvent> {
+        self.check_invitee(invitee).await?;
         let _guard = self.lock_room(room_id).await;
         let mut ctx = self.room_context(room_id).await?;
         self.invite_locked(&mut ctx, inviter, invitee, reason, is_direct)
             .await
     }
 
+    /// An invitation for a user that [`Self::check_invitee`] has found to exist.
     pub(crate) async fn invite_locked(
         &self,
         ctx: &mut RoomContext,
@@ -455,12 +457,6 @@ impl Services {
             return Err(Error::forbidden(
                 "Federation with the invitee's server is not permitted.",
             ));
-        }
-        if self.is_local(invitee)
-            && self.store.get_user(invitee).await?.is_none()
-            && !self.query_appservice_user(invitee).await.unwrap_or(false)
-        {
-            return Err(Error::not_found("Invitee does not exist."));
         }
         match ctx.membership(invitee) {
             Some(MembershipState::Join) => {

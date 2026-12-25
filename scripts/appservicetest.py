@@ -29,6 +29,7 @@ answers everything with an error. Checked:
   (tracker #477).
 - A service that answers the paths of the specification with an error is asked at the older ones:
   for users, aliases and lookups, and for the transactions (tracker #479).
+- While a service takes its time to answer for a user, the room goes on (tracker #497).
 
 Needs what scripts/fedlab.py needs. Takes a few seconds.
 
@@ -39,7 +40,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
-from fedlab import SERVER_NAME, SHARED_SECRET, check, lab_http_server, run_lab, signed_event
+from fedlab import SERVER_NAME, SHARED_SECRET, check, lab_http_server, run_lab, signed_event, wait_for
 
 API = "/_matrix/client/v3"
 BRIDGE, LOGGER, VETERAN = "as-token-of-the-bridge", "as-token-of-the-logger", "as-token-of-the-veteran"
@@ -456,6 +457,38 @@ def older_paths(hs, token):
     check(len(got) == 1 and got[0].startswith("transactions/"), f"it gets the events, once ({got})")
 
 
+def a_slow_answer(hs, token, admin):
+    print("-- a service that takes its time to answer")
+    st, r = hs.req("POST", f"{API}/createRoom", {}, token)
+    assert st == 200, r
+    room = quote(r["room_id"])
+    for n, (what, path, who) in enumerate([("an invitation", f"{API}/rooms/{room}/invite", token),
+                                           ("naming a room admin", f"/_synapse/admin/v1/rooms/{room}/make_room_admin", admin)]):
+        name, go_on = f"bridged_slow_{n}", threading.Event()
+
+        def make():
+            go_on.wait(8)
+            st, r = hs.req("POST", f"{API}/register", {"type": "m.login.application_service", "username": name}, BRIDGE)
+            assert st == 200, r
+
+        answers[user(name)] = make
+        asked.clear()
+        with ThreadPoolExecutor(1) as pool:
+            waiting = pool.submit(hs.req, "POST", path, {"user_id": user(name)}, who)
+            assert wait_for(lambda: asked, 5), "the service is not asked"
+            started = time.time()
+            hs.message(token, r["room_id"], "meanwhile")
+            took = time.time() - started
+            go_on.set()
+            st, answer = waiting.result()
+        check(took < 4, f"{what}: the room does not wait for it ({took:.1f} s)")
+        check(st == 200, f"which succeeds when it has answered ({st}, {answer.get('errcode')})")
+    rooms = lambda: len(hs.req("GET", f"{API}/joined_rooms", None, token)[1]["joined_rooms"])
+    before = rooms()
+    st, r = hs.req("POST", f"{API}/createRoom", {"invite": [user("bridged_nobody")]}, token)
+    check(st == 404 and rooms() == before, f"no room is made for someone who does not exist ({st}, {rooms() - before} rooms)")
+
+
 def deactivation(hs, token):
     print("-- deactivating users")
 
@@ -498,6 +531,7 @@ def run(hs, peers):
     questions_about_users(hs, peers["mock"], token)
     directories(hs, peers["mock"], token, r["access_token"])
     older_paths(hs, token)
+    a_slow_answer(hs, token, r["access_token"])
     deactivation(hs, token)
 
 

@@ -300,6 +300,15 @@ impl Services {
         Ok(found)
     }
 
+    /// Refuse an invitation for a user of this server that does not exist. An appservice that is
+    /// asked for the user answers in its own time, so no room may be locked meanwhile.
+    pub(crate) async fn check_invitee(&self, invitee: &UserId) -> Result<()> {
+        if self.is_local(invitee) && self.local_account(invitee).await?.is_none() {
+            return Err(Error::not_found("Invitee does not exist."));
+        }
+        Ok(())
+    }
+
     /// Ask the appservices that may make `user` whether it exists; the appservice is expected
     /// to register it during the query. An appservice's own user is there by its registration,
     /// without a question.
