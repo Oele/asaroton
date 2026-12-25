@@ -698,12 +698,13 @@ pub trait EventStore: Send + Sync {
     ) -> Result<()>;
     /// Prev events that are referenced but not stored.
     async fn missing_prev_events(&self, room_id: &RoomId) -> Result<Vec<OwnedEventId>>;
-    /// The earliest event stored after `since` whose prev events we do not have (or hold only
-    /// as outliers): the start of a gap in the timeline clients should paginate.
-    async fn gap_position_since(
+    /// The newest event in `(after, upto]` whose prev events we do not have (or hold only as
+    /// outliers): it comes after a gap in the timeline, and clients should paginate from it.
+    async fn newest_gap(
         &self,
         room_id: &RoomId,
-        since: StreamOrdering,
+        after: StreamOrdering,
+        upto: StreamOrdering,
     ) -> Result<Option<StreamOrdering>>;
     /// Oldest events in the room that have missing prev events (backfill points).
     async fn backward_extremities(&self, room_id: &RoomId) -> Result<Vec<OwnedEventId>>;

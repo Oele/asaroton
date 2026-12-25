@@ -1712,22 +1712,25 @@ impl EventStore for PostgresStore {
         Ok(ids_from_rows(rows))
     }
 
-    async fn gap_position_since(
+    async fn newest_gap(
         &self,
         room_id: &RoomId,
-        since: StreamOrdering,
+        after: StreamOrdering,
+        upto: StreamOrdering,
     ) -> Result<Option<StreamOrdering>> {
         let row = sqlx::query(
-            "SELECT MIN(e.stream_ordering) FROM event_edges g
+            "SELECT MAX(e.stream_ordering) FROM event_edges g
                JOIN events e ON e.event_id = g.event_id
                LEFT JOIN events p ON p.event_id = g.prev_event_id
-              WHERE e.room_id = $1 AND e.stream_ordering > $2 AND NOT e.outlier AND NOT e.rejected
+              WHERE e.room_id = $1 AND e.stream_ordering > $2 AND e.stream_ordering <= $3
+                AND NOT e.outlier AND NOT e.rejected
                 -- A redaction may be held back because its target lies in the gap.
                 AND (NOT e.soft_failed OR EXISTS (SELECT 1 FROM waiting_redactions w WHERE w.event_id = e.event_id))
                 AND (p.event_id IS NULL OR p.outlier)",
         )
         .bind(room_id.as_str())
-        .bind(since)
+        .bind(after)
+        .bind(upto)
         .fetch_one(&self.pool)
         .await?;
         Ok(row.get::<Option<i64>, _>(0))

@@ -370,8 +370,8 @@ impl Fixture {
             ),
             Vec::<i64>::new()
         );
-        assert_eq!(store.gap_position_since(room, 0).await.unwrap(), Some(6));
-        assert_eq!(store.gap_position_since(room, 6).await.unwrap(), None);
+        assert_eq!(store.newest_gap(room, 0, 8).await.unwrap(), Some(6));
+        assert_eq!(store.newest_gap(room, 6, 8).await.unwrap(), None);
         let rooms = [other.to_owned(), room.to_owned(), room.to_owned()];
         assert_eq!(
             store

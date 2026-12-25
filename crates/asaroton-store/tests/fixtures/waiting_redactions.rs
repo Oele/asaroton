@@ -434,7 +434,8 @@ async fn history(db: &dyn Store) {
     let live = room.redact(&redaction, LATER).await;
     assert!(live.held_back);
     // Unseen as it is, history goes on behind it.
-    let gap = db.gap_position_since(&room.id, 0).await.unwrap();
+    let newest_gap = async |after, upto| db.newest_gap(&room.id, after, upto).await.unwrap();
+    let gap = newest_gap(0, live.stream_ordering).await;
     assert_eq!(gap, Some(live.stream_ordering));
     // The event comes with older history: clients that read back get both, and the
     // redaction where it was.
@@ -447,6 +448,15 @@ async fn history(db: &dyn Store) {
         live.stream_ordering
     );
     assert_eq!(room.position().await, live.stream_ordering);
+    // Of several gaps the newest counts, as far as the reader looks.
+    let mut gaps = Vec::new();
+    for body in ["one", "two"] {
+        let redaction = room.redaction("@a:far.test", &room.message("@a:far.test", body));
+        gaps.push(room.redact(&redaction, LATER).await.stream_ordering);
+    }
+    assert_eq!(newest_gap(0, i64::MAX).await, Some(gaps[1]));
+    assert_eq!(newest_gap(0, gaps[1] - 1).await, Some(gaps[0]));
+    assert_eq!(newest_gap(gaps[1], i64::MAX).await, None);
 
     // With the room everything goes, also what still waits.
     let mut message = room.message("@a:far.test", "gone");

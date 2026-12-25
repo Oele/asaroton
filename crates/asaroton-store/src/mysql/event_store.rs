@@ -224,12 +224,13 @@ impl EventStore for MySqlStore {
         Self::missing_prev_events(self, room_id).await
     }
 
-    async fn gap_position_since(
+    async fn newest_gap(
         &self,
         room_id: &RoomId,
-        since: StreamOrdering,
+        after: StreamOrdering,
+        upto: StreamOrdering,
     ) -> Result<Option<StreamOrdering>> {
-        Self::gap_position_since(self, room_id, since).await
+        Self::newest_gap(self, room_id, after, upto).await
     }
 
     async fn backward_extremities(&self, room_id: &RoomId) -> Result<Vec<OwnedEventId>> {

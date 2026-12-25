@@ -444,8 +444,8 @@ async fn auth_diamond_extremities_and_out_of_order_predecessors_remain_room_scop
         store.backward_extremities(room).await.unwrap(),
         ids(&[&left])
     );
-    assert_eq!(store.gap_position_since(room, 0).await.unwrap(), Some(2));
-    assert_eq!(store.gap_position_since(room, 2).await.unwrap(), None);
+    assert_eq!(store.newest_gap(room, 0, 9).await.unwrap(), Some(2));
+    assert_eq!(store.newest_gap(room, 2, 9).await.unwrap(), None);
     assert_eq!(
         store.backfill_points(room, 1).await.unwrap(),
         ids(&[&earlier])
@@ -518,7 +518,7 @@ async fn auth_diamond_extremities_and_out_of_order_predecessors_remain_room_scop
         store.backward_extremities(room).await.unwrap(),
         Vec::<OwnedEventId>::new()
     );
-    assert_eq!(store.gap_position_since(room, 0).await.unwrap(), None);
+    assert_eq!(store.newest_gap(room, 0, 9).await.unwrap(), None);
     assert_eq!(
         store.forward_extremities(second_room()).await.unwrap(),
         ids(&[&foreign])
@@ -543,10 +543,7 @@ async fn joined_room_with_only_an_outlier_predecessor_supplies_a_backfill_point(
         lab.store.missing_prev_events(room).await.unwrap(),
         Vec::<OwnedEventId>::new()
     );
-    assert_eq!(
-        lab.store.gap_position_since(room, 0).await.unwrap(),
-        Some(2)
-    );
+    assert_eq!(lab.store.newest_gap(room, 0, 9).await.unwrap(), Some(2));
     assert_eq!(
         lab.store.backfill_points(room, 1).await.unwrap(),
         ids(&[&invite])

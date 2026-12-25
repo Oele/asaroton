@@ -1513,6 +1513,7 @@ impl Services {
             let unchanged = track.is_some_and(|t| {
                 !r.initial
                     && r.timeline.is_empty()
+                    && !r.limited
                     && r.required_state.is_empty()
                     && t.invite == invite
                     && t.membership == sel.membership.membership
@@ -2401,31 +2402,17 @@ impl Services {
         let mut events: Vec<StoredEvent> = Vec::new();
         let mut more = false;
         if limit > 0 {
-            let batch = self
-                .store
-                .room_events_in_range(
-                    room_id,
-                    upper + 1,
-                    timeline_lower.map(|l| l + 1),
-                    Direction::Backwards,
-                    limit + 1,
-                )
+            let newest = self
+                .newest_events(room_id, timeline_lower, upper, limit, |ev| {
+                    !sent_by_ignored(ev, &ignored.users)
+                })
                 .await?;
-            for ev in batch {
-                if let Some(l) = timeline_lower
-                    && ev.stream_ordering <= l
-                {
-                    break;
-                }
-                if !sent_by_ignored(&ev, &ignored.users) {
-                    events.push(ev);
-                }
-            }
-            more = events.len() > limit;
-            events.truncate(limit);
+            events = newest.events;
+            more = newest.more;
             events.reverse();
+            // Only what follows the newest gap is shown, as in the classic sync.
             if let Some(l) = timeline_lower
-                && let Some(g) = self.store.gap_position_since(room_id, l).await?
+                && let Some(g) = self.store.newest_gap(room_id, l, upper).await?
             {
                 events.retain(|e| e.stream_ordering >= g);
                 more = true;
@@ -2453,6 +2440,9 @@ impl Services {
         // the start of the room and never loads what came before (tracker #131).
         if let Some(first) = events.first() {
             out.prev_batch = Some(StreamToken(first.stream_ordering - 1).to_string());
+        } else if more {
+            // Something is left out and nothing shown: the client pages back from the end.
+            out.prev_batch = Some(StreamToken(upper).to_string());
         }
         // Events newer than the client's position are live, also in a room that is sent in
         // full: a room that enters a list because of a new message carries that message next

@@ -24,8 +24,10 @@ use crate::{
     rooms::timeline::{membership_of, sent_by_ignored},
 };
 use members_given::KnownMembers;
+use newest_events::NewestEvents;
 
 pub(crate) mod members_given;
+mod newest_events;
 
 /// The most to-device messages one classic sync answer carries.
 const TO_DEVICE_PER_ANSWER: usize = 100;
@@ -1072,13 +1074,16 @@ impl Services {
         } else {
             since.map(|s| s.events)
         };
-        let mut events: Vec<StoredEvent> = Vec::new();
-        let mut cursor = upper + 1;
-        let mut exhausted = false;
-        let mut scanned = 0usize;
-        // Set when the topological window ended before the room's history did.
-        let mut more_beyond = false;
-        if lower.is_none() {
+        let keep =
+            |ev: &StoredEvent| filter.timeline.allows(ev) && !sent_by_ignored(ev, &ignored.users);
+        let NewestEvents {
+            mut events,
+            more: mut limited,
+            scanned,
+        } = if lower.is_some() {
+            self.newest_events(room_id, lower, upper, limit, keep)
+                .await?
+        } else {
             // A first view of the room: the newest events in topological order, so a state
             // event that arrived late (on a fork) is reported in `state` rather than
             // displacing the recent timeline.
@@ -1087,59 +1092,25 @@ impl Services {
                 .store
                 .room_events_topological(room_id, upper, want)
                 .await?;
-            exhausted = candidates.len() < want;
-            for ev in candidates {
-                if filter.timeline.allows(&ev) && !sent_by_ignored(&ev, &ignored.users) {
-                    events.push(ev);
-                    if events.len() > limit {
-                        break;
-                    }
-                }
+            // The topological window may have ended before the room's history did.
+            let more_beyond = candidates.len() >= want;
+            let mut events: Vec<StoredEvent> = candidates.into_iter().filter(keep).collect();
+            let more = events.len() > limit || more_beyond;
+            events.truncate(limit);
+            NewestEvents {
+                events,
+                more,
+                scanned: 0,
             }
-            more_beyond = !exhausted && events.len() <= limit;
-            exhausted = true;
-        }
-        while events.len() <= limit && !exhausted && scanned < 5000 {
-            let batch = self
-                .store
-                .room_events_in_range(
-                    room_id,
-                    cursor,
-                    lower.map(|l| l + 1),
-                    Direction::Backwards,
-                    100,
-                )
-                .await?;
-            if batch.is_empty() {
-                break;
-            }
-            scanned += batch.len();
-            cursor = batch.last().map_or(cursor, |e| e.stream_ordering);
-            for ev in batch {
-                if let Some(l) = lower
-                    && ev.stream_ordering <= l
-                {
-                    exhausted = true;
-                    break;
-                }
-                if filter.timeline.allows(&ev) && !sent_by_ignored(&ev, &ignored.users) {
-                    events.push(ev);
-                    if events.len() > limit {
-                        break;
-                    }
-                }
-            }
-        }
-        let mut limited = events.len() > limit || more_beyond;
-        events.truncate(limit);
+        };
         events.reverse();
         // A gap (events arrived whose history we do not have) cuts the timeline: only the
-        // events from the gap onwards are shown, marked limited so the client paginates.
-        let gap = match lower {
-            Some(l) if !events.is_empty() => self.store.gap_position_since(room_id, l).await?,
-            _ => None,
-        };
-        if let Some(g) = gap {
+        // events from the newest gap onwards are shown, marked limited so the client
+        // paginates. It is told also when the user gets nothing of what came after it: what
+        // is missing may well be for them.
+        if let Some(l) = lower
+            && let Some(g) = self.store.newest_gap(room_id, l, upper).await?
+        {
             events.retain(|e| e.stream_ordering >= g);
             limited = true;
         }
@@ -1159,6 +1130,9 @@ impl Services {
                 oldest - 1
             };
             room.prev_batch = Some(super::rooms::timeline::StreamToken(token).to_string());
+        } else if room.limited {
+            // Something is left out and nothing shown: the client pages back from the end.
+            room.prev_batch = Some(super::rooms::timeline::StreamToken(upper).to_string());
         }
         // The user's own events: `unsigned.delay_id` for those sent from a delayed event (to
         // every device), otherwise `unsigned.transaction_id` for the device that sent them.
@@ -1341,6 +1315,8 @@ impl Services {
             room.state = state;
         }
 
+        // Worth an answer by itself, except for a client that asked for no timeline at all.
+        let cut_short = room.limited && limit > 0;
         // The user read something, on this device or another: the unread counts are new, also
         // for a client that wants no receipts.
         let mut read = false;
@@ -1381,6 +1357,7 @@ impl Services {
                 && !full_state
                 && !refresh_counts
                 && !read
+                && !cut_short
                 && room.timeline.is_empty()
                 && room.sticky.is_empty()
                 && room.state.is_empty()
@@ -1462,6 +1439,7 @@ impl Services {
             && !refresh_counts
             && !read
             && leave_at.is_none()
+            && !cut_short
             && room.timeline.is_empty()
             && room.sticky.is_empty()
             && room.state.is_empty()
