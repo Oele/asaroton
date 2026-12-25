@@ -7,7 +7,55 @@ use sqlx::{SqliteConnection, types::Json};
 use super::SqliteStore;
 use crate::Result;
 
+/// How many pages of the index one step merges, more or less.
+const MERGE_PAGES: i64 = 200;
+/// A merge writes the whole index anew, so one round of it starts at most once a day. A clock that
+/// was set back does not hold it up.
+const MERGE_DUE: &str =
+    "SELECT m.active FROM search_index_merge m JOIN background_control c ON c.singleton=1
+    WHERE c.enabled AND (m.active OR (m.deleted AND abs(unixepoch()-m.started_ts)>=86400))";
+
 impl SqliteStore {
+    /// Deleting a row of the index leaves its words in the file, until the parts that hold them
+    /// are merged. See <https://sqlite.org/fts5.html#the_merge_command>.
+    pub async fn search_forget_step(&self) -> Result<bool> {
+        // Look first without the writer.
+        let due: Option<bool> = sqlx::query_scalar(MERGE_DUE)
+            .fetch_optional(&self.readers)
+            .await?;
+        if due.is_none() {
+            return Ok(false);
+        }
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
+        let due: Option<bool> = sqlx::query_scalar(MERGE_DUE)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(active) = due else {
+            return Ok(false);
+        };
+        if !active {
+            // What is deleted from here on may miss this round, and marks the row for the next.
+            sqlx::query("UPDATE search_index_merge SET deleted=FALSE,started_ts=unixepoch()")
+                .execute(&mut *tx)
+                .await?;
+        }
+        let changes = "SELECT total_changes()";
+        let before: i64 = sqlx::query_scalar(changes).fetch_one(&mut *tx).await?;
+        // A negative number starts a merge of all parts, a positive one goes on with it.
+        sqlx::query("INSERT INTO event_search_fts(event_search_fts,rank) VALUES('merge',?)")
+            .bind(if active { MERGE_PAGES } else { -MERGE_PAGES })
+            .execute(&mut *tx)
+            .await?;
+        let after: i64 = sqlx::query_scalar(changes).fetch_one(&mut *tx).await?;
+        // With fewer than two changes there was nothing left to merge.
+        sqlx::query("UPDATE search_index_merge SET active=?")
+            .bind(after - before >= 2)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     pub fn set_search_plaintext(&self, enabled: bool) {
         self.search_plaintext.store(enabled, Ordering::Relaxed);
     }
@@ -142,5 +190,98 @@ mod tests {
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM event_search_fts WHERE event_search_fts MATCH 'redwood OR reaccepted'")
             .fetch_one(&mut raw).await.unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn the_words_of_a_deleted_message_leave_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("search.db").display()
+        );
+        let db = SqliteStore::connect(&url).await.unwrap();
+        let mut raw = SqliteConnection::connect(&url).await.unwrap();
+        let add = async |raw: &mut SqliteConnection, pos: i64, body: String| {
+            sqlx::query("INSERT INTO events
+                (stream_ordering,event_id,room_id,event_type,sender,origin_server_ts,depth,json,received_ts)
+                VALUES (?,?,'!room:x','m.room.message','@user:x',10,1,?,11)")
+                .bind(pos).bind(format!("${pos}")).bind(json!({"content":{"body":body}}).to_string())
+                .execute(raw).await.unwrap();
+        };
+        let redact = async |raw: &mut SqliteConnection, pos: i64| {
+            sqlx::query("UPDATE events SET original_json='{}',json='{}' WHERE stream_ordering=?")
+                .bind(pos)
+                .execute(raw)
+                .await
+                .unwrap();
+        };
+        // The word as it is in the file, not whether a search finds it.
+        let held = async |raw: &mut SqliteConnection, word: &str| -> bool {
+            sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM event_search_fts_data WHERE instr(block,CAST(? AS BLOB))>0)",
+            )
+            .bind(word)
+            .fetch_one(raw)
+            .await
+            .unwrap()
+        };
+        let rounds = async || {
+            let mut steps = 0;
+            while db.search_forget_step().await.unwrap() {
+                steps += 1;
+                assert!(steps < 1000, "the merge does not end");
+            }
+            steps
+        };
+        // A new database has the row that a migrated one has: one round, with nothing to do.
+        assert_eq!(rounds().await, 1);
+        for pos in 1..=400 {
+            let secret = match pos {
+                200 => " 7first",
+                300 => " 8second",
+                _ => "",
+            };
+            add(
+                &mut raw,
+                pos,
+                format!("word{pos} common text{}{secret}", pos % 7),
+            )
+            .await;
+        }
+        assert_eq!(rounds().await, 0, "nothing was deleted");
+        redact(&mut raw, 200).await;
+        assert!(
+            held(&mut raw, "7first").await,
+            "SQLite forgets by itself: this can all go"
+        );
+        assert_eq!(rounds().await, 0, "a round was less than a day ago");
+        let a_day_later = "UPDATE search_index_merge SET started_ts=started_ts-86400";
+        sqlx::query(a_day_later).execute(&mut raw).await.unwrap();
+        sqlx::query("UPDATE background_control SET enabled=FALSE")
+            .execute(&mut raw)
+            .await
+            .unwrap();
+        assert_eq!(rounds().await, 0, "background work is switched off");
+        sqlx::query("UPDATE background_control SET enabled=TRUE")
+            .execute(&mut raw)
+            .await
+            .unwrap();
+        assert!(rounds().await > 0);
+        assert!(!held(&mut raw, "7first").await);
+        assert!(held(&mut raw, "8second").await);
+        // One deleted message in an index that is a single part.
+        redact(&mut raw, 300).await;
+        sqlx::query(a_day_later).execute(&mut raw).await.unwrap();
+        assert!(rounds().await > 0);
+        assert!(!held(&mut raw, "8second").await);
+        // The rest is still found.
+        let found: Vec<i64> = sqlx::query_scalar(
+            "SELECT rowid FROM event_search_fts WHERE event_search_fts MATCH 'word199 OR word200 OR word201 OR word300' ORDER BY rowid",
+        )
+        .fetch_all(&mut raw)
+        .await
+        .unwrap();
+        assert_eq!(found, [199, 201]);
     }
 }

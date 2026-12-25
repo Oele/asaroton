@@ -99,9 +99,9 @@ number of events when it is done.
 
 The text can outlive that in backups made before the deletion, and in the free space of the
 database files until the database uses that space again. On SQLite the words of a deleted message
-can also stay in the files of the search index, where a search no longer finds them, until SQLite
-merges that part of the index. Pictures and other uploaded files are not deleted with the message
-that shows them.
+also stay in the search index for up to a day, where a search no longer finds them: once a day, if
+something was deleted, the server writes that index anew, in small steps. Pictures and other
+uploaded files are not deleted with the message that shows them.
 
 ## Backup and restore
 

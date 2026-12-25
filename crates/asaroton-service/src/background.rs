@@ -9,6 +9,7 @@ pub fn start_worker(services: Arc<Services>) {
             let worked = async {
                 if services.store.background_step().await?
                     || services.store.forget_redacted_step().await?
+                    || services.store.search_forget_step().await?
                 {
                     return Ok(true);
                 }

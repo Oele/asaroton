@@ -1430,6 +1430,7 @@ pub(super) const LEFT_OUT: &[(&str, &str)] = &[
     ("event_search_fts_data", "*"),
     ("event_search_fts_docsize", "*"),
     ("event_search_fts_idx", "*"),
+    ("search_index_merge", "*"),
     ("sticky_events", "room_id"),
     ("sticky_events", "sender"),
     ("sticky_events", "stream_ordering"),

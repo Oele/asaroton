@@ -803,6 +803,11 @@ pub trait EventStore: Send + Sync {
     /// last position looked at, `None` when there is nothing left.
     async fn search_backfill_batch(&self, after: i64, limit: usize)
     -> Result<(usize, Option<i64>)>;
+    /// Takes at most one step in clearing the words of deleted messages out of the search index.
+    /// False when there is nothing to do now. Only for a database that keeps them for a while.
+    async fn search_forget_step(&self) -> Result<bool> {
+        Ok(false)
+    }
     /// Up to `limit` events found by walking prev events back from `latest` (exclusive)
     /// without crossing `earliest` (exclusive): breadth-first, the nearest to `latest` first,
     /// as `/get_missing_events` defines it. In no particular order.

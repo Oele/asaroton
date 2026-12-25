@@ -345,6 +345,10 @@ impl EventStore for SqliteStore {
         Self::search_backfill_batch(self, after, limit).await
     }
 
+    async fn search_forget_step(&self) -> Result<bool> {
+        Self::search_forget_step(self).await
+    }
+
     async fn missing_events_between(
         &self,
         room_id: &RoomId,
