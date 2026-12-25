@@ -264,6 +264,7 @@ impl Services {
         users: &BTreeMap<OwnedUserId, Vec<OwnedDeviceId>>,
     ) -> Result<KeyQueryResult> {
         let mut out = KeyQueryResult::default();
+        let with_names = self.is_local(requester) || self.config.share_device_names;
         for (user, devices) in users {
             if !self.is_local(user) {
                 continue;
@@ -277,7 +278,8 @@ impl Services {
                 let mut keys = self
                     .device_keys_with_signatures(user, &device_id, keys)
                     .await?;
-                if let Some(d) = self.store.get_device(user, &device_id).await?
+                if with_names
+                    && let Some(d) = self.store.get_device(user, &device_id).await?
                     && let Some(name) = d.display_name
                 {
                     keys["unsigned"]["device_display_name"] = json!(name);
@@ -580,7 +582,7 @@ impl Services {
                         "user_id": user_id, "device_id": device_id, "stream_id": stream_id, "prev_id": prev_id,
                         "deleted": deleted,
                     });
-                    if let Some(n) = device.and_then(|d| d.display_name) {
+                    if let Some(n) = device.and_then(|d| self.device_name_for_servers(d)) {
                         content["device_display_name"] = json!(n);
                     }
                     if let Some(k) = keys {
@@ -843,7 +845,7 @@ impl Services {
                     .device_keys_with_signatures(user, &device.device_id, k.clone())
                     .await?;
             }
-            if let Some(n) = device.display_name {
+            if let Some(n) = self.device_name_for_servers(device) {
                 content["device_display_name"] = json!(n);
             }
             self.send_edu_to(
@@ -852,6 +854,14 @@ impl Services {
             );
         }
         Ok(())
+    }
+
+    /// The name of a device as other servers are told it: not at all, unless the server is set
+    /// to (`federation.share_device_names`).
+    pub fn device_name_for_servers(&self, device: asaroton_store::Device) -> Option<String> {
+        device
+            .display_name
+            .filter(|_| self.config.share_device_names)
     }
 
     /// A device's keys as others are to see them: with the signatures its owner made on it

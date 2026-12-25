@@ -46,6 +46,7 @@ fn config() -> asaroton_service::Config {
         federation_disabled: false,
         allowed_servers: None,
         federation_whitelist_endpoint_enabled: false,
+        share_device_names: false,
         trusted_key_servers: Vec::new(),
         rate_limits: RateLimits::default(),
         admins: Vec::new(),

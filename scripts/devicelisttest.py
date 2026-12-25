@@ -11,6 +11,8 @@
     whole list. An empty `prev_id` makes the receiver fetch the whole list every time.
   - When a user comes to share a room with a server, each of their devices is announced with a
     stream ID of its own, also a device that never changed since it was imported.
+  - What a device is called stays on this server, unless it is set to tell others
+    (`share_device_names`): other servers get the name nowhere, users of this server do.
   - Devices that carry their owner's signature are sent once more at the first start of a build
     that does the above, and only then.
 
@@ -118,10 +120,43 @@ def run(hs, peers):
           f"and the next names that one ({first.get('stream_id')} → {second.get('stream_id')} with prev_id {second.get('prev_id')})")
     check(second.get("keys", {}).get("signatures", {}).get(alice, {}).get(sk_id), "every update of the device carries the signature")
 
+    print("-- what a device is called")
+
+    def names_elsewhere():
+        """The name of alice's device in everything another server gets of it."""
+        st, listed = mock.fed(hs.fed, "GET", f"/_matrix/federation/v1/user/devices/{q(alice)}")
+        assert st == 200, listed
+        st, asked = mock.fed(hs.fed, "POST", "/_matrix/federation/v1/user/keys/query", {"device_keys": {alice: []}})
+        assert st == 200, asked
+        return {
+            "update": edus(mark, "m.device_list_update", alice, a_dev)[-1].get("device_display_name"),
+            "/user/devices": next(d for d in listed["devices"] if d["device_id"] == a_dev).get("device_display_name"),
+            "/user/keys/query": asked["device_keys"][alice][a_dev].get("unsigned", {}).get("device_display_name"),
+        }
+
+    def name_here():
+        st, r = hs.req("POST", "/_matrix/client/v3/keys/query", {"device_keys": {alice: []}}, a_token)
+        assert st == 200, r
+        return r["device_keys"][alice][a_dev].get("unsigned", {}).get("device_display_name")
+
+    got = names_elsewhere()
+    check(not any(got.values()), f"other servers are not told ({got})")
+    check(name_here() == "two", f"users of this server are ({name_here()})")
+    hs.stop()
+    hs.start("share_device_names = true")
+    mark = mock.count()
+    st, r = hs.req("PUT", f"/_matrix/client/v3/devices/{q(a_dev)}", {"display_name": "three"}, a_token)
+    assert st == 200, r
+    wait_for(lambda: edus(mark, "m.device_list_update", alice, a_dev), 10)
+    got = names_elsewhere()
+    check(set(got.values()) == {"three"}, f"with share_device_names they are ({got})")
+    hs.stop()
+    hs.start()
+
     print("-- a user who comes to share a room with the server")
     carol, c_token, c1 = register("carol")
     upload_device_keys(carol, c_token, c1)
-    st, r = hs.req("POST", "/_matrix/client/v3/login", {"type": "m.login.password", "identifier": {"type": "m.id.user", "user": "carol"}, "password": "pwpwpwpw"})
+    st, r = hs.req("POST", "/_matrix/client/v3/login", {"type": "m.login.password", "identifier": {"type": "m.id.user", "user": "carol"}, "password": "pwpwpwpw", "initial_device_display_name": "Laptop"})
     assert st == 200, r
     c2 = r["device_id"]
     # As for a device imported from Synapse: no change of it on record.
@@ -136,6 +171,7 @@ def run(hs, peers):
     check(set(announced) == {c1, c2}, f"each of the user's devices is announced ({sorted(announced)})")
     check(len(set(ids)) == len(ids) == 2, f"each with a stream ID of its own ({ids})")
     check(all(c.get("prev_id") == [] for c in announced.values()), "and no prev_id: the server is to fetch the whole list")
+    check(not any("device_display_name" in c for c in announced.values()), "nor what they are called")
 
     print("-- a signature on another user's master key")
     mark = mock.count()

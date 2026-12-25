@@ -216,6 +216,9 @@ pub struct FederationConfig {
     /// Let authenticated local users read the Synapse-compatible server list.
     #[serde(default)]
     pub whitelist_endpoint_enabled: bool,
+    /// Give the names of local users' devices to other servers. They tell what somebody uses.
+    #[serde(default)]
+    pub share_device_names: bool,
     /// Additional CA certificates to trust for outbound federation (PEM files).
     #[serde(default)]
     pub extra_ca_certs: Vec<PathBuf>,
