@@ -15,6 +15,8 @@ pub enum Notification {
     RoomEvent {
         room_id: OwnedRoomId,
         stream_ordering: i64,
+        /// Whether devices are notified of it (see `Services::notify_missed_room_event`).
+        push: bool,
     },
     /// Ephemeral or per-user data changed for a user (account data, to-device, presence...).
     User { user_id: OwnedUserId },

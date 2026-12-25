@@ -105,6 +105,13 @@ impl Services {
             .await
     }
 
+    /// Waits for the turn to fetch the events that are missing in a room.
+    pub async fn missing_events_turn(&self, room_id: &ruma::RoomId) -> TxnTurn<'_> {
+        self.txn_turns
+            .take(format!("\nmissing events\n{room_id}"))
+            .await
+    }
+
     /// Waits for the turn of a call in an interactive authentication session. A client that got
     /// no answer sends the last stage again, perhaps while the first is still being worked on.
     pub async fn uia_turn(&self, session: &str) -> TxnTurn<'_> {

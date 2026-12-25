@@ -4,7 +4,7 @@
 use asaroton_core::Pdu;
 use ruma::{OwnedEventId, RoomId, UInt, api::federation::backfill::get_backfill};
 
-use crate::{Federation, Result};
+use crate::{Federation, Result, receive::Arrival};
 
 /// Servers asked at most in one backfill.
 const MOST_SERVERS_ASKED: usize = 5;
@@ -118,7 +118,7 @@ impl Federation {
             let mut stored = 0usize;
             for (p, so) in new.into_iter().zip(orderings) {
                 match self
-                    .process_pdu_inner(&server, p.clone(), &rules, true, false, Some(so))
+                    .process_pdu_inner(&server, p.clone(), &rules, true, Arrival::Alone, Some(so))
                     .await
                 {
                     Ok(crate::receive::Outcome::Rejected(reason)) => {

@@ -25,6 +25,7 @@ mod housekeeping;
 pub mod inbound;
 pub mod join;
 pub mod keys;
+mod missing;
 pub mod outbound;
 mod policy;
 pub mod push;
