@@ -486,7 +486,7 @@ impl Services {
             if let Some(last) = batch.last() {
                 cursor = StreamToken(last.stream_ordering);
             }
-            let visible = self.filter_visible(room_id, user, batch).await?;
+            let visible = self.filter_visible(user, batch).await?;
             events.extend(visible.into_iter().filter(|e| keep(e)));
             if events.len() >= limit {
                 break;
@@ -618,22 +618,112 @@ impl Services {
     pub async fn room_state(&self, room_id: &RoomId, user: &UserId) -> Result<Vec<StoredEvent>> {
         self.require_state_readable(room_id, user).await?;
         // Users who left see the state as of their departure.
-        if let Some(m) = self.store.get_membership(room_id, user).await?
-            && matches!(m.membership, MembershipState::Leave | MembershipState::Ban)
-            && let Some(leave) = self.store.get_event(&m.event_id).await?
-            && let Some(group) = leave.state_group
-        {
-            let ids: Vec<ruma::OwnedEventId> = self
-                .store
-                .state_at_group(group)
-                .await?
-                .into_iter()
-                .map(|e| e.event_id)
-                .collect();
-            return Ok(self.store.get_events(&ids).await?);
+        match self.state_after_leaving(room_id, user).await? {
+            StateAfterLeaving::Current => Ok(self.store.current_state_pdus(room_id).await?),
+            StateAfterLeaving::AsOf { group, .. } => self.state_events_at(group).await,
+            StateAfterLeaving::Never => Err(never_a_member()),
         }
-        Ok(self.store.current_state_pdus(room_id).await?)
     }
+
+    /// The room's state as `room_state` gives it, to go with events that `user` may see;
+    /// nothing where the events are theirs to read and the state is not.
+    pub async fn room_state_beside_events(
+        &self,
+        room_id: &RoomId,
+        user: &UserId,
+    ) -> Result<Vec<StoredEvent>> {
+        match self.room_state(room_id, user).await {
+            Err(Error::Matrix {
+                status: http::StatusCode::FORBIDDEN,
+                ..
+            }) => Ok(Vec::new()),
+            state => state,
+        }
+    }
+
+    /// Which state of a room `user` may read, going by their membership in it.
+    async fn state_after_leaving(
+        &self,
+        room_id: &RoomId,
+        user: &UserId,
+    ) -> Result<StateAfterLeaving> {
+        /// How many of the user's memberships are looked back at.
+        const MOST_STEPS: usize = 50;
+        let Some(member) = self.store.get_membership(room_id, user).await? else {
+            return Ok(StateAfterLeaving::Current);
+        };
+        if !matches!(
+            member.membership,
+            MembershipState::Leave | MembershipState::Ban
+        ) {
+            return Ok(StateAfterLeaving::Current);
+        }
+        // Back to the end of the last time in which the state was theirs to read. A ban can
+        // come long after that, and a leave can be that of an invitation.
+        let mut next = self.store.get_event(&member.event_id).await?;
+        for _ in 0..MOST_STEPS {
+            let Some(end) = next else { break };
+            // A leave that this server noted itself, or that ended an invitation, is outside
+            // the timeline. It names the membership that it ended.
+            let before = self.store.state_group_before(end.event_id()).await?;
+            let last = match (before, end.pdu.prev_events().iter().next()) {
+                (Some(group), _) => self.member_event_in(group, user.as_str()).await?,
+                (None, Some(ended)) => self.store.get_event(ended).await?.filter(|e| {
+                    e.pdu.room_id() == room_id
+                        && e.pdu.event_type() == &TimelineEventType::RoomMember
+                        && e.pdu.state_key() == Some(user.as_str())
+                }),
+                (None, None) => None,
+            };
+            let Some(last) = last else { break };
+            let readable = match membership_of(&last).as_str() {
+                "join" => true,
+                "invite" => match before.or(last.state_group) {
+                    Some(group) => matches!(
+                        self.visibility_context_at(group, user)
+                            .await?
+                            .history_visibility
+                            .as_str(),
+                        "invited" | "world_readable"
+                    ),
+                    None => false,
+                },
+                _ => false,
+            };
+            if readable && let Some(group) = end.state_group.or(last.state_group) {
+                return Ok(StateAfterLeaving::AsOf {
+                    group,
+                    left_at: end.stream_ordering,
+                });
+            }
+            next = Some(last);
+        }
+        // Never theirs to read, unless it is anyone's.
+        Ok(
+            if self.history_visibility(room_id).await?.as_deref() == Some("world_readable") {
+                StateAfterLeaving::Current
+            } else {
+                StateAfterLeaving::Never
+            },
+        )
+    }
+}
+
+/// Which state of a room somebody may read, going by their membership in it.
+enum StateAfterLeaving {
+    /// The state as it is: they did not leave, or anyone may read it.
+    Current,
+    /// The state as it was when they left at `left_at`.
+    AsOf {
+        group: asaroton_store::StateGroupId,
+        left_at: asaroton_store::StreamOrdering,
+    },
+    /// None: they left without having been in the room.
+    Never,
+}
+
+fn never_a_member() -> Error {
+    Error::forbidden("You were never in this room.")
 }
 
 /// Whether an auth-rule failure message describes malformed content rather than missing power.
@@ -702,6 +792,15 @@ struct VisibilityContext {
     membership: Option<MembershipState>,
 }
 
+/// What one user may see by the history visibility of rooms, over one response: what was
+/// looked up for one event serves the next.
+#[derive(Debug, Default)]
+pub(crate) struct Sight {
+    /// Per room, whether the user is joined and whether members see all of its history.
+    rooms: HashMap<ruma::OwnedRoomId, (bool, bool)>,
+    contexts: HashMap<asaroton_store::StateGroupId, VisibilityContext>,
+}
+
 impl Services {
     /// The state group holding the state *before* `ev` (for state events) or at it.
     async fn state_group_for_visibility(
@@ -718,20 +817,6 @@ impl Services {
         } else {
             Ok(ev.state_group)
         }
-    }
-
-    /// The room's history visibility in a state group (`shared` when unset).
-    async fn history_visibility_at(&self, group: asaroton_store::StateGroupId) -> Result<String> {
-        let key = [(StateEventType::RoomHistoryVisibility, String::new())];
-        for e in self.store.state_at_group_filtered(group, &key).await? {
-            if let Some(ev) = self.store.get_event(&e.event_id).await?
-                && let Ok(c) = serde_json::from_str::<Value>(ev.pdu.content().get())
-                && let Some(v) = c.get("history_visibility").and_then(Value::as_str)
-            {
-                return Ok(v.to_owned());
-            }
-        }
-        Ok("shared".to_owned())
     }
 
     async fn visibility_context_at(
@@ -789,23 +874,37 @@ impl Services {
         if sent_by_ignored(ev, &self.ignored_users(user).await?) {
             return Ok(false);
         }
-        let currently_joined = self.is_joined(ev.pdu.room_id(), user).await?;
-        let mut cache = HashMap::new();
-        self.event_visible_cached(ev, user, currently_joined, &mut cache)
-            .await
+        self.in_sight(ev, user, &mut Sight::default()).await
     }
 
-    async fn event_visible_cached(
+    /// Whether the history visibility of its room lets `user` see `ev`.
+    pub(crate) async fn in_sight(
         &self,
         ev: &StoredEvent,
         user: &UserId,
-        currently_joined: bool,
-        cache: &mut HashMap<asaroton_store::StateGroupId, VisibilityContext>,
+        sight: &mut Sight,
     ) -> Result<bool> {
         // A user always sees their own membership changes.
         if ev.pdu.event_type() == &TimelineEventType::RoomMember
             && ev.pdu.state_key() == Some(user.as_str())
         {
+            return Ok(true);
+        }
+        let room_id = ev.pdu.room_id();
+        let (currently_joined, sees_all) = if let Some(known) = sight.rooms.get(room_id) {
+            *known
+        } else {
+            let joined = self.is_joined(room_id, user).await?;
+            // For most rooms and events this one question settles it. It is not put to the
+            // events at hand: what lies between them, or was left out by the client's filter,
+            // can have changed the visibility.
+            let room = [room_id.to_owned()];
+            let sees_all = joined && self.store.rooms_once_closed(&room).await?.is_empty();
+            let [room] = room;
+            sight.rooms.insert(room, (joined, sees_all));
+            (joined, sees_all)
+        };
+        if sees_all && !ev.outlier {
             return Ok(true);
         }
         // A member sees the room's sticky events (MSC4354) while they are sticky, whatever
@@ -817,11 +916,11 @@ impl Services {
         let Some(group) = self.state_group_for_visibility(ev).await? else {
             return Ok(false);
         };
-        let ctx = match cache.get(&group) {
+        let ctx = match sight.contexts.get(&group) {
             Some(c) => c.clone(),
             None => {
                 let c = self.visibility_context_at(group, user).await?;
-                cache.insert(group, c.clone());
+                sight.contexts.insert(group, c.clone());
                 c
             }
         };
@@ -839,12 +938,11 @@ impl Services {
 
     /// Keep only the events `user` may see: those the room's history visibility allows, and
     /// none sent by a user `user` ignores (state events aside, see `sent_by_ignored`).
-    /// Used by `/messages` and `/context` among others. The events of erased
+    /// They can be of any room and in any order. The events of erased
     /// accounts are kept as they are: they become redacted copies where events are rendered
     /// for the client (`client_events`, see [`crate::erasure`]), which every path shares.
     pub async fn filter_visible(
         &self,
-        room_id: &RoomId,
         user: &UserId,
         events: Vec<StoredEvent>,
     ) -> Result<Vec<StoredEvent>> {
@@ -856,48 +954,30 @@ impl Services {
             .into_iter()
             .filter(|e| !sent_by_ignored(e, &ignored))
             .collect();
-        self.filter_history_visible(room_id, user, events).await
+        self.filter_history_visible(user, events).await
     }
 
     /// Apply history visibility after the caller has filtered ignored senders.
     /// Both sync APIs do that before pagination with the list used for counts.
     pub(crate) async fn filter_history_visible(
         &self,
-        room_id: &RoomId,
         user: &UserId,
         events: Vec<StoredEvent>,
     ) -> Result<Vec<StoredEvent>> {
-        if events.is_empty() {
-            return Ok(events);
-        }
-        let currently_joined = self.is_joined(room_id, user).await?;
-        // A joined user sees everything under `shared` or `world_readable`. When every
-        // visibility change inside the slice keeps it that open, one lookup at the first
-        // event settles the whole slice.
-        let open = |hv: &str| matches!(hv, "shared" | "world_readable");
-        if currently_joined
-            && events
-                .iter()
-                .filter(|e| e.pdu.event_type() == &TimelineEventType::RoomHistoryVisibility)
-                .all(|e| {
-                    serde_json::from_str::<Value>(e.pdu.content().get()).is_ok_and(|c| {
-                        c.get("history_visibility")
-                            .and_then(Value::as_str)
-                            .is_some_and(open)
-                    })
-                })
-            && let Some(group) = self.state_group_for_visibility(&events[0]).await?
-            && open(&self.history_visibility_at(group).await?)
-        {
-            return Ok(events);
-        }
-        let mut cache = HashMap::new();
+        self.those_in_sight(user, events, &mut Sight::default())
+            .await
+    }
+
+    /// Those of `events` that history visibility lets `user` see.
+    pub(crate) async fn those_in_sight(
+        &self,
+        user: &UserId,
+        events: Vec<StoredEvent>,
+        sight: &mut Sight,
+    ) -> Result<Vec<StoredEvent>> {
         let mut out = Vec::with_capacity(events.len());
         for ev in events {
-            if self
-                .event_visible_cached(&ev, user, currently_joined, &mut cache)
-                .await?
-            {
+            if self.in_sight(&ev, user, sight).await? {
                 out.push(ev);
             }
         }
@@ -1082,12 +1162,11 @@ impl Services {
         at: StreamToken,
     ) -> Result<Vec<StoredEvent>> {
         self.require_state_readable(room_id, user).await?;
-        let mut bound = at.0;
-        if let Some(m) = self.store.get_membership(room_id, user).await?
-            && m.membership != MembershipState::Join
-        {
-            bound = bound.min(m.stream_ordering);
-        }
+        let bound = match self.state_after_leaving(room_id, user).await? {
+            StateAfterLeaving::Current => at.0,
+            StateAfterLeaving::AsOf { left_at, .. } => at.0.min(left_at),
+            StateAfterLeaving::Never => return Err(never_a_member()),
+        };
         let latest = self
             .store
             .room_events_in_range(room_id, bound + 1, None, Direction::Backwards, 1)
@@ -1098,14 +1177,7 @@ impl Services {
         let Some(group) = ev.state_group else {
             return Ok(Vec::new());
         };
-        let ids: Vec<ruma::OwnedEventId> = self
-            .store
-            .state_at_group(group)
-            .await?
-            .into_iter()
-            .map(|e| e.event_id)
-            .collect();
-        self.store.get_events(&ids).await.map_err(Into::into)
+        self.state_events_at(group).await
     }
 }
 

@@ -102,6 +102,12 @@ def scenario(hs, peers, version):
     st, r = hs.req("GET", f"{here}/messages?dir=b&limit=50", None, c)
     seen = [e["event_id"] for e in r.get("chunk", [])]
     say(not set(seen) & set(secrets), f"Carol does not read what was said after ({st}, {len(seen)} events)")
+    call("PUT", f"{here}/state/m.room.name/", {"name": "among us"})
+    st, r = hs.req("GET", f"{here}/state", None, c)
+    names = [e["content"] for e in r if e["type"] == "m.room.name"] if st == 200 else r
+    say(st == 200 and not names, f"nor how the room is called since ({st}, {names})")
+    st, r = hs.req("GET", f"{here}/members", None, c)
+    say(st == 200 and carol in {e["state_key"] for e in r["chunk"]}, f"she gets its state as it was when she was in it ({st})")
     fresh = call("GET", f"{API}/sync?timeout=0", None, c)["rooms"]
     say(room not in fresh.get("join", {}), "a new login does not show the room as joined")
     state = {e["state_key"] for e in call("GET", f"{here}/state") if e["type"] == "m.room.member"}

@@ -1146,7 +1146,7 @@ impl Services {
         // History visibility: under `invited` or `joined` a member does not see what was said
         // before they were invited or joined. Done before the timeline's start is taken, so
         // state carried by a hidden event still reaches the client through the state block.
-        let mut events = self.filter_history_visible(room_id, user, events).await?;
+        let mut events = self.filter_history_visible(user, events).await?;
         let timeline_start = events.iter().map(|e| e.stream_ordering).min();
         room.limited = limited || newly_joined;
         if let Some(oldest) = timeline_start {
@@ -2036,7 +2036,7 @@ impl Services {
     }
 
     /// The membership event of `user` in a state group.
-    async fn member_event_in(
+    pub(crate) async fn member_event_in(
         &self,
         group: StateGroupId,
         user: &str,

@@ -5,6 +5,7 @@ use sqlx::{FromRow, PgConnection, Row};
 use std::time::{Duration, Instant};
 
 use super::{EVENT_COLUMNS, EventRow, PostgresStore, strings};
+use crate::history;
 use crate::redactions::{Settled, Verdict, WaitingRow, can_be_filed, judge};
 use crate::{
     AuthCiter, AwaitingAuth, Direction, Error, EventState, EventStore, PersistEvent,
@@ -1194,6 +1195,21 @@ impl EventStore for PostgresStore {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    async fn rooms_once_closed(&self, rooms: &[OwnedRoomId]) -> Result<Vec<OwnedRoomId>> {
+        let settings = sqlx::query_as(
+            "SELECT asked.room_id, setting.json FROM UNNEST($1::text[]) AS asked(room_id)
+             CROSS JOIN LATERAL (
+                 SELECT json FROM events e WHERE e.room_id = asked.room_id
+                    AND e.state_key IS NOT NULL AND e.event_type = 'm.room.history_visibility'
+                 LIMIT $2) setting",
+        )
+        .bind(strings(rooms))
+        .bind(history::MOST_SETTINGS + 1)
+        .fetch_all(&self.pool)
+        .await?;
+        history::once_closed(settings)
     }
 
     async fn rooms_of_events(

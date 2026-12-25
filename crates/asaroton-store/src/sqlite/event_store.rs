@@ -185,6 +185,10 @@ impl EventStore for SqliteStore {
         Self::rooms_of_events(self, event_ids).await
     }
 
+    async fn rooms_once_closed(&self, rooms: &[OwnedRoomId]) -> Result<Vec<OwnedRoomId>> {
+        Self::rooms_once_closed(self, rooms).await
+    }
+
     async fn has_accepted_child(&self, event_id: &EventId) -> Result<bool> {
         Self::has_accepted_child(self, event_id).await
     }

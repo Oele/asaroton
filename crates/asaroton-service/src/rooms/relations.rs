@@ -4,7 +4,7 @@ use asaroton_store::{Direction, RelationRow, StoredEvent, ThreadSummary};
 use ruma::{EventId, OwnedEventId, RoomId, UserId};
 use serde_json::{Value, json};
 
-use super::timeline::StreamToken;
+use super::timeline::{Sight, StreamToken};
 use crate::{
     Error, Result, Services,
     erasure::{ErasureCheck, Viewer},
@@ -68,7 +68,10 @@ impl Services {
         limit: usize,
     ) -> Result<RelationsPage> {
         // The target must exist in this room and be visible.
-        self.get_room_event(room_id, user, event_id).await?;
+        let target = self.get_room_event(room_id, user, event_id).await?;
+        if !self.event_visible_to(&target, user).await? {
+            return Err(Error::not_found("This event is unavailable."));
+        }
         let limit = limit.clamp(1, 1000);
         // Tokens are positions after an event (see `Services::messages`).
         let (from_pos, to_pos) = match direction {
@@ -92,11 +95,7 @@ impl Services {
         };
         let prev_batch = from;
         // After the tokens, which follow the store's page as it was.
-        let ignored = self.ignored_users(user).await?;
-        let events = events
-            .into_iter()
-            .filter(|e| !super::timeline::sent_by_ignored(e, &ignored))
-            .collect();
+        let events = self.filter_visible(user, events).await?;
         Ok(RelationsPage {
             events,
             next_batch,
@@ -134,11 +133,16 @@ impl Services {
                 .map(|t| StreamToken(t.latest_stream_ordering))
         };
         let ignored = self.ignored_users(user).await?;
-        let threads = threads
-            .into_iter()
-            .filter(|t| !super::timeline::sent_by_ignored(&t.root, &ignored))
-            .collect();
-        Ok((threads, next))
+        let mut sight = Sight::default();
+        let mut shown = Vec::with_capacity(threads.len());
+        for thread in threads {
+            if !super::timeline::sent_by_ignored(&thread.root, &ignored)
+                && self.in_sight(&thread.root, user, &mut sight).await?
+            {
+                shown.push(thread);
+            }
+        }
+        Ok((shown, next))
     }
 
     /// The `unsigned.m.relations` bundle for an event, if it has any relations, as `erasure`'s
@@ -150,7 +154,34 @@ impl Services {
         erasure: &mut ErasureCheck<'_>,
     ) -> Result<Option<Value>> {
         let rows = self.store.relation_summary(ev.event_id()).await?;
-        self.aggregations_from_rows(ev, rows, user, erasure).await
+        self.aggregations_from_rows(ev, rows, user, erasure, &mut Sight::default())
+            .await
+    }
+
+    /// The first of `rows` whose event `user` may see, with how many came before it. The
+    /// newest come first: what a member may not see is mostly older than what they may, and
+    /// for who left the room it is all newer.
+    async fn first_in_sight(
+        &self,
+        rows: impl Iterator<Item = &RelationRow>,
+        user: Option<&UserId>,
+        sight: &mut Sight,
+    ) -> Result<Option<(usize, StoredEvent)>> {
+        /// How many are tried. Further back it is as if there were none.
+        const MOST_TRIED: usize = 50;
+        for (skipped, row) in rows.take(MOST_TRIED).enumerate() {
+            let Some(event) = self.store.get_event(&row.event_id).await? else {
+                continue;
+            };
+            let shown = match user {
+                Some(user) => self.in_sight(&event, user, sight).await?,
+                None => true,
+            };
+            if shown {
+                return Ok(Some((skipped, event)));
+            }
+        }
+        Ok(None)
     }
 
     /// `bundled_aggregations` from relation rows already fetched.
@@ -160,6 +191,7 @@ impl Services {
         rows: Vec<RelationRow>,
         user: Option<&UserId>,
         erasure: &mut ErasureCheck<'_>,
+        sight: &mut Sight,
     ) -> Result<Option<Value>> {
         if rows.is_empty() {
             return Ok(None);
@@ -183,16 +215,20 @@ impl Services {
                 .then_with(|| a.event_id.cmp(&b.event_id))
         });
         if !ev.redacted
-            && let Some(latest) = edits.last()
-            && let Some(edit) = self.store.get_event(&latest.event_id).await?
+            && let Some((_, edit)) = self
+                .first_in_sight(edits.iter().rev().copied(), user, sight)
+                .await?
         {
             out.insert("m.replace".into(), self.client_event_plain(&edit));
         }
 
         // m.thread: summary of the thread rooted here.
-        let thread: Vec<&RelationRow> = rows.iter().filter(|r| r.rel_type == "m.thread").collect();
-        if let Some(latest) = thread.iter().max_by_key(|r| r.stream_ordering)
-            && let Some(latest_ev) = self.store.get_event(&latest.event_id).await?
+        let mut thread: Vec<&RelationRow> =
+            rows.iter().filter(|r| r.rel_type == "m.thread").collect();
+        thread.sort_by_key(|r| std::cmp::Reverse(r.stream_ordering));
+        if let Some((newer, latest_ev)) = self
+            .first_in_sight(thread.iter().copied(), user, sight)
+            .await?
         {
             let latest_ev = match erasure.copy_of(self, &latest_ev).await? {
                 Some(copy) => copy,
@@ -204,13 +240,13 @@ impl Services {
                 "m.thread".into(),
                 json!({
                     "latest_event": self.client_event_plain(&latest_ev),
-                    "count": thread.len(),
+                    "count": thread.len() - newer,
                     "current_user_participated": participated,
                 }),
             );
         }
 
-        // m.reference: the IDs of referencing events.
+        // m.reference: the IDs of referencing events. An ID alone shows nothing of an event.
         let refs: Vec<&OwnedEventId> = rows
             .iter()
             .filter(|r| r.rel_type == "m.reference")
@@ -269,11 +305,12 @@ impl Services {
         // One relations query for the whole batch.
         let ids: Vec<ruma::OwnedEventId> = events.iter().map(|e| e.event_id().to_owned()).collect();
         let mut summaries = self.store.relation_summaries(&ids).await?;
+        let mut sight = Sight::default();
         for e in events {
             let mut v = self.client_event_plain(e);
             let rows = summaries.remove(e.event_id()).unwrap_or_default();
             if let Some(agg) = self
-                .aggregations_from_rows(e, rows, user, &mut erasure)
+                .aggregations_from_rows(e, rows, user, &mut erasure, &mut sight)
                 .await?
                 && let Some(u) = v
                     .as_object_mut()

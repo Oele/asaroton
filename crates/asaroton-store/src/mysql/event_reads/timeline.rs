@@ -4,7 +4,7 @@ use ruma::{OwnedRoomId, RoomId};
 use sqlx::{AssertSqlSafe, types::Json};
 
 use super::{EVENTS, MySqlStore, ROOM, VISIBLE, decoded, event_query, room_id};
-use crate::{Direction, Result, StoredEvent, StreamOrdering, postgres::EventRow};
+use crate::{Direction, Result, StoredEvent, StreamOrdering, history, postgres::EventRow};
 
 const REQUESTED_ROOMS: &str =
     "FROM JSON_TABLE(?, '$[*]' COLUMNS (id LONGTEXT CHARACTER SET utf8mb4 PATH '$')) ids
@@ -101,6 +101,21 @@ impl MySqlStore {
         .await?
         .map(StoredEvent::try_from)
         .transpose()
+    }
+
+    pub async fn rooms_once_closed(&self, rooms: &[OwnedRoomId]) -> Result<Vec<OwnedRoomId>> {
+        let settings = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT CONVERT(room_id USING utf8mb4), json FROM (
+                 SELECT r.room_id, e.json, ROW_NUMBER() OVER (PARTITION BY r.id) AS n
+                 {REQUESTED_ROOMS} JOIN events e ON e.room_pk = r.id
+                 WHERE e.event_type = 'm.room.history_visibility' AND e.state_key IS NOT NULL
+             ) settings WHERE n <= ?"
+        )))
+        .bind(Json(rooms))
+        .bind(history::MOST_SETTINGS + 1)
+        .fetch_all(&self.pool)
+        .await?;
+        history::once_closed(settings)
     }
 
     pub async fn rejected_timeline_events(

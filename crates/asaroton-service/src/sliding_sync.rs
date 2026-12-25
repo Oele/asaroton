@@ -2432,7 +2432,7 @@ impl Services {
             }
             // History visibility: under `invited` or `joined` a member does not see what was
             // said before they were invited or joined.
-            events = self.filter_history_visible(room_id, user, events).await?;
+            events = self.filter_history_visible(user, events).await?;
             // A leave stored as an outlier is not in the timeline query's result.
             if left
                 && !events.iter().any(|e| {
@@ -2751,7 +2751,7 @@ impl Services {
     }
 
     /// The full state at a state group, as events.
-    async fn state_events_at(&self, group: StateGroupId) -> Result<Vec<StoredEvent>> {
+    pub(crate) async fn state_events_at(&self, group: StateGroupId) -> Result<Vec<StoredEvent>> {
         let ids: Vec<OwnedEventId> = self
             .store
             .state_at_group(group)

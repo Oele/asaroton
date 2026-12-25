@@ -827,7 +827,9 @@ pub async fn messages(
     resp.chunk = chunk.iter().map(raw).collect::<Result<Vec<_>>>()?;
     // Lazy-loaded membership: the member events of everyone who sent something in the chunk.
     if loads_members_lazily(&req.body.filter) {
-        let state = services.store.current_state_pdus(&req.body.room_id).await?;
+        let state = services
+            .room_state_beside_events(&req.body.room_id, &sender.user_id)
+            .await?;
         resp.state = state
             .iter()
             .filter(|e| is_member(e) && is_member_of_senders(e, &page.events))
@@ -902,12 +904,8 @@ pub async fn event_context(
     if !services.event_visible_to(&ev, &sender.user_id).await? {
         return Err(Error::not_found("This event is unavailable."));
     }
-    let before = services
-        .filter_visible(&req.body.room_id, &sender.user_id, before)
-        .await?;
-    let after = services
-        .filter_visible(&req.body.room_id, &sender.user_id, after)
-        .await?;
+    let before = services.filter_visible(&sender.user_id, before).await?;
+    let after = services.filter_visible(&sender.user_id, after).await?;
     let mut resp = get_context::v3::Response::new();
     resp.start = Some(start.to_string());
     resp.end = Some(end.to_string());
@@ -933,7 +931,9 @@ pub async fn event_context(
         .iter()
         .map(raw)
         .collect::<Result<Vec<_>>>()?;
-    let state = services.store.current_state_pdus(&req.body.room_id).await?;
+    let state = services
+        .room_state_beside_events(&req.body.room_id, &sender.user_id)
+        .await?;
     let lazily = loads_members_lazily(&req.body.filter);
     let shown = || before.iter().chain(std::iter::once(&ev)).chain(&after);
     resp.state = state

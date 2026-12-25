@@ -31,6 +31,7 @@ pub mod convert;
 mod deadlock;
 mod error;
 mod experimental;
+mod history;
 pub use experimental::ExperimentalStore;
 mod renewal;
 pub use renewal::{RenewalMail, RenewalStore};
@@ -672,6 +673,10 @@ pub trait EventStore: Send + Sync {
         &self,
         event_ids: &[OwnedEventId],
     ) -> Result<Vec<(OwnedEventId, OwnedRoomId)>>;
+    /// Which of these rooms are known to have had a history visibility that does not let every
+    /// member see all of the history (anything but `shared` and `world_readable`). A room with
+    /// very many settings can be among them for that alone.
+    async fn rooms_once_closed(&self, rooms: &[OwnedRoomId]) -> Result<Vec<OwnedRoomId>>;
     /// Whether an accepted event in the room's timeline names this event as a prev event:
     /// then it is no tip of the room, however late it is accepted itself.
     async fn has_accepted_child(&self, event_id: &EventId) -> Result<bool>;

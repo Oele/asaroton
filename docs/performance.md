@@ -52,8 +52,8 @@ What changed:
   after a local write. A send validates it with one forward-extremities query, which every write,
   local or over federation, moves; redactions and purges drop the entry; the cache is bounded by
   the total number of state events it holds.
-- History-visibility filtering of a timeline slice settles in one lookup when the visibility is
-  `shared` or `world_readable` throughout; `prev_content` for a contiguous slice comes from one
+- History-visibility filtering settles in one lookup for a member of a room whose visibility has
+  always been `shared` or `world_readable`; `prev_content` for a contiguous slice comes from one
   state lookup at the slice's start instead of one state-group walk per state event.
 - The push worker keeps a cached set of users that have pushers; unread counts are cached
   incrementally per room and user; idle rooms are skipped in incremental syncs through two set

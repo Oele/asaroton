@@ -35,6 +35,7 @@ async fn check_user_directory(db: &dyn asaroton_store::Store) {
         ("!read:here.test", "m.room.member", ben.as_str(), join("Ben of this room")),
         ("!shut:here.test", "m.room.join_rules", "", rule("public")),
         ("!shut:here.test", "m.room.join_rules", "", rule("invite")),
+        ("!shut:here.test", "m.room.history_visibility", "", history("joined")),
         ("!shut:here.test", "m.room.history_visibility", "", history("shared")),
         ("!shut:here.test", "m.room.member", ann.as_str(), join("Ann")),
         ("!shut:here.test", "m.room.member", far.as_str(), join("Far, later")),
@@ -105,6 +106,13 @@ async fn check_user_directory(db: &dyn asaroton_store::Store) {
     let some = ids(&["!shut:here.test", "!read:here.test", "!left:there.test", "!unknown:x"]);
     assert_eq!(db.open_rooms(Some(&some)).await.unwrap(), open[1..]);
     assert_eq!(db.open_rooms(Some(&[])).await.unwrap(), ids(&[]));
+
+    // What a room's history visibility was counts, also when it is no longer that.
+    let known = ids(&["!open:here.test", "!read:here.test", "!shut:here.test", "!unknown:x"]);
+    let closed = ids(&["!shut:here.test"]);
+    assert_eq!(db.rooms_once_closed(&known).await.unwrap(), closed);
+    assert_eq!(db.rooms_once_closed(&known[..2]).await.unwrap(), ids(&[]));
+    assert_eq!(db.rooms_once_closed(&[]).await.unwrap(), ids(&[]));
 
     let user = |id: &ruma::UserId, name: Option<&str>| DirectoryUser {
         user_id: id.to_owned(),

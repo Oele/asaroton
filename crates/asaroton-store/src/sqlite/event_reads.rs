@@ -8,7 +8,7 @@ use sqlx::{AssertSqlSafe, types::Json};
 
 use super::SqliteStore;
 use crate::postgres::{EVENT_COLUMNS, EventRow};
-use crate::{AuthCiter, Direction, Error, Result, StoredEvent, StreamOrdering, parse_ids};
+use crate::{AuthCiter, Direction, Error, Result, StoredEvent, StreamOrdering, history, parse_ids};
 
 fn event_select(clause: &'static str) -> AssertSqlSafe<String> {
     AssertSqlSafe(format!(
@@ -87,6 +87,21 @@ impl SqliteStore {
             .fetch_all(&self.readers)
             .await?,
         ))
+    }
+
+    pub async fn rooms_once_closed(&self, rooms: &[OwnedRoomId]) -> Result<Vec<OwnedRoomId>> {
+        let settings = sqlx::query_as(
+            "SELECT room_id, json FROM (
+                 SELECT e.room_id, e.json, ROW_NUMBER() OVER (PARTITION BY e.room_id) AS n
+                 FROM json_each(?) asked JOIN events e ON e.room_id = asked.value
+                 WHERE e.state_key IS NOT NULL AND e.event_type = 'm.room.history_visibility')
+             WHERE n <= ?",
+        )
+        .bind(Json(rooms))
+        .bind(history::MOST_SETTINGS + 1)
+        .fetch_all(&self.readers)
+        .await?;
+        history::once_closed(settings)
     }
 
     pub async fn rooms_of_events(
