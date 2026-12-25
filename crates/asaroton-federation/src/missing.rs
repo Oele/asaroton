@@ -291,7 +291,11 @@ impl Federation {
         if !missing.is_empty() {
             leave_out_older_state(&mut events, pdu.prev_events());
         }
-        tracing::debug!(%origin, %room_id, event_id = %pdu.event_id(), fetched = events.len(), still_missing = missing.len(), "fetched the events that a pushed event builds on");
+        if missing.is_empty() {
+            tracing::debug!(%origin, %room_id, event_id = %pdu.event_id(), fetched = events.len(), "fetched the events that a pushed event builds on");
+        } else {
+            tracing::info!(%origin, %room_id, event_id = %pdu.event_id(), fetched = events.len(), still_missing = missing.len(), events_left = allowance.events, "a gap stays before a pushed event: not all it builds on could be fetched");
+        }
         Ok(events)
     }
 
