@@ -97,9 +97,11 @@ tables at once. Versions before this one kept the whole event next to it. After 
 background job takes that out, a batch at a time while the server runs, and logs one line with the
 number of events when it is done.
 
-The text can outlive that in two places: in backups made before the deletion, and in the free space
-of the database files until the database uses that space again. Pictures and other uploaded files
-are not deleted with the message that shows them.
+The text can outlive that in backups made before the deletion, and in the free space of the
+database files until the database uses that space again. On SQLite the words of a deleted message
+can also stay in the files of the search index, where a search no longer finds them, until SQLite
+merges that part of the index. Pictures and other uploaded files are not deleted with the message
+that shows them.
 
 ## Backup and restore
 

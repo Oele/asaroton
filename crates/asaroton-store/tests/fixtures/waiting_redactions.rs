@@ -335,11 +335,22 @@ pub(crate) async fn check_forgotten(
     db.set_background_enabled(false).await.unwrap();
     assert!(!db.forget_redacted_step().await.unwrap());
     db.set_background_enabled(true).await.unwrap();
-    let mut steps = 0;
-    while db.forget_redacted_step().await.unwrap() {
-        steps += 1;
+    assert!(db.forget_redacted_step().await.unwrap());
+    // The job has read up to here when this one moves out of its range, as an event does that
+    // was not part of the room's history and now is.
+    run(format!(
+        "UPDATE events SET stream_ordering=stream_ordering+50000 WHERE event_id='{}'",
+        id(&last)
+    ))
+    .await;
+    // The second and last batch, the read of the whole table that finds it and the one that
+    // finds nothing.
+    for (step, still_there) in [(2, true), (3, false), (4, false)] {
+        assert!(db.forget_redacted_step().await.unwrap(), "step {step}");
+        let left = everything(&id(&last)).await.contains("secret");
+        assert_eq!(left, still_there, "step {step}");
     }
-    assert_eq!(steps, 2, "batches");
+    assert!(!db.forget_redacted_step().await.unwrap());
     assert_eq!(
         [original(&id(&gone[0])).await, original(&id(&gone[1])).await],
         kept

@@ -28,6 +28,14 @@ pub(super) async fn write_redacted(
     .bind(event_id.as_str())
     .execute(&mut *conn)
     .await?;
+    // What was sent with a delay is kept there for some days, for its sender.
+    sqlx::query(
+        "UPDATE delayed_events SET content = '{}'
+          WHERE delay_id = (SELECT delay_id FROM event_delay_ids WHERE event_id = ?)",
+    )
+    .bind(event_id.as_str())
+    .execute(&mut *conn)
+    .await?;
     // Lists of members show the name and the picture from here.
     if let Some(user) = redacted.state_key() {
         sqlx::query(

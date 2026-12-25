@@ -7,14 +7,11 @@ use async_trait::async_trait;
 
 #[async_trait]
 pub trait ForgetRedactedStore: Send + Sync {
-    /// Do at most one batch, with its checkpoint. False when there is nothing left to do.
+    /// Do at most one step, with its checkpoint. False when there is nothing left to do.
     async fn forget_redacted_step(&self) -> crate::Result<bool>;
 }
 
 pub(crate) const BATCH: i64 = 500;
-pub(crate) const PENDING: &str = "SELECT EXISTS(SELECT 1 FROM background_jobs j
-    JOIN background_control c ON c.singleton=1
-    WHERE c.enabled AND j.job_name='forget_redacted' AND j.phase IN ('queued','active'))";
 pub(crate) const JOB: &str = "SELECT j.cursor_pos,j.end_pos,j.repaired FROM background_jobs j
     JOIN background_control c ON c.singleton=1
     WHERE c.enabled AND j.job_name='forget_redacted' AND j.phase IN ('queued','active')";
@@ -25,38 +22,48 @@ macro_rules! forget_redacted_store {
         #[async_trait::async_trait]
         impl crate::ForgetRedactedStore for $store {
             async fn forget_redacted_step(&self) -> crate::Result<bool> {
-                use crate::forget_redacted::{BATCH, JOB, PENDING};
-                // No writer lock while idle, including on SQLite.
-                let pending: bool = sqlx::query_scalar(PENDING).fetch_one(&self.$read).await?;
-                if !pending {
+                use crate::forget_redacted::{BATCH, JOB};
+                // Read before the transaction: no writer lock while idle or during a long read.
+                // What is read stays right, as nothing puts a whole event back.
+                let job: Option<(i64, i64, i64)> =
+                    sqlx::query_as(JOB).fetch_optional(&self.$read).await?;
+                let Some((cursor, end, before)) = job else {
                     return Ok(false);
-                }
+                };
                 let begin = std::time::Instant::now();
+                // By position, whether redacted or not: a table of many events with few that are
+                // redacted costs no long read. An event can move meanwhile, to a place that was
+                // read or that is outside the range. So in the end one read of the whole table
+                // has to find nothing.
+                let whole_table = cursor >= end;
+                let mut query = sqlx::QueryBuilder::<sqlx::$driver>::new(
+                    "SELECT stream_ordering,original_json FROM events WHERE ",
+                );
+                if whole_table {
+                    query.push("original_json IS NOT NULL AND original_json<>'{}'");
+                } else {
+                    query
+                        .push("stream_ordering>")
+                        .push_bind(cursor)
+                        .push(" AND stream_ordering<=")
+                        .push_bind(end)
+                        .push(" ORDER BY stream_ordering LIMIT ")
+                        .push_bind(BATCH);
+                }
+                let rows: Vec<(i64, Option<String>)> =
+                    query.build_query_as().fetch_all(&self.$read).await?;
                 let mut tx = self.$write.begin().await?;
-                // One batch at a time, also with two instances of the server.
+                // One step at a time, also with two instances of the server.
                 sqlx::query("UPDATE background_control SET enabled=enabled WHERE singleton=1")
                     .execute(&mut *tx)
                     .await?;
-                let job: Option<(i64, i64, i64)> =
+                let now: Option<(i64, i64, i64)> =
                     sqlx::query_as(JOB).fetch_optional(&mut *tx).await?;
-                let Some((cursor, end, before)) = job else {
+                if now != job {
                     tx.rollback().await?;
-                    return Ok(false);
-                };
-                // By position, whether redacted or not: a table of many events with few that are
-                // redacted costs no long read.
-                let mut query = sqlx::QueryBuilder::<sqlx::$driver>::new(
-                    "SELECT stream_ordering,original_json FROM events WHERE stream_ordering>",
-                );
-                query
-                    .push_bind(cursor)
-                    .push(" AND stream_ordering<=")
-                    .push_bind(end)
-                    .push(" ORDER BY stream_ordering LIMIT ")
-                    .push_bind(BATCH);
-                let rows: Vec<(i64, Option<String>)> =
-                    query.build_query_as().fetch_all(&mut *tx).await?;
-                let mut forgotten = 0_i64;
+                    return Ok(true);
+                }
+                let (mut whole, mut forgotten) = (0_i64, 0_i64);
                 for (position, original) in &rows {
                     let Some(original) = original else { continue };
                     let kept = crate::kept_of_redacted(original);
@@ -68,14 +75,18 @@ macro_rules! forget_redacted_store {
                     );
                     write
                         .push_bind(kept)
-                        .push(" WHERE stream_ordering=")
+                        .push(" WHERE original_json IS NOT NULL AND stream_ordering=")
                         .push_bind(position);
-                    write.build().execute(&mut *tx).await?;
-                    forgotten += 1;
+                    let written = write.build().execute(&mut *tx).await?.rows_affected();
+                    whole += 1;
+                    forgotten += i64::try_from(written).unwrap_or(0);
                 }
                 let read = i64::try_from(rows.len()).unwrap_or(BATCH);
-                let last = rows.last().map_or(end, |r| r.0);
-                let done = read < BATCH || last >= end;
+                let reached = match rows.last() {
+                    Some((position, _)) if !whole_table && read == BATCH => *position,
+                    _ => end,
+                };
+                let done = whole_table && whole == 0;
                 let elapsed = i64::try_from(begin.elapsed().as_millis())
                     .unwrap_or(i64::MAX)
                     .max(1);
@@ -84,9 +95,9 @@ macro_rules! forget_redacted_store {
                 record
                     .push_bind(if done { "complete" } else { "active" })
                     .push(",cursor_pos=")
-                    .push_bind(last)
+                    .push_bind(reached)
                     .push(",item_count=item_count+")
-                    .push_bind(read)
+                    .push_bind(if whole_table { 0 } else { read })
                     .push(",elapsed_ms=elapsed_ms+")
                     .push_bind(elapsed)
                     .push(",repaired=repaired+")
@@ -94,9 +105,9 @@ macro_rules! forget_redacted_store {
                     .push(" WHERE job_name='forget_redacted'");
                 record.build().execute(&mut *tx).await?;
                 tx.commit().await?;
-                if done && before + forgotten > 0 {
+                if done && before > 0 {
                     tracing::info!(
-                        events = before + forgotten,
+                        events = before,
                         "the content of events that were redacted before is no longer stored"
                     );
                 }

@@ -49,6 +49,16 @@ pub(super) async fn write_redacted(
     ] {
         sqlx::query(remove).bind(pk).execute(&mut **tx).await?;
     }
+    // What was sent with a delay is kept there for some days, for its sender.
+    sqlx::query(
+        "UPDATE delayed_events d JOIN event_delay_ids s
+           ON d.delay_hash=UNHEX(SHA2(s.delay_id,256)) AND d.delay_id=s.delay_id
+         SET d.content='{}' WHERE s.event_hash=UNHEX(SHA2(?,256)) AND s.event_id=?",
+    )
+    .bind(id)
+    .bind(id)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 

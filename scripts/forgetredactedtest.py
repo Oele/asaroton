@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The text of a deleted message is nowhere in the database.
 
-Bo sends a message, an edit of it, a message in a thread and a picture with a caption, and
-deletes them. A dump of the whole database then holds none of the texts, while a message that
+Bo sends a message, an edit of it, a message in a thread, a picture with a caption and a message
+with a delay, and deletes them. A dump of the whole database then holds none of the texts, while a message that
 was not deleted is in it. After that the rows are put back as an earlier version left them, with
 the whole event from before the redaction: the job that the server runs in the background takes
 that out as well, once, and what a client reads stays the same.
@@ -68,8 +68,12 @@ def scenario(hs, peers):
                    "m.relates_to": {"rel_type": "m.thread", "event_id": stays}})
     picture = send({"msgtype": "m.image", "body": f"caption {mark}4", "filename": f"{mark}4.png",
                     "url": "mxc://example.org/none"})
-    gone = [plain, edit, thread, picture]
-    texts = [mark + str(n) for n in range(5)]
+    delay_id = ask("PUT", f"{path}/send/m.room.message/{uuid.uuid4().hex}?org.matrix.msc4140.delay=50",
+                   {"msgtype": "m.text", "body": f"later {mark}5"})["delay_id"]
+    sent = lambda: query(f"SELECT finalised_event_id FROM delayed_events WHERE delay_id = '{delay_id}'")[0][0]
+    check(wait_for(sent, 10, step=0.2), "the delayed message is sent")
+    gone = [plain, edit, thread, picture, sent()]
+    texts = [mark + str(n) for n in range(len(gone) + 1)]
     ask("GET", API + "/sync?timeout=0", token=ada)
     before = dump(hs)
     check(all(text in before for text in texts), "every text is in the database before the deletion")
@@ -83,14 +87,14 @@ def scenario(hs, peers):
     check(texts[0] in dump(hs), "the message that was not deleted is still there")
     answers = [read(event_id) for event_id in gone]
     check(all(a["content"] == {} and "redacted_because" in a["unsigned"] for a in answers),
-          "clients see four deleted messages")
+          "clients see five deleted messages")
 
     def originals():
         return [query(f"SELECT original_json FROM events WHERE event_id = '{e}'")[0][0] for e in gone]
 
     kept = originals()
     check([json.loads(k) for k in kept] == [
-        {}, {}, {"content": {"m.relates_to": {"rel_type": "m.thread", "event_id": stays}}}, {}],
+        {}, {}, {"content": {"m.relates_to": {"rel_type": "m.thread", "event_id": stays}}}, {}, {}],
         "only the thread of a deleted message is kept")
 
     # As an earlier version left it.
@@ -107,7 +111,7 @@ def scenario(hs, peers):
     hs.start()
     job = lambda: query("SELECT phase, repaired FROM background_jobs WHERE job_name = 'forget_redacted'")[0]
     wait_for(lambda: job()[0] == "complete", 20, step=0.2)
-    check(job() == ["complete", "4"], f"the job has done four events: {job()}")
+    check(job() == ["complete", "5"], f"the job has done five events: {job()}")
     check(left() == [] and originals() == kept, "the texts are gone, and what is kept is the same")
     check([read(event_id) for event_id in gone] == answers, "clients see the same as before")
     told = hs.log_lines("the content of events that were redacted before is no longer stored")
@@ -116,7 +120,7 @@ def scenario(hs, peers):
     hs.stop()
     hs.start()
     time.sleep(1.5)
-    check(job() == ["complete", "4"], "a restart does not do it again")
+    check(job() == ["complete", "5"], "a restart does not do it again")
 
 
 if __name__ == "__main__":

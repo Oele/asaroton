@@ -431,6 +431,14 @@ async fn write_redacted(conn: &mut PgConnection, event_id: &EventId, redacted: &
         .execute(&mut *conn)
         .await?;
     }
+    // What was sent with a delay is kept there for some days, for its sender.
+    sqlx::query(
+        "UPDATE delayed_events SET content = '{}'
+          WHERE delay_id = (SELECT delay_id FROM event_delay_ids WHERE event_id = $1)",
+    )
+    .bind(event_id.as_str())
+    .execute(&mut *conn)
+    .await?;
     // Lists of members show the name and the picture from here.
     if let Some(user) = redacted.state_key() {
         sqlx::query(
@@ -1664,17 +1672,20 @@ impl EventStore for PostgresStore {
         after: i64,
         limit: usize,
     ) -> Result<(usize, Option<i64>)> {
+        // The events are locked until their texts are stored: one that is redacted meanwhile
+        // would keep its text in the index.
+        let mut tx = self.pool.begin().await?;
         let rows = sqlx::query(
             "SELECT e.event_id, e.room_id, e.stream_ordering, e.origin_server_ts, e.json
                FROM events e LEFT JOIN event_search s ON s.event_id = e.event_id
               WHERE e.stream_ordering > $1 AND NOT e.rejected
                 AND e.event_type IN ('m.room.message', 'm.room.name', 'm.room.topic')
                 AND (s.event_id IS NULL OR s.value IS NULL)
-              ORDER BY e.stream_ordering LIMIT $2",
+              ORDER BY e.stream_ordering LIMIT $2 FOR SHARE OF e",
         )
         .bind(after)
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
         let Some(last) = rows.last() else {
             return Ok((0, None));
@@ -1708,9 +1719,10 @@ impl EventStore for PostgresStore {
         .bind(&sos)
         .bind(&tss)
         .bind(&texts)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
+        tx.commit().await?;
         Ok((usize::try_from(written).unwrap_or(0), Some(last_so)))
     }
 
