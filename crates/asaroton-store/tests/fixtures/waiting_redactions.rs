@@ -2,12 +2,13 @@
 //! order, and has to come to the same end (tracker #461).
 use asaroton_core::{Pdu, SigningKey, builder::PduBuilder, room_version};
 use asaroton_store::{
-    DelayedEvent, Direction, Error, EventState, PersistEvent, PersistedEvent, RedactionReach,
-    RedactionRule, RoomInfo, SentAs, Store,
+    CurrentStateDelta, DelayedEvent, Direction, Error, EventState, PersistEvent, PersistedEvent,
+    RedactionReach, RedactionRule, RoomInfo, SentAs, Store,
 };
 use ruma::{
     MilliSecondsSinceUnixEpoch, OwnedRoomId, RoomId, RoomVersionId, UInt,
-    events::TimelineEventType, server_name, user_id,
+    events::{StateEventType, TimelineEventType},
+    server_name, user_id,
 };
 use serde_json::{Value, json};
 
@@ -44,8 +45,6 @@ impl<'a> Room<'a> {
             None => TimelineEventType::RoomMessage,
         };
         let mut builder = PduBuilder::new(sender.try_into().unwrap(), kind)
-            .room_id(self.id.clone())
-            .origin_server_ts(MilliSecondsSinceUnixEpoch(UInt::from(1u32)))
             .content(content)
             .unwrap();
         if let Some(target) = redacts {
@@ -54,7 +53,13 @@ impl<'a> Room<'a> {
                 builder = builder.prev_events([target.event_id().to_owned()]);
             }
         }
+        self.sign(builder)
+    }
+
+    fn sign(&self, builder: PduBuilder) -> PersistEvent {
         let pdu = builder
+            .room_id(self.id.clone())
+            .origin_server_ts(MilliSecondsSinceUnixEpoch(UInt::from(1u32)))
             .build(
                 &room_version::rules(&RoomVersionId::V11).unwrap(),
                 &SigningKey::from_seed(&[46; 32], "redactions").unwrap(),
@@ -74,6 +79,31 @@ impl<'a> Room<'a> {
 
     fn message(&self, sender: &str, body: &str) -> PersistEvent {
         self.build(sender, &json!({ "msgtype": "m.text", "body": body }), None)
+    }
+
+    /// The membership of someone who joins, as part of the room's state.
+    fn join(&self, user: &str, name: &str) -> PersistEvent {
+        let content = json!({ "membership": "join", "displayname": name,
+            "avatar_url": "mxc://far.test/picture" });
+        let builder = PduBuilder::new(user.try_into().unwrap(), TimelineEventType::RoomMember)
+            .state_key(user)
+            .content(&content)
+            .unwrap();
+        let mut event = self.sign(builder);
+        let entry = (
+            (StateEventType::RoomMember, user.to_owned()),
+            event.pdu.event_id().to_owned(),
+        );
+        event.state = EventState::New {
+            prev: Some(self.group),
+            delta: vec![entry.clone()],
+        };
+        event.current_state_delta = Some(CurrentStateDelta {
+            upsert: vec![entry],
+            remove: Vec::new(),
+            left: Vec::new(),
+        });
+        event
     }
 
     fn redaction(&self, sender: &str, target: &PersistEvent) -> PersistEvent {
@@ -144,6 +174,7 @@ pub(crate) async fn check(db: &dyn Store) {
     old_rooms(db).await;
     not_counted(db).await;
     side_by_side(db).await;
+    members(db).await;
     purged(db).await;
     sent(db).await;
     delayed(db).await;
@@ -223,6 +254,43 @@ pub(crate) async fn check_piles(db: &dyn Store, filed: impl AsyncFn(String) -> i
         }
         assert_eq!(room.redacted_by(&message).await, Some(id(&valid)));
     }
+}
+
+/// A redacted membership takes the name and the picture along from the list of members.
+async fn members(db: &dyn Store) {
+    let room = Room::new(db, "!members:far.test").await;
+    let user = user_id!("@a:far.test");
+    let listed = async || {
+        let members = db.members(&room.id, Some("join")).await.unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].user_id, user);
+        (members[0].display_name.clone()).zip(members[0].avatar_url.clone())
+    };
+    let shown = |name: &str| Some((name.to_owned(), "mxc://far.test/picture".to_owned()));
+
+    let first = room.join(user.as_str(), "first");
+    room.put(&first).await;
+    assert_eq!(listed().await, shown("first"));
+    room.redact(&room.redaction(user.as_str(), &first), LATER)
+        .await;
+    assert_eq!(listed().await, None);
+
+    let second = room.join(user.as_str(), "second");
+    room.redact(&room.redaction(user.as_str(), &second), LATER)
+        .await;
+    room.put(&second).await;
+    assert_eq!(listed().await, None);
+
+    // The redaction of an older one leaves the newest as it is.
+    let (third, fourth) = (
+        room.join(user.as_str(), "third"),
+        room.join(user.as_str(), "fourth"),
+    );
+    room.put(&third).await;
+    room.put(&fourth).await;
+    room.redact(&room.redaction(user.as_str(), &third), LATER)
+        .await;
+    assert_eq!(listed().await, shown("fourth"));
 }
 
 /// History that is purged and fetched again from other servers does not come back as it was before

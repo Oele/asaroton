@@ -424,6 +424,18 @@ async fn write_redacted(conn: &mut PgConnection, event_id: &EventId, redacted: &
         .execute(&mut *conn)
         .await?;
     }
+    // Lists of members show the name and the picture from here.
+    if let Some(user) = redacted.state_key() {
+        sqlx::query(
+            "UPDATE room_memberships SET display_name = NULL, avatar_url = NULL
+              WHERE room_id = $1 AND user_id = $2 AND event_id = $3",
+        )
+        .bind(redacted.room_id().as_str())
+        .bind(user)
+        .bind(event_id.as_str())
+        .execute(&mut *conn)
+        .await?;
+    }
     Ok(())
 }
 
