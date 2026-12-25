@@ -1,13 +1,37 @@
-//! What a kept list does with the updates that come in, against a real store.
+//! What a kept list does with the updates that come in, against a real store, and how long a
+//! server that does not answer is left alone.
 
 use asaroton_store::PostgresStore;
-use ruma::user_id;
+use ruma::{server_name, user_id};
 
 use super::{
     list::{MOST_BYTES, MOST_DEVICES},
     *,
 };
 use crate::{FederationConfig, join::resident_tests::config};
+
+#[test]
+fn requests_that_fail_in_one_outage_count_once() {
+    let reach = DeviceLists::default().reach(server_name!("other.test"));
+    let rest = || reach.rests.lock().map(|(_, rest)| rest);
+    let asked = Instant::now();
+    for _ in 0..REQUESTS_PER_SERVER {
+        reach.note(asked, false);
+    }
+    assert_eq!(rest(), Some(REST.0));
+    // Made during the rest, because a client needs it.
+    reach.note(Instant::now(), false);
+    assert_eq!(rest(), Some(REST.0));
+    assert!(reach.rests());
+    // Each time the rest is over, and the server still does not answer.
+    for minutes in [2, 4, 8, 16, 32, 60, 60] {
+        reach.rests.lock().as_mut().unwrap().0 = Instant::now();
+        reach.note(Instant::now(), false);
+        assert_eq!(rest(), Some(Duration::from_mins(minutes)));
+    }
+    reach.note(asked, true);
+    assert_eq!(rest(), None);
+}
 
 /// A server with the list of [`user`] as an older build kept it, which has `devices` in it.
 struct Kept {

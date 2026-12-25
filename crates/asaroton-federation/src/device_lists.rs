@@ -224,7 +224,7 @@ impl Following {
 struct Reach {
     requests: Semaphore,
     unasked: Semaphore,
-    /// Until when it is left alone, and for how long that was.
+    /// Until when it is left alone, and for how long that is.
     rests: parking_lot::Mutex<Option<(Instant, Duration)>>,
 }
 
@@ -235,14 +235,18 @@ impl Reach {
             .is_some_and(|(until, _)| Instant::now() < until)
     }
 
-    fn note(&self, answered: bool) {
+    /// Take in how a request ended that was made at `asked`.
+    fn note(&self, asked: Instant, answered: bool) {
         let mut rests = self.rests.lock();
-        *rests = if answered {
-            None
-        } else {
-            let last = rests.map_or(REST.0 / 2, |(_, last)| last);
-            let rest = (last * 2).min(REST.1);
-            Some((Instant::now() + rest, rest))
+        *rests = match *rests {
+            _ if answered => None,
+            // From before the rest was over, so it is about the same outage. Requests are made
+            // several at a time, also during the rest when clients need them.
+            Some((until, rest)) if asked < until => Some((until, rest)),
+            last => {
+                let rest = last.map_or(REST.0, |(_, last)| (last * 2).min(REST.1));
+                Some((Instant::now() + rest, rest))
+            }
         };
     }
 }
@@ -651,8 +655,9 @@ impl Federation {
         let (since, mut answers) = if fetches.iter().any(Fetch::is_wanted) {
             match self.about_to_ask(&users).await {
                 Ok(since) => {
+                    let asked = Instant::now();
                     let lists = self.query_lists(&server, users).await;
-                    (since, answered(&server, &reach, lists))
+                    (since, answered(&server, &reach, asked, lists))
                 }
                 Err(e) => (0, Err(our_fault(&e))),
             }
@@ -802,6 +807,7 @@ impl Federation {
 
     async fn ask_for_one(&self, reach: &Reach, user: &UserId) -> Answered {
         let server = user.server_name();
+        let asked = Instant::now();
         let path = format!(
             "/_matrix/federation/v1/user/devices/{}",
             percent_encoding::utf8_percent_encode(
@@ -829,7 +835,7 @@ impl Federation {
             }
             answer => answer,
         };
-        answered(server, reach, answer)
+        answered(server, reach, asked, answer)
     }
 
     /// `POST /user/keys/query`. A user whom the other server does not mention is not known there.
@@ -1077,9 +1083,15 @@ fn refused(e: &Error) -> bool {
     }
 }
 
-/// Note whether the server can be reached, and give the reason for the clients if not.
-fn answered<T>(server: &ServerName, reach: &Reach, answer: Result<T>) -> Result<T, Arc<str>> {
-    reach.note(answer.as_ref().err().is_none_or(refused));
+/// Note whether the server, which was asked at `asked`, can be reached, and give the reason for
+/// the clients if not.
+fn answered<T>(
+    server: &ServerName,
+    reach: &Reach,
+    asked: Instant,
+    answer: Result<T>,
+) -> Result<T, Arc<str>> {
+    reach.note(asked, answer.as_ref().err().is_none_or(refused));
     answer.map_err(|e| {
         crate::hooks::note_key_request_failure(server, "query", &e);
         e.to_string().into()
