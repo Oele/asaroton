@@ -37,6 +37,17 @@ def run(hs, peers):
     assert st == 200, state
     ids = {(e["type"], e["state_key"]): e["event_id"] for e in state}
     create, power, joined = ids[("m.room.create", "")], ids[("m.room.power_levels", "")], ids[("m.room.member", bob)]
+    def say(body, **more):
+        st, sent = hs.req("PUT", f"{room}/send/m.room.message/{uuid.uuid4().hex}", {"msgtype": "m.text", "body": body, **more}, token)
+        assert st == 200, sent
+        return sent["event_id"]
+
+    def in_thread(root):
+        return {"m.relates_to": {"rel_type": "m.thread", "event_id": root}}
+
+    unanswered, older, newer = say("no thread"), say("a thread"), say("a newer thread")
+    for thread in (older, newer):
+        say("in the thread", **in_thread(thread))
     st, sent = hs.req("PUT", f"{room}/send/m.room.message/{uuid.uuid4().hex}", {"msgtype": "m.text", "body": "before the ban"}, token)
     assert st == 200, sent
     past = sent["event_id"]
@@ -103,6 +114,10 @@ def run(hs, peers):
     check(st == 200 and r.get("chunk") == [], f"the reaction is not among the relations of Alice's message ({st}, {len(r.get('chunk', []))})")
     st, r = hs.req("GET", f"{room}/event/{q(past)}", None, token)
     check(st == 200 and "m.relations" not in r.get("unsigned", {}), f"nor counted on the message itself ({r.get('unsigned', {}).get('m.relations')})")
+    for thread in (older, unanswered):
+        from_bob("m.room.message", {"msgtype": "m.text", "body": "said by a banned user", **in_thread(thread)})
+    st, r = hs.req("GET", f"/_matrix/client/v1/rooms/{q(room_id)}/threads", None, token)
+    check(st == 200 and [e["event_id"] for e in r["chunk"]] == [newer, older], f"/threads: a reply of his moves no thread up, and makes none ({st}, {bodies(r.get('chunk', []))})")
     st, r = hs.req("POST", "/_matrix/client/v3/search", {"search_categories": {"room_events": {"search_term": "banned"}}}, token)
     hits = [h["result"]["event_id"] for h in r.get("search_categories", {}).get("room_events", {}).get("results", [])]
     check(st == 200 and evaded not in hits, f"search does not find the message ({len(hits)} hits)")

@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use asaroton_store::{Direction, RelationRow, StoredEvent, ThreadSummary};
-use ruma::{EventId, OwnedEventId, RoomId, UserId};
+use ruma::{EventId, OwnedEventId, OwnedUserId, RoomId, UserId};
 use serde_json::{Value, json};
 
 use super::timeline::{Sight, StreamToken};
@@ -206,8 +206,21 @@ impl Services {
         erasure: &mut ErasureCheck<'_>,
     ) -> Result<Option<Value>> {
         let rows = self.store.relation_summary(ev.event_id()).await?;
-        self.aggregations_from_rows(ev, rows, user, erasure, &mut Sight::default())
+        let ignored = self.ignored_by(user, !rows.is_empty()).await?;
+        self.aggregations_from_rows(ev, rows, user, &ignored, erasure, &mut Sight::default())
             .await
+    }
+
+    /// The users that `user` ignores, as far as there is anything to leave out.
+    async fn ignored_by(
+        &self,
+        user: Option<&UserId>,
+        any_relations: bool,
+    ) -> Result<HashSet<OwnedUserId>> {
+        match user {
+            Some(user) if any_relations => self.ignored_users(user).await,
+            _ => Ok(HashSet::new()),
+        }
     }
 
     /// The first of `rows` whose event `user` may see. The newest come first: what a member may
@@ -279,23 +292,19 @@ impl Services {
         Ok(Some(shown))
     }
 
-    /// `bundled_aggregations` from relation rows already fetched.
-    async fn aggregations_from_rows(
+    /// m.replace: the latest of the edits in `rows` by the original sender, of the same type. Not
+    /// for a redacted event, whose edits would show what the redaction took away (also a copy
+    /// redacted for an erased account: the edits are that account's too).
+    async fn latest_edit(
         &self,
         ev: &StoredEvent,
-        rows: Vec<RelationRow>,
+        rows: &[RelationRow],
         user: Option<&UserId>,
-        erasure: &mut ErasureCheck<'_>,
         sight: &mut Sight,
-    ) -> Result<Option<Value>> {
-        if rows.is_empty() {
+    ) -> Result<Option<StoredEvent>> {
+        if ev.redacted {
             return Ok(None);
         }
-        let mut out = serde_json::Map::new();
-
-        // m.replace: the latest edit by the original sender, of the same type. Not for a
-        // redacted event, whose edits would show what the redaction took away (also a copy
-        // redacted for an erased account: the edits are that account's too).
         let mut edits: Vec<&RelationRow> = rows
             .iter()
             .filter(|r| {
@@ -309,11 +318,28 @@ impl Services {
                 .cmp(&b.origin_server_ts)
                 .then_with(|| a.event_id.cmp(&b.event_id))
         });
-        if !ev.redacted
-            && let Some(edit) = self
-                .first_in_sight(edits.iter().rev().copied(), user, sight)
-                .await?
-        {
+        self.first_in_sight(edits.iter().rev().copied(), user, sight)
+            .await
+    }
+
+    /// `bundled_aggregations` from relation rows already fetched. Events of the users that `user`
+    /// has `ignored` are not in it.
+    async fn aggregations_from_rows(
+        &self,
+        ev: &StoredEvent,
+        mut rows: Vec<RelationRow>,
+        user: Option<&UserId>,
+        ignored: &HashSet<OwnedUserId>,
+        erasure: &mut ErasureCheck<'_>,
+        sight: &mut Sight,
+    ) -> Result<Option<Value>> {
+        rows.retain(|r| !ignored.contains(&r.sender));
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let mut out = serde_json::Map::new();
+
+        if let Some(edit) = self.latest_edit(ev, &rows, user, sight).await? {
             out.insert("m.replace".into(), self.client_event_plain(&edit));
         }
 
@@ -338,13 +364,26 @@ impl Services {
                 Some(copy) => copy,
                 None => latest_ev,
             };
+            let mut latest_json = self.client_event_plain(&latest_ev);
+            let of_latest = self.store.relation_summary(latest_ev.event_id()).await?;
+            if let Some(edit) = self
+                .latest_edit(&latest_ev, &of_latest, user, sight)
+                .await?
+                && let Some(u) = latest_json
+                    .as_object_mut()
+                    .and_then(|o| o.get_mut("unsigned"))
+                    .and_then(Value::as_object_mut)
+            {
+                let edit = json!({ "m.replace": self.client_event_plain(&edit) });
+                u.insert("m.relations".into(), edit);
+            }
             let mut thread = rows.iter().filter(|r| r.rel_type == "m.thread");
             let participated =
                 user.is_some_and(|u| u == ev.pdu.sender() || thread.any(|r| r.sender == u));
             out.insert(
                 "m.thread".into(),
                 json!({
-                    "latest_event": self.client_event_plain(&latest_ev),
+                    "latest_event": latest_json,
                     "count": shown("m.thread").count(),
                     "current_user_participated": participated,
                 }),
@@ -407,12 +446,13 @@ impl Services {
         // One relations query for the whole batch.
         let ids: Vec<ruma::OwnedEventId> = events.iter().map(|e| e.event_id().to_owned()).collect();
         let mut summaries = self.store.relation_summaries(&ids).await?;
+        let ignored = self.ignored_by(user, !summaries.is_empty()).await?;
         let mut sight = Sight::default();
         for e in events {
             let mut v = self.client_event_plain(e);
             let rows = summaries.remove(e.event_id()).unwrap_or_default();
             if let Some(agg) = self
-                .aggregations_from_rows(e, rows, user, &mut erasure, &mut sight)
+                .aggregations_from_rows(e, rows, user, &ignored, &mut erasure, &mut sight)
                 .await?
                 && let Some(u) = v
                     .as_object_mut()

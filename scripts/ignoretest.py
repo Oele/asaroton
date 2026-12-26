@@ -8,6 +8,10 @@ Then /messages, /context, /event, /relations, /threads and /search must leave ou
 while his state events (his join) stay, as the specification says. Carol, who ignores
 nobody, still sees everything.
 
+What comes along with an event (`m.relations` in `unsigned`) leaves out his events as well (#583):
+the summary of a thread has the latest reply of somebody Alice does not ignore, as it was edited,
+and counts without his.
+
 usage: scripts/ignoretest.py   (starts its own server, like the other fedlab scripts)
 """
 import json
@@ -59,7 +63,14 @@ def run(hs, peers):
 
     root = send(a, {"msgtype": "m.text", "body": "a thread of mine, findme"})
     bob_msg = send(b, {"msgtype": "m.text", "body": "bob talks, findme"})
+    carol_reply = send(c, {"msgtype": "m.text", "body": "carol in the thread", "m.relates_to": {"rel_type": "m.thread", "event_id": root}})
+    send(c, {"msgtype": "m.text", "body": "* carol, edited", "m.new_content": {"msgtype": "m.text", "body": "carol, edited"},
+             "m.relates_to": {"rel_type": "m.replace", "event_id": carol_reply}})
+    carol_ref = send(c, {"msgtype": "m.text", "body": "carol refers", "m.relates_to": {"rel_type": "m.reference", "event_id": root}})
     bob_reply = send(b, {"msgtype": "m.text", "body": "bob in the thread", "m.relates_to": {"rel_type": "m.thread", "event_id": root}})
+    bob_ref = send(b, {"msgtype": "m.text", "body": "bob refers", "m.relates_to": {"rel_type": "m.reference", "event_id": root}})
+    bobs_only = send(a, {"msgtype": "m.text", "body": "a message that only bob answers"})
+    send(b, {"msgtype": "m.text", "body": "bob in another thread", "m.relates_to": {"rel_type": "m.thread", "event_id": bobs_only}})
     bob_root = send(b, {"msgtype": "m.text", "body": "bob's own thread"})
     send(c, {"msgtype": "m.text", "body": "carol in bob's thread", "m.relates_to": {"rel_type": "m.thread", "event_id": bob_root}})
     bob_react = send(b, {"m.relates_to": {"rel_type": "m.annotation", "event_id": root, "key": "x"}}, "m.reaction")
@@ -81,7 +92,7 @@ def run(hs, peers):
     check(topic is not None and topic in got and alice_msg in got, "but keeps bob's join (a state event) and alice's own messages")
     check(bobs <= ids_messages(c), "carol, who ignores nobody, still gets them all")
 
-    st, r = hs.req("GET", f"/_matrix/client/v3/rooms/{q(room)}/context/{q(alice_msg)}?limit=20", None, a)
+    st, r = hs.req("GET", f"/_matrix/client/v3/rooms/{q(room)}/context/{q(alice_msg)}?limit=50", None, a)
     around = {e["event_id"] for e in r.get("events_before", []) + r.get("events_after", [])}
     check(st == 200 and not (around & bobs) and topic in around, f"/context leaves them out too ({st}, {len(around & bobs)} of bob's, his join {'in' if topic in around else 'missing'})")
     st, r = hs.req("GET", f"/_matrix/client/v3/rooms/{q(room)}/event/{q(bob_msg)}", None, a)
@@ -93,6 +104,36 @@ def run(hs, peers):
     st, r = hs.req("GET", f"/_matrix/client/v1/rooms/{q(room)}/threads", None, a)
     roots = {e["event_id"] for e in r.get("chunk", [])}
     check(st == 200 and bob_root not in roots and root in roots, f"/threads leaves out the thread bob started ({st}, roots {len(roots)})")
+
+    def bundles(token):
+        """What comes along with the two thread roots, for every endpoint that gives it."""
+        room_path = f"/_matrix/client/v3/rooms/{q(room)}"
+        found = {}
+        for name, path, events in (
+            ("/messages", f"{room_path}/messages?dir=b&limit=50", lambda r: r["chunk"]),
+            ("/context", f"{room_path}/context/{q(root)}?limit=50", lambda r: [r["event"], *r["events_before"], *r["events_after"]]),
+            ("/event", f"{room_path}/event/{q(root)}", lambda r: [r]),
+            ("/threads", f"/_matrix/client/v1/rooms/{q(room)}/threads", lambda r: r["chunk"]),
+            ("/sync", "/_matrix/client/v3/sync?timeout=0&filter=" + q('{"room":{"timeline":{"limit":50}}}'), lambda r: r["rooms"]["join"][room]["timeline"]["events"]),
+        ):
+            st, r = hs.req("GET", path, None, token)
+            assert st == 200, (path, st, r)
+            found[name] = {e["event_id"]: e.get("unsigned", {}).get("m.relations", {}) for e in events(r) if e["event_id"] in (root, bobs_only)}
+        return found
+
+    def summary(bundle):
+        thread = bundle.get("m.thread", {})
+        latest = thread.get("latest_event", {})
+        edit = latest.get("unsigned", {}).get("m.relations", {}).get("m.replace", {}).get("content", {}).get("m.new_content", {}).get("body")
+        return latest.get("event_id"), edit, thread.get("count"), [e["event_id"] for e in bundle.get("m.reference", {}).get("chunk", [])]
+
+    for name, found in bundles(a).items():
+        got = summary(found[root])
+        check(got == (carol_reply, "carol, edited", 1, [carol_ref]), f"{name}: for alice the thread has carol's reply, edited, and no reference of bob's {got}")
+        check("m.thread" not in found.get(bobs_only, {}), f"{name}: and there is no summary where only bob answered")
+    for name, found in bundles(c).items():
+        got = summary(found[root])
+        check(got == (bob_reply, None, 2, [carol_ref, bob_ref]), f"{name}: carol still gets both {got}")
 
     st, r = hs.req("POST", "/_matrix/client/v3/search", {"search_categories": {"room_events": {"search_term": "findme"}}}, a)
     hits = {x["result"]["event_id"] for x in r.get("search_categories", {}).get("room_events", {}).get("results", [])}
