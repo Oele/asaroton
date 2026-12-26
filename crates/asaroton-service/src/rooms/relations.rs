@@ -194,23 +194,35 @@ impl Services {
         user: Option<&UserId>,
         sight: &mut Sight,
     ) -> Result<Option<HashSet<OwnedEventId>>> {
-        /// How many are looked at. Further back it is as if there were none.
-        const MOST_LOOKED_AT: usize = 500;
+        /// How many states of the room are looked up. What is further back is left out.
+        const MOST_STATES: usize = 200;
+        let wanted = |r: &&RelationRow| r.rel_type == "m.thread" || r.rel_type == "m.reference";
         let Some(user) = user else {
             return Ok(None);
         };
-        let ids: Vec<OwnedEventId> = (rows.iter().rev())
-            .filter(|r| r.rel_type == "m.thread" || r.rel_type == "m.reference")
-            .take(MOST_LOOKED_AT)
-            .map(|r| r.event_id.clone())
-            .collect();
-        if ids.is_empty() || self.room_in_sight(room_id, user, sight).await?.1 {
+        if !rows.iter().any(|r| wanted(&r)) {
             return Ok(None);
         }
+        let room = self.room_in_sight(room_id, user, sight).await?;
+        if room.sees_all {
+            return Ok(None);
+        }
+        let mut looked_up = 0;
         let mut shown = HashSet::new();
-        for event in self.store.get_events(&ids).await? {
-            if self.in_sight(&event, user, sight).await? {
-                shown.insert(event.pdu.event_id().to_owned());
+        for row in rows.iter().rev().filter(wanted) {
+            // Whatever came in since they joined was said while they were there.
+            let since_joined = room.joined_at.is_some_and(|at| row.stream_ordering > at);
+            let seen = match row.state_group {
+                _ if since_joined => true,
+                Some(group) if looked_up < MOST_STATES || sight.knows(group) => {
+                    looked_up += usize::from(!sight.knows(group));
+                    let joined = room.joined_at.is_some();
+                    self.state_in_sight(group, joined, user, sight).await?
+                }
+                _ => false,
+            };
+            if seen {
+                shown.insert(row.event_id.clone());
             }
         }
         Ok(Some(shown))

@@ -1411,7 +1411,7 @@ impl EventStore for PostgresStore {
         }
         let ids: Vec<String> = event_ids.iter().map(ToString::to_string).collect();
         let rows = sqlx::query(
-            "SELECT r.relates_to, r.event_id, r.rel_type, r.event_type, r.sender, r.origin_server_ts, r.stream_ordering
+            "SELECT r.relates_to, r.event_id, r.rel_type, r.event_type, r.sender, r.origin_server_ts, r.stream_ordering, e.state_group
                FROM event_relations r JOIN events e ON e.event_id = r.event_id
               WHERE r.relates_to = ANY($1) AND NOT e.rejected AND NOT e.soft_failed
               ORDER BY r.stream_ordering ASC",
@@ -1431,6 +1431,7 @@ impl EventStore for PostgresStore {
                     .map_err(|e| Error::Corrupt(format!("user id: {e}")))?,
                 origin_server_ts: r.get(5),
                 stream_ordering: r.get(6),
+                state_group: r.get(7),
             });
         }
         Ok(out)
@@ -1438,7 +1439,7 @@ impl EventStore for PostgresStore {
 
     async fn relation_summary(&self, event_id: &EventId) -> Result<Vec<RelationRow>> {
         let rows = sqlx::query(
-            "SELECT r.event_id, r.rel_type, r.event_type, r.sender, r.origin_server_ts, r.stream_ordering
+            "SELECT r.event_id, r.rel_type, r.event_type, r.sender, r.origin_server_ts, r.stream_ordering, e.state_group
                FROM event_relations r JOIN events e ON e.event_id = r.event_id
               WHERE r.relates_to = $1 AND NOT e.rejected AND NOT e.soft_failed
               ORDER BY r.stream_ordering ASC",
@@ -1457,6 +1458,7 @@ impl EventStore for PostgresStore {
                         .map_err(|e| Error::Corrupt(format!("user id: {e}")))?,
                     origin_server_ts: r.get(4),
                     stream_ordering: r.get(5),
+                    state_group: r.get(6),
                 })
             })
             .collect()

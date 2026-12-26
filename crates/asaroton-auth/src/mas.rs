@@ -105,9 +105,13 @@ impl MasClient {
     /// Resolve an access token.
     pub async fn introspect(&self, token: &str) -> Result<MasIdentity, AuthError> {
         let key = digest(token);
-        let (intro, retrieved_at) = match self.introspections.get(&key) {
-            Some(c) if c.1.elapsed() < INTROSPECTION_CACHE_TTL => c.clone(),
-            _ => {
+        // Taken out of the table first: it stays locked for as long as an entry is looked at.
+        let known = (self.introspections.get(&key))
+            .filter(|c| c.1.elapsed() < INTROSPECTION_CACHE_TTL)
+            .map(|c| c.clone());
+        let (intro, retrieved_at) = match known {
+            Some(known) => known,
+            None => {
                 let intro = self.fetch_introspection(token).await?;
                 let entry = (intro, Instant::now());
                 if self.introspections.len() > 50_000 {

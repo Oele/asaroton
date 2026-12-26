@@ -1018,6 +1018,8 @@ pub struct RelationRow {
     pub sender: OwnedUserId,
     pub origin_server_ts: i64,
     pub stream_ordering: StreamOrdering,
+    /// The state at the event.
+    pub state_group: Option<StateGroupId>,
 }
 
 /// A thread root with the position of its latest reply.

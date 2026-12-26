@@ -778,9 +778,24 @@ struct VisibilityContext {
 /// looked up for one event serves the next.
 #[derive(Debug, Default)]
 pub(crate) struct Sight {
-    /// Per room, whether the user is joined and whether members see all of its history.
-    rooms: HashMap<ruma::OwnedRoomId, (bool, bool)>,
+    rooms: HashMap<ruma::OwnedRoomId, RoomSight>,
     contexts: HashMap<asaroton_store::StateGroupId, VisibilityContext>,
+}
+
+impl Sight {
+    /// Whether [`Services::state_in_sight`] needs no lookup for this state.
+    pub(crate) fn knows(&self, group: asaroton_store::StateGroupId) -> bool {
+        self.contexts.contains_key(&group)
+    }
+}
+
+/// What one user may see of a room.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RoomSight {
+    /// The position of the user's member event if they are joined.
+    pub(crate) joined_at: Option<i64>,
+    /// Whether they are joined and members see all of the room's history.
+    pub(crate) sees_all: bool,
 }
 
 impl Services {
@@ -859,22 +874,57 @@ impl Services {
         self.in_sight(ev, user, &mut Sight::default()).await
     }
 
-    /// Whether `user` is joined to the room, and whether that lets them see all of its history.
+    /// What `user` may see of the room by being in it.
     pub(crate) async fn room_in_sight(
         &self,
         room_id: &RoomId,
         user: &UserId,
         sight: &mut Sight,
-    ) -> Result<(bool, bool)> {
+    ) -> Result<RoomSight> {
         if let Some(known) = sight.rooms.get(room_id) {
             return Ok(*known);
         }
-        let joined = self.is_joined(room_id, user).await?;
-        let room = [room_id.to_owned()];
-        let sees_all = joined && self.store.rooms_once_closed(&room).await?.is_empty();
-        let [room] = room;
-        sight.rooms.insert(room, (joined, sees_all));
-        Ok((joined, sees_all))
+        let joined_at = (self.store.get_membership(room_id, user).await?)
+            .filter(|m| m.membership == MembershipState::Join)
+            .map(|m| m.stream_ordering);
+        let room_id = [room_id.to_owned()];
+        let sees_all =
+            joined_at.is_some() && self.store.rooms_once_closed(&room_id).await?.is_empty();
+        let room = RoomSight {
+            joined_at,
+            sees_all,
+        };
+        let [room_id] = room_id;
+        sight.rooms.insert(room_id, room);
+        Ok(room)
+    }
+
+    /// Whether the history visibility that held in this state of a room lets `user` see what
+    /// was sent then. `joined`: whether they are in the room now.
+    pub(crate) async fn state_in_sight(
+        &self,
+        group: asaroton_store::StateGroupId,
+        joined: bool,
+        user: &UserId,
+        sight: &mut Sight,
+    ) -> Result<bool> {
+        let ctx = match sight.contexts.get(&group) {
+            Some(c) => c.clone(),
+            None => {
+                let c = self.visibility_context_at(group, user).await?;
+                sight.contexts.insert(group, c.clone());
+                c
+            }
+        };
+        Ok(match ctx.history_visibility.as_str() {
+            "world_readable" => true,
+            "shared" => joined || ctx.membership == Some(MembershipState::Join),
+            "invited" => matches!(
+                ctx.membership,
+                Some(MembershipState::Join | MembershipState::Invite)
+            ),
+            _ => ctx.membership == Some(MembershipState::Join),
+        })
     }
 
     /// Whether the history visibility of its room lets `user` see `ev`.
@@ -893,38 +943,20 @@ impl Services {
         // For most rooms and events this one question settles it. It is not put to the events at
         // hand: what lies between them, or was left out by the client's filter, can have changed
         // the visibility.
-        let (currently_joined, sees_all) =
-            self.room_in_sight(ev.pdu.room_id(), user, sight).await?;
-        if sees_all && !ev.outlier {
+        let room = self.room_in_sight(ev.pdu.room_id(), user, sight).await?;
+        let joined = room.joined_at.is_some();
+        if room.sees_all && !ev.outlier {
             return Ok(true);
         }
         // A member sees the room's sticky events (MSC4354) while they are sticky, whatever
         // the history visibility.
-        if currently_joined && super::relations::sticky_left(ev, asaroton_store::now_ts()).is_some()
-        {
+        if joined && super::relations::sticky_left(ev, asaroton_store::now_ts()).is_some() {
             return Ok(true);
         }
-        let Some(group) = self.state_group_for_visibility(ev).await? else {
-            return Ok(false);
-        };
-        let ctx = match sight.contexts.get(&group) {
-            Some(c) => c.clone(),
-            None => {
-                let c = self.visibility_context_at(group, user).await?;
-                sight.contexts.insert(group, c.clone());
-                c
-            }
-        };
-        let visible = match ctx.history_visibility.as_str() {
-            "world_readable" => true,
-            "shared" => currently_joined || ctx.membership == Some(MembershipState::Join),
-            "invited" => matches!(
-                ctx.membership,
-                Some(MembershipState::Join | MembershipState::Invite)
-            ),
-            _ => ctx.membership == Some(MembershipState::Join),
-        };
-        Ok(visible)
+        match self.state_group_for_visibility(ev).await? {
+            Some(group) => self.state_in_sight(group, joined, user, sight).await,
+            None => Ok(false),
+        }
     }
 
     /// Keep only the events `user` may see: those the room's history visibility allows, and
@@ -1163,25 +1195,31 @@ impl Services {
             .store
             .room_events_in_range(room_id, bound + 1, None, Direction::Backwards, 1)
             .await?;
-        let Some(mut ev) = latest.into_iter().next() else {
-            return Ok(Vec::new());
+        // Who was in the room at a moment that the user does not see is not for them either. It
+        // is the state then that counts, not the event: they always see their own invitation.
+        let mut group = latest.into_iter().next().and_then(|ev| ev.state_group);
+        let mut sight = Sight::default();
+        let room = self.room_in_sight(room_id, user, &mut sight).await?;
+        let shown = match group {
+            Some(_) if room.sees_all => true,
+            Some(group) => {
+                let joined = room.joined_at.is_some();
+                self.state_in_sight(group, joined, user, &mut sight).await?
+            }
+            // Nothing from before is here, as after joining a room of another server.
+            None => false,
         };
-        // Who was in the room at a moment that the user does not see is not for them either.
-        // Clients do ask: the `prev_batch` of a first sync lies before the user's own join.
-        if !self.in_sight(&ev, user, &mut Sight::default()).await? {
+        if !shown {
             let joined = self.store.get_membership(room_id, user).await?;
             let joined = joined.filter(|m| m.membership == MembershipState::Join);
             let joined = match joined {
                 Some(m) => self.store.get_event(&m.event_id).await?,
                 None => None,
             };
-            match joined.filter(|join| join.state_group.is_some()) {
-                Some(join) => ev = join,
-                None => return self.room_state(room_id, user).await,
-            }
+            group = joined.and_then(|join| join.state_group);
         }
-        let Some(group) = ev.state_group else {
-            return Ok(Vec::new());
+        let Some(group) = group else {
+            return self.room_state(room_id, user).await;
         };
         self.state_events_at(group).await
     }

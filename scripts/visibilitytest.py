@@ -98,12 +98,15 @@ def run(hs, peers):
 
     call("POST", f"{here}/join", {}, c)
     with_carol = sync_now(a)["next_batch"]
+    member(here, "invite", bob)
+    invited = sync_now(b)["next_batch"]
     call("POST", f"{here}/leave", {}, c)
     call("POST", f"{here}/join", {}, b)
     view = sync_now(b)["rooms"]["join"]
     own_batch = next(r["timeline"]["prev_batch"] for r in view.values())
     call("POST", f"{here}/join", {}, d)
-    for name, at in (("when Carol was there", with_carol), ("the start of his first sync", own_batch)):
+    for name, at in (("when Carol was there", with_carol), ("when he was invited", invited), ("the start of his first sync", own_batch),
+                     ("before all that is here", "s-1000000")):
         seen = members_at(b, at)
         check(seen.get(carol) != "join" and seen.get(bob) == "join" and dave not in seen,
               f"the members at {name} are for Bob those of when he joined ({seen})")
@@ -140,6 +143,9 @@ def run(hs, peers):
     count, latest, refs = bundle(b)
     check((count, latest) == (2, replies[2]), f"a thread's count leaves out what was said while Bob was gone ({count})")
     check(refs == [references[0], references[2]], f"and so do the references to a message ({[references.index(e) for e in refs]})")
+    call("PUT", f"{API}/profile/{quote(bob)}/displayname", {"displayname": "Bobby"}, b)
+    count, latest, refs = bundle(b)
+    check((count, len(refs)) == (2, 2), f"also after a change of his name ({count}, {len(refs)})")
     count, latest, refs = bundle(a)
     check((count, latest, refs) == (3, replies[2], references), f"Alice, who was there, gets all of them ({count}, {len(refs)})")
     paged = [e for e in pages(here, b)[0] if e["event_id"] == root][0]["unsigned"]["m.relations"]
