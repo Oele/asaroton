@@ -204,13 +204,18 @@ pub trait UserStore:
         until: i64,
         fields: Option<&[String]>,
     ) -> Result<Vec<(OwnedUserId, String)>>;
-    /// Revoke the account's credentials, addresses and devices and mark it deactivated atomically.
-    async fn deactivate_account(&self, user_id: &UserId) -> Result<()>;
+    /// Revoke the account's credentials, addresses, devices and pushers and mark it deactivated
+    /// atomically. It is an unfinished departure from then on.
+    ///
+    /// With `erase` it is marked as erased too (`erase: true` on `/account/deactivate`), at the
+    /// current end of the events stream. An account erased before keeps the position of its
+    /// first erasure.
+    async fn deactivate_account(&self, user_id: &UserId, erase: bool) -> Result<()>;
+    /// Lifting a deactivation also drops what was still to be done for it.
     async fn set_deactivated(&self, user_id: &UserId, deactivated: bool) -> Result<()>;
-    /// Marks an account as erased (`erase: true` on `/account/deactivate`) at the current end
-    /// of the events stream, and returns that position. An account erased before keeps the
-    /// position of its first erasure.
-    async fn mark_erased(&self, user_id: &UserId, erased_ts: Ts) -> Result<StreamOrdering>;
+    async fn unfinished_departures(&self) -> Result<Vec<UnfinishedDeparture>>;
+    /// All is done for this one. It stays when more was asked for meanwhile.
+    async fn departure_finished(&self, departure: &UnfinishedDeparture) -> Result<()>;
     /// Every erased account with the events stream position of its erasure.
     async fn erased_users(&self) -> Result<Vec<(OwnedUserId, StreamOrdering)>>;
     async fn set_admin(&self, user_id: &UserId, admin: bool) -> Result<()>;
@@ -431,6 +436,14 @@ pub trait RoomStore: Send + Sync {
         &self,
         room_id: &RoomId,
         before: StreamOrdering,
+        preserve_server: Option<&str>,
+    ) -> Result<u64>;
+    /// The same for what is older than `ts`: the time in the event and the moment it came here
+    /// both lie before it. The server that sends an event chooses the first.
+    async fn purge_history_older_than(
+        &self,
+        room_id: &RoomId,
+        ts: Ts,
         preserve_server: Option<&str>,
     ) -> Result<u64>;
 
@@ -983,7 +996,8 @@ pub trait AccountDataStore: Send + Sync {
     ) -> Result<Vec<AccountData>>;
     async fn max_account_data_stream_id(&self) -> Result<i64>;
     /// Removes all of a user's account data, global and per room, their push rules and their
-    /// filters, for good (account erasure; nobody syncs as the user any more, so nothing is
+    /// filters, their key backups, their cross-signing keys and the signatures by and on their
+    /// keys, for good (account erasure; nobody syncs as the user any more, so nothing is
     /// left behind to report the deletion).
     async fn erase_account_data(&self, user_id: &UserId) -> Result<()>;
     async fn create_filter(&self, user_id: &UserId, filter: &serde_json::Value) -> Result<i64>;
@@ -1453,10 +1467,12 @@ pub trait E2eeStore: Send + Sync {
     /// Atomically remove a rejected pusher only if it still matches the registration
     /// used for delivery. Return false if the registration changed or disappeared.
     async fn delete_pusher_if_unchanged(&self, p: &Pusher) -> Result<bool>;
-    /// Delete every pusher of the user except those created with `keep_token`.
-    async fn delete_pushers_except_token(
+    /// Delete every pusher of the user except those of `keep_device`. For one from before the
+    /// device was noted with it, the access token it was made with has to be `keep_token`.
+    async fn delete_other_pushers(
         &self,
         user_id: &UserId,
+        keep_device: Option<&DeviceId>,
         keep_token: Option<&str>,
     ) -> Result<()>;
     async fn pushers(&self, user_id: &UserId) -> Result<Vec<Pusher>>;
@@ -1518,13 +1534,20 @@ pub trait FederationStore: FederationDiagnostics + Send + Sync {
     async fn get_discovery(&self, server_name: &ServerName) -> Result<Option<DiscoveryEntry>>;
     async fn set_discovery(&self, entry: &DiscoveryEntry) -> Result<()>;
 
-    /// Stripped state from a remote invite.
+    /// Stripped state from a remote invite, or from `via`, the server that took a knock.
     async fn set_invite_state(
         &self,
         room_id: &RoomId,
         user_id: &UserId,
         state: &[serde_json::Value],
+        via: Option<&ServerName>,
     ) -> Result<()>;
+    /// The server that took the user's knock, if that is known.
+    async fn knocked_via(
+        &self,
+        room_id: &RoomId,
+        user_id: &UserId,
+    ) -> Result<Option<OwnedServerName>>;
     async fn get_invite_state(
         &self,
         room_id: &RoomId,
@@ -1794,6 +1817,12 @@ pub fn membership_str(m: &ruma::events::room::member::MembershipState) -> String
 /// What comes after every token that begins with `line`: the rest of one is letters and digits.
 pub(crate) fn end_of_refresh_line(line: &str) -> String {
     format!("{line}\u{7f}")
+}
+
+/// `invite_state.via`.
+pub(crate) fn decode_via(raw: String) -> Result<OwnedServerName> {
+    raw.try_into()
+        .map_err(|e| Error::Corrupt(format!("invite_state.via: {e}")))
 }
 
 /// Build an `OwnedUserId`-keyed list from raw strings, skipping corrupt rows with a warning.

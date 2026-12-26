@@ -1,6 +1,6 @@
 //! Profiles (display name, avatar), propagated to the user's membership events.
 
-use ruma::UserId;
+use ruma::{UserId, events::room::member::MembershipState};
 
 use crate::{Result, Services};
 
@@ -31,8 +31,8 @@ impl Services {
         Ok(())
     }
 
-    /// Clear a user's whole profile (account erasure): the display name and avatar, taken out
-    /// of their joined rooms with one membership event per room, and every custom field.
+    /// Clear a user's whole profile (account erasure): the display name, the avatar and every
+    /// custom field. Not in their rooms, which they leave.
     pub async fn clear_profile(&self, user_id: &UserId) -> Result<()> {
         let Some(user) = self.store.get_user(user_id).await? else {
             return Ok(());
@@ -47,7 +47,6 @@ impl Services {
             if user.avatar_url.is_some() {
                 self.profile_changed(user_id, "avatar_url").await;
             }
-            self.propagate_profile(user_id).await;
         }
         for key in user.profile_fields.keys() {
             self.set_profile_field(user_id, key, None).await?;
@@ -76,7 +75,7 @@ impl Services {
 
     /// Send an updated join event in every joined room. Failures in one room (for example a
     /// room where the user may no longer send events) do not block the others.
-    async fn propagate_profile(&self, user_id: &UserId) {
+    pub(crate) async fn propagate_profile(&self, user_id: &UserId) {
         let Ok(rooms) = self.store.rooms_for_user(user_id, "join").await else {
             return;
         };
@@ -87,6 +86,10 @@ impl Services {
                 let content = self.member_content_for(user_id, "join", None).await?;
                 let _guard = self.lock_room(&room_id).await;
                 let mut ctx = self.room_context(&room_id).await?;
+                // They may have left since the rooms were read, and a join would put them back.
+                if ctx.membership(user_id) != Some(MembershipState::Join) {
+                    return Ok(());
+                }
                 let ev = crate::rooms::LocalEvent::new(
                     room_id.clone(),
                     user_id.to_owned(),
@@ -94,7 +97,7 @@ impl Services {
                 )
                 .state_key(user_id.as_str())
                 .content(&content)?;
-                self.send_local_event_locked(&mut ctx, ev).await
+                self.send_local_event_locked(&mut ctx, ev).await.map(drop)
             }
             .await;
             if let Err(e) = result {

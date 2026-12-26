@@ -20,9 +20,18 @@ use ruma::{
     events::{StateEventType, TimelineEventType, room::member::MembershipState},
     room_version_rules::RoomVersionRules,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{Federation, Result};
+
+/// The content of the event with which a user of this server leaves a room.
+pub(crate) fn leave_content(reason: Option<&str>) -> Value {
+    let mut content = json!({ "membership": "leave" });
+    if let Some(reason) = reason {
+        content["reason"] = json!(reason);
+    }
+    content
+}
 
 impl Federation {
     /// Adds the leaves of the users of this server whose membership `delta` removes. Returns
@@ -45,7 +54,9 @@ impl Federation {
                 continue;
             }
             let leave = self
-                .leave_after_membership(&user, room_id, rules, |m| *m != MembershipState::Leave)
+                .leave_after_membership(&user, room_id, rules, None, |m| {
+                    *m != MembershipState::Leave
+                })
                 .await;
             match leave {
                 Ok(Some(leave)) => {
@@ -76,13 +87,14 @@ impl Federation {
         }
     }
 
-    /// A leave of `user` that comes after the membership this server has of them, when that
-    /// is one of the `wanted`.
+    /// A leave of `user`, for `reason`, that comes after the membership this server has of them,
+    /// when that is one of the `wanted`.
     pub(crate) async fn leave_after_membership(
         &self,
         user: &UserId,
         room_id: &RoomId,
         rules: &RoomVersionRules,
+        reason: Option<&str>,
         wanted: impl Fn(&MembershipState) -> bool,
     ) -> Result<Option<Pdu>> {
         let services = &self.services;
@@ -99,7 +111,7 @@ impl Federation {
         let leave = PduBuilder::new(user.to_owned(), TimelineEventType::RoomMember)
             .room_id(room_id.to_owned())
             .state_key(user.as_str())
-            .content(&json!({ "membership": "leave" }))?
+            .content(&leave_content(reason))?
             .depth(last.pdu.depth().saturating_add(UInt::from(1u32)))
             .prev_events(after.clone())
             .auth_events(after)

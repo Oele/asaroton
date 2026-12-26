@@ -11,6 +11,17 @@ use sqlx::{Connection, MySqlConnection};
 use super::MySqlStore;
 use crate::{Error, EventState, NewDeviceSession, NewUser, PersistEvent, RoomInfo, UserListQuery};
 
+include!("../../../tests/fixtures/deactivation.rs");
+
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_deactivated_test"]
+async fn a_deactivation_notes_what_is_left_to_do() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    let db = MySqlStore::connect(&url, 2).await.unwrap();
+    check_departures(&db).await;
+    db.close().await;
+}
+
 fn long_user(suffix: char) -> OwnedUserId {
     format!("@{}{suffix}:test", "a".repeat(3300))
         .try_into()
@@ -141,7 +152,7 @@ async fn credentials(db: &MySqlStore) {
     // A failure at the final device deletion must also undo credential and address revocation.
     sqlx::raw_sql("CREATE TRIGGER fail_lifecycle_delete BEFORE DELETE ON devices FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture failure'")
         .execute(&db.pool).await.unwrap();
-    assert!(db.deactivate_account(retired).await.is_err());
+    assert!(db.deactivate_account(retired, false).await.is_err());
     sqlx::raw_sql("DROP TRIGGER fail_lifecycle_delete")
         .execute(&db.pool)
         .await
@@ -170,12 +181,11 @@ async fn credentials(db: &MySqlStore) {
             .await,
         Err(Error::StalePasswordCredential)
     ));
-    db.deactivate_account(retired).await.unwrap();
+    db.deactivate_account(retired, false).await.unwrap();
 }
 
 async fn erasings(db: &MySqlStore) {
     let retired = user_id!("@retired:test");
-    let other = user_id!("@remote:test");
     let room = room_id!("!lifecycle:test");
     assert!(
         db.create_room(RoomInfo {
@@ -190,7 +200,6 @@ async fn erasings(db: &MySqlStore) {
     );
     let rules = room_version::rules(&RoomVersionId::V10).unwrap();
     let key = SigningKey::from_seed(&[0x76; 32], "lifecycle").unwrap();
-    assert_eq!(db.mark_erased(other, 50).await.unwrap(), 0);
     for position in 1..=2i64 {
         let pdu = PduBuilder::new(
             user_id!("@local:test").to_owned(),
@@ -217,9 +226,10 @@ async fn erasings(db: &MySqlStore) {
             .await
             .unwrap();
         assert_eq!(published.stream_ordering, position);
-        assert_eq!(db.mark_erased(retired, 100 + position).await.unwrap(), 1);
+        db.deactivate_account(retired, true).await.unwrap();
+        let marked = db.erased_users().await.unwrap();
+        assert_eq!(marked, [(retired.to_owned(), 1)]);
     }
-    assert_eq!(db.mark_erased(other, 999).await.unwrap(), 0);
 }
 
 async fn check(db: &MySqlStore) {
@@ -234,16 +244,7 @@ async fn check(db: &MySqlStore) {
         .unwrap()
         .into_iter()
         .collect::<BTreeMap<_, _>>();
-    assert_eq!(
-        records,
-        BTreeMap::from([(retired.to_owned(), 1), (remote.to_owned(), 0)])
-    );
-    let ts: i64 = sqlx::query_scalar("SELECT erased_ts FROM erased_users WHERE user_id=?")
-        .bind(retired.as_str().as_bytes())
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
-    assert_eq!(ts, 101);
+    assert_eq!(records, BTreeMap::from([(retired.to_owned(), 1)]));
     assert_eq!(counts(db, retired).await, (0, 0, 0, 0, 0));
     assert_eq!(counts(db, &lower).await, (1, 1, 1, 1, 1));
     let inbox: &dyn crate::E2eeStore = db;

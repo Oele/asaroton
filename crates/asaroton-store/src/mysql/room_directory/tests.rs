@@ -302,7 +302,7 @@ async fn seed(db: &MySqlStore, f: &Data, events: Vec<Pdu>) {
     }
     let one = vec![json!({"room":"first"})];
     for room in [a, b] {
-        db.set_invite_state(room, user, &one).await.unwrap();
+        db.set_invite_state(room, user, &one, None).await.unwrap();
     }
     for room in [None, Some(a), Some(b)] {
         db.set_account_data(user, room, "scope", &json!({"which":room}))
@@ -411,7 +411,7 @@ async fn remote_only(db: &MySqlStore) {
     })
     .await
     .unwrap();
-    db.set_invite_state(room, user, &[json!({"type":"m.room.create"})])
+    db.set_invite_state(room, user, &[json!({"type":"m.room.create"})], None)
         .await
         .unwrap();
     db.set_account_data(user, Some(room), "scope", &json!({"remote":true}))

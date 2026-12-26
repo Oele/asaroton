@@ -2,7 +2,7 @@
 
 use super::SqliteStore;
 use crate::room_receipts::{receipt_targets, remove_receipts};
-use crate::{Result, StreamOrdering, redactions::redacted_by};
+use crate::{Result, StreamOrdering, Ts, redactions::redacted_by};
 use futures::TryStreamExt;
 use ruma::RoomId;
 use serde_json::Value;
@@ -13,6 +13,7 @@ impl SqliteStore {
         &self,
         room: &RoomId,
         before: Option<StreamOrdering>,
+        older_than: Ts,
         preserve_server: Option<&str>,
     ) -> Result<u64> {
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
@@ -24,12 +25,13 @@ impl SqliteStore {
             .await?;
         let selected = sqlx::query(
             "INSERT INTO purge_event_ids SELECT event_id FROM events WHERE room_id = ?1
-               AND (?2 IS NULL OR (stream_ordering < ?2 AND (?3 IS NULL OR substr(sender, instr(sender,':')+1) <> ?3) AND state_key IS NULL AND event_id NOT IN
+               AND (?2 IS NULL OR (stream_ordering < ?2 AND origin_server_ts < ?4 AND received_ts < ?4 AND (?3 IS NULL OR substr(sender, instr(sender,':')+1) <> ?3) AND state_key IS NULL AND event_id NOT IN
                     (SELECT event_id FROM forward_extremities WHERE room_id = ?1)))",
         )
         .bind(room)
         .bind(before)
         .bind(preserve_server)
+        .bind(older_than)
         .execute(&mut *tx)
         .await?;
 

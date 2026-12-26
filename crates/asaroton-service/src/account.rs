@@ -799,7 +799,7 @@ impl Services {
         self.store.set_password_hash(user_id, Some(&hash)).await?;
         if logout_others {
             self.store
-                .delete_pushers_except_token(user_id, keep_token)
+                .delete_other_pushers(user_id, keep_device, keep_token)
                 .await?;
             self.delete_all_devices(user_id, keep_device).await?;
         }
@@ -909,39 +909,6 @@ impl Services {
         self.devices_were_deleted(user_id, &reset.deleted_devices)
             .await;
         Ok(true)
-    }
-
-    /// Deactivate an account: no more logins, all sessions gone, its delayed events cancelled,
-    /// its rooms left, its invites rejected and its knocks withdrawn. Every way of deactivating comes here (the
-    /// client API, the admin API, MAS).
-    pub async fn deactivate(&self, user_id: &UserId) -> Result<()> {
-        self.store.deactivate_account(user_id).await?;
-        self.auth.forget_user(user_id);
-        // An account that can no longer log in sends nothing more: not a delayed event it
-        // scheduled before (tracker #107). A call's delayed leave is not needed either: the
-        // leave from the room below ends the call membership as well. Finalising is the same
-        // step a cancel takes, so a delayed event the worker is sending right now is not
-        // cancelled under it.
-        for ev in self.store.delayed_events_for_user(user_id).await? {
-            self.store
-                .finalise_delayed_event(&ev.delay_id, now_ts())
-                .await?;
-        }
-        // It leaves its rooms, rejects its invites and withdraws its knocks (#108): the spec only asks that it can
-        // no longer log in, but a member that will never come back would stay in every member
-        // list, and its server among the room's destinations, for good.
-        for m in self.store.memberships_for_user(user_id).await? {
-            if matches!(
-                m.membership,
-                ruma::events::room::member::MembershipState::Join
-                    | ruma::events::room::member::MembershipState::Invite
-                    | ruma::events::room::member::MembershipState::Knock
-            ) && let Err(e) = self.leave_room(&m.room_id, user_id, None).await
-            {
-                tracing::warn!(room_id = %m.room_id, error = %e, "deactivation: could not leave the room");
-            }
-        }
-        Ok(())
     }
 
     /// Locks or unlocks a local account (Matrix v1.12). Its sessions stay: while it is

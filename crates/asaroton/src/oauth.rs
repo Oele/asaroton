@@ -352,14 +352,10 @@ fn expired(expires_ts: Option<i64>) -> bool {
 impl AccountDeactivation for AsarotonHost {
     async fn deactivate_account(&self, user_id: &str, erase: bool) -> Result<(), HostError> {
         let user_id = parse_user(user_id).ok_or_else(|| failed("not a user ID"))?;
-        self.services.deactivate(&user_id).await.map_err(failed)?;
-        if erase {
-            self.services
-                .erase_account(&user_id)
-                .await
-                .map_err(failed)?;
-        }
-        Ok(())
+        self.services
+            .deactivate(&user_id, erase)
+            .await
+            .map_err(failed)
     }
 }
 

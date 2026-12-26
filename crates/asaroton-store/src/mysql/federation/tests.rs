@@ -292,8 +292,8 @@ async fn caches(db: &MySqlStore, peer: &MySqlStore) {
     let first = vec![json!({"seq":1})];
     let last = invite();
     let (a, b) = tokio::join!(
-        db.set_invite_state(room, user, &first),
-        peer.set_invite_state(room, user, &last)
+        db.set_invite_state(room, user, &first, None),
+        peer.set_invite_state(room, user, &last, None)
     );
     a.unwrap();
     b.unwrap();
@@ -301,7 +301,7 @@ async fn caches(db: &MySqlStore, peer: &MySqlStore) {
     assert!(got == first || got == last);
     db.delete_invite_state(room, user).await.unwrap();
     assert_eq!(db.get_invite_state(room, user).await.unwrap(), None);
-    db.set_invite_state(room, user, &last).await.unwrap();
+    db.set_invite_state(room, user, &last, None).await.unwrap();
 }
 
 async fn verify(db: &MySqlStore) -> Vec<OutboxItem> {

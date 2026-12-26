@@ -387,10 +387,16 @@ impl Services {
         Ok(found)
     }
 
-    /// Refuse an invitation for a user of this server that does not exist. An appservice that is
+    /// Refuse an invitation for a user of this server that does not exist or whose account is
+    /// deactivated, as `receive_invite` does with those of other servers. An appservice that is
     /// asked for the user answers in its own time, so no room may be locked meanwhile.
     pub(crate) async fn check_invitee(&self, invitee: &UserId) -> Result<()> {
-        if self.is_local(invitee) && self.local_account(invitee).await?.is_none() {
+        if self.is_local(invitee)
+            && self
+                .local_account(invitee)
+                .await?
+                .is_none_or(|account| account.is_deactivated)
+        {
             return Err(Error::not_found("Invitee does not exist."));
         }
         Ok(())

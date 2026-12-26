@@ -8,7 +8,7 @@ use sqlx::{Row, types::Json};
 use super::SqliteStore;
 use crate::{
     DestinationState, DiscoveryEntry, Error, FederationStore, OutboxItem, OutboxKind, Result, Ts,
-    now_ts,
+    decode_via, now_ts,
 };
 
 /// A newer status replaces a queued update only if it covers the same subject.
@@ -295,17 +295,36 @@ impl FederationStore for SqliteStore {
         room_id: &RoomId,
         user_id: &UserId,
         state: &[Value],
+        via: Option<&ServerName>,
     ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO invite_state (room_id, user_id, state) VALUES (?, ?, ?)
-             ON CONFLICT (room_id, user_id) DO UPDATE SET state = excluded.state",
+            "INSERT INTO invite_state (room_id, user_id, state, via) VALUES (?, ?, ?, ?)
+             ON CONFLICT (room_id, user_id) DO UPDATE SET state = excluded.state, via = excluded.via",
         )
         .bind(room_id.as_str())
         .bind(user_id.as_str())
         .bind(Json(state))
+        .bind(via.map(ServerName::as_str))
         .execute(&self.writer)
         .await?;
         Ok(())
+    }
+
+    async fn knocked_via(
+        &self,
+        room_id: &RoomId,
+        user_id: &UserId,
+    ) -> Result<Option<OwnedServerName>> {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT via FROM invite_state WHERE room_id = ? AND user_id = ?",
+        )
+        .bind(room_id.as_str())
+        .bind(user_id.as_str())
+        .fetch_optional(&self.readers)
+        .await?
+        .flatten()
+        .map(decode_via)
+        .transpose()
     }
 
     async fn get_invite_state(

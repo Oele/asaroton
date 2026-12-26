@@ -8,7 +8,8 @@ use super::MySqlStore;
 use crate::types::RegisteredAccount;
 use crate::{
     AccessToken, Device, NewDeviceSession, NewUser, OauthAdminAccessState, RefreshRotation,
-    RefreshToken, RegistrationEmail, Result, StreamOrdering, Ts, User, UserListQuery, UserStore,
+    RefreshToken, RegistrationEmail, Result, StreamOrdering, UnfinishedDeparture, User,
+    UserListQuery, UserStore,
 };
 
 #[retry_deadlocks]
@@ -161,16 +162,20 @@ impl UserStore for MySqlStore {
         Self::profile_updates_between(self, since, until, fields).await
     }
 
-    async fn deactivate_account(&self, user_id: &UserId) -> Result<()> {
-        Self::deactivate_account(self, user_id).await
+    async fn deactivate_account(&self, user_id: &UserId, erase: bool) -> Result<()> {
+        Self::deactivate_account(self, user_id, erase).await
     }
 
     async fn set_deactivated(&self, user_id: &UserId, deactivated: bool) -> Result<()> {
         Self::set_deactivated(self, user_id, deactivated).await
     }
 
-    async fn mark_erased(&self, user_id: &UserId, erased_ts: Ts) -> Result<StreamOrdering> {
-        Self::mark_erased(self, user_id, erased_ts).await
+    async fn unfinished_departures(&self) -> Result<Vec<UnfinishedDeparture>> {
+        Self::unfinished_departures(self).await
+    }
+
+    async fn departure_finished(&self, departure: &UnfinishedDeparture) -> Result<()> {
+        Self::departure_finished(self, departure).await
     }
 
     async fn erased_users(&self) -> Result<Vec<(OwnedUserId, StreamOrdering)>> {

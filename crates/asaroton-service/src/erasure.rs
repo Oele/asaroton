@@ -4,7 +4,8 @@
 //! redacted copies of the events sent by this account. Users which had visibility on those
 //! events prior to the erasure are still able to see unredacted copies. No redactions are sent
 //! and the erasure request is not shared over federation". The account's other data (account
-//! data, push rules, filters, pushers, profile, email addresses) goes for good.
+//! data, push rules, filters, key backups, cross-signing keys, pushers, profile, email
+//! addresses) goes for good.
 //!
 //! Who had visibility before the erasure: a viewer whose first join or invite in the room is
 //! older than the erasure, by the position in the events stream (for a server, the first of
@@ -391,28 +392,25 @@ impl Services {
             .collect())
     }
 
-    /// Erase an account that has just been deactivated: mark it, so that its events are served
-    /// redacted to whoever joins a room from now on, and remove its other data (account data
-    /// with push rules, filters, pushers, profile). Its email addresses went with the
-    /// deactivation. Nothing is sent: no redactions, and other servers are not told.
-    pub async fn erase_account(&self, user_id: &UserId) -> Result<()> {
-        let erased_at = {
-            let _turn = self.erased.turn.lock().await;
-            let at = self
-                .store
-                .mark_erased(user_id, asaroton_store::now_ts())
-                .await?;
-            self.erased.set(None);
-            at
-        };
-        tracing::info!(%user_id, erased_at, "account erased");
+    /// The first step of a deactivation: nobody can log in to the account any more. With `erase`
+    /// it is marked as well, so that its events are served redacted to whoever joins a room from
+    /// now on. Nothing is sent: no redactions, and other servers are not told.
+    pub(crate) async fn close_account(&self, user_id: &UserId, erase: bool) -> Result<()> {
+        if !erase {
+            return Ok(self.store.deactivate_account(user_id, false).await?);
+        }
+        let _turn = self.erased.turn.lock().await;
+        self.store.deactivate_account(user_id, true).await?;
+        self.erased.set(None);
+        Ok(())
+    }
+
+    /// The rest of an erasure: the account's other data goes (account data with push rules,
+    /// filters, key backups, cross-signing keys, profile). Its pushers and email addresses went
+    /// with the deactivation.
+    pub(crate) async fn erase_data(&self, user_id: &UserId) -> Result<()> {
         self.store.erase_account_data(user_id).await?;
         self.push_rules_cache.remove(user_id);
-        self.store
-            .delete_pushers_except_token(user_id, None)
-            .await?;
-        self.pushers_generation
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.clear_profile(user_id).await
     }
 }

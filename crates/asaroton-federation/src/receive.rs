@@ -20,7 +20,9 @@ use std::{
 
 use asaroton_core::{Pdu, auth, redaction, room_version, signing, state};
 use asaroton_service::{Notification, Services, rooms::guests::touches_guest_access};
-use asaroton_store::{CurrentStateDelta, EventState, PersistEvent, StateGroupId, StoredEvent};
+use asaroton_store::{
+    CurrentStateDelta, EventState, Membership, PersistEvent, StateGroupId, StoredEvent,
+};
 use futures::StreamExt;
 use ruma::{
     CanonicalJsonObject, OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomId,
@@ -639,42 +641,12 @@ impl Federation {
                 pdu.sender()
             )));
         }
-        // A kick, ban or rejection of a local user who was only invited (or knocked): we hold
-        // no room state to authorise it against, so, like the reference implementation, it is
-        // stored as an outlier that just updates that user's membership.
+        // A kick, ban or rejection of a local user who was only invited (or knocked): see
+        // `pending`.
         if !self.we_are_in_room(room_id).await?
-            && let Some(new_membership) = self.invited_local_user_leaving(room_id, &pdu).await?
+            && let Some(pending) = self.invited_local_user_leaving(room_id, &pdu).await?
+            && self.end_pending(&pending, &pdu).await?
         {
-            let (ty, key) = pdu.state_tuple().map_or_else(
-                || (ruma::events::StateEventType::RoomMember, String::new()),
-                |(t, k)| (t, k.to_owned()),
-            );
-            let at = services
-                .store
-                .persist_event(PersistEvent {
-                    pdu: pdu.clone(),
-                    state: EventState::Outlier,
-                    soft_failed: false,
-                    backfilled: false,
-                    stream_ordering: None,
-                    current_state_delta: Some(asaroton_store::CurrentStateDelta {
-                        upsert: vec![((ty, key.clone()), pdu.event_id().to_owned())],
-                        remove: vec![],
-                        left: vec![],
-                    }),
-                    forward_extremities: None,
-                })
-                .await?
-                .stream_ordering;
-            if let Ok(user) = ruma::OwnedUserId::try_from(key.as_str()) {
-                let _ = services.store.delete_invite_state(room_id, &user).await;
-                services.wake_when_reportable(
-                    asaroton_store::SyncStream::Events,
-                    at,
-                    vec![Notification::User { user_id: user }],
-                );
-            }
-            tracing::debug!(event_id = %pdu.event_id(), %new_membership, "stored membership change for invited user");
             return Ok((pdu.event_id().to_owned(), Outcome::Accepted));
         }
         // A user we invited (or who knocked) may still leave after our last member left.
@@ -850,13 +822,13 @@ impl Federation {
         Ok(())
     }
 
-    /// If `pdu` sets a local, currently invited or knocking user to leave/ban, the new
-    /// membership.
+    /// If `pdu` sets a local, currently invited or knocking user to leave/ban, the membership
+    /// that this ends.
     async fn invited_local_user_leaving(
         &self,
         room_id: &RoomId,
         pdu: &Pdu,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<Membership>> {
         if pdu.event_type() != &ruma::events::TimelineEventType::RoomMember {
             return Ok(None);
         }
@@ -883,17 +855,19 @@ impl Federation {
             return Ok(None);
         }
         let current = self.services.store.get_membership(room_id, &target).await?;
-        // Without the room's state we cannot check who may kick; only the user themself or
-        // whoever invited them is trusted to end the invite (knocks: only the user).
         let Some(current) = current.filter(|m| {
             matches!(
                 m.membership,
                 MembershipState::Invite | MembershipState::Knock
-            ) && (pdu.sender() == target
-                || (m.membership == MembershipState::Invite && *pdu.sender() == m.sender))
+            )
         }) else {
             return Ok(None);
         };
+        // The sender of the knock is the user, that of the invitation who invited them.
+        if pdu.sender() != target && *pdu.sender() != current.sender {
+            let ended = self.ended_by_the_room(&current, pdu).await?;
+            return Ok(ended.then_some(current));
+        }
         // An invitation comes straight to us and can overtake the unban before it, which goes
         // through a queue. What ends the invitation names it, or is further on in the room (it
         // may name a newer one that never got here).
@@ -904,7 +878,7 @@ impl Federation {
             tracing::debug!(event_id = %pdu.event_id(), %new_membership, "older than the user's invitation: ignored");
             return Ok(None);
         }
-        Ok(Some(new_membership))
+        Ok(Some(current))
     }
 
     pub(crate) async fn we_are_in_room(&self, room_id: &RoomId) -> Result<bool> {

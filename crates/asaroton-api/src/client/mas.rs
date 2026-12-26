@@ -198,10 +198,7 @@ pub async fn delete_user(
             require_mas(&services, &headers)?;
             let u = existing_user(&services, body_str(&body, "localpart")?).await?;
             let erase = body.get("erase").and_then(Value::as_bool).unwrap_or(false);
-            services.deactivate(&u.user_id).await?;
-            if erase {
-                services.erase_account(&u.user_id).await?;
-            }
+            services.services.deactivate(&u.user_id, erase).await?;
             Ok((StatusCode::OK, json!({})))
         }
         .await,

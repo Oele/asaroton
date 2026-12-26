@@ -66,6 +66,7 @@ STORE_TESTS = {
     "mysql::timeline_tests::signed_timeline_is_atomic_and_survives_reopen": ("timeline", True),
     "mysql::to_device::tests::to_device_delivery_survives_reopen": ("to_device", True),
     "mysql::transactions::tests::transaction_mappings_survive_reopen": ("txns", True),
+    "mysql::user_lifecycle::tests::a_deactivation_notes_what_is_left_to_do": ("deactivated", False),
     "mysql::user_lifecycle::tests::account_lifecycle_survives_reopen": ("user_lifecycle", True),
 }
 REGISTRATION_CLI = 'invitation_cli_and_password_session_survive_reopen'

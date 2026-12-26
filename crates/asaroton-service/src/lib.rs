@@ -17,6 +17,7 @@ pub mod config;
 pub mod cross_signing_reset;
 pub mod dehydrated;
 pub mod delayed_events;
+pub mod departures;
 pub mod directory;
 pub mod e2ee;
 pub mod email;
@@ -110,6 +111,7 @@ pub struct Services {
     pub notifier: Notifier,
     pub background_wake: tokio::sync::Notify,
     pub renewal_wake: tokio::sync::Notify,
+    pub(crate) departures_wake: tokio::sync::Notify,
     /// What a stop of the server asks of the requests under way.
     pub closing: closing::Closing,
     pub typing: typing::TypingState,
@@ -260,6 +262,7 @@ impl Services {
             notifier: Notifier::new(),
             background_wake: tokio::sync::Notify::new(),
             renewal_wake: tokio::sync::Notify::new(),
+            departures_wake: tokio::sync::Notify::new(),
             closing: closing::Closing::new(),
             typing: typing::TypingState::default(),
             presence: presence::PresenceMap::default(),

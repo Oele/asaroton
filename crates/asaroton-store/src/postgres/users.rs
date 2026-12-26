@@ -8,13 +8,13 @@ use super::{
 use crate::types::RegisteredAccount;
 use crate::{
     AccessToken, Device, Error, NewDeviceSession, NewUser, OauthAdminAccessState, RefreshRotation,
-    RefreshToken, RegistrationEmail, Result, RotatedTokens, StreamOrdering, TokenGrant, Ts, User,
-    UserListQuery, UserStore, now_ts,
+    RefreshToken, RegistrationEmail, Result, RotatedTokens, StreamOrdering, TokenGrant, Ts,
+    UnfinishedDeparture, User, UserListQuery, UserStore, now_ts,
 };
 use crate::{OAUTH_ADMIN_SCOPE, SyncStream as Stream, has_oauth_admin_scope};
 
 use crate::account_rows::{
-    DEVICE_COLUMNS, DeviceRow, TOKEN_COLUMNS, TokenRow, USER_COLUMNS, UserRow,
+    DEVICE_COLUMNS, DeviceRow, TOKEN_COLUMNS, TokenRow, USER_COLUMNS, UserRow, decode_departure,
 };
 
 fn trusted_oauth_client(client_id: &str, trusted_clients: &[String]) -> bool {
@@ -742,7 +742,7 @@ impl UserStore for PostgresStore {
         Ok(())
     }
 
-    async fn deactivate_account(&self, user_id: &UserId) -> Result<()> {
+    async fn deactivate_account(&self, user_id: &UserId, erase: bool) -> Result<()> {
         let mut tx = self.begin().await?;
         // Taking the account's write lock before deleting credentials also waits for
         // sessions that started issuing or rotating tokens while the account was active.
@@ -771,6 +771,48 @@ impl UserStore for PostgresStore {
             "DELETE FROM device_keys WHERE user_id = $1",
             "DELETE FROM one_time_keys WHERE user_id = $1",
             "DELETE FROM fallback_keys WHERE user_id = $1",
+            "DELETE FROM pushers WHERE user_id = $1",
+        ] {
+            sqlx::query(statement)
+                .bind(user_id.as_str())
+                .execute(&mut *tx)
+                .await?;
+        }
+        if erase {
+            sqlx::query(
+                "INSERT INTO erased_users (user_id, erased_at, erased_ts)
+                 SELECT user_id, (SELECT COALESCE(MAX(stream_ordering), 0) FROM events), $2
+                   FROM users WHERE user_id = $1
+                 ON CONFLICT (user_id) DO NOTHING",
+            )
+            .bind(user_id.as_str())
+            .bind(now_ts())
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query(
+            "INSERT INTO unfinished_departures (user_id, erase, since_ts)
+             SELECT user_id, $2, $3 FROM users WHERE user_id = $1
+             ON CONFLICT (user_id) DO UPDATE SET since_ts = EXCLUDED.since_ts,
+                    erase = unfinished_departures.erase OR EXCLUDED.erase",
+        )
+        .bind(user_id.as_str())
+        .bind(erase)
+        .bind(now_ts())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn set_deactivated(&self, user_id: &UserId, deactivated: bool) -> Result<()> {
+        if deactivated {
+            return self.deactivate_account(user_id, false).await;
+        }
+        let mut tx = self.begin().await?;
+        for statement in [
+            "UPDATE users SET is_deactivated = FALSE WHERE user_id = $1",
+            "DELETE FROM unfinished_departures WHERE user_id = $1",
         ] {
             sqlx::query(statement)
                 .bind(user_id.as_str())
@@ -781,30 +823,26 @@ impl UserStore for PostgresStore {
         Ok(())
     }
 
-    async fn set_deactivated(&self, user_id: &UserId, deactivated: bool) -> Result<()> {
-        if deactivated {
-            return self.deactivate_account(user_id).await;
-        }
-        sqlx::query("UPDATE users SET is_deactivated = FALSE WHERE user_id = $1")
-            .bind(user_id.as_str())
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+    async fn unfinished_departures(&self) -> Result<Vec<UnfinishedDeparture>> {
+        let rows = sqlx::query_as(
+            "SELECT user_id, erase, since_ts FROM unfinished_departures ORDER BY since_ts, user_id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(decode_departure).collect()
     }
 
-    async fn mark_erased(&self, user_id: &UserId, erased_ts: Ts) -> Result<StreamOrdering> {
-        // A second erasure changes nothing: the row comes back as it was.
-        let row = sqlx::query(
-            "INSERT INTO erased_users (user_id, erased_at, erased_ts)
-             VALUES ($1, (SELECT COALESCE(MAX(stream_ordering), 0) FROM events), $2)
-             ON CONFLICT (user_id) DO UPDATE SET user_id = erased_users.user_id
-             RETURNING erased_at",
+    async fn departure_finished(&self, departure: &UnfinishedDeparture) -> Result<()> {
+        sqlx::query(
+            "DELETE FROM unfinished_departures
+             WHERE user_id = $1 AND erase = $2 AND since_ts = $3",
         )
-        .bind(user_id.as_str())
-        .bind(erased_ts)
-        .fetch_one(&self.pool)
+        .bind(departure.user_id.as_str())
+        .bind(departure.erase)
+        .bind(departure.since_ts)
+        .execute(&self.pool)
         .await?;
-        Ok(row.get::<i64, _>(0))
+        Ok(())
     }
 
     async fn erased_users(&self) -> Result<Vec<(OwnedUserId, StreamOrdering)>> {

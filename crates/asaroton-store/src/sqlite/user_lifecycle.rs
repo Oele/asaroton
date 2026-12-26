@@ -6,8 +6,9 @@ use sqlx::{AssertSqlSafe, types::Json};
 
 use super::{SqliteStore, room_directory::search_pattern, streams::advance};
 use crate::{
-    Error, Result, StreamOrdering, SyncStream, Ts, User, UserListQuery,
-    account_rows::{USER_COLUMNS, UserRow},
+    Error, Result, StreamOrdering, SyncStream, UnfinishedDeparture, User, UserListQuery,
+    account_rows::{USER_COLUMNS, UserRow, decode_departure},
+    now_ts,
 };
 
 impl SqliteStore {
@@ -103,7 +104,7 @@ impl SqliteStore {
             .collect()
     }
 
-    pub async fn deactivate_account(&self, user: &UserId) -> Result<()> {
+    pub async fn deactivate_account(&self, user: &UserId, erase: bool) -> Result<()> {
         // Serialize deactivation with issuing sessions and binding login addresses.
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         for statement in [
@@ -119,6 +120,48 @@ impl SqliteStore {
             "DELETE FROM device_keys WHERE user_id = ?",
             "DELETE FROM one_time_keys WHERE user_id = ?",
             "DELETE FROM fallback_keys WHERE user_id = ?",
+            "DELETE FROM pushers WHERE user_id = ?",
+        ] {
+            sqlx::query(statement)
+                .bind(user.as_str())
+                .execute(&mut *tx)
+                .await?;
+        }
+        if erase {
+            sqlx::query(
+                "INSERT INTO erased_users (user_id, erased_at, erased_ts)
+                 SELECT user_id, (SELECT COALESCE(MAX(stream_ordering), 0) FROM events), ?2
+                   FROM users WHERE user_id = ?1
+                 ON CONFLICT (user_id) DO NOTHING",
+            )
+            .bind(user.as_str())
+            .bind(now_ts())
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query(
+            "INSERT INTO unfinished_departures (user_id, erase, since_ts)
+             SELECT user_id, ?2, ?3 FROM users WHERE user_id = ?1
+             ON CONFLICT (user_id) DO UPDATE SET since_ts = excluded.since_ts,
+                    erase = unfinished_departures.erase OR excluded.erase",
+        )
+        .bind(user.as_str())
+        .bind(erase)
+        .bind(now_ts())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn set_deactivated(&self, user: &UserId, deactivated: bool) -> Result<()> {
+        if deactivated {
+            return self.deactivate_account(user, false).await;
+        }
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
+        for statement in [
+            "UPDATE users SET is_deactivated = 0 WHERE user_id = ?",
+            "DELETE FROM unfinished_departures WHERE user_id = ?",
         ] {
             sqlx::query(statement)
                 .bind(user.as_str())
@@ -129,27 +172,25 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub async fn set_deactivated(&self, user: &UserId, deactivated: bool) -> Result<()> {
-        if deactivated {
-            return self.deactivate_account(user).await;
-        }
-        sqlx::query("UPDATE users SET is_deactivated = 0 WHERE user_id = ?")
-            .bind(user.as_str())
-            .execute(&self.writer)
-            .await?;
-        Ok(())
+    pub async fn unfinished_departures(&self) -> Result<Vec<UnfinishedDeparture>> {
+        let rows = sqlx::query_as(
+            "SELECT user_id, erase, since_ts FROM unfinished_departures ORDER BY since_ts, user_id",
+        )
+        .fetch_all(&self.readers)
+        .await?;
+        rows.into_iter().map(decode_departure).collect()
     }
 
-    pub async fn mark_erased(&self, user: &UserId, erased_ts: Ts) -> Result<StreamOrdering> {
-        Ok(sqlx::query_scalar(
-            "INSERT INTO erased_users (user_id, erased_at, erased_ts)
-             VALUES (?, (SELECT COALESCE(MAX(stream_ordering), 0) FROM events), ?)
-             ON CONFLICT (user_id) DO UPDATE SET user_id = excluded.user_id RETURNING erased_at",
+    pub async fn departure_finished(&self, departure: &UnfinishedDeparture) -> Result<()> {
+        sqlx::query(
+            "DELETE FROM unfinished_departures WHERE user_id = ? AND erase = ? AND since_ts = ?",
         )
-        .bind(user.as_str())
-        .bind(erased_ts)
-        .fetch_one(&self.writer)
-        .await?)
+        .bind(departure.user_id.as_str())
+        .bind(departure.erase)
+        .bind(departure.since_ts)
+        .execute(&self.writer)
+        .await?;
+        Ok(())
     }
 
     pub async fn erased_users(&self) -> Result<Vec<(OwnedUserId, StreamOrdering)>> {

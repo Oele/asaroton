@@ -105,7 +105,7 @@ async fn write(db: &MySqlStore) {
         .await
         .unwrap();
     store
-        .delete_pushers_except_token(user, Some("keep"))
+        .delete_other_pushers(user, Some(device_id!("ONE")), Some("keep"))
         .await
         .unwrap();
     assert_eq!(
@@ -123,10 +123,7 @@ async fn write(db: &MySqlStore) {
         })
         .await
         .unwrap();
-    store
-        .delete_pushers_except_token(other, None)
-        .await
-        .unwrap();
+    store.delete_other_pushers(other, None, None).await.unwrap();
     assert_eq!(store.pushers(other).await.unwrap(), Vec::<Pusher>::new());
     store
         .set_pusher(Pusher {

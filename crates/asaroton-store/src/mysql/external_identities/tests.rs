@@ -166,7 +166,7 @@ async fn lifecycle(db: &MySqlStore, peer: &MySqlStore) -> Result<()> {
     // Both changes are legal in either order. Deactivation always frees the
     // old tuple and any link that was committed before it.
     tokio::try_join!(
-        db.deactivate_account(retired()),
+        db.deactivate_account(retired(), false),
         peer.link_external_identity(retired(), ISSUER, "during-deactivation", 1)
     )?;
     db.set_deactivated(retired(), false).await?;

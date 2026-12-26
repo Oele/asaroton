@@ -184,7 +184,8 @@ impl Services {
                     .await?;
             }
             for user in &r.allowed_user_ids {
-                if self.store.user_exists(user).await? && !self.is_joined(&room, user).await? {
+                let active = (self.store.get_user(user).await?).is_some_and(|u| !u.is_deactivated);
+                if active && !self.is_joined(&room, user).await? {
                     self.invite_user(&room, &manager, user, None, false).await?;
                     self.join_local_room(&room, user, None).await?;
                 }

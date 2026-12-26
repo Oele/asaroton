@@ -10,6 +10,14 @@ use ruma::{DeviceId, UserId, device_id, user_id};
 use serde_json::json;
 use sqlx::{Connection, SqliteConnection};
 
+include!("fixtures/deactivation.rs");
+
+#[tokio::test]
+async fn a_deactivation_notes_what_is_left_to_do() {
+    let (_dir, _url, store) = database().await;
+    check_departures(&store).await;
+}
+
 include!("fixtures/user_keys.rs");
 
 #[tokio::test]
@@ -375,10 +383,10 @@ async fn pusher_changes_preserve_other_users_and_respect_the_issuing_token() -> 
     let db = SqliteStore::connect(&url).await?;
     let e2ee: &dyn E2eeStore = &db;
     assert_eq!(e2ee.users_with_pushers().await?, [alice.to_owned()]);
-    e2ee.delete_pushers_except_token(alice, Some("keep"))
+    e2ee.delete_other_pushers(alice, Some(device_id!("ONE")), Some("keep"))
         .await?;
     assert_eq!(e2ee.pushers(alice).await?, [updated]);
-    e2ee.delete_pushers_except_token(alice, None).await?;
+    e2ee.delete_other_pushers(alice, None, None).await?;
     assert_eq!(
         e2ee.users_with_pushers().await?,
         Vec::<ruma::OwnedUserId>::new()

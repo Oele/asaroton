@@ -2,7 +2,7 @@
 
 use ruma::{OwnedDeviceId, OwnedUserId};
 
-use crate::{AccessToken, Device, Error, Result, TokenGrant, User};
+use crate::{AccessToken, Device, Error, Result, TokenGrant, Ts, UnfinishedDeparture, User};
 
 #[derive(sqlx::FromRow)]
 pub(crate) struct UserRow {
@@ -127,3 +127,15 @@ impl TryFrom<TokenRow> for AccessToken {
 pub(crate) const USER_COLUMNS: &str = "user_id, display_name, avatar_url, is_admin, is_guest, is_deactivated, is_locked, is_suspended, appservice_id, created_ts, profile_fields";
 pub(crate) const DEVICE_COLUMNS: &str = "user_id, device_id, display_name, created_ts, last_seen_ts, last_seen_ip, last_seen_user_agent";
 pub(crate) const TOKEN_COLUMNS: &str = "token, user_id, device_id, created_ts, expires_ts, refresh_token, puppets_user_id, oauth_client_id, oauth_scope, legacy_oauth";
+
+/// A row of `unfinished_departures`: user, erase, since when.
+pub(crate) fn decode_departure(
+    (user, erase, since_ts): (String, bool, Ts),
+) -> Result<UnfinishedDeparture> {
+    Ok(UnfinishedDeparture {
+        user_id: OwnedUserId::try_from(user)
+            .map_err(|e| Error::Corrupt(format!("unfinished_departures.user_id: {e}")))?,
+        erase,
+        since_ts,
+    })
+}

@@ -10,7 +10,7 @@ use ruma::{
 use super::MySqlStore;
 use crate::{
     DirectoryUser, Membership, PublicRoomText, Receipt, Result, RoomAlias, RoomInfo, RoomStore,
-    StreamOrdering,
+    StreamOrdering, Ts,
 };
 
 #[retry_deadlocks]
@@ -165,7 +165,17 @@ impl RoomStore for MySqlStore {
         before: StreamOrdering,
         preserve_server: Option<&str>,
     ) -> Result<u64> {
-        self.purge_room_events(room_id, Some(before), preserve_server)
+        self.purge_room_events(room_id, Some(before), Ts::MAX, preserve_server)
+            .await
+    }
+
+    async fn purge_history_older_than(
+        &self,
+        room_id: &RoomId,
+        ts: Ts,
+        preserve_server: Option<&str>,
+    ) -> Result<u64> {
+        self.purge_room_events(room_id, Some(StreamOrdering::MAX), ts, preserve_server)
             .await
     }
 

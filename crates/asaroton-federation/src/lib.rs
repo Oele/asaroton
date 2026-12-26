@@ -28,6 +28,7 @@ pub mod join;
 pub mod keys;
 mod missing;
 pub mod outbound;
+mod pending;
 mod policy;
 pub mod push;
 pub mod receive;
@@ -128,6 +129,8 @@ pub struct Federation {
     foreign_room_events: dashmap::DashMap<ruma::OwnedRoomId, (u64, ruma::OwnedServerName)>,
     /// Signing keys that could not be obtained, and when that was last tried.
     key_misses: dashmap::DashMap<(ruma::OwnedServerName, String), std::time::Instant>,
+    /// Invitations and knocks of our users that another server is asked about (see `pending`).
+    asked_about: pending::AskedAbout,
     /// Policy servers that could not be reached, and when (see `policy`).
     policy_down: dashmap::DashMap<ruma::OwnedServerName, std::time::Instant>,
     /// What goes on around the device lists of users on other servers.
@@ -192,6 +195,7 @@ impl Federation {
             auth_misses: dashmap::DashMap::new(),
             foreign_room_events: dashmap::DashMap::new(),
             key_misses: dashmap::DashMap::new(),
+            asked_about: pending::AskedAbout::default(),
             policy_down: dashmap::DashMap::new(),
             device_lists: device_lists::DeviceLists::default(),
             approximated_rooms: dashmap::DashSet::new(),

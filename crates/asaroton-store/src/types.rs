@@ -921,6 +921,16 @@ pub struct ToDeviceMessage {
     pub content: serde_json::Value,
 }
 
+/// An account that was deactivated and for which something is still to be done.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnfinishedDeparture {
+    pub user_id: OwnedUserId,
+    /// Its data is to be deleted as well.
+    pub erase: bool,
+    /// When it was last deactivated.
+    pub since_ts: Ts,
+}
+
 /// Membership requirement at push delivery time.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PushRecipient {

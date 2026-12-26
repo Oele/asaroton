@@ -186,7 +186,7 @@ async fn check_device_keys(db: &dyn asaroton_store::Store) {
     assert_eq!(left().await, 2);
     // Nothing is left of the keys of an account that is closed.
     db.set_device_keys(ann, phone, &json!({ "keys": {} })).await.unwrap();
-    db.deactivate_account(ann).await.unwrap();
+    db.deactivate_account(ann, false).await.unwrap();
     assert_eq!(left().await, 0);
     assert_eq!(db.get_device_keys(ann, phone).await.unwrap(), None);
 }

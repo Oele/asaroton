@@ -337,7 +337,7 @@ async fn inbound_replay_answers_discovery_and_invitations_survive_restart() {
     db.set_discovery(&entry).await.unwrap();
     let (room, user) = (room_id!("!r:local.test"), user_id!("@a:local.test"));
     let state = vec![json!({"type":"m.room.name","content":{"name":"private"}})];
-    db.set_invite_state(room, user, &state).await.unwrap();
+    db.set_invite_state(room, user, &state, None).await.unwrap();
     db.close().await;
     let db = SqliteStore::connect(&url).await.unwrap();
     assert_eq!(

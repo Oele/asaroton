@@ -529,15 +529,19 @@ impl E2eeStore for SqliteStore {
         Ok(())
     }
 
-    async fn delete_pushers_except_token(
+    async fn delete_other_pushers(
         &self,
         user_id: &UserId,
+        keep_device: Option<&DeviceId>,
         keep_token: Option<&str>,
     ) -> Result<()> {
         sqlx::query(
-            "DELETE FROM pushers WHERE user_id = ?1 AND (?2 IS NULL OR access_token IS NOT ?2)",
+            "DELETE FROM pushers WHERE user_id = ?1 AND NOT COALESCE(
+                 CASE WHEN pusher_device_id IS NULL THEN access_token = ?3
+                      ELSE pusher_device_id = ?2 END, 0)",
         )
         .bind(user_id.as_str())
+        .bind(keep_device.map(DeviceId::as_str))
         .bind(keep_token)
         .execute(&self.writer)
         .await?;
@@ -608,7 +612,7 @@ impl E2eeStore for SqliteStore {
     ) -> Result<bool> {
         let current = sqlx::query(
             "SELECT * FROM pushers WHERE user_id = ?1 AND app_id = ?2 AND pushkey = ?3
-             AND NOT EXISTS (SELECT 1 FROM users WHERE user_id = ?1 AND is_locked)
+             AND NOT EXISTS (SELECT 1 FROM users WHERE user_id = ?1 AND (is_locked OR is_deactivated))
              AND EXISTS (
                  SELECT 1 FROM events e
                  LEFT JOIN room_memberships m ON m.room_id = e.room_id AND m.user_id = ?1

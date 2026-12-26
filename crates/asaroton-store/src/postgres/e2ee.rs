@@ -998,16 +998,22 @@ impl E2eeStore for PostgresStore {
         Ok(())
     }
 
-    async fn delete_pushers_except_token(
+    async fn delete_other_pushers(
         &self,
         user_id: &UserId,
+        keep_device: Option<&DeviceId>,
         keep_token: Option<&str>,
     ) -> Result<()> {
-        sqlx::query("DELETE FROM pushers WHERE user_id = $1 AND ($2::text IS NULL OR access_token IS DISTINCT FROM $2)")
-            .bind(user_id.as_str())
-            .bind(keep_token)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "DELETE FROM pushers WHERE user_id = $1 AND NOT COALESCE(
+                 CASE WHEN pusher_device_id IS NULL THEN access_token = $3
+                      ELSE pusher_device_id = $2 END, FALSE)",
+        )
+        .bind(user_id.as_str())
+        .bind(keep_device.map(DeviceId::as_str))
+        .bind(keep_token)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -1031,7 +1037,7 @@ impl E2eeStore for PostgresStore {
             "SELECT user_id, app_id, pushkey, kind, app_display_name, device_display_name,
                     profile_tag, lang, data, access_token, pusher_enabled, pusher_device_id
              FROM pushers WHERE user_id = $1 AND app_id = $2 AND pushkey = $3
-             AND NOT EXISTS (SELECT 1 FROM users WHERE user_id = $1 AND is_locked)
+             AND NOT EXISTS (SELECT 1 FROM users WHERE user_id = $1 AND (is_locked OR is_deactivated))
              AND EXISTS (
                  SELECT 1 FROM events e
                  LEFT JOIN room_memberships m ON m.room_id = e.room_id AND m.user_id = $1

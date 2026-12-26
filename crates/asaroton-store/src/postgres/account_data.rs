@@ -130,13 +130,19 @@ impl AccountDataStore for PostgresStore {
 
     async fn erase_account_data(&self, user_id: &UserId) -> Result<()> {
         let mut tx = self.begin().await?;
-        for table in ["account_data", "push_rules", "filters"] {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "DELETE FROM {table} WHERE user_id = $1"
-            )))
-            .bind(user_id.as_str())
-            .execute(&mut *tx)
-            .await?;
+        for statement in [
+            "DELETE FROM account_data WHERE user_id = $1",
+            "DELETE FROM push_rules WHERE user_id = $1",
+            "DELETE FROM filters WHERE user_id = $1",
+            "DELETE FROM key_backup_keys WHERE user_id = $1",
+            "DELETE FROM key_backup_versions WHERE user_id = $1",
+            "DELETE FROM cross_signing_keys WHERE user_id = $1",
+            "DELETE FROM key_signatures WHERE target_user_id = $1 OR signing_user_id = $1",
+        ] {
+            sqlx::query(statement)
+                .bind(user_id.as_str())
+                .execute(&mut *tx)
+                .await?;
         }
         tx.commit().await?;
         Ok(())

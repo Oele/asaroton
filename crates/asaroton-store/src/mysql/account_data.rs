@@ -204,6 +204,14 @@ impl AccountDataStore for MySqlStore {
             "DELETE FROM push_rules WHERE user_id=?",
             "DELETE FROM filters WHERE user_id=?",
             "DELETE FROM filter_locks WHERE user_hash=UNHEX(SHA2(?,256))",
+            "DELETE k FROM key_backup_keys k JOIN key_backup_versions v ON v.id=k.version_pk
+             JOIN key_backup_users u ON u.id=v.user_pk WHERE u.user_hash=UNHEX(SHA2(?,256))",
+            "DELETE v FROM key_backup_versions v JOIN key_backup_users u ON u.id=v.user_pk
+             WHERE u.user_hash=UNHEX(SHA2(?,256))",
+            "DELETE FROM key_backup_users WHERE user_hash=UNHEX(SHA2(?,256))",
+            "DELETE FROM cross_signing_keys WHERE user_hash=UNHEX(SHA2(?,256))",
+            "DELETE FROM key_signatures WHERE target_user_hash=UNHEX(SHA2(?,256))",
+            "DELETE FROM key_signatures WHERE signing_user_hash=UNHEX(SHA2(?,256))",
         ] {
             sqlx::query(statement).bind(user).execute(&mut *tx).await?;
         }

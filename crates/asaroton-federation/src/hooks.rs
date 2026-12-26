@@ -92,9 +92,10 @@ impl FederationHooks for Hooks {
         user_id: &UserId,
         room_id: &RoomId,
         via: &[OwnedServerName],
+        reason: Option<&str>,
     ) -> asaroton_service::Result<()> {
         self.0
-            .leave_remote_room(user_id, room_id, via)
+            .leave_remote_room(user_id, room_id, via, reason)
             .await
             .map_err(Into::into)
     }
