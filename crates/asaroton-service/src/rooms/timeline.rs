@@ -859,6 +859,24 @@ impl Services {
         self.in_sight(ev, user, &mut Sight::default()).await
     }
 
+    /// Whether `user` is joined to the room, and whether that lets them see all of its history.
+    pub(crate) async fn room_in_sight(
+        &self,
+        room_id: &RoomId,
+        user: &UserId,
+        sight: &mut Sight,
+    ) -> Result<(bool, bool)> {
+        if let Some(known) = sight.rooms.get(room_id) {
+            return Ok(*known);
+        }
+        let joined = self.is_joined(room_id, user).await?;
+        let room = [room_id.to_owned()];
+        let sees_all = joined && self.store.rooms_once_closed(&room).await?.is_empty();
+        let [room] = room;
+        sight.rooms.insert(room, (joined, sees_all));
+        Ok((joined, sees_all))
+    }
+
     /// Whether the history visibility of its room lets `user` see `ev`.
     pub(crate) async fn in_sight(
         &self,
@@ -872,20 +890,11 @@ impl Services {
         {
             return Ok(true);
         }
-        let room_id = ev.pdu.room_id();
-        let (currently_joined, sees_all) = if let Some(known) = sight.rooms.get(room_id) {
-            *known
-        } else {
-            let joined = self.is_joined(room_id, user).await?;
-            // For most rooms and events this one question settles it. It is not put to the
-            // events at hand: what lies between them, or was left out by the client's filter,
-            // can have changed the visibility.
-            let room = [room_id.to_owned()];
-            let sees_all = joined && self.store.rooms_once_closed(&room).await?.is_empty();
-            let [room] = room;
-            sight.rooms.insert(room, (joined, sees_all));
-            (joined, sees_all)
-        };
+        // For most rooms and events this one question settles it. It is not put to the events at
+        // hand: what lies between them, or was left out by the client's filter, can have changed
+        // the visibility.
+        let (currently_joined, sees_all) =
+            self.room_in_sight(ev.pdu.room_id(), user, sight).await?;
         if sees_all && !ev.outlier {
             return Ok(true);
         }

@@ -1,5 +1,7 @@
 //! Event relations: `/relations`, `/threads` and bundled aggregations.
 
+use std::collections::HashSet;
+
 use asaroton_store::{Direction, RelationRow, StoredEvent, ThreadSummary};
 use ruma::{EventId, OwnedEventId, RoomId, UserId};
 use serde_json::{Value, json};
@@ -158,18 +160,17 @@ impl Services {
             .await
     }
 
-    /// The first of `rows` whose event `user` may see, with how many came before it. The
-    /// newest come first: what a member may not see is mostly older than what they may, and
-    /// for who left the room it is all newer.
+    /// The first of `rows` whose event `user` may see. The newest come first: what a member may
+    /// not see is mostly older than what they may, and for who left the room it is all newer.
     async fn first_in_sight(
         &self,
         rows: impl Iterator<Item = &RelationRow>,
         user: Option<&UserId>,
         sight: &mut Sight,
-    ) -> Result<Option<(usize, StoredEvent)>> {
+    ) -> Result<Option<StoredEvent>> {
         /// How many are tried. Further back it is as if there were none.
         const MOST_TRIED: usize = 50;
-        for (skipped, row) in rows.take(MOST_TRIED).enumerate() {
+        for row in rows.take(MOST_TRIED) {
             let Some(event) = self.store.get_event(&row.event_id).await? else {
                 continue;
             };
@@ -178,10 +179,41 @@ impl Services {
                 None => true,
             };
             if shown {
-                return Ok(Some((skipped, event)));
+                return Ok(Some(event));
             }
         }
         Ok(None)
+    }
+
+    /// Those of `rows`, the relations to an event of the room from the oldest on, that are a
+    /// reply in a thread or a reference and whose event `user` may see. `None`: all of them.
+    async fn replies_in_sight(
+        &self,
+        room_id: &RoomId,
+        rows: &[RelationRow],
+        user: Option<&UserId>,
+        sight: &mut Sight,
+    ) -> Result<Option<HashSet<OwnedEventId>>> {
+        /// How many are looked at. Further back it is as if there were none.
+        const MOST_LOOKED_AT: usize = 500;
+        let Some(user) = user else {
+            return Ok(None);
+        };
+        let ids: Vec<OwnedEventId> = (rows.iter().rev())
+            .filter(|r| r.rel_type == "m.thread" || r.rel_type == "m.reference")
+            .take(MOST_LOOKED_AT)
+            .map(|r| r.event_id.clone())
+            .collect();
+        if ids.is_empty() || self.room_in_sight(room_id, user, sight).await?.1 {
+            return Ok(None);
+        }
+        let mut shown = HashSet::new();
+        for event in self.store.get_events(&ids).await? {
+            if self.in_sight(&event, user, sight).await? {
+                shown.insert(event.pdu.event_id().to_owned());
+            }
+        }
+        Ok(Some(shown))
     }
 
     /// `bundled_aggregations` from relation rows already fetched.
@@ -215,46 +247,52 @@ impl Services {
                 .then_with(|| a.event_id.cmp(&b.event_id))
         });
         if !ev.redacted
-            && let Some((_, edit)) = self
+            && let Some(edit) = self
                 .first_in_sight(edits.iter().rev().copied(), user, sight)
                 .await?
         {
             out.insert("m.replace".into(), self.client_event_plain(&edit));
         }
 
+        let known = self
+            .replies_in_sight(ev.pdu.room_id(), &rows, user, sight)
+            .await?;
+        let is_known =
+            |r: &&RelationRow| known.as_ref().is_none_or(|ids| ids.contains(&r.event_id));
+        let shown = |rel_type: &'static str| {
+            let of_type = rows.iter().filter(move |r| r.rel_type == rel_type);
+            of_type.filter(is_known)
+        };
+
         // m.thread: summary of the thread rooted here.
-        let mut thread: Vec<&RelationRow> =
-            rows.iter().filter(|r| r.rel_type == "m.thread").collect();
-        thread.sort_by_key(|r| std::cmp::Reverse(r.stream_ordering));
-        if let Some((newer, latest_ev)) = self
-            .first_in_sight(thread.iter().copied(), user, sight)
-            .await?
-        {
+        let latest = match shown("m.thread").next_back() {
+            Some(latest) => self.store.get_event(&latest.event_id).await?,
+            None => None,
+        };
+        if let Some(latest_ev) = latest {
             let latest_ev = match erasure.copy_of(self, &latest_ev).await? {
                 Some(copy) => copy,
                 None => latest_ev,
             };
+            let mut thread = rows.iter().filter(|r| r.rel_type == "m.thread");
             let participated =
-                user.is_some_and(|u| u == ev.pdu.sender() || thread.iter().any(|r| r.sender == u));
+                user.is_some_and(|u| u == ev.pdu.sender() || thread.any(|r| r.sender == u));
             out.insert(
                 "m.thread".into(),
                 json!({
                     "latest_event": self.client_event_plain(&latest_ev),
-                    "count": thread.len() - newer,
+                    "count": shown("m.thread").count(),
                     "current_user_participated": participated,
                 }),
             );
         }
 
-        // m.reference: the IDs of referencing events. An ID alone shows nothing of an event.
-        let refs: Vec<&OwnedEventId> = rows
-            .iter()
-            .filter(|r| r.rel_type == "m.reference")
-            .map(|r| &r.event_id)
+        // m.reference: the IDs of referencing events.
+        let refs: Vec<Value> = shown("m.reference")
+            .map(|r| json!({ "event_id": r.event_id }))
             .collect();
         if !refs.is_empty() {
-            let chunk: Vec<Value> = refs.iter().map(|id| json!({ "event_id": id })).collect();
-            out.insert("m.reference".into(), json!({ "chunk": chunk }));
+            out.insert("m.reference".into(), json!({ "chunk": refs }));
         }
 
         Ok(if out.is_empty() {

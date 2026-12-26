@@ -10,6 +10,8 @@ one that shows its members who is invited:
     edit in `unsigned`, `/relations` and `/threads`, no thread that began later;
   * in a room that shows its members what was said since they joined, `/members?at=` a moment before
     that tells who was there when they joined, not who came and went earlier;
+  * a thread's count and the references that come with a message leave out what was said while a
+    member was gone;
   * who is only invited gets none of the relations and threads either;
   * who declined an invitation reads no state, unless the room shows it to the invited;
   * paging back past the moment that a room's history was opened stops there, also when the filter
@@ -113,6 +115,35 @@ def run(hs, peers):
     call("POST", f"{here}/leave", {}, d)
     seen = members_at(b, with_carol)
     check(seen.get(carol) != "join" and seen.get(dave) == "join", f"after he left those of when he did ({seen})")
+
+    # ---------------------------------------------------------------- what was said in between
+    _, here = create(preset="public_chat", initial_state=[
+        {"type": "m.room.history_visibility", "state_key": "", "content": {"history_visibility": "joined"}}])
+
+    def refer(event, body):
+        return say(here, body, **{"m.relates_to": {"rel_type": "m.reference", "event_id": event}})
+
+    def bundle(token):
+        found = call("GET", f"{here}/event/{quote(root)}", None, token)["unsigned"]["m.relations"]
+        return found["m.thread"]["count"], found["m.thread"]["latest_event"]["event_id"], [r["event_id"] for r in found["m.reference"]["chunk"]]
+
+    call("POST", f"{here}/join", {}, b)
+    root = say(here, "root")
+    replies, references = [], []
+    for n in range(3):
+        if n == 1:
+            call("POST", f"{here}/leave", {}, b)
+        if n == 2:
+            call("POST", f"{here}/join", {}, b)
+        replies.append(reply(here, root, f"reply {n}"))
+        references.append(refer(root, f"reference {n}"))
+    count, latest, refs = bundle(b)
+    check((count, latest) == (2, replies[2]), f"a thread's count leaves out what was said while Bob was gone ({count})")
+    check(refs == [references[0], references[2]], f"and so do the references to a message ({[references.index(e) for e in refs]})")
+    count, latest, refs = bundle(a)
+    check((count, latest, refs) == (3, replies[2], references), f"Alice, who was there, gets all of them ({count}, {len(refs)})")
+    paged = [e for e in pages(here, b)[0] if e["event_id"] == root][0]["unsigned"]["m.relations"]
+    check(paged["m.thread"]["count"] == 2 and len(paged["m.reference"]["chunk"]) == 2, "paging back tells the same")
 
     # ---------------------------------------------------------------- a room that was left
     room, here = create(name="then", invite=[bob, carol])
