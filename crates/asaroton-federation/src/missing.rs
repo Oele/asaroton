@@ -46,6 +46,9 @@ const MAX_TIME: Duration = Duration::from_secs(10);
 /// How often the state at a gap, or auth events, are asked for in one room for one
 /// transaction. A gap needs it once for every branch that the room had there.
 const MAX_LOOKUPS: usize = 20;
+/// How many auth events a server outside the room may show for one event. A join that we missed
+/// comes with a few: the join itself, perhaps an invite and the changes to a profile.
+const MAX_SHOWN: usize = 20;
 /// How many state events are taken in above a gap that stays. Each has the states on both
 /// sides of the gap resolved, which is most of what an event can cost.
 const MAX_STATE_EVENTS: usize = 30;
@@ -148,6 +151,10 @@ impl Federation {
         {
             return Ok(Prepared::default());
         }
+        if !self.may_fill_gap(origin, pdu, rules).await? {
+            tracing::info!(event_id = %pdu.event_id(), %room_id, %origin, "not fetching what an event builds on: its server is not in the room, and the event does not show that it was");
+            return Ok(Prepared::default());
+        }
         // The events of several servers can come with the same gap below them: the first
         // fetches it and the others find it filled. They wait for a slow server only so long:
         // fetching the same events twice does no harm.
@@ -199,6 +206,77 @@ impl Federation {
             asked: true,
             _turn: turn,
         })
+    }
+
+    /// Whether `origin` may tell us what `pdu` builds on: the events before it, and the room's
+    /// state there. A server in the room may. Of any other we may have missed how it came in; the
+    /// event then has to come from there itself, and to show how its sender came in.
+    async fn may_fill_gap(
+        &self,
+        origin: &ServerName,
+        pdu: &Pdu,
+        rules: &RoomVersionRules,
+    ) -> Result<bool> {
+        // Our own event comes back this way when another server has let one of us in.
+        if self.services.is_local(pdu.sender())
+            || (self.services.store.servers_in_room(pdu.room_id()).await?)
+                .iter()
+                .any(|server| server == origin)
+        {
+            return Ok(true);
+        }
+        if pdu.sender().server_name() != origin {
+            return Ok(false);
+        }
+        let shown = self.shows_how_it_came_in(origin, pdu, rules);
+        match tokio::time::timeout(REQUEST_TIMEOUT, shown).await {
+            Ok(Err(e)) if !e.is_local() => {
+                tracing::debug!(event_id = %pdu.event_id(), %origin, error = %e, "an auth event of a server outside the room could not be had");
+                Ok(false)
+            }
+            Ok(shown) => shown,
+            Err(_) => Ok(false),
+        }
+    }
+
+    /// Whether `pdu` is allowed by its auth events, and those by theirs, back to events that we
+    /// have. The ones we lack are only looked at here, and not stored: the join among them is one
+    /// of the events that are missing, and still has to take its place in the timeline.
+    async fn shows_how_it_came_in(
+        &self,
+        origin: &ServerName,
+        pdu: &Pdu,
+        rules: &RoomVersionRules,
+    ) -> Result<bool> {
+        let room_id = pdu.room_id();
+        let mut stored: HashMap<OwnedEventId, Pdu> = HashMap::new();
+        let mut fetched: HashMap<OwnedEventId, Pdu> = HashMap::new();
+        let mut look = vec![pdu.clone()];
+        while let Some(event) = look.pop() {
+            let ids = auth_event_ids(&event, room_id, rules);
+            stored.extend(self.events_by_id(&ids).await?);
+            for id in ids {
+                if stored.contains_key(&id) || fetched.contains_key(&id) {
+                    continue;
+                }
+                if fetched.len() >= MAX_SHOWN {
+                    return Ok(false);
+                }
+                let auth_event = self.fetch_event(origin, &id, rules).await?;
+                look.push(auth_event.clone());
+                fetched.insert(id, auth_event);
+            }
+        }
+        if (stored.values().chain(fetched.values())).any(|p| p.rejected() || p.room_id() != room_id)
+        {
+            return Ok(false);
+        }
+        let fetch = |id: &ruma::EventId| stored.get(id).or_else(|| fetched.get(id)).cloned();
+        Ok(fetched.values().chain([pdu]).all(|event| {
+            auth::check_size_limits(event).is_ok()
+                && auth::check_state_independent(event, rules, fetch).is_ok()
+                && auth::check_against_auth_events(event, rules, fetch).is_ok()
+        }))
     }
 
     /// The events between what we have of the room and `pdu`, oldest first, as far as

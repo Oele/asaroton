@@ -15,7 +15,8 @@ server with two mock homeservers, `member` (with a user in a room here) and `out
   * large requests that do not end leave no room for more of them, while small ones are answered;
   * an event over 64 KiB is refused and not stored, whatever makes it that large;
   * what another server writes in an event's `unsigned` does not reach clients;
-  * answers to `/state_ids` that repeat one ID a million times are not kept;
+  * a server outside a room is not asked what its events in it build on, unless the event shows
+    how its sender came in; answers to `/state_ids` that repeat one ID a million times are not kept;
   * a message with a very long `rel_type` is taken, and so is the message after it.
 
 Needs what scripts/fedlab.py needs. Takes about a minute.
@@ -172,27 +173,63 @@ def run(hs, peers):
     st, r = send(member, [ev])
     check(r["pdus"].get(after) == {} and stored([odd, after]) == 2, f"and so is the message after it ({st} {str(r)[:200]})")
 
-    print("\n== answers to /state_ids")
+    print("\n== what an event builds on")
     private = room("private_chat")
+    st, state = hs.req("GET", f"/_matrix/client/v3/rooms/{q(private)}/state", None, a)
+    there = {(e["type"], e["state_key"]): e["event_id"] for e in state}
     nobody = f"@nobody:{outsider.name}"
-    asked = []
+    events, asked = {}, []
 
-    def missing(handler, m, body):
-        handler.answer(200, {"events": [outsider.next_missing]})
+    def give(what, answer):
+        def serve(handler, m, body=None):
+            asked.append(what)
+            handler.answer(*answer(m))
+        return serve
 
-    def state_ids(handler, m):
-        asked.append(handler.path)
-        handler.answer(200, {"pdu_ids": [], "auth_chain_ids": ["$a"] * MIB})
+    for server in (outsider, member):
+        server.next_missing = None
+        server.put_routes[:] = [(re.compile(r"/_matrix/federation/v1/get_missing_events/"),
+                                 give("missing", lambda m, server=server: (200, {"events": [server.next_missing] if server.next_missing else []})))]
+        server.routes[:] = [
+            (re.compile(r"/_matrix/federation/v1/state_ids/"), give("state", lambda m: (200, {"pdu_ids": [], "auth_chain_ids": ["$a"] * MIB}))),
+            (re.compile(r"/_matrix/federation/v1/event_auth/"), give("auth", lambda m: (200, {"auth_chain": list(events.values())}))),
+            (re.compile(r"/_matrix/federation/v1/event/([^/?]+)"),
+             give("event", lambda m, server=server: (200, {"origin": server.name, "origin_server_ts": 1, "pdus": [events[urllib.parse.unquote(m[1])]]}) if urllib.parse.unquote(m[1]) in events else (404, {"errcode": "M_NOT_FOUND"}))),
+        ]
 
-    outsider.put_routes[:] = [(re.compile(r"/_matrix/federation/v1/get_missing_events/"), missing)]
-    outsider.routes[:] = [(re.compile(r"/_matrix/federation/v1/state_ids/"), state_ids)]
+    gap, ev = event(outsider, private, nobody, "m.room.message", {"body": "x"}, ["$" + "0" * 43], [])
+    st, r = send(outsider, [ev])
+    check(r["pdus"][gap].get("error") and not asked, f"a server outside the room is asked nothing for an event without a join ({asked}, {str(r)[:160]})")
+    room_auth = [there[("m.room.create", "")], there[("m.room.power_levels", "")]]
+    in_, join = event(outsider, private, nobody, "m.room.member", {"membership": "join"}, ["$" + "0" * 43],
+                      [*room_auth, there[("m.room.join_rules", "")]], state_key=nobody)
+    events[in_] = join
+    gap, ev = event(outsider, private, nobody, "m.room.message", {"body": "x"}, ["$" + "1" * 43], [*room_auth, in_])
+    st, r = send(outsider, [ev])
+    check(r["pdus"][gap].get("error") and not {"missing", "state"} & set(asked),
+          f"nor for the room's state with a join that nobody there allowed ({asked}, {str(r)[:160]})")
+
+    asked.clear()
+    events.clear()
+    carol, in_, join = outsider.make_join_event(hs.fed, public, "carol")
+    events[in_] = outsider.next_missing = join
+    hello, ev = event(outsider, public, carol, "m.room.message", {"msgtype": "m.text", "body": "hello"}, [in_],
+                      [ids[("m.room.create", "")], ids[("m.room.power_levels", "")], in_])
+    st, r = send(outsider, [ev])
+    st, members = hs.req("GET", f"/_matrix/client/v3/rooms/{q(public)}/joined_members", None, a)
+    check(r["pdus"][hello] == {} and "missing" in asked and carol in members["joined"],
+          f"a server whose join did not get here is heard, and asked for the join ({asked}, {str(r)[:160]})")
+
+    print("\n== answers to /state_ids")
+    asked.clear()
     resident = []
     for n in range(12):
-        first, outsider.next_missing = event(outsider, private, nobody, "m.room.message", {"n": n}, [f"${n:043d}"], [])
-        _, ev = event(outsider, private, nobody, "m.room.message", {"n": n, "x": 1}, [first], [])
-        send(outsider, [ev])
+        first, member.next_missing = event(member, public, bob, "m.room.message", {"n": n}, [f"${n:043d}"], auth)
+        _, ev = event(member, public, bob, "m.room.message", {"n": n, "x": 1}, [first], auth)
+        send(member, [ev])
         resident.append(round(memory("VmRSS")))
-    check(resident[-1] - resident[3] < 150, f"memory does not grow with every answer of 5 MB ({len(asked)} answers; resident {resident} MB)")
+    states = asked.count("state")
+    check(states >= 12 and resident[-1] - resident[3] < 150, f"memory does not grow with every answer of 5 MB ({states} answers; resident {resident} MB)")
 
     print("\n== presence")
 

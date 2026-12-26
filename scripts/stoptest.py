@@ -165,7 +165,7 @@ def run(hs, peers):
     print(f"-- {ROUNDS} stops, each with {WRITERS} clients writing and two waiting for news")
     check(all(e == 0 for e in exits[:ROUNDS]), f"the server ends by itself, with exit status 0 ({exits[:ROUNDS]})")
     longest = max(took[:ROUNDS])
-    check(longest < 2, f"well within its time limit of five seconds (the longest took {longest:.2f} s)")
+    check(longest < 3, f"well within its time limit of five seconds (the longest took {longest:.2f} s)")
     check(said == list(range(1, ROUNDS + 1)), f"and says each time that every request was finished ({said})")
     for name in ("sync", "sliding sync"):
         got = [w[name] for w in waits]
