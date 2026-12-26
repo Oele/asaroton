@@ -565,6 +565,14 @@ pub trait EventStore: Send + Sync {
         upto: StreamOrdering,
         limit: usize,
     ) -> Result<Vec<StoredEvent>>;
+    /// The sticky events of the users of `server` among them, oldest first, at most `limit`.
+    async fn sticky_events_of_server(
+        &self,
+        room_id: &RoomId,
+        now: Ts,
+        server: &ServerName,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>>;
     /// Forget the sticky events that expired before `now`; returns how many.
     async fn prune_expired_sticky(&self, now: Ts) -> Result<u64>;
     /// The room's soft-failed sticky events that are still within their sticky time, oldest

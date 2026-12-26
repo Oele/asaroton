@@ -872,6 +872,31 @@ impl EventStore for PostgresStore {
         rows.into_iter().map(StoredEvent::try_from).collect()
     }
 
+    async fn sticky_events_of_server(
+        &self,
+        room_id: &RoomId,
+        now: crate::Ts,
+        server: &ServerName,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>> {
+        let rows: Vec<EventRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {EVENT_COLUMNS} FROM sticky_events s
+               JOIN events e ON e.event_id = s.event_id
+               JOIN rooms r ON r.room_id = e.room_id
+              WHERE s.room_id = $1 AND s.expires_at > $2
+                AND substr(e.sender, strpos(e.sender, ':') + 1) = $3
+                AND NOT e.outlier AND NOT e.rejected AND NOT e.soft_failed
+              ORDER BY s.stream_ordering ASC LIMIT $4"
+        )))
+        .bind(room_id.as_str())
+        .bind(now)
+        .bind(server.as_str())
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(StoredEvent::try_from).collect()
+    }
+
     async fn prune_expired_sticky(&self, now: crate::Ts) -> Result<u64> {
         let sticky = sqlx::query("DELETE FROM sticky_events WHERE expires_at <= $1")
             .bind(now)

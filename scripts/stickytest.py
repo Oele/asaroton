@@ -35,7 +35,8 @@ sends it, or `sticky_events`; the answer uses the name asked by):
 
 Stage D, federation: when the first user of another server joins a room, that server is sent
 our own sticky events in the room that are still sticky, oldest first, with their marker; not
-expired ones, and not again when a second user of that server joins.
+expired ones, and not again when a second user of that server joins. Also when there are
+more sticky events of others in the room than are looked at together.
 
 Stage D2 covers `/event`, `/backfill` and `/get_missing_events` in a room with `joined`
 history visibility. A server that joins later gets active sticky messages whole.
@@ -52,7 +53,7 @@ Usage: scripts/stickytest.py [--keep]
 """
 import json, time, urllib.parse, uuid
 
-from fedlab import SQL_FALSE, SQL_TRUE, check, query, run_lab, signed_event
+from fedlab import SQL_FALSE, SQL_TRUE, check, query, run_lab, signed_event, wait_for
 
 q = urllib.parse.quote
 UNSTABLE_DELAYED = "/_matrix/client/unstable/org.matrix.msc4140"
@@ -177,6 +178,7 @@ def run(hs, peers):
     federation_part(hs, a, peers["mock"])
     fetch_part(hs, a, peers["mock"])
     soft_fail_part(hs, a, peers["mock"])
+    crowd_part(hs, a, peers["mock"], peers["late"])
 
 
 def sync_part(hs, a):
@@ -405,6 +407,36 @@ def federation_part(hs, a, mock):
           f"a second user of that server joining does not bring them again ({again})")
 
 
+def crowd_part(hs, a, mock, late):
+    """Eleven users of a mock server have 50 sticky events each in the room, all before ours."""
+    st, r = hs.req("POST", "/_matrix/client/v3/createRoom", {"preset": "public_chat", "room_version": "11"}, a)
+    room_id = r["room_id"]
+    room = f"/_matrix/client/v3/rooms/{q(room_id)}"
+    crowd = [mock.join(hs.fed, room_id, f"crowd{n}") for n in range(11)]
+    st, state = hs.req("GET", f"{room}/state", None, a)
+    ids = {(e["type"], e["state_key"]): e["event_id"] for e in state}
+    last, depth = ids[("m.room.member", crowd[-1])], 30
+    for user in crowd:
+        auth = [ids[("m.room.create", "")], ids[("m.room.power_levels", "")], ids[("m.room.member", user)]]
+        pdus = []
+        for n in range(50):
+            depth += 1
+            last, ev = signed_event(mock.name, mock.key, "ed25519:k1", {
+                "type": "m.room.message", "room_id": room_id, "sender": user, "content": {"msgtype": "m.text", "body": "one of many"},
+                "sticky": {"duration_ms": 600000}, "auth_events": auth, "prev_events": [last], "depth": depth,
+                "origin_server_ts": int(time.time() * 1000)})
+            pdus.append(ev)
+        st, r = mock.fed(hs.fed, "PUT", f"/_matrix/federation/v1/send/{uuid.uuid4().hex}",
+                         {"origin": mock.name, "origin_server_ts": int(time.time() * 1000), "pdus": pdus, "edus": []})
+        assert st == 200 and not any(r["pdus"].values()), (st, r)
+    st, r = hs.req("PUT", f"{room}/send/m.room.message/ours?sticky_duration_ms=600000", {"msgtype": "m.text", "body": "ours"}, a)
+    assert st == 200, (st, r)
+    late.join(hs.fed, room_id, "late")
+    came = lambda: [p.get("content", {}).get("body") for req in late.requests() for p in req["body"].get("pdus", [])]
+    wait_for(lambda: "ours" in came(), 10)
+    check(came() == ["ours"], f"a server that joins gets our sticky event behind 550 of others, and only ours ({came()[:5]})")
+
+
 def fetch_part(hs, a, mock):
     st, r = hs.req("POST", "/_matrix/client/v3/createRoom", {
         "preset": "public_chat", "room_version": "11",
@@ -530,4 +562,4 @@ def a_user(hs, token):
 
 
 if __name__ == "__main__":
-    run_lab(["mock"], run)
+    run_lab(["mock", "late"], run)

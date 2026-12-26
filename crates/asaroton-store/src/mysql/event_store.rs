@@ -25,6 +25,16 @@ impl EventStore for MySqlStore {
         Self::sticky_events(self, room_id, now, after, upto, limit).await
     }
 
+    async fn sticky_events_of_server(
+        &self,
+        room_id: &RoomId,
+        now: Ts,
+        server: &ServerName,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>> {
+        Self::sticky_events_of_server(self, room_id, now, server, limit).await
+    }
+
     async fn prune_expired_sticky(&self, now: Ts) -> Result<u64> {
         Self::prune_expired_sticky(self, now).await
     }

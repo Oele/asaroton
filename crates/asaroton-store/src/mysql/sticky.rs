@@ -1,6 +1,6 @@
 //! Active and soft-failed sticky projections share the event's identity and first receipt time.
 use asaroton_core::{Pdu, canonical, sticky::Sticky};
-use ruma::RoomId;
+use ruma::{RoomId, ServerName};
 use sqlx::{MySql, Transaction};
 
 use super::{MySqlStore, events::EVENT_COLUMNS, streams};
@@ -90,6 +90,23 @@ impl MySqlStore {
              AND s.expires_at>? AND e.stream_ordering>? AND e.stream_ordering<=?
              AND NOT e.outlier AND NOT e.rejected AND NOT e.soft_failed ORDER BY e.stream_ordering LIMIT ?"
         ))).bind(room).bind(room).bind(now).bind(after).bind(upto).bind(i64::try_from(limit).unwrap_or(i64::MAX))
+            .fetch_all(&self.pool).await?.into_iter().map(StoredEvent::try_from).collect()
+    }
+
+    pub async fn sticky_events_of_server(
+        &self,
+        room: &RoomId,
+        now: Ts,
+        server: &ServerName,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>> {
+        let room = room.as_str().as_bytes();
+        sqlx::query_as::<_,EventRow>(sqlx::AssertSqlSafe(format!(
+            "SELECT {EVENT_COLUMNS} FROM sticky_events s JOIN events e ON e.id=s.event_pk AND e.room_pk=s.room_pk
+             JOIN rooms r ON r.id=s.room_pk WHERE r.room_hash=UNHEX(SHA2(?,256)) AND r.room_id=?
+             AND s.expires_at>? AND SUBSTRING(e.sender,LOCATE(0x3a,e.sender)+1)=?
+             AND NOT e.outlier AND NOT e.rejected AND NOT e.soft_failed ORDER BY e.stream_ordering LIMIT ?"
+        ))).bind(room).bind(room).bind(now).bind(server.as_str().as_bytes()).bind(i64::try_from(limit).unwrap_or(i64::MAX))
             .fetch_all(&self.pool).await?.into_iter().map(StoredEvent::try_from).collect()
     }
 

@@ -1,7 +1,7 @@
 //! Sticky events stay available to incremental sync until their original expiry.
 
 use asaroton_core::{Pdu, sticky::Sticky};
-use ruma::RoomId;
+use ruma::{RoomId, ServerName};
 use sqlx::{AssertSqlSafe, SqliteConnection};
 
 use super::{SqliteStore, streams};
@@ -84,6 +84,33 @@ impl SqliteStore {
             .bind(now)
             .bind(after)
             .bind(upto)
+            .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+            .fetch_all(&self.readers)
+            .await?
+            .into_iter()
+            .map(StoredEvent::try_from)
+            .collect()
+    }
+
+    /// The active sticky events that the server's users sent to the room.
+    pub async fn sticky_events_of_server(
+        &self,
+        room_id: &RoomId,
+        now: Ts,
+        server: &ServerName,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>> {
+        let query = format!(
+            "SELECT {EVENT_COLUMNS} FROM sticky_events s JOIN events e ON e.event_id = s.event_id
+             JOIN rooms r ON r.room_id = e.room_id WHERE s.room_id = ? AND s.expires_at > ?
+               AND substr(e.sender, instr(e.sender, ':') + 1) = ?
+               AND NOT e.outlier AND NOT e.rejected AND NOT e.soft_failed
+             ORDER BY s.stream_ordering LIMIT ?"
+        );
+        sqlx::query_as::<_, EventRow>(AssertSqlSafe(query))
+            .bind(room_id.as_str())
+            .bind(now)
+            .bind(server.as_str())
             .bind(i64::try_from(limit).unwrap_or(i64::MAX))
             .fetch_all(&self.readers)
             .await?
