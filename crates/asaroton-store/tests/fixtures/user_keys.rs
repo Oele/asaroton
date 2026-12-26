@@ -107,4 +107,121 @@ async fn check_user_keys(db: &dyn asaroton_store::Store) {
     ] {
         assert_eq!(db.device_list_changes_since(who, since, to).await.unwrap(), heard, "{who}");
     }
+
+    check_device_keys(db).await;
+    check_queue_of_dead_server(db).await;
+}
+
+// What stays of the keys of a device: when a key is given out, when the device goes, and when it
+// went without them.
+async fn check_device_keys(db: &dyn asaroton_store::Store) {
+    use asaroton_store::{NewUser, OneTimeKeyRow};
+    use ruma::{device_id, user_id};
+    use serde_json::json;
+
+    let (ann, far) = (user_id!("@ann:here.test"), user_id!("@far:there.test"));
+    let (phone, gone) = (device_id!("PHONE"), device_id!("GONE"));
+    db.create_user(NewUser {
+        user_id: ann.to_owned(),
+        password_hash: None,
+        display_name: None,
+        is_admin: false,
+        is_guest: false,
+        appservice_id: None,
+    })
+    .await
+    .unwrap();
+    db.create_device(ann, phone, None).await.unwrap();
+    let key = |id: &str| OneTimeKeyRow {
+        algorithm: "signed_curve25519".into(),
+        key_id: id.into(),
+        key: json!({ "key": id }),
+    };
+    let left = async || {
+        let counts = db.count_one_time_keys(ann, phone).await.unwrap();
+        counts.iter().map(|(_, n)| *n).sum::<i64>()
+    };
+    let claim = async || {
+        let key = db.claim_one_time_key(ann, phone, "signed_curve25519").await.unwrap();
+        key.map(|key| key.key_id)
+    };
+
+    // The same upload once more does not bring back what was given out.
+    let batch = [key("A"), key("B")];
+    db.add_one_time_keys(ann, phone, &batch).await.unwrap();
+    let first = claim().await.unwrap();
+    db.add_one_time_keys(ann, phone, &batch).await.unwrap();
+    assert_eq!(left().await, 1);
+    let second = claim().await.unwrap();
+    assert_ne!(first, second);
+    assert_eq!((left().await, claim().await), (0, None));
+    // Nor does the same fallback key count as unused again; another one does.
+    let unused = async || db.unused_fallback_algorithms(ann, phone).await.unwrap().len();
+    db.set_fallback_keys(ann, phone, &[key("F")]).await.unwrap();
+    assert_eq!(unused().await, 1);
+    assert_eq!(claim().await.as_deref(), Some("F"));
+    db.set_fallback_keys(ann, phone, &[key("F")]).await.unwrap();
+    assert_eq!(unused().await, 0);
+    db.set_fallback_keys(ann, phone, &[key("G")]).await.unwrap();
+    assert_eq!(unused().await, 1);
+
+    // A device that went without its keys is found. One of another server has no device here.
+    for (user, device) in [(ann, phone), (ann, gone), (far, gone)] {
+        db.set_device_keys(user, device, &json!({ "keys": {} })).await.unwrap();
+        db.add_key_signature(user, device.as_str(), user, "ed25519:X", "sig").await.unwrap();
+    }
+    db.add_key_signature(ann, "master", far, "ed25519:X", "sig").await.unwrap();
+    assert_eq!(db.keys_without_device().await.unwrap(), [(ann.to_owned(), gone.to_owned())]);
+    db.delete_device_keys(ann, gone).await.unwrap();
+    assert_eq!(db.keys_without_device().await.unwrap().len(), 0);
+    let signatures = async |user, key| db.key_signatures(user, key).await.unwrap().len();
+    assert_eq!(signatures(ann, "GONE").await, 0);
+    assert_eq!((signatures(ann, "PHONE").await, signatures(far, "GONE").await), (1, 1));
+    db.delete_key_signatures(ann, "master").await.unwrap();
+    assert_eq!((signatures(ann, "master").await, signatures(ann, "PHONE").await), (0, 1));
+
+    // Removed keys are forgotten altogether: the next device of that name may use the same IDs.
+    db.delete_device_keys(ann, phone).await.unwrap();
+    db.add_one_time_keys(ann, phone, &batch).await.unwrap();
+    assert_eq!(left().await, 2);
+    // Nothing is left of the keys of an account that is closed.
+    db.set_device_keys(ann, phone, &json!({ "keys": {} })).await.unwrap();
+    db.deactivate_account(ann).await.unwrap();
+    assert_eq!(left().await, 0);
+    assert_eq!(db.get_device_keys(ann, phone).await.unwrap(), None);
+}
+
+// Of what waits for a server that has been away for long, the newest change of each user's devices
+// and of their cross-signing keys stays.
+async fn check_queue_of_dead_server(db: &dyn asaroton_store::Store) {
+    use asaroton_store::{DestinationState, OutboxKind};
+    use ruma::server_name;
+    use serde_json::json;
+
+    let away = server_name!("away.test");
+    let edu = |kind: &str, user: &str, n: u32| json!({ "edu_type": kind, "content": { "user_id": user, "n": n } });
+    let (devices, keys) = ("m.device_list_update", "m.signing_key_update");
+    for edu in [
+        edu(devices, "@ann:here.test", 1),
+        edu(keys, "@ann:here.test", 2),
+        edu(devices, "@ben:here.test", 3),
+        edu("m.typing", "@ann:here.test", 4),
+        edu(devices, "@ann:here.test", 5),
+        edu(keys, "@ann:here.test", 6),
+    ] {
+        db.enqueue_edu(&[away.to_owned()], &edu).await.unwrap();
+    }
+    let state = DestinationState { failure_ts: Some(1), ..DestinationState::default() };
+    db.set_destination_state(away, &state).await.unwrap();
+    db.prune_dead_outbox(2).await.unwrap();
+    db.prune_dead_outbox(2).await.unwrap();
+    let queued = db.outbox_for(away, 50, 50, &[]).await.unwrap();
+    let left: Vec<_> = queued
+        .into_iter()
+        .map(|item| match item.kind {
+            OutboxKind::Edu(edu) => edu["content"]["n"].as_u64(),
+            OutboxKind::Pdu(_) => None,
+        })
+        .collect();
+    assert_eq!(left, [Some(3), Some(5), Some(6)]);
 }

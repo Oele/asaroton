@@ -779,14 +779,7 @@ impl Services {
 
     /// Invalidate every session of the user.
     pub async fn logout_all(&self, user_id: &UserId) -> Result<()> {
-        for d in self.store.list_devices(user_id).await? {
-            self.store.delete_device(user_id, &d.device_id).await?;
-        }
-        self.store
-            .delete_access_tokens_for_user(user_id, None)
-            .await?;
-        self.auth.forget_user(user_id);
-        Ok(())
+        self.delete_all_devices(user_id, None).await
     }
 
     /// Change a password, optionally logging out every other device.
@@ -804,17 +797,85 @@ impl Services {
             self.store
                 .delete_pushers_except_token(user_id, keep_token)
                 .await?;
-            for d in self.store.list_devices(user_id).await? {
-                if Some(d.device_id.as_ref()) != keep_device {
-                    self.store.delete_device(user_id, &d.device_id).await?;
-                }
-            }
-            self.store
-                .delete_access_tokens_for_user(user_id, keep_device)
-                .await?;
-            self.auth.forget_user(user_id);
+            self.delete_all_devices(user_id, keep_device).await?;
         }
         Ok(())
+    }
+
+    /// Ends every session of the user but that of `keep`, and removes the devices with their keys.
+    async fn delete_all_devices(&self, user_id: &UserId, keep: Option<&DeviceId>) -> Result<()> {
+        let mut gone = Vec::new();
+        for d in self.store.list_devices(user_id).await? {
+            if Some(d.device_id.as_ref()) != keep {
+                self.store.delete_device(user_id, &d.device_id).await?;
+                gone.push(d.device_id);
+            }
+        }
+        self.store
+            .delete_access_tokens_for_user(user_id, keep)
+            .await?;
+        self.auth.forget_user(user_id);
+        // The sessions have ended: what goes wrong from here on is no reason to say otherwise.
+        if let Err(e) = self.remove_keys_of_deleted(user_id, &gone).await {
+            tracing::warn!(%user_id, error = %e, "the keys of deleted devices are still there; they are removed at the next start");
+        }
+        Ok(())
+    }
+
+    /// The second half of deleting devices: their keys go, and who has them in a list hears of it.
+    async fn remove_keys_of_deleted(
+        &self,
+        user_id: &UserId,
+        devices: &[OwnedDeviceId],
+    ) -> Result<()> {
+        for device_id in devices {
+            self.store.delete_device_keys(user_id, device_id).await?;
+        }
+        self.devices_were_deleted(user_id, devices).await;
+        Ok(())
+    }
+
+    /// Announces devices that are gone. What goes wrong here is logged: whatever deleted them has
+    /// been done by then.
+    async fn devices_were_deleted(&self, user_id: &UserId, devices: &[OwnedDeviceId]) {
+        let Some((last, others)) = devices.split_last() else {
+            return;
+        };
+        let announced = async {
+            // One message to every other server, whatever the number of devices: they see that
+            // they missed the changes before the last one, and fetch the list.
+            for device_id in others {
+                self.delete_device_notification_settings(user_id, device_id)
+                    .await?;
+                self.store
+                    .add_device_list_change(user_id, Some(device_id))
+                    .await?;
+            }
+            self.device_was_deleted(user_id, last).await
+        };
+        if let Err(e) = announced.await {
+            tracing::warn!(%user_id, devices = devices.len(), error = %e, "could not announce that devices were deleted");
+        }
+    }
+
+    /// Until 27 December 2026, signing out everywhere and changing the password left the keys of
+    /// the devices behind, and nobody was told. Runs at every start: it also finds what a request
+    /// left that was going on while its device was deleted.
+    pub async fn remove_keys_without_device(&self) -> Result<usize> {
+        let mut found: std::collections::BTreeMap<OwnedUserId, Vec<OwnedDeviceId>> =
+            std::collections::BTreeMap::new();
+        for (user, device) in self.store.keys_without_device().await? {
+            if self.is_local(&user) {
+                found.entry(user).or_default().push(device);
+            }
+        }
+        let count = found.values().map(Vec::len).sum();
+        for (user, devices) in found {
+            self.remove_keys_of_deleted(&user, &devices).await?;
+            // Every user's change goes to all servers in their rooms.
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+        Ok(count)
     }
 
     /// Finish an email recovery after the browser has claimed its single-use proof.
@@ -841,11 +902,8 @@ impl Services {
         }
         // The password and device revocations have already committed. A failed
         // notification must not invite the user to retry with their spent code.
-        for device_id in reset.deleted_devices {
-            if let Err(e) = self.device_was_deleted(user_id, &device_id).await {
-                tracing::warn!(%user_id, %device_id, error = %e, "could not announce device deletion after password recovery");
-            }
-        }
+        self.devices_were_deleted(user_id, &reset.deleted_devices)
+            .await;
         Ok(true)
     }
 

@@ -10,8 +10,9 @@ use super::{
 };
 use crate::SyncStream as Stream;
 use crate::{
-    DehydratedDeviceChange, DehydratedDeviceUpload, E2eeStore, Error, OneTimeKeyRow, Pusher,
-    Result, ToDeviceMessage, Ts, UserKeys, UserKeysChange, now_ts, parse_ids,
+    CLAIMED_KEYS_KNOWN_MS, DehydratedDeviceChange, DehydratedDeviceUpload, E2eeStore, Error,
+    OneTimeKeyRow, Pusher, Result, ToDeviceMessage, Ts, UserKeys, UserKeysChange, now_ts,
+    parse_ids,
 };
 
 async fn remove_device_keys(
@@ -28,6 +29,11 @@ async fn remove_device_keys(
         .execute(&mut *conn)
         .await?;
     }
+    sqlx::query("DELETE FROM key_signatures WHERE target_user_id = $1 AND target_key_id = $2")
+        .bind(user_id.as_str())
+        .bind(device_id.as_str())
+        .execute(conn)
+        .await?;
     Ok(())
 }
 
@@ -37,6 +43,14 @@ async fn insert_one_time_keys(
     device_id: &DeviceId,
     keys: &[OneTimeKeyRow],
 ) -> Result<()> {
+    sqlx::query(
+        "DELETE FROM one_time_keys WHERE user_id = $1 AND device_id = $2 AND claimed_ts < $3",
+    )
+    .bind(user_id.as_str())
+    .bind(device_id.as_str())
+    .bind(now_ts() - CLAIMED_KEYS_KNOWN_MS)
+    .execute(&mut *conn)
+    .await?;
     for k in keys {
         sqlx::query(
             "INSERT INTO one_time_keys (user_id, device_id, algorithm, key_id, key_json, created_ts)
@@ -65,7 +79,8 @@ async fn write_fallback_keys(
             "INSERT INTO fallback_keys (user_id, device_id, algorithm, key_id, key_json, used)
              VALUES ($1, $2, $3, $4, $5, FALSE)
              ON CONFLICT (user_id, device_id, algorithm) DO UPDATE SET key_id = EXCLUDED.key_id,
-                key_json = EXCLUDED.key_json, used = FALSE",
+                key_json = EXCLUDED.key_json,
+                used = fallback_keys.used AND fallback_keys.key_json = EXCLUDED.key_json",
         )
         .bind(user_id.as_str())
         .bind(device_id.as_str())
@@ -312,6 +327,24 @@ impl E2eeStore for PostgresStore {
         Ok(())
     }
 
+    async fn keys_without_device(&self) -> Result<Vec<(OwnedUserId, OwnedDeviceId)>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT k.user_id, k.device_id FROM device_keys k JOIN users u ON u.user_id = k.user_id
+             WHERE NOT EXISTS (SELECT 1 FROM devices d
+                               WHERE d.user_id = k.user_id AND d.device_id = k.device_id)
+             ORDER BY 1, 2",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(user, device)| {
+                let user =
+                    OwnedUserId::try_from(user).map_err(|e| Error::Corrupt(e.to_string()))?;
+                Ok((user, OwnedDeviceId::from(device)))
+            })
+            .collect()
+    }
+
     async fn add_one_time_keys(
         &self,
         user_id: &UserId,
@@ -330,7 +363,7 @@ impl E2eeStore for PostgresStore {
         device_id: &DeviceId,
     ) -> Result<Vec<(String, i64)>> {
         let rows = sqlx::query(
-            "SELECT algorithm, count(*) FROM one_time_keys WHERE user_id = $1 AND device_id = $2 GROUP BY algorithm",
+            "SELECT algorithm, count(*) FROM one_time_keys WHERE user_id = $1 AND device_id = $2 AND claimed_ts IS NULL GROUP BY algorithm",
         )
         .bind(user_id.as_str())
         .bind(device_id.as_str())
@@ -350,15 +383,16 @@ impl E2eeStore for PostgresStore {
     ) -> Result<Option<OneTimeKeyRow>> {
         let mut tx = self.begin().await?;
         let row = sqlx::query(
-            "DELETE FROM one_time_keys WHERE (user_id, device_id, algorithm, key_id) = (
+            "UPDATE one_time_keys SET claimed_ts = $4 WHERE (user_id, device_id, algorithm, key_id) = (
                 SELECT user_id, device_id, algorithm, key_id FROM one_time_keys
-                WHERE user_id = $1 AND device_id = $2 AND algorithm = $3
+                WHERE user_id = $1 AND device_id = $2 AND algorithm = $3 AND claimed_ts IS NULL
                 ORDER BY created_ts, key_id LIMIT 1 FOR UPDATE SKIP LOCKED)
              RETURNING key_id, key_json",
         )
         .bind(user_id.as_str())
         .bind(device_id.as_str())
         .bind(algorithm)
+        .bind(now_ts())
         .fetch_optional(&mut *tx)
         .await?;
         let out = if let Some(r) = row {
@@ -526,6 +560,15 @@ impl E2eeStore for PostgresStore {
         .bind(signature)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    async fn delete_key_signatures(&self, target_user: &UserId, target_key: &str) -> Result<()> {
+        sqlx::query("DELETE FROM key_signatures WHERE target_user_id = $1 AND target_key_id = $2")
+            .bind(target_user.as_str())
+            .bind(target_key)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 

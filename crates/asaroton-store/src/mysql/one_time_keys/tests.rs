@@ -176,7 +176,7 @@ async fn check_rollback(
         .add_one_time_keys(user, device, std::slice::from_ref(&one))
         .await
         .unwrap();
-    sqlx::raw_sql("CREATE TRIGGER reject_test_claim BEFORE DELETE ON one_time_keys FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'claim interrupted'")
+    sqlx::raw_sql("CREATE TRIGGER reject_test_claim BEFORE UPDATE ON one_time_keys FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'claim interrupted'")
         .execute(&mut *sql).await.unwrap();
     assert!(
         store

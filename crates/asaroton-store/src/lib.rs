@@ -1222,8 +1222,12 @@ pub trait E2eeStore: Send + Sync {
         &self,
         user_id: &UserId,
     ) -> Result<Vec<(OwnedDeviceId, serde_json::Value)>>;
+    /// The device's own keys, its one-time and fallback keys, and the signatures on it.
     async fn delete_device_keys(&self, user_id: &UserId, device_id: &DeviceId) -> Result<()>;
+    /// Devices of accounts here that have keys and are not there any more.
+    async fn keys_without_device(&self) -> Result<Vec<(OwnedUserId, OwnedDeviceId)>>;
 
+    /// A key ID that is known, also one that was claimed in the last day, stays as it is.
     async fn add_one_time_keys(
         &self,
         user_id: &UserId,
@@ -1287,6 +1291,8 @@ pub trait E2eeStore: Send + Sync {
         signing_key: &str,
         signature: &str,
     ) -> Result<()>;
+    /// All signatures that were made on this key.
+    async fn delete_key_signatures(&self, target_user: &UserId, target_key: &str) -> Result<()>;
     async fn key_signatures(
         &self,
         target_user: &UserId,
@@ -1460,8 +1466,9 @@ pub trait FederationStore: FederationDiagnostics + Send + Sync {
     /// Destinations that have anything queued.
     async fn outbox_destinations(&self) -> Result<Vec<OwnedServerName>>;
     /// Thin out the queues of destinations that have been failing since before `failing_since`:
-    /// their EDUs go, and of their PDUs only the newest per room stays, which is enough for a
-    /// server that returns to fetch what it missed. Returns the number of rows deleted.
+    /// of their PDUs only the newest per room stays, and of their EDUs only the newest change of
+    /// each user's devices and of their cross-signing keys. That is enough for a server that
+    /// returns to fetch what it missed. Returns the number of rows deleted.
     async fn prune_dead_outbox(&self, failing_since: Ts) -> Result<u64>;
     async fn destination_state(&self, destination: &ServerName) -> Result<DestinationState>;
     async fn set_destination_state(

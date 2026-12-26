@@ -717,6 +717,10 @@ mod tests {
                 59,
                 "716bb6e9951343ca370f15f5f843b7e34908631b8df0895a364980fc1047c9245ed4c11e9e18e918fef16a576ff6c0c4",
             ),
+            (
+                60,
+                "c03bd4224fa26edba5bb9e6df245851cb1d3fc7856d88c4f67846b9b60e27f1048748ef71b4ee48b3ea15b958a5a4879",
+            ),
         ];
         let actual: Vec<(i64, String)> = MIGRATOR
             .iter()

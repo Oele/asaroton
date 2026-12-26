@@ -39,6 +39,10 @@ impl E2eeStore for MySqlStore {
         Self::delete_device_keys(self, user_id, device_id).await
     }
 
+    async fn keys_without_device(&self) -> Result<Vec<(OwnedUserId, OwnedDeviceId)>> {
+        Self::keys_without_device(self).await
+    }
+
     async fn add_one_time_keys(
         &self,
         user_id: &UserId,
@@ -128,6 +132,10 @@ impl E2eeStore for MySqlStore {
             signature,
         )
         .await
+    }
+
+    async fn delete_key_signatures(&self, target_user: &UserId, target_key: &str) -> Result<()> {
+        Self::delete_key_signatures(self, target_user, target_key).await
     }
 
     async fn key_signatures(

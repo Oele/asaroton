@@ -116,6 +116,9 @@ impl SqliteStore {
             "DELETE FROM refresh_tokens WHERE user_id = ?",
             "DELETE FROM devices WHERE user_id = ?",
             "DELETE FROM to_device_messages WHERE user_id = ?",
+            "DELETE FROM device_keys WHERE user_id = ?",
+            "DELETE FROM one_time_keys WHERE user_id = ?",
+            "DELETE FROM fallback_keys WHERE user_id = ?",
         ] {
             sqlx::query(statement)
                 .bind(user.as_str())

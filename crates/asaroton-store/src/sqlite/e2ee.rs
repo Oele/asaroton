@@ -82,6 +82,24 @@ impl E2eeStore for SqliteStore {
         Ok(())
     }
 
+    async fn keys_without_device(&self) -> Result<Vec<(OwnedUserId, OwnedDeviceId)>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT k.user_id, k.device_id FROM device_keys k JOIN users u ON u.user_id = k.user_id
+             WHERE NOT EXISTS (SELECT 1 FROM devices d
+                               WHERE d.user_id = k.user_id AND d.device_id = k.device_id)
+             ORDER BY 1, 2",
+        )
+        .fetch_all(&self.readers)
+        .await?;
+        rows.into_iter()
+            .map(|(user, device)| {
+                let user =
+                    OwnedUserId::try_from(user).map_err(|e| Error::Corrupt(e.to_string()))?;
+                Ok((user, OwnedDeviceId::from(device)))
+            })
+            .collect()
+    }
+
     async fn add_one_time_keys(
         &self,
         user_id: &UserId,
@@ -237,6 +255,15 @@ impl E2eeStore for SqliteStore {
         .bind(signature)
         .execute(&self.writer)
         .await?;
+        Ok(())
+    }
+
+    async fn delete_key_signatures(&self, target_user: &UserId, target_key: &str) -> Result<()> {
+        sqlx::query("DELETE FROM key_signatures WHERE target_user_id = ? AND target_key_id = ?")
+            .bind(target_user.as_str())
+            .bind(target_key)
+            .execute(&self.writer)
+            .await?;
         Ok(())
     }
 
@@ -664,6 +691,11 @@ async fn delete_device_keys(
         .execute(&mut *conn)
         .await?;
     }
+    sqlx::query("DELETE FROM key_signatures WHERE target_user_id = ?1 AND target_key_id = ?2")
+        .bind(user_id.as_str())
+        .bind(device_id.as_str())
+        .execute(conn)
+        .await?;
     Ok(())
 }
 
