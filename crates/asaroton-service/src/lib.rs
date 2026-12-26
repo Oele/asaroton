@@ -25,6 +25,7 @@ mod error;
 pub mod federation_hooks;
 pub mod invite_filter;
 pub mod media;
+mod nonces;
 pub mod notices;
 pub mod notifications;
 mod notified;
@@ -128,6 +129,7 @@ pub struct Services {
     /// counted (`account::check_password`).
     pub password_failures:
         dashmap::DashMap<(ruma::OwnedUserId, account::Asked), (f64, std::time::Instant)>,
+    password_sweep: asaroton_auth::Sweep,
     /// How many report alerts each reporter has had this hour ([`report_alerts`]).
     pub report_alerts: report_alerts::AlertLimiter,
     /// How many fetches of other servers' media may run at once (each up to the upload limit
@@ -158,8 +160,8 @@ pub struct Services {
     /// Counts changes to the set of pushers, so the push worker knows when its picture of
     /// who has one is out of date.
     pub pushers_generation: std::sync::atomic::AtomicU64,
-    /// Nonces handed out by the shared-secret registration endpoint.
-    admin_nonces: dashmap::DashMap<String, std::time::Instant>,
+    /// Nonces for the shared-secret registration endpoint.
+    admin_nonces: nonces::Nonces,
     federation_hooks: federation_hooks::HooksSlot,
     /// Process start, for uptime and `age` calculations.
     pub started_at: std::time::Instant,
@@ -237,6 +239,7 @@ impl Services {
             oauth_metadata: std::sync::OnceLock::new(),
             cross_signing_reset_allowed: cross_signing_reset::ResetApprovals::default(),
             password_failures: dashmap::DashMap::new(),
+            password_sweep: asaroton_auth::Sweep::default(),
             report_alerts: report_alerts::AlertLimiter::default(),
             remote_media_permits: tokio::sync::Semaphore::new(media::REMOTE_FETCHES_AT_ONCE),
             copies_limits: Arc::new(media::CopiesLimits::new(&config)),
@@ -265,7 +268,7 @@ impl Services {
             room_ctx_cache: std::sync::Mutex::new(lru::LruCache::new(
                 std::num::NonZeroUsize::new(256).unwrap_or(std::num::NonZeroUsize::MIN),
             )),
-            admin_nonces: dashmap::DashMap::new(),
+            admin_nonces: nonces::Nonces::default(),
             federation_hooks: federation_hooks::HooksSlot::default(),
             signing_key: Arc::new(signing_key),
             config,
@@ -291,19 +294,18 @@ impl Services {
 
     /// Issue a nonce for shared-secret registration (valid for one minute).
     pub fn new_admin_nonce(&self) -> String {
-        let now = std::time::Instant::now();
-        self.admin_nonces
-            .retain(|_, t| now.duration_since(*t) < std::time::Duration::from_secs(60));
-        let nonce = asaroton_auth::token::generate_session_id();
-        self.admin_nonces.insert(nonce.clone(), now);
-        nonce
+        self.admin_nonces.make()
     }
 
-    /// Consume a nonce; false if unknown or expired.
+    /// Whether a nonce was issued here in the last minute and has not been used.
+    pub fn admin_nonce_is_good(&self, nonce: &str) -> bool {
+        self.admin_nonces.is_good(nonce)
+    }
+
+    /// Consume a nonce; false if it is not good any more. Only for a request that has shown to
+    /// know the shared secret: what is used is remembered.
     pub fn take_admin_nonce(&self, nonce: &str) -> bool {
-        self.admin_nonces
-            .remove(nonce)
-            .is_some_and(|(_, t)| t.elapsed() < std::time::Duration::from_secs(60))
+        self.admin_nonces.take(nonce)
     }
 
     /// Whether a user ID belongs to this server.

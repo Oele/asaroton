@@ -476,7 +476,7 @@ impl Services {
         asked: Asked,
     ) -> std::result::Result<(), std::time::Duration> {
         let now = std::time::Instant::now();
-        if self.password_failures.len() > 100_000 {
+        if self.password_sweep.is_due() {
             self.password_failures.retain(|_, (_, at)| {
                 now.duration_since(*at) < PASSWORD_FAILURE_EVERY.mul_f64(PASSWORD_FAILURES_ALLOWED)
             });

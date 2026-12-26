@@ -8,6 +8,7 @@
 
 pub mod mas;
 pub mod password;
+mod sweep;
 pub mod token;
 pub mod uia;
 
@@ -25,6 +26,7 @@ use asaroton_store::{
 use ruma::{OwnedDeviceId, OwnedUserId};
 
 pub use password::{hash_password, is_bcrypt, verify_password};
+pub use sweep::Sweep;
 pub use token::{
     generate_device_id, generate_refresh_token, generate_session_id, generate_token, refresh_line,
 };
@@ -191,6 +193,8 @@ pub struct Authenticator {
     generation: Arc<AtomicU64>,
     /// When each device's last-seen write was last scheduled.
     touched: Arc<DeviceTouches>,
+    cache_sweep: Arc<Sweep>,
+    touched_sweep: Arc<Sweep>,
 }
 
 impl std::fmt::Debug for Authenticator {
@@ -209,6 +213,8 @@ impl Authenticator {
             cache: Arc::new(dashmap::DashMap::new()),
             generation: Arc::new(AtomicU64::new(0)),
             touched: Arc::new(dashmap::DashMap::new()),
+            cache_sweep: Arc::default(),
+            touched_sweep: Arc::default(),
         }
     }
 
@@ -233,7 +239,7 @@ impl Authenticator {
         if !reserve_touch(&self.touched, key, now) {
             return;
         }
-        if self.touched.len() > 100_000 {
+        if self.touched_sweep.is_due() {
             self.touched
                 .retain(|_, t| now.duration_since(*t) < TOUCH_INTERVAL);
         }
@@ -331,7 +337,7 @@ impl Authenticator {
         if let Some(left) = remaining {
             valid_until = valid_until.min(now + left.min(CACHE_TTL));
         }
-        if self.cache.len() > 100_000 {
+        if self.cache_sweep.is_due() {
             self.cache.retain(|_, (_, until)| *until > now);
         }
         self.cache.insert(

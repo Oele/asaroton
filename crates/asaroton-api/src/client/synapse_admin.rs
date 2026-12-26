@@ -59,12 +59,15 @@ async fn register_inner(
     let Some(Json(body)) = body else {
         return Err(Error::bad_json("Invalid request body."));
     };
-    if !services.take_admin_nonce(&body.nonce) {
-        return Err(Error::matrix(
+    let used_up = || {
+        Error::matrix(
             ruma::api::error::ErrorKind::Unknown,
             StatusCode::BAD_REQUEST,
             "Request a fresh registration challenge before retrying.",
-        ));
+        )
+    };
+    if !services.admin_nonce_is_good(&body.nonce) {
+        return Err(used_up());
     }
 
     let mut mac = Hmac::<Sha1>::new_from_slice(secret.as_bytes())
@@ -87,6 +90,9 @@ async fn register_inner(
             StatusCode::FORBIDDEN,
             "The request signature could not be verified.",
         ));
+    }
+    if !services.take_admin_nonce(&body.nonce) {
+        return Err(used_up());
     }
 
     let kind = body
@@ -225,9 +231,6 @@ pub(crate) fn operator_mac_is_valid(
     let Some(secret) = services.config.registration_shared_secret.as_deref() else {
         return false;
     };
-    if !services.take_admin_nonce(nonce) {
-        return false;
-    }
     let Ok(mut expected) = Hmac::<Sha1>::new_from_slice(secret.as_bytes()) else {
         return false;
     };
@@ -238,4 +241,5 @@ pub(crate) fn operator_mac_is_valid(
     }
     let expected = hex::encode(expected.finalize().into_bytes());
     constant_time_eq(expected.as_bytes(), mac.to_lowercase().as_bytes())
+        && services.take_admin_nonce(nonce)
 }
