@@ -2,7 +2,7 @@ use ruma::{DeviceId, UserId};
 use sqlx::{MySql, Transaction, types::Json};
 
 use super::MySqlStore;
-use crate::{Error, OneTimeKeyRow, Result, now_ts};
+use crate::{CLAIMED_KEYS_KNOWN_MS, Error, OneTimeKeyRow, Result, now_ts};
 
 fn text(bytes: Vec<u8>) -> Result<String> {
     String::from_utf8(bytes).map_err(|error| Error::Corrupt(error.to_string()))
@@ -142,11 +142,18 @@ impl MySqlStore {
             let scope = lock_scope(tx, user, device, &group[0].0.algorithm, true)
                 .await?
                 .ok_or_else(|| Error::Corrupt("missing one-time key scope after upload".into()))?;
+            sqlx::query("DELETE FROM one_time_keys WHERE scope_id = ? AND claimed_ts < ?")
+                .bind(scope)
+                .bind(now_ts() - CLAIMED_KEYS_KNOWN_MS)
+                .execute(&mut **tx)
+                .await?;
             for &(key, is_fallback) in group {
                 if is_fallback {
                     sqlx::query(
                         "INSERT INTO fallback_keys (scope_id, key_id, key_json, used) VALUES (?, ?, ?, FALSE) AS incoming
-                         ON DUPLICATE KEY UPDATE key_id = incoming.key_id, key_json = incoming.key_json, used = FALSE",
+                         ON DUPLICATE KEY UPDATE used = fallback_keys.used
+                                 AND CAST(fallback_keys.key_json AS BINARY) = CAST(incoming.key_json AS BINARY),
+                             key_id = incoming.key_id, key_json = incoming.key_json",
                     )
                     .bind(scope)
                     .bind(key.key_id.as_bytes())
@@ -172,7 +179,7 @@ impl MySqlStore {
         let rows: Vec<(Vec<u8>, i64)> = sqlx::query_as(
             "SELECT s.algorithm, CAST(COUNT(*) AS SIGNED) FROM one_time_key_scopes s JOIN one_time_keys k USING (scope_id)
              WHERE s.user_hash = UNHEX(SHA2(?, 256)) AND s.device_hash = UNHEX(SHA2(?, 256))
-               AND s.user_id = ? AND s.device_id = ? GROUP BY s.scope_id",
+               AND s.user_id = ? AND s.device_id = ? AND k.claimed_ts IS NULL GROUP BY s.scope_id",
         )
         .bind(user_bytes)
         .bind(device_bytes)
@@ -223,7 +230,8 @@ impl MySqlStore {
         // an ORDER BY could stop at max_sort_length bytes on long identifiers.
         let mut row: Option<(Vec<u8>, Json<serde_json::Value>)> = sqlx::query_as(
             "SELECT k.key_id, k.key_json FROM one_time_keys k
-             JOIN (SELECT created_ts, MIN(key_id) AS key_id FROM one_time_keys WHERE scope_id = ?
+             JOIN (SELECT created_ts, MIN(key_id) AS key_id FROM one_time_keys
+                   WHERE scope_id = ? AND claimed_ts IS NULL
                    GROUP BY created_ts ORDER BY created_ts LIMIT 1) oldest
                ON k.created_ts = oldest.created_ts AND k.key_id = oldest.key_id WHERE k.scope_id = ?",
         )
@@ -233,22 +241,13 @@ impl MySqlStore {
         .await?;
         if let Some((id, _)) = &row {
             sqlx::query(
-                "DELETE FROM one_time_keys WHERE scope_id = ? AND key_hash = UNHEX(SHA2(?, 256)) AND key_id = ?",
+                "UPDATE one_time_keys SET claimed_ts = ?
+                 WHERE scope_id = ? AND key_hash = UNHEX(SHA2(?, 256)) AND key_id = ?",
             )
+            .bind(now_ts())
             .bind(scope)
             .bind(id)
             .bind(id)
-            .execute(&mut *tx)
-            .await?;
-            // Once the last key is gone, retain no device or algorithm metadata.
-            sqlx::query(
-                "DELETE FROM one_time_key_scopes WHERE scope_id = ?
-                 AND NOT EXISTS (SELECT 1 FROM one_time_keys WHERE scope_id = ?)
-                 AND NOT EXISTS (SELECT 1 FROM fallback_keys WHERE scope_id = ?)",
-            )
-            .bind(scope)
-            .bind(scope)
-            .bind(scope)
             .execute(&mut *tx)
             .await?;
         } else {

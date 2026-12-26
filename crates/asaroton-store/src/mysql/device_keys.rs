@@ -8,6 +8,10 @@ use sqlx::{AssertSqlSafe, MySql, Transaction, types::Json};
 use super::{MySqlStore, device_lists};
 use crate::{Error, Result, UserKeys, UserKeysChange, now_ts};
 
+const DELETE_SIGNATURES: &str = "DELETE FROM key_signatures
+     WHERE target_user_hash=UNHEX(SHA2(?,256)) AND target_key_hash=UNHEX(SHA2(?,256))
+       AND target_user_id=? AND target_key_id=?";
+
 #[derive(Clone, Copy)]
 pub(super) enum SignedKeys {
     Device,
@@ -166,6 +170,46 @@ impl MySqlStore {
         .bind(device)
         .execute(&mut **tx)
         .await?;
+        sqlx::query(DELETE_SIGNATURES)
+            .bind(user)
+            .bind(device)
+            .bind(user)
+            .bind(device)
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn keys_without_device(&self) -> Result<Vec<(OwnedUserId, OwnedDeviceId)>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT CONVERT(k.user_id USING utf8mb4),CONVERT(k.device_id USING utf8mb4) FROM device_keys k
+             JOIN users u ON u.user_hash=k.user_hash AND u.user_id=k.user_id
+             WHERE NOT EXISTS (SELECT 1 FROM devices d WHERE d.user_pk=u.id AND d.device_hash=k.device_hash
+                               AND d.device_id=k.device_id)",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut found = rows
+            .into_iter()
+            .map(|(user, device)| Ok((decode_user(user)?, OwnedDeviceId::from(device))))
+            .collect::<Result<Vec<_>>>()?;
+        found.sort_unstable();
+        Ok(found)
+    }
+
+    pub async fn delete_key_signatures(
+        &self,
+        target_user: &UserId,
+        target_key: &str,
+    ) -> Result<()> {
+        let (user, key) = (target_user.as_str().as_bytes(), target_key.as_bytes());
+        sqlx::query(DELETE_SIGNATURES)
+            .bind(user)
+            .bind(key)
+            .bind(user)
+            .bind(key)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 

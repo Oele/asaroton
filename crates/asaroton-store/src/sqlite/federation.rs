@@ -146,6 +146,11 @@ impl FederationStore for SqliteStore {
                  JOIN dead ON dead.destination = o.destination
                  JOIN events e ON e.event_id = o.event_id
                  WHERE o.kind = 'pdu' GROUP BY o.destination, e.room_id
+                 UNION ALL
+                 SELECT MAX(o.id) FROM federation_outbox o
+                 JOIN dead ON dead.destination = o.destination
+                 WHERE o.edu_json ->> '$.edu_type' IN ('m.device_list_update', 'm.signing_key_update')
+                 GROUP BY o.destination, o.edu_json ->> '$.edu_type', o.edu_json ->> '$.content.user_id'
              )
              DELETE FROM federation_outbox WHERE destination IN (SELECT destination FROM dead)
                AND id NOT IN (SELECT id FROM keep)",

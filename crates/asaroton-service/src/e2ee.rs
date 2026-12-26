@@ -185,6 +185,11 @@ pub(crate) fn prepare_key_upload(
     Ok((key_rows(one_time_keys)?, key_rows(fallback_keys)?))
 }
 
+/// Whether the key that signed a device is the device's own.
+fn is_own_signature(device_id: &str, key_id: &str) -> bool {
+    key_id.strip_prefix("ed25519:") == Some(device_id)
+}
+
 impl Services {
     /// `/keys/upload`.
     pub async fn upload_keys(
@@ -202,6 +207,14 @@ impl Services {
             one_time_keys,
             fallback_keys,
         )?;
+        // A client that lost its keys and signed in once more under the same device ID is another
+        // device. What the old one left would be given out as if it were of this one.
+        if let Some(dk) = &device_keys
+            && let Some(old) = self.store.get_device_keys(user_id, device_id).await?
+            && old.get("keys") != dk.get("keys")
+        {
+            self.store.delete_device_keys(user_id, device_id).await?;
+        }
         // One-time and fallback keys go in before the device keys. Storing the device keys
         // is what makes the device visible to others, and whoever sees it will try to claim
         // a one-time key at once: with none there yet they cannot set up a session, and the
@@ -413,6 +426,11 @@ impl Services {
         let mut changed = false;
         for (ty, key) in &keys {
             if let Some(key) = key {
+                let old = self.store.get_cross_signing_key(user_id, ty).await?;
+                if old.is_some_and(|old| old.get("keys") != key.get("keys")) {
+                    // Made on the key that was there.
+                    self.store.delete_key_signatures(user_id, ty).await?;
+                }
                 self.store.set_cross_signing_key(user_id, ty, key).await?;
                 changed = true;
             }
@@ -485,12 +503,14 @@ impl Services {
                         }
                     }
                 };
-                // What is there already is no news to anybody.
+                // What is there already is no news to anybody, and a device's signature on itself
+                // is part of its keys.
                 let known = self.store.key_signatures(target_user, &target).await?;
                 let is_known = |key_id: &str, sig: &str| {
-                    known
-                        .iter()
-                        .any(|(by, key, text)| by == signer && key == key_id && text == sig)
+                    is_own_signature(&target, key_id) && target_user == signer
+                        || known
+                            .iter()
+                            .any(|(by, key, text)| by == signer && key == key_id && text == sig)
                 };
                 let news: Vec<_> = sigs
                     .into_iter()
@@ -916,7 +936,7 @@ impl Services {
         mut keys: Value,
     ) -> Result<Value> {
         for (signer, key_id, sig) in self.store.key_signatures(user, device_id.as_str()).await? {
-            if signer == *user {
+            if signer == *user && !is_own_signature(device_id.as_str(), &key_id) {
                 keys["signatures"][signer.as_str()][key_id] = json!(sig);
             }
         }

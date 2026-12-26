@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use ruma::{EventId, RoomId, events::StateEventType};
 use sqlx::MySqlConnection;
 
-use crate::{CurrentStateDelta, Error, EventState, Result, StateDelta, StateGroupId};
+use crate::{
+    CurrentStateDelta, Error, EventState, Result, StateDelta, StateGroupId, StreamOrdering,
+};
 
 mod memberships;
 mod reads;
@@ -123,11 +125,21 @@ async fn remove_current(conn: &mut MySqlConnection, room: i64, ty: &str, key: &s
     Ok(())
 }
 
+/// `at`: the position of the event that brings the change. A membership counts from there when its
+/// own event came in earlier, as one of the state at a gap does: until then nobody was told of it.
+/// In a room that is new here they keep the order of their events.
 pub(super) async fn apply_state_delta(
     conn: &mut MySqlConnection,
     room: i64,
     delta: &CurrentStateDelta,
+    at: Option<StreamOrdering>,
 ) -> Result<()> {
+    let known: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM current_state_events WHERE room_pk = ?)")
+            .bind(room)
+            .fetch_one(&mut *conn)
+            .await?;
+    let at = at.filter(|_| known);
     let mut upserts: BTreeMap<_, _> = delta.upsert.iter().map(|(key, id)| (key, id)).collect();
     for key in &delta.remove {
         upserts.remove(key);
@@ -140,7 +152,7 @@ pub(super) async fn apply_state_delta(
         let event_type = ty.to_string();
         let event = state_event(conn, room, &event_type, key, id).await?;
         let membership = if *ty == StateEventType::RoomMember {
-            memberships::project(conn, room, key, event).await?
+            memberships::project(conn, room, key, event, at).await?
         } else {
             None
         };
@@ -162,7 +174,7 @@ pub(super) async fn apply_state_delta(
     for leave in &delta.left {
         if let Some(user) = leave.state_key() {
             let event = state_event(conn, room, "m.room.member", user, leave.event_id()).await?;
-            memberships::project(conn, room, user, event).await?;
+            memberships::project(conn, room, user, event, None).await?;
         }
     }
     Ok(())

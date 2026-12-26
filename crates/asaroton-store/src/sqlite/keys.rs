@@ -2,7 +2,7 @@ use ruma::{DeviceId, UserId};
 use sqlx::types::Json;
 
 use super::SqliteStore;
-use crate::{OneTimeKeyRow, Result, now_ts};
+use crate::{CLAIMED_KEYS_KNOWN_MS, OneTimeKeyRow, Result, now_ts};
 
 impl SqliteStore {
     /// Upload one-time keys atomically. Re-uploading an existing key preserves its value.
@@ -26,7 +26,7 @@ impl SqliteStore {
     ) -> Result<Vec<(String, i64)>> {
         Ok(sqlx::query_as(
             "SELECT algorithm, count(*) FROM one_time_keys
-             WHERE user_id = ? AND device_id = ? GROUP BY algorithm",
+             WHERE user_id = ? AND device_id = ? AND claimed_ts IS NULL GROUP BY algorithm",
         )
         .bind(user_id.as_str())
         .bind(device_id.as_str())
@@ -72,12 +72,13 @@ impl SqliteStore {
     ) -> Result<Option<OneTimeKeyRow>> {
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let mut row: Option<(String, Json<serde_json::Value>)> = sqlx::query_as(
-            "DELETE FROM one_time_keys WHERE (user_id, device_id, algorithm, key_id) = (
+            "UPDATE one_time_keys SET claimed_ts = ? WHERE (user_id, device_id, algorithm, key_id) = (
                 SELECT user_id, device_id, algorithm, key_id FROM one_time_keys
-                WHERE user_id = ? AND device_id = ? AND algorithm = ?
+                WHERE user_id = ? AND device_id = ? AND algorithm = ? AND claimed_ts IS NULL
                 ORDER BY created_ts, key_id LIMIT 1)
              RETURNING key_id, key_json",
         )
+        .bind(now_ts())
         .bind(user_id.as_str())
         .bind(device_id.as_str())
         .bind(algorithm)
@@ -109,6 +110,12 @@ pub(super) async fn add_one_time_keys(
     device_id: &DeviceId,
     keys: &[OneTimeKeyRow],
 ) -> Result<()> {
+    sqlx::query("DELETE FROM one_time_keys WHERE user_id = ? AND device_id = ? AND claimed_ts < ?")
+        .bind(user_id.as_str())
+        .bind(device_id.as_str())
+        .bind(now_ts() - CLAIMED_KEYS_KNOWN_MS)
+        .execute(&mut *conn)
+        .await?;
     for key in keys {
         sqlx::query(
             "INSERT INTO one_time_keys (user_id, device_id, algorithm, key_id, key_json, created_ts)
@@ -138,7 +145,8 @@ pub(super) async fn set_fallback_keys(
             "INSERT INTO fallback_keys (user_id, device_id, algorithm, key_id, key_json, used)
              VALUES (?, ?, ?, ?, ?, FALSE)
              ON CONFLICT (user_id, device_id, algorithm) DO UPDATE SET
-                key_id = excluded.key_id, key_json = excluded.key_json, used = FALSE",
+                key_id = excluded.key_id, key_json = excluded.key_json,
+                used = fallback_keys.used AND fallback_keys.key_json = excluded.key_json",
         )
         .bind(user_id.as_str())
         .bind(device_id.as_str())

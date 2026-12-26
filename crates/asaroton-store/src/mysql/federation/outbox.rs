@@ -181,13 +181,16 @@ pub(super) async fn prune(store: &MySqlStore, failing_since: Ts) -> Result<u64> 
     // this selection cannot be picked up by a broader destination predicate.
     Ok(sqlx::query(
         "DELETE o FROM federation_outbox o JOIN (
-            SELECT q.id, e.room_pk, ROW_NUMBER() OVER (
-                PARTITION BY q.destination_pk, e.room_pk ORDER BY q.id DESC
-            ) AS room_rank
+            SELECT q.id, e.room_pk, q.edu_type IN ('m.device_list_update','m.signing_key_update') AS of_devices,
+                ROW_NUMBER() OVER (
+                    PARTITION BY q.destination_pk, e.room_pk, q.edu_type,
+                        JSON_UNQUOTE(JSON_EXTRACT(q.edu_json,'$.content.user_id')) ORDER BY q.id DESC
+                ) AS place
             FROM federation_outbox q JOIN federation_destinations d ON d.id=q.destination_pk
             LEFT JOIN events e ON e.event_hash=UNHEX(SHA2(q.event_id,256)) AND e.event_id=q.event_id
             WHERE d.failure_ts < ?
-         ) ranked ON ranked.id=o.id WHERE ranked.room_pk IS NULL OR ranked.room_rank>1",
+         ) ranked ON ranked.id=o.id
+         WHERE ranked.place>1 OR (ranked.room_pk IS NULL AND NOT COALESCE(ranked.of_devices,FALSE))",
     )
     .bind(failing_since)
     .execute(&store.pool)

@@ -295,7 +295,7 @@ async fn persist_one(
         super::sticky::record_sticky(conn, pdu, ordering, received_ts, ev.soft_failed).await?;
     }
     if let Some(delta) = &ev.current_state_delta {
-        apply_state_delta(conn, room, delta).await?;
+        apply_state_delta(conn, room, delta, Some(ordering)).await?;
     }
     if let Some(extremities) = &ev.forward_extremities {
         set_forward_extremities(conn, pdu.room_id(), extremities).await?;

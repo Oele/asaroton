@@ -146,30 +146,8 @@ impl KeyBackupStore for PostgresStore {
         let n = parse_version(version).ok_or_else(|| Error::NotFound("backup version"))?;
         let mut tx = self.begin().await?;
         for key in keys {
-            let existing = sqlx::query(
-                "SELECT first_message_index, forwarded_count, is_verified, session_data
-                   FROM key_backup_keys
-                  WHERE user_id = $1 AND version = $2 AND room_id = $3 AND session_id = $4 FOR UPDATE",
-            )
-            .bind(user_id.as_str())
-            .bind(n)
-            .bind(key.room_id.as_str())
-            .bind(&key.session_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-            if let Some(row) = existing {
-                let current = BackupKey {
-                    room_id: key.room_id.clone(),
-                    session_id: key.session_id.clone(),
-                    first_message_index: row.get("first_message_index"),
-                    forwarded_count: row.get("forwarded_count"),
-                    is_verified: row.get("is_verified"),
-                    data: serde_json::Value::Null,
-                };
-                if !current.should_be_replaced_by(key) {
-                    continue;
-                }
-            }
+            // BackupKey::should_be_replaced_by, in the statement itself: a row that another device
+            // is just writing cannot be looked at first.
             sqlx::query(
                 "INSERT INTO key_backup_keys (user_id, version, room_id, session_id, first_message_index, forwarded_count, is_verified, session_data)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
@@ -177,7 +155,11 @@ impl KeyBackupStore for PostgresStore {
                     first_message_index = EXCLUDED.first_message_index,
                     forwarded_count = EXCLUDED.forwarded_count,
                     is_verified = EXCLUDED.is_verified,
-                    session_data = EXCLUDED.session_data",
+                    session_data = EXCLUDED.session_data
+                 WHERE EXCLUDED.is_verified > key_backup_keys.is_verified
+                    OR (EXCLUDED.is_verified = key_backup_keys.is_verified
+                        AND (EXCLUDED.first_message_index, EXCLUDED.forwarded_count) <
+                            (key_backup_keys.first_message_index, key_backup_keys.forwarded_count))",
             )
             .bind(user_id.as_str())
             .bind(n)

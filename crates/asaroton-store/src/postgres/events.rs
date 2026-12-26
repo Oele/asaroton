@@ -172,7 +172,13 @@ async fn persist_one(
                 record_sticky(&mut *conn, pdu, new_ordering, row.get("received_ts")).await?;
             }
             if let Some(delta) = &ev.current_state_delta {
-                super::state::apply_current_state_delta(&mut *conn, room_id, delta).await?;
+                super::state::apply_current_state_delta(
+                    &mut *conn,
+                    room_id,
+                    delta,
+                    Some(new_ordering),
+                )
+                .await?;
             }
             if let Some(ext) = &ev.forward_extremities {
                 set_forward_extremities(&mut *conn, room_id, ext).await?;
@@ -295,7 +301,8 @@ async fn persist_one(
         }
     }
     if let Some(delta) = &ev.current_state_delta {
-        super::state::apply_current_state_delta(&mut *conn, room_id, delta).await?;
+        super::state::apply_current_state_delta(&mut *conn, room_id, delta, Some(stream_ordering))
+            .await?;
     }
     if let Some(ext) = &ev.forward_extremities {
         set_forward_extremities(&mut *conn, room_id, ext).await?;

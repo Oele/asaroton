@@ -628,6 +628,7 @@ pub async fn serve(
     if federation.is_some() {
         reannounce_signed_devices_once(Arc::clone(&services), &config.data_dir);
     }
+    remove_keys_without_device(Arc::clone(&services));
     restore_snapshots(&services, &config.data_dir).await;
     if config.retention.enabled {
         asaroton_service::admin::start_retention(
@@ -998,6 +999,21 @@ fn take_snapshot(data_dir: &std::path::Path, name: &str, what: &str) -> Option<V
         return None;
     }
     Some(bytes)
+}
+
+/// Removes the keys of devices that are not there any more, in the background.
+fn remove_keys_without_device(services: Arc<Services>) {
+    tokio::spawn(async move {
+        match services.remove_keys_without_device().await {
+            Ok(0) => {}
+            Ok(devices) => {
+                tracing::info!(devices, "removed the keys of devices that had been deleted");
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "removing the keys of deleted devices failed; it is tried again at the next start");
+            }
+        }
+    });
 }
 
 /// Until build 8a6d4c34632d, device keys went to other servers without the signatures their

@@ -1,7 +1,9 @@
 use ruma::{OwnedRoomId, RoomId, UserId};
 use sqlx::MySqlConnection;
 
-use crate::{Error, Membership, Result, mysql::MySqlStore, room_rows::MembershipRow};
+use crate::{
+    Error, Membership, Result, StreamOrdering, mysql::MySqlStore, room_rows::MembershipRow,
+};
 
 use crate::mysql::memberships::MEMBERSHIPS;
 
@@ -20,6 +22,7 @@ pub(super) async fn project(
     room: i64,
     user: &str,
     event: i64,
+    at: Option<StreamOrdering>,
 ) -> Result<Option<String>> {
     let (json, sender, pos): (String, Vec<u8>, i64) = sqlx::query_as(
         "SELECT json, sender, stream_ordering FROM events WHERE id = ? AND room_pk = ?",
@@ -32,6 +35,19 @@ pub(super) async fn project(
     let text = |field: &str| json["content"][field].as_str().map(|s| s.replace('\0', ""));
     let Some(membership) = text("membership") else {
         return Ok(None);
+    };
+    let before: Option<(i64, StreamOrdering)> = sqlx::query_as(
+        "SELECT event_pk, stream_ordering FROM room_memberships
+         WHERE room_pk = ? AND user_hash = UNHEX(SHA2(?,256)) AND user_id = ?",
+    )
+    .bind(room)
+    .bind(user.as_bytes())
+    .bind(user.as_bytes())
+    .fetch_optional(&mut *conn)
+    .await?;
+    let counts_from = match before {
+        Some((same, known)) if same == event => known.max(pos),
+        _ => at.map_or(pos, |at| at.max(pos)),
     };
     remove(conn, room, user).await?;
     sqlx::query(
@@ -46,7 +62,7 @@ pub(super) async fn project(
     .bind(sender)
     .bind(text("displayname"))
     .bind(text("avatar_url"))
-    .bind(pos)
+    .bind(counts_from)
     .execute(conn)
     .await?;
     Ok(Some(membership))
@@ -79,7 +95,7 @@ impl MySqlStore {
         let membership = membership.map(str::as_bytes);
         sqlx::query_as::<_, MembershipRow>(sqlx::AssertSqlSafe(format!(
             "{MEMBERSHIPS} WHERE r.room_hash = UNHEX(SHA2(?,256)) AND r.room_id = ?
-             AND (? IS NULL OR CAST(m.membership AS BINARY) = ?) ORDER BY m.stream_ordering"
+             AND (? IS NULL OR CAST(m.membership AS BINARY) = ?) ORDER BY m.stream_ordering, m.user_id"
         )))
         .bind(room)
         .bind(room)

@@ -569,7 +569,7 @@ impl RoomStore for PostgresStore {
     async fn members(&self, room_id: &RoomId, membership: Option<&str>) -> Result<Vec<Membership>> {
         let rows: Vec<MembershipRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships
-             WHERE room_id = $1 AND ($2::text IS NULL OR membership = $2) ORDER BY stream_ordering"
+             WHERE room_id = $1 AND ($2::text IS NULL OR membership = $2) ORDER BY stream_ordering, user_id"
         )))
         .bind(room_id.as_str())
         .bind(membership)

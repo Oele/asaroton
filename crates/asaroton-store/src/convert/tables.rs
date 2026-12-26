@@ -590,6 +590,7 @@ pub(super) static TABLES: &[Table] = &[
             text("key_id"),
             json("key_json"),
             int("created_ts"),
+            int("claimed_ts"),
         ],
         BY_KEY_SCOPE,
     ),

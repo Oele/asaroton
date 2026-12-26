@@ -827,6 +827,10 @@ pub struct RemoteVerifyKey {
 
 // ------------------------------------------------------------------ e2ee & to-device
 
+/// How long a one-time key that was given out stays known, so that a client that repeats an upload
+/// does not bring it back.
+pub(crate) const CLAIMED_KEYS_KNOWN_MS: Ts = 24 * 60 * 60 * 1000;
+
 /// A one-time or fallback key as uploaded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OneTimeKeyRow {
