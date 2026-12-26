@@ -1084,27 +1084,12 @@ impl Services {
             self.newest_events(room_id, lower, upper, limit, keep)
                 .await?
         } else {
-            // A first view of the room: the newest events in topological order, so a state
-            // event that arrived late (on a fork) is reported in `state` rather than
-            // displacing the recent timeline.
-            let want = (limit * 3).clamp(50, 1000);
-            // Without history that is being stored: see `newest_events`.
-            let arriving = self.arriving_history.until(room_id);
-            let mut candidates = self
-                .store
-                .room_events_topological(room_id, upper, want)
-                .await?;
-            // The topological window may have ended before the room's history did.
-            let more_beyond = candidates.len() >= want || arriving.is_some();
-            candidates.retain(|e| arriving.is_none_or(|a| e.stream_ordering > a));
-            let mut events: Vec<StoredEvent> = candidates.into_iter().filter(keep).collect();
-            let more = events.len() > limit || more_beyond;
-            events.truncate(limit);
-            NewestEvents {
-                events,
-                more,
-                scanned: 0,
-            }
+            let lazy = filter.lazy_members();
+            let in_state = |ev: &StoredEvent| {
+                leave_at.is_none() && filter.state.allows(ev) && !(lazy && member_of(ev).is_some())
+            };
+            self.first_events(room_id, upper, limit, keep, in_state)
+                .await?
         };
         events.reverse();
         // A gap (events arrived whose history we do not have) cuts the timeline: only the

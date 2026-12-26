@@ -5,6 +5,12 @@ Ada waits in a sync while Bo sends private read receipts: nothing of them reache
 her request lasts its timeout. Bo's own waiting sync has them at once, as Ada's has his
 public one.
 
+A first sync leaves nothing out between what it shows and now: Cy's server was cut off, and
+its messages build on an old event of the room. They are in the timeline or come by paging
+back from it, each once, and a receipt for the last event shown leaves nothing unread. A state
+event that comes late like that is in the state, or in the timeline when it is not the room's
+state.
+
 Needs what scripts/fedlab.py needs. Takes about fifteen seconds.
 
 Usage: scripts/classicsynctest.py [--keep]
@@ -15,7 +21,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
 
-from fedlab import check, run_lab
+from fedlab import check, run_lab, signed_event, wait_for
 from ownsendreadtest import request
 
 API = "/_matrix/client/v3"
@@ -91,10 +97,90 @@ def private_receipts(hs, users):
           f"Ada's has his public one at once, and only that ({took:.1f} s, {public})")
 
 
+def late_messages(hs, users, mock):
+    print("-- a first sync after messages that came late")
+    (_, a), (_, b) = users["ada"], users["bo"]
+    levels = {"events": {"m.room.name": 0}}
+    room = request(hs, "POST", API + "/createRoom",
+                   {"preset": "public_chat", "room_version": "11", "power_level_content_override": levels}, b)["room_id"]
+    request(hs, "POST", f"{API}/rooms/{quote(room)}/join", {}, a)
+    cy = mock.join(hs.fed, room, "cy")
+    state = request(hs, "GET", f"{API}/rooms/{quote(room)}/state", token=b)
+    by_key = {(e["type"], e["state_key"]): e["event_id"] for e in state}
+    auth = [by_key[key] for key in (("m.room.create", ""), ("m.room.power_levels", ""), ("m.room.member", cy))]
+
+    def from_cy(prev, depth, kind, content, **extra):
+        event, pdu = signed_event(mock.name, mock.key, "ed25519:k1", {
+            "type": kind, "room_id": room, "sender": cy, "content": content, "auth_events": auth, "prev_events": [prev],
+            "depth": depth, "origin_server_ts": int(time.time() * 1000), **extra})
+        status, r = mock.fed(hs.fed, "PUT", f"/_matrix/federation/v1/send/{uuid.uuid4().hex}",
+                             {"origin": mock.name, "origin_server_ts": pdu["origin_server_ts"], "pdus": [pdu], "edus": []})
+        if status != 200 or r.get("pdus", {}).get(event) != {}:
+            raise AssertionError(f"Cy's event was not taken: {status} {r}")
+        return event
+
+    def newest():
+        return request(hs, "GET", f"{API}/rooms/{quote(room)}/messages?dir=b&limit=1", token=b)["chunk"][0]["event_id"]
+
+    def view(limit, token=a, **timeline):
+        return joined(sync(hs, token, room={"timeline": {"limit": limit, **timeline}}), room)
+
+    said = [say(hs, b, room, f"bo {n}") for n in range(30)]
+    depth = request(hs, "GET", f"{API}/rooms/{quote(room)}/event/{quote(said[9])}", token=b).get("depth", 20)
+    late, prev = [], said[9]
+    for n in range(10):
+        prev = from_cy(prev, depth + n + 1, "m.room.message", {"msgtype": "m.text", "body": f"cy {n}"})
+        late.append(prev)
+    check(wait_for(lambda: newest() == late[-1], 10), "Cy's ten messages are in")
+
+    first = view(10)
+    shown = [e["event_id"] for e in first["timeline"]["events"]]
+    before, back = [], first["timeline"].get("prev_batch")
+    while back:
+        page = request(hs, "GET", f"{API}/rooms/{quote(room)}/messages?dir=b&limit=20&from={back}", token=a)
+        before += [e["event_id"] for e in page["chunk"]]
+        back = page.get("end")
+    seen = before + shown
+    names = {event: f"{who} {n}" for who, ids in (("bo", said), ("cy", late)) for n, event in enumerate(ids)}
+    missing = [name for event, name in names.items() if seen.count(event) != 1]
+    check(not missing, f"every message is shown or comes by paging back, once (not so: {missing})")
+    check(shown == late, f"the timeline has the ten that came last ({[names.get(e) for e in shown]})")
+    receipt(hs, a, room, shown[-1])
+    unread = view(10)["unread_notifications"]["notification_count"]
+    check(unread == 0, f"a receipt for the last of them leaves nothing unread ({unread})")
+
+    # A name that came late, as Complement's TestSyncOmitsStateChangeOnFilteredEvents has it.
+    fork = say(hs, b, room, "before the fork")
+    last = [say(hs, b, room, f"after the fork {n}") for n in range(2)][-1]
+    named = from_cy(fork, depth + 40, "m.room.name", {"name": "a late name"}, state_key="")
+    check(wait_for(lambda: newest() == named, 10), "Cy's name for the room is in")
+    request(hs, "PUT", f"{API}/rooms/{quote(room)}/send/hide.me/{uuid.uuid4().hex}", {}, b)
+
+    def where(room, event):
+        return [part for part in ("state", "timeline") if event in [e["event_id"] for e in room[part]["events"]]]
+
+    small = view(1, not_types=["hide.me"])
+    check(where(small, last) == ["timeline"] and where(small, named) == ["state"],
+          f"the newest message is in the timeline, the late name in the state ({where(small, last)}, {where(small, named)})")
+    check(where(view(10), named) == ["timeline"], f"with room for it, it is in the timeline ({where(view(10), named)})")
+
+    fork = say(hs, b, room, "before another fork")
+    say(hs, b, room, "after it")
+    past = int(time.time() * 1000) - 60_000
+    request(hs, "PUT", f"{API}/rooms/{quote(room)}/state/m.room.name/", {"name": "the name"}, b)
+    refused = from_cy(fork, depth + 60, "m.room.name", {"name": "not the name"}, state_key="", origin_server_ts=past)
+    check(wait_for(lambda: newest() == refused, 10), "another late name is in")
+    small = view(1)
+    name = [e["content"].get("name") for e in small["state"]["events"] if e["type"] == "m.room.name"]
+    check(name == ["the name"] and where(small, refused) == ["timeline"],
+          f"one that did not become the room's name is in the timeline ({name}, {where(small, refused)})")
+
+
 def scenario(hs, peers):
     users = {name: hs.register(name) for name in ("ada", "bo")}
     private_receipts(hs, users)
+    late_messages(hs, users, peers["mock"])
 
 
 if __name__ == "__main__":
-    run_lab([], scenario)
+    run_lab(["mock"], scenario)
