@@ -1126,11 +1126,7 @@ impl Services {
         };
         let keep =
             |ev: &StoredEvent| filter.timeline.allows(ev) && !sent_by_ignored(ev, &ignored.users);
-        let NewestEvents {
-            mut events,
-            more: mut limited,
-            scanned,
-        } = if lower.is_some() {
+        let mut newest = if lower.is_some() {
             self.newest_events(room_id, lower, upper, limit, keep)
                 .await?
         } else {
@@ -1141,17 +1137,13 @@ impl Services {
             self.first_events(room_id, upper, limit, keep, in_state)
                 .await?
         };
+        self.cut_at_gap(room_id, lower, upper, &mut newest).await?;
+        let NewestEvents {
+            mut events,
+            more: limited,
+            scanned,
+        } = newest;
         events.reverse();
-        // A gap (events arrived whose history we do not have) cuts the timeline: only the
-        // events from the newest gap onwards are shown, marked limited so the client
-        // paginates. It is told also when the user gets nothing of what came after it: what
-        // is missing may well be for them.
-        if let Some(l) = lower
-            && let Some(g) = self.store.newest_gap(room_id, l, upper).await?
-        {
-            events.retain(|e| e.stream_ordering >= g);
-            limited = true;
-        }
         // History visibility: under `invited` or `joined` a member does not see what was said
         // before they were invited or joined. Done before the timeline's start is taken, so
         // state carried by a hidden event still reaches the client through the state block.

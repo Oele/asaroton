@@ -2489,21 +2489,16 @@ impl Services {
         let mut events: Vec<StoredEvent> = Vec::new();
         let mut more = false;
         if limit > 0 {
-            let newest = self
+            let mut newest = self
                 .newest_events(room_id, timeline_lower, upper, limit, |ev| {
                     !sent_by_ignored(ev, &ignored.users)
                 })
                 .await?;
+            self.cut_at_gap(room_id, timeline_lower, upper, &mut newest)
+                .await?;
             events = newest.events;
             more = newest.more;
             events.reverse();
-            // Only what follows the newest gap is shown, as in the classic sync.
-            if let Some(l) = timeline_lower
-                && let Some(g) = self.store.newest_gap(room_id, l, upper).await?
-            {
-                events.retain(|e| e.stream_ordering >= g);
-                more = true;
-            }
             // History visibility: under `invited` or `joined` a member does not see what was
             // said before they were invited or joined.
             events = self.filter_history_visible(user, events).await?;
