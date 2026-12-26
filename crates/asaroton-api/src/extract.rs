@@ -1,6 +1,11 @@
 //! Bridging axum and ruma: the [`Ruma<T>`] extractor and the [`RumaResponse<T>`] responder.
 
-use std::{any::TypeId, sync::LazyLock, time::Duration};
+use std::{
+    any::TypeId,
+    fmt,
+    sync::{LazyLock, Mutex},
+    time::Duration,
+};
 
 use asaroton_auth::{AuthError, Sender};
 use axum::{
@@ -30,14 +35,17 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::{AppState, Error};
 
-/// Maximum request body we accept on the client and media APIs from an authenticated user.
-pub(crate) const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum request body we accept on the client and media APIs from an authenticated user, but
+/// for the file of an upload ([`is_upload`]).
+pub(crate) const MAX_BODY_BYTES: usize = 20 * 1024 * 1024;
 
-/// `POST /_matrix/media/{v3,r0}/upload` and `PUT .../upload/{serverName}/{mediaId}`.
-fn is_upload_path(path: &str) -> bool {
-    path.strip_prefix("/_matrix/media/")
-        .and_then(|rest| rest.split_once('/'))
-        .is_some_and(|(_, rest)| rest == "upload" || rest.starts_with("upload/"))
+/// Whether the body of the request is the file of an upload. That is not JSON, whatever its
+/// type says, and is not read here: it goes to disk as it arrives ([`Ruma::take_upload`]).
+fn is_upload<T: 'static>() -> bool {
+    use ruma::api::client::media::{create_content, create_content_async};
+    let id = TypeId::of::<T>();
+    id == TypeId::of::<create_content::v3::Request>()
+        || id == TypeId::of::<create_content_async::v3::Request>()
 }
 /// ... from someone not authenticated (login, registration and the like): such bodies are
 /// small, and a large one costs the server before it knows who sent it (tracker #141).
@@ -54,37 +62,58 @@ const MEMORY_SLOTS: usize = 512;
 const MEMORY_UNIT: usize = 1024 * 1024;
 static MEMORY: Semaphore = Semaphore::const_new(MEMORY_SLOTS);
 
-/// A body of a request of a server up to this size passes at once. A larger one, which is rare,
-/// takes its place among [`LARGE_BODIES`], from before it is read until the request is done.
+/// A body of a request up to this size passes at once. A larger one, which is rare, takes its
+/// place among the [`LargeBodies`], from before it is read until the request is done.
 const SMALL_BODY: usize = 1024 * 1024;
-/// What the larger bodies may take together as text, in units of [`MEMORY_UNIT`].
-static LARGE_BODIES: Semaphore = Semaphore::const_new(512);
-/// How long a larger body waits for its place, and how long all of it may take to arrive.
+/// How long a larger body waits for its place.
 const LARGE_BODY_WAIT: Duration = Duration::from_secs(10);
-const LARGE_BODY_TIME: Duration = Duration::from_secs(60);
-/// How many of the larger requests one server may have here at the same time. A server sends its
-/// transactions one after another, but may send one again before it has the answer.
-const LARGE_PER_SERVER: usize = 3;
-static LARGE_OF_SERVERS: LazyLock<DashMap<OwnedServerName, usize>> = LazyLock::new(DashMap::new);
 
-/// The place of a larger body among [`LARGE_BODIES`], given back when this is dropped.
+/// What the larger bodies that servers send, or that users send, may take together.
+struct LargeBodies {
+    /// As text, in units of [`MEMORY_UNIT`].
+    slots: Semaphore,
+    /// How long all of one may take to arrive.
+    time: Duration,
+}
+
+static OF_SERVERS: LargeBodies = LargeBodies {
+    slots: Semaphore::const_new(512),
+    time: Duration::from_mins(1),
+};
+/// A phone may be slow.
+static OF_USERS: LargeBodies = LargeBodies {
+    slots: Semaphore::const_new(256),
+    time: Duration::from_mins(5),
+};
+
+/// How many of the larger requests one server, or one user, may have here at the same time. A
+/// server sends its transactions one after another, but may send one again before it has the
+/// answer.
+const LARGE_PER_SENDER: usize = 3;
+static LARGE_OF_SENDERS: LazyLock<DashMap<String, usize>> = LazyLock::new(DashMap::new);
+
+/// The place of a larger body among the [`LargeBodies`], given back when this is dropped.
 #[derive(Debug)]
 pub(crate) struct Place {
     slots: SemaphorePermit<'static>,
-    /// Whose request it is, once that is known.
-    server: Option<OwnedServerName>,
+    /// Whose request it is, once that is known: a server's name or a user's ID.
+    sender: Option<String>,
 }
 
 impl Place {
     /// More slots for a body that has grown to `length`.
-    async fn take(place: Option<Self>, length: usize) -> Result<Option<Self>, Error> {
+    async fn take(
+        place: Option<Self>,
+        among: &'static LargeBodies,
+        length: usize,
+    ) -> Result<Option<Self>, Error> {
         let held = place.as_ref().map_or(0, |place| place.slots.num_permits());
         let more = length.div_ceil(MEMORY_UNIT).saturating_sub(held);
         if more == 0 {
             return Ok(place);
         }
         let more = u32::try_from(more).unwrap_or(u32::MAX);
-        let more = tokio::time::timeout(LARGE_BODY_WAIT, LARGE_BODIES.acquire_many(more));
+        let more = tokio::time::timeout(LARGE_BODY_WAIT, among.slots.acquire_many(more));
         let more = (more.await)
             .map_err(|_| not_now("Too many large requests at the same time."))?
             .map_err(|e| Error::internal(e.to_string()))?;
@@ -95,7 +124,7 @@ impl Place {
             }
             None => Self {
                 slots: more,
-                server: None,
+                sender: None,
             },
         }))
     }
@@ -110,22 +139,22 @@ impl Place {
         Some(self)
     }
 
-    /// Counts the request as one of `server`, which has just turned out to have sent it.
-    fn is_of(&mut self, server: &ServerName) -> Result<(), Error> {
-        let mut held = LARGE_OF_SERVERS.entry(server.to_owned()).or_insert(0);
-        if *held >= LARGE_PER_SERVER {
-            return Err(not_now("Other large requests of your server are not done."));
+    /// Counts the request as one of `sender`, once it is known who sent it.
+    fn is_of(&mut self, sender: &str) -> Result<(), Error> {
+        let mut held = LARGE_OF_SENDERS.entry(sender.to_owned()).or_insert(0);
+        if *held >= LARGE_PER_SENDER {
+            return Err(not_now("Other large requests of yours are not done."));
         }
         *held += 1;
-        self.server = Some(server.to_owned());
+        self.sender = Some(sender.to_owned());
         Ok(())
     }
 }
 
 impl Drop for Place {
     fn drop(&mut self) {
-        if let Some(server) = self.server.take()
-            && let Entry::Occupied(mut held) = LARGE_OF_SERVERS.entry(server)
+        if let Some(sender) = self.sender.take()
+            && let Entry::Occupied(mut held) = LARGE_OF_SENDERS.entry(sender)
         {
             if *held.get() > 1 {
                 *held.get_mut() -= 1;
@@ -149,7 +178,7 @@ pub(crate) struct ServerBody {
 /// has to be read as values, before it is known who sent it. So its size is limited, and so is what
 /// is held at the same time: a small body passes at once, a large one may wait.
 pub(crate) async fn federation_body(body: Body, limit: usize) -> Result<ServerBody, Error> {
-    let (bytes, place) = server_text(body, limit).await?;
+    let (bytes, place) = body_text(body, limit, &OF_SERVERS, None).await?;
     let values = match asaroton_core::canonical::memory_as_values(&bytes) / MEMORY_UNIT {
         0 => None,
         slots if slots <= MEMORY_SLOTS => {
@@ -169,7 +198,14 @@ fn too_large(message: &str) -> Error {
     Error::matrix(ErrorKind::TooLarge, StatusCode::PAYLOAD_TOO_LARGE, message)
 }
 
-async fn server_text(body: Body, limit: usize) -> Result<(Bytes, Option<Place>), Error> {
+/// Reads a body of at most `limit`. A larger one takes its place `among` the others, as one of
+/// `sender` when it is known who that is.
+async fn body_text(
+    body: Body,
+    limit: usize,
+    among: &'static LargeBodies,
+    sender: Option<&str>,
+) -> Result<(Bytes, Option<Place>), Error> {
     let over = || too_large("The request body is too large.");
     if body.size_hint().lower() > limit as u64 {
         return Err(over());
@@ -192,15 +228,22 @@ async fn server_text(body: Body, limit: usize) -> Result<(Bytes, Option<Place>),
         }
         // For what has arrived, not for what the request says will: to say so costs nothing.
         if length > SMALL_BODY {
-            place = Place::take(place, length).await?;
-            until.get_or_insert_with(|| tokio::time::Instant::now() + LARGE_BODY_TIME);
+            let first = place.is_none();
+            place = Place::take(place, among, length).await?;
+            if first
+                && let Some(place) = &mut place
+                && let Some(sender) = sender
+            {
+                place.is_of(sender)?;
+            }
+            until.get_or_insert_with(|| tokio::time::Instant::now() + among.time);
         }
         bytes.extend_from_slice(&chunk);
     }
     Ok((bytes.freeze(), place))
 }
 
-/// The other server is to try again later, which it does by itself.
+/// The other server is to try again later, which it does by itself; so do most clients.
 fn not_now(message: &str) -> Error {
     let mut limit = LimitExceededErrorData::new();
     limit.retry_after = Some(RetryAfter::Delay(Duration::from_secs(30)));
@@ -231,11 +274,30 @@ pub struct Ruma<T> {
     raw_len: usize,
     /// The raw query string, for parameters ruma's request type does not model.
     pub query: Option<String>,
-    /// The place of a server's large request, for as long as it is worked on.
+    /// The place of a large request, for as long as it is worked on.
     place: Option<Place>,
+    /// The file of an upload, not read yet.
+    upload: Option<Upload>,
+}
+
+/// The file of an upload, still to be read. Not looked into for debug output. The mutex only
+/// makes a request with it shareable between threads, which a body by itself is not.
+struct Upload(Mutex<Body>);
+
+impl fmt::Debug for Upload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Upload")
+    }
 }
 
 impl<T> Ruma<T> {
+    /// The file of an upload, to be read as it arrives. Ruma's request has an empty one.
+    pub(crate) fn take_upload(&mut self) -> Body {
+        (self.upload.take())
+            .and_then(|file| file.0.into_inner().ok())
+            .unwrap_or_default()
+    }
+
     /// Gives back what a large request of a server takes beyond `length`: the fields that nobody
     /// reads are gone once it is parsed.
     pub(crate) fn holds(&mut self, length: usize) {
@@ -585,37 +647,34 @@ where
             let keys = services.fed()?.origin_keys(&parts.headers).await;
             origin_keys = Some(keys.map_err(Error::federation_auth)?);
         }
-        let limit = match auth {
-            Auth::Server => MAX_FEDERATION_BODY_BYTES,
-            // An upload may be as large as /media/config says, not only as other bodies: those
-            // between the two failed with 413 (tracker #154).
-            _ if sender.is_some() && is_upload_path(parts.uri.path()) => {
-                usize::try_from(asaroton_service::media::MAX_UPLOAD_BYTES).unwrap_or(usize::MAX)
-            }
-            _ if sender.is_some() => MAX_BODY_BYTES,
-            _ => MAX_UNAUTHENTICATED_BODY_BYTES,
-        };
-        let (mut values, mut place) = (None, None);
+        let (mut values, mut place, mut upload) = (None, None, None);
         let bytes = if auth == Auth::Server {
-            let body = federation_body(body, limit).await?;
+            let body = federation_body(body, MAX_FEDERATION_BODY_BYTES).await?;
             (values, place) = (body.values, body.place);
             body.bytes
+        } else if is_upload::<T>() {
+            upload = Some(Upload(Mutex::new(body)));
+            Bytes::new()
         } else {
-            axum::body::to_bytes(body, limit).await.map_err(|e| {
-                Error::matrix(
-                    ErrorKind::TooLarge,
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    e.to_string(),
-                )
-            })?
+            let limit = if sender.is_some() {
+                MAX_BODY_BYTES
+            } else {
+                MAX_UNAUTHENTICATED_BODY_BYTES
+            };
+            let user = sender.as_ref().map(|s| s.user_id.as_str());
+            let bytes;
+            (bytes, place) = body_text(body, limit, &OF_USERS, user).await?;
+            bytes
         };
         // Clients routinely send POST/PUT with no body where the spec body is all-optional.
-        let bytes =
-            if bytes.is_empty() && matches!(parts.method, http::Method::POST | http::Method::PUT) {
-                Bytes::from_static(b"{}")
-            } else {
-                bytes
-            };
+        let bytes = if bytes.is_empty()
+            && upload.is_none()
+            && matches!(parts.method, http::Method::POST | http::Method::PUT)
+        {
+            Bytes::from_static(b"{}")
+        } else {
+            bytes
+        };
         let json_body = parts
             .headers
             .get(http::header::CONTENT_TYPE)
@@ -650,7 +709,7 @@ where
                 .map_err(Error::federation_auth)?;
             drop(values);
             if let Some(place) = &mut place {
-                place.is_of(&origin)?;
+                place.is_of(origin.as_str())?;
             }
             if let Some(who) = &who {
                 who.server(&origin);
@@ -684,6 +743,7 @@ where
             raw_len,
             query,
             place,
+            upload,
         })
     }
 }
@@ -869,10 +929,15 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::unwrap_used)]
     async fn a_large_request_gives_back_what_it_no_longer_holds() {
-        use super::{MEMORY_UNIT, Place};
-        let place = Place::take(None, 7 * MEMORY_UNIT + 1).await.unwrap();
+        use super::{MEMORY_UNIT, OF_SERVERS, Place};
+        let place = Place::take(None, &OF_SERVERS, 7 * MEMORY_UNIT + 1)
+            .await
+            .unwrap();
         assert_eq!(place.as_ref().unwrap().slots.num_permits(), 8);
-        let place = Place::take(place, 9 * MEMORY_UNIT).await.unwrap().unwrap();
+        let place = Place::take(place, &OF_SERVERS, 9 * MEMORY_UNIT)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(place.slots.num_permits(), 9);
         let place = place.shrink(20 * MEMORY_UNIT).unwrap();
         assert_eq!(place.slots.num_permits(), 9);
@@ -929,21 +994,11 @@ mod tests {
     }
 
     #[test]
-    fn upload_paths_are_known() {
-        for path in [
-            "/_matrix/media/v3/upload",
-            "/_matrix/media/r0/upload",
-            "/_matrix/media/v3/upload/example.org/abc",
-        ] {
-            assert!(super::is_upload_path(path), "{path}");
-        }
-        for path in [
-            "/_matrix/media/v3/download/example.org/abc",
-            "/_matrix/client/v3/upload",
-            "/_matrix/media/v3/uploads",
-        ] {
-            assert!(!super::is_upload_path(path), "{path}");
-        }
+    fn only_the_file_of_an_upload_is_left_unread() {
+        use ruma::api::client::media::{create_content, create_content_async, create_mxc_uri};
+        assert!(super::is_upload::<create_content::v3::Request>());
+        assert!(super::is_upload::<create_content_async::v3::Request>());
+        assert!(!super::is_upload::<create_mxc_uri::v1::Request>());
     }
 
     #[test]

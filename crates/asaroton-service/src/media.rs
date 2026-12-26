@@ -17,6 +17,14 @@ pub const REMOTE_FETCHES_AT_ONCE: usize = 8;
 /// minute or once a tenth of the limit was fetched, so that a burst does not wait an hour.
 const CACHE_CHECK_EVERY: std::time::Duration = std::time::Duration::from_hours(1);
 const CACHE_CHECK_AFTER_FETCH_EVERY: std::time::Duration = std::time::Duration::from_mins(1);
+/// How long an upload may go without anything arriving.
+const UPLOAD_STALL: std::time::Duration = std::time::Duration::from_mins(1);
+/// What arrives of an upload is written in pieces of this size.
+const UPLOAD_PIECE: usize = 256 * 1024;
+/// Where files are while they arrive, under the directory of this server's media.
+const ARRIVING: &str = ".arriving";
+/// Files of uploads that a stop of the server broke off are removed when they are this old.
+const BROKEN_OFF_AFTER: std::time::Duration = std::time::Duration::from_hours(24);
 /// Async uploads must complete within this long.
 const PENDING_UPLOAD_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 /// Images with more pixels than this are not decoded for a thumbnail: a small file can
@@ -164,58 +172,78 @@ impl Services {
         Ok((uri, now + PENDING_UPLOAD_TTL_MS))
     }
 
-    /// Store an upload. With `media_id` set, completes a previously reserved ID.
-    pub async fn upload_media(
+    /// The media ID that this user reserved and that nothing was uploaded for yet.
+    async fn reserved_media(&self, user: &UserId, media_id: &str) -> Result<MediaInfo> {
+        let server = &self.config.server_name;
+        let Some(reserved) = self.store.get_media(server, media_id).await? else {
+            return Err(Error::not_found("Unknown media ID."));
+        };
+        if reserved.user_id.as_deref() != Some(user) {
+            return Err(Error::forbidden(
+                "This media ID was reserved by another user.",
+            ));
+        }
+        if reserved.uploaded_ts.is_some() {
+            return Err(Error::matrix(
+                ruma::api::error::ErrorKind::CannotOverwriteMedia,
+                http::StatusCode::CONFLICT,
+                "Media already uploaded.",
+            ));
+        }
+        if now_ts() - reserved.created_ts > PENDING_UPLOAD_TTL_MS {
+            return Err(Error::not_found("Media ID expired."));
+        }
+        Ok(reserved)
+    }
+
+    fn arriving_dir(&self) -> PathBuf {
+        self.config
+            .media_dir
+            .join(safe_component(self.config.server_name.as_str()))
+            .join(ARRIVING)
+    }
+
+    /// Store an upload, which is written to disk as it arrives: only a small piece of it is in
+    /// memory, however long its sender takes (tracker #526). With `media_id` set, completes a
+    /// previously reserved ID. `at_least` is the size the request says the file has, if it does.
+    pub async fn upload_media<B, E>(
         &self,
         user: &UserId,
         media_id: Option<String>,
         content_type: Option<&str>,
         filename: Option<&str>,
-        bytes: &[u8],
-    ) -> Result<OwnedMxcUri> {
-        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_UPLOAD_BYTES {
-            return Err(Error::matrix(
-                ruma::api::error::ErrorKind::TooLarge,
-                http::StatusCode::PAYLOAD_TOO_LARGE,
-                "Upload too large.",
-            ));
+        at_least: u64,
+        file: impl futures::Stream<Item = std::result::Result<B, E>> + Send,
+    ) -> Result<OwnedMxcUri>
+    where
+        B: AsRef<[u8]> + Send,
+        E: std::fmt::Display + Send,
+    {
+        // What can be refused is refused before the file is sent.
+        if at_least > MAX_UPLOAD_BYTES {
+            return Err(upload_too_large());
         }
+        if let Some(id) = &media_id {
+            self.reserved_media(user, id).await?;
+        }
+        let arrived = ArrivingFile::receive(&self.arriving_dir(), file).await?;
         let server = self.config.server_name.clone();
         let now = now_ts();
-        let sha256 = hex::encode(Sha256::digest(bytes));
+        // Another upload for the same ID may have been first: only one completes it.
+        let _turn = match &media_id {
+            Some(id) => Some(self.upload_turn(id).await),
+            None => None,
+        };
         let (media_id, existing) = match media_id {
             Some(id) => {
-                let Some(existing) = self.store.get_media(&server, &id).await? else {
-                    return Err(Error::not_found("Unknown media ID."));
-                };
-                if existing.user_id.as_deref() != Some(user) {
-                    return Err(Error::forbidden(
-                        "This media ID was reserved by another user.",
-                    ));
-                }
-                if existing.uploaded_ts.is_some() {
-                    return Err(Error::matrix(
-                        ruma::api::error::ErrorKind::CannotOverwriteMedia,
-                        http::StatusCode::CONFLICT,
-                        "Media already uploaded.",
-                    ));
-                }
-                if now - existing.created_ts > PENDING_UPLOAD_TTL_MS {
-                    return Err(Error::not_found("Media ID expired."));
-                }
-                (id, Some(existing))
+                let reserved = self.reserved_media(user, &id).await?;
+                (id, Some(reserved))
             }
             None => (random_media_id(), None),
         };
-        let path = self.media_path(&server, &media_id);
-        if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|e| Error::internal(format!("media dir: {e}")))?;
-        }
-        tokio::fs::write(&path, bytes)
-            .await
-            .map_err(|e| Error::internal(format!("writing media: {e}")))?;
+        let (size, sha256) = arrived
+            .store_as(&self.media_path(&server, &media_id))
+            .await?;
         let info = MediaInfo {
             server_name: server.clone(),
             media_id: media_id.clone(),
@@ -225,7 +253,7 @@ impl Services {
                     .unwrap_or("application/octet-stream")
                     .to_owned(),
             ),
-            size: Some(i64::try_from(bytes.len()).unwrap_or(i64::MAX)),
+            size: Some(i64::try_from(size).unwrap_or(i64::MAX)),
             upload_name: filename.map(str::to_owned),
             sha256: Some(sha256),
             created_ts: existing.as_ref().map_or(now, |e| e.created_ts),
@@ -835,6 +863,104 @@ fn generate_thumbnail(
     Ok(out.into_inner())
 }
 
+fn upload_too_large() -> Error {
+    Error::matrix(
+        ruma::api::error::ErrorKind::TooLarge,
+        http::StatusCode::PAYLOAD_TOO_LARGE,
+        "Upload too large.",
+    )
+}
+
+/// A file that arrives, under a name of its own until all of it is there. Dropped before that,
+/// it is removed: its sender went away, or it was refused.
+struct ArrivingFile {
+    path: PathBuf,
+    size: u64,
+    sha256: String,
+}
+
+impl Drop for ArrivingFile {
+    fn drop(&mut self) {
+        // Gone already when it was stored.
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl ArrivingFile {
+    async fn receive<B: AsRef<[u8]>, E: std::fmt::Display>(
+        dir: &std::path::Path,
+        file: impl futures::Stream<Item = std::result::Result<B, E>>,
+    ) -> Result<Self> {
+        use futures::StreamExt as _;
+        use tokio::io::AsyncWriteExt as _;
+
+        let writing = |e: std::io::Error| Error::internal(format!("writing media: {e}"));
+        let mut file = std::pin::pin!(file);
+        tokio::fs::create_dir_all(dir)
+            .await
+            .map_err(|e| Error::internal(format!("media dir: {e}")))?;
+        let mut arriving = Self {
+            path: dir.join(random_media_id()),
+            size: 0,
+            sha256: String::new(),
+        };
+        let out = tokio::fs::File::create(&arriving.path)
+            .await
+            .map_err(writing)?;
+        let mut out = tokio::io::BufWriter::with_capacity(UPLOAD_PIECE, out);
+        let mut digest = Sha256::new();
+        while let Some(piece) = tokio::time::timeout(UPLOAD_STALL, file.next())
+            .await
+            .map_err(|_| broken_off("The upload stopped arriving."))?
+        {
+            let piece = piece.map_err(|e| broken_off(&format!("The upload broke off: {e}")))?;
+            let piece = piece.as_ref();
+            arriving.size += u64::try_from(piece.len()).unwrap_or(u64::MAX);
+            if arriving.size > MAX_UPLOAD_BYTES {
+                return Err(upload_too_large());
+            }
+            digest.update(piece);
+            out.write_all(piece).await.map_err(writing)?;
+        }
+        out.flush().await.map_err(writing)?;
+        arriving.sha256 = hex::encode(digest.finalize());
+        Ok(arriving)
+    }
+
+    /// Gives the file its place in the store; its size and its hash.
+    async fn store_as(mut self, path: &std::path::Path) -> Result<(u64, String)> {
+        tokio::fs::rename(&self.path, path)
+            .await
+            .map_err(|e| Error::internal(format!("storing media: {e}")))?;
+        Ok((self.size, std::mem::take(&mut self.sha256)))
+    }
+
+    /// Removes what a stop of the server left half-way.
+    async fn remove_broken_off(dir: &std::path::Path) -> std::io::Result<u64> {
+        let mut files = match tokio::fs::read_dir(dir).await {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            files => files?,
+        };
+        let mut removed = 0;
+        while let Some(file) = files.next_entry().await? {
+            let changed = file.metadata().await?.modified()?;
+            if changed.elapsed().is_ok_and(|age| age > BROKEN_OFF_AFTER) {
+                tokio::fs::remove_file(file.path()).await?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+}
+
+fn broken_off(message: &str) -> Error {
+    Error::matrix(
+        ruma::api::error::ErrorKind::Unknown,
+        http::StatusCode::BAD_REQUEST,
+        message,
+    )
+}
+
 /// Hold the copies of media to their sizes, hourly, starting a few minutes after start.
 pub fn start_worker(services: Arc<Services>) {
     let mib = |max: Option<u64>| {
@@ -850,6 +976,11 @@ pub fn start_worker(services: Arc<Services>) {
     );
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_mins(5)).await;
+        match ArrivingFile::remove_broken_off(&services.arriving_dir()).await {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!(removed, "removed uploads that never finished"),
+            Err(e) => tracing::warn!(error = %e, "looking for unfinished uploads failed"),
+        }
         loop {
             for copies in [MediaCopies::OtherServers, MediaCopies::Previews] {
                 services.trim_copies_logged(copies).await;
@@ -935,6 +1066,50 @@ mod tests {
             uploaded_ts,
             quarantined,
         }
+    }
+
+    #[tokio::test]
+    async fn only_uploads_that_broke_off_long_ago_are_removed() {
+        let dir = std::env::temp_dir().join(format!("asaroton-arriving-{}", random_media_id()));
+        assert_eq!(ArrivingFile::remove_broken_off(&dir).await.unwrap(), 0);
+        std::fs::create_dir(&dir).unwrap();
+        for (name, age) in [("new", 0), ("under-way", 23), ("old", 25)] {
+            let file = std::fs::File::create(dir.join(name)).unwrap();
+            let age = std::time::Duration::from_hours(age);
+            file.set_modified(std::time::SystemTime::now() - age)
+                .unwrap();
+        }
+        assert_eq!(ArrivingFile::remove_broken_off(&dir).await.unwrap(), 1);
+        assert!(dir.join("new").exists() && dir.join("under-way").exists());
+        assert!(!dir.join("old").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_upload_that_ends_early_or_grows_too_large_leaves_no_file() {
+        let dir = std::env::temp_dir().join(format!("asaroton-arriving-{}", random_media_id()));
+        let count = || std::fs::read_dir(&dir).unwrap().count();
+        let whole = [
+            Ok::<_, std::io::Error>(b"abc".to_vec()),
+            Ok(b"def".to_vec()),
+        ];
+        let file = ArrivingFile::receive(&dir, futures::stream::iter(whole))
+            .await
+            .unwrap();
+        assert_eq!((file.size, count()), (6, 1));
+        assert_eq!(file.sha256, hex::encode(Sha256::digest(b"abcdef")));
+        drop(file);
+        assert_eq!(count(), 0);
+
+        let broken = [Ok(b"abc".to_vec()), Err(std::io::Error::other("gone"))];
+        let refused = ArrivingFile::receive(&dir, futures::stream::iter(broken)).await;
+        assert!(refused.is_err());
+        let pieces =
+            (0..=MAX_UPLOAD_BYTES / (1 << 20)).map(|_| Ok::<_, std::io::Error>(vec![0; 1 << 20]));
+        let refused = ArrivingFile::receive(&dir, futures::stream::iter(pieces)).await;
+        assert!(refused.is_err());
+        assert_eq!(count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

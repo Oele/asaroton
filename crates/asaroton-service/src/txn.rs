@@ -113,6 +113,11 @@ impl Services {
             .await
     }
 
+    /// Waits for the turn to complete the upload of a reserved media ID.
+    pub async fn upload_turn(&self, media_id: &str) -> TxnTurn<'_> {
+        self.txn_turns.take(format!("\nupload\n{media_id}")).await
+    }
+
     /// Waits for the turn to make the preview of a link, by the hash of its address.
     pub async fn preview_turn(&self, address: &[u8; 32]) -> TxnTurn<'_> {
         self.txn_turns

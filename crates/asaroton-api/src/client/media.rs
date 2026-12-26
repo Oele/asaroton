@@ -1,6 +1,8 @@
 //! Media endpoints: legacy `/_matrix/media/*` and authenticated `/_matrix/client/v1/media/*`.
 
 use asaroton_service::media::{MAX_UPLOAD_BYTES, MediaBody, MediaFile, ServedMedia};
+use axum::body::HttpBody as _;
+use futures::StreamExt as _;
 use ruma::{
     UInt,
     api::client::{
@@ -123,20 +125,55 @@ pub async fn config_v1(
     )))
 }
 
-pub async fn upload(
-    app: AppState,
-    req: Ruma<create_content::v3::Request>,
-) -> Result<create_content::v3::Response> {
-    let sender = req.sender()?;
-    let uri = app
+/// For how long at most what a client still sends of a refused file is read and thrown away.
+const DISCARD_TIME: std::time::Duration = std::time::Duration::from_mins(5);
+
+/// Store the file of an upload. When it is refused the answer goes out at once, while what the
+/// client still sends is read: a connection that is closed on a client that is sending often
+/// costs it the answer, and it would report a network error instead of the reason.
+async fn store_upload(
+    app: &AppState,
+    sender: &asaroton_auth::Sender,
+    media_id: Option<String>,
+    content_type: Option<&str>,
+    filename: Option<&str>,
+    file: axum::body::Body,
+) -> Result<ruma::OwnedMxcUri> {
+    let at_least = file.size_hint().lower();
+    let mut file = file.into_data_stream();
+    let stored = app
         .upload_media(
             &sender.user_id,
-            None,
-            req.body.content_type.as_deref(),
-            req.body.filename.as_deref(),
-            &req.body.file,
+            media_id,
+            content_type,
+            filename,
+            at_least,
+            &mut file,
         )
-        .await?;
+        .await;
+    if stored.is_err() {
+        tokio::spawn(tokio::time::timeout(DISCARD_TIME, async move {
+            while let Some(Ok(_)) = file.next().await {}
+        }));
+    }
+    Ok(stored?)
+}
+
+pub async fn upload(
+    app: AppState,
+    mut req: Ruma<create_content::v3::Request>,
+) -> Result<create_content::v3::Response> {
+    let file = req.take_upload();
+    let sender = req.sender()?;
+    let uri = store_upload(
+        &app,
+        sender,
+        None,
+        req.body.content_type.as_deref(),
+        req.body.filename.as_deref(),
+        file,
+    )
+    .await?;
     Ok(create_content::v3::Response::new(uri))
 }
 
@@ -155,21 +192,23 @@ pub async fn create(
 
 pub async fn upload_async(
     app: AppState,
-    req: Ruma<create_content_async::v3::Request>,
+    mut req: Ruma<create_content_async::v3::Request>,
 ) -> Result<axum::response::Response> {
     use axum::response::IntoResponse;
+    let file = req.take_upload();
     let sender = req.sender()?;
     if req.body.server_name != app.server_name() {
         return Err(Error::forbidden(
             "Cannot upload to another server's media ID.",
         ));
     }
-    app.upload_media(
-        &sender.user_id,
+    store_upload(
+        &app,
+        sender,
         Some(req.body.media_id.clone()),
         req.body.content_type.as_deref(),
         req.body.filename.as_deref(),
-        &req.body.file,
+        file,
     )
     .await?;
     let mut resp = axum::Json(serde_json::json!({})).into_response();
