@@ -4,7 +4,7 @@ use ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedServerName, RoomId, ServerNa
 use sqlx::{FromRow, PgConnection, Row};
 use std::time::{Duration, Instant};
 
-use super::{EVENT_COLUMNS, EventRow, PostgresStore, strings};
+use super::{EVENT_COLUMNS, EventRow, PostgresStore, streams, strings};
 use crate::history;
 use crate::redactions::{
     Settled, WaitingReach, WaitingRow, can_be_filed, is_waited_for_already, judge,
@@ -55,10 +55,13 @@ impl PostgresStore {
         let streams = self.streams().await?;
         // The connection before the registration: waiting for one is no part of the write.
         let mut tx = crate::begin_event_transaction(self.begin()).await?;
-        let mut writing = events
-            .iter()
-            .any(takes_a_place_in_the_stream)
-            .then(|| streams.writing(Stream::Events));
+        let mut writing = events.iter().any(takes_a_place_in_the_stream).then(|| {
+            if events.len() > streams::MANY {
+                streams.writing_within(Stream::Events, streams::PATIENCE_WITH_MANY)
+            } else {
+                streams.writing(Stream::Events)
+            }
+        });
         let mut out = Vec::with_capacity(events.len());
         let mut left = Vec::new();
         for ev in events {

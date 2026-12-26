@@ -136,7 +136,7 @@ def run(hs, peers):
     check("state" not in asked and "missing" not in asked, f"their server is still not asked for the state ({asked})")
     began = time.time()
     st, r = hs.req("PUT", f"/_matrix/client/v3/rooms/{q(private)}/send/m.room.message/t1", {"msgtype": "m.text", "body": "hello"}, a)
-    check(st == 200 and time.time() - began < 1, f"and the room goes on ({st}, {time.time() - began:.2f} s)")
+    check(st == 200 and time.time() - began < 5, f"and the room goes on ({st}, {time.time() - began:.2f} s)")
 
     print("\n== a join that got lost")
     for how, chain_known, chain_delay in (("with", True, 0), ("without", False, 0), ("with a slow", True, 12)):

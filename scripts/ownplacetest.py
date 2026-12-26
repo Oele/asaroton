@@ -92,6 +92,15 @@ def run(hs, peers):
     check(sign([own], "x" * 5000) == (True, []), "and one that is no signature")
     check(sign([own, "ed25519:made-up"]) == (False, [own]), "one by the signer's own device is kept, and nothing beside it")
 
+    def announced():
+        return len(query(f"SELECT stream_id FROM device_list_changes WHERE user_id = '{alice}'"))
+
+    told = announced()
+    sign([own])
+    check(announced() == told, "the same signature once more is no news")
+    sign([own], b64(b"t" * 64))
+    check(announced() == told + 1, "another one is")
+
     print("-- the directory")
     for what, token, status in (("a member without power", b, 403), ("the owner", a, 200)):
         st, r = hs.req("PUT", f"{API}/directory/list/room/{q(room)}", {"visibility": "public"}, token)

@@ -485,7 +485,21 @@ impl Services {
                         }
                     }
                 };
-                for (key_id, sig) in sigs {
+                // What is there already is no news to anybody.
+                let known = self.store.key_signatures(target_user, &target).await?;
+                let is_known = |key_id: &str, sig: &str| {
+                    known
+                        .iter()
+                        .any(|(by, key, text)| by == signer && key == key_id && text == sig)
+                };
+                let news: Vec<_> = sigs
+                    .into_iter()
+                    .filter(|(key_id, sig)| !is_known(key_id, sig))
+                    .collect();
+                if news.is_empty() {
+                    continue;
+                }
+                for (key_id, sig) in news {
                     self.store
                         .add_key_signature(target_user, &target, signer, key_id, sig)
                         .await?;

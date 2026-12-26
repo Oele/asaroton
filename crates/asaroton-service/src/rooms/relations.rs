@@ -108,7 +108,8 @@ impl Services {
     /// Whether a receipt can be for `event_id` and `thread` in the room. An event that is not
     /// stored is taken: a receipt from another server can come before it. The thread is the main
     /// timeline or one that has a reply here, as one receipt is kept for each thread that is
-    /// named.
+    /// named. So a receipt from another server that comes before the first reply of its thread
+    /// is left out; the reader's next one there makes up for it.
     pub async fn is_place_for_receipt(
         &self,
         room_id: &RoomId,

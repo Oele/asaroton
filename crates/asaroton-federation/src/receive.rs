@@ -542,7 +542,7 @@ impl Federation {
             tokio::time::sleep(AFTER).await;
             match store.rooms_with_foreign_state().await {
                 Ok(rooms) if rooms.is_empty() => {
-                    tracing::info!("no room has the state of another room");
+                    tracing::info!("no room has the main state events of another room");
                 }
                 Ok(rooms) => {
                     for room_id in rooms {
@@ -1168,10 +1168,8 @@ impl Federation {
             },
         };
 
-        // State resolution below looks events up through the cache; the event being
-        // processed is not persisted yet, so it must be cached first or a fork would resolve
-        // without it and silently drop it from the current state.
-        self.cache_event(pdu.event_id().to_owned(), pdu.clone());
+        // Not in the cache before it is stored: in rooms of version 1 and 2 an event of another
+        // room can take its ID in the meantime. State resolution is given the event itself.
         let (mut delta, extremities) = if soft_failed || backfilled {
             (None, None)
         } else {

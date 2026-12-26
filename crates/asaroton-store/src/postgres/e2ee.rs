@@ -762,12 +762,18 @@ impl E2eeStore for PostgresStore {
         device_id: &DeviceId,
         up_to: i64,
     ) -> Result<()> {
-        sqlx::query("DELETE FROM to_device_messages WHERE user_id = $1 AND device_id = $2 AND stream_id <= $3")
-            .bind(user_id.as_str())
-            .bind(device_id.as_str())
-            .bind(up_to)
-            .execute(&self.pool)
-            .await?;
+        // A sync does this before it answers. If it is undone, the device's next sync does it
+        // again: that has the same or a later position.
+        sqlx::query(concat!(
+            "DELETE FROM to_device_messages USING ",
+            unflushed!(),
+            " WHERE user_id = $1 AND device_id = $2 AND stream_id <= $3",
+        ))
+        .bind(user_id.as_str())
+        .bind(device_id.as_str())
+        .bind(up_to)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 

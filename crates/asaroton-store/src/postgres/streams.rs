@@ -24,9 +24,10 @@
 //! nobody is left to wake it. The writer itself does not wait: it would hold up whoever
 //! writes after it, for as long as the slowest write under way takes.
 //!
-//! A write that hangs does not hold everything back for ever: after `STALE` it is no longer
-//! counted, and says so in the log. Its row may then be skipped, which is what this module
-//! exists to prevent, but the alternative is that no sync on the server sees anything new.
+//! A write that hangs does not hold everything back for ever: when its time is over
+//! ([`PATIENCE`], [`PATIENCE_WITH_MANY`]) it is no longer counted, and says so in the log. Its
+//! row may then be skipped, which is what this module exists to prevent, but the alternative is
+//! that no sync on the server sees anything new.
 //!
 //! All of this lives in the process: Asaroton runs as one process per database.
 
@@ -38,8 +39,18 @@ use std::{
 
 use crate::SyncStream;
 
-/// How long a write may be under way before it stops holding its stream's position back.
-const STALE: Duration = Duration::from_secs(30);
+/// How long a write may be under way before it stops holding its stream's position back. Such a
+/// write is done in milliseconds. One that takes seconds waits for a disk that has stalled, and
+/// so do all the others then: nothing is lost by waiting for it as well, and a to-device
+/// message with a room key in it is lost by not waiting. Disks were seen to stall for a minute.
+const PATIENCE: Duration = Duration::from_mins(2);
+
+/// The same for a write of many rows, as those of a room that is joined. That can take long by
+/// itself, while others go on.
+pub(crate) const PATIENCE_WITH_MANY: Duration = Duration::from_secs(30);
+
+/// A write of more events than this is one of many.
+pub(crate) const MANY: usize = 100;
 
 const STREAMS: usize = 7;
 
@@ -61,23 +72,29 @@ struct State {
     reported: i64,
     /// The highest number that a finished write was given.
     written: i64,
-    /// The writes under way: their floor, a number to tell them apart, and when they began.
-    under_way: BTreeMap<(i64, u64), Instant>,
+    /// The writes under way: their floor and a number to tell them apart.
+    under_way: BTreeMap<(i64, u64), UnderWay>,
     next: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct UnderWay {
+    began: Instant,
+    patience: Duration,
 }
 
 impl State {
     /// The lowest floor among the writes under way. A write that has been under way for too
     /// long is struck off first.
     fn lowest_floor(&mut self, stream: SyncStream) -> Option<i64> {
-        while let Some((&key, began)) = self.under_way.iter().next() {
-            if began.elapsed() < STALE {
+        while let Some((&key, &write)) = self.under_way.iter().next() {
+            if write.began.elapsed() < write.patience {
                 return Some(key.0);
             }
             self.under_way.remove(&key);
             tracing::warn!(
                 ?stream,
-                seconds = STALE.as_secs(),
+                seconds = write.patience.as_secs(),
                 "a write has been under way for too long; sync no longer waits for it, and may miss what it writes"
             );
         }
@@ -110,12 +127,20 @@ impl Streams {
     /// Registers a write. To be called before the write takes its number from the sequence,
     /// and the returned value kept until the write is committed (or has failed).
     pub(crate) fn writing(&self, stream: SyncStream) -> Writing<'_> {
+        self.writing_within(stream, PATIENCE)
+    }
+
+    /// The same for a write that is waited for no longer than `patience`.
+    pub(crate) fn writing_within(&self, stream: SyncStream, patience: Duration) -> Writing<'_> {
         let mut state = self.state(stream);
         // Both are numbers that were taken before this write takes its own.
         let floor = state.reported.max(state.written);
         let id = state.next;
         state.next += 1;
-        state.under_way.insert((floor, id), Instant::now());
+        let began = Instant::now();
+        state
+            .under_way
+            .insert((floor, id), UnderWay { began, patience });
         Writing {
             streams: self,
             stream,
@@ -298,16 +323,24 @@ mod tests {
         let streams = Streams::default();
         streams.seed(Stream::Events, 10);
         let hanging = streams.writing(Stream::Events);
-        // As if it had begun long ago.
-        {
+        // As if it had begun that long ago.
+        let began = |ago: Duration| {
             let mut state = streams.state(Stream::Events);
-            let key = *state.under_way.keys().next().unwrap();
-            let long_ago = Instant::now().checked_sub(STALE + Duration::from_secs(1));
-            state.under_way.insert(key, long_ago.unwrap());
-        }
+            let write = state.under_way.values_mut().next().unwrap();
+            write.began = Instant::now().checked_sub(ago).unwrap();
+        };
+        began(Duration::from_secs(60));
+        assert_eq!(streams.settled(Stream::Events, 15), 10);
+        began(PATIENCE + Duration::from_secs(1));
         assert_eq!(streams.settled(Stream::Events, 15), 15);
         // Its end, when it comes, is no trouble.
         drop(hanging);
         assert_eq!(streams.settled(Stream::Events, 16), 16);
+        // One of many rows is given less time.
+        let long = streams.writing_within(Stream::Events, PATIENCE_WITH_MANY);
+        assert_eq!(streams.settled(Stream::Events, 20), 16);
+        began(PATIENCE_WITH_MANY + Duration::from_secs(1));
+        assert_eq!(streams.settled(Stream::Events, 20), 20);
+        drop(long);
     }
 }

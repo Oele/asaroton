@@ -26,6 +26,9 @@ pub enum Class {
     Message,
     Join,
     Invite,
+    /// Signing somebody's key. At the rate of messages, from a bucket of its own: who verifies
+    /// somebody right after sending much is not to be left with half of it.
+    Signature,
     /// Making the preview of a link, which the handler counts ([`preview_counter`]).
     Preview,
 }
@@ -128,8 +131,8 @@ fn classify(method: &Method, path: &str) -> Option<Class> {
         Method::PUT if rest.starts_with("rooms/") && rest.contains("/redact/") => {
             Some(Class::Message)
         }
-        // Signing somebody's key: everybody who shares a room with them hears of it.
-        Method::POST if rest == "keys/signatures/upload" => Some(Class::Message),
+        // Everybody who shares a room with the one whose key it is hears of it.
+        Method::POST if rest == "keys/signatures/upload" => Some(Class::Signature),
         Method::POST
             if rest.starts_with("join/")
                 || rest.starts_with("rooms/") && rest.ends_with("/join") =>
@@ -229,9 +232,9 @@ pub async fn middleware(
                 client_ip(req.headers(), addr, limits.trust_x_forwarded_for)
             ),
         ),
-        Class::Message | Class::Join | Class::Invite => {
+        Class::Message | Class::Join | Class::Invite | Class::Signature => {
             let rate = match class {
-                Class::Message => limits.messages,
+                Class::Message | Class::Signature => limits.messages,
                 Class::Join => limits.joins,
                 _ => limits.invites,
             };
@@ -245,7 +248,7 @@ pub async fn middleware(
             (rate, key)
         }
     };
-    if matches!(class, Class::Message | Class::Join | Class::Invite)
+    if !matches!(class, Class::Login | Class::Register)
         && app.has_account_rates().await
         && let Some(token) = token
         && let Ok(sender) = app.auth.authenticate(&token).await
@@ -381,6 +384,10 @@ mod tests {
         assert_eq!(
             classify(&Method::POST, "/_matrix/client/v3/rooms/!a:b/invite"),
             Some(Class::Invite)
+        );
+        assert_eq!(
+            classify(&Method::POST, "/_matrix/client/v3/keys/signatures/upload"),
+            Some(Class::Signature)
         );
         for delayed in [
             "/_matrix/client/v3/rooms/!a:b/delayed_event/m.room.message/t1",
