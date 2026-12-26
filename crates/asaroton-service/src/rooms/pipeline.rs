@@ -98,6 +98,9 @@ pub struct RoomContext {
     pub unreferenced: Vec<OwnedEventId>,
 }
 
+/// The largest content of an event of ours.
+pub const MAX_CONTENT_BYTES: usize = 60_000;
+
 /// The most prev events a new event names. The specification allows twenty.
 pub(super) const MAX_PREV_EVENTS: usize = 20;
 
@@ -352,12 +355,8 @@ impl Services {
     pub fn build_local_event_locked(&self, ctx: &RoomContext, ev: LocalEvent) -> Result<Pdu> {
         let rules = ctx.rules.clone();
         // Spec: events are at most 65536 bytes; leave headroom for hashes, signatures, ids.
-        if asaroton_core::canonical::to_string(&ev.content).len() > 60_000 {
-            return Err(Error::matrix(
-                ruma::api::error::ErrorKind::TooLarge,
-                http::StatusCode::PAYLOAD_TOO_LARGE,
-                "Event too large.",
-            ));
+        if asaroton_core::canonical::to_string(&ev.content).len() > MAX_CONTENT_BYTES {
+            return Err(Error::event_too_large());
         }
 
         // prev events and depth, as kept with the context
@@ -404,11 +403,7 @@ impl Services {
             .build(&rules, &self.signing_key, &self.config.server_name)
             .map_err(|e| match e {
                 asaroton_core::Error::Signing(ruma::signatures::JsonError::PduTooLarge) => {
-                    Error::matrix(
-                        ruma::api::error::ErrorKind::TooLarge,
-                        http::StatusCode::PAYLOAD_TOO_LARGE,
-                        "Event too large.",
-                    )
+                    Error::event_too_large()
                 }
                 other => other.into(),
             })?;
@@ -538,16 +533,7 @@ impl Services {
         if super::guests::touches_guest_access(&pdu, &ctx.state, None) {
             self.recheck_guest_access(&ctx.room_id);
         }
-        // Fan out to the other servers in the room.
-        let hooks = self.federation();
-        let fanout = pdu.clone();
-        // The sender does not wait for this, but a stop does: until the event is in the queues
-        // for those servers, nothing else would send it to them.
-        let write = self.closing.write();
-        tokio::spawn(async move {
-            hooks.on_new_event(&fanout).await;
-            drop(write);
-        });
+        self.tell_other_servers(&pdu);
 
         Ok(StoredEvent {
             pdu,
@@ -559,6 +545,19 @@ impl Services {
             redacted_thread: None,
             received_ts: asaroton_store::now_ts(),
         })
+    }
+
+    /// Fan out an event of ours to the other servers in the room.
+    pub(super) fn tell_other_servers(&self, pdu: &Pdu) {
+        let hooks = self.federation();
+        let fanout = pdu.clone();
+        // The sender does not wait for this, but a stop does: until the event is in the queues
+        // for those servers, nothing else would send it to them.
+        let write = self.closing.write();
+        tokio::spawn(async move {
+            hooks.on_new_event(&fanout).await;
+            drop(write);
+        });
     }
 
     /// Persist an event that passed its checks. A redaction is applied in the same write, or

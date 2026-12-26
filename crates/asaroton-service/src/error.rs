@@ -72,6 +72,13 @@ impl Error {
     pub fn forbidden(message: impl Into<String>) -> Self {
         Self::matrix(ErrorKind::Forbidden, http::StatusCode::FORBIDDEN, message)
     }
+    pub fn event_too_large() -> Self {
+        Self::matrix(
+            ErrorKind::TooLarge,
+            http::StatusCode::PAYLOAD_TOO_LARGE,
+            "Event too large.",
+        )
+    }
     pub fn custom(
         errcode: impl Into<String>,
         status: http::StatusCode,

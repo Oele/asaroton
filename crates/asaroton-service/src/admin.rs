@@ -23,6 +23,16 @@ pub struct RoomDeletion {
     pub new_room_id: Option<OwnedRoomId>,
 }
 
+/// See [`Services::room_admin_grant`].
+struct AdminGrant {
+    /// Who gives it.
+    actor: OwnedUserId,
+    /// Whether the target needs an invitation as well.
+    invite: bool,
+    /// The new power levels, unless the target has that power already.
+    event: Option<LocalEvent>,
+}
+
 #[derive(Debug, serde::Deserialize)]
 #[serde(default)]
 pub struct ShutdownRoom {
@@ -80,7 +90,7 @@ impl Services {
         let exists = !self.is_local(target)
             || self.store.get_user(target).await?.is_some()
             || self.query_appservice_user(target).await?;
-        let _guard = self.lock_room(room_id).await;
+        let mut guard = self.lock_room(room_id).await;
         let mut ctx = self.room_context(room_id).await.map_err(|e| match e {
             Error::Matrix {
                 kind: ruma::api::error::ErrorKind::NotFound,
@@ -88,6 +98,57 @@ impl Services {
             } => Error::unknown("This homeserver has no state for the requested room."),
             other => other,
         })?;
+        let mut grant = self.room_admin_grant(&ctx, target)?;
+        if !exists {
+            return Err(Error::not_found("Target user does not exist."));
+        }
+        let build_grant = |ctx: &RoomContext, event| {
+            self.build_local_event_locked(ctx, event)
+                .map_err(|e| match e {
+                    Error::Matrix {
+                        kind: ruma::api::error::ErrorKind::Forbidden,
+                        ..
+                    } => Error::unknown(
+                        "The joined local members lack permission to change room roles.",
+                    ),
+                    other => other,
+                })
+        };
+        let actor = grant.actor.clone();
+        let mut may_grant = true;
+        if grant.invite {
+            // Check the grant before inviting anyone.
+            if let Some(event) = &grant.event {
+                build_grant(&ctx, event.clone())?;
+            }
+            drop(guard);
+            let invited = self.invite_user(room_id, &actor, target, None, false).await;
+            may_grant = match invited {
+                Ok(_) => true,
+                Err(Error::InviteIgnored) => false,
+                Err(e) => return Err(e),
+            };
+            // The room has changed, by the invitation and maybe by others.
+            guard = self.lock_room(room_id).await;
+            ctx = self.room_context(room_id).await?;
+            grant = self.room_admin_grant(&ctx, target)?;
+        }
+        if may_grant && let Some(event) = grant.event {
+            let pdu = build_grant(&ctx, event)?;
+            self.persist_built_event_locked(&mut ctx, pdu).await?;
+        }
+        drop(guard);
+        tracing::info!(
+            target: "asaroton::admin",
+            %operator, %room_id, target_user = %target, acting_user = %actor,
+            "make_room_admin request handled"
+        );
+        Ok(())
+    }
+
+    /// What it takes to give `target` the power of the highest-ranked joined local room
+    /// administrator.
+    fn room_admin_grant(&self, ctx: &RoomContext, target: &UserId) -> Result<AdminGrant> {
         let previous = ctx.get(StateEventType::RoomPowerLevels, "");
         let has_levels = previous.is_some();
         let mut content = match previous {
@@ -95,7 +156,7 @@ impl Services {
             None => json!({}),
         };
         let (actor, actor_power) = self
-            .room_admin_sender(&ctx, &content, has_levels)
+            .room_admin_sender(ctx, &content, has_levels)
             .ok_or_else(|| {
                 Error::unknown("No eligible member from this homeserver is joined to the room.")
             })?;
@@ -109,15 +170,12 @@ impl Services {
                 return Err(Error::forbidden("User is banned from the room."));
             }
             Some(MembershipState::Join | MembershipState::Invite) => false,
-            _ => join_rule(&ctx) != "public",
+            _ => join_rule(ctx) != "public",
         };
         if invite && !power::can(&ctx.state, &actor, "invite", &ctx.rules) {
             return Err(Error::forbidden(
                 "The room administrator cannot invite this user.",
             ));
-        }
-        if !exists {
-            return Err(Error::not_found("Target user does not exist."));
         }
 
         // The privilege of v12 creators is inherent. They can grant level 100 here.
@@ -140,7 +198,7 @@ impl Services {
             }
             users.insert(target.to_string(), json!(grant));
             let event = LocalEvent::new(
-                room_id.to_owned(),
+                ctx.room_id.clone(),
                 actor.clone(),
                 TimelineEventType::RoomPowerLevels,
             )
@@ -150,45 +208,11 @@ impl Services {
         } else {
             None
         };
-        let build_grant = |ctx: &RoomContext, event| {
-            self.build_local_event_locked(ctx, event)
-                .map_err(|e| match e {
-                    Error::Matrix {
-                        kind: ruma::api::error::ErrorKind::Forbidden,
-                        ..
-                    } => Error::unknown(
-                        "The joined local members lack permission to change room roles.",
-                    ),
-                    other => other,
-                })
-        };
-        // Check the grant before inviting anyone. A successful invite changes the room's
-        // predecessors, so the final event must then be built against the updated context.
-        if invite && let Some(event) = &grant_event {
-            build_grant(&ctx, event.clone())?;
-        }
-        let may_grant = if invite {
-            match self
-                .invite_locked(&mut ctx, &actor, target, None, false)
-                .await
-            {
-                Ok(_) => true,
-                Err(Error::InviteIgnored) => false,
-                Err(e) => return Err(e),
-            }
-        } else {
-            true
-        };
-        if may_grant && let Some(event) = grant_event {
-            let pdu = build_grant(&ctx, event)?;
-            self.persist_built_event_locked(&mut ctx, pdu).await?;
-        }
-        tracing::info!(
-            target: "asaroton::admin",
-            %operator, %room_id, target_user = %target, acting_user = %actor,
-            "make_room_admin request handled"
-        );
-        Ok(())
+        Ok(AdminGrant {
+            actor,
+            invite,
+            event: grant_event,
+        })
     }
 
     fn room_admin_sender(

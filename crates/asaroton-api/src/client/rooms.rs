@@ -120,7 +120,7 @@ pub async fn create(
     // A room is written as a row of events, and one without, say, its encryption event must
     // not be left behind. Like every request that writes, this one goes on to the end when
     // the client hangs up halfway (`router::see_writes_through`).
-    let room_id = services.create_room(request).await?;
+    let room_id = services.services.create_room_for_client(request).await?;
     Ok(create_room::v3::Response::new(room_id))
 }
 
@@ -232,10 +232,29 @@ async fn try_to_join(
     {
         via.push(server.to_owned());
     }
+    if !local {
+        add_former_servers(services, room_id, &mut via).await?;
+    }
     Ok(services
         .federation()
-        .remote_join(&sender.user_id, room_id, &via, reason)
+        .remote_join(&sender.user_id, room_id, &via, reason, extra)
         .await?)
+}
+
+/// Adds servers for a room that lives on elsewhere after everybody here left it: those that were
+/// in it then, as the last to try.
+async fn add_former_servers(
+    services: &AppState,
+    room_id: &ruma::RoomId,
+    via: &mut Vec<ruma::OwnedServerName>,
+) -> Result<()> {
+    const MOST: usize = 10;
+    for server in services.largest_servers_in_room(room_id, MOST).await? {
+        if !via.contains(&server) {
+            via.push(server);
+        }
+    }
+    Ok(())
 }
 
 /// The room that a request names by its ID or an alias. The servers that an alias of another
@@ -309,6 +328,7 @@ pub async fn knock(
         {
             via.push(server.to_owned());
         }
+        add_former_servers(&services, &room_id, &mut via).await?;
         services
             .federation()
             .remote_knock(&sender.user_id, &room_id, &via, req.body.reason.as_deref())
@@ -2137,42 +2157,10 @@ pub async fn room_summary(
     let mut via = req.body.via.clone();
     let room_id = named_room(&services, &req.body.room_id_or_alias, &mut via).await?;
     let user = req.sender.as_ref().map(|s| s.user_id.clone());
-    let local = services.store.room_exists(&room_id).await?
-        && !services.store.current_state(&room_id).await?.is_empty();
-    let summary_json = if local {
-        let accessible = match &user {
-            Some(u) => services.room_accessible_to_user(&room_id, u).await?,
-            None => {
-                let c = services.room_summary_json(&room_id).await?;
-                c.get("join_rule").and_then(Value::as_str) == Some("public")
-                    || c.get("world_readable").and_then(Value::as_bool) == Some(true)
-            }
-        };
-        if !accessible {
-            return Err(Error::not_found("Room is not accessible."));
-        }
-        services.room_summary_json(&room_id).await?
-    } else {
-        if let Some(server) = room_id.server_name()
-            && !via.iter().any(|s| *s == server)
-        {
-            via.push(server.to_owned());
-        }
-        let resp = services
-            .federation()
-            .remote_hierarchy(&via, &room_id, false)
-            .await
-            .map_err(|_| Error::not_found("Room is not accessible."))?;
-        let mut room = resp
-            .get("room")
-            .cloned()
-            .ok_or_else(|| Error::not_found("Room is not accessible."))?;
-        if let Some(o) = room.as_object_mut() {
-            o.remove("children_state");
-        }
-        room
-    };
-    let mut body = summary_json;
+    let mut body = services
+        .room_summary_for(user.as_deref(), &room_id, &via)
+        .await?
+        .ok_or_else(|| Error::not_found("Room is not accessible."))?;
     if let Some(u) = &user
         && let Some(m) = services.store.get_membership(&room_id, u).await?
     {

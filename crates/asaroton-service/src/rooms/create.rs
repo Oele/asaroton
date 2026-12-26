@@ -1,7 +1,10 @@
 //! `POST /createRoom`.
 
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
 use asaroton_core::{builder::random_room_id, room_version};
 use asaroton_store::{RoomAlias, RoomInfo, now_ts};
+use futures::StreamExt as _;
 use ruma::{
     OwnedRoomAliasId, OwnedRoomId, OwnedUserId, RoomId, RoomVersionId, UserId,
     api::client::room::{Visibility, create_room::v3::RoomPreset},
@@ -103,8 +106,36 @@ impl Services {
         Ok(())
     }
 
-    /// Create a room, sending the whole initial event sequence under the room lock.
+    /// Create a room and send its invitations.
     pub async fn create_room(&self, req: CreateRoomRequest) -> Result<OwnedRoomId> {
+        let room_id = self.write_new_room(&req).await?;
+        self.invite_at_creation(&room_id, &req).await;
+        Ok(room_id)
+    }
+
+    /// Like [`Self::create_room`], for a client that does not wait forever: it hears of the room
+    /// when the invitations are settled, or else after ten seconds. Those that are left go on.
+    pub async fn create_room_for_client(
+        self: &Arc<Self>,
+        req: CreateRoomRequest,
+    ) -> Result<OwnedRoomId> {
+        const PATIENCE: Duration = Duration::from_secs(10);
+        let room_id = self.write_new_room(&req).await?;
+        let (services, room) = (Arc::clone(self), room_id.clone());
+        // A stop waits for them as it does for a request.
+        let write = self.closing.write();
+        let inviting = tokio::spawn(async move {
+            services.invite_at_creation(&room, &req).await;
+            drop(write);
+        });
+        if tokio::time::timeout(PATIENCE, inviting).await.is_err() {
+            tracing::debug!(%room_id, "the invitations to a new room take long and go on by themselves");
+        }
+        Ok(room_id)
+    }
+
+    /// Sends the whole initial event sequence of a new room under the room lock.
+    async fn write_new_room(&self, req: &CreateRoomRequest) -> Result<OwnedRoomId> {
         let version = req
             .room_version
             .clone()
@@ -144,10 +175,14 @@ impl Services {
             ));
         }
 
-        // No room is made for an invitation that cannot be sent, nor kept waiting by an
+        // No room is made for an invitation that is known to fail, nor kept waiting by an
         // appservice that is asked for one of its users.
         for invitee in &req.invite {
             self.check_invitee(invitee).await?;
+            match self.check_takes_invitations(invitee, &creator).await {
+                Ok(()) | Err(Error::InviteIgnored) => {}
+                Err(e) => return Err(e),
+            }
         }
 
         let preset = req.preset.clone().unwrap_or(match req.visibility {
@@ -156,7 +191,7 @@ impl Services {
         });
 
         // --- m.room.create --------------------------------------------------------------
-        let mut create_content = match req.creation_content {
+        let mut create_content = match req.creation_content.clone() {
             Some(Value::Object(m)) => Value::Object(m),
             Some(_) => return Err(Error::bad_json("creation_content must be an object.")),
             None => json!({}),
@@ -245,7 +280,7 @@ impl Services {
         let (room_id, making) = self
             .create_room_row(&mut ctx, create_ev, &version, &creator)
             .await?;
-        let _guard = self.lock_room(&room_id).await;
+        let guard = self.lock_room(&room_id).await;
 
         // The room's own events. When one of them cannot be written (the creator gave away
         // the power to send the next one, an alias that somebody took in the meantime, the
@@ -421,22 +456,9 @@ impl Services {
             return Err(e);
         }
 
-        // --- invites --------------------------------------------------------------------
-        // The room is whole now. The invitations are events of a room that exists.
+        // The room is whole now, and other requests may use it.
         drop(making);
-        for invitee in &req.invite {
-            if invitee == &creator {
-                continue;
-            }
-            match self
-                .invite_locked(&mut ctx, &creator, invitee, None, req.is_direct)
-                .await
-            {
-                Ok(_) | Err(Error::InviteIgnored) => {}
-                Err(e) => return Err(e),
-            }
-        }
-
+        drop(guard);
         if req.visibility == Some(Visibility::Public) {
             self.store.set_room_public(&room_id, true).await?;
         }
@@ -444,6 +466,41 @@ impl Services {
         // room-specific push rules over, like /upgrade does.
         self.after_user_joined(&creator, &room_id).await;
         Ok(room_id)
+    }
+
+    /// The invitations that come with a new room. The room is there, whether or not they
+    /// succeed: the creator sees in it who is invited, and can try again.
+    async fn invite_at_creation(&self, room_id: &RoomId, req: &CreateRoomRequest) {
+        /// How many other servers are asked at the same time.
+        const AT_ONCE: usize = 8;
+        // One after another for the users of one server, so that the room's history does not
+        // branch for each of them. Ours are first.
+        let creator = req.creator.as_ref();
+        let mut by_server: BTreeMap<_, Vec<&UserId>> = BTreeMap::new();
+        for invitee in req.invite.iter().map(AsRef::<UserId>::as_ref) {
+            let elsewhere = (!self.is_local(invitee)).then(|| invitee.server_name());
+            let users = by_server.entry(elsewhere).or_default();
+            if invitee != creator && !users.contains(&invitee) {
+                users.push(invitee);
+            }
+        }
+        let invite = async |users: Vec<&UserId>| {
+            for invitee in users {
+                let invited = self.invite_user(room_id, creator, invitee, None, req.is_direct);
+                match invited.await {
+                    Ok(_) | Err(Error::InviteIgnored) => {}
+                    Err(error) => {
+                        tracing::warn!(%room_id, %invitee, %error, "an invitation to a new room failed");
+                    }
+                }
+            }
+        };
+        if let Some(ours) = by_server.remove(&None) {
+            invite(ours).await;
+        }
+        futures::stream::iter(by_server.into_values())
+            .for_each_concurrent(AT_ONCE, invite)
+            .await;
     }
 
     /// Build the create event, derive the room ID, create the room row, persist the event.

@@ -5,6 +5,7 @@
 //! federation disabled the [`NoFederation`] stand-in is used.
 
 use std::{
+    collections::HashMap,
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -15,7 +16,7 @@ use async_trait::async_trait;
 use ruma::{OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId, ServerName, UserId};
 use serde_json::Value;
 
-use crate::{Error, Result, Services, rooms::policy::PolicyRefusal};
+use crate::{Error, Result, Services, rooms::policy::PolicyRefusal, spaces::RemoteAnswer};
 
 /// One page of another server's public room directory (federation `/publicRooms`).
 #[derive(Debug, Default)]
@@ -57,6 +58,7 @@ pub trait FederationHooks: Send + Sync {
         room_id: &RoomId,
         via: &[OwnedServerName],
         reason: Option<&str>,
+        extra: Option<&serde_json::Map<String, Value>>,
     ) -> Result<RemoteJoin>;
     /// Deliver an invite event to the invitee's server; returns the event as signed by them.
     async fn remote_invite(
@@ -65,6 +67,9 @@ pub trait FederationHooks: Send + Sync {
         room_version: &ruma::RoomVersionId,
         stripped_state: Vec<Value>,
     ) -> Result<Pdu>;
+    /// Take in an event of one of our users that was made when the room was not as far as it is
+    /// now. It is not passed on to other servers. The caller holds the room's lock.
+    async fn take_in_own_event(&self, pdu: &Pdu, room_version: &ruma::RoomVersionId) -> Result<()>;
     /// Leave a room we no longer have other members in (reject an invite remotely).
     async fn remote_leave(
         &self,
@@ -103,14 +108,15 @@ pub trait FederationHooks: Send + Sync {
         server: &ServerName,
         access_token: &str,
     ) -> Result<OpenIdOwner>;
-    /// A room's hierarchy summary from one of `servers` (federation `/hierarchy`), as the
-    /// raw response object.
+    /// What one of `servers` says of a room and the rooms in it (federation `/hierarchy`), if
+    /// they do so `within` this time.
     async fn remote_hierarchy(
         &self,
         servers: &[OwnedServerName],
         room_id: &RoomId,
         suggested_only: bool,
-    ) -> Result<Value>;
+        within: Duration,
+    ) -> RemoteAnswer;
     /// Another server's public room directory (federation `/publicRooms`): a GET, or a POST
     /// when `filter` is not empty.
     async fn remote_public_rooms(
@@ -211,10 +217,14 @@ impl FederationHooks for NoFederation {
         _: &RoomId,
         _: &[OwnedServerName],
         _: Option<&str>,
+        _: Option<&serde_json::Map<String, Value>>,
     ) -> Result<RemoteJoin> {
         Err(disabled())
     }
     async fn remote_invite(&self, _: &Pdu, _: &ruma::RoomVersionId, _: Vec<Value>) -> Result<Pdu> {
+        Err(disabled())
+    }
+    async fn take_in_own_event(&self, _: &Pdu, _: &ruma::RoomVersionId) -> Result<()> {
         Err(disabled())
     }
     async fn remote_leave(&self, _: &UserId, _: &RoomId, _: &[OwnedServerName]) -> Result<()> {
@@ -250,8 +260,14 @@ impl FederationHooks for NoFederation {
     async fn remote_openid_userinfo(&self, _: &ServerName, _: &str) -> Result<OpenIdOwner> {
         Err(disabled())
     }
-    async fn remote_hierarchy(&self, _: &[OwnedServerName], _: &RoomId, _: bool) -> Result<Value> {
-        Err(disabled())
+    async fn remote_hierarchy(
+        &self,
+        _: &[OwnedServerName],
+        _: &RoomId,
+        _: bool,
+        _: Duration,
+    ) -> RemoteAnswer {
+        RemoteAnswer::default()
     }
     async fn remote_public_rooms(
         &self,
@@ -359,6 +375,27 @@ impl Services {
             .into_iter()
             .filter(|s| *s != self.config.server_name)
             .collect())
+    }
+
+    /// The other servers in the room with the most users in it. When nobody here is in it any
+    /// more, that is as it was when the last of our users left.
+    pub async fn largest_servers_in_room(
+        &self,
+        room_id: &RoomId,
+        most: usize,
+    ) -> Result<Vec<OwnedServerName>> {
+        let mut users: HashMap<OwnedServerName, usize> = HashMap::new();
+        for member in self.store.members(room_id, Some("join")).await? {
+            if !self.is_local(&member.user_id) {
+                *users
+                    .entry(member.user_id.server_name().to_owned())
+                    .or_default() += 1;
+            }
+        }
+        let mut servers: Vec<_> = users.into_iter().collect();
+        servers.sort_by(|(a, m), (b, n)| n.cmp(m).then_with(|| a.cmp(b)));
+        servers.truncate(most);
+        Ok(servers.into_iter().map(|(server, _)| server).collect())
     }
 
     /// Remote servers that share at least one room with the user.

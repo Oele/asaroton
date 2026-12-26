@@ -409,6 +409,33 @@ impl FederationClient {
             .await
     }
 
+    /// The body of the answer as it came, for an answer whose ruma type does not say all of it.
+    pub(crate) async fn send_for_body<R>(
+        &self,
+        destination: &ServerName,
+        request: R,
+        timeout: Duration,
+        max_body: usize,
+    ) -> Result<bytes::Bytes>
+    where
+        R: OutgoingRequest<Authentication = ServerSignatures>,
+        R::PathBuilder: FedPath,
+    {
+        let resolved = self.discovery.resolve(destination).await?;
+        let http_req = self.signed(destination, &resolved, request)?;
+        let (status, _, body) = self
+            .exchange(destination, &resolved, http_req, timeout, Some(max_body))
+            .await?;
+        if !status.is_success() {
+            return Err(Error::RemoteError {
+                server: destination.to_owned(),
+                status,
+                body: String::from_utf8_lossy(&body).into_owned(),
+            });
+        }
+        Ok(body)
+    }
+
     /// Turn a ruma request into an HTTP request signed as this server.
     fn signed<R>(
         &self,
