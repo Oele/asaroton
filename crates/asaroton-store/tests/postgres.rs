@@ -5750,6 +5750,51 @@ async fn the_keys_of_users_are_read_and_changed_together(pool: PgPool) {
     check_user_keys(&PostgresStore::from_pool(pool)).await;
 }
 
+/// Two devices store the same session in the key backup at once. The second one waits for the
+/// first, and then keeps the copy that can read more.
+#[sqlx::test(migrations = "./migrations")]
+async fn two_devices_back_up_one_session_at_once(pool: PgPool) {
+    use asaroton_store::{BackupKey, KeyBackupStore};
+
+    let store = PostgresStore::from_pool(pool.clone());
+    let alice = user_id!("@alice:example.org");
+    let version = store
+        .create_backup_version(alice, &json!({ "algorithm": "a", "auth_data": {} }))
+        .await
+        .unwrap();
+    let mut other = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO key_backup_keys (user_id, version, room_id, session_id, first_message_index, forwarded_count, is_verified, session_data)
+         VALUES ($1, $2, '!room:example.org', 'session', 0, 0, FALSE, '{\"from\":0}')",
+    )
+    .bind(alice.as_str())
+    .bind(version.parse::<i64>().unwrap())
+    .execute(&mut *other)
+    .await
+    .unwrap();
+    let late = [BackupKey {
+        room_id: ruma::room_id!("!room:example.org").to_owned(),
+        session_id: "session".to_owned(),
+        first_message_index: 40,
+        forwarded_count: 0,
+        is_verified: false,
+        data: json!({ "from": 40 }),
+    }];
+    let upload = store.put_backup_keys(alice, &version, &late);
+    let first = async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        other.commit().await.unwrap();
+    };
+    let (uploaded, ()) = tokio::join!(upload, first);
+    uploaded.unwrap();
+    let kept = store
+        .get_backup_keys(alice, &version, None, None)
+        .await
+        .unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].first_message_index, 0);
+}
+
 #[path = "fixtures/waiting_redactions.rs"]
 mod waiting_redactions;
 
