@@ -582,7 +582,10 @@ proxy; Asaroton answers them with an error when delegation is on. Clients discov
 ## The request log
 
 Asaroton logs one line for every request it answers, at INFO under the target
-`asaroton::request`, whatever runs in front of it (nginx, another proxy, or nothing). Unlike a
+`asaroton::request`, whatever runs in front of it (nginx, another proxy, or nothing). When
+whoever reads the log is held up (journald, by a slow disk), lines wait in memory and come later:
+the time in the line is when it happened. Beyond 8 MiB lines are left out, and a warning says how
+many. Unlike a
 proxy's access log it says who asked and which Matrix error came back. A line has, when known:
 
 | Field | What |

@@ -58,7 +58,11 @@ while :; do
   fi
   sleep "$INTERVAL"
   systemctl is-active --quiet "$UNIT" || continue
-  txn=$(journalctl -u "$UNIT" --since '60 sec ago' --no-pager 2>/dev/null | grep -c 'transaction sent')
+  # By the time in the line: after a stall of the log, what waited comes all at once.
+  txn=$(journalctl -u "$UNIT" --since '60 sec ago' --no-pager -a -o cat 2>/dev/null |
+    awk -v since="$(date -u -d '60 sec ago' +%FT%T)" '
+      /transaction sent/ && (!match($0, /20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9:]+/) ||
+        substr($0, RSTART, RLENGTH) >= since) { n++ } END { print n + 0 }')
   pid=$(systemctl show -p MainPID --value "$UNIT")
   cpu=$(ps -o %cpu= -p "$pid" 2>/dev/null | awk '{printf "%d", $1+0}'); cpu=${cpu:-0}
   outbox=$(runuser -u postgres -- psql -At "$DB" -c 'select count(*) from federation_outbox' 2>/dev/null || echo 0)
