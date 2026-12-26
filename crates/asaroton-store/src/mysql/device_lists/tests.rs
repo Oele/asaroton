@@ -59,7 +59,9 @@ async fn imported(db: &MySqlStore, peer: &MySqlStore) {
     assert_eq!(db.max_device_list_stream_id().await.unwrap(), 3);
     assert_eq!(db.stream_positions().await.unwrap().device_lists, 3);
     assert_eq!(
-        db.device_list_changes_since(3, 7).await.unwrap(),
+        db.device_list_changes_since(ruma::user_id!("@viewer:lab.test"), 3, 7)
+            .await
+            .unwrap(),
         Vec::<OwnedUserId>::new()
     );
 }
@@ -80,7 +82,7 @@ async fn overlapping(db: &MySqlStore, peer: &MySqlStore) {
 
     let mut earlier = db.pool.begin().await.unwrap();
     assert_eq!(
-        record_change(&mut earlier, &owner, Some(&ids[1]))
+        record_change(&mut earlier, &owner, Some(&ids[1]), None)
             .await
             .unwrap(),
         8
@@ -110,7 +112,7 @@ async fn overlapping(db: &MySqlStore, peer: &MySqlStore) {
     // the in-flight change commits, the re-read uses its published position.
     let mut accepted = db.pool.begin().await.unwrap();
     assert_eq!(
-        record_change(&mut accepted, &owner, Some(&ids[1]))
+        record_change(&mut accepted, &owner, Some(&ids[1]), None)
             .await
             .unwrap(),
         9
@@ -147,23 +149,38 @@ async fn verify(db: &MySqlStore) {
     assert_eq!(db.stream_positions().await.unwrap().device_lists, 10);
     assert_eq!(store.max_device_list_stream_id().await.unwrap(), 10);
     assert_eq!(
-        store.device_list_changes_since(0, 10).await.unwrap(),
+        store
+            .device_list_changes_since(ruma::user_id!("@viewer:lab.test"), 0, 10)
+            .await
+            .unwrap(),
         [owner.clone(), remote.clone()]
     );
     assert_eq!(
-        store.device_list_changes_since(2, 9).await.unwrap(),
+        store
+            .device_list_changes_since(ruma::user_id!("@viewer:lab.test"), 2, 9)
+            .await
+            .unwrap(),
         [remote.clone(), owner.clone()]
     );
     assert_eq!(
-        store.device_list_changes_since(1, 2).await.unwrap(),
+        store
+            .device_list_changes_since(ruma::user_id!("@viewer:lab.test"), 1, 2)
+            .await
+            .unwrap(),
         std::slice::from_ref(&owner)
     );
     assert_eq!(
-        store.device_list_changes_since(3, 7).await.unwrap(),
+        store
+            .device_list_changes_since(ruma::user_id!("@viewer:lab.test"), 3, 7)
+            .await
+            .unwrap(),
         Vec::<OwnedUserId>::new()
     );
     assert_eq!(
-        store.device_list_changes_since(9, 8).await.unwrap(),
+        store
+            .device_list_changes_since(ruma::user_id!("@viewer:lab.test"), 9, 8)
+            .await
+            .unwrap(),
         Vec::<OwnedUserId>::new()
     );
     assert_eq!(store.previous_device_change(&owner, 1).await.unwrap(), None);

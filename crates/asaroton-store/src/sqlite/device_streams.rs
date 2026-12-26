@@ -13,6 +13,7 @@ pub(super) async fn record_change(
     tx: &mut Transaction<'_, Sqlite>,
     user: &UserId,
     device: Option<&DeviceId>,
+    only_for: Option<&UserId>,
 ) -> Result<i64> {
     // Imported devices may already have been assigned numbers for federation
     // without changing their keys. A real update must follow every such number.
@@ -24,13 +25,14 @@ pub(super) async fn record_change(
     .fetch_one(&mut **tx)
     .await?;
     sqlx::query(
-        "INSERT INTO device_list_changes (stream_id, user_id, device_id, changed_ts)
-                 VALUES (?, ?, ?, ?)",
+        "INSERT INTO device_list_changes (stream_id, user_id, device_id, changed_ts, only_for)
+                 VALUES (?, ?, ?, ?, ?)",
     )
     .bind(at)
     .bind(user.as_str())
     .bind(device.map(DeviceId::as_str))
     .bind(now_ts())
+    .bind(only_for.map(UserId::as_str))
     .execute(&mut **tx)
     .await?;
     Ok(at)
@@ -43,15 +45,33 @@ impl SqliteStore {
         device: Option<&DeviceId>,
     ) -> Result<i64> {
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
-        let at = record_change(&mut tx, user, device).await?;
+        let at = record_change(&mut tx, user, device, None).await?;
         tx.commit().await?;
         Ok(at)
     }
 
-    pub async fn device_list_changes_since(&self, since: i64, to: i64) -> Result<Vec<OwnedUserId>> {
+    pub async fn add_signature_change(&self, user: &UserId, signer: &UserId) -> Result<i64> {
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
+        let at = record_change(&mut tx, user, None, Some(signer)).await?;
+        tx.commit().await?;
+        Ok(at)
+    }
+
+    pub async fn device_list_changes_since(
+        &self,
+        viewer: &UserId,
+        since: i64,
+        to: i64,
+    ) -> Result<Vec<OwnedUserId>> {
         let ids = sqlx::query_scalar(
-            "SELECT DISTINCT user_id FROM device_list_changes WHERE stream_id > ? AND stream_id <= ?",
-        ).bind(since).bind(to).fetch_all(&self.readers).await?;
+            "SELECT DISTINCT user_id FROM device_list_changes
+              WHERE stream_id > ? AND stream_id <= ? AND (only_for IS NULL OR only_for = ?)",
+        )
+        .bind(since)
+        .bind(to)
+        .bind(viewer.as_str())
+        .fetch_all(&self.readers)
+        .await?;
         Ok(parse_ids(ids))
     }
 

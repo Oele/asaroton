@@ -5,7 +5,8 @@
     that share a room with them: in an `m.device_list_update` for that device, and in
     `GET /user/devices`. Servers that cache device lists, Synapse among them, take a device
     from there; without the signature a verified device looks unverified to their users.
-  - A signature on another user's master key is for the signer alone: no server hears of it.
+  - A signature on another user's master key is for the signer alone: no server hears of it, and
+    of the users here only the signer, not whose key it is nor others in their rooms.
   - Every `m.device_list_update` names the user's previous one in `prev_id`, so that a server
     holding that one can apply the new one on top, and one that missed it knows to fetch the
     whole list. An empty `prev_id` makes the receiver fetch the whole list every time.
@@ -20,7 +21,7 @@ Needs what scripts/fedlab.py needs. Takes about half a minute.
 
 Usage: scripts/devicelisttest.py [--keep]
 """
-import json, os, time, urllib.parse
+import json, os, threading, time, urllib.parse
 
 from nacl.signing import SigningKey
 
@@ -177,10 +178,41 @@ def run(hs, peers):
     mark = mock.count()
     mk, mk_id, _ = c_cs["master"]
     uk, uk_id, usk = a_cs["usk"]
+    dora, d_token, _ = register("dora")
+    st, r = hs.req("POST", f"/_matrix/client/v3/join/{q(room_id)}", {}, d_token)
+    assert st == 200, r
+
+    def sync(token, since="", timeout=0):
+        st, r = hs.req("GET", f"/_matrix/client/v3/sync?timeout={timeout}" + (f"&since={since}" if since else ""), None, token)
+        assert st == 200, r
+        return r["next_batch"], r.get("device_lists", {}).get("changed", [])
+
+    everyone = {"alice, who signs": a_token, "carol, whose key it is": c_token, "dora": d_token}
+    time.sleep(1)
+    before = {who: sync(token)[0] for who, token in everyone.items()}
+    waiting = []
+
+    def wait():
+        # Something else can end a sync first.
+        since, begin = before["alice, who signs"], time.monotonic()
+        while not any(changed for changed, _ in waiting) and time.monotonic() - begin < 10:
+            since, changed = sync(a_token, since, 10000)
+            waiting.append((changed, time.monotonic()))
+
+    waiter = threading.Thread(target=wait)
+    waiter.start()
+    time.sleep(0.5)
+    uploaded = time.monotonic()
     st, r = hs.req("POST", "/_matrix/client/v3/keys/signatures/upload", {carol: {mk_id.split(":", 1)[1]: signed(mk, alice, uk_id, usk)}}, a_token)
     assert st == 200 and not r.get("failures"), r
     st, r = hs.req("POST", "/_matrix/client/v3/keys/query", {"device_keys": {carol: []}}, a_token)
     check(uk_id in r.get("master_keys", {}).get(carol, {}).get("signatures", {}).get(alice, {}), "the signer sees their signature on the key")
+    waiter.join()
+    told, at = waiting[-1]
+    check(told == [carol] and at - uploaded < 2, f"a sync of the signer that waits is told at once ({told}, {at - uploaded:.2f} s)")
+    for who, token in everyone.items():
+        changed = sync(token, before[who])[1]
+        check(changed == ([carol] if token == a_token else []), f"what {who}, hears of it: {changed}")
     time.sleep(2)
     sent = edus(mark, "m.signing_key_update", carol) + edus(mark, "m.device_list_update", carol)
     check(not sent, f"no server hears of it ({len(sent)} updates for carol)")

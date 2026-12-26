@@ -357,7 +357,7 @@ async fn verify(db: &MySqlStore) {
     );
     assert_eq!(
         store
-            .device_list_changes_since(0, streams.device_lists)
+            .device_list_changes_since(ruma::user_id!("@viewer:lab.test"), 0, streams.device_lists)
             .await
             .unwrap(),
         [user.to_owned()]

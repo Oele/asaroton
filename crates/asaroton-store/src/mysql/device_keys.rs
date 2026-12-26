@@ -261,7 +261,7 @@ impl MySqlStore {
             .await?;
         }
         let at = if change.report {
-            Some(device_lists::record_change(&mut tx, user, None).await?)
+            Some(device_lists::record_change(&mut tx, user, None, None).await?)
         } else {
             None
         };

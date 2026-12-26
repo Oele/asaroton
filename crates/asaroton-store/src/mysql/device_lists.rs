@@ -31,15 +31,18 @@ pub(super) async fn record_change(
     tx: &mut Transaction<'_, MySql>,
     user: &UserId,
     device: Option<&DeviceId>,
+    only_for: Option<&UserId>,
 ) -> Result<i64> {
     let at = range_end(allocation_start(tx).await?, 1)?;
     sqlx::query(
-        "INSERT INTO device_list_changes (stream_id,user_id,device_id,changed_ts) VALUES (?,?,?,?)",
+        "INSERT INTO device_list_changes (stream_id,user_id,device_id,changed_ts,only_for)
+         VALUES (?,?,?,?,?)",
     )
     .bind(at)
     .bind(user.as_str().as_bytes())
     .bind(device.map(|d| d.as_str().as_bytes()))
     .bind(now_ts())
+    .bind(only_for.map(|u| u.as_str().as_bytes()))
     .execute(&mut **tx)
     .await?;
     sqlx::query("UPDATE sync_stream_positions SET position=? WHERE name='device_lists'")
@@ -78,25 +81,41 @@ impl MySqlStore {
         device: Option<&DeviceId>,
     ) -> Result<i64> {
         let mut tx = self.pool.begin().await?;
-        let at = record_change(&mut tx, user, device).await?;
+        let at = record_change(&mut tx, user, device, None).await?;
         tx.commit().await?;
         Ok(at)
     }
 
-    pub async fn device_list_changes_since(&self, since: i64, to: i64) -> Result<Vec<OwnedUserId>> {
+    pub async fn add_signature_change(&self, user: &UserId, signer: &UserId) -> Result<i64> {
+        let mut tx = self.pool.begin().await?;
+        let at = record_change(&mut tx, user, None, Some(signer)).await?;
+        tx.commit().await?;
+        Ok(at)
+    }
+
+    pub async fn device_list_changes_since(
+        &self,
+        viewer: &UserId,
+        since: i64,
+        to: i64,
+    ) -> Result<Vec<OwnedUserId>> {
+        let viewer = viewer.as_str().as_bytes();
         // Keep one row per full user identity, including users with the same
         // long BLOB prefix. The bounds apply to both sides of deduplication.
         let users = sqlx::query_scalar(
             "SELECT CONVERT(c.user_id USING utf8mb4) FROM device_list_changes c
-             WHERE c.stream_id>? AND c.stream_id<=?
+             WHERE c.stream_id>? AND c.stream_id<=? AND (c.only_for IS NULL OR c.only_for=?)
                AND NOT EXISTS (SELECT 1 FROM device_list_changes prior
                                WHERE prior.user_hash=c.user_hash AND prior.user_id=c.user_id
-                                 AND prior.stream_id>? AND prior.stream_id<c.stream_id)
+                                 AND prior.stream_id>? AND prior.stream_id<c.stream_id
+                                 AND (prior.only_for IS NULL OR prior.only_for=?))
              ORDER BY c.stream_id",
         )
         .bind(since)
         .bind(to)
+        .bind(viewer)
         .bind(since)
+        .bind(viewer)
         .fetch_all(&self.pool)
         .await?;
         Ok(parse_ids(users))

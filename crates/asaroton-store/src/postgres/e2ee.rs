@@ -144,14 +144,16 @@ async fn write_device_list_change(
     conn: &mut PgConnection,
     user_id: &str,
     device_id: Option<&str>,
+    only_for: Option<&str>,
 ) -> Result<i64> {
     let row = sqlx::query(
-        "INSERT INTO device_list_changes (stream_id, user_id, device_id, changed_ts)
-         VALUES (nextval('device_lists_seq'), $1, $2, $3) RETURNING stream_id",
+        "INSERT INTO device_list_changes (stream_id, user_id, device_id, changed_ts, only_for)
+         VALUES (nextval('device_lists_seq'), $1, $2, $3, $4) RETURNING stream_id",
     )
     .bind(user_id)
     .bind(device_id)
     .bind(now_ts())
+    .bind(only_for)
     .fetch_one(conn)
     .await?;
     Ok(row.get(0))
@@ -493,7 +495,7 @@ impl E2eeStore for PostgresStore {
                     .await?;
                 }
                 let at = if change.report {
-                    Some(write_device_list_change(&mut tx, user_id.as_str(), None).await?)
+                    Some(write_device_list_change(&mut tx, user_id.as_str(), None, None).await?)
                 } else {
                     None
                 };
@@ -560,7 +562,7 @@ impl E2eeStore for PostgresStore {
         let position = self
             .write_to_stream(Stream::DeviceLists, move |conn| {
                 Box::pin(async move {
-                    let at = write_device_list_change(conn, &user, device.as_deref()).await?;
+                    let at = write_device_list_change(conn, &user, device.as_deref(), None).await?;
                     Ok(Some(at))
                 })
             })
@@ -568,12 +570,34 @@ impl E2eeStore for PostgresStore {
         Ok(position.unwrap_or_default())
     }
 
-    async fn device_list_changes_since(&self, since: i64, to: i64) -> Result<Vec<OwnedUserId>> {
-        let rows = sqlx::query("SELECT DISTINCT user_id FROM device_list_changes WHERE stream_id > $1 AND stream_id <= $2")
-            .bind(since)
-            .bind(to)
-            .fetch_all(&self.pool)
+    async fn add_signature_change(&self, user_id: &UserId, signer: &UserId) -> Result<i64> {
+        let (user, signer) = (user_id.to_string(), signer.to_string());
+        let position = self
+            .write_to_stream(Stream::DeviceLists, move |conn| {
+                Box::pin(async move {
+                    let at = write_device_list_change(conn, &user, None, Some(&signer)).await?;
+                    Ok(Some(at))
+                })
+            })
             .await?;
+        Ok(position.unwrap_or_default())
+    }
+
+    async fn device_list_changes_since(
+        &self,
+        viewer: &UserId,
+        since: i64,
+        to: i64,
+    ) -> Result<Vec<OwnedUserId>> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT user_id FROM device_list_changes
+              WHERE stream_id > $1 AND stream_id <= $2 AND (only_for IS NULL OR only_for = $3)",
+        )
+        .bind(since)
+        .bind(to)
+        .bind(viewer.as_str())
+        .fetch_all(&self.pool)
+        .await?;
         Ok(parse_ids(
             rows.into_iter().map(|r| r.get::<String, _>(0)).collect(),
         ))

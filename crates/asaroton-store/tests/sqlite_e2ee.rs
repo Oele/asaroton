@@ -314,8 +314,12 @@ async fn sync_reads_the_committed_key_changes_inbox_and_account_data_position() 
     assert_eq!(e2ee.max_device_list_stream_id().await?, change);
     assert_eq!(e2ee.max_to_device_stream_id().await?, inbox);
     assert_eq!(
-        e2ee.device_list_changes_since(begin.device_lists, change)
-            .await?,
+        e2ee.device_list_changes_since(
+            ruma::user_id!("@viewer:lab.test"),
+            begin.device_lists,
+            change
+        )
+        .await?,
         [alice.to_owned()]
     );
     let rows = e2ee

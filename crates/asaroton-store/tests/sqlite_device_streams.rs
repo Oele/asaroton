@@ -555,11 +555,15 @@ async fn device_list_windows_and_prev_ids_exclude_unpublished_reservations_and_o
     );
     assert_eq!(db.add_device_list_change(alice, None).await.unwrap(), 3);
     assert_eq!(
-        db.device_list_changes_since(1, 2).await.unwrap(),
+        db.device_list_changes_since(ruma::user_id!("@viewer:lab.test"), 1, 2)
+            .await
+            .unwrap(),
         [bob.to_owned()]
     );
     assert_eq!(
-        db.device_list_changes_since(2, 2).await.unwrap(),
+        db.device_list_changes_since(ruma::user_id!("@viewer:lab.test"), 2, 2)
+            .await
+            .unwrap(),
         Vec::<ruma::OwnedUserId>::new()
     );
     assert_eq!(db.previous_device_change(alice, 3).await.unwrap(), Some(1));
@@ -582,7 +586,9 @@ async fn device_list_windows_and_prev_ids_exclude_unpublished_reservations_and_o
     assert_eq!(db.stream_positions().await.unwrap().device_lists, 3);
     assert_eq!(db.max_device_list_stream_id().await.unwrap(), 3);
     assert_eq!(
-        db.device_list_changes_since(3, 7).await.unwrap(),
+        db.device_list_changes_since(ruma::user_id!("@viewer:lab.test"), 3, 7)
+            .await
+            .unwrap(),
         Vec::<ruma::OwnedUserId>::new()
     );
     conn.close().await.unwrap();
@@ -598,7 +604,10 @@ async fn device_list_windows_and_prev_ids_exclude_unpublished_reservations_and_o
     positions.sort_unstable();
     assert_eq!(positions, [8, 9]);
     assert_eq!(
-        reopened.device_list_changes_since(3, 9).await.unwrap(),
+        reopened
+            .device_list_changes_since(ruma::user_id!("@viewer:lab.test"), 3, 9)
+            .await
+            .unwrap(),
         [alice.to_owned()]
     );
     assert_eq!(

@@ -209,7 +209,7 @@ impl E2eeStore for SqliteStore {
                 .await?;
         }
         let at = if change.report {
-            Some(device_streams::record_change(&mut tx, user_id, None).await?)
+            Some(device_streams::record_change(&mut tx, user_id, None, None).await?)
         } else {
             None
         };
@@ -266,8 +266,17 @@ impl E2eeStore for SqliteStore {
         SqliteStore::add_device_list_change(self, user_id, device_id).await
     }
 
-    async fn device_list_changes_since(&self, since: i64, to: i64) -> Result<Vec<OwnedUserId>> {
-        SqliteStore::device_list_changes_since(self, since, to).await
+    async fn add_signature_change(&self, user_id: &UserId, signer: &UserId) -> Result<i64> {
+        SqliteStore::add_signature_change(self, user_id, signer).await
+    }
+
+    async fn device_list_changes_since(
+        &self,
+        viewer: &UserId,
+        since: i64,
+        to: i64,
+    ) -> Result<Vec<OwnedUserId>> {
+        SqliteStore::device_list_changes_since(self, viewer, since, to).await
     }
 
     async fn max_device_list_stream_id(&self) -> Result<i64> {

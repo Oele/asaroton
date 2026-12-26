@@ -663,6 +663,7 @@ pub(super) static TABLES: &[Table] = &[
             text("user_id"),
             text("device_id"),
             int("changed_ts"),
+            text("only_for"),
         ],
     ),
     Table {

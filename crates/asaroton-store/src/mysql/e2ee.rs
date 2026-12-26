@@ -146,8 +146,17 @@ impl E2eeStore for MySqlStore {
         Self::add_device_list_change(self, user_id, device_id).await
     }
 
-    async fn device_list_changes_since(&self, since: i64, to: i64) -> Result<Vec<OwnedUserId>> {
-        Self::device_list_changes_since(self, since, to).await
+    async fn add_signature_change(&self, user_id: &UserId, signer: &UserId) -> Result<i64> {
+        Self::add_signature_change(self, user_id, signer).await
+    }
+
+    async fn device_list_changes_since(
+        &self,
+        viewer: &UserId,
+        since: i64,
+        to: i64,
+    ) -> Result<Vec<OwnedUserId>> {
+        Self::device_list_changes_since(self, viewer, since, to).await
     }
 
     async fn max_device_list_stream_id(&self) -> Result<i64> {

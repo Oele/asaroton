@@ -6,6 +6,7 @@ async fn check_user_keys(db: &dyn asaroton_store::Store) {
 
     let (ann, upper) = (user_id!("@ann:there.test"), user_id!("@Ann:there.test"));
     let nobody = user_id!("@nobody:there.test");
+    let viewer = user_id!("@viewer:here.test");
     let device = |id: &str| OwnedDeviceId::from(id);
     let users = [ann.to_owned(), upper.to_owned(), nobody.to_owned(), ann.to_owned()];
     assert!(db.keys_of_users(&users).await.unwrap().is_empty());
@@ -65,7 +66,7 @@ async fn check_user_keys(db: &dyn asaroton_store::Store) {
     let at = db.change_user_keys(ann, &second).await.unwrap().unwrap();
     assert!(at > start);
     assert_eq!(db.max_device_list_stream_id().await.unwrap(), at);
-    assert_eq!(db.device_list_changes_since(start, at).await.unwrap(), [ann]);
+    assert_eq!(db.device_list_changes_since(viewer, start, at).await.unwrap(), [ann]);
     kept.devices.remove(&device("OLD"));
     kept.devices.insert(device("phone"), json!({ "n": 3 }));
     kept.of_user.remove("device_list");
@@ -87,6 +88,23 @@ async fn check_user_keys(db: &dyn asaroton_store::Store) {
     };
     let next = db.change_user_keys(upper, &told).await.unwrap().unwrap();
     assert!(next > at);
-    assert_eq!(db.device_list_changes_since(at, next).await.unwrap(), [upper]);
+    assert_eq!(db.device_list_changes_since(viewer, at, next).await.unwrap(), [upper]);
     assert_eq!(db.keys_of_users(&users).await.unwrap()[ann], kept);
+
+    // Of a signature on somebody else's key only the signer hears, not even whose key it is. A
+    // change for everybody that comes before or after it does not get lost behind it.
+    let signer = user_id!("@Viewer:here.test");
+    let signed = db.add_signature_change(ann, signer).await.unwrap();
+    assert!(signed > next);
+    assert_eq!(db.max_device_list_stream_id().await.unwrap(), signed);
+    let again = db.change_user_keys(ann, &told).await.unwrap().unwrap();
+    for (since, to, who, heard) in [
+        (next, signed, signer, vec![ann]),
+        (next, signed, viewer, vec![]),
+        (next, signed, ann, vec![]),
+        (next, again, viewer, vec![ann]),
+        (next, again, signer, vec![ann]),
+    ] {
+        assert_eq!(db.device_list_changes_since(who, since, to).await.unwrap(), heard, "{who}");
+    }
 }

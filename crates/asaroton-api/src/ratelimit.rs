@@ -131,7 +131,7 @@ fn classify(method: &Method, path: &str) -> Option<Class> {
         Method::PUT if rest.starts_with("rooms/") && rest.contains("/redact/") => {
             Some(Class::Message)
         }
-        // Everybody who shares a room with the one whose key it is hears of it.
+        // It stays with the key, and those of one's own keys go to other servers.
         Method::POST if rest == "keys/signatures/upload" => Some(Class::Signature),
         // Deleting an upload (MSC2278), which an app does after redacting the message.
         Method::DELETE if rest.starts_with("media/") => Some(Class::Message),

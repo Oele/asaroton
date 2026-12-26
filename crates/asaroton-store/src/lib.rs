@@ -1298,7 +1298,16 @@ pub trait E2eeStore: Send + Sync {
         user_id: &UserId,
         device_id: Option<&DeviceId>,
     ) -> Result<i64>;
-    async fn device_list_changes_since(&self, since: i64, to: i64) -> Result<Vec<OwnedUserId>>;
+    /// `signer` signed a key of `user_id`. Only they are shown that signature, so only they are to
+    /// hear of the change.
+    async fn add_signature_change(&self, user_id: &UserId, signer: &UserId) -> Result<i64>;
+    /// Whose keys changed in `(since, to]`, as far as `viewer` can see it.
+    async fn device_list_changes_since(
+        &self,
+        viewer: &UserId,
+        since: i64,
+        to: i64,
+    ) -> Result<Vec<OwnedUserId>>;
     async fn max_device_list_stream_id(&self) -> Result<i64>;
     /// The newest change to one of `user_id`'s devices below `before`: what an
     /// `m.device_list_update` with stream ID `before` names as its `prev_id`. Changes that

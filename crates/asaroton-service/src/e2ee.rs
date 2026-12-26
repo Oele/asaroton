@@ -435,8 +435,8 @@ impl Services {
         let mut failures: BTreeMap<OwnedUserId, BTreeMap<String, Value>> = BTreeMap::new();
         // What the signatures change, and so who has to hear of it: the signer's own devices
         // (other servers cache them, signatures included), the signer's own cross-signing keys
-        // (a device signing the master key), and other users' keys (a signature only the
-        // signer may see, so nothing for other servers).
+        // (a device signing the master key), and other users' keys (a signature that only the
+        // signer may see, so they alone hear of it).
         let mut own_devices: Vec<OwnedDeviceId> = Vec::new();
         let mut own_keys = false;
         let mut other_users: Vec<OwnedUserId> = Vec::new();
@@ -526,7 +526,14 @@ impl Services {
             self.notify_device_list_change(signer, None).await?;
         }
         for u in other_users {
-            self.device_list_changed(&u, None, false).await?;
+            let stream_id = self.store.add_signature_change(&u, signer).await?;
+            self.wake_when_reportable(
+                asaroton_store::SyncStream::DeviceLists,
+                stream_id,
+                vec![Notification::User {
+                    user_id: signer.to_owned(),
+                }],
+            );
         }
         Ok(failures)
     }
@@ -575,17 +582,6 @@ impl Services {
         user_id: &UserId,
         device_id: Option<&DeviceId>,
     ) -> Result<()> {
-        self.device_list_changed(user_id, device_id, true).await
-    }
-
-    /// See [`Services::notify_device_list_change`]; `federate: false` keeps the change on this
-    /// server, for something that only local clients are to hear of.
-    async fn device_list_changed(
-        &self,
-        user_id: &UserId,
-        device_id: Option<&DeviceId>,
-        federate: bool,
-    ) -> Result<()> {
         let stream_id = self
             .store
             .add_device_list_change(user_id, device_id)
@@ -597,7 +593,7 @@ impl Services {
                 user_id: user_id.to_owned(),
             }],
         );
-        if federate && self.is_local(user_id) {
+        if self.is_local(user_id) {
             let servers = self.remote_servers_sharing_rooms_with(user_id).await?;
             match device_id {
                 Some(device_id) => {
@@ -665,7 +661,10 @@ impl Services {
         since: i64,
         to: i64,
     ) -> Result<(Vec<OwnedUserId>, Vec<OwnedUserId>)> {
-        let changed = self.store.device_list_changes_since(since, to).await?;
+        let changed = self
+            .store
+            .device_list_changes_since(user, since, to)
+            .await?;
         if changed.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
