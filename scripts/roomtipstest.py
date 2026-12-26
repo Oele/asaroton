@@ -19,7 +19,7 @@ Needs what scripts/fedlab.py needs. Takes about half a minute.
 
 Usage: scripts/roomtipstest.py
 """
-import json, time, urllib.parse
+import json, re, time, urllib.parse
 
 from fedlab import check, query, run_lab, signed_event, wait_for
 
@@ -53,10 +53,13 @@ class Room:
     def tips(self):
         return [row[0] for row in query(f"SELECT event_id FROM forward_extremities WHERE room_id = '{self.id}'")]
 
-    def push(self, kind, content, prev, auth, **more):
-        event_id, ev = signed_event(self.far.name, self.far.key, "ed25519:k1", {
+    def event(self, kind, content, prev, auth, **more):
+        return signed_event(self.far.name, self.far.key, "ed25519:k1", {
             "type": kind, "room_id": self.id, "sender": self.mallory, "content": content, "prev_events": prev,
             "auth_events": auth, "depth": next(self.depth), "origin_server_ts": int(time.time() * 1000), **more})
+
+    def push(self, *event, **more):
+        event_id, ev = self.event(*event, **more)
         st, r = self.far.fed(self.hs.fed, "PUT", f"/_matrix/federation/v1/send/{time.time_ns()}", {
             "origin": self.far.name, "origin_server_ts": int(time.time() * 1000), "pdus": [ev], "edus": []})
         assert st == 200, (st, r)
@@ -143,6 +146,40 @@ def run(hs, peers):
     check(answer == {}, f"a message that follows several of them is taken in ({answer})")
     since = hs.message(a, room.id, "and on")
     check(wait_for(lambda: any(ev["content"].get("body") == "and on" for ev in room.ties("m.room.message")), 10), "the room goes on in both directions")
+
+    # The same names, which this server first has to ask for: three messages name twenty each, and
+    # the one that is sent names those three.
+    room = Room(hs, far, alice, a)
+    [first], auth, missed = room.tips(), list(room.auth(room.state()).values()), {}
+    for n in range(MANY):
+        event_id, ev = room.event("m.room.member", {"membership": "join", "displayname": f"mallory {n}"}, [first], auth, state_key=room.mallory)
+        missed[event_id] = ev
+    names, middle = list(missed), []
+    talk = room.auth(room.state())
+    del talk[("m.room.join_rules", "")]
+    for n in range(0, MANY, 20):
+        event_id, ev = room.event("m.room.message", {"msgtype": "m.text", "body": "in between"}, names[n:n + 20], list(talk.values()))
+        missed[event_id] = ev
+        middle.append(event_id)
+
+    def history(handler, _m, body):
+        look, found = list(body["latest_events"]), []
+        last = {ev for ev in look if ev not in missed}
+        look = middle if last else [prev for ev in look for prev in missed[ev]["prev_events"]]
+        while look and len(found) < body["limit"]:
+            event_id = look.pop(0)
+            if event_id in missed and event_id not in found:
+                found.append(event_id)
+                look += missed[event_id]["prev_events"]
+        handler.answer(200, {"events": [missed[event_id] for event_id in reversed(found)]})
+
+    far.put_routes[:] = [(re.compile("/_matrix/federation/v1/get_missing_events/"), history)]
+    _, answer = room.push("m.room.message", {"msgtype": "m.text", "body": "after them"}, middle, list(talk.values()))
+    far.put_routes.clear()
+    known = int(query(f"SELECT COUNT(*) FROM events WHERE room_id = '{room.id}' AND event_type = 'm.room.member' AND sender = '{room.mallory}'")[0][0])
+    ties = int(query(f"SELECT COUNT(*) FROM events WHERE room_id = '{room.id}' AND event_type = '{TIE}'")[0][0])
+    check(answer == {} and known == MANY + 1, f"names that were missed are asked for and taken in ({answer}, {known - 1})")
+    check(ties >= 1 and len(room.tips()) <= 21, f"and tied up on the way, before there are more than forty ({ties} times, then {len(room.tips())} tips)")
 
     for names in (False, True):
         room = Room(hs, far, alice, a, events={}, events_default=50, state_default=10, users={alice: 10, f"@mallory:{far.name}": 50})

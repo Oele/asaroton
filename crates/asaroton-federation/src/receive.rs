@@ -1233,7 +1233,7 @@ impl Federation {
             services.recheck_guest_access(&room_id);
         }
         // What is taken in before a pushed event mostly gets tied up by that one.
-        if matches!(arrival, Arrival::Pushed(_)) {
+        if matches!(arrival, Arrival::Pushed(_)) || tips >= MAX_TIPS {
             services.tie_up_tips(&room_id, tips).await;
         }
         Ok(if soft_failed {
