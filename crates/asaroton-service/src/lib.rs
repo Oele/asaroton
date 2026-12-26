@@ -34,6 +34,7 @@ pub mod places;
 pub mod presence;
 pub mod profile;
 pub mod push;
+pub mod push_progress;
 mod remote_devices;
 pub mod remote_profiles;
 pub mod renewal;
@@ -109,6 +110,8 @@ pub struct Services {
     pub closing: closing::Closing,
     pub typing: typing::TypingState,
     pub presence: presence::PresenceMap,
+    /// How far the push worker is.
+    pub push_progress: push_progress::PushProgress,
     pub appservices: appservice::AppserviceRegistry,
     /// The authentication service, when authentication is delegated to it.
     pub mas: Option<Arc<asaroton_auth::mas::MasClient>>,
@@ -248,6 +251,7 @@ impl Services {
             closing: closing::Closing::new(),
             typing: typing::TypingState::default(),
             presence: presence::PresenceMap::default(),
+            push_progress: push_progress::PushProgress::default(),
             sliding_sync: sliding_sync::SlidingSyncConnections::default(),
             delayed: delayed_events::DelayedEvents::default(),
             rtc: rtc::RtcState::new(config.rtc.as_ref()),

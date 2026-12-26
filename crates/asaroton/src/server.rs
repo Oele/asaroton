@@ -601,6 +601,7 @@ pub async fn serve(
         None => (None, None),
     };
 
+    let push_progress_saver = keep_push_progress(&services, &config.data_dir).await;
     let federation = if services.config.federation_disabled {
         // A closed server still wakes its own users and feeds its application services.
         asaroton_federation::start_without_federation(
@@ -739,6 +740,7 @@ pub async fn serve(
         }
     }
     stop(&services, &handle, tasks, STOP_WITHIN, sfu.as_deref()).await;
+    let _ = push_progress_saver.await;
     save_snapshots(&services, &config.data_dir);
     if let Some(embedded) = oauth {
         embedded.shutdown().await;
@@ -753,6 +755,11 @@ pub async fn serve(
 /// kills a unit that has not ended after `TimeoutStopSec` (a minute and a half by default);
 /// this has to stay below that.
 const STOP_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long of that the pushes get that are still to be made when the requests are done. A
+/// gateway answers in well under a second; what is left goes to the next process, so it is not
+/// worth keeping the server away for longer.
+const PUSHES_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Returns when the process is asked to end: SIGTERM, which is what `systemctl stop` sends,
 /// or SIGINT (Ctrl-C).
@@ -775,7 +782,7 @@ async fn told_to_stop() -> &'static str {
 /// that wait for news are answered at once, and those that are being worked on get `within`
 /// to finish. A request that writes is waited for even when its client is gone. An SFU in the
 /// process sends its participants to reconnect at the same time; they come back to the next
-/// server.
+/// server. Then the pushes that are still to be made get what is left of the time.
 async fn stop(
     services: &Services,
     handle: &axum_server::Handle<std::net::SocketAddr>,
@@ -813,17 +820,32 @@ async fn stop(
             "stopping with requests unfinished: they did not end within the time limit"
         );
     }
+    let pushes = &services.push_progress;
+    let left = limit.saturating_sub(started.elapsed()).min(PUSHES_WITHIN);
+    let _ = tokio::time::timeout(left, pushes.run_dry()).await;
+    if pushes.waiting() > 0 {
+        tracing::info!(
+            waiting = pushes.waiting(),
+            "pushes are left for the next start: their gateways did not take them in time"
+        );
+    }
 }
 
 /// Where a stopping server leaves its sliding sync connections for the next one.
 const SLIDING_SYNC_FILE: &str = "sliding-sync-connections.json";
 /// Where a stopping server leaves its presence for the next one.
 const PRESENCE_FILE: &str = "presence.json";
+/// Where the server keeps how far the push worker is, also while it runs.
+const PUSH_FILE: &str = "push-progress.json";
+/// How long a change of that is not on disk at most. The pushes made in the last second before a
+/// crash are made again.
+const PUSH_SAVED_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Saves what lives only in memory but should outlast a restart, when the server stops and
 /// after the last answers went out: the sliding sync connections (their clients carry on
-/// instead of starting over with `M_UNKNOWN_POS` after every deploy) and presence (status
-/// messages, other servers' presence, held-back pushes). The next process takes them back.
+/// instead of starting over with `M_UNKNOWN_POS` after every deploy), presence (status
+/// messages, other servers' presence, held-back pushes) and the notifications that push
+/// gateways did not take yet. The next process takes them back.
 fn save_snapshots(services: &Services, data_dir: &std::path::Path) {
     save_snapshot(
         data_dir,
@@ -837,24 +859,96 @@ fn save_snapshots(services: &Services, data_dir: &std::path::Path) {
         &services.presence.snapshot(),
         "presence",
     );
+    save_snapshot(
+        data_dir,
+        PUSH_FILE,
+        &services.push_progress.snapshot(),
+        "how far the pushes are",
+    );
 }
 
-/// Writes `bytes` to `data_dir/name`: to a temporary file first, renamed once it is on disk,
-/// and readable by the server's user only (it names users, rooms and events).
-fn save_snapshot(data_dir: &std::path::Path, name: &str, bytes: &[u8], what: &str) {
+/// Takes back how far the push worker of the previous process was, before the worker of this one
+/// starts, and from then on keeps the file up to date: a server that ends without a stop leaves
+/// it as well. The task ends when the server is told to stop, for the last word is then
+/// [`save_snapshots`]'s. The file stays where it is: what it says is only overtaken by more.
+async fn keep_push_progress(
+    services: &Arc<Services>,
+    data_dir: &std::path::Path,
+) -> tokio::task::JoinHandle<()> {
+    let path = data_dir.join(PUSH_FILE);
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let taken = match services.store.stream_positions().await {
+                Ok(now) => services.push_progress.restore(&bytes, now.events),
+                Err(e) => Err(e.to_string()),
+            };
+            if let Err(e) = taken {
+                tracing::warn!(error = %e, "not going on with the pushes of the previous process");
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!(error = %e, "could not read how far the pushes were"),
+    }
+    let (services, data_dir) = (Arc::clone(services), data_dir.to_owned());
+    tokio::spawn(async move {
+        let mut changes = services.push_progress.changes();
+        let mut failing = false;
+        loop {
+            tokio::select! {
+                changed = changes.changed() => if changed.is_err() { return },
+                () = services.closing.begun() => return,
+            }
+            let (bytes, dir) = (services.push_progress.snapshot(), data_dir.clone());
+            // Not forced to the disk: a crash of the server leaves the file as it is.
+            let written =
+                tokio::task::spawn_blocking(move || write_whole(&dir, PUSH_FILE, &bytes, false));
+            let error = match written.await {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(e.to_string()),
+                Err(e) => Some(e.to_string()),
+            };
+            if let Some(error) = &error
+                && !failing
+            {
+                tracing::warn!(%error, "could not save how far the pushes are; after a crash some would not be made");
+            }
+            failing = error.is_some();
+            tokio::select! {
+                () = tokio::time::sleep(PUSH_SAVED_EVERY) => {}
+                () = services.closing.begun() => return,
+            }
+        }
+    })
+}
+
+/// Writes `bytes` to `data_dir/name`: to a temporary file first, renamed once it is written (and
+/// with `sync` on disk), and readable by the server's user only (it names users, rooms and
+/// events).
+fn write_whole(
+    data_dir: &std::path::Path,
+    name: &str,
+    bytes: &[u8],
+    sync: bool,
+) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
-    let path = data_dir.join(name);
     let tmp = data_dir.join(format!("{name}.tmp"));
-    let written = std::fs::OpenOptions::new()
+    let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o600)
-        .open(&tmp)
-        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
-        .and_then(|()| std::fs::rename(&tmp, &path));
-    match written {
+        .open(&tmp)?;
+    file.write_all(bytes)?;
+    if sync {
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, data_dir.join(name))
+}
+
+/// Writes a snapshot for the next process (see [`write_whole`]).
+fn save_snapshot(data_dir: &std::path::Path, name: &str, bytes: &[u8], what: &str) {
+    match write_whole(data_dir, name, bytes, true) {
         Ok(()) => tracing::info!(bytes = bytes.len(), "saved {what} for the next start"),
         Err(e) => tracing::warn!(error = %e, "could not save {what}; the next start goes without"),
     }

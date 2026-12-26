@@ -8,6 +8,10 @@
 //! so a slow or dead gateway (three attempts over seven seconds) delays only that pusher's
 //! notifications. A pusher gets its notifications in the order of the events, except that
 //! those of a catch-up can come after newer ones.
+//!
+//! What was dealt with and what still waits is kept in `Services::push_progress`: a stopping
+//! server lets the queues run dry, and the next process begins with a catch-up over what was
+//! left, also after a crash.
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
@@ -16,7 +20,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use asaroton_service::{Notification, Result as ServiceResult, Services};
+use asaroton_service::{
+    Notification, Result as ServiceResult, Services,
+    push_progress::{PusherKey, Resume, too_old},
+};
 use asaroton_store::{PushRecipient, Pusher, StoredEvent};
 use futures::StreamExt;
 use ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, events::StateEventType};
@@ -49,21 +56,18 @@ impl<K: Eq + Hash + Clone, J> PerKeyQueues<K, J> {
     }
 
     /// Queues a job; true when no task is draining this key's queue, so the caller starts
-    /// one. Past the cap the oldest waiting job is dropped (the second value says so).
-    fn push(&self, key: &K, job: J) -> (bool, bool) {
+    /// one. Past the cap the oldest waiting job is dropped (the second value).
+    fn push(&self, key: &K, job: J) -> (bool, Option<J>) {
         let mut queues = self.queues.lock();
         match queues.get_mut(key) {
             Some(queue) => {
                 queue.push_back(job);
-                let dropped = queue.len() > self.cap;
-                if dropped {
-                    queue.pop_front();
-                }
-                (false, dropped)
+                let over = queue.len() > self.cap;
+                (false, over.then(|| queue.pop_front()).flatten())
             }
             None => {
                 queues.insert(key.clone(), VecDeque::from([job]));
-                (true, false)
+                (true, None)
             }
         }
     }
@@ -82,11 +86,19 @@ impl<K: Eq + Hash + Clone, J> PerKeyQueues<K, J> {
 }
 
 /// A pusher, as its queue knows it.
-type PusherKey = (OwnedUserId, String, String);
+fn key_of(pusher: &Pusher) -> PusherKey {
+    (
+        pusher.user_id.clone(),
+        pusher.app_id.clone(),
+        pusher.pushkey.clone(),
+    )
+}
 
 /// Keep the stable event ID even if an outlier gets a new stream position.
 struct QueuedNotification {
     event_id: OwnedEventId,
+    /// The event's stream position when this was made, as `Services::push_progress` knows it.
+    at: i64,
     recipient: PushRecipient,
     body: Value,
 }
@@ -185,20 +197,23 @@ impl Claims {
 
 impl Pushing {
     fn enqueue(&self, (pusher, notification): Push) {
-        let key: PusherKey = (
-            pusher.user_id.clone(),
-            pusher.app_id.clone(),
-            pusher.pushkey.clone(),
-        );
+        let key = key_of(&pusher);
+        self.services.push_progress.queued(&key, notification.at);
         let (start, dropped) = self.queues.push(&key, (Arc::new(pusher), notification));
-        if dropped {
+        if let Some((_, dropped)) = dropped {
+            self.services.push_progress.delivered(&key, dropped.at);
             tracing::warn!(user = %key.0, app = %key.1, "push gateway too far behind: its oldest notification was dropped");
         }
         if start {
             let this = self.clone();
             tokio::spawn(async move {
+                let progress = &this.services.push_progress;
                 while let Some((pusher, notification)) = this.queues.next(&key) {
-                    deliver(&this.services, &this.outbound, &pusher, &notification).await;
+                    if !deliver(&this.services, &this.outbound, &pusher, &notification).await {
+                        progress.give_up(&key);
+                        return;
+                    }
+                    progress.delivered(&key, notification.at);
                 }
             });
         }
@@ -211,6 +226,43 @@ struct CatchUp {
     from: i64,
     upto: i64,
     skip: HashSet<i64>,
+    /// What a previous process left (`from` and `skip` are its as well).
+    left: Option<Resume>,
+}
+
+impl CatchUp {
+    /// Whether the event at `at` is still to be pushed to everyone.
+    fn is_open(&self, at: i64) -> bool {
+        !self.skip.contains(&at) && self.left.as_ref().is_none_or(|left| at > left.upto)
+    }
+
+    /// The pushers that wait for the event at `at` since before the restart.
+    fn waiting(&self, at: i64) -> Option<&HashSet<PusherKey>> {
+        self.left.as_ref()?.waiting.get(&at)
+    }
+
+    /// Those of an event's notifications that are still to be sent: not what waited over a
+    /// restart and has been read meanwhile.
+    async fn still_wanted(
+        &self,
+        services: &Services,
+        ev: &StoredEvent,
+        pushes: Vec<Push>,
+    ) -> ServiceResult<Vec<Push>> {
+        if self.left.is_none() {
+            return Ok(pushes);
+        }
+        let waiting = self.waiting(ev.stream_ordering);
+        let mut out = Vec::new();
+        for push in pushes {
+            let wanted = self.is_open(ev.stream_ordering)
+                || waiting.is_some_and(|keys| keys.contains(&key_of(&push.0)));
+            if wanted && !services.has_read(&push.0.user_id, ev).await? {
+                out.push(push);
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// The live worker's place in the event stream.
@@ -232,14 +284,28 @@ struct Live {
     /// Events at or below this position were handed to a catch-up; their notifications,
     /// still in the channel, are passed over.
     caught_up_to: i64,
+    /// The server stops, and every event there was to be told of was taken.
+    all_taken: bool,
 }
 
 impl Live {
     /// The next live event to work on, with the users who have a pusher; `None` when the
     /// server shuts down. Lost notifications are handed to the catch-up on the way.
     async fn next(&mut self) -> Option<(OwnedRoomId, i64, Arc<HashSet<OwnedUserId>>)> {
+        let services = Arc::clone(&self.services);
+        let progress = &services.push_progress;
         loop {
-            match self.rx.recv().await {
+            let received = tokio::select! {
+                // What the channel holds comes first.
+                biased;
+                received = self.rx.recv() => received,
+                () = progress.winding_up(), if !self.all_taken => {
+                    self.all_taken = true;
+                    progress.all_taken();
+                    continue;
+                }
+            };
+            match received {
                 Ok(n) => {
                     let Notification::RoomEvent {
                         room_id,
@@ -263,11 +329,12 @@ impl Live {
                             self.floor = self.floor.max(oldest);
                         }
                     }
-                    if !push {
-                        continue;
+                    progress.begin(at);
+                    if *push {
+                        self.with_pushers.refresh(&self.services).await;
                     }
-                    self.with_pushers.refresh(&self.services).await;
-                    if self.with_pushers.users.is_empty() {
+                    if !push || self.with_pushers.users.is_empty() {
+                        progress.done(at);
                         continue;
                     }
                     return Some((room_id.clone(), at, Arc::clone(&self.with_pushers.users)));
@@ -292,10 +359,12 @@ impl Live {
                     let skip: HashSet<i64> = self.seen.range(..=upto).copied().collect();
                     self.seen.retain(|&at| at > upto);
                     if upto > self.floor {
+                        progress.catch_up_begins(self.floor);
                         let _ = self.catch_up.send(CatchUp {
                             from: self.floor,
                             upto,
                             skip,
+                            left: None,
                         });
                     }
                     self.floor = self.floor.max(upto);
@@ -322,6 +391,22 @@ async fn worker(services: Arc<Services>, outbound: Outbound) {
         .stream_positions()
         .await
         .map_or(0, |p| p.events);
+    let mut caught_up_to = 0;
+    if let Some(left) = services.push_progress.start(floor) {
+        tracing::info!(
+            from = left.from,
+            upto = floor,
+            waiting = left.waiting.len(),
+            "looking for the pushes that the previous process left"
+        );
+        caught_up_to = floor;
+        let _ = catch_up.send(CatchUp {
+            from: left.from,
+            upto: floor,
+            skip: left.seen.clone(),
+            left: Some(left),
+        });
+    }
     let live = Live {
         rx,
         services: Arc::clone(&services),
@@ -333,7 +418,8 @@ async fn worker(services: Arc<Services>, outbound: Outbound) {
         catch_up,
         floor,
         seen: BTreeSet::new(),
-        caught_up_to: 0,
+        caught_up_to,
+        all_taken: false,
         claims: Arc::clone(&pushing.claims),
     };
     // Several events at a time, their notifications queued in the order of the events.
@@ -344,19 +430,21 @@ async fn worker(services: Arc<Services>, outbound: Outbound) {
     .map(|(room_id, at, users)| {
         let services = Arc::clone(&services);
         async move {
-            handle_event(&services, &room_id, at, &users)
+            let pushes = handle_event(&services, &room_id, at, &users)
                 .await
                 .unwrap_or_else(|e| {
                     tracing::warn!(%room_id, error = %e, "push delivery failed");
                     Vec::new()
-                })
+                });
+            (at, pushes)
         }
     })
     .buffered(PARALLEL)
-    .for_each(|pushes| {
+    .for_each(|(at, pushes)| {
         for push in pushes {
             pushing.enqueue(push);
         }
+        services.push_progress.done(at);
         std::future::ready(())
     })
     .await;
@@ -373,6 +461,7 @@ async fn catch_up_worker(pushing: Pushing, mut jobs: mpsc::UnboundedReceiver<Cat
         with_pushers.refresh(&pushing.services).await;
         catch_up(&pushing, &job, &with_pushers.users).await;
         pushing.claims.done(job.upto);
+        pushing.services.push_progress.catch_up_ends(job.upto);
     }
 }
 
@@ -399,26 +488,33 @@ async fn catch_up(pushing: &Pushing, job: &CatchUp, with_pushers: &Arc<HashSet<O
         let Some(last) = batch.last().map(|e| e.stream_ordering) else {
             return;
         };
+        let now = asaroton_store::now_ts();
         let todo = batch.into_iter().filter(|ev| {
-            !job.skip.contains(&ev.stream_ordering)
+            let at = ev.stream_ordering;
+            (job.is_open(at) || job.waiting(at).is_some())
                 && (!ev.outlier || invitee_of(&ev.pdu).is_some())
-                && pushing.claims.take(ev.stream_ordering)
+                && !(job.left.is_some() && too_old(ev, now))
+                && pushing.claims.take(at)
         });
         futures::stream::iter(todo)
             .map(|ev| async move {
-                let room_id = ev.pdu.room_id().to_owned();
-                pushes_for_event(services, &room_id, ev, with_pushers)
-                    .await
-                    .unwrap_or_else(|e| {
-                        tracing::warn!(%room_id, error = %e, "push delivery failed");
-                        Vec::new()
-                    })
+                let (at, room_id) = (ev.stream_ordering, ev.pdu.room_id().to_owned());
+                let pushes = async {
+                    let pushes = pushes_for_event(services, &room_id, &ev, with_pushers).await?;
+                    job.still_wanted(services, &ev, pushes).await
+                };
+                let pushes = pushes.await.unwrap_or_else(|e| {
+                    tracing::warn!(%room_id, error = %e, "push delivery failed");
+                    Vec::new()
+                });
+                (at, pushes)
             })
             .buffered(PARALLEL)
-            .for_each(|pushes| {
+            .for_each(|(at, pushes)| {
                 for push in pushes {
                     pushing.enqueue(push);
                 }
+                services.push_progress.done(at);
                 std::future::ready(())
             })
             .await;
@@ -452,7 +548,7 @@ async fn handle_event(
             _ => return Ok(Vec::new()),
         },
     };
-    pushes_for_event(services, room_id, ev, with_pushers).await
+    pushes_for_event(services, room_id, &ev, with_pushers).await
 }
 
 /// Who of the room's members (and the user an invitation is for) is to be notified of `ev`:
@@ -460,7 +556,7 @@ async fn handle_event(
 async fn pushes_for_event(
     services: &Services,
     room_id: &RoomId,
-    ev: asaroton_store::StoredEvent,
+    ev: &StoredEvent,
     with_pushers: &HashSet<OwnedUserId>,
 ) -> ServiceResult<Vec<Push>> {
     enum Recipient {
@@ -538,7 +634,7 @@ async fn pushes_for_event(
             continue;
         }
         let (ruleset, ctx) = services.push_rule_context(room_id, &user_id).await?;
-        let Some(tweaks) = services.push_tweaks_for(&ruleset, &ctx, &ev).await else {
+        let Some(tweaks) = services.push_tweaks_for(&ruleset, &ctx, ev).await else {
             continue;
         };
         // A delayed worker can see members who joined after this event.
@@ -546,7 +642,7 @@ async fn pushes_for_event(
         // the earlier membership in that case. An invitee need not be joined.
         if matches!(recipient, Recipient::JoinedAt(at) if at > ev.stream_ordering)
             && services
-                .membership_at_events(&user_id, std::slice::from_ref(&ev))
+                .membership_at_events(&user_id, std::slice::from_ref(ev))
                 .await?
                 .first()
                 .is_none_or(|membership| membership != "join")
@@ -556,6 +652,7 @@ async fn pushes_for_event(
         let unread = unread_total(services, &user_id).await;
         let notification = Arc::new(QueuedNotification {
             event_id: ev.event_id().to_owned(),
+            at: ev.stream_ordering,
             recipient: match recipient {
                 Recipient::Invitee => PushRecipient::Invitee {
                     stream_ordering: ev.stream_ordering,
@@ -563,7 +660,7 @@ async fn pushes_for_event(
                 },
                 Recipient::JoinedAt(_) => PushRecipient::Joined,
             },
-            body: build_notification(services, room_id, &ev, &user_id, tweaks, unread).await?,
+            body: build_notification(services, room_id, ev, &user_id, tweaks, unread).await?,
         });
         out.extend(pushers.into_iter().map(|p| (p, Arc::clone(&notification))));
     }
@@ -651,14 +748,15 @@ async fn build_notification(
 }
 
 /// POST the notification to one pusher's gateway. Its reply applies to that registration.
+/// False when the server stops and the gateway does not take it: the next process tries again.
 async fn deliver(
     services: &Services,
     outbound: &Outbound,
     pusher: &Pusher,
     notification: &QueuedNotification,
-) {
+) -> bool {
     let Some(url) = pusher.data.get("url").and_then(Value::as_str) else {
-        return;
+        return true;
     };
     // The gateway URL is the user's choice: it may only lead to a public address (or one
     // the operator exempted).
@@ -667,7 +765,7 @@ async fn deliver(
         Err(error) => {
             // The parser reports the reason without the potentially sensitive gateway URL.
             tracing::warn!(user = %pusher.user_id, app = %pusher.app_id, %error, "not pushing to this gateway");
-            return;
+            return true;
         }
     };
     let format = pusher.data.get("format").and_then(Value::as_str);
@@ -705,7 +803,7 @@ async fn deliver(
             .push_is_current(pusher, &notification.event_id, notification.recipient)
             .await
         {
-            Ok(false) => return,
+            Ok(false) => return true,
             Ok(true) => Some(
                 outbound
                     .request(reqwest::Method::POST, target.clone())
@@ -740,7 +838,7 @@ async fn deliver(
                         }
                     }
                 }
-                return;
+                return true;
             }
             Some(Ok(resp)) => {
                 tracing::debug!(user = %pusher.user_id, app = %pusher.app_id, status = %resp.status(), attempt, "push gateway error");
@@ -752,9 +850,12 @@ async fn deliver(
                 tracing::warn!(user = %pusher.user_id, app = %pusher.app_id, attempt, "could not verify push before delivery");
             }
         }
-        tokio::time::sleep(delay).await;
-        delay *= 2;
+        tokio::select! {
+            () = tokio::time::sleep(delay) => delay *= 2,
+            () = services.closing.begun() => return attempt == 2,
+        }
     }
+    true
 }
 
 /// The most of a push gateway's answer that is read: it is a short list of rejected pushkeys.
@@ -820,27 +921,27 @@ mod tests {
     fn a_queue_per_key_drained_in_order_by_one_task() {
         let q: PerKeyQueues<&str, u32> = PerKeyQueues::new(2);
         // the first job of a key starts a task; more jobs join its queue
-        assert_eq!(q.push(&"a", 1), (true, false));
-        assert_eq!(q.push(&"a", 2), (false, false));
+        assert_eq!(q.push(&"a", 1), (true, None));
+        assert_eq!(q.push(&"a", 2), (false, None));
         assert_eq!(
             q.push(&"b", 10),
-            (true, false),
+            (true, None),
             "another key has a task of its own"
         );
         // the task takes the jobs in order; while it works on the last one, the key stays
         // known and a new job joins the queue rather than starting a second task
         assert_eq!(q.next(&"a"), Some(1));
         assert_eq!(q.next(&"a"), Some(2));
-        assert_eq!(q.push(&"a", 3), (false, false));
+        assert_eq!(q.push(&"a", 3), (false, None));
         assert_eq!(q.next(&"a"), Some(3));
         // empty: the task ends and the key is forgotten, the next job starts a new task
         assert_eq!(q.next(&"a"), None);
-        assert_eq!(q.push(&"a", 4), (true, false));
+        assert_eq!(q.push(&"a", 4), (true, None));
         // past the cap the oldest waiting job goes, not the one being worked on
         assert_eq!(q.next(&"b"), Some(10));
-        assert_eq!(q.push(&"b", 11), (false, false));
-        assert_eq!(q.push(&"b", 12), (false, false));
-        assert_eq!(q.push(&"b", 13), (false, true));
+        assert_eq!(q.push(&"b", 11), (false, None));
+        assert_eq!(q.push(&"b", 12), (false, None));
+        assert_eq!(q.push(&"b", 13), (false, Some(11)));
         assert_eq!(q.next(&"b"), Some(12));
         assert_eq!(q.next(&"b"), Some(13));
         assert_eq!(q.next(&"b"), None);

@@ -220,6 +220,25 @@ impl ReadMarks {
 }
 
 impl Services {
+    async fn read_marks(&self, room_id: &RoomId, user: &UserId) -> Result<ReadMarks> {
+        let mut marks = ReadMarks::default();
+        for r in self.store.user_receipts(room_id, user).await? {
+            if !matches!(r.receipt_type.as_str(), "m.read" | "m.read.private") {
+                continue;
+            }
+            let Some(ev) = self.store.get_event(&r.event_id).await? else {
+                continue;
+            };
+            marks.add(r.thread_id.as_deref(), ev.stream_ordering);
+        }
+        Ok(marks)
+    }
+
+    /// Whether one of the user's receipts covers `ev`.
+    pub async fn has_read(&self, user: &UserId, ev: &StoredEvent) -> Result<bool> {
+        Ok(self.read_marks(ev.pdu.room_id(), user).await?.covers(ev))
+    }
+
     /// Unread counts for `user` in `room_id`, considering events up to `upto` (inclusive).
     pub async fn unread_counts(
         &self,
@@ -245,16 +264,7 @@ impl Services {
         ignored: &IgnoreList,
         rules: UnreadRules,
     ) -> Result<UnreadCounts> {
-        let mut marks = ReadMarks::default();
-        for r in self.store.user_receipts(room_id, user).await? {
-            if !matches!(r.receipt_type.as_str(), "m.read" | "m.read.private") {
-                continue;
-            }
-            let Some(ev) = self.store.get_event(&r.event_id).await? else {
-                continue;
-            };
-            marks.add(r.thread_id.as_deref(), ev.stream_ordering);
-        }
+        let marks = self.read_marks(room_id, user).await?;
         let member_since = if marks.unthreaded.is_none() {
             self.store
                 .get_membership(room_id, user)
