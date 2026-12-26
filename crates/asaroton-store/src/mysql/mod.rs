@@ -54,6 +54,12 @@ crate::event_media::event_media_store!(
     "e.id=n.event_pk",
     "INSTR",
     (
+        "event_relations r JOIN events t ON t.event_hash=r.target_hash AND t.event_id=r.target_id
+          WHERE r.event_pk=e.id",
+        "r.relation_type",
+        "room_pk"
+    ),
+    (
         "m.server_hash=UNHEX(SHA2(",
         "m.media_hash=UNHEX(SHA2(",
         ",256))"

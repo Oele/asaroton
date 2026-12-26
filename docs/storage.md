@@ -112,7 +112,8 @@ a file by itself when nothing shows it any more.
 
 A file stays as long as a user of this server has it as avatar, or an event that is not deleted
 names it anywhere in its content. The table `event_media` has which events those are (the first 100
-files of an event). In an encrypted room the server cannot see that, and deletes the file. After
+files of an event). An edit does not count once the event that it edits is deleted, as clients do
+not show it any more. In an encrypted room the server cannot see that, and deletes the file. After
 the upgrade to the first version with this table, a background job goes through the events that
 were stored before, and logs one line when it is done. Until then all files of before the upgrade
 stay.

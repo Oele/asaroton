@@ -36,6 +36,11 @@ crate::event_media::event_media_store!(
     "event_id",
     "e.event_id=n.event_id",
     "instr",
+    (
+        "events t WHERE t.event_id=e.relation_target",
+        "e.relation_type",
+        "room_id"
+    ),
     ("m.server_name=", "m.media_id=", "")
 );
 crate::background::background_store!(

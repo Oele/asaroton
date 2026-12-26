@@ -7,8 +7,9 @@ On a throwaway server with a mock homeserver:
   * somebody else cannot, nor can anybody delete a file of another server or one that an
     administrator keeps; what was never uploaded is not found;
   * a file that is an avatar, or that an event names anywhere in its content, stays (409) until
-    the last of those is redacted or purged. An event of another server counts the same, and one
-    that was redacted before it came does not. Of an encrypted event the server knows nothing;
+    the last of those is redacted or purged. The edit of an event that is redacted does not count.
+    An event of another server counts the same, and one that was redacted before it came does not.
+    Of an encrypted event the server knows nothing;
   * for events from before the upgrade a job finds that out. Until it is done the files of before
     stay, and it goes on where it was after a restart.
 
@@ -149,6 +150,34 @@ def scenario(hs, peers):
     expect(twice, IN_USE, "a file that somebody else sent on")
     redact(second)
     expect(twice, DONE, "after that is redacted too")
+
+    def edit(uri, target, token=a, rel_type="m.replace"):
+        """Another caption for the picture `target`: a second event that names the file, twice."""
+        return send(image(uri, body="* another caption", **{
+            "m.new_content": image(uri, body="another caption"), "m.relates_to": {"rel_type": rel_type, "event_id": target}}), token=token)
+
+    captioned = upload()
+    original = send(image(captioned))
+    edits = [edit(captioned, original), edit(captioned, original)]
+    check(rows(captioned) == sorted([original, *edits]), "a picture and two edits of its caption are on file")
+    redact(edits[1])
+    expect(captioned, IN_USE, "a picture with an edit, and one that was redacted")
+    redact(original)
+    check(rows(captioned) == edits[:1], "after the redaction of the picture the edit is still on file")
+    expect(captioned, DONE, "but nothing shows the file")
+    for what, more in (
+            ("in another message too", lambda uri, target: send(image(uri))),
+            ("in what somebody else sent as an edit", lambda uri, target: edit(uri, target, b)),
+            ("in the thread under it", lambda uri, target: edit(uri, target, rel_type="m.thread")),
+            ("in an edit of a picture that is still there", lambda uri, target: edit(uri, send(image("mxc://elsewhere.test/x"))))):
+        captioned = upload()
+        original = send(image(captioned))
+        edit(captioned, original)
+        other = more(captioned, original)
+        redact(original)
+        expect(captioned, IN_USE, f"its picture is redacted, but the file is {what}")
+        redact(other)
+        expect(captioned, DONE, "after that is redacted too")
     of_room = upload()
     room.ask("PUT", f"{room.path}/state/m.room.avatar/", {"url": of_room})
     expect(of_room, IN_USE, "the picture of a room")
@@ -164,6 +193,14 @@ def scenario(hs, peers):
     expect(known, IN_USE, "a file that another server's message shows")
     assert room.push(far, room.redaction(far, cas, event_id)) == {}
     expect(known, DONE, "after its redaction")
+    known = upload()
+    event_id = room.event(far, cas, "m.room.message", image(known))
+    edit_id = room.event(far, cas, "m.room.message", image(known, **{
+        "m.new_content": image(known), "m.relates_to": {"rel_type": "m.replace", "event_id": event_id}}))
+    assert room.push(far, event_id) == {} and room.push(far, room.redaction(far, cas, event_id)) == {}
+    assert room.push(far, edit_id) == {}
+    check(rows(known) == [edit_id], "the edit of a message comes after the redaction of that message")
+    expect(known, DONE, "the file that both named")
     known = upload()
     before = room.tip()
     event_id = room.event(far, cas, "m.room.message", image(known), [before])
@@ -192,6 +229,7 @@ def scenario(hs, peers):
     early, shown, redacted, unused = (upload() for _ in range(4))
     events = [send(image(early)), send(image(shown)), send(image(redacted))]
     redact(events[2])
+    caption = edit(redacted, events[2])
     hs.stop()
     position = int(query(f"SELECT stream_ordering FROM events WHERE event_id = '{events[0]}'")[0][0])
     later = int(query(f"SELECT count(*) FROM events WHERE stream_ordering > {position}")[0][0])
@@ -223,7 +261,7 @@ def scenario(hs, peers):
     redact(event_id)
     expect(new, DONE, "and that after the redaction")
     go()
-    check(rows(shown) == [events[1]] and rows(redacted) == [], "the job has put the message on file, and not the redacted one")
+    check(rows(shown) == [events[1]] and rows(redacted) == [caption], "the job has put the message on file, and of the redacted one the edit")
     expect(shown, IN_USE, "a file that an event of before shows")
     expect(redacted, DONE, "one whose message was redacted")
     expect(unused, DONE, "one that nothing shows")
