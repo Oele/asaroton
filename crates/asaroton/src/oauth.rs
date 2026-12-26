@@ -662,8 +662,14 @@ impl Host for AsarotonHost {
                 },
             );
         }
-        // A replaced refresh token is deleted once its successor is used, so it is not told
-        // apart from an unknown one (the session survives a replay).
+        // A replaced refresh token is deleted once its successor is used. A session of an
+        // ordinary login does not come here.
+        if let Some(rt) = self.services.replaced_by(token).await.map_err(failed)?
+            && matches!(rt.grant, TokenGrant::Oauth { .. })
+            && let Some(session) = self.session(&rt.user_id, &rt.device_id, rt.grant).await?
+        {
+            return Ok(TokenStatus::Replaced { session });
+        }
         Ok(TokenStatus::Unknown)
     }
 

@@ -388,6 +388,10 @@ impl UserStore for MySqlStore {
         Self::get_refresh_token(self, token).await
     }
 
+    async fn newest_of_refresh_line(&self, line: &str) -> Result<Option<RefreshToken>> {
+        Self::newest_of_refresh_line(self, line).await
+    }
+
     async fn rotate_refresh_token(
         &self,
         source: &str,

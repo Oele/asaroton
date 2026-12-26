@@ -195,7 +195,7 @@ impl MySqlStore {
 
     pub async fn get_refresh_token(&self, token: &str) -> Result<Option<RefreshToken>> {
         let row = sqlx::query(
-            "SELECT CONVERT(u.user_id USING utf8mb4) AS user_id, CONVERT(r.device_id USING utf8mb4) AS device_id,
+            "SELECT CONVERT(r.token USING utf8mb4) AS token, CONVERT(u.user_id USING utf8mb4) AS user_id, CONVERT(r.device_id USING utf8mb4) AS device_id,
                 r.created_ts, r.expires_ts, CONVERT(r.next_token USING utf8mb4) AS next_token,
                 r.oauth_client_id, r.oauth_scope, r.legacy_oauth
              FROM refresh_tokens r JOIN users u ON u.id = r.user_pk
@@ -205,23 +205,22 @@ impl MySqlStore {
         .bind(token.as_bytes())
         .fetch_optional(&self.pool)
         .await?;
-        row.map(|r| {
-            Ok(RefreshToken {
-                token: token.to_owned(),
-                user_id: OwnedUserId::try_from(r.try_get::<String, _>("user_id")?)
-                    .map_err(|e| Error::Corrupt(e.to_string()))?,
-                device_id: OwnedDeviceId::from(r.try_get::<String, _>("device_id")?),
-                created_ts: r.try_get("created_ts")?,
-                expires_ts: r.try_get("expires_ts")?,
-                next_token: r.try_get("next_token")?,
-                grant: TokenGrant::from_columns(
-                    r.try_get("oauth_client_id")?,
-                    r.try_get("oauth_scope")?,
-                    r.try_get("legacy_oauth")?,
-                )?,
-            })
-        })
-        .transpose()
+        row.map(|r| refresh_token(&r)).transpose()
+    }
+
+    pub async fn newest_of_refresh_line(&self, line: &str) -> Result<Option<RefreshToken>> {
+        let row = sqlx::query(
+            "SELECT CONVERT(r.token USING utf8mb4) AS token, CONVERT(u.user_id USING utf8mb4) AS user_id, CONVERT(r.device_id USING utf8mb4) AS device_id,
+                r.created_ts, r.expires_ts, CONVERT(r.next_token USING utf8mb4) AS next_token,
+                r.oauth_client_id, r.oauth_scope, r.legacy_oauth
+             FROM refresh_tokens r JOIN users u ON u.id = r.user_pk
+             WHERE r.token > ? AND r.token < ? ORDER BY r.created_ts DESC LIMIT 1",
+        )
+        .bind(line.as_bytes())
+        .bind(crate::end_of_refresh_line(line).into_bytes())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|r| refresh_token(&r)).transpose()
     }
 
     pub async fn access_token_for_refresh_token(
@@ -351,6 +350,23 @@ async fn revoke_device_tokens(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+fn refresh_token(r: &sqlx::mysql::MySqlRow) -> Result<RefreshToken> {
+    Ok(RefreshToken {
+        token: r.try_get("token")?,
+        user_id: OwnedUserId::try_from(r.try_get::<String, _>("user_id")?)
+            .map_err(|e| Error::Corrupt(e.to_string()))?,
+        device_id: OwnedDeviceId::from(r.try_get::<String, _>("device_id")?),
+        created_ts: r.try_get("created_ts")?,
+        expires_ts: r.try_get("expires_ts")?,
+        next_token: r.try_get("next_token")?,
+        grant: TokenGrant::from_columns(
+            r.try_get("oauth_client_id")?,
+            r.try_get("oauth_scope")?,
+            r.try_get("legacy_oauth")?,
+        )?,
+    })
 }
 
 #[cfg(test)]

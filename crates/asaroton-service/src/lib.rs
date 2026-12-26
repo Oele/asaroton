@@ -38,6 +38,7 @@ pub mod push_progress;
 mod remote_devices;
 pub mod remote_profiles;
 pub mod renewal;
+mod replaced_tokens;
 pub mod report_alerts;
 pub mod rooms;
 pub mod rtc;
@@ -112,6 +113,8 @@ pub struct Services {
     pub presence: presence::PresenceMap,
     /// How far the push worker is.
     pub push_progress: push_progress::PushProgress,
+    /// The refresh tokens that were exchanged last.
+    exchanged: replaced_tokens::Exchanged,
     pub appservices: appservice::AppserviceRegistry,
     /// The authentication service, when authentication is delegated to it.
     pub mas: Option<Arc<asaroton_auth::mas::MasClient>>,
@@ -252,6 +255,7 @@ impl Services {
             typing: typing::TypingState::default(),
             presence: presence::PresenceMap::default(),
             push_progress: push_progress::PushProgress::default(),
+            exchanged: replaced_tokens::Exchanged::default(),
             sliding_sync: sliding_sync::SlidingSyncConnections::default(),
             delayed: delayed_events::DelayedEvents::default(),
             rtc: rtc::RtcState::new(config.rtc.as_ref()),

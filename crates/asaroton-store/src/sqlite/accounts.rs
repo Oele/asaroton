@@ -298,23 +298,21 @@ impl SqliteStore {
         .bind(token)
         .fetch_optional(&self.readers)
         .await?;
-        row.map(|r| {
-            Ok(RefreshToken {
-                grant: TokenGrant::from_columns(
-                    r.try_get("oauth_client_id")?,
-                    r.try_get("oauth_scope")?,
-                    r.try_get("legacy_oauth")?,
-                )?,
-                token: r.try_get("token")?,
-                user_id: OwnedUserId::try_from(r.try_get::<String, _>("user_id")?)
-                    .map_err(|e| Error::Corrupt(e.to_string()))?,
-                device_id: OwnedDeviceId::from(r.try_get::<String, _>("device_id")?),
-                created_ts: r.try_get("created_ts")?,
-                expires_ts: r.try_get("expires_ts")?,
-                next_token: r.try_get("next_token")?,
-            })
-        })
-        .transpose()
+        row.map(|r| refresh_token(&r)).transpose()
+    }
+
+    pub async fn newest_of_refresh_line(&self, line: &str) -> Result<Option<RefreshToken>> {
+        let row = sqlx::query(
+            "SELECT token, user_id, device_id, created_ts, expires_ts, next_token,
+                                      oauth_client_id, oauth_scope, legacy_oauth
+                               FROM refresh_tokens WHERE token > ? AND token < ?
+                               ORDER BY created_ts DESC LIMIT 1",
+        )
+        .bind(line)
+        .bind(crate::end_of_refresh_line(line))
+        .fetch_optional(&self.readers)
+        .await?;
+        row.map(|r| refresh_token(&r)).transpose()
     }
 
     pub async fn revoke_refresh_token_predecessor(
@@ -459,4 +457,21 @@ pub(super) async fn delete_device(
         .execute(conn)
         .await?;
     Ok(())
+}
+
+fn refresh_token(r: &sqlx::sqlite::SqliteRow) -> Result<RefreshToken> {
+    Ok(RefreshToken {
+        grant: TokenGrant::from_columns(
+            r.try_get("oauth_client_id")?,
+            r.try_get("oauth_scope")?,
+            r.try_get("legacy_oauth")?,
+        )?,
+        token: r.try_get("token")?,
+        user_id: OwnedUserId::try_from(r.try_get::<String, _>("user_id")?)
+            .map_err(|e| Error::Corrupt(e.to_string()))?,
+        device_id: OwnedDeviceId::from(r.try_get::<String, _>("device_id")?),
+        created_ts: r.try_get("created_ts")?,
+        expires_ts: r.try_get("expires_ts")?,
+        next_token: r.try_get("next_token")?,
+    })
 }

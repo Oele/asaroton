@@ -319,6 +319,9 @@ pub trait UserStore:
     async fn delete_device_tokens(&self, user_id: &UserId, device_id: &DeviceId) -> Result<()>;
     async fn create_refresh_token(&self, token: RefreshToken) -> Result<()>;
     async fn get_refresh_token(&self, token: &str) -> Result<Option<RefreshToken>>;
+    /// The newest refresh token that begins with `line`, what the tokens that replace each other
+    /// have in common.
+    async fn newest_of_refresh_line(&self, line: &str) -> Result<Option<RefreshToken>>;
     /// Rotate a current refresh token for an active account, or return its existing pair.
     /// The source, successor, and predecessor revocation are checked and committed together.
     async fn rotate_refresh_token(
@@ -1766,6 +1769,11 @@ pub fn state_key(event_type: StateEventType, state_key: &str) -> (StateEventType
 /// Helper to turn an owned user id and the Rust-side membership string into a store filter.
 pub fn membership_str(m: &ruma::events::room::member::MembershipState) -> String {
     m.to_string()
+}
+
+/// What comes after every token that begins with `line`: the rest of one is letters and digits.
+pub(crate) fn end_of_refresh_line(line: &str) -> String {
+    format!("{line}\u{7f}")
 }
 
 /// Build an `OwnedUserId`-keyed list from raw strings, skipping corrupt rows with a warning.

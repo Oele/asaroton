@@ -1,6 +1,9 @@
 //! Accounts and sessions: registration, password login, devices and tokens.
 
-use asaroton_auth::{Sender, generate_device_id, generate_token, hash_password, verify_password};
+use asaroton_auth::{
+    Sender, generate_device_id, generate_refresh_token, generate_token, hash_password,
+    verify_password,
+};
 use asaroton_store::{
     Device, NewDeviceSession, NewUser, RefreshRotation, RegistrationEmail, User, now_ts,
 };
@@ -78,7 +81,7 @@ impl Session {
             user_id: user_id.to_owned(),
             device_id,
             access_token: generate_token("tsa"),
-            refresh_token: refreshable.then(|| generate_token("tsr")),
+            refresh_token: refreshable.then(|| generate_refresh_token(None)),
             expires_in_ms: refreshable.then_some(REFRESHABLE_TOKEN_LIFETIME_MS),
         }
     }
@@ -708,12 +711,12 @@ impl Services {
             .rotate_refresh_token(
                 refresh_token,
                 &generate_token("tsa"),
-                &generate_token("tsr"),
+                &generate_refresh_token(Some(refresh_token)),
                 REFRESHABLE_TOKEN_LIFETIME_MS,
             )
             .await
             .map_err(session_write_error)?;
-        self.finish_refresh(rotation)
+        self.finish_refresh(refresh_token, rotation)
     }
 
     /// Rotate an administrative client's refresh token. A retry of a lost response must
@@ -734,16 +737,16 @@ impl Services {
                 refresh_token,
                 client_id,
                 &generate_token("tsa"),
-                &generate_token("tsr"),
+                &generate_refresh_token(Some(refresh_token)),
                 REFRESHABLE_TOKEN_LIFETIME_MS,
                 &self.config.oauth_admin_clients,
             )
             .await
             .map_err(session_write_error)?;
-        self.finish_refresh(rotation)
+        self.finish_refresh(refresh_token, rotation)
     }
 
-    fn finish_refresh(&self, rotation: RefreshRotation) -> Result<Session> {
+    fn finish_refresh(&self, exchanged: &str, rotation: RefreshRotation) -> Result<Session> {
         let tokens = match rotation {
             RefreshRotation::Rotated(tokens) => tokens,
             RefreshRotation::Unknown => {
@@ -755,6 +758,7 @@ impl Services {
             }
             RefreshRotation::Expired => return Err(Error::forbidden("Refresh token expired.")),
         };
+        self.exchanged.add(exchanged);
         for replaced in &tokens.revoked_access_tokens {
             self.auth.forget_token(replaced);
         }
