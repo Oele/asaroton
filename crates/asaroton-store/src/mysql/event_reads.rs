@@ -6,7 +6,7 @@ use ruma::{EventId, OwnedEventId, OwnedRoomId, ServerName};
 use sqlx::{AssertSqlSafe, types::Json};
 
 use super::{MySqlStore, events::EVENT_COLUMNS};
-use crate::{Error, Result, StoredEvent, StreamOrdering, postgres::EventRow};
+use crate::{Error, Result, StoredEvent, StreamOrdering, Ts, postgres::EventRow};
 
 #[cfg(test)]
 mod tests;
@@ -117,6 +117,29 @@ impl MySqlStore {
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(&self.pool)
         .await?;
+        decoded(rows)
+    }
+
+    pub async fn events_of_server(
+        &self,
+        server: &ServerName,
+        after: StreamOrdering,
+        received_by: Ts,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>> {
+        let mut rows = sqlx::query_as::<_, EventRow>(event_query(
+            "WHERE e.stream_ordering > ? AND e.received_ts <= ?
+             AND SUBSTRING(e.sender,LOCATE(0x3a,e.sender)+1) = ?
+             AND NOT e.outlier AND NOT e.rejected
+             ORDER BY e.stream_ordering DESC LIMIT ?",
+        ))
+        .bind(after.max(0))
+        .bind(received_by)
+        .bind(server.as_str().as_bytes())
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.reverse();
         decoded(rows)
     }
 

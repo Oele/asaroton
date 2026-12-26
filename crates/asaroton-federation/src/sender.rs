@@ -25,7 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use asaroton_store::{DestinationState, OutboxItem, OutboxKind, Ts, now_ts};
+use asaroton_store::{DestinationState, KEPT_PDU, OutboxItem, OutboxKind, Ts, now_ts};
 use dashmap::DashMap;
 use parking_lot::Mutex;
 use ruma::{
@@ -46,7 +46,7 @@ const MAX_ITEMS: usize = MAX_PDUS + MAX_EDUS;
 const MIN_RETRY: Duration = Duration::from_secs(2);
 const MAX_RETRY: Duration = Duration::from_hours(1);
 /// A local storage failure does not change the destination's retry interval.
-const STORE_RETRY: Duration = Duration::from_secs(5);
+pub(crate) const STORE_RETRY: Duration = Duration::from_secs(5);
 /// Contact from a destination brings its next try forward at most once in this time, so a
 /// server that can reach us while we cannot reach it is not tried much more often than the
 /// backoff says.
@@ -221,6 +221,17 @@ impl Federation {
         destinations: Vec<OwnedServerName>,
         event_id: &ruma::EventId,
     ) {
+        if let Err(e) = self.try_queue_pdu(destinations, event_id).await {
+            tracing::error!(error = %e, "could not enqueue PDU");
+        }
+    }
+
+    /// [`Self::queue_pdu`] for who can do something about a failure.
+    pub(crate) async fn try_queue_pdu(
+        self: &Arc<Self>,
+        destinations: Vec<OwnedServerName>,
+        event_id: &ruma::EventId,
+    ) -> crate::Result<()> {
         let destinations: Vec<OwnedServerName> = destinations
             .into_iter()
             .filter(|d| {
@@ -229,20 +240,16 @@ impl Federation {
             })
             .collect();
         if destinations.is_empty() {
-            return;
+            return Ok(());
         }
-        if let Err(e) = self
-            .services
+        self.services
             .store
             .enqueue_pdu(&destinations, event_id)
-            .await
-        {
-            tracing::error!(error = %e, "could not enqueue PDU");
-            return;
-        }
+            .await?;
         for d in &destinations {
             self.sender.notify(self, d, true);
         }
+        Ok(())
     }
 
     /// Queue an EDU for the given destinations.
@@ -275,8 +282,9 @@ impl Federation {
     }
 }
 
-/// EDUs that must not be held back: to-device messages carry call signalling and room keys.
-const URGENT_EDU_TYPES: &[&str] = &["m.direct_to_device"];
+/// EDUs that must not be held back: to-device messages carry call signalling and room keys, and
+/// a kept event is an event.
+const URGENT_EDU_TYPES: &[&str] = &["m.direct_to_device", KEPT_PDU];
 
 fn is_urgent_edu(edu_type: &str) -> bool {
     URGENT_EDU_TYPES.contains(&edu_type)
@@ -467,6 +475,20 @@ async fn build_batch(
                         tracing::error!(%event_id, error = %e, "decoding queued event");
                     }
                     Err(e) => return Err(e),
+                }
+            }
+            OutboxKind::Edu(json) if json["edu_type"] == KEPT_PDU => {
+                if pdus.len() == MAX_PDUS {
+                    // It waits for the next transaction.
+                    continue;
+                }
+                urgent = true;
+                let pdu = json["content"]["pdu"].as_str().unwrap_or_default();
+                match RawValue::from_string(pdu.to_owned()) {
+                    Ok(raw) => pdus.push(raw),
+                    Err(error) => {
+                        tracing::error!(row = item.id, %error, "decoding a queued event of a deleted room");
+                    }
                 }
             }
             OutboxKind::Edu(json) => {
@@ -1057,6 +1079,36 @@ mod tests {
                 Err(asaroton_store::Error::Database(sqlx::Error::PoolClosed))
             ));
         }
+    }
+
+    #[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+    async fn an_event_kept_from_a_deleted_room_is_sent_as_an_event(pool: sqlx::PgPool) {
+        let store = asaroton_store::PostgresStore::from_pool(pool);
+        let kept = |id: i64, pdu: String| OutboxItem {
+            id,
+            destination: ruma::owned_server_name!("peer.example"),
+            kind: OutboxKind::Edu(
+                serde_json::json!({"edu_type": KEPT_PDU, "content": {"pdu": pdu}}),
+            ),
+            created_ts: 1,
+        };
+        // Byte for byte: a number beyond what a JSON number holds elsewhere stays as it is.
+        let text = r#"{"depth":9007199254740993,"type":"m.room.member"}"#;
+        let one = build_batch(&store, vec![kept(1, text.into()), kept(2, "{".into())])
+            .await
+            .unwrap();
+        assert_eq!(one.pdus.iter().map(|p| p.get()).collect::<Vec<_>>(), [text]);
+        assert!(one.edus.is_empty() && one.urgent);
+        // One that cannot be read holds up nothing.
+        assert_eq!(one.ids, [1, 2]);
+
+        // No more events than a transaction may have; the rest stay queued.
+        let many = (1..=60)
+            .map(|id| kept(id, format!("{{\"n\":{id}}}")))
+            .collect();
+        let many = build_batch(&store, many).await.unwrap();
+        assert_eq!(many.pdus.len(), MAX_PDUS);
+        assert_eq!(many.ids, (1..=50).collect::<Vec<i64>>());
     }
 
     fn reply(status: u16, retry_after: Option<u64>, body: &str) -> TransactionReply {

@@ -488,14 +488,16 @@ impl Services {
                 other => other.into(),
             }
         })?;
+        let fan_out = self.fan_outs.begin(room_id);
         self.federation()
             .take_in_own_event(&signed, &now.version)
             .await?;
-        self.tell_other_servers(&signed);
-        self.store
-            .get_event(signed.event_id())
-            .await?
-            .ok_or_else(|| Error::internal("an invitation that was taken in is not there"))
+        let stored = self.store.get_event(signed.event_id()).await;
+        if let Ok(Some(stored)) = &stored {
+            fan_out.stored(stored.stream_ordering);
+        }
+        self.tell_other_servers(&signed, fan_out);
+        stored?.ok_or_else(|| Error::internal("an invitation that was taken in is not there"))
     }
 
     /// An invitation for a user of this server, whom [`Self::check_invitee`] has found to exist.

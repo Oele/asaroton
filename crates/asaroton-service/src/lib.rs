@@ -22,6 +22,7 @@ pub mod e2ee;
 pub mod email;
 pub mod erasure;
 mod error;
+pub mod fan_out;
 pub mod federation_hooks;
 pub mod invite_filter;
 pub mod media;
@@ -115,6 +116,8 @@ pub struct Services {
     pub presence: presence::PresenceMap,
     /// How far the push worker is.
     pub push_progress: push_progress::PushProgress,
+    /// This server's events on their way into the queues for the other servers.
+    pub fan_outs: fan_out::FanOuts,
     /// The refresh tokens that were exchanged last.
     exchanged: replaced_tokens::Exchanged,
     pub appservices: appservice::AppserviceRegistry,
@@ -261,6 +264,7 @@ impl Services {
             typing: typing::TypingState::default(),
             presence: presence::PresenceMap::default(),
             push_progress: push_progress::PushProgress::default(),
+            fan_outs: fan_out::FanOuts::default(),
             exchanged: replaced_tokens::Exchanged::default(),
             sliding_sync: sliding_sync::SlidingSyncConnections::default(),
             delayed: delayed_events::DelayedEvents::default(),

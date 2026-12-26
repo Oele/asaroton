@@ -1356,21 +1356,17 @@ impl Federation {
             }
         };
         let ours: Vec<OwnedEventId> = match store
-            .sticky_events(
+            .sticky_events_of_server(
                 room_id,
                 asaroton_store::now_ts() + 1000,
-                i64::MIN,
-                i64::MAX,
+                &self.services.config.server_name,
                 STICKY_PUSH_MAX,
             )
             .await
         {
             Ok(events) => events
                 .into_iter()
-                .filter(|e| {
-                    e.pdu.sender().server_name() == self.services.config.server_name
-                        && !erased.contains_key(e.pdu.sender())
-                })
+                .filter(|e| !erased.contains_key(e.pdu.sender()))
                 .map(|e| e.event_id().to_owned())
                 .collect(),
             Err(e) => {

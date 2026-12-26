@@ -8,7 +8,9 @@ use sqlx::{AssertSqlSafe, types::Json};
 
 use super::SqliteStore;
 use crate::postgres::{EVENT_COLUMNS, EventRow};
-use crate::{AuthCiter, Direction, Error, Result, StoredEvent, StreamOrdering, history, parse_ids};
+use crate::{
+    AuthCiter, Direction, Error, Result, StoredEvent, StreamOrdering, Ts, history, parse_ids,
+};
 
 fn event_select(clause: &'static str) -> AssertSqlSafe<String> {
     AssertSqlSafe(format!(
@@ -216,6 +218,29 @@ impl SqliteStore {
             .fetch_all(&self.readers)
             .await?,
         )
+    }
+
+    pub async fn events_of_server(
+        &self,
+        server: &ServerName,
+        after: StreamOrdering,
+        received_by: Ts,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>> {
+        let mut rows = sqlx::query_as::<_, EventRow>(event_select(
+            "WHERE e.stream_ordering > ? AND e.received_ts <= ?
+                AND substr(e.sender, instr(e.sender, ':') + 1) = ?
+                AND NOT e.outlier AND NOT e.rejected
+                ORDER BY e.stream_ordering DESC LIMIT ?",
+        ))
+        .bind(after.max(0))
+        .bind(received_by)
+        .bind(server.as_str())
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.readers)
+        .await?;
+        rows.reverse();
+        decoded(rows)
     }
 
     pub async fn events_for_appservices(

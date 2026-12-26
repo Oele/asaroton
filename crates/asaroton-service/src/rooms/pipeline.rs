@@ -24,7 +24,7 @@ use ruma::{
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
-use crate::{Error, Notification, Result, Services, rooms::power::StatePdus};
+use crate::{Error, Notification, Result, Services, fan_out::FanOut, rooms::power::StatePdus};
 
 /// A request to create an event on behalf of a local user.
 #[derive(Clone, Debug)]
@@ -502,9 +502,11 @@ impl Services {
                     .collect(),
             ),
         };
+        let fan_out = self.fan_outs.begin(pdu.room_id());
         let persisted = self
             .persist_checked(event, &ctx.rules, &ctx.state, sent)
             .await?;
+        fan_out.stored(persisted.stream_ordering);
 
         // update the in-memory context for the next event in this batch
         if let Some((ty, key)) = pdu.state_tuple() {
@@ -533,7 +535,7 @@ impl Services {
         if super::guests::touches_guest_access(&pdu, &ctx.state, None) {
             self.recheck_guest_access(&ctx.room_id);
         }
-        self.tell_other_servers(&pdu);
+        self.tell_other_servers(&pdu, fan_out);
 
         Ok(StoredEvent {
             pdu,
@@ -547,16 +549,16 @@ impl Services {
         })
     }
 
-    /// Fan out an event of ours to the other servers in the room.
-    pub(super) fn tell_other_servers(&self, pdu: &Pdu) {
+    /// Fan out an event of ours, which is stored, to the other servers in the room.
+    pub(super) fn tell_other_servers(&self, pdu: &Pdu, fan_out: FanOut) {
         let hooks = self.federation();
-        let fanout = pdu.clone();
-        // The sender does not wait for this, but a stop does: until the event is in the queues
-        // for those servers, nothing else would send it to them.
+        let event = pdu.clone();
+        // The sender does not wait for this, but a stop does. What is not in the queues for
+        // those servers when the process ends is for the next one (see `fan_out`).
         let write = self.closing.write();
         tokio::spawn(async move {
-            hooks.on_new_event(&fanout).await;
-            drop(write);
+            hooks.on_new_event(&event).await;
+            drop((fan_out, write));
         });
     }
 

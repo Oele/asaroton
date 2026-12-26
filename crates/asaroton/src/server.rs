@@ -583,6 +583,7 @@ pub async fn serve(
     let store = connect_store(&config).await?;
     let legacy_media = legacy_media(&config, store.as_ref()).await?;
     let services = Services::new(service_config(&config, legacy_media)?, store).await?;
+    let fan_out_saver = keep_fan_outs(&services, &config.data_dir).await?;
     services.recover_admin_tasks().await?;
     services.prepare_announcements().await?;
     tracing::info!(server_name = %config.server_name, key = %services.signing_key.key_id(), "asaroton starting");
@@ -609,6 +610,7 @@ pub async fn serve(
             &federation_config(&config).allowed_internal_ranges,
         )
         .context("starting the push and application service workers")?;
+        drop(services.fan_outs.left_behind());
         None
     } else {
         let fed = Federation::new(Arc::clone(&services), federation_config(&config))
@@ -741,7 +743,7 @@ pub async fn serve(
         }
     }
     stop(&services, &handle, tasks, STOP_WITHIN, sfu.as_deref()).await;
-    let _ = push_progress_saver.await;
+    let _ = tokio::join!(push_progress_saver, fan_out_saver);
     save_snapshots(&services, &config.data_dir);
     if let Some(embedded) = oauth {
         embedded.shutdown().await;
@@ -838,15 +840,19 @@ const SLIDING_SYNC_FILE: &str = "sliding-sync-connections.json";
 const PRESENCE_FILE: &str = "presence.json";
 /// Where the server keeps how far the push worker is, also while it runs.
 const PUSH_FILE: &str = "push-progress.json";
-/// How long a change of that is not on disk at most. The pushes made in the last second before a
-/// crash are made again.
-const PUSH_SAVED_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+/// Where the server keeps up to where its events are queued for the other servers, also while it
+/// runs.
+const FAN_OUT_FILE: &str = "fan-out-progress.json";
+/// How long a change of those two is not on disk at most. The pushes made in the last second
+/// before a crash are made again, and the events of that second go out again.
+const SAVED_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Saves what lives only in memory but should outlast a restart, when the server stops and
 /// after the last answers went out: the sliding sync connections (their clients carry on
 /// instead of starting over with `M_UNKNOWN_POS` after every deploy), presence (status
-/// messages, other servers' presence, held-back pushes) and the notifications that push
-/// gateways did not take yet. The next process takes them back.
+/// messages, other servers' presence, held-back pushes), the notifications that push gateways
+/// did not take yet, and the events that are not queued for the other servers. The next process
+/// takes them back.
 fn save_snapshots(services: &Services, data_dir: &std::path::Path) {
     save_snapshot(
         data_dir,
@@ -865,6 +871,12 @@ fn save_snapshots(services: &Services, data_dir: &std::path::Path) {
         PUSH_FILE,
         &services.push_progress.snapshot(),
         "how far the pushes are",
+    );
+    save_snapshot(
+        data_dir,
+        FAN_OUT_FILE,
+        &services.fan_outs.snapshot(),
+        "up to where events are queued for other servers",
     );
 }
 
@@ -890,19 +902,63 @@ async fn keep_push_progress(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => tracing::warn!(error = %e, "could not read how far the pushes were"),
     }
+    let changes = services.push_progress.changes();
+    keep_saving(services, data_dir, PUSH_FILE, changes, |services| {
+        services.push_progress.snapshot()
+    })
+}
+
+/// The same for up to where this server's events are queued for the other servers. It is written
+/// once before anything is stored: without the file the next process would owe nothing.
+async fn keep_fan_outs(
+    services: &Arc<Services>,
+    data_dir: &std::path::Path,
+) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    let saved = match std::fs::read(data_dir.join(FAN_OUT_FILE)) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not read which events were queued for other servers");
+            None
+        }
+    };
+    let now = services.store.stream_positions().await?.events;
+    if let Err(e) = services.fan_outs.start(saved.as_deref(), now) {
+        tracing::warn!(error = %e, "not looking for events that the previous process did not queue for other servers");
+    }
+    let changes = services.fan_outs.changes();
+    if let Err(e) = write_whole(data_dir, FAN_OUT_FILE, &services.fan_outs.snapshot(), true) {
+        tracing::warn!(error = %e, "could not save up to where events are queued for other servers");
+    }
+    Ok(keep_saving(
+        services,
+        data_dir,
+        FAN_OUT_FILE,
+        changes,
+        |services| services.fan_outs.snapshot(),
+    ))
+}
+
+/// Writes the snapshot to the file, once a second at most, every time it has changed.
+fn keep_saving(
+    services: &Arc<Services>,
+    data_dir: &std::path::Path,
+    name: &'static str,
+    mut changes: tokio::sync::watch::Receiver<()>,
+    snapshot: fn(&Services) -> Vec<u8>,
+) -> tokio::task::JoinHandle<()> {
     let (services, data_dir) = (Arc::clone(services), data_dir.to_owned());
     tokio::spawn(async move {
-        let mut changes = services.push_progress.changes();
         let mut failing = false;
         loop {
             tokio::select! {
                 changed = changes.changed() => if changed.is_err() { return },
                 () = services.closing.begun() => return,
             }
-            let (bytes, dir) = (services.push_progress.snapshot(), data_dir.clone());
+            let (bytes, dir) = (snapshot(&services), data_dir.clone());
             // Not forced to the disk: a crash of the server leaves the file as it is.
             let written =
-                tokio::task::spawn_blocking(move || write_whole(&dir, PUSH_FILE, &bytes, false));
+                tokio::task::spawn_blocking(move || write_whole(&dir, name, &bytes, false));
             let error = match written.await {
                 Ok(Ok(())) => None,
                 Ok(Err(e)) => Some(e.to_string()),
@@ -911,11 +967,11 @@ async fn keep_push_progress(
             if let Some(error) = &error
                 && !failing
             {
-                tracing::warn!(%error, "could not save how far the pushes are; after a crash some would not be made");
+                tracing::warn!(%error, file = name, "could not save how far the work is; a crash would leave some of it undone");
             }
             failing = error.is_some();
             tokio::select! {
-                () = tokio::time::sleep(PUSH_SAVED_EVERY) => {}
+                () = tokio::time::sleep(SAVED_EVERY) => {}
                 () = services.closing.begun() => return,
             }
         }

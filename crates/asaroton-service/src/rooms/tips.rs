@@ -6,6 +6,7 @@
 //! member's server can add them without end. When there are more than one event can name, this
 //! server sends an event for no other reason than to tie them up (tracker #558).
 
+use asaroton_core::Pdu;
 use ruma::{
     OwnedUserId, RoomId, UserId,
     events::{StateEventType, TimelineEventType, room::member::MembershipState},
@@ -22,6 +23,11 @@ use crate::{Result, Services};
 
 /// The type of an event that only ties up others. Synapse sends the same.
 const TIE: &str = "org.matrix.dummy_event";
+
+/// Whether the event only ties up others.
+pub fn is_tie(pdu: &Pdu) -> bool {
+    pdu.event_type().to_string() == TIE
+}
 
 impl Services {
     /// Ties up tips of a room that has this many, when that is more than one event can name.

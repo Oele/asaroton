@@ -60,7 +60,7 @@ The API tables below also cover operations for which Ketesa has no control, incl
 | GET, DELETE | `rooms/{room}/forward_extremities` | Inspects local graph tips or trims them to one. |
 | GET, PUT | `rooms/{room}/block` | Reads or sets the local room admission block. |
 | POST | `join/{roomOrAlias}`, `rooms/{roomOrAlias}/make_room_admin` | Joins a local user or grants room power under that room version's authorization rules. |
-| DELETE | `rooms/{room}`, `v2/rooms/{room}` | The v1 response contains the shutdown result. The v2 response contains the durable job ID. |
+| DELETE | `rooms/{room}`, `v2/rooms/{room}` | The v1 response contains the shutdown result. The v2 response contains the durable job ID. What is still queued for other servers, such as the leaves of the local members, stays queued with its content until it is delivered or given up after a week. |
 | GET | `v2/rooms/{room}/delete_status`, `v2/rooms/delete_status/{id}` | Looks up local shutdown work and its recorded outcome. |
 | POST | `purge_history/{room}`, `purge_history/{room}/{event}` | Purges local history up to a boundary. |
 | GET | `purge_history_status/{id}` | Looks up a local purge result. |

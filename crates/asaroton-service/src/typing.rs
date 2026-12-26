@@ -84,18 +84,15 @@ impl TypingState {
         stopped
     }
 
-    /// Users currently typing in a room (expired entries pruned).
+    /// Users currently typing in a room. One whose time is up is left out and stays for
+    /// [`Self::expire`], which has to tell the others.
     pub fn typing_users(&self, room_id: &RoomId) -> Vec<OwnedUserId> {
-        let Some(mut room) = self.rooms.get_mut(room_id) else {
+        let Some(room) = self.rooms.get(room_id) else {
             return Vec::new();
         };
         let now = Instant::now();
-        let before = room.users.len();
-        room.users.retain(|_, exp| *exp > now);
-        if room.users.len() != before {
-            room.last_change = self.bump();
-        }
-        room.users.keys().cloned().collect()
+        let typing = room.users.iter().filter(|(_, expiry)| **expiry > now);
+        typing.map(|(user, _)| user.clone()).collect()
     }
 
     /// Whether the room's typing set changed after `since`.
@@ -221,6 +218,14 @@ mod tests {
         assert!(!state.changed_since(&other, position));
         assert_eq!(state.typing_users(&room), vec![bob.clone()]);
         assert_eq!(state.typing_users(&other), vec![alice.clone()]);
+
+        // One whose time was up when a sync looked is reported all the same.
+        state.set(&other, &bob, true, Duration::ZERO);
+        assert_eq!(state.typing_users(&other), vec![alice.clone()]);
+        assert_eq!(
+            state.expire(Instant::now()),
+            vec![(other.clone(), bob.clone())]
+        );
 
         // Reported once, and a client that stops by itself is not reported at all.
         assert_eq!(state.expire(start + Duration::from_secs(11)), vec![]);

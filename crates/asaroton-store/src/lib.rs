@@ -417,6 +417,8 @@ pub trait RoomStore: Send + Sync {
     /// Rooms whose current state has an event of this type.
     async fn rooms_with_state_type(&self, event_type: &str) -> Result<Vec<OwnedRoomId>>;
     /// Remove every trace of a room: events, state, memberships, aliases, receipts...
+    /// The room's events that are still queued for other servers are kept there
+    /// ([`KEPT_PDU`]): its last ones say that our users left.
     async fn purge_room(&self, room_id: &RoomId) -> Result<()>;
     /// Delete non-state events of a room with a stream position below `before` (keeping
     /// forward extremities); returns how many were deleted. Redactions of them that stay are
@@ -565,6 +567,14 @@ pub trait EventStore: Send + Sync {
         upto: StreamOrdering,
         limit: usize,
     ) -> Result<Vec<StoredEvent>>;
+    /// The sticky events of the users of `server` among them, oldest first, at most `limit`.
+    async fn sticky_events_of_server(
+        &self,
+        room_id: &RoomId,
+        now: Ts,
+        server: &ServerName,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>>;
     /// Forget the sticky events that expired before `now`; returns how many.
     async fn prune_expired_sticky(&self, now: Ts) -> Result<u64>;
     /// The room's soft-failed sticky events that are still within their sticky time, oldest
@@ -609,6 +619,16 @@ pub trait EventStore: Send + Sync {
     ) -> Result<Option<StoredEvent>>;
     /// Live (non-backfilled, non-outlier, non-rejected) events after a global stream position.
     async fn events_after(&self, after: StreamOrdering, limit: usize) -> Result<Vec<StoredEvent>>;
+    /// The events of the users of `server` after a global stream position that were stored no
+    /// later than `received_by`: the newest `limit`, oldest first. Those that clients do not get
+    /// to see are among them, not those that were rejected or are in no room's timeline.
+    async fn events_of_server(
+        &self,
+        server: &ServerName,
+        after: StreamOrdering,
+        received_by: Ts,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>>;
     /// What application services are told of: [`Self::events_after`], up to `upto` when that is
     /// given, and in between the outliers that are the present membership of a user of `server`.
     /// Those are in no room's timeline: an invitation from another server, its end, and a leave

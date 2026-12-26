@@ -62,6 +62,20 @@ impl MySqlStore {
         streams::lock(&mut tx, SyncStream::Receipts).await?;
         streams::lock(&mut tx, SyncStream::ThreadSubscriptions).await?;
         outbox::prune(&mut tx, room, pk, before, preserve_server).await?;
+        if before.is_none() {
+            sqlx::query(
+                "UPDATE federation_outbox q JOIN events e
+                    ON e.event_hash=UNHEX(SHA2(q.event_id,256)) AND e.event_id=q.event_id
+                    SET q.event_id=NULL, q.edu_type=?,
+                        q.edu_json=JSON_OBJECT('edu_type',?,'content',JSON_OBJECT('pdu',e.json))
+                  WHERE e.room_pk=?",
+            )
+            .bind(crate::KEPT_PDU.as_bytes())
+            .bind(crate::KEPT_PDU)
+            .bind(pk)
+            .execute(&mut *tx)
+            .await?;
+        }
         for statement in [
             "DELETE a FROM events_awaiting_auth a
              JOIN events e ON a.event_hash=e.event_hash AND a.event_id=e.event_id

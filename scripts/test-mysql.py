@@ -28,6 +28,7 @@ STORE_TESTS = {
     "mysql::device_settings::tests::sync_inbox_and_device_settings_survive_reopen": ("device_settings", True),
     "mysql::event_graph::tests::federation_graph_survives_reopen": ("event_graph", True),
     "mysql::event_reads::tests::event_pages_and_lookups_survive_reopen": ("event_reads", True),
+    "mysql::event_reads::tests::what_this_server_owes_the_others": ("own_events", False),
     "mysql::events::history_tests::outliers_promotions_and_reserved_backfill_survive_reopen": ("history", True),
     "mysql::events::tests::graph_room_identity_and_missing_predecessors": ("graph", False),
     "mysql::external_identities::tests::external_identities_survive_reopen": ("external_identities", True),
