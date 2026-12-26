@@ -74,6 +74,8 @@ def scenario(hs, peers):
     check({remote.name, SERVER_NAME} <= set(r["event"]["signatures"]), "and the answer is signed by both servers")
 
     print("-- a template for a room with many loose ends")
+    # Nobody here may send what ties them up (#558), so they stay.
+    ok("PUT", f"/rooms/{q(room)}/state/m.room.power_levels", {"users": {ann: 99}, "events": {"org.matrix.dummy_event": 100}}, a)
     rob = remote.join(hs.fed, room, "rob")
     template = remote.make_membership_event(hs.fed, room, "rob", "leave")
     base = template.get("event", template) if isinstance(template, dict) else template[-1]

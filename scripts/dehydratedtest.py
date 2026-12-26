@@ -110,7 +110,10 @@ def run(hs, peers):
 
     original = snapshot()
     assert len(original["to_device_messages"]) == 1
-    assert len(original["one_time_keys"]) == 2 and len(original["fallback_keys"]) == 1
+    # Three were uploaded; the one that bob got is remembered as given out.
+    # The databases have their columns in another order: the time at which it went is empty or not.
+    assert sorted("" in map(str, row) for row in original["one_time_keys"]) == [False, True, True], original["one_time_keys"]
+    assert len(original["fallback_keys"]) == 1
 
     def attempted(device_id):
         body = device(device_id)
