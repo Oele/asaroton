@@ -1,17 +1,13 @@
 //! URL previews (`/preview_url`): fetch a page, read its Open Graph tags, and cache any
 //! `og:image` as local media.
 
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
-use ruma::{OwnedUserId, UserId};
+use ruma::UserId;
 use serde_json::{Map, Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
-use tokio::sync::Semaphore;
 
-use crate::{Error, Federation, Result};
+use crate::{Error, Federation, Result, places::Places};
 
 /// Bytes of HTML we are willing to read.
 const MAX_HTML_BYTES: usize = 1024 * 1024;
@@ -55,8 +51,7 @@ const PREVIEWS_AT_ONCE_PER_USER: usize = 8;
 pub(crate) struct Previews {
     /// By the hash of the address.
     kept: dashmap::DashMap<[u8; 32], Kept>,
-    places: Semaphore,
-    places_of_user: dashmap::DashMap<OwnedUserId, Arc<Semaphore>>,
+    places: Places,
 }
 
 struct Kept {
@@ -88,8 +83,7 @@ impl Default for Previews {
     fn default() -> Self {
         Self {
             kept: dashmap::DashMap::new(),
-            places: Semaphore::new(PREVIEWS_AT_ONCE),
-            places_of_user: dashmap::DashMap::new(),
+            places: Places::new(PREVIEWS_AT_ONCE, PREVIEWS_AT_ONCE_PER_USER),
         }
     }
 }
@@ -158,23 +152,15 @@ impl Federation {
         if let Some(kept) = self.kept_preview(&address).await? {
             return Ok(kept);
         }
-        let closed = |_| Error::Protocol("previews are closed".into());
-        let of_user = Arc::clone(
-            &*self
-                .previews
-                .places_of_user
-                .entry(user.to_owned())
-                .or_insert_with(|| Arc::new(Semaphore::new(PREVIEWS_AT_ONCE_PER_USER))),
-        );
         // The user's own place comes before the turn of the address: who waits behind their own
         // slow pages holds up nobody else who wants to see this one.
-        let _place_of_user = of_user.acquire().await.map_err(closed)?;
+        let _place_of_user = self.previews.places.of_user(user).await?;
         let _turn = self.services.preview_turn(&address).await;
         if let Some(kept) = self.kept_preview(&address).await? {
             return Ok(kept);
         }
         count()?;
-        let place = self.previews.places.acquire().await.map_err(closed)?;
+        let place = self.previews.places.common().await?;
         let result = match self.fetch_preview(url).await {
             Ok(og) => within_size(og),
             Err(e) => Err(e),

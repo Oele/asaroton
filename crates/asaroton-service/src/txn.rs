@@ -125,6 +125,11 @@ impl Services {
             .await
     }
 
+    /// Waits for the turn to ask other servers for the older history of a room.
+    pub async fn backfill_turn(&self, room_id: &ruma::RoomId) -> TxnTurn<'_> {
+        self.txn_turns.take(format!("\nbackfill\n{room_id}")).await
+    }
+
     /// Waits for the turn to fetch the events that are missing in a room.
     pub async fn missing_events_turn(&self, room_id: &ruma::RoomId) -> TxnTurn<'_> {
         self.txn_turns

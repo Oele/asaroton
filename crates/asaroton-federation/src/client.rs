@@ -276,6 +276,26 @@ impl FederationClient {
         .await
     }
 
+    /// Like [`Self::send`] for a question with a small answer: an event, a profile, an alias.
+    pub async fn send_small<R>(
+        &self,
+        destination: &ServerName,
+        request: R,
+    ) -> Result<R::IncomingResponse>
+    where
+        R: OutgoingRequest<Authentication = ServerSignatures> + std::fmt::Debug,
+        R::PathBuilder: FedPath,
+        R::EndpointError: std::fmt::Debug,
+    {
+        self.send_with_timeout(
+            destination,
+            request,
+            REQUEST_TIMEOUT,
+            Some(MAX_JSON_VALUE_RESPONSE_BYTES),
+        )
+        .await
+    }
+
     /// Send an unauthenticated federation request (server key discovery).
     pub async fn send_unauthenticated<R>(
         &self,

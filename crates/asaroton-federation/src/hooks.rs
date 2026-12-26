@@ -17,6 +17,7 @@ use serde_json::Value;
 use crate::{
     Error, Federation,
     ask::{NEXT_SERVER_AFTER, first_answer},
+    client::{MAX_SMALL_LONG_RESPONSE_BYTES as MAX_LISTING_BYTES, REQUEST_TIMEOUT},
     sender::servers_except_self,
 };
 
@@ -145,7 +146,7 @@ impl FederationHooks for Hooks {
         let resp = self
             .0
             .client
-            .send(alias.server_name(), req)
+            .send_small(alias.server_name(), req)
             .await
             .map_err(asaroton_service::Error::from)?;
         Ok((resp.room_id, resp.servers))
@@ -162,7 +163,9 @@ impl FederationHooks for Hooks {
         let answer = first_answer(&mut servers, NEXT_SERVER_AFTER, |server| {
             let mut req = get_hierarchy::v1::Request::new(room_id.to_owned());
             req.suggested_only = suggested_only;
-            self.0.client.send(server, req)
+            self.0
+                .client
+                .send_with_timeout(server, req, REQUEST_TIMEOUT, Some(MAX_LISTING_BYTES))
         })
         .await;
         match answer {
@@ -194,7 +197,9 @@ impl FederationHooks for Hooks {
             req.limit = limit;
             req.since = since;
             req.room_network = network;
-            let resp = self.0.client.send(server, req).await?;
+            let resp = (self.0.client)
+                .send_with_timeout(server, req, REQUEST_TIMEOUT, Some(MAX_LISTING_BYTES))
+                .await?;
             Ok(RemotePublicRooms {
                 chunk: resp.chunk,
                 next_batch: resp.next_batch,
@@ -207,7 +212,9 @@ impl FederationHooks for Hooks {
             req.since = since;
             req.filter = filter;
             req.room_network = network;
-            let resp = self.0.client.send(server, req).await?;
+            let resp = (self.0.client)
+                .send_with_timeout(server, req, REQUEST_TIMEOUT, Some(MAX_LISTING_BYTES))
+                .await?;
             Ok(RemotePublicRooms {
                 chunk: resp.chunk,
                 next_batch: resp.next_batch,
@@ -219,82 +226,17 @@ impl FederationHooks for Hooks {
 
     async fn remote_timestamp_to_event(
         &self,
+        user: &UserId,
         room_id: &ruma::RoomId,
         ts: u64,
         dir: asaroton_store::Direction,
     ) -> asaroton_service::Result<Option<(ruma::OwnedEventId, u64)>> {
-        use ruma::api::federation::event::get_event_by_timestamp;
-        let services = &self.0.services;
-        let servers = servers_except_self(
-            services.store.servers_in_room(room_id).await?,
-            &services.config.server_name,
-        );
-        let Some(room) = services.store.get_room(room_id).await? else {
-            return Ok(None);
-        };
-        let rules = asaroton_core::room_version::rules(&room.room_version)?;
-        let ts_ms =
-            ruma::MilliSecondsSinceUnixEpoch(ruma::UInt::try_from(ts).unwrap_or(ruma::UInt::MAX));
-        let rdir = match dir {
-            asaroton_store::Direction::Forwards => ruma::api::Direction::Forward,
-            asaroton_store::Direction::Backwards => ruma::api::Direction::Backward,
-        };
-        let mut best: Option<(OwnedServerName, ruma::OwnedEventId, u64)> = None;
-        for server in servers.iter().take(5) {
-            let req = get_event_by_timestamp::v1::Request::new(room_id.to_owned(), ts_ms, rdir);
-            match self.0.client.send(server, req).await {
-                Ok(resp) => {
-                    let t = u64::from(resp.origin_server_ts.0);
-                    let better = match &best {
-                        None => true,
-                        Some((_, _, bt)) => match dir {
-                            asaroton_store::Direction::Forwards => t < *bt,
-                            asaroton_store::Direction::Backwards => t > *bt,
-                        },
-                    };
-                    if better {
-                        best = Some((server.clone(), resp.event_id, t));
-                    }
-                }
-                Err(e) => tracing::debug!(%server, error = %e, "remote timestamp lookup failed"),
-            }
-        }
-        let Some((server, event_id, t)) = best else {
-            return Ok(None);
-        };
-        if services
-            .store
-            .get_event(&event_id)
-            .await?
-            .is_some_and(|e| !e.outlier)
-        {
-            return Ok(Some((event_id, t)));
-        }
-        // Store the event as history so the client can fetch it afterwards.
-        let pdu = self
-            .0
-            .fetch_event(&server, &event_id, &rules)
-            .await
-            .map_err(asaroton_service::Error::from)?;
-        let ordering = services.store.reserve_backfill_orderings(1).await?.pop();
-        match self
-            .0
-            .process_pdu_inner(
-                &server,
-                pdu,
-                &rules,
-                true,
-                crate::receive::Arrival::Alone,
-                ordering,
-            )
-            .await
-        {
-            Ok(_) => Ok(Some((event_id, t))),
-            Err(e) => {
-                tracing::warn!(%event_id, error = %e, "could not store remotely found event");
-                Ok(None)
-            }
-        }
+        let room = room_id.to_owned();
+        self.for_history(user, async move |federation| {
+            let _place = federation.history.places.common().await?;
+            (federation.event_near(&room, ts, dir).await).map_err(Into::into)
+        })
+        .await
     }
 
     async fn remote_profile(&self, user_id: &UserId) -> asaroton_service::Result<Value> {
@@ -302,7 +244,7 @@ impl FederationHooks for Hooks {
         let resp = self
             .0
             .client
-            .send(user_id.server_name(), req)
+            .send_small(user_id.server_name(), req)
             .await
             .map_err(asaroton_service::Error::from)?;
         serde_json::to_value(resp.data).map_err(Into::into)
@@ -352,13 +294,16 @@ impl FederationHooks for Hooks {
 
     async fn backfill(
         &self,
+        user: &UserId,
         room_id: &ruma::RoomId,
         limit: usize,
+        below: i64,
     ) -> asaroton_service::Result<usize> {
-        self.0
-            .backfill_room(room_id, limit)
-            .await
-            .map_err(asaroton_service::Error::from)
+        let room = room_id.to_owned();
+        self.for_history(user, async move |federation| {
+            (federation.backfill_room(&room, limit, below).await).map_err(Into::into)
+        })
+        .await
     }
 
     async fn appservice_query_user(
@@ -569,6 +514,33 @@ fn urlencoding_media(s: &str) -> String {
         }
     }
     out
+}
+
+impl Hooks {
+    /// Asks other servers for history on behalf of a user, once that user has a place for it.
+    ///
+    /// What they send is stored, event after event, each with the steps that follow it. The
+    /// request that wants it only reads and ends when its client hangs up, so this gets a task
+    /// of its own that is seen through. It takes the place along, and counts as a write: a
+    /// server that stops waits for it.
+    async fn for_history<T, F>(
+        &self,
+        user: &UserId,
+        work: impl FnOnce(Arc<Federation>) -> F,
+    ) -> asaroton_service::Result<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = asaroton_service::Result<T>> + Send + 'static,
+    {
+        let place = self.0.history.places.of_user(user).await?;
+        let write = self.0.services.closing.write();
+        let work = work(Arc::clone(&self.0));
+        let done = tokio::spawn(async move {
+            let _held = (place, write);
+            work.await
+        });
+        (done.await).map_err(|e| asaroton_service::Error::internal(e.to_string()))?
+    }
 }
 
 #[cfg(test)]

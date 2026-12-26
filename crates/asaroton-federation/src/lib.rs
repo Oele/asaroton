@@ -27,6 +27,7 @@ pub mod join;
 pub mod keys;
 mod missing;
 pub mod outbound;
+mod places;
 mod policy;
 pub mod push;
 pub mod receive;
@@ -112,6 +113,8 @@ pub struct Federation {
     event_cache_added: std::sync::atomic::AtomicUsize,
     /// URL previews made in the last hour, and those being made.
     pub(crate) previews: url_preview::Previews,
+    /// History that is asked of other servers.
+    pub(crate) history: backfill::History,
     /// The state of `/state_ids` answers fetched while processing events, keyed by event: the
     /// state at a gap is needed more than once while the events around it are processed.
     state_at_cache: dashmap::DashMap<ruma::OwnedEventId, asaroton_core::state::StateMap>,
@@ -181,6 +184,7 @@ impl Federation {
             event_cache: dashmap::DashMap::new(),
             event_cache_added: std::sync::atomic::AtomicUsize::new(0),
             previews: url_preview::Previews::default(),
+            history: backfill::History::default(),
             state_at_cache: dashmap::DashMap::new(),
             auth_misses: dashmap::DashMap::new(),
             foreign_room_events: dashmap::DashMap::new(),

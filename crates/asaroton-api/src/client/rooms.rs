@@ -2086,22 +2086,11 @@ pub async fn timestamp_to_event(
     let best = if exact {
         local
     } else {
-        // The answer of another server is stored as history, with the steps that follow an
-        // event. In a task of its own, which is seen through when the client of this
-        // reading request hangs up.
-        let (federation, room) = (services.federation(), req.body.room_id.clone());
-        // Counted as a write: a server that stops waits for it.
-        let write = services.closing.write();
-        let remote = tokio::spawn(async move {
-            let _write = write;
-            federation
-                .remote_timestamp_to_event(&room, wanted, dir)
-                .await
-        })
-        .await
-        .ok()
-        .and_then(std::result::Result::ok)
-        .flatten();
+        let remote = (services.federation())
+            .remote_timestamp_to_event(&sender.user_id, &req.body.room_id, wanted, dir)
+            .await
+            .ok()
+            .flatten();
         match (local, remote) {
             (Some(l), Some(r)) => {
                 let closer = match dir {

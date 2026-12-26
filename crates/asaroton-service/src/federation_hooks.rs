@@ -121,12 +121,21 @@ pub trait FederationHooks: Send + Sync {
         filter: ruma::directory::Filter,
         network: ruma::directory::RoomNetwork,
     ) -> Result<RemotePublicRooms>;
-    /// Fetch older history for a room from other servers; returns how many events were stored.
-    async fn backfill(&self, room_id: &RoomId, limit: usize) -> Result<usize>;
+    /// Fetch older history for a room from other servers, for a user who found nothing here from
+    /// before the stream position `below`; returns how many events were stored. Seen through
+    /// when the caller stops waiting, and so is the next.
+    async fn backfill(
+        &self,
+        user: &UserId,
+        room_id: &RoomId,
+        limit: usize,
+        below: i64,
+    ) -> Result<usize>;
     /// Ask the other servers in a room for the event closest to `ts` in `dir`
     /// (federation `/timestamp_to_event`), store it, and return its ID and timestamp.
     async fn remote_timestamp_to_event(
         &self,
+        user: &UserId,
         room_id: &RoomId,
         ts: u64,
         dir: asaroton_store::Direction,
@@ -254,11 +263,12 @@ impl FederationHooks for NoFederation {
     ) -> Result<RemotePublicRooms> {
         Err(disabled())
     }
-    async fn backfill(&self, _: &RoomId, _: usize) -> Result<usize> {
+    async fn backfill(&self, _: &UserId, _: &RoomId, _: usize, _: i64) -> Result<usize> {
         Ok(0)
     }
     async fn remote_timestamp_to_event(
         &self,
+        _: &UserId,
         _: &RoomId,
         _: u64,
         _: asaroton_store::Direction,

@@ -1,18 +1,77 @@
 //! Outbound backfill: fetch older history from other servers when clients paginate past
 //! what we hold.
 
-use asaroton_core::Pdu;
-use ruma::{OwnedEventId, RoomId, UInt, api::federation::backfill::get_backfill};
+use std::time::{Duration, Instant};
 
-use crate::{Federation, Result, receive::Arrival};
+use asaroton_core::Pdu;
+use asaroton_store::Direction;
+use ruma::{
+    OwnedEventId, OwnedRoomId, OwnedServerName, RoomId, UInt,
+    api::federation::backfill::get_backfill,
+};
+
+use crate::{Federation, Result, places::Places, receive::Arrival, sender::servers_except_self};
 
 /// Servers asked at most in one backfill.
 const MOST_SERVERS_ASKED: usize = 5;
 
+/// How long one server may take over its answer.
+const ANSWER_TIME: Duration = Duration::from_secs(60);
+/// Requests to other servers for history at once: each answer may take 16 MiB.
+const ASKED_AT_ONCE: usize = 32;
+/// Of which for one user.
+const ASKED_AT_ONCE_PER_USER: usize = 4;
+
+/// The history that is being asked of other servers.
+pub(crate) struct History {
+    pub(crate) places: Places,
+    /// When nothing was found for a room, for those who waited for that.
+    nothing_found: dashmap::DashMap<OwnedRoomId, Instant>,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self {
+            places: Places::new(ASKED_AT_ONCE, ASKED_AT_ONCE_PER_USER),
+            nothing_found: dashmap::DashMap::new(),
+        }
+    }
+}
+
 impl Federation {
     /// Fetch up to `limit` older events for the room from any other server in it, store them
-    /// as backfilled history, and return how many new events were stored.
-    pub async fn backfill_room(&self, room_id: &RoomId, limit: usize) -> Result<usize> {
+    /// as backfilled history, and return how many new events were stored. Who asks has seen all
+    /// that is here from before the position `below`: nothing.
+    ///
+    /// One at a time in a room: whoever waited for another has their answer.
+    pub async fn backfill_room(&self, room_id: &RoomId, limit: usize, below: i64) -> Result<usize> {
+        let asked = Instant::now();
+        let _turn = self.services.backfill_turn(room_id).await;
+        let store = &self.services.store;
+        let fetched = store
+            .room_events_in_range(room_id, below, None, Direction::Backwards, 1)
+            .await?;
+        if !fetched.is_empty() {
+            return Ok(fetched.len());
+        }
+        let nothing_found = &self.history.nothing_found;
+        if nothing_found.get(room_id).is_some_and(|at| *at > asked) {
+            return Ok(0);
+        }
+        let _place = self.history.places.common().await?;
+        let stored = self.ask_for_history(room_id, limit).await;
+        if matches!(stored, Ok(1..)) {
+            nothing_found.remove(room_id);
+        } else {
+            if nothing_found.len() >= 1_000 {
+                nothing_found.retain(|_, at| at.elapsed() < Duration::from_secs(3_600));
+            }
+            nothing_found.insert(room_id.to_owned(), Instant::now());
+        }
+        stored
+    }
+
+    async fn ask_for_history(&self, room_id: &RoomId, limit: usize) -> Result<usize> {
         let services = &self.services;
         // Continue from the gaps in the timeline itself; the prev events of outlier state
         // events (a join's auth chain reaches back to the room's creation) are not history.
@@ -60,7 +119,12 @@ impl Federation {
             // At most 100 events of 64 KiB, not the 512 MiB of a join (#156).
             let resp = match self
                 .client
-                .send_bounded(&server, req, crate::client::MAX_SMALL_LONG_RESPONSE_BYTES)
+                .send_with_timeout(
+                    &server,
+                    req,
+                    ANSWER_TIME,
+                    Some(crate::client::MAX_SMALL_LONG_RESPONSE_BYTES),
+                )
                 .await
             {
                 Ok(r) => r,
@@ -71,7 +135,7 @@ impl Federation {
             };
             let mut pdus: Vec<Pdu> = Vec::new();
             let mut left_out = crate::receive::LeftOut::default();
-            for raw in resp.pdus {
+            for raw in resp.pdus.into_iter().take(limit) {
                 match self
                     .verified_event_of_room(
                         &server,
@@ -137,5 +201,76 @@ impl Federation {
             }
         }
         Ok(0)
+    }
+    /// The event nearest to a moment that other servers in the room know of, stored as history.
+    pub(crate) async fn event_near(
+        &self,
+        room_id: &ruma::RoomId,
+        ts: u64,
+        dir: Direction,
+    ) -> Result<Option<(OwnedEventId, u64)>> {
+        use ruma::api::federation::event::get_event_by_timestamp;
+        let services = &self.services;
+        let servers = servers_except_self(
+            services.store.servers_in_room(room_id).await?,
+            &services.config.server_name,
+        );
+        let Some(room) = services.store.get_room(room_id).await? else {
+            return Ok(None);
+        };
+        let rules = asaroton_core::room_version::rules(&room.room_version)?;
+        let ts_ms =
+            ruma::MilliSecondsSinceUnixEpoch(ruma::UInt::try_from(ts).unwrap_or(ruma::UInt::MAX));
+        let rdir = match dir {
+            Direction::Forwards => ruma::api::Direction::Forward,
+            Direction::Backwards => ruma::api::Direction::Backward,
+        };
+        let mut best: Option<(OwnedServerName, ruma::OwnedEventId, u64)> = None;
+        for server in servers.iter().take(5) {
+            let req = get_event_by_timestamp::v1::Request::new(room_id.to_owned(), ts_ms, rdir);
+            match self.client.send_small(server, req).await {
+                Ok(resp) => {
+                    let t = u64::from(resp.origin_server_ts.0);
+                    let better = match &best {
+                        None => true,
+                        Some((_, _, bt)) => match dir {
+                            Direction::Forwards => t < *bt,
+                            Direction::Backwards => t > *bt,
+                        },
+                    };
+                    if better {
+                        best = Some((server.clone(), resp.event_id, t));
+                    }
+                }
+                Err(e) => tracing::debug!(%server, error = %e, "remote timestamp lookup failed"),
+            }
+        }
+        let Some((server, event_id, t)) = best else {
+            return Ok(None);
+        };
+        if services
+            .store
+            .get_event(&event_id)
+            .await?
+            .is_some_and(|e| !e.outlier)
+        {
+            return Ok(Some((event_id, t)));
+        }
+        // Store the event as history so the client can fetch it afterwards.
+        let pdu = self
+            .fetch_event(&server, &event_id, &rules)
+            .await
+            .map_err(asaroton_service::Error::from)?;
+        let ordering = services.store.reserve_backfill_orderings(1).await?.pop();
+        match self
+            .process_pdu_inner(&server, pdu, &rules, true, Arrival::Alone, ordering)
+            .await
+        {
+            Ok(_) => Ok(Some((event_id, t))),
+            Err(e) => {
+                tracing::warn!(%event_id, error = %e, "could not store remotely found event");
+                Ok(None)
+            }
+        }
     }
 }

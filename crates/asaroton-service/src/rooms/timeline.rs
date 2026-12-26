@@ -495,23 +495,13 @@ impl Services {
                 // Out of local history: paginating backwards may pull more over federation.
                 if direction == Direction::Backwards && to.is_none() && backfills < 3 {
                     backfills += 1;
-                    // Fetching history stores it, event after event, each with the steps
-                    // that follow it. This request reads and ends when its client hangs up,
-                    // so the fetching gets a task of its own that is seen through.
-                    let (federation, room, wanted) =
-                        (self.federation(), room_id.to_owned(), limit.max(100));
-                    // Counted as a write: a server that stops waits for it.
-                    let write = self.closing.write();
-                    let got = tokio::spawn(async move {
-                        let _write = write;
-                        federation.backfill(&room, wanted).await
-                    })
-                    .await
-                    .unwrap_or_else(|e| Err(Error::internal(e.to_string())))
-                    .unwrap_or_else(|e| {
-                        tracing::debug!(%room_id, error = %e, "backfill failed");
-                        0
-                    });
+                    let got = (self.federation())
+                        .backfill(user, room_id, limit.max(100), cursor.0)
+                        .await
+                        .unwrap_or_else(|e| {
+                            tracing::debug!(%room_id, error = %e, "backfill failed");
+                            0
+                        });
                     if got > 0 {
                         continue;
                     }

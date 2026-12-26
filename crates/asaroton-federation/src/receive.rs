@@ -1750,7 +1750,7 @@ impl Federation {
     ) -> Result<Pdu> {
         let resp = self
             .client
-            .send(origin, get_event::v1::Request::new(event_id.to_owned()))
+            .send_small(origin, get_event::v1::Request::new(event_id.to_owned()))
             .await?;
         let obj = event_object(resp.pdu.get())?;
         let pdu = self

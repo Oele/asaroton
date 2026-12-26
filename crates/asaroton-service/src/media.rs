@@ -73,6 +73,13 @@ pub struct MediaFile {
     pub filename: Option<String>,
 }
 
+/// A file of another server. Once it is kept here its record is enough: many may have waited for
+/// it, and each would hold all of it in memory.
+enum Fetched {
+    Kept(MediaInfo),
+    NotKept(MediaFile),
+}
+
 fn random_media_id() -> String {
     use rand::{Rng, distr::Alphanumeric};
     rand::rng()
@@ -392,15 +399,18 @@ impl Services {
     ) -> Result<ServedMedia> {
         match self.store.get_media(server_name, media_id).await? {
             Some(info) => self.open_media(info).await,
-            None if server_name != self.config.server_name => self
-                .fetch_remote_media_once(server_name, media_id)
-                .await
-                .map(ServedMedia::from),
+            None if server_name != self.config.server_name => {
+                match self.fetch_remote_media_once(server_name, media_id).await? {
+                    Fetched::Kept(info) => self.open_media(info).await,
+                    Fetched::NotKept(file) => Ok(file.into()),
+                }
+            }
             None => Err(Error::not_found("Media not found.")),
         }
     }
 
-    /// Like [`Self::get_media_unauthenticated`], to send on: a stored file is opened, not read.
+    /// Media for the deprecated unauthenticated endpoints, as far as [`LegacyMedia`] allows.
+    /// Frozen, nothing is fetched. A stored file is opened, not read.
     pub async fn serve_media_unauthenticated(
         &self,
         server_name: &ServerName,
@@ -418,16 +428,6 @@ impl Services {
         }
     }
 
-    pub async fn get_media(&self, server_name: &ServerName, media_id: &str) -> Result<MediaFile> {
-        match self.store.get_media(server_name, media_id).await? {
-            Some(info) => self.read_media(info).await,
-            None if server_name != self.config.server_name => {
-                self.fetch_remote_media_once(server_name, media_id).await
-            }
-            None => Err(Error::not_found("Media not found.")),
-        }
-    }
-
     /// Fetch another server's media, one fetch per file at a time: a request that finds one
     /// under way waits for it and is answered from the copy it made. Before, each of many
     /// requests at once for a file not here yet fetched it into memory (tracker #152).
@@ -435,12 +435,11 @@ impl Services {
         &self,
         server_name: &ServerName,
         media_id: &str,
-    ) -> Result<MediaFile> {
+    ) -> Result<Fetched> {
         // Held until this one is done, or its client is gone.
         let turn = self.remote_media_turn(server_name, media_id).await;
         if let Some(info) = self.store.get_media(server_name, media_id).await? {
-            drop(turn);
-            return self.read_media(info).await;
+            return Ok(Fetched::Kept(info));
         }
         let fetched = match self.remote_media_permits.acquire().await {
             Ok(_permit) => self.fetch_remote_media(server_name, media_id).await,
@@ -519,25 +518,6 @@ impl Services {
         Ok(())
     }
 
-    /// Media bytes for the deprecated unauthenticated endpoints, as far as
-    /// [`LegacyMedia`] allows. Frozen, nothing is fetched.
-    pub async fn get_media_unauthenticated(
-        &self,
-        server_name: &ServerName,
-        media_id: &str,
-    ) -> Result<MediaFile> {
-        match self.config.legacy_media {
-            LegacyMedia::Open => self.get_media(server_name, media_id).await,
-            LegacyMedia::FrozenSince(since) => {
-                let info = self
-                    .media_stored_before(server_name, media_id, since)
-                    .await?;
-                self.read_media(info).await
-            }
-            LegacyMedia::Off => Err(legacy_media_off()),
-        }
-    }
-
     /// Remove an original and its recorded thumbnails. A retry tolerates already removed
     /// files while retaining the database record until file cleanup has succeeded.
     pub async fn delete_managed_media(&self, server: &ServerName, id: &str) -> Result<bool> {
@@ -612,29 +592,11 @@ impl Services {
         Ok(())
     }
 
-    /// The bytes of media that has a record here.
-    async fn read_media(&self, info: MediaInfo) -> Result<MediaFile> {
-        Self::servable(&info)?;
-        let bytes = tokio::fs::read(self.media_path(&info.server_name, &info.media_id))
-            .await
-            .map_err(|_| Error::not_found("Media not found."))?;
-        self.store
-            .mark_media_accessed(info.server_name.as_str(), &info.media_id, now_ts())
-            .await?;
-        Ok(MediaFile {
-            bytes,
-            content_type: info
-                .content_type
-                .unwrap_or_else(|| "application/octet-stream".into()),
-            filename: info.upload_name,
-        })
-    }
-
     async fn fetch_remote_media(
         &self,
         server_name: &ServerName,
         media_id: &str,
-    ) -> Result<MediaFile> {
+    ) -> Result<Fetched> {
         let (bytes, content_type, filename) = self
             .federation()
             .remote_media(server_name, media_id)
@@ -658,14 +620,23 @@ impl Services {
         let (bytes, stored) = self
             .store_copy(MediaCopies::OtherServers, info, bytes)
             .await?;
-        if let Err(e) = stored {
-            tracing::warn!(%server_name, media_id, error = %e, "could not cache remote media");
-        }
-        Ok(MediaFile {
-            bytes,
-            content_type,
-            filename,
-        })
+        let kept = match stored {
+            Ok(()) => self.store.get_media(server_name, media_id).await?,
+            Err(e) => {
+                tracing::warn!(%server_name, media_id, error = %e, "could not cache remote media");
+                None
+            }
+        };
+        Ok(kept.map_or_else(
+            || {
+                Fetched::NotKept(MediaFile {
+                    bytes,
+                    content_type,
+                    filename,
+                })
+            },
+            Fetched::Kept,
+        ))
     }
 
     /// A thumbnail, generated on first request and cached on disk.

@@ -13,13 +13,15 @@ of 1 MiB, and a mock server with eight files of 300 KiB:
   * after alice has fetched all eight (2.4 MiB), the first is fetched from the mock again when
     asked for (it was removed), while the last is still served from the copy;
   * every answer holds the file's own bytes;
+  * fifteen users' worth of requests for one file of 60 MiB, whose clients do not read on, do not
+    hold it in memory each;
   * a file whose server gives it a type of 300 kB is served, and kept, without that type.
 
 Needs what scripts/fedlab.py needs. Takes a few seconds.
 
 Usage: scripts/mediacachetest.py [--keep]     (--keep leaves the work directory and database)
 """
-import os, threading, time, urllib.error, urllib.request
+import os, socket, threading, time, urllib.error, urllib.request
 
 from fedlab import check, run_lab
 
@@ -39,6 +41,12 @@ def fetch(hs, token, path, ctype=False):
             return (resp.status, resp.read(), resp.headers["Content-Type"]) if ctype else (resp.status, resp.read())
     except urllib.error.HTTPError as e:
         return (e.code, e.read(), None) if ctype else (e.code, e.read())
+
+
+def resident(hs):
+    """What the server's own memory takes, in MiB, without files that are mapped."""
+    with open(f"/proc/{hs.proc.pid}/status") as f:
+        return next(int(line.split()[1]) for line in f if line.startswith("RssAnon")) // 1024
 
 
 def run(hs, peers):
@@ -86,6 +94,22 @@ def run(hs, peers):
               f"a file with a type of 300 kB loses it, {kept} ({st}, {body}, {str(ctype)[:60]})")
     check(st7 == 200 and body7 == files["f7"][1] and asked("f7") == before[1],
           f"the last is served from its copy ({st7}, asked {asked('f7')} times)")
+
+    files["film"] = ("video/mp4", os.urandom(KIB * KIB) * 60)
+    before, most, waiting = resident(hs), 0, []
+    for _ in range(15):
+        sock = socket.create_connection(("127.0.0.1", hs.client_port), timeout=60)
+        sock.sendall(f"GET /_matrix/client/v1/media/download/{mock.name}/film HTTP/1.1\r\nHost: hs\r\nAuthorization: Bearer {a}\r\n\r\n".encode())
+        waiting.append(sock)
+    begun = [sock.recv(12) for sock in waiting]
+    for _ in range(20):
+        most = max(most, resident(hs) - before)
+        time.sleep(0.05)
+    for sock in waiting:
+        sock.close()
+    # The fetch itself holds it, twice for a moment: as it came, and taken out of its envelope.
+    check(begun == [b"HTTP/1.1 200"] * 15 and most < 250 and asked("film") == 1,
+          f"fifteen who wait for one file of 60 MiB do not hold it each (grew by {most} MiB, asked {asked('film')} times)")
 
 
 if __name__ == "__main__":
