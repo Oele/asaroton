@@ -278,8 +278,10 @@ impl Services {
                 continue;
             }
             let moved = async {
+                let account = self.store.get_user(&m.user_id).await?;
                 if let (Some(new_room), Some(owner)) = (&out.new_room_id, &request.new_room_user_id)
                     && &m.user_id != owner
+                    && !account.is_some_and(|account| account.is_deactivated)
                 {
                     self.invite_user(new_room, owner, &m.user_id, None, false)
                         .await?;

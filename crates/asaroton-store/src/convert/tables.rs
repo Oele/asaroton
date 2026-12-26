@@ -463,6 +463,10 @@ pub(super) static TABLES: &[Table] = &[
         &[text("user_id"), int("erased_at"), int("erased_ts")],
     ),
     plain(
+        "unfinished_departures",
+        &[text("user_id"), flag("erase"), int("since_ts")],
+    ),
+    plain(
         "openid_tokens",
         &[
             text("token"),
@@ -911,7 +915,12 @@ pub(super) static TABLES: &[Table] = &[
     ),
     plain(
         "invite_state",
-        &[text("room_id"), text("user_id"), json("state")],
+        &[
+            text("room_id"),
+            text("user_id"),
+            json("state"),
+            text("via"),
+        ],
     ),
     Table {
         name: "sticky_events",

@@ -614,12 +614,12 @@ async fn pushes_for_event(
         }
         // A locked account (Matrix v1.12) can do nothing with a notification: every request
         // of its sessions is refused. A push would only show what was said on a device it
-        // cannot use, so it gets none until the lock is lifted.
+        // cannot use, so it gets none until the lock is lifted. The same for a deactivated one.
         if services
             .store
             .get_user(&user_id)
             .await?
-            .is_some_and(|u| u.is_locked)
+            .is_some_and(|u| u.is_locked || u.is_deactivated)
         {
             continue;
         }

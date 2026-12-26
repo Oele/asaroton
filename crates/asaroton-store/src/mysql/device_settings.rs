@@ -343,7 +343,7 @@ impl MySqlStore {
              AND pushkey_hash=UNHEX(SHA2(?,256)) AND pushkey=?
              AND NOT EXISTS (
                  SELECT 1 FROM users u WHERE u.user_hash=pushers.user_hash
-                 AND u.user_id=pushers.user_id AND u.is_locked
+                 AND u.user_id=pushers.user_id AND (u.is_locked OR u.is_deactivated)
              )
              AND EXISTS (
                  SELECT 1 FROM events e

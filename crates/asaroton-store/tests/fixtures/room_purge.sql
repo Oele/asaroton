@@ -24,6 +24,6 @@ INSERT INTO thread_subscriptions
     ('@a:x','!alpha:x','$old',1,0,1),('@a:x','!alpha:x','$tip',1,0,2),('@a:x','!beta:x','$m',1,0,3);
 INSERT INTO account_data VALUES
     ('@a:x','!alpha:x','t','{}',1),('@a:x','!beta:x','t','{}',2),('@a:x','','t','{}',3);
-INSERT INTO invite_state VALUES ('!alpha:x','@b:x','[]'),('!beta:x','@b:x','[]');
+INSERT INTO invite_state (room_id,user_id,state) VALUES ('!alpha:x','@b:x','[]'),('!beta:x','@b:x','[]');
 UPDATE event_stream_positions SET live=9;
 UPDATE sync_stream_positions SET position=4 WHERE name IN ('receipts','thread_subscriptions','account_data');

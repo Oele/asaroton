@@ -39,6 +39,7 @@ impl MySqlStore {
                 "DELETE FROM device_keys WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=?",
                 // The one-time and fallback keys go with them.
                 "DELETE FROM one_time_key_scopes WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=?",
+                "DELETE FROM pushers WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=?",
             ] {
                 sqlx::query(statement)
                     .bind(user.as_str().as_bytes())

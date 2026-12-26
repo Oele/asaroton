@@ -917,6 +917,8 @@ impl Services {
     pub async fn deactivate(&self, user_id: &UserId) -> Result<()> {
         self.store.deactivate_account(user_id).await?;
         self.auth.forget_user(user_id);
+        self.pushers_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // An account that can no longer log in sends nothing more: not a delayed event it
         // scheduled before (tracker #107). A call's delayed leave is not needed either: the
         // leave from the room below ends the call membership as well. Finalising is the same
