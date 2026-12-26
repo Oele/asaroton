@@ -610,6 +610,24 @@ impl Federation {
         ))))
     }
 
+    /// Take in an invitation of one of our users that was signed by the invitee's server while
+    /// the room went on here. Caller holds the room lock.
+    pub(crate) async fn take_in_own_event(&self, pdu: &Pdu, version: &RoomVersionId) -> Result<()> {
+        let rules = room_version::rules(version)?;
+        // What it builds on was the end of the room here: nothing has to be fetched.
+        let states = StatesAt::default();
+        match self
+            .process_pdu(self.server_name(), pdu.clone(), &rules, &states)
+            .await?
+        {
+            Outcome::Accepted | Outcome::AlreadyKnown => Ok(()),
+            Outcome::Rejected(reason) => Err(Error::Rejected(reason)),
+            Outcome::SoftFailed => Err(Error::Rejected(
+                "the room's current state does not allow it".into(),
+            )),
+        }
+    }
+
     /// Store the auth chain and state from a join (or an invite's resolved state), compute the
     /// state group, check every event against its auth events, and make the join current.
     ///

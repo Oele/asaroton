@@ -116,6 +116,14 @@ impl FederationHooks for Hooks {
             .map_err(Into::into)
     }
 
+    async fn take_in_own_event(
+        &self,
+        pdu: &Pdu,
+        room_version: &ruma::RoomVersionId,
+    ) -> asaroton_service::Result<()> {
+        (self.0.take_in_own_event(pdu, room_version).await).map_err(Into::into)
+    }
+
     async fn remote_leave(
         &self,
         user_id: &UserId,

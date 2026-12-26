@@ -65,6 +65,9 @@ pub trait FederationHooks: Send + Sync {
         room_version: &ruma::RoomVersionId,
         stripped_state: Vec<Value>,
     ) -> Result<Pdu>;
+    /// Take in an event of one of our users that was made when the room was not as far as it is
+    /// now. It is not passed on to other servers. The caller holds the room's lock.
+    async fn take_in_own_event(&self, pdu: &Pdu, room_version: &ruma::RoomVersionId) -> Result<()>;
     /// Leave a room we no longer have other members in (reject an invite remotely).
     async fn remote_leave(
         &self,
@@ -214,6 +217,9 @@ impl FederationHooks for NoFederation {
         Err(disabled())
     }
     async fn remote_invite(&self, _: &Pdu, _: &ruma::RoomVersionId, _: Vec<Value>) -> Result<Pdu> {
+        Err(disabled())
+    }
+    async fn take_in_own_event(&self, _: &Pdu, _: &ruma::RoomVersionId) -> Result<()> {
         Err(disabled())
     }
     async fn remote_leave(&self, _: &UserId, _: &RoomId, _: &[OwnedServerName]) -> Result<()> {

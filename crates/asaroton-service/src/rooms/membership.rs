@@ -429,7 +429,7 @@ impl Services {
         Ok(Some(ev))
     }
 
-    /// Invite a user. Remote invitees need federation (later phase).
+    /// Invite a user.
     pub async fn invite_user(
         &self,
         room_id: &RoomId,
@@ -439,13 +439,52 @@ impl Services {
         is_direct: bool,
     ) -> Result<StoredEvent> {
         self.check_invitee(invitee).await?;
-        let _guard = self.lock_room(room_id).await;
+        let guard = self.lock_room(room_id).await;
         let mut ctx = self.room_context(room_id).await?;
-        self.invite_locked(&mut ctx, inviter, invitee, reason, is_direct)
-            .await
+        if self.is_local(invitee) {
+            return self
+                .invite_locked(&mut ctx, inviter, invitee, reason, is_direct)
+                .await;
+        }
+        // Remote invitee: build the event, have their server sign it, then persist that copy.
+        // The room's policy server, if it has one, signs before the invitee's server sees it.
+        let ev = self
+            .invitation(&ctx, inviter, invitee, reason, is_direct)
+            .await?;
+        let built = self.build_local_event_locked(&ctx, ev)?;
+        let built = self.policy_sign_local(&ctx, built).await?;
+        let stripped = Self::stripped_state_for_invite(&ctx);
+        // Their server takes its time. The room does not wait for that.
+        drop(guard);
+        let signed = self
+            .federation()
+            .remote_invite(&built, &ctx.version, stripped)
+            .await?;
+        let _guard = self.lock_room(room_id).await;
+        let mut now = self.room_context(room_id).await?;
+        Self::check_invitation(&now, inviter, invitee)?;
+        if now.extremities == ctx.extremities {
+            return self.persist_built_event_locked(&mut now, signed).await;
+        }
+        // The room went on in the meantime: the invitation branches off where it was made, and
+        // has to be allowed by what the room is now as well.
+        asaroton_core::auth::check_against_state(&signed, &now.rules, &now.state).map_err(|e| {
+            match e {
+                asaroton_core::Error::Auth(msg) => Error::forbidden(msg),
+                other => other.into(),
+            }
+        })?;
+        self.federation()
+            .take_in_own_event(&signed, &now.version)
+            .await?;
+        self.tell_other_servers(&signed);
+        self.store
+            .get_event(signed.event_id())
+            .await?
+            .ok_or_else(|| Error::internal("an invitation that was taken in is not there"))
     }
 
-    /// An invitation for a user that [`Self::check_invitee`] has found to exist.
+    /// An invitation for a user of this server, whom [`Self::check_invitee`] has found to exist.
     pub(crate) async fn invite_locked(
         &self,
         ctx: &mut RoomContext,
@@ -454,11 +493,38 @@ impl Services {
         reason: Option<&str>,
         is_direct: bool,
     ) -> Result<StoredEvent> {
-        if !self.is_local(invitee) && !self.config.allows_federation_with(invitee.server_name()) {
-            return Err(Error::forbidden(
-                "Federation with the invitee's server is not permitted.",
-            ));
+        let ev = self
+            .invitation(ctx, inviter, invitee, reason, is_direct)
+            .await?;
+        self.send_local_event_locked(ctx, ev).await
+    }
+
+    /// The event of an invitation that the room and the invitee allow.
+    async fn invitation(
+        &self,
+        ctx: &RoomContext,
+        inviter: &UserId,
+        invitee: &UserId,
+        reason: Option<&str>,
+        is_direct: bool,
+    ) -> Result<LocalEvent> {
+        Self::check_invitation(ctx, inviter, invitee)?;
+        self.check_takes_invitations(invitee, inviter).await?;
+        let mut content = self.member_content_for(invitee, "invite", reason).await?;
+        if is_direct {
+            content["is_direct"] = json!(true);
         }
+        LocalEvent::new(
+            ctx.room_id.clone(),
+            inviter.to_owned(),
+            TimelineEventType::RoomMember,
+        )
+        .state_key(invitee.as_str())
+        .content(&content)
+    }
+
+    /// Whether the two are in the room, or not, as an invitation requires.
+    fn check_invitation(ctx: &RoomContext, inviter: &UserId, invitee: &UserId) -> Result<()> {
         match ctx.membership(invitee) {
             Some(MembershipState::Join) => {
                 return Err(Error::forbidden("User is already in the room."));
@@ -471,43 +537,35 @@ impl Services {
         if ctx.membership(inviter) != Some(MembershipState::Join) {
             return Err(Error::forbidden("You are not in the room."));
         }
-        if self.is_local(invitee) {
-            let decision = self.invite_decision(invitee, inviter).await?;
-            if let Some(errcode) = decision.errcode() {
-                return Err(Error::custom(
-                    errcode,
-                    http::StatusCode::FORBIDDEN,
-                    "The invitee does not accept invites from you.",
-                ));
+        Ok(())
+    }
+
+    /// Whether `invitee` takes invitations from `inviter`, as far as this server knows.
+    pub(crate) async fn check_takes_invitations(
+        &self,
+        invitee: &UserId,
+        inviter: &UserId,
+    ) -> Result<()> {
+        if !self.is_local(invitee) {
+            if self.config.allows_federation_with(invitee.server_name()) {
+                return Ok(());
             }
-            if decision == crate::invite_filter::InviteDecision::Ignore {
-                return Err(Error::InviteIgnored);
-            }
+            return Err(Error::forbidden(
+                "Federation with the invitee's server is not permitted.",
+            ));
         }
-        let mut content = self.member_content_for(invitee, "invite", reason).await?;
-        if is_direct {
-            content["is_direct"] = json!(true);
+        let decision = self.invite_decision(invitee, inviter).await?;
+        if let Some(errcode) = decision.errcode() {
+            return Err(Error::custom(
+                errcode,
+                http::StatusCode::FORBIDDEN,
+                "The invitee does not accept invites from you.",
+            ));
         }
-        let ev = LocalEvent::new(
-            ctx.room_id.clone(),
-            inviter.to_owned(),
-            TimelineEventType::RoomMember,
-        )
-        .state_key(invitee.as_str())
-        .content(&content)?;
-        if self.is_local(invitee) {
-            return self.send_local_event_locked(ctx, ev).await;
+        if decision == crate::invite_filter::InviteDecision::Ignore {
+            return Err(Error::InviteIgnored);
         }
-        // Remote invitee: build the event, have their server sign it, then persist that copy.
-        // The room's policy server, if it has one, signs before the invitee's server sees it.
-        let built = self.build_local_event_locked(ctx, ev)?;
-        let built = self.policy_sign_local(ctx, built).await?;
-        let stripped = Self::stripped_state_for_invite(ctx);
-        let signed = self
-            .federation()
-            .remote_invite(&built, &ctx.version, stripped)
-            .await?;
-        self.persist_built_event_locked(ctx, signed).await
+        Ok(())
     }
 
     /// Change someone else's membership: kick, ban or unban them.

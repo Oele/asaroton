@@ -245,7 +245,7 @@ impl Services {
         let (room_id, making) = self
             .create_room_row(&mut ctx, create_ev, &version, &creator)
             .await?;
-        let _guard = self.lock_room(&room_id).await;
+        let guard = self.lock_room(&room_id).await;
 
         // The room's own events. When one of them cannot be written (the creator gave away
         // the power to send the next one, an alias that somebody took in the meantime, the
@@ -421,17 +421,15 @@ impl Services {
             return Err(e);
         }
 
-        // --- invites --------------------------------------------------------------------
-        // The room is whole now. The invitations are events of a room that exists.
+        // The room is whole now, and other requests may use it.
         drop(making);
+        drop(guard);
         for invitee in &req.invite {
             if invitee == &creator {
                 continue;
             }
-            match self
-                .invite_locked(&mut ctx, &creator, invitee, None, req.is_direct)
-                .await
-            {
+            let invited = self.invite_user(&room_id, &creator, invitee, None, req.is_direct);
+            match invited.await {
                 Ok(_) | Err(Error::InviteIgnored) => {}
                 Err(e) => return Err(e),
             }

@@ -538,16 +538,7 @@ impl Services {
         if super::guests::touches_guest_access(&pdu, &ctx.state, None) {
             self.recheck_guest_access(&ctx.room_id);
         }
-        // Fan out to the other servers in the room.
-        let hooks = self.federation();
-        let fanout = pdu.clone();
-        // The sender does not wait for this, but a stop does: until the event is in the queues
-        // for those servers, nothing else would send it to them.
-        let write = self.closing.write();
-        tokio::spawn(async move {
-            hooks.on_new_event(&fanout).await;
-            drop(write);
-        });
+        self.tell_other_servers(&pdu);
 
         Ok(StoredEvent {
             pdu,
@@ -559,6 +550,19 @@ impl Services {
             redacted_thread: None,
             received_ts: asaroton_store::now_ts(),
         })
+    }
+
+    /// Fan out an event of ours to the other servers in the room.
+    pub(super) fn tell_other_servers(&self, pdu: &Pdu) {
+        let hooks = self.federation();
+        let fanout = pdu.clone();
+        // The sender does not wait for this, but a stop does: until the event is in the queues
+        // for those servers, nothing else would send it to them.
+        let write = self.closing.write();
+        tokio::spawn(async move {
+            hooks.on_new_event(&fanout).await;
+            drop(write);
+        });
     }
 
     /// Persist an event that passed its checks. A redaction is applied in the same write, or
