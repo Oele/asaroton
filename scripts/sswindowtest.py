@@ -15,6 +15,7 @@ Alice has the rooms Top, Middle and Low in a list, on `org.matrix.simplified_msc
   3. The same over a restart of the server, with one change before it and one after.
   4. A room new to the connection gets all its account data, and a room it was only given
      outside the extensions' scope gets its first receipts and account data when it enters it.
+  5. A room sent again with a longer timeline comes with the receipts on the older events.
 
 With `--upgrade-from BINARY` the connection is made on a server of that (older) build: it goes on
 after the change to this build, without the receipts of before it.
@@ -192,6 +193,19 @@ def run(hs, peers):
     r = scoped.sync(2, subscribe=subscription)
     check(tags(r, low) == ["u.before", "u.old", "u.unseen"], f"entering their scope as a subscription, it brings its account data ({tags(r, low)})")
     check(readers(r, low) == {(second, alice)}, f"and how far Alice read ({sorted(readers(r, low))})")
+
+    print("-- a longer timeline")
+    read(b, low, first)
+    list_only = Client("longer")
+    list_only.sync(2)
+    r = list_only.sync(2)
+    check(nothing(r, low), "the list, with one event of Low, is up to date")
+    r = list_only.sync(2, subscribe={low: {"timeline_limit": 20, "required_state": []}})
+    shown = [e["event_id"] for e in r["rooms"].get(low, {}).get("timeline", [])]
+    check(r["rooms"].get(low, {}).get("expanded_timeline") is True and first in shown, "the subscription sends the older events")
+    check(readers(r, low) == {(first, bob), (second, alice)}, f"with the receipts on them ({sorted(readers(r, low))})")
+    r = list_only.sync(2, subscribe={low: {"timeline_limit": 20, "required_state": []}})
+    check(nothing(r, low), "and only once")
 
 
 if __name__ == "__main__":

@@ -1818,7 +1818,12 @@ impl Services {
             let covered = |r: &RoomId| covered_when_joined(scope, r);
             for room_id in selections.keys().filter(|r| covered(r)) {
                 let receipts: Vec<asaroton_store::Receipt> = if let Some(at) = handed_out(room_id) {
-                    self.store.receipts_for_room(room_id, at).await?
+                    let mut changed = self.store.receipts_for_room(room_id, at).await?;
+                    changed.extend(
+                        self.receipts_on_expanded(room_id, rooms.get(room_id), at)
+                            .await?,
+                    );
+                    changed
                 } else {
                     // Receipts for the events the client is being shown. A room it already
                     // had, now covered for the first time, may show none: the user's own then
@@ -2082,16 +2087,7 @@ impl Services {
                     .filter(|r| r.user_id == *user || on_timeline.contains(&*r.event_id))
                     .collect(),
                 Some((at, mut changed)) => {
-                    if shown.is_some_and(|r| r.expanded_timeline) && !on_timeline.is_empty() {
-                        changed.extend(
-                            self.store
-                                .receipts_for_room(room_id, 0)
-                                .await?
-                                .into_iter()
-                                .filter(|r| r.stream_id <= at)
-                                .filter(|r| on_timeline.contains(&*r.event_id)),
-                        );
-                    }
+                    changed.extend(self.receipts_on_expanded(room_id, shown, at).await?);
                     changed
                 }
             };
@@ -2102,6 +2098,25 @@ impl Services {
             upto.insert(room_id.clone(), now.receipts);
         }
         Ok((out, upto))
+    }
+
+    /// For a room sent with a longer timeline than before (`shown`): the receipts up to `at`
+    /// that are on it. The connection has them as handed out, but the client got them without
+    /// their events, or not at all.
+    async fn receipts_on_expanded(
+        &self,
+        room_id: &RoomId,
+        shown: Option<&RoomResult>,
+        at: i64,
+    ) -> Result<Vec<asaroton_store::Receipt>> {
+        let Some(shown) = shown.filter(|r| r.expanded_timeline) else {
+            return Ok(Vec::new());
+        };
+        let on_timeline: HashSet<&ruma::EventId> =
+            shown.timeline.iter().map(StoredEvent::event_id).collect();
+        let mut receipts = self.store.receipts_for_room(room_id, 0).await?;
+        receipts.retain(|r| r.stream_id <= at && on_timeline.contains(&*r.event_id));
+        Ok(receipts)
     }
 
     /// The typing extension on `/v4/sync` (MSC4508). Only joined rooms are in scope. A room
