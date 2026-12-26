@@ -1331,7 +1331,11 @@ impl Services {
             let mut receipts = self.store.receipts_for_room(room_id, rc_since).await?;
             let wanted = &filter.ephemeral;
             let here = wanted.room_allowed(room_id) && wanted.contains_url != Some(true);
-            receipts.retain(|r| r.stream_id <= now.receipts);
+            receipts.retain(|r| {
+                // Another member's private receipt is no news for this user.
+                r.stream_id <= now.receipts
+                    && (r.receipt_type != "m.read.private" || r.user_id == *user)
+            });
             read = receipts.iter().any(|r| r.user_id == *user);
             receipts.retain(|r| {
                 here && wanted.type_allowed("m.receipt") && wanted.sender_allowed(&r.user_id)

@@ -397,15 +397,20 @@ async fn store_receipt(
             stream_id: 0,
         })
         .await?;
-    services.wake_when_reportable(
-        SyncStream::Receipts,
-        at,
-        vec![Notification::RoomEphemeral {
+    // A private receipt is news for the user alone.
+    let private = receipt_type == "m.read.private";
+    let news = if private {
+        Notification::User {
+            user_id: user_id.to_owned(),
+        }
+    } else {
+        Notification::RoomEphemeral {
             room_id: room_id.to_owned(),
-        }],
-    );
+        }
+    };
+    services.wake_when_reportable(SyncStream::Receipts, at, vec![news]);
     // Public receipts go to the other servers in the room.
-    if receipt_type != "m.read.private"
+    if !private
         && let Ok(servers) = services.remote_servers_in_room(room_id).await
         && !servers.is_empty()
     {
