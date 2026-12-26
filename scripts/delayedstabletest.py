@@ -56,6 +56,10 @@ def run(hs, peers):
     check(st == 200 and d1, f"the stable PUT schedules a delayed event ({st}, {r})")
     st, r = schedule(a, "m.room.message", {"delay_ms": 60000, "content": {"msgtype": "m.text", "body": "later, maybe"}}, txn="t1")
     check(st == 200 and r.get("delay_id") == d1, "the same transaction ID again: the same delay ID")
+    st, r = schedule(a, "org.example.other", {"delay_ms": 60000, "content": {"msgtype": "m.text", "body": "another"}}, txn="t1")
+    check(st == 200 and r.get("delay_id") not in (None, d1), f"the same transaction ID for an event of another type: another delayed event ({st}, {r})")
+    st, r = hs.req("POST", f"/_matrix/client/v1/delayed_events/{q(r.get('delay_id', ''))}/cancel", {}, a)
+    print(f"     and cancelled: {st} {r}")
     st, v = get(a, d1)
     check(st == 200 and v.get("delay_id") == d1 and v.get("room_id") == room and v.get("type") == "m.room.message"
           and v.get("delay_ms") == 60000 and isinstance(v.get("delayed_since_ts"), int)

@@ -59,6 +59,17 @@ def run(hs, peers):
     check(st == 400, f"a read marker for an event of another room: {st}")
     check(call("GET", f"/user/{q(bob)}/rooms/{q(room)}/account_data/m.fully_read", None, b, 404) is not None, "and nothing of it is kept")
 
+    # Bob is told of a message in such a thread all the same, and has to be able to read it.
+    def unread():
+        joined = call("GET", f"/sync?filter={q('{"room":{"timeline":{"unread_thread_notifications":true}}}')}", None, b)["rooms"]["join"][room]
+        return {thread: n["notification_count"] for thread, n in joined.get("unread_thread_notifications", {}).items()}
+
+    for what, thread in (("of another room", elsewhere), ("that does not exist", made_up)):
+        stray = say(room, a, **{"m.relates_to": {"rel_type": "m.thread", "event_id": thread}})
+        was = unread().get(thread)
+        call("POST", f"/rooms/{q(room)}/receipt/m.read/{q(stray)}", {"thread_id": thread}, b)
+        check(was == 1 and not unread().get(thread), f"a message in a thread {what} counts as unread there, and can be read ({was}, {unread()})")
+
     mallory = remote.join(hs.fed, room, "mallory")
 
     def kept():

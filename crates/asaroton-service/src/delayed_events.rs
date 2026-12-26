@@ -149,16 +149,19 @@ impl Services {
         if !content.is_object() {
             return Err(Error::bad_json("Event content must be an object."));
         }
+        // A transaction ID belongs to the request's path: the same one for another room or type
+        // is another event.
+        let txn_id = txn_id.map(|txn| format!("{room_id}:{event_type}:{txn}"));
         // A second attempt with the same transaction ID waits until the first has scheduled
         // its event, and then gets that one.
-        let _turn = match txn_id {
+        let _turn = match &txn_id {
             Some(txn) => Some(
                 self.txn_turn(user_id, device_id, &format!("delayed:{txn}"))
                     .await,
             ),
             None => None,
         };
-        if let Some(txn) = txn_id
+        if let Some(txn) = &txn_id
             && let Some(existing) = self
                 .store
                 .delayed_event_by_txn(user_id, device_id, txn)
@@ -196,7 +199,7 @@ impl Services {
             content,
             delay_ms,
             running_since: now_ts(),
-            txn_id: txn_id.map(ToOwned::to_owned),
+            txn_id,
             finalised: if self.store.is_shadow_banned(user_id).await? {
                 Some(asaroton_store::DelayedEventFinalised {
                     ts: now_ts(),

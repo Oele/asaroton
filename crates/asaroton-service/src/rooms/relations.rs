@@ -130,6 +130,13 @@ impl Services {
         let Ok(root) = <&EventId>::try_from(root) else {
             return Ok(false);
         };
+        // An event is in the thread that it names, also when there is nothing to be seen of that
+        // thread here: it counts as unread there.
+        if let Some(event) = self.store.get_event(&event_id).await?
+            && event.read_thread_root().is_some_and(|own| own == root)
+        {
+            return Ok(true);
+        }
         let direction = Direction::Backwards;
         let replies = self
             .store
