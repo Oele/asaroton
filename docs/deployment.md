@@ -43,6 +43,11 @@ files. For SQLite or MySQL, substitute the directory listed for that backend. Af
 migration, every row should report success and the ordered versions should match the
 binary's list.
 
+Asaroton brings the database to its own version when it starts, and answers nobody until that
+is done. It is a matter of seconds on a small server. A large one can take minutes: a database
+with 6 million events and 630,000 memberships took just over two. To know beforehand, run
+`asaroton --config asaroton.toml migrate` against a restored copy.
+
 ### Moving to another database
 
 `asaroton convert-database` copies a homeserver's database to an empty one of another kind,

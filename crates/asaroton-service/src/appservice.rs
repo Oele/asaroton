@@ -135,7 +135,22 @@ pub struct AppserviceRegistry {
 impl AppserviceRegistry {
     pub fn new(regs: &[Registration], server_name: &ruma::ServerName) -> Result<Self> {
         let mut list = Vec::new();
-        for r in regs {
+        for (n, r) in regs.iter().enumerate() {
+            // Who sends a request is told by its token, so one that two have, or that is empty,
+            // would let one act as the other.
+            let twice = |other: &&Registration| other.id == r.id || other.as_token == r.as_token;
+            if let Some(other) = regs[..n].iter().find(twice) {
+                return Err(Error::internal(format!(
+                    "the appservices {} and {} have the same id or as_token",
+                    other.id, r.id
+                )));
+            }
+            if r.as_token.is_empty() || r.hs_token.is_empty() {
+                return Err(Error::internal(format!(
+                    "the appservice {} has an empty token",
+                    r.id
+                )));
+            }
             let sender = OwnedUserId::try_from(format!("@{}:{server_name}", r.sender_localpart))
                 .map_err(|e| Error::internal(format!("appservice sender: {e}")))?;
             let compile = |v: &[NamespaceEntry]| -> Result<Vec<Namespace>> {
@@ -167,7 +182,8 @@ impl AppserviceRegistry {
     }
 
     pub fn by_token(&self, token: &str) -> Option<Arc<Appservice>> {
-        self.list.iter().find(|a| a.as_token == token).cloned()
+        let same = asaroton_auth::token::same_secret;
+        self.list.iter().find(|a| same(&a.as_token, token)).cloned()
     }
 
     /// The appservice that reserves `user` as its sender or through an exclusive namespace.
@@ -462,6 +478,30 @@ mod tests {
         assert!(reserved(ruma::user_id!("@bridged_alice:example.org")));
         assert!(!reserved(ruma::user_id!("@shared:example.org")));
         assert!(!reserved(ruma::user_id!("@bridge:example.com")));
+    }
+
+    #[test]
+    fn a_token_belongs_to_one_appservice() {
+        let registry = |of: &[(&str, &str)]| {
+            let registration = |(id, token): &(&str, &str)| -> Registration {
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "as_token": token, "hs_token": "hs", "sender_localpart": id
+                }))
+                .unwrap()
+            };
+            let all: Vec<_> = of.iter().map(registration).collect();
+            AppserviceRegistry::new(&all, ruma::server_name!("example.org"))
+        };
+        let two = registry(&[("a", "one"), ("b", "two")]).unwrap();
+        assert_eq!(two.by_token("two").unwrap().id, "b");
+        assert!(two.by_token("tw").is_none() && two.by_token("").is_none());
+        for wrong in [
+            &[("a", "one"), ("b", "one")][..],
+            &[("a", "one"), ("a", "two")],
+            &[("a", "")],
+        ] {
+            assert!(registry(wrong).is_err(), "{wrong:?}");
+        }
     }
 
     #[test]

@@ -88,13 +88,7 @@ impl MasClient {
 
     /// Whether a bearer token is the shared secret (requests from MAS itself).
     pub fn is_shared_secret(&self, token: &str) -> bool {
-        // Constant-time comparison: the lengths leak, the contents do not.
-        token.len() == self.secret.len()
-            && token
-                .bytes()
-                .zip(self.secret.bytes())
-                .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-                == 0
+        crate::token::same_secret(token, &self.secret)
     }
 
     /// Forget a cached introspection result (a device vanished: the token is dead).

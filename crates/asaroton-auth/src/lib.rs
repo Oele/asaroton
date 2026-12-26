@@ -295,7 +295,7 @@ impl Authenticator {
     /// `POST /logout/all`, the requests a locked account may still make. Everything else goes
     /// through [`Self::authenticate`].
     pub async fn authenticate_allowing_locked(&self, token: &str) -> Result<Sender, AuthError> {
-        if let Some(a) = self.appservices.iter().find(|a| a.token == token) {
+        if let Some(a) = (self.appservices.iter()).find(|a| token::same_secret(&a.token, token)) {
             return Ok(Sender {
                 user_id: a.user_id.clone(),
                 device_id: None,

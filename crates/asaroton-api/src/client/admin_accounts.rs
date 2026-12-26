@@ -249,7 +249,7 @@ fn filters(pairs: &[(String, String)], v3: bool) -> Result<AdminUserQuery> {
         exclude_untyped: pairs
             .iter()
             .any(|(k, v)| k == "not_user_type" && v.is_empty()),
-        limit: number("limit", 100)?,
+        limit: number("limit", 100)?.min(1000),
         offset: number("from", 0)?,
         order,
         reverse,
