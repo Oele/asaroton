@@ -99,7 +99,7 @@ pub struct RoomContext {
 }
 
 /// The most prev events a new event names. The specification allows twenty.
-const MAX_PREV_EVENTS: usize = 20;
+pub(super) const MAX_PREV_EVENTS: usize = 20;
 
 /// Which of a room's extremities (deepest first) the next event names as prev events when
 /// there are more than it may name: the deepest half, to build on what is newest, and the
@@ -267,18 +267,9 @@ impl Services {
             }
         }
         let extremities = self.store.forward_extremities(room_id).await?;
-        // State group of the single extremity, if there is exactly one; otherwise a fresh
-        // full group gets created when the next event is persisted.
-        let state_group = if extremities.len() == 1 {
-            self.store
-                .get_event(&extremities[0])
-                .await?
-                .and_then(|e| e.state_group)
-        } else {
-            None
-        };
         let mut prev_pdus = self.store.get_events(&extremities).await?;
         prev_pdus.sort_by_key(|e| std::cmp::Reverse(u64::from(e.pdu.depth())));
+        let state_group = self.group_of_state(&prev_pdus, &state).await?;
         let (prev_pdus, left) = choose_prev_events(prev_pdus);
         let unreferenced: Vec<OwnedEventId> =
             left.iter().map(|e| e.pdu.event_id().to_owned()).collect();
@@ -307,6 +298,37 @@ impl Services {
         })
     }
 
+    /// The state group that holds the room's `state`, if one of its `tips` has it. Otherwise the
+    /// next event gets a new one, with a copy of the whole state.
+    async fn group_of_state(&self, tips: &[StoredEvent], state: &StatePdus) -> Result<Option<i64>> {
+        /// How many different states are looked at.
+        const LOOKED_AT: usize = 4;
+        let mut groups: Vec<i64> = Vec::new();
+        for tip in tips {
+            match tip.state_group {
+                Some(group) if !groups.contains(&group) => groups.push(group),
+                Some(_) => {}
+                None => return Ok(None),
+            }
+        }
+        // Tips that share a state leave it at that.
+        if let [only] = groups[..] {
+            return Ok(Some(only));
+        }
+        for group in groups.into_iter().take(LOOKED_AT) {
+            let entries = self.store.state_at_group(group).await?;
+            let same = entries.len() == state.len()
+                && entries.into_iter().all(|entry| {
+                    let event = state.get(&(entry.event_type, entry.state_key));
+                    event.map(Pdu::event_id) == Some(&*entry.event_id)
+                });
+            if same {
+                return Ok(Some(group));
+            }
+        }
+        Ok(None)
+    }
+
     /// Build, authorise and persist a local event. Takes the room lock.
     pub async fn send_local_event(&self, ev: LocalEvent) -> Result<StoredEvent> {
         let _guard = self.lock_room(&ev.room_id).await;
@@ -323,7 +345,7 @@ impl Services {
     ) -> Result<StoredEvent> {
         let sent = ev.sent_as.take();
         let pdu = self.build_local_event_locked(ctx, ev)?;
-        self.persist_own_event_locked(ctx, pdu, sent).await
+        self.persist_own_event_locked(ctx, pdu, sent, false).await
     }
 
     /// Build and authorise an event against the context without persisting it.
@@ -420,14 +442,17 @@ impl Services {
         ctx: &mut RoomContext,
         pdu: Pdu,
     ) -> Result<StoredEvent> {
-        self.persist_own_event_locked(ctx, pdu, None).await
+        self.persist_own_event_locked(ctx, pdu, None, false).await
     }
 
-    async fn persist_own_event_locked(
+    /// `hidden`: no client gets to see the event. Other servers do get it, and it counts as part
+    /// of the room's history.
+    pub(super) async fn persist_own_event_locked(
         &self,
         ctx: &mut RoomContext,
         pdu: Pdu,
         sent: Option<asaroton_store::SentAs>,
+        hidden: bool,
     ) -> Result<StoredEvent> {
         let pdu = self.policy_sign_local(ctx, pdu).await?;
         // state bookkeeping
@@ -472,7 +497,7 @@ impl Services {
         let event = PersistEvent {
             pdu: pdu.clone(),
             state,
-            soft_failed: false,
+            soft_failed: hidden,
             backfilled: false,
             stream_ordering: None,
             current_state_delta: delta,
@@ -504,7 +529,8 @@ impl Services {
         } else {
             self.cache_room_context(ctx);
         }
-        if !persisted.held_back {
+        let unseen = hidden || persisted.held_back;
+        if !unseen {
             self.notify_room_event(&pdu, persisted.stream_ordering);
             self.rtc_on_event(&pdu);
         }
@@ -527,7 +553,7 @@ impl Services {
             pdu,
             stream_ordering: persisted.stream_ordering,
             state_group: persisted.state_group,
-            soft_failed: persisted.held_back,
+            soft_failed: unseen,
             outlier: false,
             redacted: false,
             redacted_thread_root: None,

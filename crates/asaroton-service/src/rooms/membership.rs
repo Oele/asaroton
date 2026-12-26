@@ -18,7 +18,8 @@ use crate::{
 };
 
 /// Join event fields a client cannot set: the server puts them in (or not) itself.
-const SERVER_SET_JOIN_FIELDS: &[&str] = &["join_authorised_via_users_server", "third_party_invite"];
+pub(super) const SERVER_SET_JOIN_FIELDS: &[&str] =
+    &["join_authorised_via_users_server", "third_party_invite"];
 
 impl Services {
     pub async fn check_room_admission(&self, room_id: &RoomId) -> Result<()> {

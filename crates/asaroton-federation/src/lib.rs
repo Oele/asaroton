@@ -34,6 +34,7 @@ mod recheck;
 mod remote_joins;
 pub mod sender;
 mod state_res;
+mod tips;
 pub mod url_preview;
 
 use std::sync::Arc;

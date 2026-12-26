@@ -11,6 +11,7 @@ pub mod power;
 pub mod relations;
 pub mod search;
 pub mod timeline;
+mod tips;
 pub mod upgrade;
 
 pub use pipeline::LocalEvent;
