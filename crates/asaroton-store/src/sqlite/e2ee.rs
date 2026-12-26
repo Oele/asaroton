@@ -529,15 +529,19 @@ impl E2eeStore for SqliteStore {
         Ok(())
     }
 
-    async fn delete_pushers_except_token(
+    async fn delete_other_pushers(
         &self,
         user_id: &UserId,
+        keep_device: Option<&DeviceId>,
         keep_token: Option<&str>,
     ) -> Result<()> {
         sqlx::query(
-            "DELETE FROM pushers WHERE user_id = ?1 AND (?2 IS NULL OR access_token IS NOT ?2)",
+            "DELETE FROM pushers WHERE user_id = ?1 AND NOT COALESCE(
+                 CASE WHEN pusher_device_id IS NULL THEN access_token = ?3
+                      ELSE pusher_device_id = ?2 END, 0)",
         )
         .bind(user_id.as_str())
+        .bind(keep_device.map(DeviceId::as_str))
         .bind(keep_token)
         .execute(&self.writer)
         .await?;

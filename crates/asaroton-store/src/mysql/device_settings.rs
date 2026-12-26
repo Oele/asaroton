@@ -291,21 +291,22 @@ impl MySqlStore {
         Ok(())
     }
 
-    pub async fn delete_pushers_except_token(
+    pub async fn delete_other_pushers(
         &self,
         user: &UserId,
-        keep: Option<&str>,
+        keep_device: Option<&DeviceId>,
+        keep_token: Option<&str>,
     ) -> Result<()> {
         let owner = user.as_str().as_bytes();
-        let keep = keep.map(str::as_bytes);
         sqlx::query(
-            "DELETE FROM pushers WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=?
-             AND (? IS NULL OR NOT(access_token <=> ?))",
+            "DELETE FROM pushers WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=? AND NOT COALESCE(
+                 IF(pusher_device_id IS NULL, access_token=?, CAST(pusher_device_id AS BINARY)=?),
+                 FALSE)",
         )
         .bind(owner)
         .bind(owner)
-        .bind(keep)
-        .bind(keep)
+        .bind(keep_token.map(str::as_bytes))
+        .bind(keep_device.map(|device| device.as_str().as_bytes()))
         .execute(&self.pool)
         .await?;
         Ok(())

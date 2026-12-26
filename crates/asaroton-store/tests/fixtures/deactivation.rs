@@ -24,6 +24,8 @@ async fn check_departures(db: &dyn asaroton_store::Store) {
         }
     }
 
+    // A password change keeps the pushers of its device, whatever their token is by now, and
+    // one without a device by the token.
     let pusher = |user: &UserId, key: &str, device: Option<&str>, token: Option<&str>| Pusher {
         enabled: true,
         device_id: device.map(str::to_owned),
@@ -55,6 +57,13 @@ async fn check_departures(db: &dyn asaroton_store::Store) {
             db.set_pusher(pusher(user, key, device, token)).await.unwrap();
         }
     }
+    db.delete_other_pushers(ann, Some(phone), Some("now")).await.unwrap();
+    assert_eq!(keys(ann).await, ["a phone", "c old"]);
+    db.delete_other_pushers(ann, Some(phone), None).await.unwrap();
+    assert_eq!(keys(ann).await, ["a phone"]);
+    db.delete_other_pushers(ann, None, None).await.unwrap();
+    assert_eq!(keys(ann).await, [""; 0]);
+    assert_eq!(keys(bob).await.len(), 5);
 
     // What there is to delete of each.
     for user in [ann, bob] {

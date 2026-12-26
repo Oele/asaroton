@@ -8,6 +8,9 @@ credential confirms delivery and retires the previous pair.
 The server used to revoke the old refresh token and the old access token at once: the second
 attempt was answered M_UNKNOWN_TOKEN, which tells a client that its session is over.
 
+A session that was refreshed is still the same device: who changes the password from it keeps
+its pusher.
+
 Needs what scripts/fedlab.py needs. Takes a few seconds.
 
 Usage: scripts/refreshtest.py [--keep]
@@ -75,6 +78,30 @@ def run(hs, peers):
     tokens = query("SELECT (SELECT count(*) FROM refresh_tokens), (SELECT count(*) FROM access_tokens WHERE refresh_token IS NOT NULL)")[0]
     check(devices == "2" and int(tokens[0]) <= 2 and int(tokens[1]) <= 2, f"and no tokens pile up: the device has at most the pair in use and the one before it ({tokens[0]} refresh tokens, {tokens[1]} access tokens)")
 
+    print("-- a password change from a session that was refreshed")
+    api = "/_matrix/client/v3"
+
+    def login(password="pwpwpwpw"):
+        st, r = hs.req("POST", api + "/login", {"type": "m.login.password", "identifier": {"type": "m.id.user", "user": user}, "password": password, "refresh_token": True})
+        assert st == 200, r
+        return r["access_token"], r["refresh_token"]
+
+    def pushers(access):
+        return sorted(p["pushkey"] for p in hs.req("GET", api + "/pushers", None, access)[1]["pushers"])
+
+    here, there = login(), login()
+    for (access, _), key in ((here, "this phone"), (there, "another phone")):
+        st, r = hs.req("POST", api + "/pushers/set", {"app_id": "test.push", "pushkey": key, "kind": "http", "app_display_name": "Test", "device_display_name": "Phone",
+                                                      "lang": "en", "data": {"url": "http://127.0.0.1:9/_matrix/push/v1/notify"}}, access)
+        assert st == 200, r
+    _, access, _, _ = refresh(here[1])
+    assert pushers(access) == ["another phone", "this phone"] and not works(here[0])
+    path, body = api + "/account/password", {"new_password": "a new password", "logout_devices": True}
+    st, r = hs.req("POST", path, body, access)
+    body["auth"] = {"type": "m.login.password", "identifier": {"type": "m.id.user", "user": user}, "password": "pwpwpwpw", "session": r["session"]}
+    st, r = hs.req("POST", path, body, access)
+    check(st == 200 and pushers(access) == ["this phone"] and not works(there[0]), f"it keeps its own pusher, and those of the other devices go ({st}, {pushers(access)})")
+
 
 if __name__ == "__main__":
-    run_lab(["mock"], run)
+    run_lab(["mock"], run, federation_extra='allowed_internal_ranges = ["127.0.0.1/32"]\n')

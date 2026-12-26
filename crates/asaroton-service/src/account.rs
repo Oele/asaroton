@@ -799,7 +799,7 @@ impl Services {
         self.store.set_password_hash(user_id, Some(&hash)).await?;
         if logout_others {
             self.store
-                .delete_pushers_except_token(user_id, keep_token)
+                .delete_other_pushers(user_id, keep_device, keep_token)
                 .await?;
             self.delete_all_devices(user_id, keep_device).await?;
         }

@@ -1447,10 +1447,12 @@ pub trait E2eeStore: Send + Sync {
     /// Atomically remove a rejected pusher only if it still matches the registration
     /// used for delivery. Return false if the registration changed or disappeared.
     async fn delete_pusher_if_unchanged(&self, p: &Pusher) -> Result<bool>;
-    /// Delete every pusher of the user except those created with `keep_token`.
-    async fn delete_pushers_except_token(
+    /// Delete every pusher of the user except those of `keep_device`. For one from before the
+    /// device was noted with it, the access token it was made with has to be `keep_token`.
+    async fn delete_other_pushers(
         &self,
         user_id: &UserId,
+        keep_device: Option<&DeviceId>,
         keep_token: Option<&str>,
     ) -> Result<()>;
     async fn pushers(&self, user_id: &UserId) -> Result<Vec<Pusher>>;

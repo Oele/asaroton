@@ -998,16 +998,22 @@ impl E2eeStore for PostgresStore {
         Ok(())
     }
 
-    async fn delete_pushers_except_token(
+    async fn delete_other_pushers(
         &self,
         user_id: &UserId,
+        keep_device: Option<&DeviceId>,
         keep_token: Option<&str>,
     ) -> Result<()> {
-        sqlx::query("DELETE FROM pushers WHERE user_id = $1 AND ($2::text IS NULL OR access_token IS DISTINCT FROM $2)")
-            .bind(user_id.as_str())
-            .bind(keep_token)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "DELETE FROM pushers WHERE user_id = $1 AND NOT COALESCE(
+                 CASE WHEN pusher_device_id IS NULL THEN access_token = $3
+                      ELSE pusher_device_id = $2 END, FALSE)",
+        )
+        .bind(user_id.as_str())
+        .bind(keep_device.map(DeviceId::as_str))
+        .bind(keep_token)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
