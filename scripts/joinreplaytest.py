@@ -146,7 +146,7 @@ def run(hs, peers):
     st, r = hs.req("POST", f"/_matrix/client/v3/rooms/{q(room_id)}/leave", {}, a)
     assert st == 200, (st, r)
     st, r = send("join", room_id, join_id, join)
-    check(st == 403 and "state" not in r, f"a join that was prepared before is refused ({st} {str(r)[:120]})")
+    check(st == 404 and "state" not in r, f"a join that was prepared before is refused ({st} {str(r)[:120]})")
     st, r = template("join", room_id, hugo)
     check(st in (403, 404), f"and there is no new template for one ({st} {str(r)[:120]})")
     st, r = template("leave", room_id, gina)

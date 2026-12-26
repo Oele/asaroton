@@ -48,6 +48,9 @@ enum JoinAdmission {
     Vouched,
     /// Restricted, and in none of the rooms it allows.
     NotQualified,
+    /// Restricted, and in none of the rooms it allows as far as we know, but we are not in all
+    /// of them.
+    CannotTell,
     /// Invite-only (or knock): an invite first.
     NotInvited,
 }
@@ -1357,17 +1360,12 @@ impl Federation {
                 "user is not on the requesting server".into(),
             ));
         }
-        let room = services.store.get_room(room_id).await?.ok_or_else(|| {
-            Error::Rejected("This homeserver has no local record of the room.".into())
-        })?;
+        let room = self.room_to_enter(room_id).await?;
         if !versions.is_empty() && !versions.contains(&room.room_version) {
             return Err(Error::IncompatibleRoomVersion {
                 room_version: room.room_version,
                 message: "The joining homeserver cannot use this room version.",
             });
-        }
-        if !self.we_are_in_room_pub(room_id).await? {
-            return Err(Error::Rejected("this server is not in the room".into()));
         }
         let ctx = services.room_context(room_id).await?;
         if !ctx.rules.authorization.knocking {
@@ -1406,13 +1404,8 @@ impl Federation {
         raw: CanonicalJsonObject,
     ) -> Result<Vec<Value>> {
         let services = &self.services;
-        let room = services.store.get_room(room_id).await?.ok_or_else(|| {
-            Error::Rejected("This homeserver has no local record of the room.".into())
-        })?;
+        let room = self.room_to_enter(room_id).await?;
         let rules = room_version::rules(&room.room_version)?;
-        if !self.we_are_in_room_pub(room_id).await? {
-            return Err(Error::Rejected("this server is not in the room".into()));
-        }
         let pdu = self
             .parse_and_verify_from(origin, raw, &rules, "send_knock", Some(&room.room_version))
             .await?;
@@ -1555,17 +1548,12 @@ impl Federation {
             ));
         }
         services.check_federation_members(room_id).await?;
-        let room = services.store.get_room(room_id).await?.ok_or_else(|| {
-            Error::Rejected("This homeserver has no local record of the room.".into())
-        })?;
+        let room = self.room_to_enter(room_id).await?;
         if !versions.is_empty() && !versions.contains(&room.room_version) {
             return Err(Error::IncompatibleRoomVersion {
                 room_version: room.room_version,
                 message: "The joining homeserver cannot use this room version.",
             });
-        }
-        if !self.we_are_in_room_pub(room_id).await? {
-            return Err(Error::Rejected("this server is not in the room".into()));
         }
         let ctx = services.room_context(room_id).await?;
         let mut content = json!({ "membership": "join" });
@@ -1574,16 +1562,12 @@ impl Federation {
             JoinAdmission::Free => {}
             JoinAdmission::Vouched => {
                 // Vouch with a local member that can invite.
-                let authoriser = services.find_join_authoriser(&ctx).await?.ok_or_else(|| {
-                    Error::Rejected("no local user can authorise this join".into())
-                })?;
+                let authoriser = services.find_join_authoriser(&ctx).await?;
+                let authoriser = authoriser.ok_or_else(nobody_can_vouch)?;
                 content["join_authorised_via_users_server"] = json!(authoriser);
             }
-            JoinAdmission::NotQualified => {
-                return Err(Error::Rejected(
-                    "user does not satisfy the restricted join rule".into(),
-                ));
-            }
+            JoinAdmission::NotQualified => return Err(not_qualified()),
+            JoinAdmission::CannotTell => return Err(cannot_tell()),
             JoinAdmission::NotInvited => {
                 return Err(Error::Rejected("you are not invited to this room".into()));
             }
@@ -1604,13 +1588,8 @@ impl Federation {
     ) -> Result<create_join_event::v2::RoomState> {
         let services = &self.services;
         services.check_federation_members(room_id).await?;
-        let room = services.store.get_room(room_id).await?.ok_or_else(|| {
-            Error::Rejected("This homeserver has no local record of the room.".into())
-        })?;
+        let room = self.room_to_enter(room_id).await?;
         let rules = room_version::rules(&room.room_version)?;
-        if !self.we_are_in_room_pub(room_id).await? {
-            return Err(Error::Rejected("this server is not in the room".into()));
-        }
         // Restricted joins: a join we authorised must carry our signature too, so add it
         // before the signature check that requires it. Only where make_join would have
         // vouched for the joiner: the auth rules check the named user's power, not whether
@@ -1618,32 +1597,37 @@ impl Federation {
         // could otherwise name one of our users and be let in. Unsigned, such a join fails
         // the auth rules.
         let mut raw_signed = raw;
-        let authorised_by_us = raw_signed
+        let authoriser = raw_signed
             .get("content")
             .and_then(|c| c.as_object())
             .and_then(|c| c.get("join_authorised_via_users_server"))
             .and_then(|v| v.as_str())
             .and_then(|u| OwnedUserId::try_from(u).ok())
-            .is_some_and(|u| u.server_name() == services.config.server_name);
+            .filter(|u| services.is_local(u));
         let joiner = raw_signed
             .get("sender")
             .and_then(|v| v.as_str())
             .and_then(|u| OwnedUserId::try_from(u).ok());
-        let vouched = match (authorised_by_us, joiner) {
-            (true, Some(joiner)) => {
-                let ctx = services.room_context(room_id).await?;
-                matches!(
-                    self.join_admission(&ctx, &joiner).await?,
-                    JoinAdmission::Vouched | JoinAdmission::Free
-                )
+        let vouched = authoriser.is_some();
+        if let Some(authoriser) = authoriser {
+            let ctx = services.room_context(room_id).await?;
+            let admission = match &joiner {
+                Some(joiner) => self.join_admission(&ctx, joiner).await?,
+                None => JoinAdmission::NotQualified,
+            };
+            let refusal = match admission {
+                JoinAdmission::Free => None,
+                // The room may have changed since we named this user.
+                JoinAdmission::Vouched => {
+                    (!services.can_authorise_joins(&ctx, &authoriser)).then(nobody_can_vouch)
+                }
+                JoinAdmission::CannotTell => Some(cannot_tell()),
+                _ => Some(not_qualified()),
+            };
+            if let Some(refusal) = refusal {
+                tracing::info!(%origin, %room_id, %refusal, "refused to vouch for a join that names a local user");
+                return Err(refusal);
             }
-            _ => false,
-        };
-        if authorised_by_us && !vouched {
-            tracing::info!(%origin, %room_id, "refused to vouch for a join that names a local user: the joiner does not qualify");
-            return Err(Error::Rejected(
-                "user does not satisfy the restricted join rule".into(),
-            ));
         }
         if vouched {
             services.signing_key.sign_event(
@@ -1989,6 +1973,17 @@ impl Federation {
         Ok(signed)
     }
 
+    /// A room that somebody on another server wants to enter through us. For one that we are not
+    /// in, they have to go to another server.
+    async fn room_to_enter(&self, room_id: &RoomId) -> Result<RoomInfo> {
+        if let Some(room) = self.services.store.get_room(room_id).await?
+            && self.we_are_in_room_pub(room_id).await?
+        {
+            return Ok(room);
+        }
+        Err(asaroton_service::Error::not_found("This server is not in the room.").into())
+    }
+
     pub(crate) async fn we_are_in_room_pub(&self, room_id: &RoomId) -> Result<bool> {
         let members = self.services.store.members(room_id, Some("join")).await?;
         Ok(members.iter().any(|m| self.services.is_local(&m.user_id)))
@@ -2020,10 +2015,10 @@ impl Federation {
         Ok(match join_rule.as_str() {
             "public" => JoinAdmission::Free,
             "restricted" | "knock_restricted" => {
-                if self.services.satisfies_restricted_allow(ctx, user).await? {
-                    JoinAdmission::Vouched
-                } else {
-                    JoinAdmission::NotQualified
+                match self.services.satisfies_restricted_allow(ctx, user).await? {
+                    Some(true) => JoinAdmission::Vouched,
+                    Some(false) => JoinAdmission::NotQualified,
+                    None => JoinAdmission::CannotTell,
                 }
             }
             _ => JoinAdmission::NotInvited,
@@ -2068,6 +2063,30 @@ impl Federation {
             "auth_events": event_refs(&ctx.state_refs(&auth_ids), &ctx.rules),
         }))
     }
+}
+
+fn not_qualified() -> Error {
+    Error::Rejected("user does not satisfy the restricted join rule".into())
+}
+
+/// Another server may be in the rooms that the join rule names.
+fn cannot_tell() -> Error {
+    asaroton_service::Error::matrix(
+        ruma::api::error::ErrorKind::UnableToAuthorizeJoin,
+        http::StatusCode::BAD_REQUEST,
+        "This server cannot tell whether the user satisfies the restricted join rule.",
+    )
+    .into()
+}
+
+/// Another server may have a user who can.
+fn nobody_can_vouch() -> Error {
+    asaroton_service::Error::matrix(
+        ruma::api::error::ErrorKind::UnableToGrantJoin,
+        http::StatusCode::BAD_REQUEST,
+        "No user of this server can authorise this join.",
+    )
+    .into()
 }
 
 /// Whether an invite that `error` refused goes out again over version 1 of the API: the spec

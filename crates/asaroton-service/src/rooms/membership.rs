@@ -160,7 +160,7 @@ impl Services {
             }
             "restricted" | "knock_restricted" if already_allowed => {}
             "restricted" | "knock_restricted" => {
-                if !self.satisfies_restricted_allow(&ctx, user).await? {
+                if self.satisfies_restricted_allow(&ctx, user).await? != Some(true) {
                     return Err(Error::forbidden("You are not allowed to join this room."));
                 }
                 // Resident server vouches for the join with a local user who can invite.
@@ -341,19 +341,22 @@ impl Services {
         .await
     }
 
-    /// Whether `user` is joined to one of the rooms named by the restricted join rule.
+    /// Whether `user` is joined to one of the rooms named by the restricted join rule. `None`
+    /// when there is a room among them whose members this server does not know, and the user is
+    /// in none of the others.
     pub async fn satisfies_restricted_allow(
         &self,
         ctx: &RoomContext,
         user: &UserId,
-    ) -> Result<bool> {
+    ) -> Result<Option<bool>> {
         let Some(jr) = ctx.get(StateEventType::RoomJoinRules, "") else {
-            return Ok(false);
+            return Ok(Some(false));
         };
         let v: Value = serde_json::from_str(jr.content().get())?;
         let Some(allow) = v.get("allow").and_then(|a| a.as_array()) else {
-            return Ok(false);
+            return Ok(Some(false));
         };
+        let mut all_known = true;
         for rule in allow {
             if rule.get("type").and_then(|t| t.as_str()) != Some("m.room_membership") {
                 continue;
@@ -372,14 +375,15 @@ impl Services {
                 .await?
                 .iter()
                 .any(|m| self.is_local(&m.user_id));
+            all_known &= we_are_in;
             if we_are_in
                 && let Some(m) = self.store.get_membership(&other, user).await?
                 && m.membership == MembershipState::Join
             {
-                return Ok(true);
+                return Ok(Some(true));
             }
         }
-        Ok(false)
+        Ok(all_known.then_some(false))
     }
 
     /// A joined local user with enough power to invite, to put in
@@ -390,7 +394,14 @@ impl Services {
             .into_iter()
             .map(|m| m.user_id)
             .filter(|u| self.is_local(u))
-            .find(|u| power::can(&ctx.state, u, "invite", &ctx.rules)))
+            .find(|u| self.can_authorise_joins(ctx, u)))
+    }
+
+    /// Whether a local user can be named in `join_authorised_via_users_server`.
+    pub fn can_authorise_joins(&self, ctx: &RoomContext, user: &UserId) -> bool {
+        self.is_local(user)
+            && ctx.membership(user) == Some(MembershipState::Join)
+            && power::can(&ctx.state, user, "invite", &ctx.rules)
     }
 
     /// Leave a room (or reject an invite).
