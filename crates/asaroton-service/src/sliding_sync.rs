@@ -1589,6 +1589,12 @@ impl Services {
                         }
                     }
             });
+            // With a `timeline_limit` of 0 the connection moves on past events that it is
+            // neither sent nor told of with `limited`.
+            let passed_over = sel.timeline_limit == 0
+                && track
+                    .zip(latest.get(room_id))
+                    .is_some_and(|(t, newest)| *newest > t.timeline_upto);
             tracks.insert(
                 room_id.clone(),
                 RoomTrack {
@@ -1605,8 +1611,9 @@ impl Services {
                     // a room sent with a gap (`limited`): the client holds the latest events
                     // from here on, not the older ones from before the gap (matrix-rust-sdk
                     // drops them), so a longer limit later has to send them again (MSC4186,
-                    // "Changes to timeline_limit"; tracker #103).
-                    timeline_limit: if r.initial || r.limited {
+                    // "Changes to timeline_limit"; tracker #103). So has any limit after
+                    // events were passed over: the client holds nothing up to here.
+                    timeline_limit: if r.initial || r.limited || passed_over {
                         sel.timeline_limit
                     } else {
                         sel.timeline_limit
