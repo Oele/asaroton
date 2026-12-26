@@ -1,5 +1,7 @@
 //! Room upgrades: tombstone the old room and create a successor carrying its settings.
 
+use std::collections::BTreeSet;
+
 use asaroton_core::{Pdu, builder::random_room_id, room_version};
 use ruma::room_version_rules::RoomIdFormatVersion;
 use ruma::{OwnedRoomId, OwnedUserId, RoomId, RoomVersionId, UserId, events::StateEventType};
@@ -8,7 +10,7 @@ use serde_json::{Value, json};
 use super::{
     LocalEvent,
     create::CreateRoomRequest,
-    pipeline::RoomContext,
+    pipeline::{MAX_CONTENT_BYTES, RoomContext},
     power::{as_i64, integer_levels},
 };
 use crate::{Error, Result, Services};
@@ -96,6 +98,7 @@ impl Services {
                 initial_state.push(((*ty).to_owned(), String::new(), c));
             }
         }
+        initial_state.extend(self.space_links(&ctx).await?);
         let old_pl = self
             .state_content(old_room, &StateEventType::RoomPowerLevels, "")
             .await?;
@@ -124,6 +127,10 @@ impl Services {
                 users.insert(user.to_string(), json!(100));
             }
         }
+        let privileged = new_rules.authorization.explicitly_privilege_room_creators;
+        initial_state.retain(|(ty, key, _)| {
+            key.is_empty() || privileged || may_send_state(new_pl.as_ref(), user, ty)
+        });
         let new_room = self
             .create_room(CreateRoomRequest {
                 creator: user.to_owned(),
@@ -148,6 +155,7 @@ impl Services {
             .is_some_and(|r| r.is_public)
         {
             self.store.set_room_public(&new_room, true).await?;
+            self.store.set_room_public(old_room, false).await?;
         }
 
         // --- tombstone and lock-down of the old room ------------------------------------
@@ -177,44 +185,33 @@ impl Services {
         }
 
         // --- aliases, push rules --------------------------------------------------------
+        let mut moved = BTreeSet::new();
         for alias in self.store.aliases_for_room(old_room).await? {
             if alias.alias.server_name() == self.config.server_name {
                 let _ = self.store.delete_alias(&alias.alias).await;
-                let _ = self
+                let created = self
                     .store
                     .create_alias(asaroton_store::RoomAlias {
-                        alias: alias.alias,
+                        alias: alias.alias.clone(),
                         room_id: new_room.clone(),
                         creator: alias.creator,
                     })
                     .await;
+                if created.is_ok() {
+                    moved.insert(alias.alias.to_string());
+                }
             }
         }
         if let Some(canonical) = self
             .state_content(old_room, &StateEventType::RoomCanonicalAlias, "")
             .await?
-            && canonical.get("alias").is_some_and(|a| !a.is_null())
+            && let (Some(goes), stays) = split_aliases(&canonical, &moved)
         {
+            const TYPE: &str = "m.room.canonical_alias";
             let _ = self
-                .send_state_locked(
-                    &mut ctx,
-                    old_room,
-                    user,
-                    "m.room.canonical_alias",
-                    "",
-                    json!({}),
-                )
+                .send_state_locked(&mut ctx, old_room, user, TYPE, "", stays)
                 .await;
-            let _ = self
-                .send_state(
-                    &new_room,
-                    user,
-                    "m.room.canonical_alias",
-                    "",
-                    canonical,
-                    None,
-                )
-                .await;
+            let _ = self.send_state(&new_room, user, TYPE, "", goes, None).await;
         }
         drop(guard);
         self.copy_room_push_rules(user, old_room, &new_room).await?;
@@ -258,6 +255,48 @@ impl Services {
         Ok(())
     }
 
+    /// The state events with a state key that go along to a successor: the rooms of a space, the
+    /// spaces that a room is in, and the slots for calls. A link without `via` is one that was
+    /// taken away.
+    async fn space_links(&self, ctx: &RoomContext) -> Result<Vec<(String, String, Value)>> {
+        let mut found = Vec::new();
+        // In their order in the space, which can be the order in which they were sent.
+        for child in self.space_children(&ctx.room_id).await? {
+            if let Some(key) = child["state_key"].as_str() {
+                found.push(("m.space.child", key.to_owned(), child["content"].clone()));
+            }
+        }
+        for ((ty, key), pdu) in &ctx.state {
+            let ty = match ty {
+                StateEventType::SpaceParent => "m.space.parent",
+                ty if ty.to_string() == "m.rtc.slot" => "m.rtc.slot",
+                _ => continue,
+            };
+            let content: Value = serde_json::from_str(pdu.content().get())?;
+            let there = match ty {
+                "m.space.parent" => content["via"].as_array().is_some_and(|v| !v.is_empty()),
+                _ => content.as_object().is_some_and(|c| !c.is_empty()),
+            };
+            if there {
+                found.push((ty, key.clone(), content));
+            }
+        }
+        // What the other room took and a new one would not (from a server with other limits, or
+        // in an older room version) stays behind: it is not worth the whole upgrade.
+        found.retain(|(_, key, content)| {
+            !key.is_empty()
+                && !key.starts_with('@')
+                && key.len() <= 255
+                && asaroton_core::canonical::from_json_value(content.clone()).is_ok_and(|c| {
+                    asaroton_core::canonical::to_string(&c).len() <= MAX_CONTENT_BYTES
+                })
+        });
+        Ok(found
+            .into_iter()
+            .map(|(ty, key, content)| (ty.to_owned(), key, content))
+            .collect())
+    }
+
     /// The tombstone `user` leaves in the room of `ctx`, built and authorised, not stored.
     fn tombstone(&self, ctx: &RoomContext, user: &UserId, successor: &str) -> Result<Pdu> {
         self.build_local_event_locked(
@@ -291,7 +330,8 @@ impl Services {
         Ok(serde_json::from_str(ev.pdu.content().get()).ok())
     }
 
-    /// Room-specific push rules (keyed by room ID) follow the user into the new room.
+    /// Room-specific push rules (keyed by room ID) follow the user into the new room, unless
+    /// there is one for that room already: the user's choice since.
     pub(crate) async fn copy_room_push_rules(
         &self,
         user: &UserId,
@@ -302,17 +342,25 @@ impl Services {
         let Some((mut rules, _)) = self.store.get_push_rules(user).await? else {
             return Ok(());
         };
+        let has_own = ["room", "override", "underride"].into_iter().any(|kind| {
+            let rules = rules.get(kind).and_then(Value::as_array);
+            rules
+                .into_iter()
+                .flatten()
+                .any(|r| rule_is_for(kind, r, new_room))
+        });
+        if has_own {
+            return Ok(());
+        }
         let mut changed = false;
         if let Some(Value::Array(room_rules)) = rules.get_mut("room")
             && let Some(old) = room_rules
                 .iter()
-                .find(|r| r.get("rule_id").and_then(Value::as_str) == Some(old_room.as_str()))
+                .find(|r| rule_is_for("room", r, old_room))
                 .cloned()
         {
             let mut new = old;
             new["rule_id"] = json!(new_room);
-            room_rules
-                .retain(|r| r.get("rule_id").and_then(Value::as_str) != Some(new_room.as_str()));
             room_rules.insert(0, new);
             changed = true;
         }
@@ -320,18 +368,7 @@ impl Services {
             if let Some(Value::Array(list)) = rules.get_mut(kind) {
                 let mut extra = Vec::new();
                 for r in list.iter() {
-                    let targets_old =
-                        r.get("conditions")
-                            .and_then(Value::as_array)
-                            .is_some_and(|conds| {
-                                conds.iter().any(|c| {
-                                    c.get("kind").and_then(Value::as_str) == Some("event_match")
-                                        && c.get("key").and_then(Value::as_str) == Some("room_id")
-                                        && c.get("pattern").and_then(Value::as_str)
-                                            == Some(old_room.as_str())
-                                })
-                            });
-                    if targets_old {
+                    if rule_is_for(kind, r, old_room) {
                         let mut n = r.clone();
                         n["rule_id"] = json!(format!(
                             "{}_{}",
@@ -380,9 +417,89 @@ impl Services {
     }
 }
 
+/// Whether a push rule is for one room: by its ID, or by a condition in the kinds that have them.
+fn rule_is_for(kind: &str, rule: &Value, room: &RoomId) -> bool {
+    if kind == "room" {
+        return rule["rule_id"] == room.as_str();
+    }
+    let conditions = rule.get("conditions").and_then(Value::as_array);
+    conditions.into_iter().flatten().any(|c| {
+        c["kind"] == "event_match" && c["key"] == "room_id" && c["pattern"] == room.as_str()
+    })
+}
+
+/// Whether `user` may send state events of this type by these power levels.
+fn may_send_state(levels: Option<&Value>, user: &UserId, ty: &str) -> bool {
+    let Some(levels) = levels else {
+        return true;
+    };
+    let default = as_i64(levels.get("state_default"), 50);
+    let needed = as_i64(levels["events"].get(ty), default);
+    let default = as_i64(levels.get("users_default"), 0);
+    as_i64(levels["users"].get(user.as_str()), default) >= needed
+}
+
+/// The aliases in the content of `m.room.canonical_alias` that lead to the successor of the room
+/// now, if there are any, and those that still lead to the room itself: other servers move their
+/// aliases themselves.
+fn split_aliases(canonical: &Value, moved: &BTreeSet<String>) -> (Option<Value>, Value) {
+    let part = |wanted: bool| {
+        let belongs = |alias: &Value| alias.as_str().is_some_and(|a| moved.contains(a) == wanted);
+        let mut part = json!({});
+        if let Some(alias) = canonical.get("alias").filter(|a| belongs(a)) {
+            part["alias"] = alias.clone();
+        }
+        let others = canonical.get("alt_aliases").and_then(Value::as_array);
+        let others: Vec<_> = others
+            .into_iter()
+            .flatten()
+            .filter(|a| belongs(a))
+            .collect();
+        if !others.is_empty() {
+            part["alt_aliases"] = json!(others);
+        }
+        part
+    };
+    let goes = part(true);
+    let any = goes.as_object().is_some_and(|goes| !goes.is_empty());
+    (any.then_some(goes), part(false))
+}
+
 impl Error {
     /// Convenience for handlers: the error for an unknown room.
     pub fn room_not_found() -> Self {
         Self::not_found("This room is not known to this server.")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use serde_json::json;
+
+    use super::split_aliases;
+
+    #[test]
+    fn only_moved_aliases_go_to_the_successor() {
+        let ours = BTreeSet::from(["#a:here".to_owned(), "#b:here".to_owned()]);
+        let split = |canonical| split_aliases(&canonical, &ours);
+        assert_eq!(
+            split(json!({ "alias": "#a:here", "alt_aliases": ["#b:here"] })),
+            (
+                Some(json!({ "alias": "#a:here", "alt_aliases": ["#b:here"] })),
+                json!({})
+            )
+        );
+        assert_eq!(
+            split(json!({ "alias": "#a:here", "alt_aliases": ["#c:there", "#b:here"] })),
+            (
+                Some(json!({ "alias": "#a:here", "alt_aliases": ["#b:here"] })),
+                json!({ "alt_aliases": ["#c:there"] })
+            )
+        );
+        let elsewhere = json!({ "alias": "#c:there" });
+        assert_eq!(split(elsewhere.clone()), (None, elsewhere));
+        assert_eq!(split(json!({})), (None, json!({})));
     }
 }

@@ -98,6 +98,9 @@ pub struct RoomContext {
     pub unreferenced: Vec<OwnedEventId>,
 }
 
+/// The largest content of an event of ours.
+pub(super) const MAX_CONTENT_BYTES: usize = 60_000;
+
 /// The most prev events a new event names. The specification allows twenty.
 pub(super) const MAX_PREV_EVENTS: usize = 20;
 
@@ -352,7 +355,7 @@ impl Services {
     pub fn build_local_event_locked(&self, ctx: &RoomContext, ev: LocalEvent) -> Result<Pdu> {
         let rules = ctx.rules.clone();
         // Spec: events are at most 65536 bytes; leave headroom for hashes, signatures, ids.
-        if asaroton_core::canonical::to_string(&ev.content).len() > 60_000 {
+        if asaroton_core::canonical::to_string(&ev.content).len() > MAX_CONTENT_BYTES {
             return Err(Error::matrix(
                 ruma::api::error::ErrorKind::TooLarge,
                 http::StatusCode::PAYLOAD_TOO_LARGE,

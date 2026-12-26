@@ -188,7 +188,10 @@ impl Services {
                 .content(&content)?,
             )
             .await?;
-        self.after_user_joined(user, room_id).await;
+        // Another name or picture for who is in the room already brings nothing else with it.
+        if current != Some(MembershipState::Join) {
+            self.after_user_joined(user, room_id).await;
+        }
         Ok(ev)
     }
 

@@ -15,13 +15,21 @@ between room versions 1 to 12, on a throwaway server:
   * levels that are strings, which versions 1 to 9 allow, come along as integers;
   * an upgrade that fails halfway, or that the user may not do, leaves the old room as it was,
     without a tombstone, and no new room; the next one works;
-  * in a room with a policy server, the tombstone that is sent has its signature.
+  * in a room with a policy server, the tombstone that is sent has its signature;
+  * the rooms in a space come along in their order, and so do the spaces that a room is in and
+    its slots for calls. What was taken out of a space does not, and what the upgrader could not
+    send in the new room does not stop the upgrade;
+  * the aliases of this server lead to the new room and are its main address. An alias of another
+    server still leads to the old room, and stays there;
+  * the new room takes the place of the old one in the directory;
+  * the user's notification choice for the old room comes along when they join the new one, and
+    does not return over what they chose there since.
 
-Needs what scripts/fedlab.py needs. Takes about fifteen seconds.
+Needs what scripts/fedlab.py needs. Takes about half a minute.
 
 Usage: scripts/upgradetest.py [--keep]     (--keep leaves the work directory and database)
 """
-import urllib.parse
+import re, time, urllib.parse
 
 from fedlab import check, run_lab
 
@@ -159,6 +167,121 @@ def scenario(hs, peers):
         sent = r["pdus"][0] if st == 200 else {}
         check(sent.get("type") == "m.room.tombstone" and policy.policy_signed(sent) and len(shown) == asked,
               f"the tombstone that was sent has the policy server's signature, asked for {asked}x ({st}, {len(shown)})")
+
+    print("-- what comes along")
+
+    def put_state(room, kind, key, content, token=a):
+        st, r = hs.req("PUT", f"{API}/rooms/{q(room)}/state/{q(kind)}/{q(key)}", content, token)
+        assert st == 200, r
+
+    def keyed(room, kind):
+        """{state key: content} of the state events of a type."""
+        st, events = hs.req("GET", f"{API}/rooms/{q(room)}/state", None, a)
+        assert st == 200, events
+        return {e["state_key"]: e["content"] for e in events if e["type"] == kind}
+
+    def children(room):
+        """The rooms of a space in their order, as /hierarchy gives it."""
+        st, r = hs.req("GET", f"/_matrix/client/v1/rooms/{q(room)}/hierarchy?limit=1&max_depth=0", None, a)
+        return [e["state_key"] for e in r["rooms"][0]["children_state"]] if st == 200 else None
+
+    MANY = 300
+    for version in ("11", "12"):
+        what = f"a space, 11 to {version}"
+        space = make_room("11", creation_content={"type": "m.space"})
+        for n in range(MANY):
+            put_state(space, "m.space.child", f"!room{n}:elsewhere.example", {"via": ["elsewhere.example"], **({"order": f"{MANY - n:04}"} if n < 10 else {"suggested": n % 2 == 0})})
+        put_state(space, "m.space.child", "!removed:elsewhere.example", {})
+        put_state(space, "m.space.parent", "!above:elsewhere.example", {"via": ["elsewhere.example"], "canonical": True})
+        put_state(space, "m.space.parent", "!former:elsewhere.example", {})
+        before, contents = children(space), keyed(space, "m.space.child")
+        contents.pop("!removed:elsewhere.example")
+        started = time.time()
+        st, r = upgrade(space, version)
+        took = time.time() - started
+        new = r.get("replacement_room")
+        assert st == 200, r
+        check(len(before) == MANY and children(new) == before, f"{what}: its {MANY} rooms are in the new one, in the same order")
+        check(keyed(new, "m.space.child") == contents, f"{what}: as they were, without the one that was taken out ({len(keyed(new, 'm.space.child'))})")
+        check(keyed(new, "m.space.parent") == {"!above:elsewhere.example": {"via": ["elsewhere.example"], "canonical": True}}, f"{what}: and the space that it is in itself")
+        check(took < 20, f"{what}: in {took:.1f} s")
+
+    old = make_room("11")
+    slots = {"org.example.app#main": {"status": "open", "application": {"type": "org.example.app"}}, "org.example.app#none": {}}
+    for key, content in slots.items():
+        put_state(old, "m.rtc.slot", key, content)
+    st, r = upgrade(old, "12")
+    slots.pop("org.example.app#none")
+    check(st == 200 and keyed(r["replacement_room"], "m.rtc.slot") == slots, f"the slots for calls ({st})")
+    # A creator in version 12 may send what nobody may send in a version 11 room.
+    old = make_room("12", creation_content={"type": "m.space"}, power_level_content_override={"events": {"m.space.child": 150}})
+    put_state(old, "m.space.child", "!room:elsewhere.example", {"via": ["elsewhere.example"]})
+    st, r = upgrade(old, "11")
+    check(st == 200 and state(r["replacement_room"], "m.space.child") is None, f"the upgrade goes on without what the upgrader may not send ({st}, {r.get('error', '')})")
+
+    print("-- aliases and the directory")
+    theirs = f"#hall:{policy.name}"
+    lead = {}
+    policy.routes.append((re.compile(r"/_matrix/federation/v1/query/directory\?"), lambda handler, m: handler.answer(200, {"room_id": lead["to"], "servers": [policy.name]})))
+    old = make_room("11", room_alias_name="hall", visibility="public")
+    ours = state(old, "m.room.canonical_alias")[1]["alias"]
+    second = ours.replace("#hall", "#second")
+    st, r = hs.req("PUT", f"{API}/directory/room/{q(second)}", {"room_id": old}, a)
+    assert st == 200, r
+    lead["to"] = old
+    put_state(old, "m.room.canonical_alias", "", {"alias": ours, "alt_aliases": [theirs, second]})
+    st, r = upgrade(old, "12")
+    assert st == 200, r
+    new = r["replacement_room"]
+    leads = [hs.req("GET", f"{API}/directory/room/{q(alias)}", None, a)[1].get("room_id") for alias in (ours, second)]
+    got = (state(new, "m.room.canonical_alias") or (None, None))[1]
+    check(leads == [new, new] and got == {"alias": ours, "alt_aliases": [second]}, f"our aliases lead to the new room, and are its addresses ({got})")
+    got = state(old, "m.room.canonical_alias")[1]
+    check(got == {"alt_aliases": [theirs]}, f"that of another server still leads to the old room ({got})")
+    st, r = hs.req("GET", API + "/publicRooms", None, a)
+    listed = [e["room_id"] for e in r["chunk"]]
+    check(new in listed and old not in listed, f"the new room is in the directory, and not the old one ({new in listed}, {old in listed})")
+    old = make_room("11")
+    lead["to"] = old
+    put_state(old, "m.room.canonical_alias", "", {"alias": theirs})
+    st, r = upgrade(old, "12")
+    got = state(old, "m.room.canonical_alias")[1]
+    check(st == 200 and got == {"alias": theirs} and state(r["replacement_room"], "m.room.canonical_alias") is None, f"nothing changes for a room with that one only ({got})")
+
+    print("-- the user's notification choice")
+
+    def rule(room, token, body=None, method="PUT"):
+        st, r = hs.req(method, f"{API}/pushrules/global/room/{q(room)}", body, token)
+        assert st == 200, r
+
+    def rules(token):
+        """{room: actions} of the user's rules for a room."""
+        st, r = hs.req("GET", API + "/pushrules/", None, token)
+        assert st == 200, r
+        return {e["rule_id"]: e["actions"] for e in r["global"].get("room", [])}
+
+    def rename(room, token, user, name):
+        put_state(room, "m.room.member", user, {"membership": "join", "displayname": name}, token)
+
+    old = make_room("11")
+    for token in (a, b):
+        rule(old, token, {"actions": []})
+    assert hs.req("POST", f"{API}/rooms/{q(old)}/join", {}, b)[0] == 200
+    st, r = upgrade(old, "11")
+    assert st == 200, r
+    new = r["replacement_room"]
+    assert hs.req("POST", f"{API}/rooms/{q(new)}/join", {}, b)[0] == 200
+    check([rules(token).get(new) for token in (a, b)] == [[], []], "a room that was muted is muted for who upgrades it and who follows")
+    rule(new, a, {"actions": ["notify"]})
+    rename(new, a, alice, "Alice here")
+    check(rules(a).get(new) == ["notify"], f"another name in the new room does not bring that back over a new choice ({rules(a).get(new)})")
+    rule(new, b, method="DELETE")
+    rename(new, b, bob, "Bob here")
+    check(new not in rules(b), f"nor when the choice was to have none ({rules(b).get(new)})")
+    rule(new, b, {"actions": ["notify"]})
+    for what in ("leave", "join"):
+        assert hs.req("POST", f"{API}/rooms/{q(new)}/{what}", {}, b)[0] == 200
+    check(rules(b).get(new) == ["notify"], f"nor does leaving and coming back ({rules(b).get(new)})")
 
 
 if __name__ == "__main__":
