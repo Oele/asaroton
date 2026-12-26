@@ -7,7 +7,7 @@ use super::SqliteStore;
 use crate::postgres::{EVENT_COLUMNS, EventRow};
 use crate::{
     CurrentStateDelta, CurrentStateEntry, Error, EventState, Result, StateDelta, StateGroupId,
-    StateStore, StoredEvent,
+    StateStore, StoredEvent, StreamOrdering,
 };
 
 pub(super) async fn group_for_event(
@@ -71,11 +71,21 @@ async fn create_group(
     Ok(group)
 }
 
+/// `at`: the position of the event that brings the change. A membership counts from there when its
+/// own event came in earlier, as one of the state at a gap does: until then nobody was told of it.
+/// In a room that is new here they keep the order of their events.
 pub(super) async fn apply_state_delta(
     conn: &mut SqliteConnection,
     room: &str,
     delta: &CurrentStateDelta,
+    at: Option<StreamOrdering>,
 ) -> Result<()> {
+    let known: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM current_state_events WHERE room_id = ?)")
+            .bind(room)
+            .fetch_one(&mut *conn)
+            .await?;
+    let at = at.filter(|_| known);
     // Match the room-state contract: last value wins; a removed key stays removed.
     let upserts: std::collections::BTreeMap<_, _> = delta
         .upsert
@@ -86,7 +96,7 @@ pub(super) async fn apply_state_delta(
     for ((ty, key), id) in upserts {
         let ty = ty.to_string();
         let membership = if ty == "m.room.member" {
-            update_membership(conn, room, key, id).await?
+            update_membership(conn, room, key, id, at).await?
         } else {
             None
         };
@@ -129,7 +139,7 @@ pub(super) async fn apply_state_delta(
     }
     for leave in &delta.left {
         if let Some(user) = leave.state_key() {
-            update_membership(conn, room, user, leave.event_id()).await?;
+            update_membership(conn, room, user, leave.event_id(), None).await?;
         }
     }
     Ok(())
@@ -140,6 +150,7 @@ async fn update_membership(
     room: &str,
     key: &str,
     id: &EventId,
+    at: Option<StreamOrdering>,
 ) -> Result<Option<String>> {
     let row: Option<(String, String, i64)> = sqlx::query_as(
         "SELECT json, sender, stream_ordering FROM events WHERE event_id = ? AND room_id = ?",
@@ -164,9 +175,11 @@ async fn update_membership(
         "INSERT INTO room_memberships
             (room_id, user_id, membership, event_id, sender, display_name, avatar_url, stream_ordering)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (room_id, user_id) DO UPDATE SET
+            stream_ordering = CASE WHEN event_id = excluded.event_id
+                THEN max(stream_ordering, ?) ELSE excluded.stream_ordering END,
             membership = excluded.membership, event_id = excluded.event_id, sender = excluded.sender,
             display_name = excluded.display_name, avatar_url = excluded.avatar_url,
-            stream_ordering = excluded.stream_ordering, forgotten = 0",
+            forgotten = 0",
     )
     .bind(room)
     .bind(key)
@@ -175,6 +188,7 @@ async fn update_membership(
     .bind(sender)
     .bind(text("displayname"))
     .bind(text("avatar_url"))
+    .bind(at.map_or(ordering, |at| at.max(ordering)))
     .bind(ordering)
     .execute(&mut *conn)
     .await?;
@@ -366,7 +380,7 @@ impl StateStore for SqliteStore {
         delta: &CurrentStateDelta,
     ) -> Result<()> {
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
-        apply_state_delta(&mut tx, room.as_str(), delta).await?;
+        apply_state_delta(&mut tx, room.as_str(), delta, None).await?;
         tx.commit().await?;
         Ok(())
     }

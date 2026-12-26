@@ -278,7 +278,7 @@ async fn write_event(
         super::sticky::record_sticky(tx, pk, room, is_new.then_some(pdu), ev.soft_failed).await?;
     }
     if let Some(delta) = &ev.current_state_delta {
-        state::apply_state_delta(tx, room, delta).await?;
+        state::apply_state_delta(tx, room, delta, Some(position)).await?;
     }
     if let Some(extremities) = &ev.forward_extremities {
         graph::set_extremities(tx, room, extremities).await?;

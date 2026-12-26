@@ -196,4 +196,51 @@ async fn take_out(db: &dyn Store, room: &RoomId, together: bool) {
     let now = db.get_membership(room, bob).await.unwrap().unwrap();
     assert_eq!(now.membership, MembershipState::Join);
     assert_eq!(now.event_id, back.event_id());
+
+    // The state at a gap comes in first, and a client can sync before the event that makes it the
+    // room's: from that event on the memberships count, also those of who was not known yet.
+    let kicked = state(room, alice, "m.room.member", bob.as_str(), &gone, 20);
+    let came = state(room, dave, "m.room.member", dave.as_str(), &join, 21);
+    for pdu in [&kicked, &came] {
+        let event = PersistEvent {
+            state: EventState::Outlier,
+            current_state_delta: None,
+            ..write(pdu, group, CurrentStateDelta::default())
+        };
+        db.persist_event(event).await.unwrap();
+    }
+    let since = db.stream_positions().await.unwrap().events;
+    let after = state(
+        room,
+        alice,
+        "m.room.topic",
+        "",
+        &json!({ "topic": "c" }),
+        30,
+    );
+    let mut delta = sets(&after);
+    for pdu in [&kicked, &came] {
+        delta.upsert.extend(sets(pdu).upsert);
+    }
+    let at = db.persist_event(write(&after, group, delta)).await.unwrap();
+    let rooms = [room.to_owned()];
+    let changed = async |since| {
+        let changed = db.memberships_changed_in_rooms(&rooms, since).await;
+        let mut changed: Vec<_> = changed
+            .unwrap()
+            .into_iter()
+            .map(|m| (m.user_id, m.stream_ordering))
+            .collect();
+        changed.sort_unstable();
+        changed
+    };
+    let both = [bob, dave].map(|user| (user.to_owned(), at.stream_ordering));
+    assert_eq!(changed(since).await, both);
+    // One that is named again keeps its place.
+    let name = state(room, alice, "m.room.name", "", &json!({ "name": "d" }), 31);
+    let mut delta = sets(&name);
+    delta.upsert.extend(sets(&came).upsert);
+    db.persist_event(write(&name, group, delta)).await.unwrap();
+    assert_eq!(changed(since).await, both);
+    assert_eq!(changed(at.stream_ordering).await, []);
 }

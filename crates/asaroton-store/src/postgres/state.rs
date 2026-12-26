@@ -5,7 +5,7 @@ use sqlx::{PgConnection, Row};
 use super::{EVENT_COLUMNS, EventRow, PostgresStore};
 use crate::{
     CurrentStateDelta, CurrentStateEntry, Error, Result, StateDelta, StateGroupId, StateStore,
-    StoredEvent,
+    StoredEvent, StreamOrdering,
 };
 
 /// Per-row of state as `(type, state_key, event_id)`.
@@ -93,10 +93,14 @@ pub(crate) async fn create_state_group(
     Ok(id)
 }
 
+/// `at`: the position of the event that brings the change. A membership counts from there when its
+/// own event came in earlier, as one of the state at a gap does: until then nobody was told of it.
+/// In a room that is new here they keep the order of their events.
 pub(crate) async fn apply_current_state_delta(
     conn: &mut PgConnection,
     room_id: &RoomId,
     delta: &CurrentStateDelta,
+    at: Option<StreamOrdering>,
 ) -> Result<()> {
     // One row per key, last entry wins; a key both set and removed ends up removed.
     let upserts: std::collections::BTreeMap<_, _> = delta
@@ -148,6 +152,8 @@ pub(crate) async fn apply_current_state_delta(
     let (mut m_ids, mut m_memberships, mut m_senders) = (Vec::new(), Vec::new(), Vec::new());
     let (mut m_names, mut m_avatars, mut m_orderings) = (Vec::new(), Vec::new(), Vec::new());
     let mut m_users: Vec<&str> = Vec::new();
+    // A leave that was made for this change was stored right before it, and counts from there.
+    let mut m_from: Vec<Option<StreamOrdering>> = Vec::new();
     for row in &rows {
         let json: String = row.get("json");
         let Ok(event) = serde_json::from_str::<serde_json::Value>(&json) else {
@@ -169,6 +175,7 @@ pub(crate) async fn apply_current_state_delta(
             continue;
         };
         m_users.push(user);
+        m_from.push(at.filter(|_| !delta.departed().any(|(id, _)| id == event_id)));
         m_ids.push(event_id);
         m_memberships.push(membership);
         m_senders.push(row.get::<String, _>("sender"));
@@ -181,13 +188,17 @@ pub(crate) async fn apply_current_state_delta(
             SELECT * FROM UNNEST($2::text[], $3::text[], $4::text[]) AS u(event_type, state_key, event_id)
          ),
          m AS (
-            SELECT * FROM UNNEST($7::text[], $8::text[], $9::text[], $10::text[], $11::text[], $12::bigint[], $13::text[])
-                AS m(event_id, membership, sender, display_name, avatar_url, stream_ordering, user_id)
+            SELECT * FROM UNNEST($7::text[], $8::text[], $9::text[], $10::text[], $11::text[], $12::bigint[], $13::text[], $15::bigint[])
+                AS m(event_id, membership, sender, display_name, avatar_url, stream_ordering, user_id, counts_from)
          ),
          mem AS (
             INSERT INTO room_memberships (room_id, user_id, membership, event_id, sender, display_name, avatar_url, stream_ordering)
-            SELECT $1, m.user_id, m.membership, m.event_id, m.sender, m.display_name, m.avatar_url, m.stream_ordering
-            FROM m
+            SELECT $1, m.user_id, m.membership, m.event_id, m.sender, m.display_name, m.avatar_url,
+                   GREATEST(m.stream_ordering, CASE
+                       WHEN old.event_id = m.event_id THEN old.stream_ordering
+                       WHEN EXISTS (SELECT 1 FROM current_state_events WHERE room_id = $1) THEN m.counts_from
+                   END)
+            FROM m LEFT JOIN room_memberships old ON old.room_id = $1 AND old.user_id = m.user_id
             ON CONFLICT (room_id, user_id) DO UPDATE SET membership = EXCLUDED.membership,
                 event_id = EXCLUDED.event_id, sender = EXCLUDED.sender,
                 display_name = EXCLUDED.display_name, avatar_url = EXCLUDED.avatar_url,
@@ -223,6 +234,7 @@ pub(crate) async fn apply_current_state_delta(
     .bind(&m_orderings)
     .bind(&m_users)
     .bind(&gone)
+    .bind(&m_from)
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -393,7 +405,7 @@ impl StateStore for PostgresStore {
         delta: &CurrentStateDelta,
     ) -> Result<()> {
         let mut tx = self.begin().await?;
-        apply_current_state_delta(&mut tx, room_id, delta).await?;
+        apply_current_state_delta(&mut tx, room_id, delta, None).await?;
         tx.commit().await?;
         Ok(())
     }

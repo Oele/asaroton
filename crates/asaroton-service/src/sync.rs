@@ -1978,20 +1978,22 @@ impl Services {
         } else {
             self.store.get_event(&m.event_id).await?
         };
+        // A membership from the state at a gap counts from the event after the gap, not from
+        // where its own event came in.
+        let mut counts_from = (m.stream_ordering <= until).then_some(m.stream_ordering);
         // From the last one back, each with the membership in the state before it.
         for _ in 0..MOST_JOINS_BACK {
             let Some(ev) = member.filter(|ev| membership_of(ev) == "join") else {
                 return Ok(false);
             };
-            if ev.stream_ordering <= since {
+            let at = counts_from.take().unwrap_or(ev.stream_ordering);
+            if at <= since {
                 return Ok(true);
             }
             let user = ev.pdu.state_key().unwrap_or_default();
             // A join through another server is built on what that server knew. When it had not
             // heard of a leave yet, only our own timeline tells that the user was out.
-            let last = self
-                .member_event_at(&m.room_id, user, ev.stream_ordering - 1)
-                .await?;
+            let last = self.member_event_at(&m.room_id, user, at - 1).await?;
             if last.is_some_and(|l| membership_of(&l) != "join") {
                 return Ok(false);
             }

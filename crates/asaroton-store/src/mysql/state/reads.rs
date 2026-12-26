@@ -162,7 +162,7 @@ impl StateStore for MySqlStore {
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         let room = lock_room(&mut tx, room).await?;
-        apply_state_delta(&mut tx, room, delta).await?;
+        apply_state_delta(&mut tx, room, delta, None).await?;
         tx.commit().await?;
         Ok(())
     }
