@@ -108,7 +108,9 @@ def run(hs, peers):
     for sock in waiting:
         sock.close()
     # The fetch itself holds it, twice for a moment: as it came, and taken out of its envelope.
-    check(begun == [b"HTTP/1.1 200"] * 15 and most < 250 and asked("film") == 1,
+    # It is larger than all copies together may be, so it goes at once, and whoever asks after that
+    # has it fetched again.
+    check(begun == [b"HTTP/1.1 200"] * 15 and most < 250,
           f"fifteen who wait for one file of 60 MiB do not hold it each (grew by {most} MiB, asked {asked('film')} times)")
 
 

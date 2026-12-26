@@ -281,6 +281,11 @@ def run(hs, peers):
     seen = send(b, busy, "seen by Alice")
     receipt(a, busy, seen)
     far = send(b, busy, "read in many threads")
+    threads = [send(b, busy, f"thread {i}") for i in range(101)]
+    for root in threads:
+        st, x = hs.req("PUT", f"/_matrix/client/v3/rooms/{q(busy)}/send/m.room.message/{uuid.uuid4().hex}", {
+            "msgtype": "m.text", "body": "a reply", "m.relates_to": {"rel_type": "m.thread", "event_id": root}}, c)
+        assert st == 200, x
     backlog = {"conn_id": "backlog", "lists": {"top": {"range": [0, 0], "timeline_limit": 1, "required_state": NAME}}, "extensions": {"receipts": {"enabled": True}}}
     send(c, busy, "Busy is on top")
     r = ok(backlog)
@@ -289,8 +294,8 @@ def run(hs, peers):
     r = ok(backlog, r["pos"])
     check(list(r.get("rooms", {})) == [calm], "then Calm")
     # More than 100 receipts change while Busy is out: Bob reads one event in 101 threads.
-    for i in range(101):
-        st, x = hs.req("POST", f"/_matrix/client/v3/rooms/{q(busy)}/receipt/m.read/{q(far)}", {"thread_id": f"$thread{i}:sender.test"}, b)
+    for root in threads:
+        st, x = hs.req("POST", f"/_matrix/client/v3/rooms/{q(busy)}/receipt/m.read/{q(far)}", {"thread_id": root}, b)
         assert st == 200, x
     send(c, busy, "Busy comes back")
     st, e = sync(backlog, r["pos"])
