@@ -445,6 +445,7 @@ impl Federation {
                     Pdu::from_canonical(event, rules).ok()
                 }),
                 rules,
+                None,
             )
             .await?;
         let mut auth_chain: Vec<Pdu> = Vec::new();

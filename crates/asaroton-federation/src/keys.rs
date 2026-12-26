@@ -265,10 +265,14 @@ impl Federation {
     /// The members of an old room are on many servers that are long gone. Asked for on the way,
     /// event by event, each of those cost its time limit again for every event of its users,
     /// one after the other: joining a large room took eleven minutes (tracker #447).
+    ///
+    /// With `until` nobody is waited for after that, and the keys that are here by then have to
+    /// do.
     pub(crate) async fn gather_keys(
         &self,
         events: impl Iterator<Item = Pdu>,
         rules: &RoomVersionRules,
+        until: Option<Instant>,
     ) -> Result<GatheredKeys> {
         let started = Instant::now();
         // The latest event tells how long a key must have been valid to do for all of them.
@@ -299,10 +303,15 @@ impl Federation {
         let found: HashMap<_, _> = futures::stream::iter(wanted)
             .map(|(server, (ids, at))| async move {
                 let ids: Vec<_> = ids.into_iter().collect();
-                match self.public_keys_for(&server, &ids, at).await {
-                    Err(e) if e.is_local() => return Err(e),
+                let asked = self.public_keys_for(&server, &ids, at);
+                let asked = match until {
+                    Some(until) => tokio::time::timeout_at(until.into(), asked).await.ok(),
+                    None => Some(asked.await),
+                };
+                match asked {
+                    Some(Err(e)) if e.is_local() => return Err(e),
                     // None that reaches to the latest event may still be enough for others.
-                    Ok(_) | Err(_) => {}
+                    _ => {}
                 }
                 let ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
                 let keys = self.cached_keys(&server, &ids).await?;

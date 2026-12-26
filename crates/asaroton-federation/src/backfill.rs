@@ -15,13 +15,20 @@ use ruma::{
 };
 use tokio::sync::OwnedSemaphorePermit;
 
-use crate::{Federation, Result, receive::Arrival, sender::servers_except_self};
+use crate::{
+    Federation, Result,
+    keys::KeySource,
+    receive::{Arrival, event_object, of_room},
+    sender::servers_except_self,
+};
 
 /// Servers asked at most in one backfill.
 const MOST_SERVERS_ASKED: usize = 5;
 
 /// How long one server may take over its answer.
 const ANSWER_TIME: Duration = Duration::from_secs(60);
+/// How long the keys for its events may take to come.
+const KEYS_TIME: Duration = Duration::from_mins(2);
 /// How long all of it may take: the servers that are asked, and what their events build on.
 const ASK_TIME: Duration = Duration::from_mins(5);
 /// Requests to other servers for history at once: each answer may take 16 MiB.
@@ -185,23 +192,29 @@ impl Federation {
                     continue;
                 }
             };
+            let raw = || {
+                resp.pdus
+                    .iter()
+                    .take(limit)
+                    .map(|raw| event_object(raw.get()))
+            };
+            // The keys for all of it at once, each server asked once: one by one those of servers
+            // that are gone can take all the time there is, and nothing would be stored.
+            let events = raw().filter_map(|event| Pdu::from_canonical(event.ok()?, &rules).ok());
+            let events = events.filter(|pdu| pdu.room_id() == room_id);
+            let keys_until = until.min(Instant::now() + KEYS_TIME);
+            let keys = self.gather_keys(events, &rules, Some(keys_until)).await?;
             let mut pdus: Vec<Pdu> = Vec::new();
             let mut left_out = crate::receive::LeftOut::default();
-            for raw in resp.pdus.into_iter().take(limit) {
-                // Each may be signed with a key that has to be asked for.
-                let verified = self.verified_event_of_room(
-                    &server,
-                    raw.get(),
-                    room_id,
-                    &rules,
-                    "backfill",
-                    Some(&room.room_version),
-                );
-                let Ok(verified) = tokio::time::timeout_at(until.into(), verified).await else {
-                    tracing::debug!(%server, %room_id, "checking the history takes too long: the rest is left");
-                    break;
+            for event in raw() {
+                let verified = async {
+                    let (keys, version) = (KeySource::Gathered(&keys), Some(&room.room_version));
+                    let pdu = self
+                        .parse_and_verify_with(keys, &server, event?, &rules, "backfill", version)
+                        .await?;
+                    of_room(pdu, room_id)
                 };
-                match verified {
+                match verified.await {
                     Ok(p) => pdus.push(p),
                     Err(e) => left_out.note(&e),
                 }

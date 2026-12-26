@@ -116,6 +116,15 @@ fn out_of_time(origin: &ServerName) -> Error {
     ))
 }
 
+/// The event, if it is one of the room.
+pub(crate) fn of_room(pdu: Pdu, room_id: &RoomId) -> Result<Pdu> {
+    if pdu.room_id() == room_id {
+        return Ok(pdu);
+    }
+    let id = pdu.event_id();
+    Err(Error::Rejected(format!("{id} is an event of another room")))
+}
+
 /// The events an event has to be checked against: the auth events it names, and in room
 /// versions that leave the create event out of those, the create event.
 pub(crate) fn auth_event_ids(
@@ -1468,23 +1477,22 @@ impl Federation {
         let reason = format!("{AUTH_UNAVAILABLE}: {why}");
         // One that was accepted before stays that: others were accepted because of it.
         let known = services.store.get_event(pdu.event_id()).await?;
-        if known.is_some_and(|e| !e.pdu.rejected()) {
-            return Ok(Outcome::Rejected(reason));
+        if known.is_none_or(|e| e.pdu.rejected()) {
+            let stored = pdu.with_rejected(true);
+            services
+                .store
+                .persist_event(PersistEvent {
+                    pdu: stored.clone(),
+                    state: EventState::Outlier,
+                    soft_failed: false,
+                    backfilled,
+                    stream_ordering: None,
+                    current_state_delta: None,
+                    forward_extremities: None,
+                })
+                .await?;
+            self.cache_event(pdu.event_id().to_owned(), stored);
         }
-        let stored = pdu.with_rejected(true);
-        services
-            .store
-            .persist_event(PersistEvent {
-                pdu: stored.clone(),
-                state: EventState::Outlier,
-                soft_failed: false,
-                backfilled,
-                stream_ordering: None,
-                current_state_delta: None,
-                forward_extremities: None,
-            })
-            .await?;
-        self.cache_event(pdu.event_id().to_owned(), stored);
         if backfilled {
             tracing::info!(event_id = %pdu.event_id(), %reason, "an event of the room's history could not be checked");
         } else {
@@ -1753,13 +1761,7 @@ impl Federation {
         let pdu = self
             .parse_and_verify_from(origin, obj, rules, delivery, version)
             .await?;
-        if pdu.room_id() != room_id {
-            return Err(Error::Rejected(format!(
-                "{} is an event of another room",
-                pdu.event_id()
-            )));
-        }
-        Ok(pdu)
+        of_room(pdu, room_id)
     }
 
     /// `GET /event/{id}` from a server, verified.
