@@ -70,6 +70,7 @@ impl Services {
     }
 
     async fn tag_notice_room(&self, user: &UserId, room_id: &RoomId) -> Result<()> {
+        let _turn = self.room_tags_turn(user, room_id).await;
         let mut content = self
             .store
             .get_account_data(user, Some(room_id), "m.tag")

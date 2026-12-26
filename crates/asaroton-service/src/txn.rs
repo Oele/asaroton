@@ -162,6 +162,14 @@ impl Services {
             .take(format!("\npush rules\n{user_id}"))
             .await
     }
+
+    /// Waits for the turn to change this user's tags on a room, which are one value: who reads it,
+    /// changes a tag and writes it back holds this meanwhile, and so does who replaces it.
+    pub async fn room_tags_turn(&self, user_id: &UserId, room_id: &ruma::RoomId) -> TxnTurn {
+        self.txn_turns
+            .take(format!("\ntags\n{user_id}\n{room_id}"))
+            .await
+    }
 }
 
 #[cfg(test)]
