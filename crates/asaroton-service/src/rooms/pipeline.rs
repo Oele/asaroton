@@ -556,7 +556,7 @@ impl Services {
             soft_failed: unseen,
             outlier: false,
             redacted: false,
-            redacted_thread_root: None,
+            redacted_thread: None,
             received_ts: asaroton_store::now_ts(),
         })
     }

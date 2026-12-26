@@ -3,7 +3,8 @@
 use asaroton_core::{Pdu, SigningKey, builder::PduBuilder, room_version};
 use asaroton_store::{
     CurrentStateDelta, DelayedEvent, Direction, Error, EventState, MediaHold, MediaInfo,
-    PersistEvent, PersistedEvent, RedactionReach, RedactionRule, RoomInfo, SentAs, Store,
+    PersistEvent, PersistedEvent, RedactedThread, RedactionReach, RedactionRule, RoomInfo, SentAs,
+    Store,
 };
 use ruma::{
     MilliSecondsSinceUnixEpoch, OwnedRoomId, RoomId, RoomVersionId, UInt,
@@ -301,6 +302,55 @@ pub(crate) async fn check_forgotten(
         Some(thread)
     );
 
+    // One that names no thread is in that of the event it was about, also when that is redacted.
+    let about = |kind: TimelineEventType, rel_type: &str, target: &str| {
+        let content = json!({ "m.relates_to": { "rel_type": rel_type, "event_id": target } });
+        let builder = PduBuilder::new(user_id!("@ann:far.test").to_owned(), kind);
+        room.sign(builder.content(&content).unwrap())
+    };
+    let likes = |target: &str| about(TimelineEventType::Reaction, "m.annotation", target);
+    let mentions = |target: &str| about(TimelineEventType::RoomMessage, "m.reference", target);
+    let there = RedactedThread::Of(thread.to_owned());
+    let steps = {
+        let one = mentions(&id(&gone[1]));
+        let two = mentions(&id(&one));
+        let three = mentions(&id(&two));
+        [one, two, three]
+    };
+    let old = likes(&id(&root));
+    let in_threads = [
+        (likes(&id(&steps[1])), Some(there.clone())),
+        (likes(&id(&steps[2])), Some(RedactedThread::Main)),
+        (likes(&id(&steps[0])), Some(there.clone())),
+        (likes(&id(&gone[0])), Some(RedactedThread::Main)),
+        (likes("$notHere"), Some(RedactedThread::Main)),
+        (likes(&id(&old)), None),
+        // Only of a reaction is the main timeline noted.
+        (mentions(&id(&root)), None),
+    ];
+    for event in steps.iter().chain([&old]) {
+        room.put(event).await;
+    }
+    for (event, _) in &in_threads {
+        room.put(event).await;
+    }
+    let redact = async |event: &PersistEvent| {
+        room.redact(&room.redaction("@ann:far.test", event), LATER)
+            .await;
+        room.stored(event).await.redacted_thread
+    };
+    // As a reaction was left before its thread was kept.
+    assert_eq!(redact(&old).await, Some(RedactedThread::Main));
+    run(format!(
+        "UPDATE events SET original_json='{{}}' WHERE event_id='{}'",
+        id(&old)
+    ))
+    .await;
+    for (event, expected) in &in_threads {
+        assert_eq!(&redact(event).await, expected, "{}", id(event));
+    }
+    assert_eq!(redact(&steps[0]).await, Some(there));
+
     // A redaction that is redacted: its reason goes, also from the event it redacted, which
     // stays redacted.
     let target = room.message("@ann:far.test", "something");
@@ -382,6 +432,9 @@ pub(crate) async fn check_forgotten(
     );
     assert_eq!(original(&id(&last)).await.as_deref(), Some("{}"));
     assert_eq!(original(&id(&root)).await, None);
+    for (event, expected) in &in_threads {
+        assert_eq!(&room.stored(event).await.redacted_thread, expected);
+    }
     assert!(room.stored(&last).await.redacted);
     assert!(everything(&id(&root)).await.contains("the root"));
     let jobs = db.background_jobs().await.unwrap();

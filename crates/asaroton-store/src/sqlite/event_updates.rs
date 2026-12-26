@@ -17,13 +17,21 @@ pub(super) async fn write_redacted(
         .bind(event_id.as_str())
         .fetch_optional(&mut *conn)
         .await?;
+    let mut thread = crate::redactions::ThreadSearch::new(current.as_deref().unwrap_or_default());
+    while let Some(id) = thread.next() {
+        let found = sqlx::query_as("SELECT json, original_json FROM events WHERE event_id = ?")
+            .bind(id.as_str())
+            .fetch_optional(&mut *conn)
+            .await?;
+        thread.follow(found);
+    }
     // The SQLite relation index excludes rows with an original_json. Setting that and
     // replacing the visible JSON removes the relation in the same write.
     sqlx::query(
         "UPDATE events SET original_json = COALESCE(original_json, ?), json = ?
          WHERE event_id = ?",
     )
-    .bind(current.as_deref().map(crate::kept_of_redacted))
+    .bind(thread.kept())
     .bind(canonical::to_string(redacted.raw()))
     .bind(event_id.as_str())
     .execute(&mut *conn)

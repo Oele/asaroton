@@ -416,10 +416,10 @@ impl TryFrom<EventRow> for StoredEvent {
             soft_failed: row.soft_failed,
             outlier: row.outlier,
             redacted: row.original_json.is_some(),
-            redacted_thread_root: row
+            redacted_thread: row
                 .original_json
                 .as_deref()
-                .and_then(crate::types::redacted_thread_root),
+                .and_then(crate::types::redacted_thread),
             received_ts: row.received_ts,
         })
     }

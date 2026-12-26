@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use asaroton_store::{Direction, StoredEvent, StreamOrdering};
+use asaroton_store::{Direction, MOST_HOPS, StoredEvent, StreamOrdering};
 use dashmap::DashMap;
 use ruma::{
     EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
@@ -95,10 +95,6 @@ pub struct UnreadCounts {
 /// How many of the newest events after the user's read position are considered per scan.
 const MAX_SCANNED: usize = 2000;
 
-/// How far an event's relations are followed to find its thread, as the specification
-/// recommends.
-const MOST_HOPS: usize = 3;
-
 fn joins(ev: &StoredEvent, user: &UserId) -> bool {
     ev.pdu.event_type() == &TimelineEventType::RoomMember
         && ev.pdu.state_key() == Some(user.as_str())
@@ -109,10 +105,11 @@ fn is_call_membership(ev: &StoredEvent) -> bool {
     crate::rtc::CALL_MEMBER_TYPES.contains(&ev.pdu.event_type().to_string().as_str())
 }
 
-/// A deleted reaction no longer says what it was a reaction to, so it may have been in a thread.
+/// A deleted reaction no longer says what it was a reaction to. Of one from before the server kept
+/// that, it is not known whether it was in a thread.
 fn thread_forgotten(ev: &StoredEvent) -> bool {
     ev.redacted
-        && ev.redacted_thread_root.is_none()
+        && ev.redacted_thread.is_none()
         && ev.pdu.event_type() == &TimelineEventType::Reaction
 }
 

@@ -30,6 +30,18 @@ pub(super) async fn write_redacted(
             "redaction does not match stored event and room".into(),
         ));
     }
+    let mut thread = crate::redactions::ThreadSearch::new(&current);
+    while let Some(id) = thread.next() {
+        let id = id.as_str().as_bytes();
+        let found = sqlx::query_as(
+            "SELECT json,original_json FROM events WHERE event_hash=UNHEX(SHA2(?,256)) AND event_id=?",
+        )
+        .bind(id)
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        thread.follow(found);
+    }
     // The caller's copy may predate a concurrent countersignature.
     // Keep the durable signature container on the new visible form.
     let mut visible = redacted.raw().clone();
@@ -37,7 +49,7 @@ pub(super) async fn write_redacted(
         visible.insert("signatures".to_owned(), signatures);
     }
     sqlx::query("UPDATE events SET original_json=COALESCE(original_json,?), json=? WHERE id=?")
-        .bind(crate::kept_of_redacted(&current))
+        .bind(thread.kept())
         .bind(canonical::to_string(&visible))
         .bind(pk)
         .execute(&mut **tx)

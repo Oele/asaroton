@@ -193,7 +193,7 @@ mod tests {
             soft_failed: false,
             outlier: false,
             redacted: false,
-            redacted_thread_root: None,
+            redacted_thread: None,
             received_ts: 0,
         }
     }

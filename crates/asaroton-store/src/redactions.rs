@@ -7,7 +7,11 @@
 use asaroton_core::{Pdu, canonical, redaction::redact_pdu, room_version};
 use ruma::{CanonicalJsonValue, EventId, OwnedEventId, UserId};
 
-use crate::{Error, PersistEvent, Result, StoredEvent, StreamOrdering, postgres::EventRow};
+use crate::{
+    Error, MOST_HOPS, PersistEvent, RedactedThread, Result, StoredEvent, StreamOrdering,
+    postgres::EventRow,
+    types::{redacted_thread, related_event},
+};
 
 /// What a redaction may redact. It is decided when the redaction is received, by the power its
 /// sender has then: the event it names can arrive much later.
@@ -142,6 +146,75 @@ pub(crate) fn named_targets(json: &str) -> Vec<String> {
         .collect();
     named.dedup();
     named
+}
+
+/// Looks for the thread of an event that is about to be redacted. One that names none is in the
+/// thread of the event that it relates to or redacts, and nothing tells afterwards which that was.
+pub(crate) struct ThreadSearch {
+    is_reaction: bool,
+    next: Option<OwnedEventId>,
+    hops: usize,
+    thread: Option<RedactedThread>,
+}
+
+impl ThreadSearch {
+    /// From the JSON of that event.
+    pub(crate) fn new(json: &str) -> Self {
+        let thread = redacted_thread(json);
+        Self {
+            is_reaction: is_reaction(json),
+            next: match thread {
+                None => event_with_thread(json),
+                Some(_) => None,
+            },
+            hops: 0,
+            thread,
+        }
+    }
+
+    /// The event to go on with, for [`Self::follow`].
+    pub(crate) fn next(&self) -> Option<&EventId> {
+        self.next.as_deref()
+    }
+
+    /// The `json` and `original_json` of that event, unless it is not here.
+    pub(crate) fn follow(&mut self, found: Option<(String, Option<String>)>) {
+        self.hops += 1;
+        self.next = None;
+        self.thread = Some(RedactedThread::Main);
+        let Some((json, original)) = found else {
+            return;
+        };
+        if let Some(thread) = redacted_thread(original.as_deref().unwrap_or(&json)) {
+            self.thread = Some(thread);
+        } else if original.is_some() && is_reaction(&json) {
+            // Nor is it known of this one then.
+            self.thread = None;
+        } else if self.hops < MOST_HOPS {
+            self.next = event_with_thread(&json);
+        }
+    }
+
+    /// What is kept of the redacted event, for `original_json`. Nothing means the main timeline,
+    /// but for a reaction, of which it was not always kept.
+    pub(crate) fn kept(self) -> String {
+        self.thread
+            .filter(|thread| self.is_reaction || *thread != RedactedThread::Main)
+            .map_or_else(|| "{}".to_owned(), |thread| thread.kept())
+    }
+}
+
+/// The event whose thread the one with this JSON is in, when it names no thread itself.
+fn event_with_thread(json: &str) -> Option<OwnedEventId> {
+    let redacts = named_targets(json).into_iter().next();
+    redacts
+        .and_then(|id| OwnedEventId::try_from(id).ok())
+        .or_else(|| related_event(json))
+        .filter(|id| can_be_filed(id))
+}
+
+fn is_reaction(json: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(json).is_ok_and(|event| event["type"] == "m.reaction")
 }
 
 /// The JSON of an event that `redaction` redacted, after that was redacted itself: the copy of it
