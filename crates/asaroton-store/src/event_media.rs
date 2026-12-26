@@ -17,7 +17,8 @@ use crate::{MediaInfo, Result};
 pub enum MediaHold {
     /// An administrator protected it.
     Protected,
-    /// A user of this server has it as avatar, or an event that is not redacted names it.
+    /// A user of this server has it as avatar, or an event that is not redacted names it. The edit
+    /// of an event that is redacted does not count.
     InUse,
     /// The events of before have not all been gone through, and it was here at the time.
     NotYetKnown,
@@ -98,10 +99,13 @@ pub(crate) const JOB: &str =
     JOIN background_control c ON c.singleton=1
     WHERE c.enabled AND j.job_name='event_media' AND j.phase IN ('queued','active')";
 
-/// `$record` files what an event names, by the `$key` that `event_media` has for it. `$by_id` are
-/// the conditions that find a row of `media` through its index.
+/// `$record` files what an event names, by the `$key` that `event_media` has for it. `$edited`
+/// selects the event that `e` relates to as `t`, with the type of the relation in `$relation`, and
+/// `$room` is the column with the room of an event. `$by_id` are the conditions that find a row of
+/// `media` through its index.
 macro_rules! event_media_store {
     ($store:ident,$driver:ident,$read:ident,$write:ident,$key_type:ty,$record:path,$key:literal,$of_event:literal,$find:literal,
+     ($edited:literal,$relation:literal,$room:literal),
      ($by_server:literal,$by_id:literal,$end:literal)) => {
         #[cfg_attr(feature = "mysql", asaroton_store_macros::retry_deadlocks)]
         #[async_trait::async_trait]
@@ -144,6 +148,20 @@ macro_rules! event_media_store {
                         " WHERE e.original_json IS NULL AND n.media_id="
                     ))
                     .push_bind(&file.media_id)
+                    // An edit names the file again, but is not shown once the event that it edits is
+                    // redacted. What claims to be an edit and cannot be one counts like the rest.
+                    .push(concat!(
+                        " AND NOT EXISTS (SELECT 1 FROM ",
+                        $edited,
+                        " AND ",
+                        $relation,
+                        "='m.replace' AND e.state_key IS NULL AND t.original_json IS NOT NULL
+                             AND t.sender=e.sender AND t.event_type=e.event_type AND t.",
+                        $room,
+                        "=e.",
+                        $room,
+                        ")"
+                    ))
                     .push(
                         "), EXISTS (SELECT 1 FROM background_jobs
                              WHERE job_name='event_media' AND phase<>'complete' AND requested_ts>=",

@@ -43,6 +43,11 @@ crate::event_media::event_media_store!(
     "event_id",
     "e.event_id=n.event_id",
     "strpos",
+    (
+        "event_relations r JOIN events t ON t.event_id=r.relates_to WHERE r.event_id=e.event_id",
+        "r.rel_type",
+        "room_id"
+    ),
     ("m.server_name=", "m.media_id=", "")
 );
 crate::background::background_store!(

@@ -389,6 +389,92 @@ pub(crate) async fn check_forgotten(
     assert_eq!((job.phase.as_str(), job.repaired), ("complete", 3));
 }
 
+/// A file of `here.test`, as if somebody uploaded it at that time.
+async fn upload(db: &dyn Store, id: &str, created_ts: i64) -> MediaInfo {
+    let file = MediaInfo {
+        server_name: server_name!("here.test").to_owned(),
+        media_id: id.to_owned(),
+        // What the server fetched itself, for a preview, is nobody's to delete.
+        user_id: (id != "preview").then(|| user_id!("@ann:here.test").to_owned()),
+        content_type: None,
+        size: Some(1),
+        upload_name: None,
+        sha256: None,
+        created_ts,
+        uploaded_ts: Some(created_ts),
+        quarantined: false,
+    };
+    db.create_media(&file).await.unwrap();
+    file
+}
+
+/// Another caption for a picture is a second event with the file in it, which clients do not show
+/// once the picture is redacted. Returns such a file, with its edit still on record.
+async fn edited_files(db: &dyn Store, room: &Room<'_>) -> MediaInfo {
+    const ANN: &str = "@ann:far.test";
+    let hold = async |file: &MediaInfo| db.media_hold(file).await.unwrap();
+    let picture = |id: &str| json!({ "msgtype": "m.image", "body": id, "url": format!("mxc://here.test/{id}") });
+    let related = |id: &str, rel_type: &str, target: &PersistEvent| {
+        let mut content = picture(id);
+        content["m.new_content"] = picture(id);
+        content["m.relates_to"] =
+            json!({ "rel_type": rel_type, "event_id": target.pdu.event_id() });
+        content
+    };
+    let with_edit = |id: &str| {
+        let original = room.build(ANN, &picture(id), None);
+        let edit = room.build(ANN, &related(id, "m.replace", &original), None);
+        (original, edit)
+    };
+    let edited = upload(db, "edited", 999).await;
+    let (original, edit) = with_edit("edited");
+    room.put(&original).await;
+    room.put(&edit).await;
+    assert_eq!(hold(&edited).await, Some(MediaHold::InUse));
+    room.redact(&room.redaction(ANN, &original), LATER).await;
+    assert_eq!(hold(&edited).await, None);
+
+    // The edit comes first, then the redaction, and the picture last.
+    let early = upload(db, "early", 999).await;
+    let (original, edit) = with_edit("early");
+    room.put(&edit).await;
+    room.redact(&room.redaction(ANN, &original), LATER).await;
+    assert_eq!(hold(&early).await, Some(MediaHold::InUse));
+    room.put(&original).await;
+    assert_eq!(hold(&early).await, None);
+
+    // None of these is an edit of the picture.
+    let other = Room::new(db, "!elsewhere:far.test").await;
+    let builder = |kind: &str, content: &Value| {
+        PduBuilder::new(ANN.try_into().unwrap(), TimelineEventType::from(kind))
+            .content(content)
+            .unwrap()
+    };
+    let edit = |id: &str| related(id, "m.replace", &original);
+    let reference = related("reference", "m.reference", &original);
+    let state = builder("m.room.message", &edit("state")).state_key("");
+    let sticker = builder("m.sticker", &edit("sticker"));
+    let by_another = room.build("@bob:far.test", &edit("by-another"), None);
+    for (id, room, event) in [
+        ("by-another", room, by_another),
+        ("reference", room, room.build(ANN, &reference, None)),
+        (
+            "elsewhere",
+            &other,
+            other.build(ANN, &edit("elsewhere"), None),
+        ),
+        ("state", room, room.sign(state)),
+        ("sticker", room, room.sign(sticker)),
+    ] {
+        let file = upload(db, id, 999).await;
+        // Without a place in the room, which a state event would change the state from.
+        let state = EventState::Outlier;
+        room.put(&PersistEvent { state, ..event }).await;
+        assert_eq!(hold(&file).await, Some(MediaHold::InUse), "{id}");
+    }
+    edited
+}
+
 /// Which events name a file that was uploaded here (MSC2278) is on file from when they are stored
 /// until they are redacted or gone, and for those of before once the job is done that `migration`
 /// queues. `run` and `read` are as above.
@@ -401,23 +487,7 @@ pub(crate) async fn check_named_files(
     let here = server_name!("here.test");
     db.set_server_name(here);
     let room = Room::new(db, "!files:far.test").await;
-    let file = async |id: &str, created_ts: i64| {
-        let file = MediaInfo {
-            server_name: here.to_owned(),
-            media_id: id.to_owned(),
-            // What the server fetched itself, for a preview, is nobody's to delete.
-            user_id: (id != "preview").then(|| user_id!("@ann:here.test").to_owned()),
-            content_type: None,
-            size: Some(1),
-            upload_name: None,
-            sha256: None,
-            created_ts,
-            uploaded_ts: Some(created_ts),
-            quarantined: false,
-        };
-        db.create_media(&file).await.unwrap();
-        file
-    };
+    let file = async |id: &str, created_ts: i64| upload(db, id, created_ts).await;
     let picture = |id: &str| {
         let content =
             json!({ "msgtype": "m.image", "body": id, "url": format!("mxc://here.test/{id}") });
@@ -483,6 +553,8 @@ pub(crate) async fn check_named_files(
     };
     assert!(db.media_hold(&elsewhere).await.is_err());
 
+    let edited = edited_files(db, &room).await;
+
     // As an earlier version left it, with more events in between than one batch reads.
     let more = (0..510)
         .map(|n| room.message("@ann:far.test", &format!("file {n}")))
@@ -494,7 +566,7 @@ pub(crate) async fn check_named_files(
     run("DROP TABLE event_media".to_owned()).await;
     run(migration.to_owned()).await;
     let of_before = [&shown, &gone, &moved, &rises, &unused, &last];
-    for file in of_before {
+    for file in of_before.into_iter().chain([&edited]) {
         let held = hold(file).await;
         assert_eq!(held, Some(MediaHold::NotYetKnown), "{file:?}");
     }
@@ -523,6 +595,9 @@ pub(crate) async fn check_named_files(
         assert_eq!(hold(file).await, expected, "{file:?}");
         assert_eq!(on_file(&file.media_id).await, named, "{file:?}");
     }
+    // The job files the edit too, and the picture that it edits is still redacted.
+    assert!(on_file("edited").await);
+    assert_eq!(hold(&edited).await, None);
     let jobs = db.background_jobs().await.unwrap();
     let job = (jobs.iter().find(|j| j.job_name == "event_media")).unwrap();
     assert_eq!((job.phase.as_str(), job.requested_ts), ("complete", 1000));
