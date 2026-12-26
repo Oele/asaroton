@@ -34,41 +34,60 @@ pub enum Class {
 struct Bucket {
     tokens: f64,
     last: Instant,
+    /// From when on it is full again, so that it need not be kept.
+    full_at: Instant,
 }
 
-/// The buckets. Idle ones are dropped when the table grows large.
+/// The buckets. Full ones are dropped now and then: a client that has none starts with a full one.
 #[derive(Debug, Default)]
 pub struct Limiter {
     buckets: DashMap<(Class, String), Bucket>,
+    swept: parking_lot::Mutex<Option<Instant>>,
 }
+
+/// How often full buckets are looked for.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 impl Limiter {
     /// Take one token from the bucket, or say how long until one is available.
     fn check(&self, class: Class, key: &str, rate: Rate) -> Result<(), u64> {
-        if self.buckets.len() > 100_000 {
-            let now = Instant::now();
-            self.buckets
-                .retain(|_, b| now.duration_since(b.last).as_secs() < 600);
-        }
         let now = Instant::now();
+        self.sweep(now);
         let mut entry = self
             .buckets
             .entry((class, key.to_owned()))
             .or_insert_with(|| Bucket {
                 tokens: f64::from(rate.burst),
                 last: now,
+                full_at: now,
             });
         let elapsed = now.duration_since(entry.last).as_secs_f64();
         entry.tokens = (entry.tokens + elapsed * rate.per_second).min(f64::from(rate.burst));
         entry.last = now;
-        if entry.tokens >= 1.0 {
+        let allowed = entry.tokens >= 1.0;
+        if allowed {
             entry.tokens -= 1.0;
+        }
+        let missing = (f64::from(rate.burst) - entry.tokens) / rate.per_second.max(1e-9);
+        entry.full_at = now + Duration::from_secs_f64(missing.clamp(0.0, 86_400.0));
+        if allowed {
             Ok(())
         } else {
             let wait = (1.0 - entry.tokens) / rate.per_second.max(1e-9);
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             Err((wait * 1000.0).ceil().max(1.0) as u64)
         }
+    }
+
+    fn sweep(&self, now: Instant) {
+        {
+            let mut swept = self.swept.lock();
+            if swept.is_some_and(|at| now.duration_since(at) < SWEEP_INTERVAL) {
+                return;
+            }
+            *swept = Some(now);
+        }
+        self.buckets.retain(|_, bucket| bucket.full_at > now);
     }
 }
 
@@ -372,6 +391,24 @@ mod tests {
             );
         }
         assert_eq!(classify(&Method::GET, "/_matrix/client/v3/sync"), None);
+    }
+
+    #[test]
+    fn full_buckets_are_dropped() {
+        let l = Limiter::default();
+        let rate = |per_second| Rate {
+            per_second,
+            burst: 2,
+        };
+        for client in 0..100 {
+            let key = client.to_string();
+            l.check(Class::Message, &key, rate(1.0)).unwrap();
+        }
+        l.check(Class::Login, "ip", rate(0.01)).unwrap();
+        l.sweep(Instant::now());
+        assert_eq!(l.buckets.len(), 101, "swept a moment ago");
+        l.sweep(Instant::now() + SWEEP_INTERVAL);
+        assert_eq!(l.buckets.len(), 1, "that of the login is full in 100 s");
     }
 
     #[test]

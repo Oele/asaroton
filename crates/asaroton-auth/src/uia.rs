@@ -9,11 +9,11 @@
 //! what may not be done twice is then answered from [`UiaSessions::finished`].
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, VecDeque},
     time::{Duration, Instant},
 };
 
-use dashmap::DashMap;
+use parking_lot::Mutex;
 use ruma::{
     OwnedUserId,
     api::{
@@ -26,6 +26,12 @@ use ruma::{
 };
 
 const SESSION_TTL: Duration = Duration::from_mins(15);
+/// Sessions at once for one user, and for everyone who is not logged in together. A new one
+/// takes the place of the oldest.
+const MOST_OF_A_USER: usize = 20;
+const MOST_OF_STRANGERS: usize = 10_000;
+/// How often what has expired is looked for.
+const SWEEP_INTERVAL: Duration = Duration::from_mins(1);
 
 /// Credentials for a confirmed homeserver registration proof retained across UIA stages.
 #[derive(Clone)]
@@ -88,18 +94,63 @@ struct Finished {
 
 /// In-memory UIA session store.
 #[derive(Default)]
-pub struct UiaSessions {
-    sessions: DashMap<String, UiaSession>,
+pub struct UiaSessions(Mutex<Sessions>);
+
+#[derive(Default)]
+struct Sessions {
+    pending: HashMap<String, UiaSession>,
+    /// The IDs of the sessions by who started them, oldest first. Some may be over already.
+    started: HashMap<Option<OwnedUserId>, VecDeque<(Instant, String)>>,
     /// By session ID. An answer to a registration has an access token in it.
-    finished: DashMap<String, Finished>,
+    finished: HashMap<String, Finished>,
+    swept: Option<Instant>,
+}
+
+impl Sessions {
+    /// Takes in a session that was just started, in the place of the oldest where there are too
+    /// many.
+    fn start(&mut self, id: String, session: UiaSession) {
+        let most = match &session.user_id {
+            Some(_) => MOST_OF_A_USER,
+            None => MOST_OF_STRANGERS,
+        };
+        let started = self.started.entry(session.user_id.clone()).or_default();
+        while started.len() >= most {
+            if let Some((_, oldest)) = started.pop_front() {
+                self.pending.remove(&oldest);
+            }
+        }
+        started.push_back((session.created, id.clone()));
+        self.pending.insert(id, session);
+    }
+
+    fn evict_expired(&mut self, now: Instant) {
+        if (self.swept).is_some_and(|at| now.duration_since(at) < SWEEP_INTERVAL) {
+            return;
+        }
+        self.swept = Some(now);
+        let lives = |since: Instant| now.duration_since(since) < SESSION_TTL;
+        self.pending.retain(|_, s| lives(s.created));
+        self.finished.retain(|_, f| lives(f.at));
+        self.started.retain(|_, started| {
+            started.retain(|(at, _)| lives(*at));
+            !started.is_empty()
+        });
+    }
+
+    /// The session, if it has not expired.
+    fn pending(&self, id: &str) -> Option<&UiaSession> {
+        (self.pending.get(id)).filter(|s| s.created.elapsed() < SESSION_TTL)
+    }
 }
 
 impl std::fmt::Debug for UiaSessions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let sessions = self.0.lock();
         f.debug_struct("UiaSessions")
-            .field("sessions", &self.sessions.len())
-            .field("finished", &self.finished.len())
-            .finish()
+            .field("pending", &sessions.pending.len())
+            .field("finished", &sessions.finished.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -144,17 +195,9 @@ pub enum StageResult {
 }
 
 impl UiaSessions {
-    fn evict_expired(&self) {
-        let now = Instant::now();
-        self.sessions
-            .retain(|_, s| now.duration_since(s.created) < SESSION_TTL);
-        self.finished
-            .retain(|_, f| now.duration_since(f.at) < SESSION_TTL);
-    }
-
     /// Keep the answer to a call that was carried out, for a client that did not get it.
     pub fn finish(&self, session: String, request: RequestDigest, answer: FinishedAnswer) {
-        self.finished.insert(
+        self.0.lock().finished.insert(
             session,
             Finished {
                 at: Instant::now(),
@@ -166,7 +209,7 @@ impl UiaSessions {
 
     /// The answer of a call that was carried out in this session, for the same request.
     pub fn finished(&self, session: &str, request: &RequestDigest) -> Option<FinishedAnswer> {
-        self.finished
+        (self.0.lock().finished)
             .get(session)
             .filter(|f| f.at.elapsed() < SESSION_TTL && f.request == *request)
             .map(|f| f.answer.clone())
@@ -192,7 +235,7 @@ impl UiaSessions {
     where
         F: AsyncFnOnce(AuthType, &AuthData, Option<&OwnedUserId>, (&str, Duration)) -> StageResult,
     {
-        self.evict_expired();
+        self.0.lock().evict_expired(Instant::now());
 
         let params = Some(params.unwrap_or_else(|| serde_json::json!({})));
         let Some(auth) = auth else {
@@ -203,8 +246,7 @@ impl UiaSessions {
 
         // The session stays as it was: the call it is for can still be completed.
         if auth.session().is_some_and(|id| {
-            self.sessions
-                .get(id)
+            (self.0.lock().pending(id))
                 .is_some_and(|s| s.user_id == user_id && s.operation != operation)
         }) {
             return UiaOutcome::Rejected {
@@ -217,7 +259,8 @@ impl UiaSessions {
         // Continue only the flows and public parameters shown by this handler for this user.
         // In particular, changing the terms URL or revision calls for a fresh challenge.
         let found = auth.session().and_then(|id| {
-            self.sessions.remove_if(id, |_, session| {
+            let mut sessions = self.0.lock();
+            sessions.pending(id).filter(|session| {
                 session.operation == operation
                     && session.user_id == user_id
                     && session.params == params
@@ -226,7 +269,8 @@ impl UiaSessions {
                         .iter()
                         .map(|f| &f.stages)
                         .eq(flows.iter().map(|f| &f.stages))
-            })
+            })?;
+            sessions.pending.remove_entry(id)
         });
 
         // Find or create the session.
@@ -239,8 +283,9 @@ impl UiaSessions {
                 return UiaOutcome::Incomplete(Box::new(info));
             }
             let id = info.session.clone().unwrap_or_default();
-            match self.sessions.remove(&id) {
-                Some((id, s)) => (id, s),
+            let started = self.0.lock().pending.remove_entry(&id);
+            match started {
+                Some(started) => started,
                 None => return UiaOutcome::Incomplete(Box::new(info)),
             }
         };
@@ -293,7 +338,7 @@ impl UiaSessions {
                 ));
             }
             StageResult::Rejected { kind, message } => {
-                self.sessions.insert(session_id, session);
+                self.0.lock().pending.insert(session_id, session);
                 return UiaOutcome::Rejected { kind, message };
             }
         }
@@ -315,7 +360,7 @@ impl UiaSessions {
             }
         } else {
             let info = info_for(&session_id, &session, None);
-            self.sessions.insert(session_id, session);
+            self.0.lock().pending.insert(session_id, session);
             UiaOutcome::Incomplete(Box::new(info))
         }
     }
@@ -339,7 +384,7 @@ impl UiaSessions {
             email_session: None,
         };
         let info = info_for(&id, &session, None);
-        self.sessions.insert(id, session);
+        self.0.lock().start(id, session);
         info
     }
 
@@ -355,7 +400,7 @@ impl UiaSessions {
             &session,
             Some(StandardErrorBody::new(kind, message.into())),
         );
-        self.sessions.insert(id, session);
+        self.0.lock().pending.insert(id, session);
         info
     }
 }
@@ -403,6 +448,27 @@ mod tests {
             UiaOutcome::Incomplete(info) => info.session.unwrap(),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// The oldest go first. Who is logged in has room of their own.
+    #[tokio::test]
+    async fn new_sessions_take_the_place_of_the_oldest() {
+        let sessions = UiaSessions::default();
+        let user = Some(owned_user_id!("@alice:test"));
+        let of_user = begin(&sessions, "devices/A", user.clone()).await;
+        let first = begin(&sessions, "register", None).await;
+        let second = begin(&sessions, "register", None).await;
+        for _ in 2..=MOST_OF_STRANGERS {
+            begin(&sessions, "register", None).await;
+        }
+        let has = |id: &str| sessions.0.lock().pending.contains_key(id);
+        assert!(!has(&first) && has(&second) && has(&of_user));
+        for _ in 0..MOST_OF_A_USER {
+            begin(&sessions, "devices/A", user.clone()).await;
+        }
+        assert!(!has(&of_user) && has(&second));
+        let held = sessions.0.lock().pending.len();
+        assert_eq!(held, MOST_OF_STRANGERS + MOST_OF_A_USER);
     }
 
     #[tokio::test]
@@ -453,9 +519,10 @@ mod tests {
         let Some(long_ago) = Instant::now().checked_sub(SESSION_TTL) else {
             return; // The machine has not been up for that long.
         };
-        sessions.finished.get_mut("one").unwrap().at = long_ago;
+        let set = |f: &mut Finished| f.at = long_ago;
+        sessions.0.lock().finished.get_mut("one").map(set).unwrap();
         assert!(sessions.finished("one", &[1; 32]).is_none());
-        sessions.evict_expired();
-        assert!(sessions.finished.is_empty());
+        sessions.0.lock().evict_expired(Instant::now());
+        assert!(sessions.0.lock().finished.is_empty());
     }
 }

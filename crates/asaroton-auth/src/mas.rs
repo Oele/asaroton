@@ -48,8 +48,15 @@ pub struct MasClient {
     secret: String,
     server_name: OwnedServerName,
     http: reqwest::Client,
-    introspections: DashMap<String, (Introspection, Instant)>,
+    /// By a digest of the token.
+    introspections: DashMap<[u8; 32], (Introspection, Instant)>,
     metadata: Mutex<Option<(serde_json::Value, Instant)>>,
+}
+
+/// What a token is remembered by: anyone can send one of any length.
+fn digest(token: &str) -> [u8; 32] {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(token.as_bytes()).into()
 }
 
 impl std::fmt::Debug for MasClient {
@@ -92,12 +99,13 @@ impl MasClient {
 
     /// Forget a cached introspection result (a device vanished: the token is dead).
     pub fn forget(&self, token: &str) {
-        self.introspections.remove(token);
+        self.introspections.remove(&digest(token));
     }
 
     /// Resolve an access token.
     pub async fn introspect(&self, token: &str) -> Result<MasIdentity, AuthError> {
-        let (intro, retrieved_at) = match self.introspections.get(token) {
+        let key = digest(token);
+        let (intro, retrieved_at) = match self.introspections.get(&key) {
             Some(c) if c.1.elapsed() < INTROSPECTION_CACHE_TTL => c.clone(),
             _ => {
                 let intro = self.fetch_introspection(token).await?;
@@ -105,7 +113,7 @@ impl MasClient {
                 if self.introspections.len() > 50_000 {
                     self.introspections.clear();
                 }
-                self.introspections.insert(token.to_owned(), entry.clone());
+                self.introspections.insert(key, entry.clone());
                 entry
             }
         };
