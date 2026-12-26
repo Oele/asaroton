@@ -9,7 +9,7 @@
 //! what may not be done twice is then answered from [`UiaSessions::finished`].
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap},
     time::{Duration, Instant},
 };
 
@@ -100,27 +100,30 @@ pub struct UiaSessions(Mutex<Sessions>);
 struct Sessions {
     pending: HashMap<String, UiaSession>,
     /// The IDs of the sessions by who started them, oldest first. Some may be over already.
-    started: HashMap<Option<OwnedUserId>, VecDeque<(Instant, String)>>,
+    started: HashMap<Option<OwnedUserId>, BTreeSet<(Instant, String)>>,
     /// By session ID. An answer to a registration has an access token in it.
     finished: HashMap<String, Finished>,
     swept: Option<Instant>,
 }
 
 impl Sessions {
-    /// Takes in a session that was just started, in the place of the oldest where there are too
-    /// many.
-    fn start(&mut self, id: String, session: UiaSession) {
+    /// Keeps a session that was just started, or that a request had taken out to go on with, in
+    /// the place of the oldest where there are too many.
+    fn keep(&mut self, id: String, session: UiaSession) {
         let most = match &session.user_id {
             Some(_) => MOST_OF_A_USER,
             None => MOST_OF_STRANGERS,
         };
         let started = self.started.entry(session.user_id.clone()).or_default();
-        while started.len() >= most {
-            if let Some((_, oldest)) = started.pop_front() {
-                self.pending.remove(&oldest);
+        // While it was out, others may have taken its place.
+        if !started.contains(&(session.created, id.clone())) {
+            while started.len() >= most {
+                if let Some((_, oldest)) = started.pop_first() {
+                    self.pending.remove(&oldest);
+                }
             }
+            started.insert((session.created, id.clone()));
         }
-        started.push_back((session.created, id.clone()));
         self.pending.insert(id, session);
     }
 
@@ -239,9 +242,10 @@ impl UiaSessions {
 
         let params = Some(params.unwrap_or_else(|| serde_json::json!({})));
         let Some(auth) = auth else {
-            return UiaOutcome::Incomplete(Box::new(
-                self.new_session(operation, flows, user_id, params),
-            ));
+            let (id, session) = new_session(operation, flows, user_id, params);
+            let info = info_for(&id, &session, None);
+            self.0.lock().keep(id, session);
+            return UiaOutcome::Incomplete(Box::new(info));
         };
 
         // The session stays as it was: the call it is for can still be completed.
@@ -277,17 +281,14 @@ impl UiaSessions {
         let (session_id, mut session) = if let Some(found) = found {
             found
         } else {
-            let info = self.new_session(operation, flows, user_id.clone(), params);
+            let (id, session) = new_session(operation, flows, user_id.clone(), params);
             // A terms submission is consent only after the client received the policy.
             if stage_type == Some(AuthType::Terms) {
+                let info = info_for(&id, &session, None);
+                self.0.lock().keep(id, session);
                 return UiaOutcome::Incomplete(Box::new(info));
             }
-            let id = info.session.clone().unwrap_or_default();
-            let started = self.0.lock().pending.remove_entry(&id);
-            match started {
-                Some(started) => started,
-                None => return UiaOutcome::Incomplete(Box::new(info)),
-            }
+            (id, session)
         };
 
         let Some(stage_type) = stage_type else {
@@ -338,7 +339,7 @@ impl UiaSessions {
                 ));
             }
             StageResult::Rejected { kind, message } => {
-                self.0.lock().pending.insert(session_id, session);
+                self.0.lock().keep(session_id, session);
                 return UiaOutcome::Rejected { kind, message };
             }
         }
@@ -360,32 +361,9 @@ impl UiaSessions {
             }
         } else {
             let info = info_for(&session_id, &session, None);
-            self.0.lock().pending.insert(session_id, session);
+            self.0.lock().keep(session_id, session);
             UiaOutcome::Incomplete(Box::new(info))
         }
-    }
-
-    fn new_session(
-        &self,
-        operation: &str,
-        flows: Vec<AuthFlow>,
-        user_id: Option<OwnedUserId>,
-        params: Option<serde_json::Value>,
-    ) -> UiaaInfo {
-        let id = crate::token::generate_session_id();
-        let session = UiaSession {
-            flows,
-            completed: Vec::new(),
-            created: Instant::now(),
-            operation: operation.to_owned(),
-            user_id,
-            params,
-            stage_evidence: BTreeMap::new(),
-            email_session: None,
-        };
-        let info = info_for(&id, &session, None);
-        self.0.lock().start(id, session);
-        info
     }
 
     fn reinsert_with_error(
@@ -400,9 +378,29 @@ impl UiaSessions {
             &session,
             Some(StandardErrorBody::new(kind, message.into())),
         );
-        self.0.lock().pending.insert(id, session);
+        self.0.lock().keep(id, session);
         info
     }
+}
+
+/// A session that is not kept yet, with its ID.
+fn new_session(
+    operation: &str,
+    flows: Vec<AuthFlow>,
+    user_id: Option<OwnedUserId>,
+    params: Option<serde_json::Value>,
+) -> (String, UiaSession) {
+    let session = UiaSession {
+        flows,
+        completed: Vec::new(),
+        created: Instant::now(),
+        operation: operation.to_owned(),
+        user_id,
+        params,
+        stage_evidence: BTreeMap::new(),
+        email_session: None,
+    };
+    (crate::token::generate_session_id(), session)
 }
 
 fn info_for(id: &str, session: &UiaSession, error: Option<StandardErrorBody>) -> UiaaInfo {
@@ -469,6 +467,47 @@ mod tests {
         assert!(!has(&of_user) && has(&second));
         let held = sessions.0.lock().pending.len();
         assert_eq!(held, MOST_OF_STRANGERS + MOST_OF_A_USER);
+    }
+
+    /// A request that goes on with a session, or with a new one for want of it, has it to itself
+    /// however many others start meanwhile. What it leaves behind counts as well.
+    #[tokio::test]
+    async fn others_do_not_take_the_session_of_a_request_that_goes_on() {
+        let sessions = UiaSessions::default();
+        let user = Some(owned_user_id!("@alice:test"));
+        let known = begin(&sessions, "devices/A", user.clone()).await;
+        for session in [known.as_str(), "gone"] {
+            let flows = vec![AuthFlow::new(vec![AuthType::Dummy])];
+            let auth = dummy(session);
+            let mut checked = false;
+            let answer = sessions
+                .step(
+                    "devices/A",
+                    flows,
+                    Some(&auth),
+                    user.clone(),
+                    None,
+                    async |_, _, _, _| {
+                        checked = true;
+                        for _ in 0..=MOST_OF_A_USER {
+                            begin(&sessions, "devices/A", user.clone()).await;
+                        }
+                        StageResult::Failed {
+                            kind: ErrorKind::Forbidden,
+                            message: "no".into(),
+                        }
+                    },
+                )
+                .await;
+            assert!(checked);
+            let UiaOutcome::Incomplete(info) = answer else {
+                panic!("{answer:?}")
+            };
+            assert!(info.auth_error.is_some());
+            let held = sessions.0.lock();
+            assert!(held.pending.contains_key(info.session.as_ref().unwrap()));
+            assert_eq!(held.pending.len(), MOST_OF_A_USER);
+        }
     }
 
     #[tokio::test]
