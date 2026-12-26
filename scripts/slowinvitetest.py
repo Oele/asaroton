@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""A room goes on while the server of an invited user thinks.
+"""A room goes on while the server of an invited user thinks, and a new room is there whether or
+not everybody could be invited.
 
 An invitation for a user of another server is signed by that server before it counts. The room
 is not locked while it does:
@@ -15,7 +16,15 @@ is not locked while it does:
     that is built on the invitation alone. One that is built on what came beside it is not
     allowed there, as the user was not invited on that branch.
 
-Needs what scripts/fedlab.py needs. Takes about half a minute.
+The invitations in `createRoom`:
+
+  * an account that does not exist or takes no invitations is refused, and no room is made;
+  * servers are asked at the same time. One that refuses or is gone leaves a warning in the log,
+    and the room is there with everybody else invited to it;
+  * the answer does not wait for a slow server longer than ten seconds. Its invitation goes on,
+    and a server that is stopped waits for it.
+
+Needs what scripts/fedlab.py needs. Takes a little over a minute.
 
 Usage: scripts/slowinvitetest.py [--keep]     (--keep leaves the work directory and database)
 """
@@ -39,6 +48,7 @@ class Invited:
         # When each question came in and when it was answered.
         self.times = []
         self.delay = 0
+        self.refusal = None
         # What happens in the room while the server thinks.
         self.meanwhile = None
         peer.put_routes.append((re.compile(r"/_matrix/federation/v2/invite/"), self.take))
@@ -51,6 +61,8 @@ class Invited:
         self.times.append((started, time.time()))
         if self.meanwhile:
             self.meanwhile()
+        if self.refusal:
+            return handler.answer(*self.refusal)
         redacted = {k: v for k, v in event.items() if k in KEPT_TOP}
         redacted["content"] = {"membership": "invite"}
         event["signatures"][self.peer.name] = {"ed25519:k1": self.peer.sign(redacted)}
@@ -58,7 +70,7 @@ class Invited:
 
 
 def scenario(hs, peers):
-    slow = Invited(peers["slow"])
+    slow, fast, gone = (Invited(peers[name]) for name in ("slow", "fast", "gone"))
     resident, policy = peers["resident"], peers["policy"]
     alice, a = hs.register("alice")
     bob, b = hs.register("bob")
@@ -247,6 +259,50 @@ def scenario(hs, peers):
     check(st == 200 and membership == "invite" and policy.policy_signed(stored(event_id)) and len(asked) == 1,
           f"it signs the invitation, once ({st}, {membership}, asked {len(asked)} times)")
 
+    # ------------------------------------------------------------------------------------
+    print("-- the invitations of a new room")
+
+    def rooms():
+        return {row[0] for row in query("SELECT room_id FROM rooms")}
+
+    before = rooms()
+    st, r, _ = create(invite=[bob, f"@nobody:{SERVER_NAME}"])
+    check((st, r.get("errcode")) == (404, "M_NOT_FOUND") and rooms() == before, f"nobody by that name: no room ({st}, {r.get('errcode')})")
+    st, r = hs.req("PUT", f"{API}/user/{q(bob)}/account_data/m.invite_permission_config", {"default_action": "block"}, b)
+    assert st == 200, r
+    st, r, _ = create(invite=[guest, bob])
+    check((st, r.get("errcode")) == (403, "M_INVITE_BLOCKED") and rooms() == before, f"somebody who takes no invitations: no room ({st}, {r.get('errcode')}, {len(rooms() - before)} new)")
+    st, r = hs.req("PUT", f"{API}/user/{q(bob)}/account_data/m.invite_permission_config", {}, b)
+    assert st == 200, r
+
+    slow.delay = fast.delay = 3
+    gone.refusal = (403, {"errcode": "M_FORBIDDEN", "error": "no invitations here"})
+    elsewhere = [f"@one:{gone.peer.name}", f"@two:{slow.peer.name}", f"@three:{fast.peer.name}", "@four:127.0.0.1:9", f"@five:{slow.peer.name}"]
+    slow.times.clear()
+    fast.times.clear()
+    st, r, took = create(invite=[*elsewhere, bob], visibility="public", name="Party")
+    room_id = r.get("room_id") or next(iter(rooms() - before), None)
+    invited = [member(room_id, user)[0] for user in [*elsewhere, bob]]
+    check(st == 200 and invited == [None, "invite", "invite", None, "invite", "invite"], f"the room is there, and everybody who could be is invited ({st}, {r}, {invited})")
+    together = any(a[0] < b[1] and b[0] < a[1] for a in slow.times for b in fast.times)
+    check(together, f"the servers are asked at the same time (all in {took:.1f} s)")
+    failed = hs.log_lines("an invitation to a new room failed")
+    check(len(failed) == 2 and all("WARN" in line for line in failed), f"the log says who could not be invited ({len(failed)})")
+    st, r = hs.req("GET", f"{API}/publicRooms", None, a)
+    check(room_id in [e["room_id"] for e in r["chunk"]], "and the room is in the directory, as asked for")
+
+    slow.delay = gone.delay = 14
+    late, never = f"@late:{slow.peer.name}", f"@never:{gone.peer.name}"
+    st, r, took = create(invite=[bob, late, never])
+    room_id = r.get("room_id")
+    there = [member(room_id, user)[0] for user in (bob, late, never)] if room_id else None
+    check(st == 200 and 9 < took < 13 and there == ["invite", None, None], f"a slow server does not keep the creator waiting for longer than ten seconds ({st}, {took:.1f} s, {there})")
+    hs.stop()
+    hs.start()
+    there = [member(room_id, user)[0] for user in (bob, late, never)] if room_id else None
+    failed = [line for line in hs.log_lines("an invitation to a new room failed") if never in line]
+    check(there == ["invite", "invite", None] and len(failed) == 1, f"a stop waits for the invitations that are left ({there}, {len(failed)} in the log)")
+
 
 if __name__ == "__main__":
-    run_lab(["slow", "resident", "policy"], scenario)
+    run_lab(["slow", "fast", "gone", "resident", "policy"], scenario)

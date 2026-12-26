@@ -120,7 +120,7 @@ pub async fn create(
     // A room is written as a row of events, and one without, say, its encryption event must
     // not be left behind. Like every request that writes, this one goes on to the end when
     // the client hangs up halfway (`router::see_writes_through`).
-    let room_id = services.create_room(request).await?;
+    let room_id = services.services.create_room_for_client(request).await?;
     Ok(create_room::v3::Response::new(room_id))
 }
 
