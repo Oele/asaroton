@@ -194,6 +194,12 @@ impl MediaStore for PostgresStore {
             .bind(media_id)
             .execute(&mut *tx)
             .await?;
+        if self.own_name.get() == Some(server_name) {
+            sqlx::query("DELETE FROM event_media WHERE media_id = $1")
+                .bind(media_id)
+                .execute(&mut *tx)
+                .await?;
+        }
         let removed = result.rows_affected() != 0;
         tx.commit().await?;
         Ok(removed)

@@ -9,6 +9,7 @@ pub fn start_worker(services: Arc<Services>) {
             let worked = async {
                 if services.store.background_step().await?
                     || services.store.forget_redacted_step().await?
+                    || services.store.event_media_step().await?
                     || (services.store)
                         .event_resign_step(&services.config.server_name, &services.signing_key)
                         .await?

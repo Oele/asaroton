@@ -202,6 +202,9 @@ const KNOWN_DESTINATION: &str = "t.failure_ts IS NOT NULL OR t.retry_last_ts IS 
 const KEPT_TEXT: &str = "t.value IS NOT NULL AND EXISTS (SELECT 1 FROM events e
      WHERE e.event_id=t.event_id AND NOT e.rejected AND NOT e.soft_failed
        AND e.original_json IS NULL)";
+/// The other two remove a row with its event. `PostgreSQL` can keep one, if the job that goes through
+/// the events of before wrote it while the event was purged.
+const STORED_EVENT: &str = "EXISTS (SELECT 1 FROM events e WHERE e.event_id=t.event_id)";
 /// Messages to a device that is gone are never delivered.
 const FOR_A_DEVICE: &str = "EXISTS (SELECT 1 FROM devices d
      WHERE d.user_id=t.user_id AND d.device_id=t.device_id)";
@@ -945,6 +948,17 @@ pub(super) static TABLES: &[Table] = &[
         &[text("event_id"), text("redacts"), text("reach")],
         BY_EVENT,
     ),
+    Table {
+        name: "event_media",
+        columns: &[text("media_id"), text("event_id")],
+        seeded: false,
+        postgres: Shape {
+            filter: STORED_EVENT,
+            ..SAME
+        },
+        sqlite: SAME,
+        mysql: BY_EVENT,
+    },
     plain(
         "events_awaiting_auth",
         &[

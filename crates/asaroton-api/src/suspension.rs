@@ -9,7 +9,8 @@
 //! Every request with an access token passes [`check`] in the [`crate::Ruma`] extractor, so
 //! that no endpoint can forget it; the few client endpoints that read their token themselves
 //! (custom profile fields, scheduling a delayed event, a call's SFU token) refuse a suspended
-//! account in their handler. The decision:
+//! account in their handler. Two more let it through, as it only takes back something of its own
+//! there: deleting account data (MSC3391) and an upload (MSC2278). The decision:
 //!
 //! - Reading (every `GET`) is allowed.
 //! - A write is allowed, refused, or looked at, as [`RULES`] says. A write that is not in the

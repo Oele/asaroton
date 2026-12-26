@@ -505,6 +505,9 @@ proxy; Asaroton answers them with an error when delegation is on. Clients discov
   asked for; those of a server that is gone are lost. Without a limit, users can fill the
   disk by asking for other servers' large files. One fetch per file runs at a time, and at
   most eight at once, either way.
+- Uploads are kept until their uploader or an administrator deletes them. Deleting a message does
+  not delete the file it shows; an app can ask for that separately, for the user's own uploads.
+  See [deleted files](storage.md#deleted-files).
 - The deprecated unauthenticated media endpoints, `/_matrix/media/v3/download` (with and
   without a file name), `/_matrix/media/v3/thumbnail` and their `r0` forms, are frozen, as
   Matrix v1.11 asks: they serve only media stored here before the freeze, which is local

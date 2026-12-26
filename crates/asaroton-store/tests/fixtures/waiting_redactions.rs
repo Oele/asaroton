@@ -2,8 +2,8 @@
 //! order, and has to come to the same end (tracker #461).
 use asaroton_core::{Pdu, SigningKey, builder::PduBuilder, room_version};
 use asaroton_store::{
-    CurrentStateDelta, DelayedEvent, Direction, Error, EventState, PersistEvent, PersistedEvent,
-    RedactionReach, RedactionRule, RoomInfo, SentAs, Store,
+    CurrentStateDelta, DelayedEvent, Direction, Error, EventState, MediaHold, MediaInfo,
+    PersistEvent, PersistedEvent, RedactionReach, RedactionRule, RoomInfo, SentAs, Store,
 };
 use ruma::{
     MilliSecondsSinceUnixEpoch, OwnedRoomId, RoomId, RoomVersionId, UInt,
@@ -387,6 +387,154 @@ pub(crate) async fn check_forgotten(
     let jobs = db.background_jobs().await.unwrap();
     let job = (jobs.iter().find(|j| j.job_name == "forget_redacted")).unwrap();
     assert_eq!((job.phase.as_str(), job.repaired), ("complete", 3));
+}
+
+/// Which events name a file that was uploaded here (MSC2278) is on file from when they are stored
+/// until they are redacted or gone, and for those of before once the job is done that `migration`
+/// queues. `run` and `read` are as above.
+pub(crate) async fn check_named_files(
+    db: &dyn Store,
+    migration: &str,
+    run: impl AsyncFn(String),
+    read: impl AsyncFn(String) -> Option<String>,
+) {
+    let here = server_name!("here.test");
+    db.set_server_name(here);
+    let room = Room::new(db, "!files:far.test").await;
+    let file = async |id: &str, created_ts: i64| {
+        let file = MediaInfo {
+            server_name: here.to_owned(),
+            media_id: id.to_owned(),
+            // What the server fetched itself, for a preview, is nobody's to delete.
+            user_id: (id != "preview").then(|| user_id!("@ann:here.test").to_owned()),
+            content_type: None,
+            size: Some(1),
+            upload_name: None,
+            sha256: None,
+            created_ts,
+            uploaded_ts: Some(created_ts),
+            quarantined: false,
+        };
+        db.create_media(&file).await.unwrap();
+        file
+    };
+    let picture = |id: &str| {
+        let content =
+            json!({ "msgtype": "m.image", "body": id, "url": format!("mxc://here.test/{id}") });
+        room.build("@ann:far.test", &content, None)
+    };
+    let on_file = async |id: &str| {
+        let sql = format!(
+            "SELECT CASE WHEN EXISTS (SELECT 1 FROM event_media WHERE media_id='{id}') THEN 'yes' ELSE 'no' END"
+        );
+        read(sql).await.unwrap() == "yes"
+    };
+    let hold = async |file: &MediaInfo| db.media_hold(file).await.unwrap();
+
+    let shown = file("shown", 1000).await;
+    room.put(&picture("shown")).await;
+    assert_eq!(hold(&shown).await, Some(MediaHold::InUse));
+    for protected in [true, false] {
+        db.protect_media("here.test", "shown", protected)
+            .await
+            .unwrap();
+        let kept = hold(&shown).await == Some(MediaHold::Protected);
+        assert_eq!(kept, protected);
+    }
+    let gone = file("gone", 999).await;
+    let event = picture("gone");
+    room.put(&event).await;
+    assert!(on_file("gone").await);
+    room.redact(&room.redaction("@ann:far.test", &event), LATER)
+        .await;
+    assert!(!on_file("gone").await);
+    assert_eq!(hold(&gone).await, None);
+    // The same event again, as another server may send it, changes nothing.
+    room.put(&event).await;
+    assert!(!on_file("gone").await);
+    let late = file("late", 999).await;
+    let event = picture("late");
+    room.redact(&room.redaction("@ann:far.test", &event), LATER)
+        .await;
+    room.put(&event).await;
+    assert!(!on_file("late").await);
+    assert_eq!(hold(&late).await, None);
+    let outliers = ["moved", "rises"].map(|id| {
+        let mut event = picture(id);
+        event.state = EventState::Outlier;
+        event
+    });
+    let moved = file("moved", 999).await;
+    let rises = file("rises", 999).await;
+    for event in &outliers {
+        room.put(event).await;
+    }
+    assert_eq!(hold(&moved).await, Some(MediaHold::InUse));
+    file("preview", 999).await;
+    for id in ["preview", "nowhere"] {
+        room.put(&picture(id)).await;
+        assert!(!on_file(id).await, "{id}");
+    }
+    let unused = file("unused", 1000).await;
+    assert_eq!(hold(&unused).await, None);
+    let elsewhere = MediaInfo {
+        server_name: server_name!("far.test").to_owned(),
+        ..shown.clone()
+    };
+    assert!(db.media_hold(&elsewhere).await.is_err());
+
+    // As an earlier version left it, with more events in between than one batch reads.
+    let more = (0..510)
+        .map(|n| room.message("@ann:far.test", &format!("file {n}")))
+        .collect();
+    db.persist_events(more).await.unwrap();
+    let last = file("last", 1000).await;
+    room.put(&picture("last")).await;
+    run("DELETE FROM background_jobs WHERE job_name='event_media'".to_owned()).await;
+    run("DROP TABLE event_media".to_owned()).await;
+    run(migration.to_owned()).await;
+    let of_before = [&shown, &gone, &moved, &rises, &unused, &last];
+    for file in of_before {
+        let held = hold(file).await;
+        assert_eq!(held, Some(MediaHold::NotYetKnown), "{file:?}");
+    }
+    let newer = file("newer", 1001).await;
+    assert_eq!(hold(&newer).await, None);
+    room.put(&picture("newer")).await;
+    assert_eq!(hold(&newer).await, Some(MediaHold::InUse));
+
+    db.set_background_enabled(false).await.unwrap();
+    assert!(!db.event_media_step().await.unwrap());
+    db.set_background_enabled(true).await.unwrap();
+    // While the job is at work, two events get a place in the room: one behind its history, where
+    // the job does not come, and one at the end.
+    for (event, backfilled) in outliers.iter().zip([true, false]) {
+        let mut placed = event.clone();
+        placed.state = EventState::Existing(room.group);
+        placed.backfilled = backfilled;
+        room.put(&placed).await;
+        assert!(db.event_media_step().await.unwrap());
+    }
+    assert!(on_file("moved").await);
+    while db.event_media_step().await.unwrap() {}
+    for file in of_before {
+        let named = !["gone", "unused"].contains(&file.media_id.as_str());
+        let expected = named.then_some(MediaHold::InUse);
+        assert_eq!(hold(file).await, expected, "{file:?}");
+        assert_eq!(on_file(&file.media_id).await, named, "{file:?}");
+    }
+    let jobs = db.background_jobs().await.unwrap();
+    let job = (jobs.iter().find(|j| j.job_name == "event_media")).unwrap();
+    assert_eq!((job.phase.as_str(), job.requested_ts), ("complete", 1000));
+    assert_eq!(job.cursor_pos, job.end_pos);
+
+    db.delete_media(here, "last").await.unwrap();
+    assert!(!on_file("last").await);
+    db.purge_room(&room.id).await.unwrap();
+    for file in of_before {
+        assert!(!on_file(&file.media_id).await, "{file:?}");
+        assert_eq!(hold(file).await, None, "{file:?}");
+    }
 }
 
 /// A row of `waiting_redactions`: the redaction, the event it names and the reach.

@@ -4,10 +4,11 @@ use std::collections::BTreeSet;
 
 use asaroton_core::canonical;
 use ruma::events::TimelineEventType::{RoomMessage, RoomName, RoomTopic};
-use ruma::{EventId, OwnedEventId, RoomId};
-use sqlx::{MySql, Transaction};
+use ruma::{EventId, OwnedEventId, RoomId, ServerName};
+use sqlx::{MySql, QueryBuilder, Transaction};
 
 use super::{MySqlStore, state, streams};
+use crate::event_media::files_named_in;
 use crate::postgres::EventRow;
 use crate::{
     Error, EventState, PersistEvent, PersistedEvent, RedactionRule, Result, SentAs, StoredEvent,
@@ -82,6 +83,7 @@ impl MySqlStore {
     ) -> Result<PersistedEvent> {
         let mut tx = crate::begin_event_transaction(self.pool.begin()).await?;
         let retain = self.retain_search_plaintext();
+        let own = self.own_name.get();
         for leave in ev.departures() {
             write_event(
                 &mut tx,
@@ -89,10 +91,11 @@ impl MySqlStore {
                 WriteScope::TimelineAndHistory,
                 None,
                 retain,
+                own,
             )
             .await?;
         }
-        let stored = write_event(&mut tx, ev, scope, redaction, retain).await?;
+        let stored = write_event(&mut tx, ev, scope, redaction, retain, own).await?;
         if let Some(sent) = sent {
             super::settle_sent(&mut tx, &sent, &stored.event_id).await?;
         }
@@ -108,6 +111,7 @@ impl MySqlStore {
         let mut tx = crate::begin_event_transaction(self.pool.begin()).await?;
         let mut stored = Vec::with_capacity(events.len());
         let retain = self.retain_search_plaintext();
+        let own = self.own_name.get();
         for event in events {
             for leave in event.departures() {
                 write_event(
@@ -116,10 +120,11 @@ impl MySqlStore {
                     WriteScope::TimelineAndHistory,
                     None,
                     retain,
+                    own,
                 )
                 .await?;
             }
-            stored.push(write_event(&mut tx, event, scope, None, retain).await?);
+            stored.push(write_event(&mut tx, event, scope, None, retain, own).await?);
         }
         tx.commit().await?;
         Ok(stored)
@@ -199,7 +204,7 @@ pub(super) async fn persist_one(
     tx: &mut Transaction<'_, MySql>,
     ev: &PersistEvent,
 ) -> Result<PersistedEvent> {
-    write_event(tx, ev, WriteScope::AcceptedLive, None, false).await
+    write_event(tx, ev, WriteScope::AcceptedLive, None, false, None).await
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -214,6 +219,7 @@ async fn write_event(
     scope: WriteScope,
     redaction: Option<RedactionRule>,
     retain_plaintext: bool,
+    own: Option<&ServerName>,
 ) -> Result<PersistedEvent> {
     if scope == WriteScope::AcceptedLive {
         require_live_event(ev)?;
@@ -277,9 +283,55 @@ async fn write_event(
     if let Some(extremities) = &ev.forward_extremities {
         graph::set_extremities(tx, room, extremities).await?;
     }
+    if let Some(server) = own {
+        let files = files_named_in(server, pdu.content().get());
+        record_named_files(tx, &pk, server, &files).await?;
+    }
     let mut stored = PersistedEvent::new(pdu.event_id().to_owned(), position, group);
     super::redactions::settle_event(tx, pk, ev, redaction, &mut stored).await?;
     Ok(stored)
+}
+
+/// Returns how many rows that made (see `crate::event_media`). A file that nobody uploaded here is
+/// left out, and so is an event that was redacted.
+pub(super) async fn record_named_files(
+    tx: &mut Transaction<'_, MySql>,
+    event: &i64,
+    server: &ServerName,
+    files: &[String],
+) -> Result<u64> {
+    if files.is_empty() {
+        return Ok(0);
+    }
+    // In a read of its own: an INSERT that selects from `media` would lock what it reads there.
+    let mut read = QueryBuilder::<MySql>::new(
+        "SELECT media_id FROM media WHERE user_id IS NOT NULL AND server_hash=UNHEX(SHA2(",
+    );
+    read.push_bind(server.as_str())
+        .push(",256)) AND media_hash IN (");
+    let mut hashes = read.separated(",");
+    for file in files {
+        hashes
+            .push("UNHEX(SHA2(")
+            .push_bind_unseparated(file)
+            .push_unseparated(",256))");
+    }
+    read.push(") ORDER BY media_id");
+    let known: Vec<Vec<u8>> = read.build_query_scalar().fetch_all(&mut **tx).await?;
+    let mut filed = 0;
+    for file in known {
+        let done = sqlx::query(
+            "INSERT INTO event_media (media_id,event_pk)
+             SELECT ?,id FROM events WHERE id=? AND original_json IS NULL
+             ON DUPLICATE KEY UPDATE event_pk=event_media.event_pk",
+        )
+        .bind(file)
+        .bind(event)
+        .execute(&mut **tx)
+        .await?;
+        filed += done.rows_affected();
+    }
+    Ok(filed)
 }
 
 async fn insert_with_links(

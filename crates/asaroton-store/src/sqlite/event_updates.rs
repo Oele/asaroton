@@ -28,6 +28,10 @@ pub(super) async fn write_redacted(
     .bind(event_id.as_str())
     .execute(&mut *conn)
     .await?;
+    sqlx::query("DELETE FROM event_media WHERE event_id = ?")
+        .bind(event_id.as_str())
+        .execute(&mut *conn)
+        .await?;
     // The event that this one redacted holds a copy of it.
     for target in crate::redactions::named_targets(current.as_deref().unwrap_or_default()) {
         let json: Option<String> = sqlx::query_scalar("SELECT json FROM events WHERE event_id = ?")

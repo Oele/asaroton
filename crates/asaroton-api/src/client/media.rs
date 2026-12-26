@@ -3,7 +3,7 @@
 use asaroton_service::media::{MAX_UPLOAD_BYTES, MediaBody, MediaFile, ServedMedia};
 use axum::body::HttpBody as _;
 use ruma::{
-    UInt,
+    OwnedServerName, UInt,
     api::client::{
         authenticated_media as am,
         media::{self, create_content, create_content_async, create_mxc_uri, get_media_config},
@@ -102,6 +102,34 @@ fn download_response(
     }
     crate::extract::add_cors(headers);
     resp
+}
+
+/// `DELETE /_matrix/client/unstable/org.matrix.msc2278/media/{serverName}/{mediaId}`: whoever
+/// uploaded a file has it deleted.
+pub async fn delete(
+    axum::extract::State(services): axum::extract::State<AppState>,
+    headers: http::HeaderMap,
+    axum::extract::Path((server, media_id)): axum::extract::Path<(String, String)>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let deleted = async {
+        // Also a suspended account may: like redacting its own messages, it takes something back.
+        let sender = super::account::authenticate_headers(&services, &headers).await?;
+        let server = OwnedServerName::try_from(server)
+            .map_err(|_| Error::invalid_param("Invalid server name."))?;
+        services
+            .delete_own_media(&sender.user_id, &server, &media_id)
+            .await?;
+        Ok::<_, Error>(())
+    };
+    match deleted.await {
+        Ok(()) => {
+            let mut resp = axum::Json(serde_json::json!({})).into_response();
+            crate::extract::add_cors(resp.headers_mut());
+            resp
+        }
+        Err(e) => e.into_response(),
+    }
 }
 
 #[allow(deprecated)]

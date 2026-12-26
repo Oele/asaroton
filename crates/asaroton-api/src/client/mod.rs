@@ -514,6 +514,11 @@ pub fn routes(router: Router<AppState>) -> Router<AppState> {
             "/_matrix/client/unstable/org.matrix.msc3391/user/{user_id}/rooms/{room_id}/account_data/{data_type}",
             axum::routing::delete(misc::delete_room_account_data),
         );
+    // Deletion of an upload by who uploaded it (MSC2278).
+    let r = r.route(
+        "/_matrix/client/unstable/org.matrix.msc2278/media/{server_name}/{media_id}",
+        axum::routing::delete(media::delete),
+    );
     let r = route::<c::filter::create_filter::v3::Request, _, _>(r, misc::create_filter);
     let r = route::<c::filter::get_filter::v3::Request, _, _>(r, misc::get_filter);
     let r = route::<c::typing::create_typing_event::v3::Request, _, _>(r, misc::typing);

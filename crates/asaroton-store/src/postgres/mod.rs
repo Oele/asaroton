@@ -33,6 +33,18 @@ crate::event_resign::resign_store!(
     " FOR UPDATE"
 );
 crate::forget_redacted::forget_redacted_store!(PostgresStore, Postgres, pool, pool);
+crate::event_media::event_media_store!(
+    PostgresStore,
+    Postgres,
+    pool,
+    pool,
+    String,
+    events::record_named_files,
+    "event_id",
+    "e.event_id=n.event_id",
+    "strpos",
+    ("m.server_name=", "m.media_id=", "")
+);
 crate::background::background_store!(
     PostgresStore,
     Postgres,
@@ -101,6 +113,7 @@ pub struct PostgresStore {
     /// Which stream positions can be handed out (see [`streams`]); set up at first use.
     streams: std::sync::Arc<tokio::sync::OnceCell<streams::Streams>>,
     room_turns: std::sync::Arc<room_turns::RoomTurns>,
+    own_name: crate::event_media::OwnName,
 }
 
 impl PostgresStore {
@@ -116,6 +129,7 @@ impl PostgresStore {
             search_plaintext: std::sync::Arc::default(),
             streams: std::sync::Arc::default(),
             room_turns: std::sync::Arc::default(),
+            own_name: crate::event_media::OwnName::default(),
         })
     }
 
@@ -126,6 +140,7 @@ impl PostgresStore {
             search_plaintext: std::sync::Arc::default(),
             streams: std::sync::Arc::default(),
             room_turns: std::sync::Arc::default(),
+            own_name: crate::event_media::OwnName::default(),
         }
     }
 
@@ -688,6 +703,10 @@ mod tests {
             (
                 57,
                 "c9da0af36c9270fa6cd0a0026c06a75812a64dfb8fbf4471c302a61b26510ac76e78dbdadcc522a251dff3fb0383f1ea",
+            ),
+            (
+                58,
+                "eff5d72a70fb75342b4bbe967fe2f532372077c675539c8dec4394685e933a753b345af0cb1ff5de6772817a720b6a6d",
             ),
         ];
         let actual: Vec<(i64, String)> = MIGRATOR

@@ -280,6 +280,7 @@ impl MediaStore for MySqlStore {
     }
 
     async fn delete_media_record(&self, server: &ServerName, media_id: &str) -> Result<bool> {
+        let uploaded_here = self.own_name.get() == Some(server);
         let server = server.as_str().as_bytes();
         let media_id = media_id.as_bytes();
         let mut tx = self.pool.begin().await?;
@@ -295,6 +296,12 @@ impl MediaStore for MySqlStore {
             if table == "media" {
                 removed = result.rows_affected() != 0;
             }
+        }
+        if uploaded_here {
+            sqlx::query("DELETE FROM event_media WHERE media_id=?")
+                .bind(media_id)
+                .execute(&mut *tx)
+                .await?;
         }
         tx.commit().await?;
         Ok(removed)

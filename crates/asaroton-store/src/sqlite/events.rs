@@ -3,7 +3,7 @@
 use std::sync::atomic::Ordering;
 
 use asaroton_core::{Pdu, canonical};
-use ruma::{EventId, OwnedEventId, RoomId};
+use ruma::{EventId, OwnedEventId, RoomId, ServerName};
 use sqlx::SqliteConnection;
 
 use super::{
@@ -11,6 +11,7 @@ use super::{
     search_index::retain_plaintext,
     state::{apply_state_delta, group_for_event},
 };
+use crate::event_media::files_named_in;
 use crate::postgres::{EVENT_COLUMNS, EventRow};
 use crate::{
     Error, EventState, PersistEvent, PersistedEvent, RedactionRule, Result, RoomInfo, SentAs,
@@ -75,11 +76,12 @@ impl SqliteStore {
             crate::begin_event_transaction(self.writer.begin_with("BEGIN IMMEDIATE")).await?;
         let mut stored = Vec::with_capacity(events.len());
         let keep_plaintext = self.search_plaintext.load(Ordering::Relaxed);
+        let own = self.own_name.get();
         for event in &events {
             for leave in event.departures() {
-                persist_one(&mut tx, &leave, None, keep_plaintext).await?;
+                persist_one(&mut tx, &leave, None, keep_plaintext, own).await?;
             }
-            stored.push(persist_one(&mut tx, event, None, keep_plaintext).await?);
+            stored.push(persist_one(&mut tx, event, None, keep_plaintext, own).await?);
         }
         tx.commit().await?;
         Ok(stored)
@@ -108,10 +110,11 @@ impl SqliteStore {
         let mut tx =
             crate::begin_event_transaction(self.writer.begin_with("BEGIN IMMEDIATE")).await?;
         let keep_plaintext = self.search_plaintext.load(Ordering::Relaxed);
+        let own = self.own_name.get();
         for leave in event.departures() {
-            persist_one(&mut tx, &leave, None, keep_plaintext).await?;
+            persist_one(&mut tx, &leave, None, keep_plaintext, own).await?;
         }
-        let stored = persist_one(&mut tx, event, redaction, keep_plaintext).await?;
+        let stored = persist_one(&mut tx, event, redaction, keep_plaintext, own).await?;
         if let Some(sent) = sent {
             super::settle_sent(&mut tx, &sent, &stored.event_id).await?;
         }
@@ -227,6 +230,7 @@ async fn persist_one(
     ev: &PersistEvent,
     redaction: Option<RedactionRule>,
     keep_plaintext: bool,
+    own: Option<&ServerName>,
 ) -> Result<PersistedEvent> {
     let pdu = &ev.pdu;
     let room = pdu.room_id().as_str();
@@ -296,9 +300,40 @@ async fn persist_one(
     if let Some(extremities) = &ev.forward_extremities {
         set_forward_extremities(conn, pdu.room_id(), extremities).await?;
     }
+    if let Some(server) = own {
+        let files = files_named_in(server, pdu.content().get());
+        record_named_files(conn, id.as_str(), server, &files).await?;
+    }
     let mut stored = PersistedEvent::new(id.to_owned(), ordering, state_group);
     redactions::settle_event(conn, ev, redaction, &mut stored).await?;
     Ok(stored)
+}
+
+/// Returns how many rows that made (see `crate::event_media`). A file that nobody uploaded here is
+/// left out, and so is an event that was redacted.
+pub(super) async fn record_named_files(
+    conn: &mut SqliteConnection,
+    event_id: &str,
+    server: &ServerName,
+    files: &[String],
+) -> Result<u64> {
+    if files.is_empty() {
+        return Ok(0);
+    }
+    let done = sqlx::query(
+        "INSERT INTO event_media (media_id, event_id)
+         SELECT m.media_id, ?1 FROM json_each(?3) named
+           CROSS JOIN media m ON m.server_name = ?2 AND m.media_id = named.value
+          WHERE m.user_id IS NOT NULL
+            AND EXISTS (SELECT 1 FROM events WHERE event_id = ?1 AND original_json IS NULL)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(event_id)
+    .bind(server.as_str())
+    .bind(serde_json::to_string(files)?)
+    .execute(conn)
+    .await?;
+    Ok(done.rows_affected())
 }
 
 async fn set_forward_extremities(
