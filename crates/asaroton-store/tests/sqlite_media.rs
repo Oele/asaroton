@@ -151,7 +151,7 @@ async fn eviction_orders_completed_remote_uploads_and_deletes_only_the_selected_
             .copied_media_bytes(local, MediaCopies::OtherServers)
             .await
             .unwrap(),
-        46
+        6 * 4096
     );
     assert_eq!(
         store
@@ -181,7 +181,7 @@ async fn eviction_orders_completed_remote_uploads_and_deletes_only_the_selected_
             .copied_media_bytes(local, MediaCopies::OtherServers)
             .await
             .unwrap(),
-        33
+        4 * 4096
     );
 }
 

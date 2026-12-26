@@ -26,8 +26,8 @@ pub(super) async fn check(db: &impl MediaStore) {
         user_id: Some(user_id!("@alice:local.test").to_owned()),
         ..media
     };
-    let old_picture = stored(local, "old-picture", 20, 1_000);
-    let new_picture = stored(local, "new-picture", 30, 2_000);
+    let old_picture = stored(local, "old-picture", 20, 10_000);
+    let new_picture = stored(local, "new-picture", 30, 20_000);
     let copy = stored(other, "copy", 10, 40_000);
     for media in [
         by_alice(stored(local, "upload", 1, 500_000)),
@@ -66,8 +66,9 @@ pub(super) async fn check(db: &impl MediaStore) {
 
     let bytes = async |copies| db.copied_media_bytes(local, copies).await.unwrap();
     let oldest = async |copies, limit| db.oldest_copied_media(local, copies, limit).await.unwrap();
-    assert_eq!(bytes(MediaCopies::Previews).await, 3_007);
-    assert_eq!(bytes(MediaCopies::OtherServers).await, 40_090);
+    // A small file counts for a block of the disk.
+    assert_eq!(bytes(MediaCopies::Previews).await, 30_000 + 4_096);
+    assert_eq!(bytes(MediaCopies::OtherServers).await, 40_000 + 4_096);
     assert_eq!(
         oldest(MediaCopies::Previews, 10).await,
         [old_picture.clone(), new_picture.clone()]
@@ -76,6 +77,6 @@ pub(super) async fn check(db: &impl MediaStore) {
     assert_eq!(oldest(MediaCopies::OtherServers, 10).await, [copy]);
 
     db.delete_media(local, "old-picture").await.unwrap();
-    assert_eq!(bytes(MediaCopies::Previews).await, 2_000);
+    assert_eq!(bytes(MediaCopies::Previews).await, 20_000);
     assert_eq!(oldest(MediaCopies::Previews, 10).await, [new_picture]);
 }

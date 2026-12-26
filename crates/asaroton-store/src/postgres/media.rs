@@ -151,9 +151,9 @@ impl MediaStore for PostgresStore {
     async fn copied_media_bytes(&self, local: &ServerName, copies: MediaCopies) -> Result<i64> {
         let of_kind = of_kind(copies);
         let bytes: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT (SELECT COALESCE(SUM(m.size), 0) FROM media m
+            "SELECT (SELECT COALESCE(SUM(CASE WHEN m.size < 4096 THEN 4096 ELSE m.size END), 0) FROM media m
                      WHERE {of_kind} AND NOT m.quarantined)::BIGINT
-                  + (SELECT COALESCE(SUM(t.size), 0) FROM media_thumbnails t
+                  + (SELECT COALESCE(SUM(CASE WHEN t.size < 4096 THEN 4096 ELSE t.size END), 0) FROM media_thumbnails t
                      JOIN media m USING (server_name, media_id)
                      WHERE {of_kind} AND NOT m.quarantined)::BIGINT",
         )))

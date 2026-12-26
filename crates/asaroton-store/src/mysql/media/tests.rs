@@ -218,7 +218,7 @@ async fn populate(store: &dyn MediaStore) -> Result<()> {
         store
             .copied_media_bytes(local(), MediaCopies::OtherServers)
             .await?,
-        147
+        10 * 4096
     );
     assert_eq!(
         store
@@ -281,7 +281,7 @@ async fn verify(db: &MySqlStore) -> Result<()> {
         store
             .copied_media_bytes(local(), MediaCopies::OtherServers)
             .await?,
-        121
+        7 * 4096
     );
 
     assert_eq!(

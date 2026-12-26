@@ -143,9 +143,10 @@ pub(super) async fn run(pool: &MySqlPool) -> Result<()> {
             "requires Oracle MySQL 8.4.x with InnoDB, found {version} ({distribution}), default engine {engine}"
         )));
     }
+    // Another process may be applying them, which takes a while on a slow or busy disk.
     let locked: Option<i64> = sqlx::query_scalar(
         "SELECT GET_LOCK(SHA2(CONCAT('asaroton:migrations:',
-         IF(@@lower_case_table_names = 0, DATABASE(), LOWER(DATABASE()))), 256), 30)",
+         IF(@@lower_case_table_names = 0, DATABASE(), LOWER(DATABASE()))), 256), 300)",
     )
     .fetch_one(&mut *conn)
     .await?;

@@ -224,8 +224,8 @@ impl MediaStore for MySqlStore {
         // total, which a server-side CAST AS SIGNED can truncate with a warning.
         let total: String = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT CAST(
-                COALESCE((SELECT SUM(m.size) FROM media m WHERE {of_kind} AND NOT m.quarantined),0)
-                + COALESCE((SELECT SUM(t.size) FROM media_thumbnails t JOIN media m
+                COALESCE((SELECT SUM(CASE WHEN m.size < 4096 THEN 4096 ELSE m.size END) FROM media m WHERE {of_kind} AND NOT m.quarantined),0)
+                + COALESCE((SELECT SUM(CASE WHEN t.size < 4096 THEN 4096 ELSE t.size END) FROM media_thumbnails t JOIN media m
                     ON m.server_hash=t.server_hash AND m.media_hash=t.media_hash
                     AND m.server_name=t.server_name AND m.media_id=t.media_id
                     WHERE {of_kind} AND NOT m.quarantined),0)

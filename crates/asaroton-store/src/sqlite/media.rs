@@ -139,8 +139,8 @@ impl MediaStore for SqliteStore {
     async fn copied_media_bytes(&self, local: &ServerName, copies: MediaCopies) -> Result<i64> {
         let of_kind = of_kind(copies);
         Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT COALESCE(SUM(size), 0) FROM (
-                 SELECT m.size FROM media m WHERE {of_kind} AND NOT m.quarantined
+            "SELECT COALESCE(SUM(CASE WHEN size < 4096 THEN 4096 ELSE size END), 0) FROM (
+                 SELECT m.size AS size FROM media m WHERE {of_kind} AND NOT m.quarantined
                  UNION ALL
                  SELECT t.size FROM media_thumbnails t JOIN media m USING (server_name, media_id)
                  WHERE {of_kind} AND NOT m.quarantined

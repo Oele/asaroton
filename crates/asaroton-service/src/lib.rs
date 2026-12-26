@@ -125,12 +125,8 @@ pub struct Services {
     /// How many fetches of other servers' media may run at once (each up to the upload limit
     /// in memory).
     pub remote_media_permits: tokio::sync::Semaphore,
-    /// When the copies of other servers' media were last held to their size.
-    pub remote_media_checked: media::SizeCheck,
-    /// When the pictures of link previews were last held to theirs.
-    pub preview_pictures_checked: media::SizeCheck,
-    /// Wakes the worker that holds the copies of media to their sizes.
-    media_check_due: tokio::sync::Notify,
+    /// What the copies of media may take on disk.
+    copies_limits: Arc<media::CopiesLimits>,
     /// Unread counts computed so far per (room, user).
     unread_cache: notifications::UnreadCache,
     /// Sliding sync connections and what each has been sent.
@@ -230,9 +226,7 @@ impl Services {
             password_failures: dashmap::DashMap::new(),
             report_alerts: report_alerts::AlertLimiter::default(),
             remote_media_permits: tokio::sync::Semaphore::new(media::REMOTE_FETCHES_AT_ONCE),
-            remote_media_checked: media::SizeCheck::default(),
-            preview_pictures_checked: media::SizeCheck::default(),
-            media_check_due: tokio::sync::Notify::new(),
+            copies_limits: Arc::new(media::CopiesLimits::new(&config)),
             unread_cache: notifications::UnreadCache::default(),
             appservices,
             uia: UiaSessions::default(),

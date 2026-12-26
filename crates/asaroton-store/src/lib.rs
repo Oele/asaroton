@@ -1501,8 +1501,9 @@ pub trait MediaStore: AdminMediaStore + Send + Sync {
         server_name: &ServerName,
         media_id: &str,
     ) -> Result<Vec<ThumbnailInfo>>;
-    /// Bytes of the `copies` held here, thumbnails included (not counting quarantined media,
-    /// which is kept as a record). `local` is this server.
+    /// Bytes that the `copies` held here take on disk, thumbnails included, each as
+    /// [`MediaCopies::on_disk`] counts it (without quarantined media, which is kept as a
+    /// record). `local` is this server.
     async fn copied_media_bytes(&self, local: &ServerName, copies: MediaCopies) -> Result<i64>;
     /// The `copies` fetched longest ago, oldest first, at most `limit` (not quarantined, not
     /// pending).

@@ -25,6 +25,9 @@ const UPLOAD_PIECE: usize = 256 * 1024;
 const ARRIVING: &str = ".arriving";
 /// Files of uploads that a stop of the server broke off are removed when they are this old.
 const BROKEN_OFF_AFTER: std::time::Duration = std::time::Duration::from_hours(24);
+/// Bytes of a file's type and of its name that are kept.
+const MAX_TYPE_BYTES: usize = 255;
+const MAX_NAME_BYTES: usize = 1024;
 /// Async uploads must complete within this long.
 const PENDING_UPLOAD_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 /// Images with more pixels than this are not decoded for a thumbnail: a small file can
@@ -100,19 +103,59 @@ fn safe_component(s: &str) -> String {
     }
 }
 
-/// When copies of media were last held to their size after one was added, and the bytes that
-/// were added since.
-#[derive(Debug, Default)]
-pub struct SizeCheck(std::sync::Mutex<(Option<std::time::Instant>, u64)>);
+/// What the copies of media may take on disk, and when they were last held to it.
+#[derive(Debug)]
+pub struct CopiesLimits {
+    other_servers: CopiesLimit,
+    previews: CopiesLimit,
+    /// Wakes the worker that holds them to their sizes.
+    due: tokio::sync::Notify,
+}
 
-impl SizeCheck {
-    /// Whether adding `bytes` should hold the copies to `max` now: once a minute, or sooner
-    /// when a tenth of it was added since the last time.
-    fn due(&self, bytes: u64, max: u64) -> bool {
-        let Ok(mut state) = self.0.lock() else {
+#[derive(Debug)]
+struct CopiesLimit {
+    /// In bytes; `None`: no limit.
+    max: Option<u64>,
+    /// When a copy that was added last made the check due, and the bytes added since.
+    checked: std::sync::Mutex<(Option<std::time::Instant>, u64)>,
+}
+
+impl CopiesLimits {
+    pub fn new(config: &crate::config::Config) -> Self {
+        let limit = |max| CopiesLimit {
+            max,
+            checked: std::sync::Mutex::new((None, 0)),
+        };
+        Self {
+            other_servers: limit(config.remote_media_cache_max_bytes),
+            previews: limit(config.preview_pictures_max_bytes),
+            due: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn of(&self, copies: MediaCopies) -> &CopiesLimit {
+        match copies {
+            MediaCopies::OtherServers => &self.other_servers,
+            MediaCopies::Previews => &self.previews,
+        }
+    }
+
+    /// After a copy was stored: has its kind held to its size, when that is due.
+    fn added(&self, copies: MediaCopies, bytes: i64) {
+        if self.of(copies).is_due(u64::try_from(bytes).unwrap_or(0)) {
+            self.due.notify_one();
+        }
+    }
+}
+
+impl CopiesLimit {
+    /// Whether adding `bytes` should hold the copies to their size now: once a minute, or
+    /// sooner when a tenth of it was added since the last time.
+    fn is_due(&self, bytes: u64) -> bool {
+        let (Some(max), Ok(mut checked)) = (self.max, self.checked.lock()) else {
             return false;
         };
-        let (at, added) = &mut *state;
+        let (at, added) = &mut *checked;
         *added = added.saturating_add(bytes);
         let due =
             at.is_none_or(|t| t.elapsed() >= CACHE_CHECK_AFTER_FETCH_EVERY) || *added >= max / 10;
@@ -251,10 +294,10 @@ impl Services {
             media_id: media_id.clone(),
             user_id: Some(user.to_owned()),
             content_type: Some(
-                content_type.map_or_else(|| "application/octet-stream".to_owned(), storable),
+                content_type.map_or_else(|| "application/octet-stream".to_owned(), kept_type),
             ),
             size: Some(i64::try_from(size).unwrap_or(i64::MAX)),
-            upload_name: filename.map(storable),
+            upload_name: filename.map(kept_name),
             sha256: Some(sha256),
             created_ts: existing.as_ref().map_or(now, |e| e.created_ts),
             uploaded_ts: Some(now),
@@ -273,27 +316,40 @@ impl Services {
     }
 
     /// Stores a file that this server fetched, with its record, and gives its bytes back with how
-    /// that went. The one is not left without the other: a file that nobody knows of would never be removed. This
-    /// has a task of its own, since a request that fetches is a GET, and those stop where they
-    /// are when the client hangs up.
-    async fn store_copy(&self, info: MediaInfo, bytes: Vec<u8>) -> Result<(Vec<u8>, Result<()>)> {
+    /// that went. The one is not left without the other: a file that nobody knows of would never
+    /// be removed. This has a task of its own, since a request that fetches is a GET, and those
+    /// stop where they are when the client hangs up. `info` gets its size and hash here.
+    async fn store_copy(
+        &self,
+        copies: MediaCopies,
+        mut info: MediaInfo,
+        bytes: Vec<u8>,
+    ) -> Result<(Vec<u8>, Result<()>)> {
         let path = self.media_path(&info.server_name, &info.media_id);
+        let arriving = self.arriving_dir();
         let store = Arc::clone(&self.store);
+        let limits = Arc::clone(&self.copies_limits);
         let writing = self.closing.write();
         let stored = tokio::spawn(async move {
             let _writing = writing;
             let written = async {
-                if let Some(parent) = path.parent() {
-                    tokio::fs::create_dir_all(parent).await?;
-                }
-                tokio::fs::write(&path, &bytes).await
+                let whole = [Ok::<_, std::convert::Infallible>(bytes.as_slice())];
+                let arrived =
+                    ArrivingFile::receive(&arriving, futures::stream::iter(whole)).await?;
+                arrived.store_as(&path).await
             };
             let stored = match written.await {
-                Ok(()) => store.create_media(&info).await.map_err(Error::from),
-                Err(e) => Err(Error::internal(format!("writing media: {e}"))),
+                Ok((size, sha256)) => {
+                    info.size = Some(i64::try_from(size).unwrap_or(i64::MAX));
+                    info.sha256 = Some(sha256);
+                    store.create_media(&info).await.map_err(Error::from)
+                }
+                Err(e) => Err(e),
             };
             if stored.is_err() {
                 remove_unrecorded(&store, &info.server_name, &info.media_id, &path).await;
+            } else {
+                limits.added(copies, info.size.unwrap_or(0));
             }
             (bytes, stored)
         });
@@ -315,17 +371,16 @@ impl Services {
             server_name: server.clone(),
             media_id: media_id.clone(),
             user_id: None,
-            content_type: Some(content_type.to_owned()),
-            size: Some(i64::try_from(bytes.len()).unwrap_or(i64::MAX)),
+            content_type: Some(kept_type(content_type)),
+            size: None,
             upload_name: None,
-            sha256: Some(hex::encode(Sha256::digest(&bytes))),
+            sha256: None,
             created_ts: now,
             uploaded_ts: Some(now),
             quarantined: false,
         };
-        let (bytes, stored) = self.store_copy(info, bytes).await?;
+        let (_, stored) = self.store_copy(MediaCopies::Previews, info, bytes).await?;
         stored?;
-        self.copied(MediaCopies::Previews, bytes.len());
         Ok(OwnedMxcUri::from(format!("mxc://{server}/{media_id}")))
     }
 
@@ -394,34 +449,7 @@ impl Services {
             Err(e) => Err(Error::internal(e.to_string())),
         };
         drop(turn);
-        if let Ok(file) = &fetched {
-            self.copied(MediaCopies::OtherServers, file.bytes.len());
-        }
         fetched
-    }
-
-    /// The most bytes these copies may take on disk, and when they were last held to it.
-    fn copies_limit(&self, copies: MediaCopies) -> (Option<u64>, &SizeCheck) {
-        match copies {
-            MediaCopies::OtherServers => (
-                self.config.remote_media_cache_max_bytes,
-                &self.remote_media_checked,
-            ),
-            MediaCopies::Previews => (
-                self.config.preview_pictures_max_bytes,
-                &self.preview_pictures_checked,
-            ),
-        }
-    }
-
-    /// After a copy of `bytes` was stored: have its kind held to its size, when that is due.
-    fn copied(&self, copies: MediaCopies, bytes: usize) {
-        let (Some(max), checked) = self.copies_limit(copies) else {
-            return;
-        };
-        if checked.due(u64::try_from(bytes).unwrap_or(u64::MAX), max) {
-            self.media_check_due.notify_one();
-        }
     }
 
     async fn trim_copies_logged(&self, copies: MediaCopies) {
@@ -433,7 +461,7 @@ impl Services {
     /// Hold copies of media to their size: when they take more, remove those fetched longest
     /// ago until they take nine tenths of it. They are fetched again when asked for.
     async fn trim_copies(&self, copies: MediaCopies) -> Result<()> {
-        let (Some(max), _) = self.copies_limit(copies) else {
+        let Some(max) = self.copies_limits.of(copies).max else {
             return Ok(());
         };
         let max = i64::try_from(max).unwrap_or(i64::MAX);
@@ -453,6 +481,10 @@ impl Services {
                 if total <= target {
                     break;
                 }
+                // The record and the file go together, also when the server is told to stop.
+                let Some(_removing) = self.closing.own_write() else {
+                    return Ok(());
+                };
                 let thumbs = self
                     .store
                     .thumbnails(&info.server_name, &info.media_id)
@@ -463,7 +495,7 @@ impl Services {
                     .await?;
                 let _ = tokio::fs::remove_file(self.media_path(&info.server_name, &info.media_id))
                     .await;
-                let mut bytes = info.size.unwrap_or(0);
+                let mut bytes = MediaCopies::on_disk(info.size.unwrap_or(0));
                 for t in &thumbs {
                     let _ = tokio::fs::remove_file(self.thumbnail_path(
                         &info.server_name,
@@ -471,7 +503,7 @@ impl Services {
                         t,
                     ))
                     .await;
-                    bytes += t.size;
+                    bytes += MediaCopies::on_disk(t.size);
                 }
                 total -= bytes;
                 freed += bytes;
@@ -609,21 +641,25 @@ impl Services {
             .federation()
             .remote_media(server_name, media_id)
             .await?;
+        let content_type = kept_type(&content_type);
+        let filename = filename.as_deref().map(kept_name);
         // Cache locally. A file that could not be written must not be recorded: the record
         // would make every later request fail instead of fetching the media again.
         let info = MediaInfo {
             server_name: server_name.to_owned(),
             media_id: media_id.to_owned(),
             user_id: None,
-            content_type: Some(storable(&content_type)),
-            size: Some(i64::try_from(bytes.len()).unwrap_or(i64::MAX)),
-            upload_name: filename.as_deref().map(storable),
-            sha256: Some(hex::encode(Sha256::digest(&bytes))),
+            content_type: Some(content_type.clone()),
+            size: None,
+            upload_name: filename.clone(),
+            sha256: None,
             created_ts: now_ts(),
             uploaded_ts: Some(now_ts()),
             quarantined: false,
         };
-        let (bytes, stored) = self.store_copy(info, bytes).await?;
+        let (bytes, stored) = self
+            .store_copy(MediaCopies::OtherServers, info, bytes)
+            .await?;
         if let Err(e) = stored {
             tracing::warn!(%server_name, media_id, error = %e, "could not cache remote media");
         }
@@ -873,9 +909,20 @@ fn generate_thumbnail(
     Ok(out.into_inner())
 }
 
-/// A name or type that somebody else chose, as the database can hold it: without NUL characters.
-fn storable(words: &str) -> String {
-    words.replace('\0', "")
+/// The name of a file as somebody else chose it, as it is kept: of a sensible length, and without
+/// NUL characters, which the database cannot hold.
+fn kept_name(name: &str) -> String {
+    let name = &name[..name.floor_char_boundary(MAX_NAME_BYTES)];
+    name.replace('\0', "")
+}
+
+/// The type of a file, likewise. A long one is no type.
+fn kept_type(content_type: &str) -> String {
+    if content_type.len() > MAX_TYPE_BYTES || content_type.contains('\0') {
+        "application/octet-stream".to_owned()
+    } else {
+        content_type.to_owned()
+    }
 }
 
 /// Removes a file whose record could not be written. Unless it is there after all, or that
@@ -958,7 +1005,19 @@ impl ArrivingFile {
 
     /// Gives the file its place in the store; its size and its hash.
     async fn store_as(mut self, path: &std::path::Path) -> Result<(u64, String)> {
-        tokio::fs::rename(&self.path, path)
+        let store = async {
+            if let Some(parent) = path.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            match tokio::fs::rename(&self.path, path).await {
+                // The directory of another server's media may be a link to another disk.
+                Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+                    tokio::fs::copy(&self.path, path).await.map(|_| ())
+                }
+                renamed => renamed,
+            }
+        };
+        store
             .await
             .map_err(|e| Error::internal(format!("storing media: {e}")))?;
         Ok((self.size, std::mem::take(&mut self.sha256)))
@@ -1007,7 +1066,7 @@ pub fn start_worker(services: Arc<Services>) {
         let mut hourly = tokio::time::Instant::now() + std::time::Duration::from_mins(5);
         loop {
             // Sooner when a copy that was stored made it due.
-            let due = services.media_check_due.notified();
+            let due = services.copies_limits.due.notified();
             if tokio::time::timeout_at(hourly, due).await.is_err() {
                 hourly = tokio::time::Instant::now() + CACHE_CHECK_EVERY;
                 match ArrivingFile::remove_broken_off(&services.arriving_dir()).await {
@@ -1099,6 +1158,17 @@ mod tests {
             uploaded_ts,
             quarantined,
         }
+    }
+
+    #[test]
+    fn a_type_and_a_name_are_kept_at_a_sensible_length() {
+        assert_eq!(
+            kept_type("text/plain; charset=utf-8"),
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(kept_type(&"x".repeat(256)), "application/octet-stream");
+        assert_eq!(kept_name("a\0b.png"), "ab.png");
+        assert_eq!(kept_name(&"é".repeat(1_000)), "é".repeat(512));
     }
 
     #[tokio::test]

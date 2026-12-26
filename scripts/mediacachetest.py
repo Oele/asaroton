@@ -12,7 +12,8 @@ of 1 MiB, and a mock server with eight files of 300 KiB:
   * ten requests at once for the first file all get it, and the mock is asked for it once;
   * after alice has fetched all eight (2.4 MiB), the first is fetched from the mock again when
     asked for (it was removed), while the last is still served from the copy;
-  * every answer holds the file's own bytes.
+  * every answer holds the file's own bytes;
+  * a file whose server gives it a type of 300 kB is served, and kept, without that type.
 
 Needs what scripts/fedlab.py needs. Takes a few seconds.
 
@@ -30,14 +31,14 @@ def main():
             extra_config="[media]\nremote_cache_max_mib = 1\n")
 
 
-def fetch(hs, token, path):
+def fetch(hs, token, path, ctype=False):
     r = urllib.request.Request(hs.url + path)
     r.add_header("Authorization", "Bearer " + token)
     try:
         with urllib.request.urlopen(r, timeout=60) as resp:
-            return resp.status, resp.read()
+            return (resp.status, resp.read(), resp.headers["Content-Type"]) if ctype else (resp.status, resp.read())
     except urllib.error.HTTPError as e:
-        return e.code, e.read()
+        return (e.code, e.read(), None) if ctype else (e.code, e.read())
 
 
 def run(hs, peers):
@@ -78,6 +79,11 @@ def run(hs, peers):
     st7, body7 = download("f7")
     check(st0 == 200 and body0 == files["f0"][1] and asked("f0") == before[0] + 1,
           f"over the limit, the first file was removed: fetched again ({st0}, asked {asked('f0')} times)")
+    files["typed"] = ("image/" + "x" * 300_000, b"tiny")
+    for kept in ("fetched", "from its copy"):
+        st, body, ctype = fetch(hs, a, f"/_matrix/client/v1/media/download/{mock.name}/typed", ctype=True)
+        check((st, body, ctype) == (200, b"tiny", "application/octet-stream") and asked("typed") == 1,
+              f"a file with a type of 300 kB loses it, {kept} ({st}, {body}, {str(ctype)[:60]})")
     check(st7 == 200 and body7 == files["f7"][1] and asked("f7") == before[1],
           f"the last is served from its copy ({st7}, asked {asked('f7')} times)")
 

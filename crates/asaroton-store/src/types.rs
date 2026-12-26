@@ -969,6 +969,15 @@ pub enum MediaCopies {
     Previews,
 }
 
+impl MediaCopies {
+    /// What a file of `size` counts for: at least a block of the disk, so that a great many tiny
+    /// files have a limit as well.
+    #[must_use]
+    pub const fn on_disk(size: i64) -> i64 {
+        if size < 4096 { 4096 } else { size }
+    }
+}
+
 /// Stored media metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MediaInfo {
