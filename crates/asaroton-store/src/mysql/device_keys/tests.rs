@@ -247,10 +247,9 @@ async fn verify(store: &MySqlStore) {
     );
     let gone: &DeviceId = device_id!("removed");
     assert_eq!(store.get_device_keys(owner(), gone).await.unwrap(), None);
-    assert_eq!(
-        store.key_signatures(owner(), gone.as_str()).await.unwrap(),
-        [(owner().to_owned(), "sig".to_owned(), "original".to_owned())]
-    );
+    // The signatures of a device go with its keys.
+    let of_gone = store.key_signatures(owner(), gone.as_str()).await.unwrap();
+    assert!(of_gone.is_empty(), "{of_gone:?}");
     let counts:(i64,i64,i64,i64,i64)=sqlx::query_as(
         "SELECT (SELECT COUNT(*) FROM users),(SELECT COUNT(*) FROM devices),
          (SELECT COUNT(*) FROM one_time_key_scopes),(SELECT COUNT(*) FROM one_time_keys),(SELECT COUNT(*) FROM fallback_keys)",
