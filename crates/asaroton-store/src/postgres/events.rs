@@ -1558,6 +1558,13 @@ impl EventStore for PostgresStore {
         let mut conds = vec![
             format!("s.room_id = ANY({})", args.texts(strings(room_ids))),
             "NOT e.rejected AND NOT e.soft_failed".to_owned(),
+            // The text of an edit is that of its message, and goes with it.
+            "NOT EXISTS (SELECT 1 FROM event_relations edit
+                           JOIN events edited ON edited.event_id = edit.relates_to
+                          WHERE edit.event_id = e.event_id AND edit.rel_type = 'm.replace'
+                            AND edited.original_json IS NOT NULL
+                            AND edited.room_id = e.room_id AND edited.sender = e.sender)"
+                .to_owned(),
         ];
         let mut matching: Vec<String> = Vec::new();
         let mut rank = "0::real".to_owned();

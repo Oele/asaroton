@@ -67,6 +67,14 @@ impl MySqlStore {
                   JOIN event_search s ON s.event_pk=e.id
                   WHERE NOT e.rejected AND NOT e.soft_failed AND e.original_json IS NULL",
         );
+        // The text of an edit is that of its message, and goes with it.
+        sql.push(
+            " AND NOT EXISTS (SELECT 1 FROM event_relations edit
+                JOIN events edited ON edited.event_hash=edit.target_hash AND edited.event_id=edit.target_id
+               WHERE edit.event_pk=e.id AND edit.relation_type='m.replace'
+                 AND edited.original_json IS NOT NULL
+                 AND edited.room_pk=e.room_pk AND edited.sender=e.sender)",
+        );
         filters(&mut sql, query.filter);
         sql.push("), ");
         if groups.is_empty() {

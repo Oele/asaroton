@@ -16,6 +16,7 @@ links, edits, a topic, and two batches some time apart. Alice searches:
 - without `event_context` a result has an empty context; with it, the events around it, 50 on
   either side at most;
 - `keys` limits the search to message bodies, room names or topics;
+- an edit is not found once its message is redacted;
 - an empty or blank search term with a filter finds everything the filter lets through (also
   messages without the word), newest first, with the count and pages of that set; without a
   filter it is a 400 M_INVALID_PARAM.
@@ -255,6 +256,23 @@ def run(hs, peers):
         check(st == 400 and r.get("errcode") == "M_INVALID_PARAM", f"no words and no filter ({flt}): 400 ({st}, {r.get('errcode')})")
     st, r = search({}, term="  ", keys=["content.body"])
     check(st == 400 and r.get("errcode") == "M_INVALID_PARAM", f"keys alone is no filter either ({st}, {r.get('errcode')})")
+
+    # An edit goes with its message. Not what somebody else says is an edit of it, and that is
+    # not an edit either.
+    def replacing(token, event_id, word):
+        return send(token, {"msgtype": "m.text", "body": f"* {word}", "m.new_content": {"msgtype": "m.text", "body": word},
+                            "m.relates_to": {"rel_type": "m.replace", "event_id": event_id}})
+
+    message = text(a, "spreeuw")
+    edits, theirs = [replacing(a, message, "spreeuw en mees") for _ in range(2)], replacing(b, message, "spreeuw noch mees")
+    for order in ("recent", "rank"):
+        ids, count, _, st = all_pages({}, 10, term="spreeuw", order=order)
+        check(st == 200 and set(ids) == {message, theirs, *edits} and count == 4, f"by {order}: a message and what edits it, count {count}")
+    st, r = hs.req("PUT", f"/_matrix/client/v3/rooms/{q(room)}/redact/{q(message)}/{uuid.uuid4().hex}", {}, a)
+    assert st == 200, r
+    for order in ("recent", "rank"):
+        ids, count, _, st = all_pages({}, 10, term="spreeuw", order=order)
+        check(st == 200 and ids == [theirs] and count == 1, f"by {order}: the message is redacted, and its edits are not found either, count {count}")
 
 
 if __name__ == "__main__":

@@ -176,6 +176,13 @@ impl SqliteStore {
             sql.push("JOIN word_matches w ON w.rowid = s.stream_ordering ");
         }
         sql.push("WHERE s.room_id IN allowed_rooms AND NOT e.rejected AND NOT e.soft_failed AND e.original_json IS NULL");
+        // The text of an edit is that of its message, and goes with it.
+        sql.push(
+            " AND NOT (e.relation_type IS 'm.replace' AND EXISTS (
+                SELECT 1 FROM events edited WHERE edited.event_id = e.relation_target
+                   AND edited.original_json IS NOT NULL
+                   AND edited.room_id = e.room_id AND edited.sender = e.sender))",
+        );
         if has_exclusions || !patterns.is_empty() {
             sql.push(" AND (");
             if has_word {
