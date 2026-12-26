@@ -1059,6 +1059,29 @@ impl EventStore for PostgresStore {
         rows.into_iter().map(StoredEvent::try_from).collect()
     }
 
+    async fn events_of_server(
+        &self,
+        server: &ServerName,
+        after: StreamOrdering,
+        received_by: crate::Ts,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>> {
+        let rows: Vec<EventRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {EVENT_COLUMNS} FROM events e JOIN rooms r ON r.room_id = e.room_id
+              WHERE e.stream_ordering > $1 AND e.received_ts <= $2
+                AND substr(e.sender, strpos(e.sender, ':') + 1) = $3
+                AND NOT e.outlier AND NOT e.rejected
+              ORDER BY e.stream_ordering DESC LIMIT $4"
+        )))
+        .bind(after.max(0))
+        .bind(received_by)
+        .bind(server.as_str())
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().rev().map(StoredEvent::try_from).collect()
+    }
+
     async fn events_for_appservices(
         &self,
         after: StreamOrdering,

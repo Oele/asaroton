@@ -19,6 +19,7 @@ mod device_lists;
 pub mod discovery;
 mod error;
 mod failed_txns;
+mod fan_out;
 mod faults;
 pub mod hooks;
 mod housekeeping;
@@ -200,6 +201,7 @@ impl Federation {
         let _ = fed.weak_self.set(Arc::downgrade(&fed));
         faults::announce();
         sender::start(Arc::clone(&fed));
+        fan_out::start(&fed);
         housekeeping::start(Arc::clone(&fed.services));
         recheck::start(&fed);
         fed.report_foreign_state();

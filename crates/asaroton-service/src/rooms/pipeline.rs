@@ -507,9 +507,11 @@ impl Services {
                     .collect(),
             ),
         };
+        let fan_out = self.fan_outs.begin(pdu.room_id());
         let persisted = self
             .persist_checked(event, &ctx.rules, &ctx.state, sent)
             .await?;
+        fan_out.stored(persisted.stream_ordering);
 
         // update the in-memory context for the next event in this batch
         if let Some((ty, key)) = pdu.state_tuple() {
@@ -540,13 +542,13 @@ impl Services {
         }
         // Fan out to the other servers in the room.
         let hooks = self.federation();
-        let fanout = pdu.clone();
-        // The sender does not wait for this, but a stop does: until the event is in the queues
-        // for those servers, nothing else would send it to them.
+        let event = pdu.clone();
+        // The sender does not wait for this, but a stop does. What is not in the queues for
+        // those servers when the process ends is for the next one (see `fan_out`).
         let write = self.closing.write();
         tokio::spawn(async move {
-            hooks.on_new_event(&fanout).await;
-            drop(write);
+            hooks.on_new_event(&event).await;
+            drop((fan_out, write));
         });
 
         Ok(StoredEvent {

@@ -89,6 +89,16 @@ impl EventStore for MySqlStore {
         Self::events_after(self, after, limit).await
     }
 
+    async fn events_of_server(
+        &self,
+        server: &ServerName,
+        after: StreamOrdering,
+        received_by: Ts,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>> {
+        Self::events_of_server(self, server, after, received_by, limit).await
+    }
+
     async fn events_for_appservices(
         &self,
         after: StreamOrdering,

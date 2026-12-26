@@ -617,6 +617,16 @@ pub trait EventStore: Send + Sync {
     ) -> Result<Option<StoredEvent>>;
     /// Live (non-backfilled, non-outlier, non-rejected) events after a global stream position.
     async fn events_after(&self, after: StreamOrdering, limit: usize) -> Result<Vec<StoredEvent>>;
+    /// The events of the users of `server` after a global stream position that were stored no
+    /// later than `received_by`: the newest `limit`, oldest first. Those that clients do not get
+    /// to see are among them, not those that were rejected or are in no room's timeline.
+    async fn events_of_server(
+        &self,
+        server: &ServerName,
+        after: StreamOrdering,
+        received_by: Ts,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>>;
     /// What application services are told of: [`Self::events_after`], up to `upto` when that is
     /// given, and in between the outliers that are the present membership of a user of `server`.
     /// Those are in no room's timeline: an invitation from another server, its end, and a leave

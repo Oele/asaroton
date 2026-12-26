@@ -18,7 +18,6 @@ use crate::{
     Error, Federation,
     ask::{NEXT_SERVER_AFTER, first_answer},
     client::{MAX_SMALL_LONG_RESPONSE_BYTES as MAX_LISTING_BYTES, REQUEST_TIMEOUT},
-    sender::servers_except_self,
 };
 
 /// How many servers are asked for one-time keys at the same time.
@@ -36,48 +35,7 @@ impl FederationHooks for Hooks {
         if pdu.is_state() {
             fed.recheck_soft_failed_sticky(pdu.room_id()).await;
         }
-        let servers = match fed.services.store.servers_in_room(pdu.room_id()).await {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::error!(error = %e, "servers_in_room failed");
-                return;
-            }
-        };
-        let servers = servers_except_self(servers, fed.server_name());
-        // Servers denied by the room's ACL get nothing, except the ACL change itself.
-        let is_acl_event = pdu.event_type() == &ruma::events::TimelineEventType::RoomServerAcl;
-        let mut allowed = Vec::with_capacity(servers.len());
-        for s in servers {
-            if is_acl_event
-                || fed
-                    .services
-                    .server_acl_allows(pdu.room_id(), &s)
-                    .await
-                    .unwrap_or(true)
-            {
-                allowed.push(s);
-            }
-        }
-        let mut servers = allowed;
-        // A leave, a kick or a ban must still reach the server of the user it is about, also
-        // when that server is not in the room: someone who was only invited, or the last
-        // member of their server who goes. An invitation is not sent this way. It has reached
-        // the invited user's server over `/invite`, and that server, not being in the room,
-        // has to refuse a copy that comes as an ordinary event.
-        if pdu.event_type() == &ruma::events::TimelineEventType::RoomMember
-            && let Some(target) = pdu.state_key().and_then(|k| OwnedUserId::try_from(k).ok())
-            && target.server_name() != fed.server_name()
-            && !servers.iter().any(|s| *s == target.server_name())
-            && serde_json::from_str::<Value>(pdu.content().get())
-                .ok()
-                .and_then(|c| c.get("membership")?.as_str().map(str::to_owned))
-                .is_some_and(|m| m == "leave" || m == "ban")
-        {
-            servers.push(target.server_name().to_owned());
-        }
-        if !servers.is_empty() {
-            fed.queue_pdu(servers.clone(), pdu.event_id()).await;
-        }
+        fed.fan_out(pdu).await;
     }
 
     async fn send_edu(&self, destinations: Vec<OwnedServerName>, edu: Value) {

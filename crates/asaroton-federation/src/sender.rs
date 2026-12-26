@@ -46,7 +46,7 @@ const MAX_ITEMS: usize = MAX_PDUS + MAX_EDUS;
 const MIN_RETRY: Duration = Duration::from_secs(2);
 const MAX_RETRY: Duration = Duration::from_hours(1);
 /// A local storage failure does not change the destination's retry interval.
-const STORE_RETRY: Duration = Duration::from_secs(5);
+pub(crate) const STORE_RETRY: Duration = Duration::from_secs(5);
 /// Contact from a destination brings its next try forward at most once in this time, so a
 /// server that can reach us while we cannot reach it is not tried much more often than the
 /// backoff says.
@@ -221,6 +221,17 @@ impl Federation {
         destinations: Vec<OwnedServerName>,
         event_id: &ruma::EventId,
     ) {
+        if let Err(e) = self.try_queue_pdu(destinations, event_id).await {
+            tracing::error!(error = %e, "could not enqueue PDU");
+        }
+    }
+
+    /// [`Self::queue_pdu`] for who can do something about a failure.
+    pub(crate) async fn try_queue_pdu(
+        self: &Arc<Self>,
+        destinations: Vec<OwnedServerName>,
+        event_id: &ruma::EventId,
+    ) -> crate::Result<()> {
         let destinations: Vec<OwnedServerName> = destinations
             .into_iter()
             .filter(|d| {
@@ -229,20 +240,16 @@ impl Federation {
             })
             .collect();
         if destinations.is_empty() {
-            return;
+            return Ok(());
         }
-        if let Err(e) = self
-            .services
+        self.services
             .store
             .enqueue_pdu(&destinations, event_id)
-            .await
-        {
-            tracing::error!(error = %e, "could not enqueue PDU");
-            return;
-        }
+            .await?;
         for d in &destinations {
             self.sender.notify(self, d, true);
         }
+        Ok(())
     }
 
     /// Queue an EDU for the given destinations.
