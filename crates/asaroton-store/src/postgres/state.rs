@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use ruma::{EventId, OwnedEventId, RoomId, events::StateEventType};
+use ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId, events::StateEventType};
 use sqlx::{PgConnection, Row};
 
 use super::{EVENT_COLUMNS, EventRow, PostgresStore};
@@ -29,6 +29,34 @@ const STATE_AT_GROUP: &str = "
     FROM chain JOIN state_groups_state s ON s.state_group = chain.id
     ORDER BY s.event_type, s.state_key, chain.dist ASC";
 
+/// The state of a room holds that room's events only: refuses when `group` is of another room,
+/// or one of `ids` an event of another room. An event that is not stored yet is the one being
+/// stored now.
+pub(crate) async fn check_room_of_state(
+    conn: &mut PgConnection,
+    room_id: &RoomId,
+    group: Option<StateGroupId>,
+    ids: &[String],
+) -> Result<()> {
+    // Counted, and not asked with EXISTS or LIMIT 1: for those the planner reckons with finding
+    // one soon, and could read the whole table when there is none.
+    let foreign: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM state_groups WHERE id = $1 AND room_id <> $2)
+              + (SELECT COUNT(*) FROM events WHERE event_id = ANY($3) AND room_id <> $2)",
+    )
+    .bind(group)
+    .bind(room_id.as_str())
+    .bind(ids)
+    .fetch_one(&mut *conn)
+    .await?;
+    if foreign > 0 {
+        return Err(Error::Refused(
+            "the state of a room cannot hold that of another room".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn create_state_group(
     conn: &mut PgConnection,
     room_id: &RoomId,
@@ -45,6 +73,7 @@ pub(crate) async fn create_state_group(
     let types: Vec<String> = delta.iter().map(|((t, _), _)| t.to_string()).collect();
     let keys: Vec<String> = delta.iter().map(|((_, k), _)| k.clone()).collect();
     let ids: Vec<String> = delta.iter().map(|(_, id)| id.to_string()).collect();
+    check_room_of_state(&mut *conn, room_id, prev, &ids).await?;
     let id: i64 = sqlx::query(
         "WITH g AS (INSERT INTO state_groups (room_id, prev_group) VALUES ($1, $2) RETURNING id),
               s AS (
@@ -92,6 +121,11 @@ pub(crate) async fn apply_current_state_delta(
         .collect();
     members.extend(delta.departed());
     let member_ids: Vec<&str> = members.keys().copied().collect();
+    let mut entering = up_ids.clone();
+    entering.extend(delta.departed().map(|(id, _)| id.to_owned()));
+    if !entering.is_empty() {
+        check_room_of_state(&mut *conn, room_id, None, &entering).await?;
+    }
     let gone: Vec<&str> = delta
         .remove
         .iter()
@@ -254,6 +288,23 @@ impl StateStore for PostgresStore {
         let id = create_state_group(&mut tx, room_id, prev, delta).await?;
         tx.commit().await?;
         Ok(id)
+    }
+
+    async fn rooms_with_foreign_state(&self) -> Result<Vec<OwnedRoomId>> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT c.room_id FROM current_state_events c JOIN events e ON e.event_id = c.event_id
+              WHERE c.event_type IN ('m.room.create', 'm.room.power_levels', 'm.room.join_rules')
+                AND e.room_id <> c.room_id
+             UNION
+             SELECT f.room_id FROM forward_extremities f JOIN events e ON e.event_id = f.event_id
+               JOIN state_groups g ON g.id = e.state_group
+              WHERE g.room_id <> f.room_id OR e.room_id <> f.room_id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|id| OwnedRoomId::try_from(id).map_err(|e| Error::Corrupt(e.to_string())))
+            .collect()
     }
 
     async fn current_state(&self, room_id: &RoomId) -> Result<Vec<CurrentStateEntry>> {

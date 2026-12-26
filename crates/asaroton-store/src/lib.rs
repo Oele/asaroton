@@ -889,6 +889,13 @@ pub trait StateStore: Send + Sync {
         delta: &StateDelta,
     ) -> Result<StateGroupId>;
 
+    /// The rooms whose state holds events of another room, or goes on from another room's
+    /// state. There are to be none: storing it is refused, in PostgreSQL since December 2026.
+    /// The other databases always did, and answer with none.
+    async fn rooms_with_foreign_state(&self) -> Result<Vec<OwnedRoomId>> {
+        Ok(Vec::new())
+    }
+
     async fn current_state(&self, room_id: &RoomId) -> Result<Vec<CurrentStateEntry>>;
     async fn current_state_event(
         &self,

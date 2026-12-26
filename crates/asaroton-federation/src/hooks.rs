@@ -262,13 +262,11 @@ impl FederationHooks for Hooks {
         let Some((server, event_id, t)) = best else {
             return Ok(None);
         };
-        if services
-            .store
-            .get_event(&event_id)
-            .await?
-            .is_some_and(|e| !e.outlier)
-        {
-            return Ok(Some((event_id, t)));
+        // An event of another room is no answer.
+        match services.store.get_event(&event_id).await? {
+            Some(stored) if stored.pdu.room_id() != room_id => return Ok(None),
+            Some(stored) if !stored.outlier => return Ok(Some((event_id, t))),
+            _ => {}
         }
         // Store the event as history so the client can fetch it afterwards.
         let pdu = self
@@ -276,6 +274,9 @@ impl FederationHooks for Hooks {
             .fetch_event(&server, &event_id, &rules)
             .await
             .map_err(asaroton_service::Error::from)?;
+        if pdu.room_id() != room_id {
+            return Ok(None);
+        }
         let ordering = services.store.reserve_backfill_orderings(1).await?.pop();
         match self
             .0

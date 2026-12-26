@@ -509,6 +509,25 @@ impl Federation {
         entry.0 += 1;
     }
 
+    /// Looks once, after the start, for rooms whose state is mixed with that of another room, as
+    /// earlier versions could store it in PostgreSQL. Such a room needs looking after by hand.
+    pub(crate) fn report_foreign_state(&self) {
+        let store = std::sync::Arc::clone(&self.services.store);
+        tokio::spawn(async move {
+            match store.rooms_with_foreign_state().await {
+                Ok(rooms) if rooms.is_empty() => {
+                    tracing::info!("no room has the state of another room");
+                }
+                Ok(rooms) => {
+                    for room_id in rooms {
+                        tracing::warn!(%room_id, "the state of this room holds that of another room");
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "could not look for state of other rooms"),
+            }
+        });
+    }
+
     /// Say, in one line, how many events were refused since the last report because they were
     /// for rooms this server is not in.
     pub(crate) fn report_events_for_foreign_rooms(&self) {
@@ -662,13 +681,13 @@ impl Federation {
             return Err(Error::Rejected("event has no prev events".into()));
         }
 
-        if self.is_placed(pdu.event_id()).await? {
+        if self.is_placed(&pdu).await? {
             return Ok((pdu.event_id().to_owned(), Outcome::AlreadyKnown));
         }
 
         let prepared = self.fetch_missing(origin, &pdu, &rules, allowance).await?;
         let _guard = services.lock_room(room_id).await;
-        if prepared.asked && self.is_placed(pdu.event_id()).await? {
+        if prepared.asked && self.is_placed(&pdu).await? {
             return Ok((pdu.event_id().to_owned(), Outcome::AlreadyKnown));
         }
         let outcome = self
@@ -1805,6 +1824,9 @@ impl Federation {
                     let mut found = false;
                     for pp in prev.pdu.prev_events() {
                         if let Some(ppe) = self.services.store.get_event(pp).await?
+                            // That one can have come in after `prev`, so what it names was not
+                            // checked then.
+                            && ppe.pdu.room_id() == pdu.room_id()
                             && let Some(g) = ppe.state_group
                         {
                             let entries = self.services.store.state_at_group(g).await?;
@@ -1851,6 +1873,13 @@ impl Federation {
         let mut out = HashMap::new();
         for ((ty, key), id) in resolved {
             if let Some(p) = events.remove(&id) {
+                // What leads here keeps the rooms apart. Should an event have been stored with
+                // another room's state all the same, nothing is built on it.
+                if p.room_id() != room_id {
+                    return Err(Error::Rejected(format!(
+                        "the state before it has {id}, an event of another room"
+                    )));
+                }
                 out.insert((ty, key), p);
             }
         }
@@ -1891,7 +1920,8 @@ impl Federation {
         rules: &RoomVersionRules,
         time: std::time::Duration,
     ) -> Result<StateMap<OwnedEventId>> {
-        if let Some(cached) = self.state_at_cache.get(event_id) {
+        let key = (room_id.to_owned(), event_id.to_owned());
+        if let Some(cached) = self.state_at_cache.get(&key) {
             return Ok(cached.clone());
         }
         let until = tokio::time::Instant::now() + time;
@@ -2020,7 +2050,7 @@ impl Federation {
         if self.state_at_cache.len() > 5_000 || held + map.len() > STATE_CACHE_ENTRIES {
             self.state_at_cache.clear();
         }
-        self.state_at_cache.insert(event_id.to_owned(), map.clone());
+        self.state_at_cache.insert(key, map.clone());
         Ok(map)
     }
 
