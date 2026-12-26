@@ -62,7 +62,7 @@ The API tables below also cover operations for which Ketesa has no control, incl
 | POST | `join/{roomOrAlias}`, `rooms/{roomOrAlias}/make_room_admin` | Joins a local user or grants room power under that room version's authorization rules. |
 | DELETE | `rooms/{room}`, `v2/rooms/{room}` | The v1 response contains the shutdown result. The v2 response contains the durable job ID. |
 | GET | `v2/rooms/{room}/delete_status`, `v2/rooms/delete_status/{id}` | Looks up local shutdown work and its recorded outcome. |
-| POST | `purge_history/{room}`, `purge_history/{room}/{event}` | Purges local history up to a boundary. |
+| POST | `purge_history/{room}`, `purge_history/{room}/{event}` | Purges local history up to an event or a time. A time (`purge_up_to_ts`) deletes what came here before it and is dated before it as well. |
 | GET | `purge_history_status/{id}` | Looks up a local purge result. |
 
 ## Media and moderation

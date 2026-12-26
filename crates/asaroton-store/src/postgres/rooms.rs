@@ -10,7 +10,7 @@ use super::PostgresStore;
 use crate::SyncStream as Stream;
 use crate::{
     DirectoryUser, Error, Membership, PublicRoomText, Result, RoomAlias, RoomInfo, RoomStore,
-    StreamOrdering, now_ts, parse_ids,
+    StreamOrdering, Ts, now_ts, parse_ids,
 };
 
 use crate::room_rows::{MEMBERSHIP_COLUMNS, MembershipRow, ROOM_COLUMNS, RoomRow, decode_alias};
@@ -53,6 +53,104 @@ pub(super) async fn record_txn(
     .execute(executor)
     .await?;
     Ok(())
+}
+
+impl PostgresStore {
+    async fn purge_events(
+        &self,
+        room_id: &RoomId,
+        mut before: StreamOrdering,
+        older_than: Ts,
+        preserve_server: Option<&str>,
+    ) -> Result<u64> {
+        let mut tx = self.begin().await?;
+        let r = room_id.as_str();
+        // Non-state events only: state events are needed to authorise what remains.
+        let selector = "SELECT event_id FROM events WHERE room_id = $1 AND stream_ordering < $2
+             AND origin_server_ts < $4 AND received_ts < $4
+             AND ($3::text IS NULL OR substr(sender, strpos(sender,':')+1) <> $3)
+             AND state_key IS NULL
+             AND event_id NOT IN (SELECT event_id FROM forward_extremities WHERE room_id = $1)";
+        let last: Option<StreamOrdering> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT max(stream_ordering) FROM events WHERE event_id IN ({selector})"
+        )))
+        .bind(r)
+        .bind(before)
+        .bind(preserve_server)
+        .bind(older_than)
+        .fetch_one(&mut *tx)
+        .await?;
+        let Some(last) = last else {
+            return Ok(0);
+        };
+        // The statements below need not read what is newer.
+        before = last + 1;
+        let (mut redactions, mut redacted) = (Vec::new(), Vec::new());
+        {
+            let mut rows = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(format!(
+                "SELECT event_id, json FROM events
+                  WHERE original_json IS NOT NULL AND event_id IN ({selector})"
+            )))
+            .bind(r)
+            .bind(before)
+            .bind(preserve_server)
+            .bind(older_than)
+            .fetch(&mut *tx);
+            while let Some((event, json)) = rows.try_next().await? {
+                if let Some(redaction) = crate::redactions::redacted_by(&json) {
+                    redactions.push(redaction);
+                    redacted.push(event);
+                }
+            }
+        }
+        for table in [
+            "event_edges",
+            "event_auth",
+            "event_txn_ids",
+            "federation_outbox",
+            "event_relations",
+            "event_search",
+            "receipts",
+            "waiting_redactions",
+            "event_media",
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {table} WHERE event_id IN ({selector})"
+            )))
+            .bind(r)
+            .bind(before)
+            .bind(preserve_server)
+            .bind(older_than)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM events WHERE event_id IN ({selector})"
+        )))
+        .bind(r)
+        .bind(before)
+        .bind(preserve_server)
+        .bind(older_than)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        // The redactions that are still here wait for their events again.
+        sqlx::query(
+            "INSERT INTO waiting_redactions (event_id, redacts, reach)
+             SELECT e.event_id, gone.redacted, 'room'
+               FROM unnest($2::text[], $3::text[]) AS gone(redaction, redacted)
+               JOIN events e ON e.event_id = gone.redaction
+              WHERE e.room_id = $1 AND NOT e.rejected
+             ON CONFLICT (event_id) DO NOTHING",
+        )
+        .bind(r)
+        .bind(redactions)
+        .bind(redacted)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(deleted)
+    }
 }
 
 #[async_trait]
@@ -420,75 +518,18 @@ impl RoomStore for PostgresStore {
         before: StreamOrdering,
         preserve_server: Option<&str>,
     ) -> Result<u64> {
-        let mut tx = self.begin().await?;
-        let r = room_id.as_str();
-        // Non-state events only: state events are needed to authorise what remains.
-        let selector = "SELECT event_id FROM events WHERE room_id = $1 AND stream_ordering < $2
-             AND ($3::text IS NULL OR substr(sender, strpos(sender,':')+1) <> $3)
-             AND state_key IS NULL
-             AND event_id NOT IN (SELECT event_id FROM forward_extremities WHERE room_id = $1)";
-        let (mut redactions, mut redacted) = (Vec::new(), Vec::new());
-        {
-            let mut rows = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(format!(
-                "SELECT event_id, json FROM events
-                  WHERE original_json IS NOT NULL AND event_id IN ({selector})"
-            )))
-            .bind(r)
-            .bind(before)
-            .bind(preserve_server)
-            .fetch(&mut *tx);
-            while let Some((event, json)) = rows.try_next().await? {
-                if let Some(redaction) = crate::redactions::redacted_by(&json) {
-                    redactions.push(redaction);
-                    redacted.push(event);
-                }
-            }
-        }
-        for table in [
-            "event_edges",
-            "event_auth",
-            "event_txn_ids",
-            "federation_outbox",
-            "event_relations",
-            "event_search",
-            "receipts",
-            "waiting_redactions",
-            "event_media",
-        ] {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "DELETE FROM {table} WHERE event_id IN ({selector})"
-            )))
-            .bind(r)
-            .bind(before)
-            .bind(preserve_server)
-            .execute(&mut *tx)
-            .await?;
-        }
-        let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DELETE FROM events WHERE event_id IN ({selector})"
-        )))
-        .bind(r)
-        .bind(before)
-        .bind(preserve_server)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        // The redactions that are still here wait for their events again.
-        sqlx::query(
-            "INSERT INTO waiting_redactions (event_id, redacts, reach)
-             SELECT e.event_id, gone.redacted, 'room'
-               FROM unnest($2::text[], $3::text[]) AS gone(redaction, redacted)
-               JOIN events e ON e.event_id = gone.redaction
-              WHERE e.room_id = $1 AND NOT e.rejected
-             ON CONFLICT (event_id) DO NOTHING",
-        )
-        .bind(r)
-        .bind(redactions)
-        .bind(redacted)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(deleted)
+        self.purge_events(room_id, before, Ts::MAX, preserve_server)
+            .await
+    }
+
+    async fn purge_history_older_than(
+        &self,
+        room_id: &RoomId,
+        ts: Ts,
+        preserve_server: Option<&str>,
+    ) -> Result<u64> {
+        self.purge_events(room_id, StreamOrdering::MAX, ts, preserve_server)
+            .await
     }
 
     async fn create_alias(&self, alias: RoomAlias) -> Result<()> {

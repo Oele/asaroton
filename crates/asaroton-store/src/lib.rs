@@ -431,6 +431,14 @@ pub trait RoomStore: Send + Sync {
         before: StreamOrdering,
         preserve_server: Option<&str>,
     ) -> Result<u64>;
+    /// The same for what is older than `ts`: the time in the event and the moment it came here
+    /// both lie before it. The server that sends an event chooses the first.
+    async fn purge_history_older_than(
+        &self,
+        room_id: &RoomId,
+        ts: Ts,
+        preserve_server: Option<&str>,
+    ) -> Result<u64>;
 
     async fn create_alias(&self, alias: RoomAlias) -> Result<()>;
     async fn get_alias(&self, alias: &RoomAliasId) -> Result<Option<RoomAlias>>;

@@ -12,7 +12,7 @@ use super::{SqliteStore, room_directory};
 use crate::room_rows::{MEMBERSHIP_COLUMNS, MembershipRow, ROOM_COLUMNS, RoomRow, decode_alias};
 use crate::{
     DirectoryUser, Error, Membership, PublicRoomText, Receipt, Result, RoomAlias, RoomInfo,
-    RoomStore, StreamOrdering, now_ts, parse_ids,
+    RoomStore, StreamOrdering, Ts, now_ts, parse_ids,
 };
 
 /// Note which event answers a client's transaction ID, and the ID to echo with that event.
@@ -556,7 +556,7 @@ impl RoomStore for SqliteStore {
     }
 
     async fn purge_room(&self, room: &RoomId) -> Result<()> {
-        self.purge_room_events(room, None, None).await?;
+        self.purge_room_events(room, None, Ts::MAX, None).await?;
         Ok(())
     }
 
@@ -566,7 +566,17 @@ impl RoomStore for SqliteStore {
         before: StreamOrdering,
         preserve_server: Option<&str>,
     ) -> Result<u64> {
-        self.purge_room_events(room, Some(before), preserve_server)
+        self.purge_room_events(room, Some(before), Ts::MAX, preserve_server)
+            .await
+    }
+
+    async fn purge_history_older_than(
+        &self,
+        room: &RoomId,
+        ts: Ts,
+        preserve_server: Option<&str>,
+    ) -> Result<u64> {
+        self.purge_room_events(room, Some(StreamOrdering::MAX), ts, preserve_server)
             .await
     }
 

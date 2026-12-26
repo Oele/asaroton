@@ -5,30 +5,32 @@ use ruma::RoomId;
 use sqlx::{MySql, Transaction, types::Json};
 
 use super::{MySqlStore, streams};
-use crate::{Result, StreamOrdering, SyncStream, redactions::redacted_by};
+use crate::{Result, StreamOrdering, SyncStream, Ts, redactions::redacted_by};
 
 mod outbox;
 
 // The caller holds the event stream and the room row until commit. This set
 // stays fixed across statements without a connection-scoped temporary table.
 const SELECTED: &str = "e.room_pk=? AND (? IS NULL OR
-    (e.stream_ordering < ? AND (? IS NULL OR SUBSTRING(e.sender, LOCATE(':', e.sender)+1) <> CAST(? AS BINARY)) AND e.state_key IS NULL AND NOT EXISTS (
+    (e.stream_ordering < ? AND GREATEST(e.origin_server_ts, e.received_ts) < ? AND (? IS NULL OR SUBSTRING(e.sender, LOCATE(':', e.sender)+1) <> CAST(? AS BINARY)) AND e.state_key IS NULL AND NOT EXISTS (
         SELECT 1 FROM forward_extremities f WHERE f.room_pk=e.room_pk AND f.event_pk=e.id)))";
 
 impl MySqlStore {
     pub async fn purge_room(&self, room: &RoomId) -> Result<()> {
-        self.purge_room_events(room, None, None).await?;
+        self.purge_room_events(room, None, Ts::MAX, None).await?;
         Ok(())
     }
 
     pub async fn purge_history(&self, room: &RoomId, before: StreamOrdering) -> Result<u64> {
-        self.purge_room_events(room, Some(before), None).await
+        self.purge_room_events(room, Some(before), Ts::MAX, None)
+            .await
     }
 
     pub(super) async fn purge_room_events(
         &self,
         room: &RoomId,
-        before: Option<StreamOrdering>,
+        mut before: Option<StreamOrdering>,
+        older_than: Ts,
         preserve_server: Option<&str>,
     ) -> Result<u64> {
         let mut tx = self.pool.begin().await?;
@@ -42,26 +44,29 @@ impl MySqlStore {
         .fetch_optional(&mut *tx)
         .await?;
         if before.is_some() {
-            let exists: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                "SELECT EXISTS(SELECT 1 FROM events e WHERE {SELECTED})"
+            let last: Option<StreamOrdering> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT MAX(e.stream_ordering) FROM events e WHERE {SELECTED}"
             )))
             .bind(pk)
             .bind(before)
             .bind(before)
+            .bind(older_than)
             .bind(preserve_server)
             .bind(preserve_server)
             .fetch_one(&mut *tx)
             .await?;
-            if !exists {
+            let Some(last) = last else {
                 tx.commit().await?;
                 return Ok(0);
-            }
+            };
+            // The statements below need not read what is newer.
+            before = Some(last + 1);
         } else {
             streams::lock(&mut tx, SyncStream::AccountData).await?;
         }
         streams::lock(&mut tx, SyncStream::Receipts).await?;
         streams::lock(&mut tx, SyncStream::ThreadSubscriptions).await?;
-        outbox::prune(&mut tx, room, pk, before, preserve_server).await?;
+        outbox::prune(&mut tx, room, pk, before, older_than, preserve_server).await?;
         for statement in [
             "DELETE a FROM events_awaiting_auth a
              JOIN events e ON a.event_hash=e.event_hash AND a.event_id=e.event_id
@@ -73,6 +78,7 @@ impl MySqlStore {
                 .bind(pk)
                 .bind(before)
                 .bind(before)
+                .bind(older_than)
                 .bind(preserve_server)
                 .bind(preserve_server)
                 .execute(&mut *tx)
@@ -99,6 +105,7 @@ impl MySqlStore {
                     .bind(pk)
                     .bind(before)
                     .bind(before)
+                    .bind(older_than)
                     .bind(preserve_server)
                     .bind(preserve_server)
                     .execute(&mut *tx)
@@ -115,6 +122,7 @@ impl MySqlStore {
             .bind(pk)
             .bind(before)
             .bind(before)
+            .bind(older_than)
             .bind(preserve_server)
             .bind(preserve_server)
             .fetch(&mut *tx);
@@ -130,6 +138,7 @@ impl MySqlStore {
         .bind(pk)
         .bind(before)
         .bind(before)
+        .bind(older_than)
         .bind(preserve_server)
         .bind(preserve_server)
         .execute(&mut *tx)

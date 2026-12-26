@@ -72,7 +72,7 @@ class Room:
         return [reference_v1(self.pdus[event_id]) for event_id in ids]
 
     def sign(self, peer, event):
-        event["origin_server_ts"] = int(time.time() * 1000)
+        event.setdefault("origin_server_ts", int(time.time() * 1000))
         if self.version == "1":
             signed_event_v1(peer.name, peer.key, "ed25519:k1", event)
             event_id = event["event_id"]

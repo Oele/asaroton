@@ -2,7 +2,6 @@
 
 use std::time::Duration;
 
-use asaroton_store::{Direction, StreamOrdering};
 use ruma::{
     OwnedRoomId, OwnedUserId, RoomId, UserId,
     events::{StateEventType, TimelineEventType, room::member::MembershipState},
@@ -323,27 +322,14 @@ impl Services {
         Ok(out)
     }
 
-    /// Delete the room's non-state history before a stream position.
-    pub async fn purge_history_before(
-        &self,
-        room_id: &RoomId,
-        before: StreamOrdering,
-    ) -> Result<u64> {
-        let _guard = self.lock_room(room_id).await;
-        Ok(self.store.purge_history(room_id, before).await?)
-    }
-
-    /// Delete the room's non-state history older than `ts` (milliseconds).
+    /// Delete the room's non-state history older than `ts` (milliseconds), by the time in the
+    /// events and by when they came here.
     pub async fn purge_history_older_than(&self, room_id: &RoomId, ts: i64) -> Result<u64> {
-        let Some(ev) = self
+        let _guard = self.lock_room(room_id).await;
+        Ok(self
             .store
-            .event_at_timestamp(room_id, ts, Direction::Backwards)
-            .await?
-        else {
-            return Ok(0);
-        };
-        self.purge_history_before(room_id, ev.stream_ordering + 1)
-            .await
+            .purge_history_older_than(room_id, ts, None)
+            .await?)
     }
 
     /// One pass of message retention: rooms with an `m.room.retention` policy lose events

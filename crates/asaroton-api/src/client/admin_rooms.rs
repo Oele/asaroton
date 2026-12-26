@@ -307,6 +307,12 @@ pub(super) async fn purge_history(
     respond(purge(&s, &headers, &room, None, &body).await)
 }
 
+/// What a purge goes by: the order of the room, or the time.
+enum Cutoff {
+    Position(asaroton_store::StreamOrdering),
+    Time(i64),
+}
+
 async fn purge(
     s: &AppState,
     headers: &HeaderMap,
@@ -328,7 +334,7 @@ async fn purge(
     let cutoff = if let Some(event) = event {
         let id = ruma::OwnedEventId::try_from(event)
             .map_err(|_| Error::invalid_param("The cutoff must be a Matrix event ID."))?;
-        Some(
+        Cutoff::Position(
             s.store
                 .get_event(&id)
                 .await?
@@ -344,14 +350,7 @@ async fn purge(
             .ok_or_else(|| {
                 Error::invalid_param("Specify the cutoff as milliseconds since the Unix epoch.")
             })?;
-        s.store
-            .event_at_timestamp(
-                &room,
-                ts.saturating_sub(1),
-                asaroton_store::Direction::Backwards,
-            )
-            .await?
-            .map(|e| e.stream_ordering.saturating_add(1))
+        Cutoff::Time(ts)
     };
     let task = start_task(s, &room, "purge").await?;
     let id = task.id.clone();
@@ -362,13 +361,18 @@ async fn purge(
             let _guard = services.lock_room(&room).await;
             let preserve = (!local).then_some(services.config.server_name.as_str());
             let deleted = match cutoff {
-                Some(before) => {
+                Cutoff::Position(before) => {
                     services
                         .store
                         .purge_history_filtered(&room, before, preserve)
                         .await?
                 }
-                None => 0,
+                Cutoff::Time(ts) => {
+                    services
+                        .store
+                        .purge_history_older_than(&room, ts, preserve)
+                        .await?
+                }
             };
             Ok(json!({"deleted_events":deleted}))
         }
