@@ -15,6 +15,9 @@ A client whose filter hides messages is told when they change the unread counts 
 Bo's mention and Ada's own message do, a silent message and one more of her own do not, and
 the wait goes on.
 
+Ada comes into a room, for the first time or again: what she stored for it before, or while
+she was away, comes with it.
+
 Needs what scripts/fedlab.py needs. Takes about half a minute.
 
 Usage: scripts/classicsynctest.py [--keep]
@@ -204,11 +207,47 @@ def hidden_events(hs, users):
         told("one more of hers", None, lambda: say(hs, a, room, "Bo?"))
 
 
+def room_data(hs, users):
+    print("-- what was stored for a room")
+    (ada, a), (_, b) = users["ada"], users["bo"]
+    room = new_room(hs, b)
+    path = f"{API}/rooms/{quote(room)}"
+
+    def store(kind, content):
+        request(hs, "PUT", f"{API}/user/{quote(ada)}/rooms/{quote(room)}/account_data/{kind}", content, a)
+
+    def comes_in(since):
+        request(hs, "POST", path + "/join", {}, a)
+        part = joined(sync(hs, a, since), room)
+        return {e["type"]: e["content"] for e in part["account_data"]["events"]}
+
+    request(hs, "POST", path + "/invite", {"user_id": ada}, b)
+    store("test.note", {"text": "sounds nice"})
+    since = sync(hs, a)["next_batch"]
+    has = comes_in(since)
+    check(has.get("test.note") == {"text": "sounds nice"}, f"what Ada stored while invited comes with the room ({has})")
+    store("test.color", {"color": "blue"})
+    since = sync(hs, a)["next_batch"]
+    request(hs, "POST", path + "/leave", {}, a)
+    since = sync(hs, a, since)["next_batch"]
+    store("test.note", {"text": "was nice"})
+    since = sync(hs, a, since)["next_batch"]
+    has = comes_in(since)
+    check(has.get("test.note") == {"text": "was nice"} and has.get("test.color") == {"color": "blue"},
+          f"when she is back, all of it comes, with what she changed while away ({has})")
+    since = sync(hs, a)["next_batch"]
+    store("test.color", {"color": "red"})
+    part = joined(sync(hs, a, since), room)
+    changed = {e["type"]: e["content"] for e in part["account_data"]["events"]}
+    check(changed == {"test.color": {"color": "red"}}, f"after that, only what changes ({changed})")
+
+
 def scenario(hs, peers):
     users = {name: hs.register(name) for name in ("ada", "bo")}
     private_receipts(hs, users)
     late_messages(hs, users, peers["mock"])
     hidden_events(hs, users)
+    room_data(hs, users)
 
 
 if __name__ == "__main__":

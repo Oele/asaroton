@@ -769,6 +769,7 @@ impl Services {
             };
         let known = self.members_given.known(req);
         let mut newly_joined: Vec<OwnedRoomId> = Vec::new();
+        let mut all_room_data = None;
         for m in &memberships {
             let changed_in_window = since.is_none_or(|s| m.stream_ordering > s.events);
             match m.membership {
@@ -782,7 +783,19 @@ impl Services {
                         None => false,
                     };
                     let full = req.full_state || since.is_none() || came_in;
-                    let data = room_data.remove(&m.room_id).unwrap_or_default();
+                    let mut data = room_data.remove(&m.room_id).unwrap_or_default();
+                    if came_in {
+                        // With what was set before: while the user was not in the room, no
+                        // answer had it.
+                        let all = match &mut all_room_data {
+                            Some(all) => all,
+                            None => all_room_data.insert(
+                                self.all_room_data(user, now, &filter.room_account_data)
+                                    .await?,
+                            ),
+                        };
+                        data = all.remove(&m.room_id).unwrap_or_default();
+                    }
                     let refresh_counts = refresh_all_counts
                         || !data.is_empty()
                         || subscription_rooms.contains(&m.room_id);
@@ -944,6 +957,28 @@ impl Services {
                 .await?;
         }
 
+        Ok(out)
+    }
+
+    /// The user's account data of every room that `wanted` lets through, deleted ones included:
+    /// a client may still have those from when the user was in the room before.
+    async fn all_room_data(
+        &self,
+        user: &UserId,
+        now: SyncToken,
+        wanted: &EventFilter,
+    ) -> Result<HashMap<OwnedRoomId, Vec<Value>>> {
+        let mut out: HashMap<OwnedRoomId, Vec<Value>> = HashMap::new();
+        for ad in self.store.account_data_since(user, 0).await? {
+            if let Some(room_id) = ad.room_id
+                && ad.stream_id <= now.account_data
+                && wanted.allows_data(&ad.data_type, &ad.content)
+                && wanted.room_allowed(&room_id)
+            {
+                let ev = json!({ "type": ad.data_type, "content": ad.content });
+                out.entry(room_id).or_default().push(ev);
+            }
+        }
         Ok(out)
     }
 
