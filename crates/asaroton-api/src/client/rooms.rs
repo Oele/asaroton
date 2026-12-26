@@ -678,7 +678,8 @@ pub async fn redact(
             sender.device_id.as_deref(),
             req.body.txn_id.as_str(),
             &req.body.event_id,
-            req.body.reason.as_deref(),
+            // Not only the reason: an app can say more, as in any event.
+            req.json()?.unwrap_or_default(),
         )
         .await?;
     Ok(redact_event::v3::Response::new(event_id))

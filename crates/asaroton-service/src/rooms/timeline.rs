@@ -125,8 +125,8 @@ impl Services {
                 .and_then(Value::as_str)
                 .and_then(|t| ruma::OwnedEventId::try_from(t).ok())
                 .ok_or_else(|| Error::bad_json("Missing `redacts` in redaction content."))?;
-            let reason = content.get("reason").and_then(Value::as_str);
-            self.redaction_event(room_id, sender, &target, reason).await
+            self.redaction_event(room_id, sender, &target, content)
+                .await
         } else {
             let mut ev =
                 LocalEvent::new(room_id.to_owned(), sender.to_owned(), event_type.to_owned())
@@ -310,7 +310,8 @@ impl Services {
         Ok(sent.pdu.event_id().to_owned())
     }
 
-    /// Redact an event.
+    /// Redact an event. `content` is what the request says besides which event: a reason, and
+    /// whatever else its app wants to say with it.
     pub async fn redact(
         &self,
         room_id: &RoomId,
@@ -318,7 +319,7 @@ impl Services {
         device_id: Option<&DeviceId>,
         txn_id: &str,
         target: &EventId,
-        reason: Option<&str>,
+        content: Value,
     ) -> Result<OwnedEventId> {
         let txn_key = format!("redact:{room_id}:{target}:{txn_id}");
         let _turn = self.txn_turn(sender, device_id, &txn_key).await;
@@ -336,7 +337,7 @@ impl Services {
                 .await;
         }
         let ev = self
-            .redaction_event(room_id, sender, target, reason)
+            .redaction_event(room_id, sender, target, content)
             .await?;
         self.send_with_txn(ev, device_id, txn_id, &txn_key).await
     }
@@ -346,7 +347,7 @@ impl Services {
         room_id: &RoomId,
         sender: &UserId,
         target: &EventId,
-        reason: Option<&str>,
+        content: Value,
     ) -> Result<LocalEvent> {
         let ctx = self.room_context(room_id).await?;
         let target_ev = self.store.get_event(target).await?;
@@ -356,9 +357,14 @@ impl Services {
                 "You don't have permission to redact events in this room.",
             ));
         }
-        let mut content = serde_json::Map::new();
-        if let Some(r) = reason {
-            content.insert("reason".into(), Value::String(r.to_owned()));
+        let mut content = match content {
+            Value::Object(content) => content,
+            _ => serde_json::Map::new(),
+        };
+        // The room version says where the target goes, and the builder puts it there.
+        content.remove("redacts");
+        if !content.get("reason").is_some_and(Value::is_string) {
+            content.remove("reason");
         }
         let mut ev = LocalEvent::new(
             room_id.to_owned(),

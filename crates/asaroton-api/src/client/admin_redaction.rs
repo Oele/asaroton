@@ -190,7 +190,7 @@ async fn redact_room(
                     sender.device_id.as_deref(),
                     job,
                     &event,
-                    req.reason.as_deref(),
+                    json!({ "reason": req.reason }),
                 )
                 .await
             {
