@@ -31,8 +31,8 @@ impl Services {
         Ok(())
     }
 
-    /// Clear a user's whole profile (account erasure): the display name and avatar, taken out
-    /// of their joined rooms with one membership event per room, and every custom field.
+    /// Clear a user's whole profile (account erasure): the display name, the avatar and every
+    /// custom field. Not in their rooms, which they leave.
     pub async fn clear_profile(&self, user_id: &UserId) -> Result<()> {
         let Some(user) = self.store.get_user(user_id).await? else {
             return Ok(());
@@ -47,7 +47,6 @@ impl Services {
             if user.avatar_url.is_some() {
                 self.profile_changed(user_id, "avatar_url").await;
             }
-            self.propagate_profile(user_id).await;
         }
         for key in user.profile_fields.keys() {
             self.set_profile_field(user_id, key, None).await?;
@@ -76,7 +75,7 @@ impl Services {
 
     /// Send an updated join event in every joined room. Failures in one room (for example a
     /// room where the user may no longer send events) do not block the others.
-    async fn propagate_profile(&self, user_id: &UserId) {
+    pub(crate) async fn propagate_profile(&self, user_id: &UserId) {
         let Ok(rooms) = self.store.rooms_for_user(user_id, "join").await else {
             return;
         };

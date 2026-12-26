@@ -246,7 +246,7 @@ pub async fn put_user(
                 }
                 if let Some(d) = body.get("deactivated").and_then(Value::as_bool) {
                     if d {
-                        services.deactivate(&user_id).await?;
+                        services.services.deactivate(&user_id, false).await?;
                     } else {
                         services.store.set_deactivated(&user_id, false).await?;
                     }
@@ -308,11 +308,8 @@ pub async fn deactivate(
                     "This homeserver has no record of that account.",
                 ));
             }
-            services.deactivate(&id).await?;
             let erase = body.get("erase").and_then(Value::as_bool).unwrap_or(false);
-            if erase {
-                services.erase_account(&id).await?;
-            }
+            services.services.deactivate(&id, erase).await?;
             Ok((
                 StatusCode::OK,
                 json!({ "id_server_unbind_result": "success" }),

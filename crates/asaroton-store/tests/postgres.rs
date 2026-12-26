@@ -449,7 +449,7 @@ async fn deactivation_serializes_device_sessions_and_clears_all_credentials(pool
     pending.commit().await.unwrap();
     assert!(matches!(issuance.await, Err(Error::AccountDeactivated)));
 
-    store.deactivate_account(alice).await.unwrap();
+    store.deactivate_account(alice, false).await.unwrap();
     assert!(store.user_exists(alice).await.unwrap());
     assert!(
         asaroton_store::ExternalIdentityStore::external_identity_owner(
@@ -566,7 +566,7 @@ async fn password_session_accepts_a_rehashed_credential_only_on_an_active_accoun
             .is_some()
     );
 
-    store.deactivate_account(alice).await.unwrap();
+    store.deactivate_account(alice, false).await.unwrap();
     assert!(matches!(
         store
             .create_device_session_for_password(session(), version)
@@ -789,7 +789,7 @@ async fn verified_threepid_binding_requires_active_account_and_unexpired_confirm
     assert!(matches!(bind("first").await, Err(Error::AccountLocked)));
     assert!(store.user_threepids(alice).await.unwrap().is_empty());
     store.set_locked(alice, false).await.unwrap();
-    store.deactivate_account(alice).await.unwrap();
+    store.deactivate_account(alice, false).await.unwrap();
     assert!(matches!(
         bind("first").await,
         Err(Error::AccountDeactivated)
@@ -1363,7 +1363,7 @@ mod external_identities {
         assert!(unlink(alice, next_revision).await.unwrap());
         assert!(!unlink(alice, next_revision).await.unwrap());
         assert!(link(bob, bob_revision).await.unwrap());
-        store.deactivate_account(bob).await.unwrap();
+        store.deactivate_account(bob, false).await.unwrap();
         assert!(lookup().await.unwrap().is_none());
         store.set_deactivated(bob, false).await.unwrap();
         assert!(
@@ -5147,7 +5147,7 @@ async fn oauth_device_session_checks_version_for_passwordless_accounts(pool: PgP
             .unwrap()
             .is_none()
     );
-    store.deactivate_account(alice).await.unwrap();
+    store.deactivate_account(alice, false).await.unwrap();
     assert!(matches!(
         grant(None, "new-access", "new-refresh").await,
         Err(Error::AccountDeactivated)
@@ -5262,7 +5262,7 @@ async fn refresh_rotation_queued_during_admin_deactivation_and_reactivation(pool
         .execute(&mut *gate)
         .await
         .unwrap();
-    let mut deactivate = store.deactivate_account(alice);
+    let mut deactivate = store.deactivate_account(alice, false);
     tokio::select! {
         r = &mut deactivate => panic!("deactivation finished before the account was released: {r:?}"),
         () = until(&pool, LOCK_WAITERS, 1) => {}
@@ -5690,10 +5690,12 @@ async fn erased_accounts_and_first_memberships(pool: PgPool) {
     }
 
     // Marking: at the end of the events stream, and only once.
+    store.create_user(account(alice)).await.unwrap();
     assert!(store.erased_users().await.unwrap().is_empty());
     let end = store.max_stream_ordering().await.unwrap();
-    let erased_at = store.mark_erased(alice, 1000).await.unwrap();
-    assert_eq!(erased_at, end);
+    store.deactivate_account(alice, true).await.unwrap();
+    let marked = vec![(alice.to_owned(), end)];
+    assert_eq!(store.erased_users().await.unwrap(), marked);
     d.send(
         bob,
         TimelineEventType::RoomMessage,
@@ -5701,11 +5703,8 @@ async fn erased_accounts_and_first_memberships(pool: PgPool) {
         json!({ "msgtype": "m.text", "body": "later" }),
     )
     .await;
-    assert_eq!(store.mark_erased(alice, 2000).await.unwrap(), erased_at);
-    assert_eq!(
-        store.erased_users().await.unwrap(),
-        vec![(alice.to_owned(), erased_at)]
-    );
+    store.deactivate_account(alice, true).await.unwrap();
+    assert_eq!(store.erased_users().await.unwrap(), marked);
 
     // Account data, push rules and filters go; somebody else's stay.
     for user in [alice, bob] {
@@ -5741,6 +5740,13 @@ async fn directory_filters_state_and_pagination_match_sqlite(pool: PgPool) {
         .await
         .unwrap();
     check_directory(&PostgresStore::from_pool(pool)).await;
+}
+
+include!("fixtures/deactivation.rs");
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_deactivation_notes_what_is_left_to_do(pool: PgPool) {
+    check_departures(&PostgresStore::from_pool(pool)).await;
 }
 
 include!("fixtures/user_keys.rs");

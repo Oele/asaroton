@@ -204,13 +204,18 @@ pub trait UserStore:
         until: i64,
         fields: Option<&[String]>,
     ) -> Result<Vec<(OwnedUserId, String)>>;
-    /// Revoke the account's credentials, addresses and devices and mark it deactivated atomically.
-    async fn deactivate_account(&self, user_id: &UserId) -> Result<()>;
+    /// Revoke the account's credentials, addresses, devices and pushers and mark it deactivated
+    /// atomically. It is an unfinished departure from then on.
+    ///
+    /// With `erase` it is marked as erased too (`erase: true` on `/account/deactivate`), at the
+    /// current end of the events stream. An account erased before keeps the position of its
+    /// first erasure.
+    async fn deactivate_account(&self, user_id: &UserId, erase: bool) -> Result<()>;
+    /// Lifting a deactivation also drops what was still to be done for it.
     async fn set_deactivated(&self, user_id: &UserId, deactivated: bool) -> Result<()>;
-    /// Marks an account as erased (`erase: true` on `/account/deactivate`) at the current end
-    /// of the events stream, and returns that position. An account erased before keeps the
-    /// position of its first erasure.
-    async fn mark_erased(&self, user_id: &UserId, erased_ts: Ts) -> Result<StreamOrdering>;
+    async fn unfinished_departures(&self) -> Result<Vec<UnfinishedDeparture>>;
+    /// All is done for this one. It stays when more was asked for meanwhile.
+    async fn departure_finished(&self, departure: &UnfinishedDeparture) -> Result<()>;
     /// Every erased account with the events stream position of its erasure.
     async fn erased_users(&self) -> Result<Vec<(OwnedUserId, StreamOrdering)>>;
     async fn set_admin(&self, user_id: &UserId, admin: bool) -> Result<()>;
@@ -971,7 +976,8 @@ pub trait AccountDataStore: Send + Sync {
     ) -> Result<Vec<AccountData>>;
     async fn max_account_data_stream_id(&self) -> Result<i64>;
     /// Removes all of a user's account data, global and per room, their push rules and their
-    /// filters, for good (account erasure; nobody syncs as the user any more, so nothing is
+    /// filters, their key backups, their cross-signing keys and the signatures by and on their
+    /// keys, for good (account erasure; nobody syncs as the user any more, so nothing is
     /// left behind to report the deletion).
     async fn erase_account_data(&self, user_id: &UserId) -> Result<()>;
     async fn create_filter(&self, user_id: &UserId, filter: &serde_json::Value) -> Result<i64>;

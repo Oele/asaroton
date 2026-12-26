@@ -10,6 +10,14 @@ use ruma::{DeviceId, UserId, device_id, user_id};
 use serde_json::json;
 use sqlx::{Connection, SqliteConnection};
 
+include!("fixtures/deactivation.rs");
+
+#[tokio::test]
+async fn a_deactivation_notes_what_is_left_to_do() {
+    let (_dir, _url, store) = database().await;
+    check_departures(&store).await;
+}
+
 include!("fixtures/user_keys.rs");
 
 #[tokio::test]

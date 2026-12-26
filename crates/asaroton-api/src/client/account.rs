@@ -805,10 +805,10 @@ pub async fn deactivate(
         )
         .await?;
     }
-    services.deactivate(&sender.user_id).await?;
-    if req.body.erase {
-        services.erase_account(&sender.user_id).await?;
-    }
+    services
+        .services
+        .deactivate(&sender.user_id, req.body.erase)
+        .await?;
     Ok(deactivate::v3::Response::new(
         ruma::api::client::account::ThirdPartyIdRemovalStatus::Success,
     ))

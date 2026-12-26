@@ -619,6 +619,7 @@ pub async fn serve(
     asaroton_service::renewal::start_worker(Arc::clone(&services));
     asaroton_service::background::start_worker(Arc::clone(&services));
     asaroton_service::delayed_events::start_worker(Arc::clone(&services));
+    asaroton_service::departures::start_worker(Arc::clone(&services));
     asaroton_service::media::start_worker(Arc::clone(&services));
     asaroton_service::presence::start_worker(Arc::clone(&services));
     asaroton_service::typing::start_worker(Arc::clone(&services));

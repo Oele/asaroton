@@ -161,6 +161,10 @@ impl AccountDataStore for SqliteStore {
             "DELETE FROM account_data WHERE user_id = ?",
             "DELETE FROM push_rules WHERE user_id = ?",
             "DELETE FROM filters WHERE user_id = ?",
+            "DELETE FROM key_backup_keys WHERE user_id = ?",
+            "DELETE FROM key_backup_versions WHERE user_id = ?",
+            "DELETE FROM cross_signing_keys WHERE user_id = ?",
+            "DELETE FROM key_signatures WHERE target_user_id = ?1 OR signing_user_id = ?1",
         ] {
             sqlx::query(statement)
                 .bind(user_id.as_str())

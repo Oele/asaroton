@@ -1,9 +1,12 @@
 //! Account deactivation, moderation and the historical account-erasure boundary.
 use ruma::{OwnedUserId, UserId};
-use sqlx::AssertSqlSafe;
+use sqlx::{AssertSqlSafe, MySql, Transaction};
 
 use super::{MySqlStore, accounts::lock_account_id, streams};
-use crate::{Error, Result, StreamOrdering, SyncStream, Ts};
+use crate::{
+    Error, Result, StreamOrdering, SyncStream, UnfinishedDeparture, account_rows::decode_departure,
+    now_ts,
+};
 
 mod listing;
 mod profiles;
@@ -11,8 +14,13 @@ mod profiles;
 mod tests;
 
 impl MySqlStore {
-    pub async fn deactivate_account(&self, user: &UserId) -> Result<()> {
+    pub async fn deactivate_account(&self, user: &UserId, erase: bool) -> Result<()> {
         let mut tx = self.pool.begin().await?;
+        // Sample committed events while holding the same stream lock as live
+        // and backfill writes, which take it before any account.
+        if erase {
+            streams::lock(&mut tx, SyncStream::Events).await?;
+        }
         // Every session issuer and address binder locks this account before
         // committing. A session either precedes this deletion or sees its verdict.
         if let Some(pk) = lock_account_id(&mut tx, user).await? {
@@ -47,6 +55,19 @@ impl MySqlStore {
                     .execute(&mut *tx)
                     .await?;
             }
+            if erase {
+                mark_erased(&mut tx, user).await?;
+            }
+            sqlx::query(
+                "INSERT INTO unfinished_departures (user_id,erase,since_ts) VALUES (?,?,?) AS new
+                 ON DUPLICATE KEY UPDATE since_ts=new.since_ts,
+                        erase=(unfinished_departures.erase OR new.erase)",
+            )
+            .bind(user.as_str().as_bytes())
+            .bind(erase)
+            .bind(now_ts())
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
         Ok(())
@@ -72,10 +93,21 @@ impl MySqlStore {
 
     pub async fn set_deactivated(&self, user: &UserId, deactivated: bool) -> Result<()> {
         if deactivated {
-            self.deactivate_account(user).await
-        } else {
-            self.set_account_flag(user, "is_deactivated", false).await
+            return self.deactivate_account(user, false).await;
         }
+        let mut tx = self.pool.begin().await?;
+        for statement in [
+            "UPDATE users SET is_deactivated=FALSE WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=?",
+            "DELETE FROM unfinished_departures WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=?",
+        ] {
+            sqlx::query(statement)
+                .bind(user.as_str().as_bytes())
+                .bind(user.as_str().as_bytes())
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn set_admin(&self, user: &UserId, admin: bool) -> Result<()> {
@@ -90,31 +122,29 @@ impl MySqlStore {
         self.set_account_flag(user, "is_suspended", suspended).await
     }
 
-    pub async fn mark_erased(&self, user: &UserId, erased_ts: Ts) -> Result<StreamOrdering> {
-        let mut tx = self.pool.begin().await?;
-        // Sample committed events while holding the same stream lock as live
-        // and backfill writes. A repeated erasure keeps the original boundary.
-        streams::lock(&mut tx, SyncStream::Events).await?;
-        let id = user.as_str().as_bytes();
-        sqlx::query(
-            "INSERT INTO erased_users (user_id,erased_at,erased_ts)
-                    VALUES (?,(SELECT COALESCE(MAX(stream_ordering),0) FROM events),?)
-                    ON DUPLICATE KEY UPDATE erased_at=erased_users.erased_at",
+    pub async fn unfinished_departures(&self) -> Result<Vec<UnfinishedDeparture>> {
+        let rows = sqlx::query_as(
+            "SELECT CONVERT(user_id USING utf8mb4),erase,since_ts FROM unfinished_departures
+             ORDER BY since_ts,user_id",
         )
-        .bind(id)
-        .bind(erased_ts)
-        .execute(&mut *tx)
+        .fetch_all(&self.pool)
         .await?;
-        let (exact,position): (bool,i64) = sqlx::query_as(
-            "SELECT user_id=?,erased_at FROM erased_users WHERE user_hash=UNHEX(SHA2(?,256)) FOR SHARE")
-            .bind(id).bind(id).fetch_one(&mut *tx).await?;
-        if !exact {
-            return Err(Error::Refused(
-                "erased user identity digest collision".into(),
-            ));
-        }
-        tx.commit().await?;
-        Ok(position)
+        rows.into_iter().map(decode_departure).collect()
+    }
+
+    pub async fn departure_finished(&self, departure: &UnfinishedDeparture) -> Result<()> {
+        let user = departure.user_id.as_str().as_bytes();
+        sqlx::query(
+            "DELETE FROM unfinished_departures
+             WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=? AND erase=? AND since_ts=?",
+        )
+        .bind(user)
+        .bind(user)
+        .bind(departure.erase)
+        .bind(departure.since_ts)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     pub async fn erased_users(&self) -> Result<Vec<(OwnedUserId, StreamOrdering)>> {
@@ -131,4 +161,32 @@ impl MySqlStore {
         }
         Ok(users)
     }
+}
+
+/// Notes the erasure at the current end of the events stream, whose lock the caller holds. A
+/// repeated erasure keeps the original boundary.
+async fn mark_erased(tx: &mut Transaction<'_, MySql>, user: &UserId) -> Result<()> {
+    let id = user.as_str().as_bytes();
+    sqlx::query(
+        "INSERT INTO erased_users (user_id,erased_at,erased_ts)
+                VALUES (?,(SELECT COALESCE(MAX(stream_ordering),0) FROM events),?)
+                ON DUPLICATE KEY UPDATE erased_at=erased_users.erased_at",
+    )
+    .bind(id)
+    .bind(now_ts())
+    .execute(&mut **tx)
+    .await?;
+    let exact: bool = sqlx::query_scalar(
+        "SELECT user_id=? FROM erased_users WHERE user_hash=UNHEX(SHA2(?,256)) FOR SHARE",
+    )
+    .bind(id)
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !exact {
+        return Err(Error::Refused(
+            "erased user identity digest collision".into(),
+        ));
+    }
+    Ok(())
 }
