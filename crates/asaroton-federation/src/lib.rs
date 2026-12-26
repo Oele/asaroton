@@ -27,7 +27,6 @@ pub mod join;
 pub mod keys;
 mod missing;
 pub mod outbound;
-mod places;
 mod policy;
 pub mod push;
 pub mod receive;

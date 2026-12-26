@@ -13,7 +13,8 @@ links, edits, a topic, and two batches some time apart. Alice searches:
   `m.new_content`) and `net.oele.contains_link` (true and false, an edit by its new body; an
   address written from `www.` on counts, #84), advertised in /versions;
 - an ill-typed extension value or an unknown `net.oele.` field is a 400 M_BAD_JSON;
-- without `event_context` a result has an empty context; with it, the events around it;
+- without `event_context` a result has an empty context; with it, the events around it, 50 on
+  either side at most;
 - `keys` limits the search to message bodies, room names or topics;
 - an empty or blank search term with a filter finds everything the filter lets through (also
   messages without the word), newest first, with the count and pages of that set; without a
@@ -188,6 +189,14 @@ def run(hs, peers):
     ctx = [x.get("context", {}) for x in page.get("results", [])]
     check(st == 200 and len(ctx) == 3 and all(len(x.get("events_before", [])) == 1 for x in ctx) and all("start" in x for x in ctx),
           f"with event_context 1/1: one event before each ({[len(x.get('events_before', [])) for x in ctx]})")
+    st, r = hs.req("POST", "/_matrix/client/v3/createRoom", {"preset": "public_chat"}, a)
+    long_room = r["room_id"]
+    for n in range(61):
+        st, r = hs.req("PUT", f"/_matrix/client/v3/rooms/{q(long_room)}/send/m.room.message/l{n}", {"msgtype": "m.text", "body": "needle" if n == 60 else "hay"}, a)
+        assert st == 200, r
+    st, page = search({"rooms": [long_room]}, context={"before_limit": 1_000_000, "after_limit": 0}, term="needle")
+    around = [len(x.get("context", {}).get("events_before", [])) for x in page.get("results", [])]
+    check(st == 200 and around == [50], f"a million events before a result are fifty ({around})")
     st, page = search({"limit": 3}, order="rank")
     check(st == 200 and len(page.get("results", [])) == 3, f"order_by rank works with the filters too ({st})")
 

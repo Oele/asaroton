@@ -339,7 +339,7 @@ impl Services {
     }
 
     /// Waits until nobody else is changing or sending this delayed event.
-    async fn delayed_turn(&self, user_id: &UserId, delay_id: &str) -> crate::txn::TxnTurn<'_> {
+    async fn delayed_turn(&self, user_id: &UserId, delay_id: &str) -> crate::txn::TxnTurn {
         self.txn_turn(user_id, None, &format!("delayed-event:{delay_id}"))
             .await
     }

@@ -368,7 +368,7 @@ impl Services {
     /// The user's ruleset for a change, with the user's turn: changes of one user's push rules
     /// are made one at a time, each on what the one before it saved, as each saves the whole
     /// ruleset. Hold the turn until the changed ruleset is saved.
-    pub async fn push_rules_to_change(&self, user_id: &UserId) -> Result<(TxnTurn<'_>, Ruleset)> {
+    pub async fn push_rules_to_change(&self, user_id: &UserId) -> Result<(TxnTurn, Ruleset)> {
         let turn = self.push_rules_turn(user_id).await;
         let (rules, _) = self.stored_push_rules(user_id).await?;
         Ok((turn, rules))

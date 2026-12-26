@@ -23,11 +23,11 @@ use crate::Services;
 
 /// The transaction IDs that requests are answering right now.
 #[derive(Default)]
-pub(crate) struct Turns(dashmap::DashMap<String, Arc<Mutex<()>>>);
+pub(crate) struct Turns(Arc<dashmap::DashMap<String, Arc<Mutex<()>>>>);
 
-/// The turn of one transaction ID, for as long as this lives.
-pub struct TxnTurn<'a> {
-    turns: &'a Turns,
+/// The turn of one transaction ID, for as long as this lives. A task can take it along.
+pub struct TxnTurn {
+    turns: Turns,
     key: String,
     held: Option<OwnedMutexGuard<()>>,
 }
@@ -41,18 +41,18 @@ impl std::fmt::Debug for Turns {
     }
 }
 
-impl std::fmt::Debug for TxnTurn<'_> {
+impl std::fmt::Debug for TxnTurn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TxnTurn").finish_non_exhaustive()
     }
 }
 
 impl Turns {
-    async fn take(&self, key: String) -> TxnTurn<'_> {
+    async fn take(&self, key: String) -> TxnTurn {
         let lock = Arc::clone(&*self.0.entry(key.clone()).or_default());
         // Made before the wait, so that a request dropped while it waits tidies up as well.
         let mut turn = TxnTurn {
-            turns: self,
+            turns: Self(Arc::clone(&self.0)),
             key,
             held: None,
         };
@@ -61,7 +61,7 @@ impl Turns {
     }
 }
 
-impl Drop for TxnTurn<'_> {
+impl Drop for TxnTurn {
     fn drop(&mut self) {
         // Let go first, then forget the ID, unless someone else has it or is waiting for it.
         self.held = None;
@@ -79,7 +79,7 @@ impl Services {
         user_id: &UserId,
         device_id: Option<&DeviceId>,
         txn_key: &str,
-    ) -> TxnTurn<'_> {
+    ) -> TxnTurn {
         self.txn_turns
             .take(format!(
                 "{user_id}\n{}\n{txn_key}",
@@ -89,7 +89,7 @@ impl Services {
     }
 
     /// Serialize a new outbound join with an operator changing admission to the same room.
-    pub async fn lock_room_admission(&self, room_id: &ruma::RoomId) -> TxnTurn<'_> {
+    pub async fn lock_room_admission(&self, room_id: &ruma::RoomId) -> TxnTurn {
         self.txn_turns
             .take(format!("\nroom-admission\n{room_id}"))
             .await
@@ -98,7 +98,7 @@ impl Services {
     /// Waits for the turn of a transaction that another server sends (`PUT /send/{txnId}`).
     /// A server that got no answer sends the transaction again under the same ID, and what
     /// is in it (a to-device message, say) must not be taken in twice.
-    pub async fn federation_txn_turn(&self, origin: &ServerName, txn_id: &str) -> TxnTurn<'_> {
+    pub async fn federation_txn_turn(&self, origin: &ServerName, txn_id: &str) -> TxnTurn {
         // No user ID begins with a line break: these cannot meet the keys above.
         self.txn_turns
             .take(format!("\nfederation\n{origin}\n{txn_id}"))
@@ -107,43 +107,43 @@ impl Services {
 
     /// Waits for the turn to fetch a file of another server: who comes second finds the copy
     /// that the first made (tracker #152).
-    pub async fn remote_media_turn(&self, server: &ServerName, media_id: &str) -> TxnTurn<'_> {
+    pub async fn remote_media_turn(&self, server: &ServerName, media_id: &str) -> TxnTurn {
         self.txn_turns
             .take(format!("\nmedia\n{server}\n{media_id}"))
             .await
     }
 
     /// Waits for the turn to complete the upload of a reserved media ID.
-    pub async fn upload_turn(&self, media_id: &str) -> TxnTurn<'_> {
+    pub async fn upload_turn(&self, media_id: &str) -> TxnTurn {
         self.txn_turns.take(format!("\nupload\n{media_id}")).await
     }
 
     /// Waits for the turn to make the preview of a link, by the hash of its address.
-    pub async fn preview_turn(&self, address: &[u8; 32]) -> TxnTurn<'_> {
+    pub async fn preview_turn(&self, address: &[u8; 32]) -> TxnTurn {
         self.txn_turns
             .take(format!("\npreview\n{}", hex::encode(address)))
             .await
     }
 
     /// Waits for the turn to have the password of an account checked.
-    pub(crate) async fn password_turn(&self, user_id: &UserId) -> TxnTurn<'_> {
+    pub(crate) async fn password_turn(&self, user_id: &UserId) -> TxnTurn {
         self.txn_turns.take(format!("\npassword\n{user_id}")).await
     }
 
     /// Waits for the turn to ask other servers for the older history of a room.
-    pub async fn backfill_turn(&self, room_id: &ruma::RoomId) -> TxnTurn<'_> {
+    pub async fn backfill_turn(&self, room_id: &ruma::RoomId) -> TxnTurn {
         self.txn_turns.take(format!("\nbackfill\n{room_id}")).await
     }
 
     /// Waits for the turn to fetch the events that are missing in a room.
-    pub async fn missing_events_turn(&self, room_id: &ruma::RoomId) -> TxnTurn<'_> {
+    pub async fn missing_events_turn(&self, room_id: &ruma::RoomId) -> TxnTurn {
         self.txn_turns
             .take(format!("\nmissing events\n{room_id}"))
             .await
     }
 
     /// Waits for the turn to add up the keys that are held of a server, and to store more.
-    pub async fn server_keys_turn(&self, server: &ServerName) -> TxnTurn<'_> {
+    pub async fn server_keys_turn(&self, server: &ServerName) -> TxnTurn {
         self.txn_turns
             .take(format!("\nserver keys\n{server}"))
             .await
@@ -151,13 +151,13 @@ impl Services {
 
     /// Waits for the turn of a call in an interactive authentication session. A client that got
     /// no answer sends the last stage again, perhaps while the first is still being worked on.
-    pub async fn uia_turn(&self, session: &str) -> TxnTurn<'_> {
+    pub async fn uia_turn(&self, session: &str) -> TxnTurn {
         self.txn_turns.take(format!("\nuia\n{session}")).await
     }
 
     /// Waits for the turn to change this user's push rules: see
     /// [`Services::push_rules_to_change`].
-    pub(crate) async fn push_rules_turn(&self, user_id: &UserId) -> TxnTurn<'_> {
+    pub(crate) async fn push_rules_turn(&self, user_id: &UserId) -> TxnTurn {
         self.txn_turns
             .take(format!("\npush rules\n{user_id}"))
             .await

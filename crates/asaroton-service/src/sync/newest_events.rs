@@ -61,12 +61,18 @@ impl Services {
         limit: usize,
         keep: impl Fn(&StoredEvent) -> bool,
     ) -> Result<NewestEvents> {
-        let from = lower.map(|l| l + 1);
-        NewestEvents::gather(upper, limit, keep, |before, ask| {
+        // Not into history that is being stored: what is still to come would be passed over by who
+        // reads on from here.
+        let arriving = self.arriving_history.until(room_id);
+        let cut = arriving.is_some_and(|a| a <= upper && lower.is_none_or(|l| l < a));
+        let from = (if cut { arriving } else { lower }).map(|l| l + 1);
+        let mut newest = NewestEvents::gather(upper, limit, keep, |before, ask| {
             self.store
                 .room_events_in_range(room_id, before, from, Direction::Backwards, ask)
         })
-        .await
+        .await?;
+        newest.more |= cut;
+        Ok(newest)
     }
 }
 

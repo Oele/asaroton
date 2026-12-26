@@ -25,7 +25,7 @@ use crate::{Error, FederationConfig, Result, discovery::Discovery};
 pub(crate) const LONG_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// Timeout for ordinary federation requests. Joins and state fetches use a longer one.
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const LONG_TIMEOUT: Duration = Duration::from_secs(180);
+pub(crate) const LONG_TIMEOUT: Duration = Duration::from_secs(180);
 /// Timeout for `/send`. A busy server can take minutes over one transaction, and giving up
 /// early only means it sees the retry while it is still working on the first attempt.
 const TRANSACTION_TIMEOUT: Duration = Duration::from_secs(120);

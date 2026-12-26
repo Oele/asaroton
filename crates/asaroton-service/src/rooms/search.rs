@@ -53,8 +53,17 @@ pub struct SearchPage {
     pub next_offset: Option<usize>,
 }
 
+/// Searches at once: each may keep a connection of the database busy for long.
+pub(crate) const SEARCHES_AT_ONCE: usize = 8;
+/// Of which for one user.
+pub(crate) const SEARCHES_AT_ONCE_PER_USER: usize = 2;
+/// Events given with a result, before it and after it.
+const MOST_AROUND: usize = 50;
+
 impl Services {
     pub async fn search(&self, user: &UserId, req: SearchRequest) -> Result<SearchPage> {
+        let _place_of_user = self.searches.of_user(user).await?;
+        let _place = self.searches.common().await?;
         let joined = self.store.rooms_for_user(user, "join").await?;
         let rooms: Vec<OwnedRoomId> = joined
             .into_iter()
@@ -91,7 +100,11 @@ impl Services {
         let mut results = Vec::with_capacity(hits.len());
         let (before_limit, after_limit, include_profile) =
             req.context.as_ref().map_or((0, 0, false), |c| {
-                (c.before_limit, c.after_limit, c.include_profile)
+                (
+                    c.before_limit.min(MOST_AROUND),
+                    c.after_limit.min(MOST_AROUND),
+                    c.include_profile,
+                )
             });
         for hit in hits {
             let ev = hit.event;

@@ -12,7 +12,10 @@ hs1 joins last.
   * Bob then pages back and gets all 30 messages;
   * Bob asks twelve times for the event nearest to a moment and hangs up: `slow` gets four questions
     at once;
-  * an answer of 4 MB to that question is not read, and the other server's counts.
+  * an answer of 4 MB to that question is not read, and the other server's counts;
+  * in a second room `slow` gives the history without one message, so that the one after it has to
+    wait for the state there: a page that is read meanwhile does not skip what is still being
+    stored.
 
 Needs what scripts/fedlab.py needs. Takes about half a minute.
 
@@ -66,25 +69,29 @@ class Slow:
 def run(hs1, hs2):
     slow = hs2.peers[-1]
     _, a = hs2.register("alice")
-    st, r = hs2.req("POST", "/_matrix/client/v3/createRoom", {"preset": "public_chat", "room_version": "11"}, a)
-    assert st == 200, r
-    room = r["room_id"]
-    sent = []
-
-    def send(n):
-        st, r = hs2.req("PUT", f"/_matrix/client/v3/rooms/{q(room)}/send/m.room.message/m{n}", {"msgtype": "m.text", "body": f"alice {n}"}, a)
-        assert st == 200, r
-        sent.append(r["event_id"])
-
-    for n in range(1, 30):
-        send(n)
-    for n in range(3):
-        slow.join(hs2.fed, room, f"s{n}")
-    send(30)
     _, b = hs1.register("bob")
-    st, r = hs1.req("POST", f"/_matrix/client/v3/join/{q(room)}?server_name={q(hs2.name)}", {}, b)
-    assert st == 200, r
 
+    def make_room():
+        """A room with 30 messages, of which hs1 has the last. Returns its ID and theirs."""
+        st, r = hs2.req("POST", "/_matrix/client/v3/createRoom", {"preset": "public_chat", "room_version": "11"}, a)
+        assert st == 200, r
+        room, sent = r["room_id"], []
+
+        def send(n):
+            st, r = hs2.req("PUT", f"/_matrix/client/v3/rooms/{q(room)}/send/m.room.message/m{n}", {"msgtype": "m.text", "body": f"alice {n}"}, a)
+            assert st == 200, r
+            sent.append(r["event_id"])
+
+        for n in range(1, 30):
+            send(n)
+        for n in range(3):
+            slow.join(hs2.fed, room, f"s{n}")
+        send(30)
+        st, r = hs1.req("POST", f"/_matrix/client/v3/join/{q(room)}?server_name={q(hs2.name)}", {}, b)
+        assert st == 200, r
+        return room, sent
+
+    room, sent = make_room()
     nothing = {"errcode": "M_NOT_FOUND", "error": "mock"}
     history, moment = Slow((404, nothing)), Slow((404, nothing))
     slow.routes.append((re.compile(r"/_matrix/federation/v1/backfill/([^/?]+)"), history))
@@ -113,6 +120,37 @@ def run(hs1, hs2):
     moment.answer = (200, {"event_id": sent[0], "origin_server_ts": 1001, "padding": "x" * 4_000_000})
     st, r = hs1.req("GET", near + "1000", None, b)
     check(st == 200 and r.get("origin_server_ts") != 1001, f"an answer of 4 MB is not read ({st}, {r})")
+
+    # As hs2 answers, but the history lacks a message and the state comes slowly.
+    room, sent = make_room()
+
+    def as_hs2(handler, m):
+        st, r = slow.fed(hs2.fed, "GET", handler.path)
+        if "/backfill/" in handler.path:
+            r["pdus"] = [e for e in r["pdus"] if e["content"].get("body") != "alice 15"]
+        elif "/state_ids/" in handler.path:
+            state_asked.set()
+            time.sleep(3)
+        handler.answer(st, r)
+
+    state_asked = threading.Event()
+    slow.routes.insert(0, (re.compile(r"/_matrix/federation/v[12]/(backfill|state_ids|event|event_auth)/([^/?]+)"), as_hs2))
+    messages = f"/_matrix/client/v3/rooms/{q(room)}/messages?dir=b&limit=100"
+    first = threading.Thread(target=hs1.req, args=("GET", messages, None, b))
+    first.start()
+    check(state_asked.wait(20), "half-way the history the state is asked for")
+    time.sleep(1)
+    seen, token = [], None
+    for _ in range(8):
+        st, r = hs1.req("GET", messages + (f"&from={q(token)}" if token else ""), None, b)
+        assert st == 200, r
+        seen += [e["event_id"] for e in r["chunk"]]
+        token = r.get("end")
+        if not token:
+            break
+    first.join()
+    lost = [n for n, e in enumerate(sent, 1) if e not in seen and n != 15]
+    check(not lost, f"who pages back meanwhile misses none of the others ({lost})")
 
 
 if __name__ == "__main__":

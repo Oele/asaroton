@@ -30,6 +30,7 @@ pub mod notifications;
 mod notified;
 pub mod notifier;
 pub mod openid;
+pub mod places;
 pub mod presence;
 pub mod profile;
 pub mod push;
@@ -127,6 +128,10 @@ pub struct Services {
     pub remote_media_permits: tokio::sync::Semaphore,
     /// What the copies of media may take on disk.
     copies_limits: Arc<media::CopiesLimits>,
+    /// Rooms whose older history is being stored.
+    pub arriving_history: rooms::arriving_history::ArrivingHistory,
+    /// The searches of messages that run.
+    pub(crate) searches: places::Places,
     /// Unread counts computed so far per (room, user).
     unread_cache: notifications::UnreadCache,
     /// Sliding sync connections and what each has been sent.
@@ -227,6 +232,11 @@ impl Services {
             report_alerts: report_alerts::AlertLimiter::default(),
             remote_media_permits: tokio::sync::Semaphore::new(media::REMOTE_FETCHES_AT_ONCE),
             copies_limits: Arc::new(media::CopiesLimits::new(&config)),
+            arriving_history: rooms::arriving_history::ArrivingHistory::default(),
+            searches: places::Places::new(
+                rooms::search::SEARCHES_AT_ONCE,
+                rooms::search::SEARCHES_AT_ONCE_PER_USER,
+            ),
             unread_cache: notifications::UnreadCache::default(),
             appservices,
             uia: UiaSessions::default(),

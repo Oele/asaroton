@@ -12,14 +12,16 @@ use crate::{Error, Result};
 /// A user's own place is taken first and the common one last, so that somebody whose work is slow
 /// waits behind their own. The places are owned: work that goes on when the client hangs up takes
 /// them along, and gives them back when it is done.
-pub(crate) struct Places {
+#[derive(Debug)]
+pub struct Places {
     common: Arc<Semaphore>,
     of_user: dashmap::DashMap<OwnedUserId, Arc<Semaphore>>,
     for_one_user: usize,
 }
 
 impl Places {
-    pub(crate) fn new(in_all: usize, for_one_user: usize) -> Self {
+    #[must_use]
+    pub fn new(in_all: usize, for_one_user: usize) -> Self {
         Self {
             common: Arc::new(Semaphore::new(in_all)),
             of_user: dashmap::DashMap::new(),
@@ -27,7 +29,7 @@ impl Places {
         }
     }
 
-    pub(crate) async fn of_user(&self, user: &UserId) -> Result<OwnedSemaphorePermit> {
+    pub async fn of_user(&self, user: &UserId) -> Result<OwnedSemaphorePermit> {
         let places = Arc::clone(
             &*self
                 .of_user
@@ -37,13 +39,13 @@ impl Places {
         take(places).await
     }
 
-    pub(crate) async fn common(&self) -> Result<OwnedSemaphorePermit> {
+    pub async fn common(&self) -> Result<OwnedSemaphorePermit> {
         take(Arc::clone(&self.common)).await
     }
 }
 
 async fn take(places: Arc<Semaphore>) -> Result<OwnedSemaphorePermit> {
-    (places.acquire_owned().await).map_err(|e| Error::Protocol(e.to_string()))
+    (places.acquire_owned().await).map_err(|e| Error::internal(e.to_string()))
 }
 
 #[cfg(test)]

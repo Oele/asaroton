@@ -231,12 +231,7 @@ impl FederationHooks for Hooks {
         ts: u64,
         dir: asaroton_store::Direction,
     ) -> asaroton_service::Result<Option<(ruma::OwnedEventId, u64)>> {
-        let room = room_id.to_owned();
-        self.for_history(user, async move |federation| {
-            let _place = federation.history.places.common().await?;
-            (federation.event_near(&room, ts, dir).await).map_err(Into::into)
-        })
-        .await
+        (self.0.event_near(user, room_id, ts, dir).await).map_err(Into::into)
     }
 
     async fn remote_profile(&self, user_id: &UserId) -> asaroton_service::Result<Value> {
@@ -299,11 +294,7 @@ impl FederationHooks for Hooks {
         limit: usize,
         below: i64,
     ) -> asaroton_service::Result<usize> {
-        let room = room_id.to_owned();
-        self.for_history(user, async move |federation| {
-            (federation.backfill_room(&room, limit, below).await).map_err(Into::into)
-        })
-        .await
+        (self.0.backfill_room(user, room_id, limit, below).await).map_err(Into::into)
     }
 
     async fn appservice_query_user(
@@ -514,33 +505,6 @@ fn urlencoding_media(s: &str) -> String {
         }
     }
     out
-}
-
-impl Hooks {
-    /// Asks other servers for history on behalf of a user, once that user has a place for it.
-    ///
-    /// What they send is stored, event after event, each with the steps that follow it. The
-    /// request that wants it only reads and ends when its client hangs up, so this gets a task
-    /// of its own that is seen through. It takes the place along, and counts as a write: a
-    /// server that stops waits for it.
-    async fn for_history<T, F>(
-        &self,
-        user: &UserId,
-        work: impl FnOnce(Arc<Federation>) -> F,
-    ) -> asaroton_service::Result<T>
-    where
-        T: Send + 'static,
-        F: Future<Output = asaroton_service::Result<T>> + Send + 'static,
-    {
-        let place = self.0.history.places.of_user(user).await?;
-        let write = self.0.services.closing.write();
-        let work = work(Arc::clone(&self.0));
-        let done = tokio::spawn(async move {
-            let _held = (place, write);
-            work.await
-        });
-        (done.await).map_err(|e| asaroton_service::Error::internal(e.to_string()))?
-    }
 }
 
 #[cfg(test)]

@@ -1,22 +1,28 @@
 //! Outbound backfill: fetch older history from other servers when clients paginate past
 //! what we hold.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use asaroton_core::Pdu;
+use asaroton_service::places::Places;
 use asaroton_store::Direction;
 use ruma::{
-    OwnedEventId, OwnedRoomId, OwnedServerName, RoomId, UInt,
+    OwnedEventId, OwnedRoomId, OwnedServerName, RoomId, UInt, UserId,
     api::federation::backfill::get_backfill,
 };
 
-use crate::{Federation, Result, places::Places, receive::Arrival, sender::servers_except_self};
+use crate::{Federation, Result, receive::Arrival, sender::servers_except_self};
 
 /// Servers asked at most in one backfill.
 const MOST_SERVERS_ASKED: usize = 5;
 
 /// How long one server may take over its answer.
 const ANSWER_TIME: Duration = Duration::from_secs(60);
+/// How long all of it may take: the servers that are asked, and what their events build on.
+const ASK_TIME: Duration = Duration::from_mins(5);
 /// Requests to other servers for history at once: each answer may take 16 MiB.
 const ASKED_AT_ONCE: usize = 32;
 /// Of which for one user.
@@ -40,13 +46,20 @@ impl Default for History {
 
 impl Federation {
     /// Fetch up to `limit` older events for the room from any other server in it, store them
-    /// as backfilled history, and return how many new events were stored. Who asks has seen all
-    /// that is here from before the position `below`: nothing.
+    /// as backfilled history, and return how many new events were stored. The `user` who asks
+    /// has seen all that is here from before the position `below`: nothing.
     ///
-    /// One at a time in a room: whoever waited for another has their answer.
-    pub async fn backfill_room(&self, room_id: &RoomId, limit: usize, below: i64) -> Result<usize> {
+    /// One at a time in a room: whoever waited for another has their answer. Who waits holds up
+    /// nobody, and lets go of everything when they stop waiting.
+    pub async fn backfill_room(
+        self: &Arc<Self>,
+        user: &UserId,
+        room_id: &RoomId,
+        limit: usize,
+        below: i64,
+    ) -> Result<usize> {
         let asked = Instant::now();
-        let _turn = self.services.backfill_turn(room_id).await;
+        let turn = self.services.backfill_turn(room_id).await;
         let store = &self.services.store;
         let fetched = store
             .room_events_in_range(room_id, below, None, Direction::Backwards, 1)
@@ -58,20 +71,52 @@ impl Federation {
         if nothing_found.get(room_id).is_some_and(|at| *at > asked) {
             return Ok(0);
         }
-        let _place = self.history.places.common().await?;
-        let stored = self.ask_for_history(room_id, limit).await;
-        if matches!(stored, Ok(1..)) {
-            nothing_found.remove(room_id);
-        } else {
-            if nothing_found.len() >= 1_000 {
-                nothing_found.retain(|_, at| at.elapsed() < Duration::from_secs(3_600));
+        let room = room_id.to_owned();
+        self.see_through(user, async move |federation| {
+            let _turn = turn;
+            let stored = federation.ask_for_history(&room, limit).await;
+            let nothing_found = &federation.history.nothing_found;
+            if matches!(stored, Ok(1..)) {
+                nothing_found.remove(&room);
+            } else {
+                if nothing_found.len() >= 1_000 {
+                    nothing_found.retain(|_, at| at.elapsed() < Duration::from_secs(3_600));
+                }
+                nothing_found.insert(room, Instant::now());
             }
-            nothing_found.insert(room_id.to_owned(), Instant::now());
-        }
-        stored
+            stored
+        })
+        .await
+    }
+
+    /// Asks other servers for history on behalf of a user, once there is a place for it.
+    ///
+    /// What they send is stored, event after event, each with the steps that follow it. The
+    /// request that wants it only reads and ends when its client hangs up, so this gets a task
+    /// of its own that is seen through. It takes the places along, and counts as a write: a
+    /// server that stops waits for it.
+    async fn see_through<T, F>(
+        self: &Arc<Self>,
+        user: &UserId,
+        work: impl FnOnce(Arc<Self>) -> F,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T>> + Send + 'static,
+    {
+        let of_user = self.history.places.of_user(user).await?;
+        let common = self.history.places.common().await?;
+        let write = self.services.closing.write();
+        let work = work(Arc::clone(self));
+        let done = tokio::spawn(async move {
+            let _held = (of_user, common, write);
+            work.await
+        });
+        (done.await).map_err(|e| asaroton_service::Error::internal(e.to_string()))?
     }
 
     async fn ask_for_history(&self, room_id: &RoomId, limit: usize) -> Result<usize> {
+        let until = Instant::now() + ASK_TIME;
         let services = &self.services;
         // Continue from the gaps in the timeline itself; the prev events of outlier state
         // events (a join's auth chain reaches back to the room's creation) are not history.
@@ -111,6 +156,10 @@ impl Federation {
         let rules = asaroton_core::room_version::rules(&room.room_version)?;
         let limit = limit.clamp(1, 100);
         for server in servers {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
             let req = get_backfill::v1::Request::new(
                 room_id.to_owned(),
                 from.clone(),
@@ -122,7 +171,7 @@ impl Federation {
                 .send_with_timeout(
                     &server,
                     req,
-                    ANSWER_TIME,
+                    left.min(ANSWER_TIME),
                     Some(crate::client::MAX_SMALL_LONG_RESPONSE_BYTES),
                 )
                 .await
@@ -179,10 +228,23 @@ impl Federation {
             new.sort_by_key(|p| u64::from(p.depth()));
             let mut orderings = services.store.reserve_backfill_orderings(new.len()).await?;
             orderings.reverse();
+            let newest = orderings.iter().copied().max().unwrap_or(i64::MIN);
+            let _arriving = services.arriving_history.begin(room_id, newest);
             let mut stored = 0usize;
             for (p, so) in new.into_iter().zip(orderings) {
+                if Instant::now() >= until {
+                    tracing::debug!(%server, %room_id, "storing the history takes too long: the rest is left");
+                    break;
+                }
                 match self
-                    .process_pdu_inner(&server, p.clone(), &rules, true, Arrival::Alone, Some(so))
+                    .process_pdu_inner(
+                        &server,
+                        p.clone(),
+                        &rules,
+                        true,
+                        Arrival::Alone { until },
+                        Some(so),
+                    )
                     .await
                 {
                     Ok(crate::receive::Outcome::Rejected(reason)) => {
@@ -204,12 +266,27 @@ impl Federation {
     }
     /// The event nearest to a moment that other servers in the room know of, stored as history.
     pub(crate) async fn event_near(
+        self: &Arc<Self>,
+        user: &UserId,
+        room_id: &RoomId,
+        ts: u64,
+        dir: Direction,
+    ) -> Result<Option<(OwnedEventId, u64)>> {
+        let room = room_id.to_owned();
+        self.see_through(user, async move |federation| {
+            federation.ask_for_event_near(&room, ts, dir).await
+        })
+        .await
+    }
+
+    async fn ask_for_event_near(
         &self,
-        room_id: &ruma::RoomId,
+        room_id: &RoomId,
         ts: u64,
         dir: Direction,
     ) -> Result<Option<(OwnedEventId, u64)>> {
         use ruma::api::federation::event::get_event_by_timestamp;
+        let until = Instant::now() + ASK_TIME;
         let services = &self.services;
         let servers = servers_except_self(
             services.store.servers_in_room(room_id).await?,
@@ -263,7 +340,14 @@ impl Federation {
             .map_err(asaroton_service::Error::from)?;
         let ordering = services.store.reserve_backfill_orderings(1).await?.pop();
         match self
-            .process_pdu_inner(&server, pdu, &rules, true, Arrival::Alone, ordering)
+            .process_pdu_inner(
+                &server,
+                pdu,
+                &rules,
+                true,
+                Arrival::Alone { until },
+                ordering,
+            )
             .await
         {
             Ok(_) => Ok(Some((event_id, t))),

@@ -479,8 +479,7 @@ impl Services {
         let mut backfills = 0;
         for _ in 0..20 {
             let batch = self
-                .store
-                .room_events_in_range(room_id, cursor.0, to, direction, limit)
+                .page_without_holes(room_id, cursor.0, to, direction, limit)
                 .await?;
             let batch_len = batch.len();
             if let Some(last) = batch.last() {
@@ -557,7 +556,7 @@ impl Services {
             .await?
             .filter(|e| e.pdu.room_id() == room_id && !e.outlier && !e.soft_failed)
             .ok_or_else(|| Error::not_found("This event is unavailable."))?;
-        let half = limit.max(1).div_ceil(2);
+        let half = limit.clamp(1, 1000).div_ceil(2);
         let before = self
             .store
             .room_events_in_range(

@@ -7,7 +7,9 @@ use ruma::UserId;
 use serde_json::{Map, Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 
-use crate::{Error, Federation, Result, places::Places};
+use asaroton_service::places::Places;
+
+use crate::{Error, Federation, Result};
 
 /// Bytes of HTML we are willing to read.
 const MAX_HTML_BYTES: usize = 1024 * 1024;

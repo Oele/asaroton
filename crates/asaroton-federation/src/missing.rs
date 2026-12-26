@@ -130,13 +130,13 @@ impl Allowance {
 
 /// What was done for a pushed event before the room is locked for it.
 #[derive(Default)]
-pub(crate) struct Prepared<'a> {
+pub(crate) struct Prepared {
     /// The state at those of its prev events that are here without.
     pub(crate) states: StatesAt,
     /// Whether anything was asked for, which takes time: the event itself may be here by now.
     pub(crate) asked: bool,
     /// Held until the event is stored, so that the next to miss it finds it here.
-    _turn: Option<TxnTurn<'a>>,
+    _turn: Option<TxnTurn>,
 }
 
 impl Federation {
@@ -153,7 +153,7 @@ impl Federation {
         pdu: &Pdu,
         rules: &RoomVersionRules,
         allowance: &mut Allowance,
-    ) -> Result<Prepared<'_>> {
+    ) -> Result<Prepared> {
         let room_id = pdu.room_id();
         if self.prevs_without_state(pdu).await?.is_empty()
             && !self.lacks_auth_events(pdu, rules).await?

@@ -40,7 +40,7 @@ use serde_json::Value;
 use crate::{
     Error, Federation, Result, failed_txns,
     keys::{KeySource, named_keys, signed_at},
-    missing::{Allowance, MAX_STATE_TIME, StatesAt},
+    missing::{Allowance, StatesAt},
 };
 
 /// Bound on recursive auth-event fetching.
@@ -104,8 +104,8 @@ pub(crate) enum Arrival<'a> {
     /// notified of it.
     Fetched { states: &'a StatesAt, quiet: bool },
     /// It comes by itself: history for a client. What it lacks is asked for as it is processed,
-    /// so the room must not be locked.
-    Alone,
+    /// `until` the time for that is over, so the room must not be locked.
+    Alone { until: std::time::Instant },
 }
 
 /// The events an event has to be checked against: the auth events it names, and in room
@@ -944,12 +944,13 @@ impl Federation {
                 }
             }
             Arrival::Fetched { .. } => {}
-            Arrival::Alone if pdu.is_create() => {}
+            Arrival::Alone { .. } if pdu.is_create() => {}
             // An event whose prev events we do not have sits at a gap: the state there, with
             // its auth chain, comes from the origin.
-            Arrival::Alone => {
+            Arrival::Alone { until } => {
                 for prev in self.not_stored(pdu.prev_events()).await? {
-                    let state = self.fetch_state_at(origin, &room_id, &prev, rules, MAX_STATE_TIME);
+                    let left = until.saturating_duration_since(std::time::Instant::now());
+                    let state = self.fetch_state_at(origin, &room_id, &prev, rules, left);
                     match state.await {
                         Ok(_) => {}
                         Err(e) if e.is_local() => return Err(e),
@@ -965,11 +966,14 @@ impl Federation {
         // is kept, as rejected, so that later events referring to it can still be processed,
         // and set aside to be looked at again.
         let unobtainable = match arrival {
-            Arrival::Alone => self
-                .ensure_auth_events(origin, &room_id, &pdu, rules, 0, AUTH_MISS_TTL)
-                .await
-                .err()
-                .map(|e| e.to_string()),
+            Arrival::Alone { until } => {
+                let ensured =
+                    self.ensure_auth_events(origin, &room_id, &pdu, rules, 0, AUTH_MISS_TTL);
+                match tokio::time::timeout_at(until.into(), ensured).await {
+                    Ok(ensured) => ensured.err().map(|e| e.to_string()),
+                    Err(_) => Some(format!("{origin} takes too long to give its auth events")),
+                }
+            }
             Arrival::Pushed(_) | Arrival::Fetched { .. } => self
                 .not_stored(&auth_event_ids(&pdu, &room_id, rules))
                 .await?
@@ -1873,8 +1877,9 @@ impl Federation {
                     Error::Rejected(format!("the state at {event_id} is not available"))
                 })
             }
-            Arrival::Alone => {
-                self.fetch_state_at(origin, room_id, event_id, rules, MAX_STATE_TIME)
+            Arrival::Alone { until } => {
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                self.fetch_state_at(origin, room_id, event_id, rules, left)
                     .await
             }
         }
@@ -1899,7 +1904,12 @@ impl Federation {
         // Event IDs only: 64 MiB holds a million of them (#156).
         let resp = self
             .client
-            .send_bounded(origin, req, crate::client::MAX_RESPONSE_BYTES)
+            .send_with_timeout(
+                origin,
+                req,
+                time.min(crate::client::LONG_TIMEOUT),
+                Some(crate::client::MAX_RESPONSE_BYTES),
+            )
             .await?;
         let mut all: Vec<OwnedEventId> = resp.auth_chain_ids;
         all.extend(resp.pdu_ids.iter().cloned());
