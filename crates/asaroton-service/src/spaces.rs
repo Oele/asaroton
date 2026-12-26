@@ -1,19 +1,25 @@
 //! Spaces: room summaries and the `/hierarchy` walk, locally and over federation.
 
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeSet, HashMap},
     time::Duration,
 };
 
+use futures::{StreamExt as _, stream::FuturesUnordered};
 use ruma::{
     OwnedRoomId, OwnedServerName, RoomId, RoomVersionId, ServerName, UserId,
     events::{StateEventType, room::member::MembershipState},
     room::{JoinRuleSummary, RoomSummary},
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
+use tokio::time::Instant;
 
-use crate::{Error, Result, Services, rooms::pipeline::RoomContext};
+use crate::{
+    Error, Result, Services,
+    rooms::pipeline::RoomContext,
+    space_walks::{Pending, Walk},
+};
 
 /// Default and maximum page size for `/hierarchy`.
 const DEFAULT_LIMIT: usize = 100;
@@ -21,22 +27,12 @@ const MAX_LIMIT: usize = 1000;
 /// How long other servers may take together to say something of one room.
 const ROOM_TIME: Duration = Duration::from_secs(10);
 
-/// A pending room in the hierarchy walk.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct Pending {
-    room: OwnedRoomId,
-    depth: usize,
-    via: Vec<OwnedServerName>,
-}
-
-/// Pagination state, carried in the `next_batch` token.
-#[derive(Debug, Serialize, Deserialize)]
-struct Cursor {
-    queue: Vec<Pending>,
-    seen: Vec<OwnedRoomId>,
-    suggested_only: bool,
-    max_depth: Option<usize>,
-}
+/// How long a page of `/hierarchy` may take before it is given as far as it is. At least one more
+/// room is known by then.
+const PAGE_TIME: Duration = Duration::from_secs(15);
+/// How many rooms other servers are asked for at the same time for one page, and how far ahead.
+const ASK_AT_ONCE: usize = 8;
+const LOOK_AHEAD: usize = 32;
 
 /// What another server says of a room and the rooms in it.
 #[derive(Debug)]
@@ -47,6 +43,15 @@ pub struct RemoteHierarchy {
     pub children_state: Vec<Value>,
     /// The summaries of those of its children that the server knows, by their IDs.
     pub children: Vec<(OwnedRoomId, Value)>,
+}
+
+/// What came of a question for a room.
+#[derive(Debug, Default)]
+pub struct RemoteAnswer {
+    /// `None`: nobody had something to say.
+    pub told: Option<RemoteHierarchy>,
+    /// Servers that have not answered while time went by.
+    pub silent: Vec<OwnedServerName>,
 }
 
 impl RemoteHierarchy {
@@ -273,29 +278,6 @@ impl Services {
         Ok(servers)
     }
 
-    /// Asks other servers about a room that this server is not in. `None` when none of them
-    /// has something to say.
-    async fn ask_about_room(
-        &self,
-        user: Option<&UserId>,
-        room_id: &RoomId,
-        via: &[OwnedServerName],
-        suggested_only: bool,
-    ) -> Result<Option<RemoteHierarchy>> {
-        let servers = self.servers_to_ask(user, room_id, via).await?;
-        if servers.is_empty() {
-            return Ok(None);
-        }
-        let hooks = self.federation();
-        let asked = hooks.remote_hierarchy(&servers, room_id, suggested_only);
-        Ok(match tokio::time::timeout(ROOM_TIME, asked).await {
-            Ok(answer) => answer
-                .inspect_err(|error| tracing::debug!(%room_id, %error, "nobody tells about a room"))
-                .ok(),
-            Err(_) => None,
-        })
-    }
-
     /// What `user` may see of a room that this server is not in, and its children: what other
     /// servers say, or else what came with the user's invitation or knock, or else what is here
     /// from when one of our users was in it.
@@ -303,13 +285,13 @@ impl Services {
         &self,
         user: Option<&UserId>,
         room_id: &RoomId,
-        told: Option<RemoteHierarchy>,
+        told: Option<(Value, Vec<Value>)>,
     ) -> Result<Option<(Value, Vec<Value>)>> {
         let answered = told.is_some();
         if let Some(told) = told
-            && self.summary_accessible_to(user, &told.room).await?
+            && self.summary_accessible_to(user, &told.0).await?
         {
-            return Ok(Some((told.room, told.children_state)));
+            return Ok(Some(told));
         }
         if let Some(user) = user
             && let Some(membership) = self.store.get_membership(room_id, user).await?
@@ -366,7 +348,13 @@ impl Services {
         let found = if self.we_are_in(room_id).await? {
             self.room_here(user, room_id).await?
         } else {
-            let told = self.ask_about_room(user, room_id, via, false).await?;
+            let servers = self.servers_to_ask(user, room_id, via).await?;
+            let answer = self
+                .federation()
+                .remote_hierarchy(&servers, room_id, false, ROOM_TIME)
+                .await;
+            let told = answer.told;
+            let told = told.map(|told| (told.room, told.children_state));
             self.room_elsewhere(user, room_id, told).await?
         };
         Ok(found.map(|(summary, _)| summary))
@@ -518,7 +506,9 @@ impl Services {
         }))
     }
 
-    /// `GET /rooms/{roomId}/hierarchy`: a breadth-first page of the space tree.
+    /// `GET /rooms/{roomId}/hierarchy`: a page of the space tree, depth first. Other servers are
+    /// asked for the rooms that this server is not in, for several at once; the page ends early
+    /// when they take too long. The second part of the answer is the token for the next page.
     pub async fn hierarchy(
         &self,
         user: &UserId,
@@ -528,134 +518,114 @@ impl Services {
         limit: Option<usize>,
         from: Option<&str>,
     ) -> Result<(Vec<Value>, Option<String>)> {
+        let until = Instant::now() + PAGE_TIME;
         let limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-        let (mut queue, mut seen, suggested_only, max_depth) = match from {
-            Some(token) => {
-                let bytes = hex::decode(token)
-                    .map_err(|_| Error::invalid_param("Invalid pagination token."))?;
-                let c: Cursor = serde_json::from_slice(&bytes)
-                    .map_err(|_| Error::invalid_param("Invalid pagination token."))?;
-                (
-                    VecDeque::from(c.queue),
-                    c.seen.into_iter().collect::<BTreeSet<_>>(),
-                    c.suggested_only,
-                    c.max_depth,
-                )
-            }
-            None => {
-                let mut q = VecDeque::new();
-                q.push_back(Pending {
-                    room: root.clone(),
-                    depth: 0,
-                    via: Vec::new(),
-                });
-                (q, BTreeSet::new(), suggested_only, max_depth)
-            }
+        let mut walk = match from {
+            Some(token) => (self.space_walks.at(user, root, token))
+                .ok_or_else(|| Error::invalid_param("Invalid pagination token."))?,
+            None => Walk::new(root.clone(), suggested_only, max_depth),
         };
         let mut rooms: Vec<Value> = Vec::new();
-        // Summaries of remote rooms learned from a parent's federation response.
-        let mut remote_cache: std::collections::HashMap<OwnedRoomId, Value> =
-            std::collections::HashMap::new();
-        while let Some(item) = queue.pop_front() {
+        let mut ours: HashMap<OwnedRoomId, bool> = HashMap::new();
+        let mut asked: BTreeSet<OwnedRoomId> = BTreeSet::new();
+        let mut asking = FuturesUnordered::new();
+        while let Some(item) = walk.next_room() {
             if rooms.len() >= limit {
-                queue.push_front(item);
                 break;
             }
-            if !seen.insert(item.room.clone()) {
-                continue;
-            }
-            let found = if self.we_are_in(&item.room).await? {
+            let found = if self.is_ours(&mut ours, &item.room).await? {
                 self.room_here(Some(user), &item.room).await?
-            } else {
-                // What its parent's server said of a room is all there is to know, unless it is
-                // a space: its children are asked for.
-                let known = remote_cache.remove(&item.room);
-                let is_space = |s: &Value| s["room_type"].as_str() == Some("m.space");
-                let mut told = if known.as_ref().is_none_or(is_space) {
-                    self.ask_about_room(Some(user), &item.room, &item.via, suggested_only)
-                        .await?
-                } else {
-                    None
-                };
-                if let Some(told) = &mut told {
-                    remote_cache.extend(std::mem::take(&mut told.children));
+            } else if walk.has_to_ask(&item.room) {
+                let ahead = LOOK_AHEAD.min(limit - rooms.len());
+                let mut questions = Vec::new();
+                for next in walk.upcoming().take(ahead) {
+                    if asking.len() + questions.len() >= ASK_AT_ONCE {
+                        break;
+                    }
+                    if walk.has_to_ask(&next.room)
+                        && !asked.contains(&next.room)
+                        && !self.is_ours(&mut ours, &next.room).await?
+                    {
+                        asked.insert(next.room.clone());
+                        questions.push(next.clone());
+                    }
                 }
-                let told = told.or(known.map(|room| RemoteHierarchy {
-                    room,
-                    children_state: Vec::new(),
-                    children: Vec::new(),
-                }));
+                for Pending { room, via, .. } in questions {
+                    let mut servers = self.servers_to_ask(Some(user), &room, &via).await?;
+                    servers.retain(|server| !walk.silent.contains(server));
+                    if servers.is_empty() {
+                        walk.hear(room, None);
+                        continue;
+                    }
+                    let (hooks, suggested_only) = (self.federation(), walk.suggested_only);
+                    asking.push(async move {
+                        let answer = hooks
+                            .remote_hierarchy(&servers, &room, suggested_only, ROOM_TIME)
+                            .await;
+                        (room, answer)
+                    });
+                }
+                if !walk.has_to_ask(&item.room) {
+                    continue;
+                }
+                match tokio::time::timeout_at(until, asking.next()).await {
+                    Ok(Some((room, answer))) => {
+                        walk.silent.extend(answer.silent);
+                        walk.hear(room, answer.told);
+                    }
+                    Ok(None) => walk.hear(item.room, None),
+                    Err(_) => break,
+                }
+                continue;
+            } else {
+                let told = walk.take_heard(&item.room);
                 self.room_elsewhere(Some(user), &item.room, told).await?
             };
-            let Some((summary, children)) = found else {
-                if from.is_none() && item.depth == 0 {
+            walk.passed();
+            let Some((mut entry, mut children)) = found else {
+                if item.depth == 0 {
                     return Err(Error::forbidden("You are not allowed to view this room."));
                 }
                 continue;
             };
             // With `suggested_only`, only suggested links are reported and followed.
-            let children: Vec<Value> = if suggested_only {
-                children
-                    .into_iter()
-                    .filter(|c| {
-                        c.get("content")
-                            .and_then(|c| c.get("suggested"))
-                            .and_then(Value::as_bool)
-                            == Some(true)
-                    })
-                    .collect()
-            } else {
-                children
-            };
-            let descend = max_depth.is_none_or(|d| item.depth < d);
-            if descend {
-                // Depth first: the children go to the front of the queue, in order.
-                let mut pending = Vec::new();
-                for child in &children {
-                    let content = child.get("content").cloned().unwrap_or_default();
-                    let Some(child_id) = child
-                        .get("state_key")
-                        .and_then(Value::as_str)
-                        .and_then(|k| OwnedRoomId::try_from(k).ok())
-                    else {
-                        continue;
-                    };
-                    let via: Vec<OwnedServerName> = content
-                        .get("via")
-                        .and_then(Value::as_array)
-                        .map(|v| {
-                            v.iter()
-                                .filter_map(Value::as_str)
-                                .filter_map(|s| OwnedServerName::try_from(s).ok())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    pending.push(Pending {
-                        room: child_id,
-                        depth: item.depth + 1,
-                        via,
-                    });
-                }
-                for p in pending.into_iter().rev() {
-                    queue.push_front(p);
-                }
+            if walk.suggested_only {
+                children.retain(|c| c["content"]["suggested"].as_bool() == Some(true));
             }
-            let mut entry = summary;
+            if walk.max_depth.is_none_or(|d| item.depth < d) {
+                let pending = children.iter().filter_map(|child| {
+                    let via = child["content"]["via"].as_array().into_iter().flatten();
+                    let via = via.filter_map(Value::as_str);
+                    Some(Pending {
+                        room: OwnedRoomId::try_from(child["state_key"].as_str()?).ok()?,
+                        depth: item.depth + 1,
+                        via: via
+                            .filter_map(|s| OwnedServerName::try_from(s).ok())
+                            .collect(),
+                    })
+                });
+                walk.visit_first(pending.collect());
+            }
             entry["children_state"] = Value::Array(children);
             rooms.push(entry);
         }
-        let next = if queue.is_empty() {
-            None
-        } else {
-            let cursor = Cursor {
-                queue: queue.into_iter().collect(),
-                seen: seen.into_iter().collect(),
-                suggested_only,
-                max_depth,
-            };
-            Some(hex::encode(serde_json::to_vec(&cursor)?))
-        };
+        let more = walk.next_room().is_some();
+        let next = more.then(|| self.space_walks.keep(user, walk, from));
         Ok((rooms, next))
+    }
+
+    /// [`Self::we_are_in`], remembered for the length of a request.
+    async fn is_ours(
+        &self,
+        known: &mut HashMap<OwnedRoomId, bool>,
+        room_id: &OwnedRoomId,
+    ) -> Result<bool> {
+        if let Some(ours) = known.get(room_id) {
+            return Ok(*ours);
+        }
+        let ours = self.we_are_in(room_id).await?;
+        known.insert(room_id.clone(), ours);
+        Ok(ours)
     }
 
     /// The federation `/hierarchy/{roomId}` response: this room, the local children the

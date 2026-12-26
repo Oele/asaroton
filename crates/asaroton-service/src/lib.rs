@@ -47,6 +47,7 @@ pub mod signing;
 pub mod sliding_sync;
 #[cfg(test)]
 mod snapshot_fingerprint;
+mod space_walks;
 pub mod spaces;
 pub mod sync;
 pub mod thirdparty;
@@ -162,6 +163,8 @@ pub struct Services {
     pub pushers_generation: std::sync::atomic::AtomicU64,
     /// Nonces for the shared-secret registration endpoint.
     admin_nonces: nonces::Nonces,
+    /// Where clients are in the spaces that they page through.
+    space_walks: space_walks::Walks,
     federation_hooks: federation_hooks::HooksSlot,
     /// Process start, for uptime and `age` calculations.
     pub started_at: std::time::Instant,
@@ -269,6 +272,7 @@ impl Services {
                 std::num::NonZeroUsize::new(256).unwrap_or(std::num::NonZeroUsize::MIN),
             )),
             admin_nonces: nonces::Nonces::default(),
+            space_walks: space_walks::Walks::default(),
             federation_hooks: federation_hooks::HooksSlot::default(),
             signing_key: Arc::new(signing_key),
             config,

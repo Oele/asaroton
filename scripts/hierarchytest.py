@@ -18,7 +18,16 @@ A room that this server is not in is not told about as if it were:
     left of it here is shown to those who may see it;
   * other servers are not told about either.
 
-Needs what scripts/fedlab.py needs. Takes about ten seconds.
+A large space comes in pages:
+
+  * the token for the next page is short enough for the address of a request, is for the user who
+    got it alone, and can be used again;
+  * every room is on one page, in the order of the space;
+  * other servers are asked for several rooms at once. One that is silent holds a page up for ten
+    seconds and is not asked again for the other rooms that it would know; the rooms of other
+    servers are there.
+
+Needs what scripts/fedlab.py needs. Takes about a minute.
 
 Usage: scripts/hierarchytest.py [--keep]     (--keep leaves the work directory and database)
 """
@@ -41,13 +50,14 @@ class Far:
         self.rooms = {}
         self.children = {}
         self.asked = []
+        self.delay = 0
         self.host = f"@host:{peer.name}"
         peer.routes.append((re.compile(r"/_matrix/federation/v1/hierarchy/([^/?]+)"), self.answer))
 
-    def room(self, name, children=(), **extra):
+    def room(self, local, children=(), **extra):
         """A room of this server; `extra` goes into its summary, `None` leaves a field out."""
-        room_id = f"!{name}:{self.peer.name}"
-        summary = {"room_id": room_id, "name": name, "num_joined_members": 3, "world_readable": False,
+        room_id = f"!{local}:{self.peer.name}"
+        summary = {"room_id": room_id, "name": local, "num_joined_members": 3, "world_readable": False,
                    "guest_can_join": False, "join_rule": "public", **extra}
         self.rooms[room_id] = {k: v for k, v in summary.items() if v is not None}
         self.children[room_id] = list(children)
@@ -90,6 +100,7 @@ class Far:
     def answer(self, handler, m):
         room_id = urllib.parse.unquote(m.group(1))
         self.asked.append(room_id)
+        time.sleep(self.delay)
         if room_id not in self.rooms:
             return handler.answer(404, {"errcode": "M_NOT_FOUND", "error": "mock: no such room"})
         handler.answer(200, {"room": {**self.rooms[room_id], "children_state": self.links(room_id)},
@@ -113,12 +124,12 @@ def scenario(hs, peers):
         st, r = answer
         return [room.get("name") for room in r["rooms"]] if st == 200 else (st, r)
 
-    def space(name, children):
-        """A space of alice's, with these rooms of the mock server."""
+    def space(name, children, via=None):
+        """A space of alice's, with these rooms of a mock server (`via`: another one)."""
         st, r = hs.req("POST", "/_matrix/client/v3/createRoom", {"preset": "private_chat", "name": name, "creation_content": {"type": "m.space"}}, alice)
         assert st == 200, r
         for n, child in enumerate(children):
-            st, e = hs.req("PUT", f"/_matrix/client/v3/rooms/{q(r['room_id'])}/state/m.space.child/{q(child)}", {"via": [far.peer.name], "order": f"{n:04}"}, alice)
+            st, e = hs.req("PUT", f"/_matrix/client/v3/rooms/{q(r['room_id'])}/state/m.space.child/{q(child)}", {"via": [(via or {}).get(child, far.peer.name)], "order": f"{n:04}"}, alice)
             assert st == 200, e
         return r["room_id"]
 
@@ -215,6 +226,64 @@ def scenario(hs, peers):
     for name, room_id in (("a room that alice is invited to", party), ("one that we have left", was_open)):
         st, r = other.fed(hs.fed, "GET", f"/_matrix/federation/v1/hierarchy/{q(room_id)}")
         check(st == 404, f"nothing of {name} ({st}, {r.get('room', {}).get('name')})")
+
+    print("-- a large space")
+    names_of = [f"room {n}" for n in range(60)]
+    large = space("Large", [far.room(f"r{n}", name=name) for n, name in enumerate(names_of)])
+
+    def walk(room, **query):
+        """All pages: the names on each, and the tokens between them."""
+        pages, tokens = [], []
+        while len(pages) < 40:
+            st, r = hierarchy(room, **query)
+            if st != 200:
+                return pages + [(st, r)], tokens
+            pages.append([e.get("name") for e in r["rooms"]])
+            if "next_batch" not in r:
+                break
+            tokens.append(r["next_batch"])
+            query["from"] = r["next_batch"]
+        return pages, tokens
+
+    pages, tokens = walk(large, limit=7)
+    check([n for page in pages for n in page] == ["Large"] + names_of, f"every room is on one page, in order ({[len(p) for p in pages]})")
+    check(len(pages) == 9 and max(map(len, tokens), default=0) < 100, f"and the tokens are short ({max(map(len, tokens), default=0)})")
+    st, first = hierarchy(large, limit=7)
+    token = {"limit": 7, "from": first.get("next_batch")}
+    again = [names(hierarchy(large, **token)) for _ in range(2)]
+    check(again == [names_of[6:13]] * 2, f"a token can be used again ({again})")
+    # The other user may see the space as well, so that only the token differs.
+    st, r = hs.req("POST", f"/_matrix/client/v3/rooms/{q(large)}/invite", {"user_id": f"@bob:{SERVER_NAME}"}, alice)
+    assert st == 200, r
+    got = hierarchy(large, bob, **token)
+    check(hierarchy(large, bob, limit=7)[0] == 200 and got[0] == 400 and got[1].get("errcode") == "M_INVALID_PARAM", f"but not by another user ({got[0]}, {got[1].get('errcode')})")
+    check(hierarchy(ours["room_id"], **token)[0] == 400, "nor for another room")
+    check(hierarchy(large, limit=7, **{"from": "7b7d"})[0] == 400, "and one that was not given is refused")
+
+    print("-- other servers that take their time")
+    far.delay = 1
+    started = time.time()
+    got = hierarchy(large, limit=17)
+    took = time.time() - started
+    check(names(got) == ["Large"] + names_of[:16] and took < 10, f"16 rooms, a second each, are asked for together ({took:.1f} s)")
+    far.delay = 0
+
+    silent = Far(other)
+    silent.delay = 60
+    children, via = [], {}
+    for n in range(24):
+        # Two in three are on the silent server.
+        server = far if n % 3 == 2 else silent
+        children.append(server.room(f"mixed{n}"))
+        via[children[-1]] = server.peer.name
+    mixed = space("Mixed", children, via)
+    started = time.time()
+    pages, tokens = walk(mixed)
+    took = time.time() - started
+    found = [n for page in pages for n in page]
+    check(found == ["Mixed"] + [f"mixed{n}" for n in range(24) if n % 3 == 2] and took < 25,
+          f"a silent server hides its own rooms only, and is not waited for every time ({found}, {len(pages)} pages, {took:.1f} s)")
+    check(len(silent.asked) <= 8, f"having been silent, it is not asked for the rest ({len(silent.asked)} of 16)")
 
 
 if __name__ == "__main__":

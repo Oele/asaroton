@@ -1,11 +1,15 @@
 //! Implementation of the service layer's [`FederationHooks`].
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use asaroton_core::Pdu;
 use asaroton_service::{
     federation_hooks::{FederationHooks, RemoteJoin, RemotePublicRooms},
-    spaces::RemoteHierarchy,
+    spaces::{RemoteAnswer, RemoteHierarchy},
 };
 use asaroton_store::OpenIdOwner;
 use async_trait::async_trait;
@@ -168,24 +172,46 @@ impl FederationHooks for Hooks {
         servers: &[OwnedServerName],
         room_id: &ruma::RoomId,
         suggested_only: bool,
-    ) -> asaroton_service::Result<RemoteHierarchy> {
+        within: Duration,
+    ) -> RemoteAnswer {
         use ruma::api::federation::space::get_hierarchy;
-        let mut servers: Vec<_> = servers.iter().map(AsRef::as_ref).collect();
-        let ask = async |server| {
+        /// Who has not failed after this long is taken for silent when there is no answer.
+        const SILENT_AFTER: Duration = Duration::from_secs(3);
+        // Since when the servers have been asked that have not said anything.
+        let waiting = parking_lot::Mutex::new(HashMap::new());
+        let ask = async |server: &ruma::ServerName| {
+            waiting.lock().insert(server.to_owned(), Instant::now());
             let mut req = get_hierarchy::v1::Request::new(room_id.to_owned());
             req.suggested_only = suggested_only;
             let answer = (self.0.client)
-                .send_for_body(server, req, REQUEST_TIMEOUT, MAX_LISTING_BYTES)
-                .await?;
-            RemoteHierarchy::read(&answer, room_id)
+                .send_for_body(server, req, within, MAX_LISTING_BYTES)
+                .await;
+            // A server that cannot be reached can take long to turn out to be so.
+            if !matches!(answer, Err(Error::Transport(..) | Error::Discovery(..))) {
+                waiting.lock().remove(server);
+            }
+            RemoteHierarchy::read(&answer?, room_id)
                 .map_err(|e| Error::Protocol(format!("{server}: bad response: {e}")))
         };
-        match first_answer(&mut servers, NEXT_SERVER_AFTER, ask).await {
-            Ok((_, answer)) => Ok(answer),
-            Err(Some(e)) => Err(e.into()),
-            Err(None) => Err(asaroton_service::Error::not_found(
-                "No server could provide the room.",
-            )),
+        let mut servers: Vec<_> = servers.iter().map(AsRef::as_ref).collect();
+        let answer = first_answer(&mut servers, NEXT_SERVER_AFTER, ask);
+        let told = match tokio::time::timeout(within, answer).await {
+            Ok(Ok((_, told))) => Some(told),
+            Ok(Err(error)) => {
+                let error = error.map(tracing::field::display);
+                tracing::debug!(%room_id, error, "nobody tells about a room");
+                None
+            }
+            Err(_) => {
+                tracing::debug!(%room_id, "nobody tells about a room in time");
+                None
+            }
+        };
+        let mut waiting = waiting.into_inner();
+        waiting.retain(|_, since| since.elapsed() >= SILENT_AFTER);
+        RemoteAnswer {
+            told,
+            silent: waiting.into_keys().collect(),
         }
     }
 
