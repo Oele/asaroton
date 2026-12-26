@@ -10,7 +10,10 @@ use asaroton_core::{
 };
 use asaroton_service::{
     federation_hooks::RemoteJoin,
-    rooms::guests::{guests_may_join, guests_not_allowed},
+    rooms::{
+        guests::{guests_may_join, guests_not_allowed},
+        pipeline::MAX_CONTENT_BYTES,
+    },
 };
 use asaroton_store::{CurrentStateDelta, EventState, PersistEvent, RoomInfo, now_ts};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
@@ -148,6 +151,7 @@ impl Federation {
         room_id: &RoomId,
         via: &[OwnedServerName],
         reason: Option<&str>,
+        extra: Option<&serde_json::Map<String, Value>>,
     ) -> Result<RemoteJoin> {
         let Some(_joining) = self.joins_in_progress.begin(room_id) else {
             tracing::debug!(%room_id, "waiting for another join to this room");
@@ -170,6 +174,12 @@ impl Federation {
             return Err(Error::Rejected("no servers to join through".into()));
         }
 
+        let content = services.join_content(user_id, reason, extra, false).await?;
+        // Nobody is asked for a join that the room will not take.
+        let content = asaroton_core::canonical::from_json_value(content)?;
+        if asaroton_core::canonical::to_string(&content).len() > MAX_CONTENT_BYTES {
+            return Err(asaroton_service::Error::event_too_large().into());
+        }
         let started = Instant::now();
         let mut failed = None;
         candidates.retain(|server| {
@@ -206,7 +216,7 @@ impl Federation {
                     template,
                     user_id,
                     room_id,
-                    reason,
+                    &content,
                     started,
                     via_attempts,
                 )
@@ -229,7 +239,7 @@ impl Federation {
         mj_resp: prepare_join_event::v1::Response,
         user_id: &UserId,
         room_id: &RoomId,
-        reason: Option<&str>,
+        content: &CanonicalJsonObject,
         started: Instant,
         via_attempts: usize,
     ) -> Result<JoinAttempt> {
@@ -249,11 +259,11 @@ impl Federation {
         }
 
         // Build our join event from the template, with our profile and timestamp, signed by us.
-        let mut content = services.member_content_for(user_id, "join", reason).await?;
-        if let Some(c) = template.get("content").and_then(|c| c.as_object())
-            && let Some(v) = c.get("join_authorised_via_users_server")
-        {
-            content["join_authorised_via_users_server"] = v.clone();
+        let mut content = content.clone();
+        if let Some(v) = template["content"].get("join_authorised_via_users_server") {
+            let v = CanonicalJsonValue::try_from(v.clone())
+                .map_err(|e| Error::Protocol(format!("{server}: bad join template: {e}")))?;
+            content.insert("join_authorised_via_users_server".into(), v);
         }
         let depth = template
             .get("depth")
@@ -262,7 +272,7 @@ impl Federation {
         let mut builder = PduBuilder::new(user_id.to_owned(), TimelineEventType::RoomMember)
             .room_id(room_id.to_owned())
             .state_key(user_id.as_str())
-            .content(&content)?
+            .content_object(content)
             .depth(UInt::try_from(depth).unwrap_or(UInt::MAX))
             .prev_events(EventRef::from_template(template.get("prev_events")))
             .auth_events(EventRef::from_template(template.get("auth_events")));

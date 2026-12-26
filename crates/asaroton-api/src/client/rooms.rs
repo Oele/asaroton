@@ -232,10 +232,29 @@ async fn try_to_join(
     {
         via.push(server.to_owned());
     }
+    if !local {
+        add_former_servers(services, room_id, &mut via).await?;
+    }
     Ok(services
         .federation()
-        .remote_join(&sender.user_id, room_id, &via, reason)
+        .remote_join(&sender.user_id, room_id, &via, reason, extra)
         .await?)
+}
+
+/// Adds servers for a room that lives on elsewhere after everybody here left it: those that were
+/// in it then, as the last to try.
+async fn add_former_servers(
+    services: &AppState,
+    room_id: &ruma::RoomId,
+    via: &mut Vec<ruma::OwnedServerName>,
+) -> Result<()> {
+    const MOST: usize = 10;
+    for server in services.largest_servers_in_room(room_id, MOST).await? {
+        if !via.contains(&server) {
+            via.push(server);
+        }
+    }
+    Ok(())
 }
 
 /// The room that a request names by its ID or an alias. The servers that an alias of another
@@ -309,6 +328,7 @@ pub async fn knock(
         {
             via.push(server.to_owned());
         }
+        add_former_servers(&services, &room_id, &mut via).await?;
         services
             .federation()
             .remote_knock(&sender.user_id, &room_id, &via, req.body.reason.as_deref())

@@ -5,6 +5,7 @@
 //! federation disabled the [`NoFederation`] stand-in is used.
 
 use std::{
+    collections::HashMap,
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -57,6 +58,7 @@ pub trait FederationHooks: Send + Sync {
         room_id: &RoomId,
         via: &[OwnedServerName],
         reason: Option<&str>,
+        extra: Option<&serde_json::Map<String, Value>>,
     ) -> Result<RemoteJoin>;
     /// Deliver an invite event to the invitee's server; returns the event as signed by them.
     async fn remote_invite(
@@ -215,6 +217,7 @@ impl FederationHooks for NoFederation {
         _: &RoomId,
         _: &[OwnedServerName],
         _: Option<&str>,
+        _: Option<&serde_json::Map<String, Value>>,
     ) -> Result<RemoteJoin> {
         Err(disabled())
     }
@@ -372,6 +375,27 @@ impl Services {
             .into_iter()
             .filter(|s| *s != self.config.server_name)
             .collect())
+    }
+
+    /// The other servers in the room with the most users in it. When nobody here is in it any
+    /// more, that is as it was when the last of our users left.
+    pub async fn largest_servers_in_room(
+        &self,
+        room_id: &RoomId,
+        most: usize,
+    ) -> Result<Vec<OwnedServerName>> {
+        let mut users: HashMap<OwnedServerName, usize> = HashMap::new();
+        for member in self.store.members(room_id, Some("join")).await? {
+            if !self.is_local(&member.user_id) {
+                *users
+                    .entry(member.user_id.server_name().to_owned())
+                    .or_default() += 1;
+            }
+        }
+        let mut servers: Vec<_> = users.into_iter().collect();
+        servers.sort_by(|(a, m), (b, n)| n.cmp(m).then_with(|| a.cmp(b)));
+        servers.truncate(most);
+        Ok(servers.into_iter().map(|(server, _)| server).collect())
     }
 
     /// Remote servers that share at least one room with the user.

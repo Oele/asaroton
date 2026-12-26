@@ -101,9 +101,10 @@ impl FederationHooks for Hooks {
         room_id: &RoomId,
         via: &[OwnedServerName],
         reason: Option<&str>,
+        extra: Option<&serde_json::Map<String, Value>>,
     ) -> asaroton_service::Result<RemoteJoin> {
         self.0
-            .join_remote_room(user_id, room_id, via, reason)
+            .join_remote_room(user_id, room_id, via, reason, extra)
             .await
             .map_err(Into::into)
     }

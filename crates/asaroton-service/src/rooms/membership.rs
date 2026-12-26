@@ -198,7 +198,7 @@ impl Services {
     /// A join event's content: the profile's name and picture and the reason, with the
     /// client's own fields added (or, when `client_content_wins`, put in place of the
     /// profile's), but never the fields only the server sets.
-    async fn join_content(
+    pub async fn join_content(
         &self,
         user: &UserId,
         reason: Option<&str>,

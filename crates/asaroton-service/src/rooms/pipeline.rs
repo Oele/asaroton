@@ -99,7 +99,7 @@ pub struct RoomContext {
 }
 
 /// The largest content of an event of ours.
-pub(super) const MAX_CONTENT_BYTES: usize = 60_000;
+pub const MAX_CONTENT_BYTES: usize = 60_000;
 
 /// The most prev events a new event names. The specification allows twenty.
 pub(super) const MAX_PREV_EVENTS: usize = 20;
@@ -356,11 +356,7 @@ impl Services {
         let rules = ctx.rules.clone();
         // Spec: events are at most 65536 bytes; leave headroom for hashes, signatures, ids.
         if asaroton_core::canonical::to_string(&ev.content).len() > MAX_CONTENT_BYTES {
-            return Err(Error::matrix(
-                ruma::api::error::ErrorKind::TooLarge,
-                http::StatusCode::PAYLOAD_TOO_LARGE,
-                "Event too large.",
-            ));
+            return Err(Error::event_too_large());
         }
 
         // prev events and depth, as kept with the context
@@ -407,11 +403,7 @@ impl Services {
             .build(&rules, &self.signing_key, &self.config.server_name)
             .map_err(|e| match e {
                 asaroton_core::Error::Signing(ruma::signatures::JsonError::PduTooLarge) => {
-                    Error::matrix(
-                        ruma::api::error::ErrorKind::TooLarge,
-                        http::StatusCode::PAYLOAD_TOO_LARGE,
-                        "Event too large.",
-                    )
+                    Error::event_too_large()
                 }
                 other => other.into(),
             })?;
