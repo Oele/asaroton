@@ -17,8 +17,7 @@ use crate::{Error, Result, Services};
 pub const PASSWORD_FAILURES_ALLOWED: f64 = 10.0;
 pub const PASSWORD_FAILURE_EVERY: std::time::Duration = std::time::Duration::from_secs(6);
 /// Passwords hashed or checked at the same time: each keeps a processor core busy and takes
-/// 19 MiB. Fewer than [`PASSWORD_FAILURES_ALLOWED`], so that an account that signs in many times
-/// at once with the right password is not refused.
+/// 19 MiB.
 const PASSWORDS_AT_ONCE: usize = 8;
 
 /// Maximum size of a password submitted through interactive signup.
@@ -395,9 +394,10 @@ impl Services {
         hash: String,
         version: i64,
     ) -> Result<bool> {
-        // Tried only once there is a place: of the requests that wait together, those that may
-        // no longer try are told so then.
-        let place = password_place().await?;
+        // One at a time for an account: who has many checked waits behind their own. Counted
+        // only then: of the requests that wait together, those that may no longer try are told
+        // so.
+        let _turn = self.password_turn(user_id).await;
         if let Err(wait) = self.take_password_try(user_id) {
             let mut limit = ruma::api::error::LimitExceededErrorData::new();
             limit.retry_after = Some(ruma::api::error::RetryAfter::Delay(wait));
@@ -407,6 +407,7 @@ impl Services {
                 "Too many wrong passwords for this account: try again later.",
             ));
         }
+        let place = password_place().await?;
         let password = password.to_owned();
         let legacy = asaroton_auth::is_bcrypt(&hash);
         let (ok, rehashed) = tokio::task::spawn_blocking(move || {

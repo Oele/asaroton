@@ -136,10 +136,26 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 /// or Apache's `mod_proxy`, keeps whatever the client sent in front), and taking one of those
 /// would let a client choose the address it is rate-limited by.
 fn client_ip(headers: &HeaderMap, addr: SocketAddr, trust_forwarded: bool) -> String {
-    client_address(headers, Some(addr), trust_forwarded)
+    one_client(client_address(headers, Some(addr), trust_forwarded))
 }
 
-/// [`client_ip`] for the request log, where the peer's address may not be known (`-`).
+/// The address that a client is counted by: of IPv6 the first 64 bits, since the rest is the
+/// client's own to choose.
+fn one_client(address: String) -> String {
+    match address
+        .parse()
+        .map(|ip: std::net::IpAddr| ip.to_canonical())
+    {
+        Ok(std::net::IpAddr::V6(ip)) => {
+            let [a, b, c, d, ..] = ip.segments();
+            format!("{a:x}:{b:x}:{c:x}:{d:x}::/64")
+        }
+        Ok(ip) => ip.to_string(),
+        Err(_) => address,
+    }
+}
+
+/// The address of a client for the request log, where the peer's may not be known (`-`).
 pub(crate) fn client_address(
     headers: &HeaderMap,
     peer: Option<SocketAddr>,
@@ -288,6 +304,17 @@ fn token_key(token: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_client_with_a_whole_ipv6_network_is_one_client() {
+        let counted = |address: &str| one_client(address.to_owned());
+        assert_eq!(counted("2001:db8:1:2:3:4:5:6"), "2001:db8:1:2::/64");
+        assert_eq!(counted("2001:db8:1:2::9"), counted("2001:db8:1:2:ffff::1"));
+        assert_ne!(counted("2001:db8:1:2::9"), counted("2001:db8:1:3::9"));
+        assert_eq!(counted("::ffff:192.0.2.7"), "192.0.2.7");
+        assert_eq!(counted("192.0.2.7"), "192.0.2.7");
+        assert_eq!(counted("unknown"), "unknown");
+    }
+
     #[test]
     fn the_client_address_is_the_entry_the_proxy_added() {
         let addr: SocketAddr = "127.0.0.1:5000".parse().unwrap();

@@ -502,6 +502,8 @@ impl Services {
                     .await;
                     bytes += MediaCopies::on_disk(t.size);
                 }
+                self.remove_thumbnail_files(&info.server_name, &info.media_id)
+                    .await;
                 total -= bytes;
                 freed += bytes;
                 removed += 1;
@@ -537,7 +539,24 @@ impl Services {
                 Err(e) => return Err(Error::internal(format!("Cannot remove stored media: {e}"))),
             }
         }
-        Ok(self.store.delete_media_record(server, id).await?)
+        let removed = self.store.delete_media_record(server, id).await?;
+        self.remove_thumbnail_files(server, id).await;
+        Ok(removed)
+    }
+
+    /// Removes the thumbnails of a picture whose record is gone, also one that was made while
+    /// the picture was being removed.
+    async fn remove_thumbnail_files(&self, server: &ServerName, id: &str) {
+        for (width, height, method) in THUMBNAIL_SIZES {
+            let info = ThumbnailInfo {
+                width,
+                height,
+                method: method.to_owned(),
+                content_type: String::new(),
+                size: 0,
+            };
+            let _ = tokio::fs::remove_file(self.thumbnail_path(server, id, &info)).await;
+        }
     }
 
     /// The record of media the frozen unauthenticated endpoints may serve (see
@@ -847,22 +866,22 @@ fn legacy_media_off() -> Error {
     )
 }
 
-/// Spec-recommended thumbnail sizes; pick the smallest that covers the request.
+/// The thumbnails that are made: the sizes that the spec recommends, and a large cropped one.
+const THUMBNAIL_SIZES: [(u32, u32, &str); 6] = [
+    (32, 32, "crop"),
+    (96, 96, "crop"),
+    (320, 240, "scale"),
+    (640, 480, "scale"),
+    (800, 600, "scale"),
+    (800, 600, "crop"),
+];
+
+/// The smallest of [`THUMBNAIL_SIZES`] that covers the request, or else the largest.
 fn snap_thumbnail_size(width: u32, height: u32, method: &str) -> (u32, u32, &'static str) {
-    const SIZES: [(u32, u32, &str); 5] = [
-        (32, 32, "crop"),
-        (96, 96, "crop"),
-        (320, 240, "scale"),
-        (640, 480, "scale"),
-        (800, 600, "scale"),
-    ];
     let method = if method == "crop" { "crop" } else { "scale" };
-    for (w, h, m) in SIZES {
-        if m == method && w >= width && h >= height {
-            return (w, h, m);
-        }
-    }
-    (800, 600, method)
+    (THUMBNAIL_SIZES.into_iter())
+        .find(|(w, h, m)| *m == method && *w >= width && *h >= height)
+        .unwrap_or((800, 600, method))
 }
 
 /// The formats that are read at all: what clients send as pictures (tracker #151: BMP, ICO
@@ -1046,8 +1065,15 @@ impl ArrivingFile {
                 Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
                     let mut beside = path.as_os_str().to_owned();
                     beside.push(".arriving");
-                    tokio::fs::copy(&self.path, &beside).await?;
-                    tokio::fs::rename(&beside, path).await
+                    let stored = async {
+                        tokio::fs::copy(&self.path, &beside).await?;
+                        tokio::fs::rename(&beside, path).await
+                    };
+                    let stored = stored.await;
+                    if stored.is_err() {
+                        let _ = tokio::fs::remove_file(&beside).await;
+                    }
+                    stored
                 }
                 renamed => renamed,
             }
