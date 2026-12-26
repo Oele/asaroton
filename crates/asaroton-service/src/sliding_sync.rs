@@ -541,13 +541,19 @@ struct ConnState {
     /// For each room in scope of the sticky events extension, the stream position up to which
     /// its sticky events were handed out (MSC4480); `None` while the extension is off.
     sticky_upto: Option<HashMap<OwnedRoomId, i64>>,
-    /// `/v4/sync`: what the account data, receipts and typing extensions have handed out, so
-    /// that a room entering their scope, for the first time or again, gets what MSC4548,
-    /// MSC4551 and MSC4508 say (see [`ScopeTrack`]). `None` while the extension is off, and
-    /// always on the unstable endpoint, which keeps its own rules.
+    /// What the account data, receipts and typing extensions have handed out, so that a room
+    /// entering their scope, for the first time or again, gets what MSC4548, MSC4551 and
+    /// MSC4508 say (see [`ScopeTrack`]). `None` while the extension is off.
+    ///
+    /// The unstable endpoint keeps less, as most of its rooms are where the connection is:
+    /// only the rooms it has that this answer did not cover, with the position they were left
+    /// at ([`NEVER`] for none; see [`ConnState::handed_out`]). `None` there also stands for a
+    /// connection saved before this was kept: its rooms go on from the connection's position.
     account_data_upto: Option<ScopeTrack>,
     receipts_upto: Option<ScopeTrack>,
-    /// The rooms in scope of the typing extension at this answer.
+    /// The rooms in scope of the typing extension at this answer; on the unstable endpoint the
+    /// rooms out of scope that have to be told who types when they come back, because that
+    /// changed while they were out.
     typing_scope: Option<HashSet<OwnedRoomId>>,
     /// Taken back after a restart (see `SlidingSyncConnections::restore`): who was typing went
     /// with the old process, so the next answer tells every room in scope who types now, even
@@ -562,6 +568,27 @@ struct ConnState {
 /// data; a room that drops out of scope keeps its entry as it was, so that when it comes back it
 /// gets exactly what changed while it was out. The map grows at most to the user's rooms.
 type ScopeTrack = HashMap<OwnedRoomId, i64>;
+
+/// In a [`ScopeTrack`] of the unstable endpoint: the connection has the room, but was never given
+/// the extension's data of it.
+const NEVER: i64 = -1;
+
+impl ConnState {
+    /// On the unstable endpoint: the stream position up to which the connection was given a
+    /// room's data by an extension, `None` for not at all. `left_at` holds the rooms the last
+    /// answer did not cover; every other room the connection has is at that answer's position,
+    /// `latest`.
+    fn handed_out(
+        &self,
+        left_at: Option<&ScopeTrack>,
+        latest: i64,
+        room_id: &RoomId,
+    ) -> Option<i64> {
+        self.rooms.get(room_id)?;
+        let at = left_at.and_then(|t| t.get(room_id)).copied();
+        Some(at.unwrap_or(latest)).filter(|at| *at != NEVER)
+    }
+}
 
 /// The last state the client acknowledged, and the one produced by the latest response (which
 /// the client may still fail to receive, in which case it retries with the older position).
@@ -1047,6 +1074,29 @@ fn cleared(shown_before: Option<&Shown>, out: &RoomResult) -> (bool, bool) {
 /// expires the connection instead. The cost is the client's: it starts the connection over, and
 /// every room in scope gets its initial receipts again.
 const MAX_RECEIPTS_BACKLOG: usize = 100;
+
+/// The joined rooms among those a connection has. A room it knows as not joined needs no position
+/// for receipts and typing: it starts over when the user joins.
+fn joined(tracks: &HashMap<OwnedRoomId, RoomTrack>) -> impl Iterator<Item = &OwnedRoomId> {
+    tracks
+        .iter()
+        .filter(|(_, t)| t.membership == MembershipState::Join)
+        .map(|(room_id, _)| room_id)
+}
+
+/// On the unstable endpoint: where the rooms that an answer did not cover (`covered`) stay
+/// behind, so that a room that comes back gets what changed since (see [`ConnState::handed_out`],
+/// which `at` is).
+fn left_behind<'a>(
+    rooms: impl Iterator<Item = &'a OwnedRoomId>,
+    covered: impl Fn(&RoomId) -> bool,
+    at: impl Fn(&RoomId) -> Option<i64>,
+) -> ScopeTrack {
+    rooms
+        .filter(|r| !covered(r))
+        .map(|r| (r.clone(), at(r).unwrap_or(NEVER)))
+        .collect()
+}
 
 /// How many heroes a room without a name gets.
 const MAX_HEROES: usize = 5;
@@ -1577,6 +1627,15 @@ impl Services {
 
         // Extensions.
         let mut ext = ExtensionsResult::default();
+        // Whether a room is new to the connection, or starts over on it.
+        let initial = |r: &RoomId| {
+            base.is_none_or(|b| !b.rooms.contains_key(r)) || rooms.get(r).is_some_and(|r| r.initial)
+        };
+        let covered_when_joined = |scope: &ExtensionScope, r: &RoomId| {
+            selections.get(r).is_some_and(|sel| {
+                sel.membership.membership == MembershipState::Join && scope.applies(sel)
+            })
+        };
         let newly_joined: Vec<OwnedRoomId> = since
             .map(|s| {
                 memberships
@@ -1681,43 +1740,39 @@ impl Services {
                     json!({ "type": "m.push_rules", "content": self.push_rules_account_data(user).await? }),
                 );
             }
-            // Rooms sent for the first time get all their account data, others the changes.
-            let initial_rooms: HashSet<&OwnedRoomId> = rooms
-                .iter()
-                .filter(|(_, r)| r.initial)
-                .map(|(id, _)| id)
-                .collect();
-            let from = if initial_rooms.is_empty() {
-                ad_since
-            } else {
-                0
-            };
+            // Rooms sent for the first time get all their account data, others what changed
+            // since they last had it: a room that was out of scope is behind the connection.
+            let left_at = base.and_then(|b| b.account_data_upto.as_ref());
+            let handed_out = |r: &RoomId| base?.handed_out(left_at, ad_since, r);
+            let covered = |r: &RoomId| selections.get(r).is_some_and(|sel| scope.applies(sel));
+            let from = selections
+                .keys()
+                .filter(|r| covered(r))
+                .map(|r| handed_out(r).filter(|_| !initial(r)).unwrap_or(0))
+                .fold(ad_since, i64::min);
             for ad in self.store.account_data_since(user, from).await? {
                 if ad.stream_id > now.account_data {
                     continue;
                 }
+                let after = match &ad.room_id {
+                    None => ad_since,
+                    Some(r) if covered(r) => handed_out(r).unwrap_or(0),
+                    Some(_) => continue,
+                };
                 // A deletion (MSC3391) is only news to a connection that saw the data.
-                let fresh = ad.stream_id > ad_since && !(ad_since == 0 && ad.is_deleted());
+                let fresh = ad.stream_id > after && !(after == 0 && ad.is_deleted());
                 let ev = json!({ "type": ad.data_type, "content": ad.content });
-                match &ad.room_id {
-                    None => {
-                        if fresh {
-                            global.push(ev);
-                        }
+                match ad.room_id {
+                    None if fresh => global.push(ev),
+                    Some(r) if fresh || (initial(&r) && !ad.is_deleted()) => {
+                        per_room.entry(r).or_default().push(ev);
                     }
-                    Some(r) => {
-                        let Some(sel) = selections.get(r) else {
-                            continue;
-                        };
-                        if !scope.applies(sel) {
-                            continue;
-                        }
-                        if fresh || (initial_rooms.contains(r) && !ad.is_deleted()) {
-                            per_room.entry(r.clone()).or_default().push(ev);
-                        }
-                    }
+                    _ => {}
                 }
             }
+            account_data_upto = Some(left_behind(tracks.keys(), covered, |r| {
+                handed_out(r).filter(|_| !initial(r))
+            }));
             ext.account_data = Some(AccountDataResult {
                 global,
                 rooms: per_room,
@@ -1752,14 +1807,23 @@ impl Services {
             ext.receipts = receipts;
             receipts_upto = Some(upto);
         } else if let Some(scope) = &req.extensions.receipts {
-            for (room_id, sel) in &selections {
-                if sel.membership.membership != MembershipState::Join || !scope.applies(sel) {
-                    continue;
-                }
-                let initial = base.is_none_or(|b| !b.rooms.contains_key(room_id))
-                    || rooms.get(room_id).is_some_and(|r| r.initial);
-                let receipts: Vec<asaroton_store::Receipt> = if initial {
-                    // Receipts for the events the client is being shown.
+            let left_at = base.and_then(|b| b.receipts_upto.as_ref());
+            // Up to where a room's receipts were handed out: a room that was out of scope is
+            // behind the connection. `None` for a room that gets its first receipts.
+            let handed_out = |r: &RoomId| {
+                base?
+                    .handed_out(left_at, since.map_or(0, |s| s.receipts), r)
+                    .filter(|_| !initial(r))
+            };
+            let covered = |r: &RoomId| covered_when_joined(scope, r);
+            for room_id in selections.keys().filter(|r| covered(r)) {
+                let receipts: Vec<asaroton_store::Receipt> = if let Some(at) = handed_out(room_id) {
+                    self.store.receipts_for_room(room_id, at).await?
+                } else {
+                    // Receipts for the events the client is being shown. A room it already
+                    // had, now covered for the first time, may show none: the user's own then
+                    // say how far they read.
+                    let had = !initial(room_id);
                     let ids: HashSet<OwnedEventId> = rooms
                         .get(room_id)
                         .map(|r| {
@@ -1773,18 +1837,15 @@ impl Services {
                         .receipts_for_room(room_id, 0)
                         .await?
                         .into_iter()
-                        .filter(|r| ids.contains(&r.event_id))
+                        .filter(|r| ids.contains(&r.event_id) || (had && r.user_id == *user))
                         .collect()
-                } else {
-                    self.store
-                        .receipts_for_room(room_id, since.map_or(0, |s| s.receipts))
-                        .await?
                 };
                 let content = receipts_content(receipts, user);
                 if !content.is_empty() {
                     ext.receipts.insert(room_id.clone(), Value::Object(content));
                 }
             }
+            receipts_upto = Some(left_behind(joined(&tracks), covered, handed_out));
         }
         let mut typing_scope = None;
         let typing_reset = base.is_some_and(|b| b.typing_reset);
@@ -1802,24 +1863,28 @@ impl Services {
             ext.typing = typing;
             typing_scope = Some(in_scope);
         } else if let Some(scope) = &req.extensions.typing {
-            for (room_id, sel) in &selections {
-                if sel.membership.membership != MembershipState::Join || !scope.applies(sel) {
-                    continue;
-                }
-                let initial = base.is_none_or(|b| !b.rooms.contains_key(room_id))
-                    || rooms.get(room_id).is_some_and(|r| r.initial);
-                let changed = initial
-                    || typing_reset
-                    || since.is_none_or(|s| self.typing.changed_since(room_id, s.typing));
-                if !changed {
-                    continue;
-                }
+            let due = base.and_then(|b| b.typing_scope.as_ref());
+            // Who types changed since the connection was last told.
+            let changed = |r: &RoomId| {
+                let told = since.filter(|_| !initial(r)).map_or(0, |s| s.typing);
+                typing_reset
+                    || due.is_some_and(|d| d.contains(r))
+                    || self.typing.changed_since(r, told)
+            };
+            let covered = |r: &RoomId| covered_when_joined(scope, r);
+            for room_id in selections.keys().filter(|r| covered(r) && changed(r)) {
                 let users = self.typing.typing_users(room_id);
-                if initial && users.is_empty() {
+                if initial(room_id) && users.is_empty() {
                     continue;
                 }
                 ext.typing.insert(room_id.clone(), users);
             }
+            typing_scope = Some(
+                joined(&tracks)
+                    .filter(|r| !covered(r) && changed(r))
+                    .cloned()
+                    .collect(),
+            );
         }
 
         // The sticky events picked before the rooms, minus those the room's timeline carries.
@@ -3265,6 +3330,57 @@ mod tests {
             new.resolve(&conn_key("@a:x.test", "D", "other"), Some(&pos))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn the_unstable_endpoint_keeps_where_rooms_out_of_scope_were_left() {
+        let room = |n: &str| OwnedRoomId::try_from(format!("!{n}:x.test")).unwrap();
+        let track = || RoomTrack {
+            timeline_upto: 0,
+            membership_at: 0,
+            required_state: RequiredState::default(),
+            timeline_limit: 1,
+            membership: MembershipState::Join,
+            notification_count: 0,
+            highlight_count: 0,
+            shown: None,
+            invite: None,
+            state_given: Arc::default(),
+        };
+        let (seen, out) = (room("seen"), room("out"));
+        let mut state = empty_state(1);
+        for r in [&seen, &out] {
+            state.rooms.insert(r.clone(), track());
+        }
+        // One answer after the other, at the positions given, `out` covered or not.
+        let next = |left: Option<&ScopeTrack>, latest: i64, covers_out: bool| {
+            left_behind(
+                state.rooms.keys(),
+                |r| *r != *out || covers_out,
+                |r| state.handed_out(left, latest, r),
+            )
+        };
+        // A connection saved before this was kept has no positions: its rooms go on from its
+        // own, and nothing older is sent again.
+        assert_eq!(state.handed_out(None, 5, &out), Some(5));
+        let left = next(None, 5, false);
+        assert_eq!(left, ScopeTrack::from([(out.clone(), 5)]));
+        // The position stays while the connection moves on; a room in scope needs none.
+        let left = next(Some(&left), 6, false);
+        assert_eq!(left, ScopeTrack::from([(out.clone(), 5)]));
+        assert_eq!(state.handed_out(Some(&left), 7, &out), Some(5));
+        assert_eq!(state.handed_out(Some(&left), 7, &seen), Some(7));
+        // Back in scope: it is where the connection is, and goes on from there.
+        let left = next(Some(&left), 7, true);
+        assert!(left.is_empty());
+        assert_eq!(state.handed_out(Some(&left), 8, &out), Some(8));
+        // A position of zero (nothing was ever written) is one; NEVER, and a room the
+        // connection does not have, are none.
+        assert_eq!(state.handed_out(None, 0, &out), Some(0));
+        let never = left_behind(state.rooms.keys(), |r| *r != *out, |_| None);
+        assert_eq!(never, ScopeTrack::from([(out.clone(), NEVER)]));
+        assert_eq!(state.handed_out(Some(&never), 8, &out), None);
+        assert_eq!(state.handed_out(None, 8, &room("other")), None);
     }
 
     #[test]
