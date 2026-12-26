@@ -2137,35 +2137,10 @@ pub async fn room_summary(
     let mut via = req.body.via.clone();
     let room_id = named_room(&services, &req.body.room_id_or_alias, &mut via).await?;
     let user = req.sender.as_ref().map(|s| s.user_id.clone());
-    let local = services.store.room_exists(&room_id).await?
-        && !services.store.current_state(&room_id).await?.is_empty();
-    let summary_json = if local {
-        let accessible = match &user {
-            Some(u) => services.room_accessible_to_user(&room_id, u).await?,
-            None => {
-                let c = services.room_summary_json(&room_id).await?;
-                c.get("join_rule").and_then(Value::as_str) == Some("public")
-                    || c.get("world_readable").and_then(Value::as_bool) == Some(true)
-            }
-        };
-        if !accessible {
-            return Err(Error::not_found("Room is not accessible."));
-        }
-        services.room_summary_json(&room_id).await?
-    } else {
-        if let Some(server) = room_id.server_name()
-            && !via.iter().any(|s| *s == server)
-        {
-            via.push(server.to_owned());
-        }
-        services
-            .federation()
-            .remote_hierarchy(&via, &room_id, false)
-            .await
-            .map_err(|_| Error::not_found("Room is not accessible."))?
-            .room
-    };
-    let mut body = summary_json;
+    let mut body = services
+        .room_summary_for(user.as_deref(), &room_id, &via)
+        .await?
+        .ok_or_else(|| Error::not_found("Room is not accessible."))?;
     if let Some(u) = &user
         && let Some(m) = services.store.get_membership(&room_id, u).await?
     {

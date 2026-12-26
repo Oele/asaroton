@@ -1,10 +1,13 @@
 //! Spaces: room summaries and the `/hierarchy` walk, locally and over federation.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    time::Duration,
+};
 
 use ruma::{
     OwnedRoomId, OwnedServerName, RoomId, RoomVersionId, ServerName, UserId,
-    events::StateEventType,
+    events::{StateEventType, room::member::MembershipState},
     room::{JoinRuleSummary, RoomSummary},
 };
 use serde::{Deserialize, Serialize};
@@ -15,6 +18,8 @@ use crate::{Error, Result, Services, rooms::pipeline::RoomContext};
 /// Default and maximum page size for `/hierarchy`.
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 1000;
+/// How long other servers may take together to say something of one room.
+const ROOM_TIME: Duration = Duration::from_secs(10);
 
 /// A pending room in the hierarchy walk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,27 +136,28 @@ fn summary_json(room: &RoomSummary) -> Value {
     v
 }
 
-fn state_str(ctx: &RoomContext, ty: StateEventType, field: &str) -> Option<String> {
-    ctx.get(ty, "")
-        .and_then(|p| serde_json::from_str::<Value>(p.content().get()).ok())
-        .and_then(|v| v.get(field).and_then(Value::as_str).map(str::to_owned))
+fn state_content(ctx: &RoomContext, ty: StateEventType) -> Option<Value> {
+    serde_json::from_str(ctx.get(ty, "")?.content().get()).ok()
 }
 
-fn join_rule_summary(ctx: &RoomContext) -> (String, Vec<OwnedRoomId>) {
-    let content = ctx
-        .get(StateEventType::RoomJoinRules, "")
-        .and_then(|p| serde_json::from_str::<Value>(p.content().get()).ok());
+/// What decides who may see a room: its join rule, the rooms that this lets people in from, and
+/// whether everyone may read it.
+fn openness(ctx: &RoomContext) -> (String, Vec<OwnedRoomId>, bool) {
+    let content = state_content(ctx, StateEventType::RoomJoinRules);
+    let (rule, allowed) = join_rule_summary(content.as_ref());
+    let history = state_content(ctx, StateEventType::RoomHistoryVisibility);
+    let world_readable = history.is_some_and(|c| c["history_visibility"] == "world_readable");
+    (rule, allowed, world_readable)
+}
+
+/// The join rule in this `m.room.join_rules` content, and the rooms that it lets people in from.
+fn join_rule_summary(content: Option<&Value>) -> (String, Vec<OwnedRoomId>) {
     let rule = content
-        .as_ref()
-        .and_then(|v| {
-            v.get("join_rule")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "invite".to_owned());
+        .and_then(|v| v.get("join_rule")?.as_str())
+        .unwrap_or("invite")
+        .to_owned();
     let allowed = content
-        .as_ref()
-        .and_then(|v| v.get("allow").and_then(Value::as_array))
+        .and_then(|v| v.get("allow")?.as_array())
         .map(|rules| {
             rules
                 .iter()
@@ -164,41 +170,213 @@ fn join_rule_summary(ctx: &RoomContext) -> (String, Vec<OwnedRoomId>) {
     (rule, allowed)
 }
 
+/// The spec's room summary (name, topic, counts, join rule, ...), from the contents of the
+/// room's state events.
+fn summary_of(
+    room_id: &RoomId,
+    joined: i64,
+    content: impl Fn(StateEventType) -> Option<Value>,
+) -> Value {
+    let text = |ty, field: &str| Some(content(ty)?.get(field)?.as_str()?.to_owned());
+    let (join_rule, allowed) = join_rule_summary(content(StateEventType::RoomJoinRules).as_ref());
+    let mut v = json!({
+        "room_id": room_id,
+        "num_joined_members": joined,
+        "join_rule": join_rule,
+        "world_readable": text(StateEventType::RoomHistoryVisibility, "history_visibility").as_deref() == Some("world_readable"),
+        "guest_can_join": text(StateEventType::RoomGuestAccess, "guest_access").as_deref() == Some("can_join"),
+    });
+    let opt = [
+        ("name", StateEventType::RoomName, "name"),
+        ("topic", StateEventType::RoomTopic, "topic"),
+        (
+            "canonical_alias",
+            StateEventType::RoomCanonicalAlias,
+            "alias",
+        ),
+        ("avatar_url", StateEventType::RoomAvatar, "url"),
+        ("room_type", StateEventType::RoomCreate, "type"),
+        ("encryption", StateEventType::RoomEncryption, "algorithm"),
+        ("room_version", StateEventType::RoomCreate, "room_version"),
+    ];
+    for (key, ty, field) in opt {
+        if let Some(s) = text(ty, field) {
+            v[key] = json!(s);
+        }
+    }
+    if !allowed.is_empty() {
+        v["allowed_room_ids"] = json!(allowed);
+    }
+    v
+}
+
+/// What an invitation, or the answer to a knock, tells of the room. It does not say how many
+/// are in it. There is somebody, or nobody could have invited or answered.
+fn summary_of_stripped(room_id: &RoomId, stripped: &[Value]) -> Value {
+    let text = |event: &Value, key: &str| event.get(key)?.as_str().map(str::to_owned);
+    let joined = stripped.iter().filter(|event| {
+        text(event, "type").as_deref() == Some("m.room.member")
+            && event["content"]["membership"].as_str() == Some("join")
+    });
+    let joined = i64::try_from(joined.count()).unwrap_or(i64::MAX).max(1);
+    summary_of(room_id, joined, |ty| {
+        let event = stripped.iter().find(|event| {
+            text(event, "type").as_deref() == Some(&*ty.to_string())
+                && text(event, "state_key").as_deref() == Some("")
+        })?;
+        event.get("content").cloned()
+    })
+}
+
 impl Services {
-    /// The spec's room summary for a local room (name, topic, counts, join rule, ...).
+    /// Whether one of our users is in the room, so that what is here of it is how it is. Of
+    /// other rooms there can be something here as well: the member event of somebody who is
+    /// invited or has knocked, or the state as it was when the last of our users left.
+    async fn we_are_in(&self, room_id: &RoomId) -> Result<bool> {
+        let servers = self.store.servers_in_room(room_id).await?;
+        Ok(servers.contains(&self.config.server_name))
+    }
+
+    /// The servers that can tell `user` about a room that this server is not in, the likeliest
+    /// first: those in `via`, the inviter's, the one in the room's ID, those that the
+    /// invitation names, and those that were in it when the last of our users left.
+    async fn servers_to_ask(
+        &self,
+        user: Option<&UserId>,
+        room_id: &RoomId,
+        via: &[OwnedServerName],
+    ) -> Result<Vec<OwnedServerName>> {
+        /// Those that the caller names are no fewer for it.
+        const MOST: usize = 10;
+        let mut servers = via.to_vec();
+        if let Some(user) = user
+            && let Some(membership) = self.store.get_membership(room_id, user).await?
+            && matches!(
+                membership.membership,
+                MembershipState::Invite | MembershipState::Knock
+            )
+        {
+            servers.push(membership.sender.server_name().to_owned());
+            servers.extend(room_id.server_name().map(ToOwned::to_owned));
+            let stripped = self.store.get_invite_state(room_id, user).await?;
+            let senders = stripped.iter().flatten().filter_map(|event| {
+                let sender = event.get("sender")?.as_str()?;
+                Some(<&UserId>::try_from(sender).ok()?.server_name().to_owned())
+            });
+            servers.extend(senders);
+        }
+        servers.extend(room_id.server_name().map(ToOwned::to_owned));
+        servers.extend(self.store.servers_in_room(room_id).await?);
+        let mut seen = BTreeSet::from([self.config.server_name.clone()]);
+        servers.retain(|server| seen.insert(server.clone()));
+        servers.truncate(via.len().max(MOST));
+        Ok(servers)
+    }
+
+    /// Asks other servers about a room that this server is not in. `None` when none of them
+    /// has something to say.
+    async fn ask_about_room(
+        &self,
+        user: Option<&UserId>,
+        room_id: &RoomId,
+        via: &[OwnedServerName],
+        suggested_only: bool,
+    ) -> Result<Option<RemoteHierarchy>> {
+        let servers = self.servers_to_ask(user, room_id, via).await?;
+        if servers.is_empty() {
+            return Ok(None);
+        }
+        let hooks = self.federation();
+        let asked = hooks.remote_hierarchy(&servers, room_id, suggested_only);
+        Ok(match tokio::time::timeout(ROOM_TIME, asked).await {
+            Ok(answer) => answer
+                .inspect_err(|error| tracing::debug!(%room_id, %error, "nobody tells about a room"))
+                .ok(),
+            Err(_) => None,
+        })
+    }
+
+    /// What `user` may see of a room that this server is not in, and its children: what other
+    /// servers say, or else what came with the user's invitation or knock, or else what is here
+    /// from when one of our users was in it.
+    async fn room_elsewhere(
+        &self,
+        user: Option<&UserId>,
+        room_id: &RoomId,
+        told: Option<RemoteHierarchy>,
+    ) -> Result<Option<(Value, Vec<Value>)>> {
+        let answered = told.is_some();
+        if let Some(told) = told
+            && self.summary_accessible_to(user, &told.room).await?
+        {
+            return Ok(Some((told.room, told.children_state)));
+        }
+        if let Some(user) = user
+            && let Some(membership) = self.store.get_membership(room_id, user).await?
+            && matches!(
+                membership.membership,
+                MembershipState::Invite | MembershipState::Knock
+            )
+            && let Some(stripped) = self.store.get_invite_state(room_id, user).await?
+        {
+            return Ok(Some((summary_of_stripped(room_id, &stripped), Vec::new())));
+        }
+        let create = StateEventType::RoomCreate;
+        let was_in = (self.store.current_state_event(room_id, &create, "").await?).is_some();
+        if answered || !was_in {
+            return Ok(None);
+        }
+        self.room_here(user, room_id).await
+    }
+
+    /// The summary of a room by its state here, with its children, if `user` may see it.
+    async fn room_here(
+        &self,
+        user: Option<&UserId>,
+        room_id: &RoomId,
+    ) -> Result<Option<(Value, Vec<Value>)>> {
+        let accessible = match user {
+            Some(user) => self.room_accessible_to_user(room_id, user).await?,
+            None => true,
+        };
+        if !accessible {
+            return Ok(None);
+        }
+        let summary = self.room_summary_json(room_id).await?;
+        if user.is_none() && !self.summary_accessible_to(None, &summary).await? {
+            return Ok(None);
+        }
+        // Only spaces have children worth listing or following.
+        let children = if summary.get("room_type").and_then(Value::as_str) == Some("m.space") {
+            self.space_children(room_id).await?
+        } else {
+            Vec::new()
+        };
+        Ok(Some((summary, children)))
+    }
+
+    /// `/room_summary`: a room's summary for `user`, or for somebody who is not logged in.
+    /// `None` if there is nothing that they may see.
+    pub async fn room_summary_for(
+        &self,
+        user: Option<&UserId>,
+        room_id: &RoomId,
+        via: &[OwnedServerName],
+    ) -> Result<Option<Value>> {
+        let found = if self.we_are_in(room_id).await? {
+            self.room_here(user, room_id).await?
+        } else {
+            let told = self.ask_about_room(user, room_id, via, false).await?;
+            self.room_elsewhere(user, room_id, told).await?
+        };
+        Ok(found.map(|(summary, _)| summary))
+    }
+
+    /// The spec's room summary for a local room.
     pub async fn room_summary_json(&self, room_id: &RoomId) -> Result<Value> {
         let ctx = self.room_context(room_id).await?;
         let joined = self.store.joined_member_count(room_id).await?;
-        let (join_rule, allowed) = join_rule_summary(&ctx);
-        let mut v = json!({
-            "room_id": room_id,
-            "num_joined_members": joined,
-            "join_rule": join_rule,
-            "world_readable": state_str(&ctx, StateEventType::RoomHistoryVisibility, "history_visibility").as_deref() == Some("world_readable"),
-            "guest_can_join": state_str(&ctx, StateEventType::RoomGuestAccess, "guest_access").as_deref() == Some("can_join"),
-        });
-        let opt = [
-            ("name", StateEventType::RoomName, "name"),
-            ("topic", StateEventType::RoomTopic, "topic"),
-            (
-                "canonical_alias",
-                StateEventType::RoomCanonicalAlias,
-                "alias",
-            ),
-            ("avatar_url", StateEventType::RoomAvatar, "url"),
-            ("room_type", StateEventType::RoomCreate, "type"),
-            ("encryption", StateEventType::RoomEncryption, "algorithm"),
-            ("room_version", StateEventType::RoomCreate, "room_version"),
-        ];
-        for (key, ty, field) in opt {
-            if let Some(s) = state_str(&ctx, ty, field) {
-                v[key] = json!(s);
-            }
-        }
-        if !allowed.is_empty() {
-            v["allowed_room_ids"] = json!(allowed);
-        }
-        Ok(v)
+        Ok(summary_of(room_id, joined, |ty| state_content(&ctx, ty)))
     }
 
     /// `m.space.child` events of a room with a non-empty `via`, as stripped events, in the
@@ -242,7 +420,6 @@ impl Services {
     /// Whether a local user may see a room in a hierarchy: a member, or the room is public,
     /// knockable, world readable, or restricted to a room the user is in.
     pub async fn room_accessible_to_user(&self, room_id: &RoomId, user: &UserId) -> Result<bool> {
-        use ruma::events::room::member::MembershipState;
         if let Some(m) = self.store.get_membership(room_id, user).await?
             && matches!(
                 m.membership,
@@ -252,16 +429,8 @@ impl Services {
             return Ok(true);
         }
         let ctx = self.room_context(room_id).await?;
-        let (rule, allowed) = join_rule_summary(&ctx);
-        if matches!(rule.as_str(), "public" | "knock" | "knock_restricted")
-            || state_str(
-                &ctx,
-                StateEventType::RoomHistoryVisibility,
-                "history_visibility",
-            )
-            .as_deref()
-                == Some("world_readable")
-        {
+        let (rule, allowed, world_readable) = openness(&ctx);
+        if world_readable || matches!(rule.as_str(), "public" | "knock" | "knock_restricted") {
             return Ok(true);
         }
         if rule == "restricted" {
@@ -274,12 +443,17 @@ impl Services {
         Ok(false)
     }
 
-    /// Whether `user` may see a room we only know from another server's hierarchy summary.
-    async fn summary_accessible_to_user(&self, summary: &Value, user: &UserId) -> Result<bool> {
+    /// Whether `user`, or somebody who is not logged in, may see a room by its summary, which
+    /// may be another server's.
+    async fn summary_accessible_to(&self, user: Option<&UserId>, summary: &Value) -> Result<bool> {
         if summary.get("world_readable").and_then(Value::as_bool) == Some(true) {
             return Ok(true);
         }
-        match summary.get("join_rule").and_then(Value::as_str) {
+        let join_rule = summary.get("join_rule").and_then(Value::as_str);
+        let Some(user) = user else {
+            return Ok(join_rule == Some("public"));
+        };
+        match join_rule {
             Some("public" | "knock" | "knock_restricted") => return Ok(true),
             Some("restricted") => {
                 for r in summary
@@ -304,7 +478,6 @@ impl Services {
             .and_then(|r| OwnedRoomId::try_from(r).ok())
             && let Some(m) = self.store.get_membership(&id, user).await?
         {
-            use ruma::events::room::member::MembershipState;
             return Ok(matches!(
                 m.membership,
                 MembershipState::Join | MembershipState::Invite
@@ -321,29 +494,17 @@ impl Services {
         server: &ServerName,
     ) -> Result<bool> {
         let ctx = self.room_context(room_id).await?;
-        let (rule, allowed) = join_rule_summary(&ctx);
-        if matches!(rule.as_str(), "public" | "knock" | "knock_restricted")
-            || state_str(
-                &ctx,
-                StateEventType::RoomHistoryVisibility,
-                "history_visibility",
-            )
-            .as_deref()
-                == Some("world_readable")
-        {
+        let (rule, allowed, world_readable) = openness(&ctx);
+        if world_readable || matches!(rule.as_str(), "public" | "knock" | "knock_restricted") {
             return Ok(true);
         }
         // Restricted rooms: a server with a member in one of the allowed rooms may see it.
         if rule == "restricted" {
             for r in &allowed {
-                if self.store.room_exists(r).await?
-                    && self
-                        .store
-                        .members(r, Some("join"))
-                        .await?
-                        .iter()
-                        .any(|m| m.user_id.server_name() == server)
-                {
+                let servers = self.store.servers_in_room(r).await?;
+                // Who is in a room that we have left ourselves is not known here.
+                let we_are_in = servers.contains(&self.config.server_name);
+                if we_are_in && servers.iter().any(|s| s == server) {
                     return Ok(true);
                 }
             }
@@ -352,16 +513,9 @@ impl Services {
             m.user_id.server_name() == server
                 && matches!(
                     m.membership,
-                    ruma::events::room::member::MembershipState::Join
-                        | ruma::events::room::member::MembershipState::Invite
+                    MembershipState::Join | MembershipState::Invite
                 )
         }))
-    }
-
-    /// Whether we hold the room's state (we are, or were, in it).
-    async fn room_is_local(&self, room_id: &RoomId) -> Result<bool> {
-        Ok(self.store.room_exists(room_id).await?
-            && !self.store.current_state(room_id).await?.is_empty())
     }
 
     /// `GET /rooms/{roomId}/hierarchy`: a breadth-first page of the space tree.
@@ -398,20 +552,6 @@ impl Services {
                 (q, BTreeSet::new(), suggested_only, max_depth)
             }
         };
-        if from.is_none() {
-            // The root must be visible to the caller at all.
-            if self.room_is_local(root).await? {
-                if !self.room_accessible_to_user(root, user).await? {
-                    return Err(Error::forbidden("You are not allowed to view this room."));
-                }
-            } else if let Some(server) = root.server_name() {
-                queue[0].via.push(server.to_owned());
-            } else {
-                // A room we know nothing about and whose ID names no server: nowhere to ask.
-                return Err(Error::not_found("This room is not known to this server."));
-            }
-        }
-
         let mut rooms: Vec<Value> = Vec::new();
         // Summaries of remote rooms learned from a parent's federation response.
         let mut remote_cache: std::collections::HashMap<OwnedRoomId, Value> =
@@ -424,48 +564,35 @@ impl Services {
             if !seen.insert(item.room.clone()) {
                 continue;
             }
-            let is_local = self.room_is_local(&item.room).await?;
-            let (summary, children): (Value, Vec<Value>) = if is_local {
-                if !self.room_accessible_to_user(&item.room, user).await? {
-                    continue;
-                }
-                let s = self.room_summary_json(&item.room).await?;
-                // Only spaces have children worth listing or following.
-                let c = if s.get("room_type").and_then(Value::as_str) == Some("m.space") {
-                    self.space_children(&item.room).await?
-                } else {
-                    Vec::new()
-                };
-                (s, c)
+            let found = if self.we_are_in(&item.room).await? {
+                self.room_here(Some(user), &item.room).await?
             } else {
-                let is_space = remote_cache
-                    .get(&item.room)
-                    .and_then(|s| s.get("room_type").and_then(Value::as_str))
-                    == Some("m.space");
-                let cached = remote_cache.get(&item.room).cloned();
-                if let Some(s) = cached.filter(|_| !is_space) {
-                    (s, Vec::new())
+                // What its parent's server said of a room is all there is to know, unless it is
+                // a space: its children are asked for.
+                let known = remote_cache.remove(&item.room);
+                let is_space = |s: &Value| s["room_type"].as_str() == Some("m.space");
+                let mut told = if known.as_ref().is_none_or(is_space) {
+                    self.ask_about_room(Some(user), &item.room, &item.via, suggested_only)
+                        .await?
                 } else {
-                    let mut via = item.via.clone();
-                    if let Some(server) = item.room.server_name()
-                        && !via.iter().any(|s| *s == server)
-                    {
-                        via.push(server.to_owned());
-                    }
-                    let Ok(resp) = self
-                        .federation()
-                        .remote_hierarchy(&via, &item.room, suggested_only)
-                        .await
-                    else {
-                        continue;
-                    };
-                    remote_cache.extend(resp.children);
-                    (resp.room, resp.children_state)
+                    None
+                };
+                if let Some(told) = &mut told {
+                    remote_cache.extend(std::mem::take(&mut told.children));
                 }
+                let told = told.or(known.map(|room| RemoteHierarchy {
+                    room,
+                    children_state: Vec::new(),
+                    children: Vec::new(),
+                }));
+                self.room_elsewhere(Some(user), &item.room, told).await?
             };
-            if !is_local && !self.summary_accessible_to_user(&summary, user).await? {
+            let Some((summary, children)) = found else {
+                if from.is_none() && item.depth == 0 {
+                    return Err(Error::forbidden("You are not allowed to view this room."));
+                }
                 continue;
-            }
+            };
             // With `suggested_only`, only suggested links are reported and followed.
             let children: Vec<Value> = if suggested_only {
                 children
@@ -539,7 +666,7 @@ impl Services {
         room_id: &RoomId,
         suggested_only: bool,
     ) -> Result<Value> {
-        if !self.room_is_local(room_id).await? {
+        if !self.we_are_in(room_id).await? {
             return Err(Error::not_found("This room is not known to this server."));
         }
         if !self.room_accessible_to_server(room_id, origin).await? {
@@ -561,7 +688,7 @@ impl Services {
             else {
                 continue;
             };
-            if !self.room_is_local(&child_id).await? {
+            if !self.we_are_in(&child_id).await? {
                 continue;
             }
             if self.room_accessible_to_server(&child_id, origin).await? {
