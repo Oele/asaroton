@@ -1985,7 +1985,7 @@ impl Services {
         let mut global: Vec<Value> = Vec::new();
         let mut rooms: BTreeMap<OwnedRoomId, Vec<Value>> = BTreeMap::new();
         let pr_stream = self.push_rules_stream_id(user).await?;
-        if global_from == 0 || (pr_stream > global_from && pr_stream <= now.account_data) {
+        if previous.is_none() || (pr_stream > global_from && pr_stream <= now.account_data) {
             global.push(
                 json!({ "type": "m.push_rules", "content": self.push_rules_account_data(user).await? }),
             );
@@ -2489,21 +2489,16 @@ impl Services {
         let mut events: Vec<StoredEvent> = Vec::new();
         let mut more = false;
         if limit > 0 {
-            let newest = self
+            let mut newest = self
                 .newest_events(room_id, timeline_lower, upper, limit, |ev| {
                     !sent_by_ignored(ev, &ignored.users)
                 })
                 .await?;
+            self.cut_at_gap(room_id, timeline_lower, upper, &mut newest)
+                .await?;
             events = newest.events;
             more = newest.more;
             events.reverse();
-            // Only what follows the newest gap is shown, as in the classic sync.
-            if let Some(l) = timeline_lower
-                && let Some(g) = self.store.newest_gap(room_id, l, upper).await?
-            {
-                events.retain(|e| e.stream_ordering >= g);
-                more = true;
-            }
             // History visibility: under `invited` or `joined` a member does not see what was
             // said before they were invited or joined.
             events = self.filter_history_visible(user, events).await?;
@@ -3178,7 +3173,7 @@ mod tests {
             soft_failed: false,
             outlier: false,
             redacted: false,
-            redacted_thread_root: None,
+            redacted_thread: None,
             received_ts: 0,
         }
     }

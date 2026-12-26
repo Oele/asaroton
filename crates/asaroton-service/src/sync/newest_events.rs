@@ -116,6 +116,32 @@ impl Services {
         .await
     }
 
+    /// A gap (events arrived whose history we do not have) cuts a timeline: only the events from
+    /// the newest gap in `(lower, upper]` onwards are shown, and there is `more` for the client to
+    /// paginate to. It is told also when the user gets nothing of what came after the gap: what is
+    /// missing may well be for them.
+    pub(crate) async fn cut_at_gap(
+        &self,
+        room_id: &RoomId,
+        lower: Option<i64>,
+        upper: i64,
+        newest: &mut NewestEvents,
+    ) -> Result<()> {
+        // Without a lower bound only as far as is shown, for a first sync does this for every
+        // room. What lies before that the client finds by paging back.
+        let after = match (lower, newest.events.last()) {
+            (Some(lower), _) => lower,
+            (None, _) if !newest.more => i64::MIN,
+            (None, Some(oldest)) => oldest.stream_ordering - 1,
+            (None, None) => return Ok(()),
+        };
+        if let Some(gap) = self.store.newest_gap(room_id, after, upper).await? {
+            newest.events.retain(|e| e.stream_ordering >= gap);
+            newest.more = true;
+        }
+        Ok(())
+    }
+
     async fn newest_of_at_most(
         &self,
         room_id: &RoomId,
@@ -167,7 +193,7 @@ mod tests {
             soft_failed: false,
             outlier: false,
             redacted: false,
-            redacted_thread_root: None,
+            redacted_thread: None,
             received_ts: 0,
         }
     }

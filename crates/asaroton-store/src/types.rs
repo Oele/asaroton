@@ -375,11 +375,40 @@ pub struct StoredEvent {
     pub redacted: bool,
     /// The original thread of a redacted send, for read positions alone: its sender's own, and
     /// whether a receipt in a thread names an event of it. Never include it in the event or in
-    /// relation summaries.
-    pub redacted_thread_root: Option<OwnedEventId>,
+    /// relation summaries. `None`: the main timeline, but for a reaction, of which it is not known
+    /// then.
+    pub redacted_thread: Option<RedactedThread>,
     /// When this server received the event (ms; for its own, when it made it).
     pub received_ts: Ts,
 }
+
+/// The timeline that a redacted event was in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RedactedThread {
+    /// The main timeline.
+    Main,
+    /// The thread with this root.
+    Of(OwnedEventId),
+}
+
+impl RedactedThread {
+    const IN_MAIN: &str = r#"{"thread":"main"}"#;
+
+    /// As `original_json` has it.
+    pub(crate) fn kept(&self) -> String {
+        match self {
+            Self::Main => Self::IN_MAIN.to_owned(),
+            Self::Of(root) => serde_json::json!({
+                "content": { "m.relates_to": { "event_id": root, "rel_type": "m.thread" } }
+            })
+            .to_string(),
+        }
+    }
+}
+
+/// How far an event's relations are followed to find its thread, as the specification
+/// recommends.
+pub const MOST_HOPS: usize = 3;
 
 /// An event waiting for auth events that could not be obtained when it arrived.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -401,7 +430,10 @@ impl StoredEvent {
     /// Which timeline the sender read by sending this event.
     pub fn read_thread_root(&self) -> Option<OwnedEventId> {
         if self.redacted {
-            return self.redacted_thread_root.clone();
+            return match &self.redacted_thread {
+                Some(RedactedThread::Of(root)) => Some(root.clone()),
+                Some(RedactedThread::Main) | None => None,
+            };
         }
         serde_json::from_str::<ReadContent>(self.pdu.content().get())
             .ok()?
@@ -441,25 +473,29 @@ impl ReadContent {
 /// What a redaction leaves of the event from before it, for `original_json`: the thread it was in,
 /// which unread counts need, and nothing else. That there is something says it is redacted.
 pub fn kept_of_redacted(original: &str) -> String {
-    match redacted_thread_root(original) {
-        None => "{}".to_owned(),
-        Some(root) => serde_json::json!({
-            "content": { "m.relates_to": { "event_id": root, "rel_type": "m.thread" } }
-        })
-        .to_string(),
-    }
+    redacted_thread(original).map_or_else(|| "{}".to_owned(), |thread| thread.kept())
 }
 
 /// The thread a redacted event was in, from its `original_json`.
-pub(crate) fn redacted_thread_root(original: &str) -> Option<OwnedEventId> {
+pub(crate) fn redacted_thread(original: &str) -> Option<RedactedThread> {
+    if original == RedactedThread::IN_MAIN {
+        return Some(RedactedThread::Main);
+    }
+    let root = related(original)?.thread_root()?;
+    Some(RedactedThread::Of(root))
+}
+
+fn related(json: &str) -> Option<ReadContent> {
     #[derive(serde::Deserialize)]
-    struct Original {
+    struct Event {
         content: ReadContent,
     }
-    serde_json::from_str::<Original>(original)
-        .ok()?
-        .content
-        .thread_root()
+    Some(serde_json::from_str::<Event>(json).ok()?.content)
+}
+
+/// The event that the one with this JSON relates to, as [`StoredEvent::target`] has it.
+pub(crate) fn related_event(json: &str) -> Option<OwnedEventId> {
+    Some(related(json)?.relation?.event_id)
 }
 
 /// Canonical stored JSON after adding a signature, if it was changed. A malformed
@@ -1293,17 +1329,26 @@ pub struct AdminRoomTask {
 
 #[cfg(test)]
 mod tests {
-    use super::redacted_thread_root;
+    use super::{RedactedThread, kept_of_redacted, redacted_thread};
 
     #[test]
     fn only_a_thread_reply_preserves_a_thread_read_position() {
         let reply = r#"{"content":{"m.relates_to":{"rel_type":"m.thread","event_id":"$root"}}}"#;
-        assert_eq!(
-            redacted_thread_root(reply).as_deref(),
-            Some(ruma::event_id!("$root"))
-        );
-        assert!(redacted_thread_root(&reply.replace("m.thread", "m.replace")).is_none());
-        assert!(redacted_thread_root(&reply.replace("$root", "invalid")).is_none());
-        assert!(redacted_thread_root(r#"{"content":{}}"#).is_none());
+        let root = RedactedThread::Of(ruma::event_id!("$root").to_owned());
+        assert_eq!(redacted_thread(reply), Some(root));
+        assert!(redacted_thread(&reply.replace("m.thread", "m.replace")).is_none());
+        assert!(redacted_thread(&reply.replace("$root", "invalid")).is_none());
+        assert!(redacted_thread(r#"{"content":{}}"#).is_none());
+    }
+
+    #[test]
+    fn what_is_kept_of_a_redacted_event_stays_as_it_is() {
+        let root = RedactedThread::Of(ruma::event_id!("$root").to_owned());
+        for thread in [root, RedactedThread::Main] {
+            let kept = thread.kept();
+            assert_eq!(redacted_thread(&kept), Some(thread));
+            assert_eq!(kept_of_redacted(&kept), kept);
+        }
+        assert_eq!(kept_of_redacted("{}"), "{}");
     }
 }

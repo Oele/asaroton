@@ -8,6 +8,9 @@ to an edit or a deletion in the thread marks the thread as read and not the main
 reaction in the main timeline, or a new topic, marks the main timeline as read and not the
 thread.
 
+What was read by it stays read when what she did is taken back, by her or by Bo, and nothing
+else becomes so. A client sees nothing of where it was (tracker #560).
+
 Each count is asked per thread and for the room, in classic and sliding sync, as it was kept
 and worked out anew. No receipt is sent.
 
@@ -105,6 +108,42 @@ def scenario(hs, peers):
     verify(send(reader, related("m.annotation", root, key="+1"), "m.reaction"), "after her reaction to the root", (0, 0), thread)
     verify(send(writer, text("Ada, here again", **to_ada)), "after a mention there", (1, 1), thread)
     verify(put(reader, "state", "m.room.topic/", {"topic": "answers"}), "after her new topic", (0, 0), thread)
+
+    print("-- what is taken back")
+
+    def take_back(token, event):
+        return put(token, "redact", f"{quote(event, safe='')}/{uuid.uuid4().hex}", {})
+
+    def taken_back(what, event, main, threads, by=writer):
+        verify(event, f"after {what}", main, threads)
+        verify(take_back(by, event), f"after {what} is taken back", main, threads)
+        shown = request(hs, "GET", f"{path}/event/{quote(event, safe='')}", token=reader)
+        check(shown["content"] == {} and root not in str(shown), f"a client does not see where {what} was ({shown['content']})")
+
+    def reaction(event):
+        return send(reader, related("m.annotation", event, key="+1"), "m.reaction")
+
+    send(writer, text("Ada, one here", **to_ada))
+    asked = mention("Ada, one there")
+    verify(asked, "after a mention in each", (1, 1), {root: (2, 2)})
+    taken_back("her reaction in the thread", reaction(asked), (1, 1), {})
+    asked = mention("Ada, again")
+    taken_back("her reaction there, by herself,", reaction(asked), (1, 1), {}, by=reader)
+    mention("Ada, and again")
+    edit = text("* a last answer", **{"m.new_content": text("a last answer")})
+    taken_back("her edit in the thread", send(reader, {**edit, **related("m.replace", send(reader, text("an answer", **related("m.thread", root))))}), (1, 1), {})
+    mention("Ada, are you still there")
+    taken_back("her reaction to Bo's edit there", reaction(edited), (1, 1), {})
+    lost = mention("Ada, never mind")
+    asked = mention("Ada, or do")
+    verify(take_back(writer, lost), "after Bo takes one of two mentions back", (1, 1), thread)
+    taken_back("her reaction to what he took back", reaction(lost), (1, 1), {})
+    mention("Ada, the last one there")
+    here = send(writer, text("Ada, the last one here", **to_ada))
+    verify(here, "after another mention in each", (2, 2), thread)
+    taken_back("her reaction in the main timeline", reaction(here), (0, 0), thread)
+    here = send(writer, text("Ada, once more", **to_ada))
+    taken_back("her edit in the main timeline", send(reader, {**edit, **related("m.replace", send(reader, text("yes")))}), (0, 0), thread)
 
 
 if __name__ == "__main__":

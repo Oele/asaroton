@@ -474,13 +474,21 @@ async fn write_redacted(conn: &mut PgConnection, event_id: &EventId, redacted: &
             .bind(event_id.as_str())
             .fetch_optional(&mut *conn)
             .await?;
+    let mut thread = crate::redactions::ThreadSearch::new(current.as_deref().unwrap_or_default());
+    while let Some(id) = thread.next() {
+        let found = sqlx::query_as("SELECT json, original_json FROM events WHERE event_id = $1")
+            .bind(id.as_str())
+            .fetch_optional(&mut *conn)
+            .await?;
+        thread.follow(found);
+    }
     // The redacted form carries `unsigned.redacted_because`, which clients need; keep it.
     sqlx::query(
         "UPDATE events SET original_json = COALESCE(original_json, $3), json = $2 WHERE event_id = $1",
     )
     .bind(event_id.as_str())
     .bind(asaroton_core::canonical::to_string(redacted.raw()))
-    .bind(current.as_deref().map(crate::kept_of_redacted))
+    .bind(thread.kept())
     .execute(&mut *conn)
     .await?;
     for table in ["event_relations", "event_search", "event_media"] {
