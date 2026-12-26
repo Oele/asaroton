@@ -131,10 +131,14 @@ pub trait FederationHooks: Send + Sync {
         ts: u64,
         dir: asaroton_store::Direction,
     ) -> Result<Option<(ruma::OwnedEventId, u64)>>;
-    /// The preview of a URL when one was made lately (or could not be made).
-    fn kept_preview(&self, url: &str) -> Option<Result<Value>>;
-    /// Open Graph preview data for a URL, for this user.
-    async fn preview_url(&self, user: &UserId, url: &str) -> Result<Value>;
+    /// Open Graph preview data for a URL, for this user. `count` is asked before a preview is
+    /// made, not for one that was made lately, and may refuse it.
+    async fn preview_url(
+        &self,
+        user: &UserId,
+        url: &str,
+        count: &(dyn Fn() -> Result<()> + Send + Sync),
+    ) -> Result<Box<serde_json::value::RawValue>>;
     /// Ask an appservice whether it knows a user (`GET /users/{userId}`).
     async fn appservice_query_user(&self, appservice_id: &str, user: &UserId) -> Result<bool>;
     /// Ask an appservice whether it knows an alias (`GET /rooms/{alias}`).
@@ -261,10 +265,12 @@ impl FederationHooks for NoFederation {
     ) -> Result<Option<(ruma::OwnedEventId, u64)>> {
         Ok(None)
     }
-    fn kept_preview(&self, _: &str) -> Option<Result<Value>> {
-        None
-    }
-    async fn preview_url(&self, _: &UserId, _: &str) -> Result<Value> {
+    async fn preview_url(
+        &self,
+        _: &UserId,
+        _: &str,
+        _: &(dyn Fn() -> Result<()> + Send + Sync),
+    ) -> Result<Box<serde_json::value::RawValue>> {
         Err(disabled())
     }
     async fn appservice_query_user(&self, _: &str, _: &UserId) -> Result<bool> {

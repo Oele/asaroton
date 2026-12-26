@@ -1982,21 +1982,19 @@ fn previews_allowed(services: &AppState) -> Result<()> {
     }
 }
 
-/// The preview of a link: the one made in the last hour, or one that is made now, which counts
-/// towards the user's rate.
+/// The preview of a link: the one made in the last hour, or one that is made now, which alone
+/// counts towards the user's rate.
 async fn preview_of(
     services: &AppState,
     sender: &asaroton_auth::Sender,
     url: &str,
 ) -> Result<Box<serde_json::value::RawValue>> {
-    let federation = services.federation();
-    let preview = if let Some(kept) = federation.kept_preview(url) {
-        kept?
-    } else {
-        crate::ratelimit::take_preview(services, sender).await?;
-        federation.preview_url(&sender.user_id, url).await?
-    };
-    serde_json::value::to_raw_value(&preview).map_err(|e| Error::internal(e.to_string()))
+    let count = crate::ratelimit::preview_counter(services, sender).await;
+    let preview = services
+        .federation()
+        .preview_url(&sender.user_id, url, &count)
+        .await?;
+    Ok(preview)
 }
 
 pub async fn preview_url(

@@ -3,7 +3,9 @@
 use std::{
     any::TypeId,
     fmt,
+    pin::Pin,
     sync::{LazyLock, Mutex},
+    task::{Context, Poll},
     time::Duration,
 };
 
@@ -280,6 +282,66 @@ pub struct Ruma<T> {
     upload: Option<Upload>,
 }
 
+/// For how long at most what a client still sends of a request that was refused is read.
+const READ_AWAY_TIME: Duration = Duration::from_mins(2);
+
+/// The body of a client's request. When it is dropped before its end, because the request was
+/// refused, the rest is read and thrown away while the answer goes out: a connection that is
+/// closed on a client that is still sending often costs it the answer, and it would report a
+/// network error instead of the reason, or not log in again when its token has expired.
+struct ReadAway(Option<Body>);
+
+impl ReadAway {
+    fn unless_empty(body: Body) -> Body {
+        if body.is_end_stream() {
+            body
+        } else {
+            Body::new(Self(Some(body)))
+        }
+    }
+}
+
+impl axum::body::HttpBody for ReadAway {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, axum::Error>>> {
+        let Some(body) = &mut self.0 else {
+            return Poll::Ready(None);
+        };
+        let frame = std::task::ready!(Pin::new(body).poll_frame(cx));
+        if !matches!(frame, Some(Ok(_))) {
+            self.0 = None;
+        }
+        Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.as_ref().is_none_or(Body::is_end_stream)
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.0.as_ref().map(Body::size_hint).unwrap_or_default()
+    }
+}
+
+impl Drop for ReadAway {
+    fn drop(&mut self) {
+        if let Some(body) = self.0.take()
+            && !body.is_end_stream()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(tokio::time::timeout(READ_AWAY_TIME, async move {
+                let mut rest = body.into_data_stream();
+                while let Some(Ok(_)) = rest.next().await {}
+            }));
+        }
+    }
+}
+
 /// The file of an upload, still to be read. Not looked into for debug output. The mutex only
 /// makes a request with it shareable between threads, which a body by itself is not.
 struct Upload(Mutex<Body>);
@@ -504,6 +566,11 @@ where
         // --- authentication -------------------------------------------------------------
         let auth = auth_kind::<T>();
         let token = extract_token(&req);
+        let req = if auth != Auth::Server && token.is_some() {
+            req.map(ReadAway::unless_empty)
+        } else {
+            req
+        };
         // Who asked, for the request log: noted as soon as it is known, so that a request
         // refused further on is still logged with its account.
         let who = req

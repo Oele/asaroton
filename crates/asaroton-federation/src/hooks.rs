@@ -396,15 +396,14 @@ impl FederationHooks for Hooks {
             .await
     }
 
-    fn kept_preview(&self, url: &str) -> Option<asaroton_service::Result<Value>> {
+    async fn preview_url(
+        &self,
+        user: &UserId,
+        url: &str,
+        count: &(dyn Fn() -> asaroton_service::Result<()> + Send + Sync),
+    ) -> asaroton_service::Result<Box<serde_json::value::RawValue>> {
         self.0
-            .kept_preview(url)
-            .map(|kept| kept.map_err(asaroton_service::Error::from))
-    }
-
-    async fn preview_url(&self, user: &UserId, url: &str) -> asaroton_service::Result<Value> {
-        self.0
-            .preview_url(user, url)
+            .preview_url(user, url, count)
             .await
             .map_err(asaroton_service::Error::from)
     }

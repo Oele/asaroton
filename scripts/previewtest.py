@@ -10,12 +10,13 @@ title and the og: tags are, not refused. A page that cannot be fetched is a 502,
 names the site's host and the reason, not the URL.
 
 What a preview may take is limited (tracker #524): a page with thousands of og: properties gives a
-small preview that still has its title; ten requests at once for one address fetch it once; four
-pages at a time are fetched for one user, and another user's preview does not wait for them; a page
+small preview that still has its title, and a picture's type is not kept when it is long; ten
+requests at once for one address fetch it once; eight pages at a time are fetched for one user, and
+another user's preview does not wait for them, nor for what the first has waiting behind them; a page
 that could not be fetched is not tried again at once; each user has a rate for the previews that
 have to be made (429 beyond it), which one made before does not count towards; and the pictures are
 held to `media.preview_pictures_max_mib` on disk, where those fetched longest ago go first and what
-a user uploaded stays.
+a user uploaded stays. A preview whose picture had to go is made anew.
 
 The lab: a small web server on localhost (allowed to the server for this test) with an article,
 a page refused with 406, a redirect to that refusal, an article whose image is missing, and a
@@ -97,6 +98,8 @@ class Site(BaseHTTPRequestHandler):
         elif self.path == "/app":
             # A page that builds everything with JavaScript: nothing to preview.
             self.answer(200, b'<html><head><script src="/app.js"></script></head><body><div id="root"></div></body></html>')
+        elif self.path == "/typed":
+            self.answer(200, PNG, "image/" + "x" * 60_000)
         elif self.path == "/greedy":
             tags = [b'<meta property="og:a%d" content="%s">' % (n, b"clay " * 20) for n in range(6000)]
             tags[900] = b'<meta property="og:title" content="Too much to say">'
@@ -198,7 +201,7 @@ def at_once(calls):
 
 
 def limits(hs, alice, a):
-    _, b = hs.register("bob")
+    (_, b), (_, c) = hs.register("bob"), hs.register("carol")
 
     def preview(path, token=a, site=SITE):
         url = urllib.parse.quote(site + path, safe="")
@@ -209,6 +212,10 @@ def limits(hs, alice, a):
     check(st == 200 and r.get("og:title") == "Too much to say" and size < 16 * 1024,
           f"a page with 6000 properties gives a small preview, with its title ({st}, {r.get('og:title')}, {size} bytes)")
 
+    st, r = preview("/typed")
+    check(st == 200 and r.get("og:image:type") == "application/octet-stream" and len(json.dumps(r)) < 500,
+          f"a picture with a type of 60 kB is kept without it ({st}, {str(r)[:200]})")
+
     same = at_once([lambda: preview("/slow-same")] * 10)
     check(all(s == 200 and r.get("og:title") == "Slow /slow-same" for s, r, _ in same) and HITS["/slow-same"] == 1,
           f"ten requests at once for one address fetch the page once ({HITS['/slow-same']})")
@@ -216,14 +223,15 @@ def limits(hs, alice, a):
     SLOW["most"] = 0
     calls = [lambda n=n: preview(f"/slow-{n}") for n in range(8)]
 
-    def bobs():
-        time.sleep(1)  # once alice's are under way
-        return preview("/kiln?bob", b)
+    def behind(token, wait):
+        time.sleep(wait)
+        return preview("/kiln?shared", token)
 
-    *hers, (st, r, took) = at_once(calls + [bobs])
-    check(all(s == 200 for s, _, _ in hers) and SLOW["most"] == 4,
-          f"eight slow pages for one user are fetched four at a time ({SLOW['most']})")
-    check(st == 200 and took - 1 < SLOW_SECONDS - 1, f"and another user does not wait for them ({st}, {took - 1:.1f} s)")
+    # Eight slow pages for alice, then a link that waits behind them; bob asks for that link too.
+    *hers, (sta, _, hertook), (st, r, took) = at_once(calls + [lambda: behind(a, 0.5), lambda: behind(b, 1)])
+    check(all(s == 200 for s, _, _ in hers) and sta == 200 and SLOW["most"] == 8 and hertook > SLOW_SECONDS - 1,
+          f"eight pages are fetched for one user at a time ({SLOW['most']}), the ninth waits ({hertook - 0.5:.1f} s)")
+    check(st == 200 and took - 1 < SLOW_SECONDS - 2, f"another user who asks for that one does not ({st}, {took - 1:.1f} s)")
 
     # A site that answers only later: a listener that is not there yet.
     port = free_port()
@@ -255,10 +263,17 @@ def limits(hs, alice, a):
         st, r = preview(f"/shelf{n}")
         assert st == 200, (n, st, r)
         shelves.append(r["og:image"])
-    first, last, mine = picture(shelves[0]), picture(shelves[-1]), picture(uploaded)
+    until = time.monotonic() + 10
+    while (first := picture(shelves[0]))[0] != 404 and time.monotonic() < until:
+        time.sleep(0.1)
+    last, mine = picture(shelves[-1]), picture(uploaded)
     check(first[0] == 404 and last == (200, len(PNG) + PICTURE),
           f"the pictures keep to 1 MiB: the oldest is gone, the last is there ({first}, {last})")
     check(mine == (200, len(PNG) + PICTURE), f"what a user uploaded stays ({mine})")
+
+    st, r = preview("/shelf0")
+    check(st == 200 and r.get("og:image") not in (None, shelves[0]) and picture(r["og:image"])[0] == 200,
+          f"the preview whose picture is gone gets a new one ({st}, {r.get('og:image')})")
 
     # A rate per user, over all their devices.
     hs.stop()
@@ -269,6 +284,9 @@ def limits(hs, alice, a):
           f"past the user's rate a preview is refused, with when to come back ({seen}, {st}, {r})")
     st, _ = preview("/shelf0")
     check(st == 200, f"one made before is given still ({st})")
+    together = [s for s, _, _ in at_once([lambda: preview("/slow-together", c)] * 5)]
+    twice = [preview(f"/kiln?c{n}", c)[0] for n in range(3)]
+    check(together == [200] * 5 and twice == [200, 200, 429], f"five at once for one address count as one ({together}, {twice})")
     st, r = hs.req("POST", "/_matrix/client/v3/login", {
         "type": "m.login.password", "identifier": {"type": "m.id.user", "user": alice}, "password": "pwpwpwpw"})
     again = preview("/shelf4", r.get("access_token"))[0]

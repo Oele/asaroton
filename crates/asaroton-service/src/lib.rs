@@ -129,6 +129,8 @@ pub struct Services {
     pub remote_media_checked: media::SizeCheck,
     /// When the pictures of link previews were last held to theirs.
     pub preview_pictures_checked: media::SizeCheck,
+    /// Wakes the worker that holds the copies of media to their sizes.
+    media_check_due: tokio::sync::Notify,
     /// Unread counts computed so far per (room, user).
     unread_cache: notifications::UnreadCache,
     /// Sliding sync connections and what each has been sent.
@@ -230,6 +232,7 @@ impl Services {
             remote_media_permits: tokio::sync::Semaphore::new(media::REMOTE_FETCHES_AT_ONCE),
             remote_media_checked: media::SizeCheck::default(),
             preview_pictures_checked: media::SizeCheck::default(),
+            media_check_due: tokio::sync::Notify::new(),
             unread_cache: notifications::UnreadCache::default(),
             appservices,
             uia: UiaSessions::default(),

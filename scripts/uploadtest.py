@@ -48,11 +48,11 @@ def upload(hs, token, data, headers=(), path="/_matrix/media/v3/upload", method=
         return answer(sock)
 
 
-def download(hs, token, mxc):
+def download(hs, token, mxc, headers=("Content-Type",)):
     c = http.client.HTTPConnection("127.0.0.1", hs.client_port, timeout=60)
     c.request("GET", "/_matrix/client/v1/media/download/" + mxc.removeprefix("mxc://"), headers={"Authorization": f"Bearer {token}"})
     r = c.getresponse()
-    return r.status, r.read(), r.getheader("Content-Type")
+    return r.status, r.read(), *(r.getheader(h) for h in headers)
 
 
 def resident(hs):
@@ -99,6 +99,10 @@ def run(hs, peers):
         got = download(hs, a, mxc) if st == 200 else None
         check(st == 200 and got[:2] == (200, data), f"... also for an ID that was reserved ({st}, {r})")
 
+    st, r = upload(hs, a, binary, ["Content-Type: image/png"], "/_matrix/media/v3/upload?filename=a%00b.png")
+    name = download(hs, a, r["content_uri"], ["Content-Disposition"])[2] if st == 200 else None
+    check(st == 200 and "ab.png" in name, f"a NUL character in its name is left out ({st}, {name or r})")
+
     # Six files of which the last byte is held back.
     files = [os.urandom(MIB) * 40 for _ in range(6)]
     before, grown = resident(hs), 0
@@ -136,6 +140,8 @@ def run(hs, peers):
     check(st == 413 and r.get("errcode") == "M_TOO_LARGE", f"a file that says it is too large is refused before it is sent ({st}, {r})")
     st, r = upload(hs, a, bytes(110 * MIB))
     check(st == 413 and r.get("errcode") == "M_TOO_LARGE", f"a client that sends it all the same gets that answer too ({st}, {r})")
+    st, r = upload(hs, "no-such-token", bytes(30 * MIB))
+    check(st == 401 and r.get("errcode") == "M_UNKNOWN_TOKEN", f"so does one whose token is no longer known ({st}, {r})")
     sock = open_request(hs, a, "POST", "/_matrix/media/v3/upload", None)
     chunk = b"100000\r\n" + bytes(MIB) + b"\r\n"
     for _ in range(105):

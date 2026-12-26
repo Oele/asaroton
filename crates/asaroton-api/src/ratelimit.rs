@@ -26,7 +26,7 @@ pub enum Class {
     Message,
     Join,
     Invite,
-    /// Making the preview of a link, which the handler counts ([`take_preview`]).
+    /// Making the preview of a link, which the handler counts ([`preview_counter`]).
     Preview,
 }
 
@@ -243,34 +243,36 @@ pub async fn middleware(
     }
 }
 
-/// Count a preview that this server has to make for `sender`, or refuse it. It is counted per
-/// user, so that logging in more often gives no more.
-pub(crate) async fn take_preview(
-    app: &AppState,
-    sender: &asaroton_auth::Sender,
-) -> crate::Result<()> {
+/// What counts a preview that this server has to make for `sender`, or refuses it. It is counted
+/// per user, so that logging in more often gives no more.
+pub(crate) async fn preview_counter<'a>(
+    app: &'a AppState,
+    sender: &'a asaroton_auth::Sender,
+) -> impl Fn() -> asaroton_service::Result<()> + Send + Sync + 'a {
     let limits = &app.config.rate_limits;
-    if !limits.enabled
+    let free = !limits.enabled
         || app
             .appservices
             .by_token(&sender.token)
             .is_some_and(|a| !a.rate_limited)
-        || matches!(app.account_rate(&sender.user_id).await, Some((0, _)))
-    {
-        return Ok(());
-    }
+        || matches!(app.account_rate(&sender.user_id).await, Some((0, _)));
     let key = format!("user:{}", sender.user_id);
-    app.limiter
-        .check(Class::Preview, &key, limits.previews)
-        .map_err(|retry_after_ms| {
-            let mut limit = LimitExceededErrorData::new();
-            limit.retry_after = Some(RetryAfter::Delay(Duration::from_millis(retry_after_ms)));
-            crate::Error::matrix(
-                ErrorKind::LimitExceeded(limit),
-                StatusCode::TOO_MANY_REQUESTS,
-                "The request rate exceeds the current limit.",
-            )
-        })
+    move || {
+        if free {
+            return Ok(());
+        }
+        app.limiter
+            .check(Class::Preview, &key, limits.previews)
+            .map_err(|retry_after_ms| {
+                let mut limit = LimitExceededErrorData::new();
+                limit.retry_after = Some(RetryAfter::Delay(Duration::from_millis(retry_after_ms)));
+                asaroton_service::Error::matrix(
+                    ErrorKind::LimitExceeded(limit),
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "The request rate exceeds the current limit.",
+                )
+            })
+    }
 }
 
 /// Tokens are secrets: bucket keys hold a hash of them, not the token.

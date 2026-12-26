@@ -227,6 +227,7 @@ dependencies = [
  "hmac 0.12.1",
  "html-escape",
  "http",
+ "http-body",
  "percent-encoding",
  "rand 0.9.5",
  "reqwest 0.13.5",

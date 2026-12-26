@@ -18,7 +18,7 @@ Needs what scripts/fedlab.py needs. Takes a few seconds.
 
 Usage: scripts/mediacachetest.py [--keep]     (--keep leaves the work directory and database)
 """
-import os, threading, urllib.error, urllib.request
+import os, threading, time, urllib.error, urllib.request
 
 from fedlab import check, run_lab
 
@@ -69,6 +69,10 @@ def run(hs, peers):
     for n in range(1, 8):
         st, body = download(f"f{n}")
         assert st == 200 and body == files[f"f{n}"][1], (n, st)
+    # The copies are held to their size in the background, just after a fetch.
+    until = time.monotonic() + 10
+    while not hs.log_lines("the copies of media were over their size") and time.monotonic() < until:
+        time.sleep(0.1)
     before = asked("f0"), asked("f7")
     st0, body0 = download("f0")
     st7, body7 = download("f7")

@@ -227,6 +227,9 @@ impl Services {
             self.reserved_media(user, id).await?;
         }
         let arrived = ArrivingFile::receive(&self.arriving_dir(), file).await?;
+        if arrived.size < at_least {
+            return Err(broken_off("The upload is shorter than announced."));
+        }
         let server = self.config.server_name.clone();
         let now = now_ts();
         // Another upload for the same ID may have been first: only one completes it.
@@ -241,31 +244,60 @@ impl Services {
             }
             None => (random_media_id(), None),
         };
-        let (size, sha256) = arrived
-            .store_as(&self.media_path(&server, &media_id))
-            .await?;
+        let path = self.media_path(&server, &media_id);
+        let (size, sha256) = arrived.store_as(&path).await?;
         let info = MediaInfo {
             server_name: server.clone(),
             media_id: media_id.clone(),
             user_id: Some(user.to_owned()),
             content_type: Some(
-                content_type
-                    .unwrap_or("application/octet-stream")
-                    .to_owned(),
+                content_type.map_or_else(|| "application/octet-stream".to_owned(), storable),
             ),
             size: Some(i64::try_from(size).unwrap_or(i64::MAX)),
-            upload_name: filename.map(str::to_owned),
+            upload_name: filename.map(storable),
             sha256: Some(sha256),
             created_ts: existing.as_ref().map_or(now, |e| e.created_ts),
             uploaded_ts: Some(now),
             quarantined: false,
         };
-        if existing.is_some() {
-            self.store.complete_media_upload(&info).await?;
+        let recorded = if existing.is_some() {
+            self.store.complete_media_upload(&info).await
         } else {
-            self.store.create_media(&info).await?;
+            self.store.create_media(&info).await
+        };
+        if let Err(e) = recorded {
+            remove_unrecorded(&self.store, &server, &media_id, &path).await;
+            return Err(e.into());
         }
         Ok(OwnedMxcUri::from(format!("mxc://{server}/{media_id}")))
+    }
+
+    /// Stores a file that this server fetched, with its record, and gives its bytes back with how
+    /// that went. The one is not left without the other: a file that nobody knows of would never be removed. This
+    /// has a task of its own, since a request that fetches is a GET, and those stop where they
+    /// are when the client hangs up.
+    async fn store_copy(&self, info: MediaInfo, bytes: Vec<u8>) -> Result<(Vec<u8>, Result<()>)> {
+        let path = self.media_path(&info.server_name, &info.media_id);
+        let store = Arc::clone(&self.store);
+        let writing = self.closing.write();
+        let stored = tokio::spawn(async move {
+            let _writing = writing;
+            let written = async {
+                if let Some(parent) = path.parent() {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+                tokio::fs::write(&path, &bytes).await
+            };
+            let stored = match written.await {
+                Ok(()) => store.create_media(&info).await.map_err(Error::from),
+                Err(e) => Err(Error::internal(format!("writing media: {e}"))),
+            };
+            if stored.is_err() {
+                remove_unrecorded(&store, &info.server_name, &info.media_id, &path).await;
+            }
+            (bytes, stored)
+        });
+        (stored.await).map_err(|e| Error::internal(format!("storing media: {e}")))
     }
 
     /// Store the picture of a link preview under a fresh ID: local media that nobody uploaded,
@@ -273,36 +305,27 @@ impl Services {
     /// `preview_pictures_max_bytes`.
     pub async fn store_preview_picture(
         &self,
-        bytes: &[u8],
+        bytes: Vec<u8>,
         content_type: &str,
     ) -> Result<OwnedMxcUri> {
         let server = self.config.server_name.clone();
         let media_id = random_media_id();
-        let path = self.media_path(&server, &media_id);
-        if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|e| Error::internal(format!("media dir: {e}")))?;
-        }
-        tokio::fs::write(&path, bytes)
-            .await
-            .map_err(|e| Error::internal(format!("writing media: {e}")))?;
         let now = now_ts();
-        self.store
-            .create_media(&MediaInfo {
-                server_name: server.clone(),
-                media_id: media_id.clone(),
-                user_id: None,
-                content_type: Some(content_type.to_owned()),
-                size: Some(i64::try_from(bytes.len()).unwrap_or(i64::MAX)),
-                upload_name: None,
-                sha256: Some(hex::encode(Sha256::digest(bytes))),
-                created_ts: now,
-                uploaded_ts: Some(now),
-                quarantined: false,
-            })
-            .await?;
-        self.copied(MediaCopies::Previews, bytes.len()).await;
+        let info = MediaInfo {
+            server_name: server.clone(),
+            media_id: media_id.clone(),
+            user_id: None,
+            content_type: Some(content_type.to_owned()),
+            size: Some(i64::try_from(bytes.len()).unwrap_or(i64::MAX)),
+            upload_name: None,
+            sha256: Some(hex::encode(Sha256::digest(&bytes))),
+            created_ts: now,
+            uploaded_ts: Some(now),
+            quarantined: false,
+        };
+        let (bytes, stored) = self.store_copy(info, bytes).await?;
+        stored?;
+        self.copied(MediaCopies::Previews, bytes.len());
         Ok(OwnedMxcUri::from(format!("mxc://{server}/{media_id}")))
     }
 
@@ -372,8 +395,7 @@ impl Services {
         };
         drop(turn);
         if let Ok(file) = &fetched {
-            self.copied(MediaCopies::OtherServers, file.bytes.len())
-                .await;
+            self.copied(MediaCopies::OtherServers, file.bytes.len());
         }
         fetched
     }
@@ -392,13 +414,13 @@ impl Services {
         }
     }
 
-    /// After a copy of `bytes` was stored: hold its kind to its size, when that is due.
-    async fn copied(&self, copies: MediaCopies, bytes: usize) {
+    /// After a copy of `bytes` was stored: have its kind held to its size, when that is due.
+    fn copied(&self, copies: MediaCopies, bytes: usize) {
         let (Some(max), checked) = self.copies_limit(copies) else {
             return;
         };
         if checked.due(u64::try_from(bytes).unwrap_or(u64::MAX), max) {
-            self.trim_copies_logged(copies).await;
+            self.media_check_due.notify_one();
         }
     }
 
@@ -410,7 +432,7 @@ impl Services {
 
     /// Hold copies of media to their size: when they take more, remove those fetched longest
     /// ago until they take nine tenths of it. They are fetched again when asked for.
-    pub async fn trim_copies(&self, copies: MediaCopies) -> Result<()> {
+    async fn trim_copies(&self, copies: MediaCopies) -> Result<()> {
         let (Some(max), _) = self.copies_limit(copies) else {
             return Ok(());
         };
@@ -589,34 +611,22 @@ impl Services {
             .await?;
         // Cache locally. A file that could not be written must not be recorded: the record
         // would make every later request fail instead of fetching the media again.
-        let path = self.media_path(server_name, media_id);
-        if let Some(parent) = path.parent() {
-            let _ = tokio::fs::create_dir_all(parent).await;
-        }
-        if let Err(e) = tokio::fs::write(&path, &bytes).await {
+        let info = MediaInfo {
+            server_name: server_name.to_owned(),
+            media_id: media_id.to_owned(),
+            user_id: None,
+            content_type: Some(storable(&content_type)),
+            size: Some(i64::try_from(bytes.len()).unwrap_or(i64::MAX)),
+            upload_name: filename.as_deref().map(storable),
+            sha256: Some(hex::encode(Sha256::digest(&bytes))),
+            created_ts: now_ts(),
+            uploaded_ts: Some(now_ts()),
+            quarantined: false,
+        };
+        let (bytes, stored) = self.store_copy(info, bytes).await?;
+        if let Err(e) = stored {
             tracing::warn!(%server_name, media_id, error = %e, "could not cache remote media");
-            let _ = tokio::fs::remove_file(&path).await;
-            return Ok(MediaFile {
-                bytes,
-                content_type,
-                filename,
-            });
         }
-        let _ = self
-            .store
-            .create_media(&MediaInfo {
-                server_name: server_name.to_owned(),
-                media_id: media_id.to_owned(),
-                user_id: None,
-                content_type: Some(content_type.clone()),
-                size: Some(i64::try_from(bytes.len()).unwrap_or(i64::MAX)),
-                upload_name: filename.clone(),
-                sha256: Some(hex::encode(Sha256::digest(&bytes))),
-                created_ts: now_ts(),
-                uploaded_ts: Some(now_ts()),
-                quarantined: false,
-            })
-            .await;
         Ok(MediaFile {
             bytes,
             content_type,
@@ -863,6 +873,25 @@ fn generate_thumbnail(
     Ok(out.into_inner())
 }
 
+/// A name or type that somebody else chose, as the database can hold it: without NUL characters.
+fn storable(words: &str) -> String {
+    words.replace('\0', "")
+}
+
+/// Removes a file whose record could not be written. Unless it is there after all, or that
+/// cannot be told: a write whose answer was lost may have been done.
+async fn remove_unrecorded(
+    store: &asaroton_store::DynStore,
+    server: &ServerName,
+    media_id: &str,
+    path: &std::path::Path,
+) {
+    let recorded = store.get_media(server, media_id).await;
+    if recorded.is_ok_and(|info| info.is_none_or(|info| info.uploaded_ts.is_none())) {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+}
+
 fn upload_too_large() -> Error {
     Error::matrix(
         ruma::api::error::ErrorKind::TooLarge,
@@ -975,17 +1004,21 @@ pub fn start_worker(services: Arc<Services>) {
         "the most that copies of media take on disk, checked hourly"
     );
     tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_mins(5)).await;
-        match ArrivingFile::remove_broken_off(&services.arriving_dir()).await {
-            Ok(0) => {}
-            Ok(removed) => tracing::info!(removed, "removed uploads that never finished"),
-            Err(e) => tracing::warn!(error = %e, "looking for unfinished uploads failed"),
-        }
+        let mut hourly = tokio::time::Instant::now() + std::time::Duration::from_mins(5);
         loop {
+            // Sooner when a copy that was stored made it due.
+            let due = services.media_check_due.notified();
+            if tokio::time::timeout_at(hourly, due).await.is_err() {
+                hourly = tokio::time::Instant::now() + CACHE_CHECK_EVERY;
+                match ArrivingFile::remove_broken_off(&services.arriving_dir()).await {
+                    Ok(0) => {}
+                    Ok(removed) => tracing::info!(removed, "removed uploads that never finished"),
+                    Err(e) => tracing::warn!(error = %e, "looking for unfinished uploads failed"),
+                }
+            }
             for copies in [MediaCopies::OtherServers, MediaCopies::Previews] {
                 services.trim_copies_logged(copies).await;
             }
-            tokio::time::sleep(CACHE_CHECK_EVERY).await;
         }
     });
 }
