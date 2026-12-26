@@ -128,6 +128,8 @@ fn classify(method: &Method, path: &str) -> Option<Class> {
         Method::PUT if rest.starts_with("rooms/") && rest.contains("/redact/") => {
             Some(Class::Message)
         }
+        // Signing somebody's key: everybody who shares a room with them hears of it.
+        Method::POST if rest == "keys/signatures/upload" => Some(Class::Message),
         Method::POST
             if rest.starts_with("join/")
                 || rest.starts_with("rooms/") && rest.ends_with("/join") =>

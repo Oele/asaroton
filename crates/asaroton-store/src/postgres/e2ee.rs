@@ -910,6 +910,21 @@ impl E2eeStore for PostgresStore {
         Ok(())
     }
 
+    async fn delete_pushers_of_others(
+        &self,
+        user_id: &UserId,
+        app_id: &str,
+        pushkey: &str,
+    ) -> Result<()> {
+        sqlx::query("DELETE FROM pushers WHERE user_id <> $1 AND app_id = $2 AND pushkey = $3")
+            .bind(user_id.as_str())
+            .bind(app_id)
+            .bind(pushkey)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     async fn delete_pushers_except_token(
         &self,
         user_id: &UserId,

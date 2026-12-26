@@ -528,9 +528,18 @@ impl Federation {
 
     /// Looks once, after the start, for rooms whose state is mixed with that of another room, as
     /// earlier versions could store it in PostgreSQL. Such a room needs looking after by hand.
+    ///
+    /// Not in the first minutes, when the clients and the other servers come back all at once: it
+    /// reads much. A debug build, which the labs use, does not wait.
     pub(crate) fn report_foreign_state(&self) {
+        const AFTER: std::time::Duration = if cfg!(debug_assertions) {
+            std::time::Duration::ZERO
+        } else {
+            std::time::Duration::from_mins(5)
+        };
         let store = std::sync::Arc::clone(&self.services.store);
         tokio::spawn(async move {
+            tokio::time::sleep(AFTER).await;
             match store.rooms_with_foreign_state().await {
                 Ok(rooms) if rooms.is_empty() => {
                     tracing::info!("no room has the state of another room");
@@ -1396,8 +1405,9 @@ impl Federation {
         Ok(())
     }
 
-    /// The events of another room among the prev and auth events of `pdus`, as far as they
-    /// are stored: one query for them all.
+    /// The events of another room among `pdus` themselves and their prev and auth events, as far
+    /// as they are stored: one query for them all. That one of `pdus` is stored for another room
+    /// can only be in rooms of version 1 and 2, where the sender chooses the ID.
     pub(crate) async fn foreign_links(
         &self,
         room_id: &RoomId,
@@ -1405,8 +1415,8 @@ impl Federation {
     ) -> Result<HashSet<OwnedEventId>> {
         let linked: Vec<OwnedEventId> = pdus
             .iter()
-            .flat_map(|p| p.prev_events().iter().chain(p.auth_events()))
-            .cloned()
+            .flat_map(|p| p.prev_events().iter().chain(p.auth_events()).cloned())
+            .chain(pdus.iter().map(|p| p.event_id().to_owned()))
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
@@ -2036,6 +2046,7 @@ impl Federation {
                     .iter()
                     .chain(p.auth_events())
                     .any(|e| foreign.contains(e))
+                || foreign.contains(p.event_id())
             {
                 tracing::info!(event_id = %p.event_id(), %origin, %room_id, "not storing a state event: it is in, or names events of, another room");
                 continue;
@@ -2317,13 +2328,17 @@ impl Federation {
                         let Some(event_id) = data.event_ids.last().cloned() else {
                             continue;
                         };
-                        let elsewhere = services
-                            .store
-                            .rooms_of_events(std::slice::from_ref(&event_id))
+                        let thread_id = match &data.data.thread {
+                            ruma::events::receipt::ReceiptThread::Main => Some("main".to_owned()),
+                            ruma::events::receipt::ReceiptThread::Thread(id) => {
+                                Some(id.to_string())
+                            }
+                            _ => None,
+                        };
+                        if !services
+                            .is_place_for_receipt(&room_id, &event_id, thread_id.as_deref())
                             .await?
-                            .into_iter()
-                            .any(|(_, room)| room != room_id);
-                        if elsewhere {
+                        {
                             continue;
                         }
                         let ts = data.data.ts.map_or(0, |t| u64::from(t.0));
@@ -2333,16 +2348,7 @@ impl Federation {
                                 room_id: room_id.clone(),
                                 user_id: user_id.clone(),
                                 receipt_type: "m.read".into(),
-                                thread_id: match &data.data.thread {
-                                    ruma::events::receipt::ReceiptThread::Unthreaded => None,
-                                    ruma::events::receipt::ReceiptThread::Main => {
-                                        Some("main".into())
-                                    }
-                                    ruma::events::receipt::ReceiptThread::Thread(id) => {
-                                        Some(id.to_string())
-                                    }
-                                    _ => None,
-                                },
+                                thread_id,
                                 event_id,
                                 data: serde_json::json!({ "ts": ts }),
                                 stream_id: 0,

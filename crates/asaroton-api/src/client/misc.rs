@@ -359,6 +359,23 @@ pub async fn typing(
     Ok(create_typing_event::v3::Response::new())
 }
 
+async fn require_place_for_receipt(
+    services: &AppState,
+    room_id: &ruma::RoomId,
+    event_id: &ruma::EventId,
+    thread: Option<&str>,
+) -> Result<()> {
+    if services
+        .is_place_for_receipt(room_id, event_id, thread)
+        .await?
+    {
+        return Ok(());
+    }
+    Err(Error::invalid_param(
+        "The event or the thread is not in this room.",
+    ))
+}
+
 async fn store_receipt(
     services: &AppState,
     user_id: &ruma::UserId,
@@ -367,6 +384,7 @@ async fn store_receipt(
     thread: Option<String>,
     event_id: &ruma::EventId,
 ) -> Result<()> {
+    require_place_for_receipt(services, room_id, event_id, thread.as_deref()).await?;
     let at = services
         .store
         .set_receipt(Receipt {
@@ -474,6 +492,11 @@ pub async fn read_markers(
     services
         .require_joined(&req.body.room_id, &sender.user_id)
         .await?;
+    // Before the first of them is stored: a refused request changes nothing.
+    let receipts = [&req.body.read_receipt, &req.body.private_read_receipt];
+    for ev in receipts.into_iter().flatten() {
+        require_place_for_receipt(&services, &req.body.room_id, ev, None).await?;
+    }
     if let Some(ev) = &req.body.fully_read {
         let at = services
             .store

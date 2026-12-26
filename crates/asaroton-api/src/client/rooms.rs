@@ -1012,6 +1012,20 @@ pub(super) async fn lookup_alias(
     Ok(alias::get_alias::v3::Response::new(a.room_id, servers))
 }
 
+/// Whether the user's power reaches to the room's main address, and with it to how the room is
+/// found: its aliases and its place in the directory.
+async fn may_name_room(
+    services: &AppState,
+    room_id: &ruma::RoomId,
+    user: &ruma::UserId,
+) -> Result<bool> {
+    use asaroton_service::rooms::power;
+    let ctx = services.room_context(room_id).await?;
+    let alias = ruma::events::TimelineEventType::RoomCanonicalAlias;
+    Ok(power::user_power_level(&ctx.state, user, &ctx.rules)
+        >= power::event_level(&ctx.state, &alias, true))
+}
+
 pub async fn delete_alias(
     services: AppState,
     req: Ruma<alias::delete_alias::v3::Request>,
@@ -1034,22 +1048,13 @@ pub async fn delete_alias(
     }
     let is_its_own = a.creator.as_ref() == Some(&sender.user_id)
         || appservice.is_some_and(|a| a.matches_alias(alias));
-    if !is_its_own {
-        let ctx = services.room_context(&a.room_id).await?;
-        let can = asaroton_service::rooms::power::user_power_level(
-            &ctx.state,
-            &sender.user_id,
-            &ctx.rules,
-        ) >= asaroton_service::rooms::power::event_level(
-            &ctx.state,
-            &ruma::events::TimelineEventType::RoomCanonicalAlias,
-            true,
-        );
-        if !can && !sender.can_use_account_admin_role(&services.store).await? {
-            return Err(Error::forbidden(
-                "You are not allowed to delete this alias.",
-            ));
-        }
+    if !is_its_own
+        && !may_name_room(&services, &a.room_id, &sender.user_id).await?
+        && !sender.can_use_account_admin_role(&services.store).await?
+    {
+        return Err(Error::forbidden(
+            "You are not allowed to delete this alias.",
+        ));
     }
     services.store.delete_alias(&req.body.room_alias).await?;
     // Drop it from m.room.canonical_alias too, when the deleter may do so.
@@ -1135,6 +1140,13 @@ pub async fn set_visibility(
     services
         .require_joined(&req.body.room_id, &sender.user_id)
         .await?;
+    if !may_name_room(&services, &req.body.room_id, &sender.user_id).await?
+        && !sender.can_use_account_admin_role(&services.store).await?
+    {
+        return Err(Error::forbidden(
+            "You are not allowed to change whether this room is in the directory.",
+        ));
+    }
     services
         .store
         .set_room_public(&req.body.room_id, req.body.visibility == Visibility::Public)

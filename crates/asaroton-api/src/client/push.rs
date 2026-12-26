@@ -286,6 +286,18 @@ pub async fn set_pusher(
                     access_token: Some(req.sender()?.token.clone()),
                 })
                 .await?;
+            // One app on one phone: whoever was logged in there before gets no more pushes on
+            // it, unless the app says that it has several accounts.
+            if !post.append {
+                services
+                    .store
+                    .delete_pushers_of_others(
+                        user_id,
+                        &post.pusher.ids.app_id,
+                        &post.pusher.ids.pushkey,
+                    )
+                    .await?;
+            }
         }
         set_pusher::v3::PusherAction::Delete(ids) => {
             services

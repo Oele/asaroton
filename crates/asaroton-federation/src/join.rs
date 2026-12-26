@@ -714,6 +714,14 @@ impl Federation {
         // at once for the whole response (tracker #142).
         let foreign = self.foreign_links(room_id, &ordered).await?;
         for p in &ordered {
+            if foreign.contains(p.event_id()) {
+                tracing::warn!(
+                    %room_id, event_id = %p.event_id(),
+                    "not storing an event of the join response: an event of another room has the same ID"
+                );
+                unchecked.insert(p.event_id().to_owned());
+                continue;
+            }
             if let Some(other) = p.prev_events().iter().find(|e| foreign.contains(*e)) {
                 tracing::warn!(
                     %room_id, event_id = %p.event_id(), prev_event = %other,

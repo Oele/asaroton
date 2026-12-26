@@ -105,6 +105,48 @@ impl Services {
         })
     }
 
+    /// Whether a receipt can be for `event_id` and `thread` in the room. An event that is not
+    /// stored is taken: a receipt from another server can come before it. The thread is the main
+    /// timeline or one that has a reply here, as one receipt is kept for each thread that is
+    /// named.
+    pub async fn is_place_for_receipt(
+        &self,
+        room_id: &RoomId,
+        event_id: &EventId,
+        thread: Option<&str>,
+    ) -> Result<bool> {
+        let event_id = event_id.to_owned();
+        let rooms = self
+            .store
+            .rooms_of_events(std::slice::from_ref(&event_id))
+            .await?;
+        if rooms.iter().any(|(_, room)| room != room_id) {
+            return Ok(false);
+        }
+        let Some(root) = thread.filter(|thread| *thread != "main") else {
+            return Ok(true);
+        };
+        let Ok(root) = <&EventId>::try_from(root) else {
+            return Ok(false);
+        };
+        let direction = Direction::Backwards;
+        let replies = self
+            .store
+            .relations(
+                room_id,
+                root,
+                Some("m.thread"),
+                None,
+                false,
+                None,
+                None,
+                direction,
+                1,
+            )
+            .await?;
+        Ok(!replies.is_empty())
+    }
+
     /// Thread roots in a room, most recently active first.
     pub async fn threads(
         &self,

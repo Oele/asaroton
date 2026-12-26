@@ -886,7 +886,7 @@ impl RoomStore for PostgresStore {
     ) -> Result<Vec<(OwnedRoomId, Option<String>, crate::StreamOrdering)>> {
         let rows = sqlx::query(
             "SELECT r.room_id, NULLIF(r.thread_id, ''), e.stream_ordering FROM receipts r
-             JOIN events e ON e.event_id = r.event_id
+             JOIN events e ON e.event_id = r.event_id AND e.room_id = r.room_id
              WHERE r.user_id = $1 AND r.receipt_type IN ('m.read', 'm.read.private')",
         )
         .bind(user_id.as_str())

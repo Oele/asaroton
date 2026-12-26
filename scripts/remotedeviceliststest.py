@@ -292,7 +292,8 @@ def run(hs, peers):
 
     print("-- alice verifies bob")
     master = server.user(bob)["cross"]["master_key"]
-    signed = {alice: {"ed25519:USER_SIGNING": b64(os.urandom(64))}}
+    device = hs.req("GET", "/_matrix/client/v3/account/whoami", None, a_token)[1]["device_id"]
+    signed = {alice: {f"ed25519:{device}": b64(os.urandom(64))}}
     st, r = hs.req("POST", "/_matrix/client/v3/keys/signatures/upload", {bob: {next(iter(master["keys"].values())): {**master, "signatures": signed}}}, a_token)
     assert st == 200 and not r.get("failures"), r
     erin, e_token = hs.register("erin")

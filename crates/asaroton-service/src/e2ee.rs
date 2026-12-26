@@ -3,7 +3,7 @@
 //!
 //! The server never interprets key material; it stores and serves signed JSON blobs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use asaroton_store::OneTimeKeyRow;
 use ruma::{
@@ -429,6 +429,9 @@ impl Services {
         signer: &UserId,
         signed: &BTreeMap<OwnedUserId, BTreeMap<String, Value>>,
     ) -> Result<BTreeMap<OwnedUserId, BTreeMap<String, Value>>> {
+        /// An ed25519 signature is 86 characters of base64, 88 with padding.
+        const MOST_SIGNATURE: usize = 88;
+        let own_key_ids = self.signing_key_ids(signer).await?;
         let mut failures: BTreeMap<OwnedUserId, BTreeMap<String, Value>> = BTreeMap::new();
         // What the signatures change, and so who has to hear of it: the signer's own devices
         // (other servers cache them, signatures included), the signer's own cross-signing keys
@@ -439,17 +442,26 @@ impl Services {
         let mut other_users: Vec<OwnedUserId> = Vec::new();
         for (target_user, keys) in signed {
             for (target_key, obj) in keys {
-                let Some(sigs) = obj
+                // By a device or a cross-signing key of the signer: what is under any other name
+                // says nothing to anybody, and would be kept with somebody else's key.
+                let sigs: Vec<(&String, &str)> = obj
                     .get("signatures")
                     .and_then(|s| s.get(signer.as_str()))
                     .and_then(|s| s.as_object())
-                else {
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(key_id, sig)| Some((key_id, sig.as_str()?)))
+                    .filter(|(key_id, sig)| {
+                        own_key_ids.contains(*key_id) && sig.len() <= MOST_SIGNATURE
+                    })
+                    .collect();
+                if sigs.is_empty() {
                     failures.entry(target_user.clone()).or_default().insert(
                         target_key.clone(),
-                        json!({ "errcode": "M_INVALID_SIGNATURE", "error": "No signature from the uploading user." }),
+                        json!({ "errcode": "M_INVALID_SIGNATURE", "error": "No signature by a key of the uploading user." }),
                     );
                     continue;
-                };
+                }
                 // Normalise the target: a device id, or a cross-signing key by its ed25519 key id.
                 let is_device = self
                     .store
@@ -474,11 +486,9 @@ impl Services {
                     }
                 };
                 for (key_id, sig) in sigs {
-                    if let Some(sig) = sig.as_str() {
-                        self.store
-                            .add_key_signature(target_user, &target, signer, key_id, sig)
-                            .await?;
-                    }
+                    self.store
+                        .add_key_signature(target_user, &target, signer, key_id, sig)
+                        .await?;
                 }
                 if target_user != signer {
                     if !other_users.contains(target_user) {
@@ -505,6 +515,24 @@ impl Services {
             self.device_list_changed(&u, None, false).await?;
         }
         Ok(failures)
+    }
+
+    /// The IDs of the keys that `user` can sign with: those of the devices and the cross-signing
+    /// keys.
+    async fn signing_key_ids(&self, user: &UserId) -> Result<HashSet<String>> {
+        let devices = self.store.list_devices(user).await?;
+        let mut ids: HashSet<String> = devices
+            .iter()
+            .map(|d| format!("ed25519:{}", d.device_id))
+            .collect();
+        for ty in ["master", "self_signing", "user_signing"] {
+            if let Some(key) = self.store.get_cross_signing_key(user, ty).await?
+                && let Some(keys) = key.get("keys").and_then(Value::as_object)
+            {
+                ids.extend(keys.keys().cloned());
+            }
+        }
+        Ok(ids)
     }
 
     /// Map a cross-signing public key id (`ed25519:...` or bare key) to its type.

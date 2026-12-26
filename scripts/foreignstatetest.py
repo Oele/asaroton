@@ -19,7 +19,8 @@ start and nothing is built on it. Further:
   * an event of the public room that another server gives as the answer to a question about its
     own room (`/timestamp_to_event`) is not stored;
   * in rooms of version 2, where the sender chooses the ID of an event, one with the ID of an
-    event in another room is refused, and that other one stays as it was.
+    event in another room is refused, and that other one stays as it was; a room with such an
+    event in its state can be joined, without that event.
 
 Needs what scripts/fedlab.py needs. Takes about fifteen seconds.
 
@@ -206,6 +207,38 @@ def run(hs, peers):
     rows = query(f"SELECT event_id FROM events WHERE event_id = '{same_id}'")
     st, r = hs.req("GET", f"/_matrix/client/v3/rooms/{q(one)}/event/{q(same_id)}", None, c)
     check(len(rows) == 1 and r.get("content", {}).get("body") == "in the first room", f"version 2: and the first is as it was ({len(rows)}, {st})")
+
+    # A room of the other server, with that ID in its state, on a side branch: what comes after
+    # an event that is not taken is not taken either.
+    theirs, made = f"!theirs:{far.name}", []
+
+    def add(kind, state_key, content, auth, event_id=None, sender=mallory):
+        ev = signed_event_v1(far.name, far.key, "ed25519:k1", {
+            **({"event_id": event_id} if event_id else {}), "type": kind, "state_key": state_key, "room_id": theirs, "sender": sender, "content": content,
+            "prev_events": [reference_v1(made[-1])] if made else [], "auth_events": [reference_v1(e) for e in auth],
+            "depth": len(made) + 1, "origin_server_ts": int(time.time() * 1000)})
+        made.append(ev)
+        return ev
+
+    create = add("m.room.create", "", {"creator": mallory, "room_version": "2"}, [])
+    joined = add("m.room.member", mallory, {"membership": "join"}, [create])
+    levels = add("m.room.power_levels", "", {"users": {mallory: 100}}, [create, joined])
+    rules = add("m.room.join_rules", "", {"join_rule": "public"}, [create, joined, levels])
+    topic = add("m.room.topic", "", {"topic": "theirs"}, [create, joined, levels])
+    add("m.room.name", "", {"name": "theirs"}, [create, joined, levels], same_id)
+    far.routes.append((re.compile(r"/_matrix/federation/v1/make_join/[^/]+/([^?]+)"), lambda h, m: h.answer(200, {"room_version": "2", "event": {
+        "type": "m.room.member", "state_key": urllib.parse.unquote(m[1]), "room_id": theirs, "sender": urllib.parse.unquote(m[1]), "content": {"membership": "join"},
+        "prev_events": [reference_v1(topic)], "auth_events": [reference_v1(e) for e in (create, levels, rules)],
+        "depth": len(made) + 1, "origin_server_ts": int(time.time() * 1000)}})))
+    far.put_routes.append((re.compile(r"/_matrix/federation/v2/send_join/"), lambda h, m, body: h.answer(200, {
+        "origin": far.name, "event": body, "state": made, "auth_chain": [create, joined, levels, rules]})))
+    st, r = hs.req("POST", f"/_matrix/client/v3/join/{q(theirs)}?via={q(far.name)}&server_name={q(far.name)}", {}, c)
+    check(st == 200, f"version 2: a room with such an event in its state can be joined ({st}, {r.get('error', '')})")
+    st, now = hs.req("GET", f"/_matrix/client/v3/rooms/{q(theirs)}/state", None, c)
+    kinds = sorted({e["type"].removeprefix("m.room.") for e in now}) if st == 200 else now
+    check(kinds == ["create", "join_rules", "member", "power_levels", "topic"], f"version 2: and has the rest of its state ({kinds})")
+    st, r = hs.req("GET", f"/_matrix/client/v3/rooms/{q(one)}/event/{q(same_id)}", None, c)
+    check(r.get("content", {}).get("body") == "in the first room", f"version 2: and the event of the other room is still as it was ({st})")
     check(hs.proc.poll() is None, "the server is still running")
 
 

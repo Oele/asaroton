@@ -271,6 +271,26 @@ impl MySqlStore {
         Ok(result.rows_affected() == 1)
     }
 
+    pub async fn delete_pushers_of_others(
+        &self,
+        user: &UserId,
+        app_id: &str,
+        pushkey: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "DELETE FROM pushers WHERE app_hash=UNHEX(SHA2(?,256)) AND app_id=?
+             AND pushkey_hash=UNHEX(SHA2(?,256)) AND pushkey=? AND user_id<>?",
+        )
+        .bind(app_id.as_bytes())
+        .bind(app_id.as_bytes())
+        .bind(pushkey.as_bytes())
+        .bind(pushkey.as_bytes())
+        .bind(user.as_str().as_bytes())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn delete_pushers_except_token(
         &self,
         user: &UserId,

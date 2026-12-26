@@ -1392,6 +1392,13 @@ pub trait E2eeStore: Send + Sync {
     /// A delayed write after device deletion must not recreate its pusher.
     async fn set_pusher(&self, pusher: Pusher) -> Result<()>;
     async fn delete_pusher(&self, user_id: &UserId, app_id: &str, pushkey: &str) -> Result<()>;
+    /// Delete the pushers with this `app_id` and `pushkey` that are of other users.
+    async fn delete_pushers_of_others(
+        &self,
+        user_id: &UserId,
+        app_id: &str,
+        pushkey: &str,
+    ) -> Result<()>;
     /// Before each delivery, check the account lock, exact registration,
     /// unredacted event and room membership in one snapshot. Skip senders on
     /// the recipient's global ignore list. An invitation must match the current
