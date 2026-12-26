@@ -807,7 +807,7 @@ pub async fn remote_leave(
             }
             services
                 .federation()
-                .remote_leave(&user_id, &room_id, &via)
+                .remote_leave(&user_id, &room_id, &via, None)
                 .await
                 .map_err(|e| {
                     Error::matrix(

@@ -5,7 +5,7 @@ use sqlx::Row;
 use super::{PostgresStore, strings};
 use crate::{
     DestinationState, DiscoveryEntry, Error, FederationStore, OutboxItem, OutboxKind, Result, Ts,
-    now_ts,
+    decode_via, now_ts,
 };
 
 #[async_trait]
@@ -325,10 +325,11 @@ impl FederationStore for PostgresStore {
         room_id: &RoomId,
         user_id: &UserId,
         state: &[serde_json::Value],
+        via: Option<&ServerName>,
     ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO invite_state (room_id, user_id, state) VALUES ($1, $2, $3)
-             ON CONFLICT (room_id, user_id) DO UPDATE SET state = EXCLUDED.state",
+            "INSERT INTO invite_state (room_id, user_id, state, via) VALUES ($1, $2, $3, $4)
+             ON CONFLICT (room_id, user_id) DO UPDATE SET state = EXCLUDED.state, via = EXCLUDED.via",
         )
         .bind(room_id.as_str())
         .bind(user_id.as_str())
@@ -338,9 +339,27 @@ impl FederationStore for PostgresStore {
         .bind(serde_json::Value::Array(
             state.iter().filter(|e| !holds_nul(e)).cloned().collect(),
         ))
+        .bind(via.map(ServerName::as_str))
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    async fn knocked_via(
+        &self,
+        room_id: &RoomId,
+        user_id: &UserId,
+    ) -> Result<Option<OwnedServerName>> {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT via FROM invite_state WHERE room_id = $1 AND user_id = $2",
+        )
+        .bind(room_id.as_str())
+        .bind(user_id.as_str())
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten()
+        .map(decode_via)
+        .transpose()
     }
 
     async fn get_invite_state(

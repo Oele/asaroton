@@ -10,7 +10,8 @@ use sqlx::{MySqlConnection, Row, types::Json};
 
 use super::MySqlStore;
 use crate::{
-    DestinationState, DiscoveryEntry, Error, FederationStore, OutboxItem, Result, Ts, now_ts,
+    DestinationState, DiscoveryEntry, Error, FederationStore, OutboxItem, Result, Ts, decode_via,
+    now_ts,
 };
 
 mod outbox;
@@ -278,17 +279,19 @@ impl FederationStore for MySqlStore {
         room_id: &RoomId,
         user_id: &UserId,
         state: &[Value],
+        via: Option<&ServerName>,
     ) -> Result<()> {
         let room = room_id.as_str().as_bytes();
         let user = user_id.as_str().as_bytes();
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "INSERT INTO invite_state (room_id,user_id,state) VALUES (?,?,?) AS new
-            ON DUPLICATE KEY UPDATE state=new.state",
+            "INSERT INTO invite_state (room_id,user_id,state,via) VALUES (?,?,?,?) AS new
+            ON DUPLICATE KEY UPDATE state=new.state,via=new.via",
         )
         .bind(room)
         .bind(user)
         .bind(Json(state))
+        .bind(via.map(|server| server.as_str().as_bytes()))
         .execute(&mut *tx)
         .await?;
         let exact: bool = sqlx::query_scalar(
@@ -308,6 +311,28 @@ impl FederationStore for MySqlStore {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn knocked_via(
+        &self,
+        room_id: &RoomId,
+        user_id: &UserId,
+    ) -> Result<Option<OwnedServerName>> {
+        let room = room_id.as_str().as_bytes();
+        let user = user_id.as_str().as_bytes();
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT CONVERT(via USING utf8mb4) FROM invite_state WHERE
+            room_hash=UNHEX(SHA2(?,256)) AND user_hash=UNHEX(SHA2(?,256)) AND room_id=? AND user_id=?",
+        )
+        .bind(room)
+        .bind(user)
+        .bind(room)
+        .bind(user)
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten()
+        .map(decode_via)
+        .transpose()
     }
 
     async fn get_invite_state(

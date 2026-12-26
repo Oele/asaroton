@@ -1506,13 +1506,20 @@ pub trait FederationStore: FederationDiagnostics + Send + Sync {
     async fn get_discovery(&self, server_name: &ServerName) -> Result<Option<DiscoveryEntry>>;
     async fn set_discovery(&self, entry: &DiscoveryEntry) -> Result<()>;
 
-    /// Stripped state from a remote invite.
+    /// Stripped state from a remote invite, or from `via`, the server that took a knock.
     async fn set_invite_state(
         &self,
         room_id: &RoomId,
         user_id: &UserId,
         state: &[serde_json::Value],
+        via: Option<&ServerName>,
     ) -> Result<()>;
+    /// The server that took the user's knock, if that is known.
+    async fn knocked_via(
+        &self,
+        room_id: &RoomId,
+        user_id: &UserId,
+    ) -> Result<Option<OwnedServerName>>;
     async fn get_invite_state(
         &self,
         room_id: &RoomId,
@@ -1782,6 +1789,12 @@ pub fn membership_str(m: &ruma::events::room::member::MembershipState) -> String
 /// What comes after every token that begins with `line`: the rest of one is letters and digits.
 pub(crate) fn end_of_refresh_line(line: &str) -> String {
     format!("{line}\u{7f}")
+}
+
+/// `invite_state.via`.
+pub(crate) fn decode_via(raw: String) -> Result<OwnedServerName> {
+    raw.try_into()
+        .map_err(|e| Error::Corrupt(format!("invite_state.via: {e}")))
 }
 
 /// Build an `OwnedUserId`-keyed list from raw strings, skipping corrupt rows with a warning.

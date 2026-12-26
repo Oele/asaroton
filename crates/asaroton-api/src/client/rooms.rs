@@ -339,31 +339,6 @@ pub async fn leave(
             "Your account cannot decline this invitation.",
         ));
     }
-    let in_room = services
-        .store
-        .members(&req.body.room_id, Some("join"))
-        .await?
-        .iter()
-        .any(|m| services.is_local(&m.user_id));
-    if !in_room
-        && let Some(m) = services
-            .store
-            .get_membership(&req.body.room_id, &sender.user_id)
-            .await?
-        && m.membership == ruma::events::room::member::MembershipState::Invite
-        && !services.is_local(&m.sender)
-    {
-        // Rejecting a remote invite: no local members to build on, go through the inviter.
-        services
-            .federation()
-            .remote_leave(
-                &sender.user_id,
-                &req.body.room_id,
-                &[m.sender.server_name().to_owned()],
-            )
-            .await?;
-        return Ok(leave_room::v3::Response::new());
-    }
     services
         .leave_room(
             &req.body.room_id,

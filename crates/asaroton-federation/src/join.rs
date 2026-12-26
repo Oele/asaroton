@@ -32,6 +32,7 @@ use serde_json::{Value, json};
 use crate::{
     Error, Federation, Result,
     ask::{NEXT_SERVER_AFTER, first_answer, most_telling},
+    departures::leave_content,
     keys::{GatheredKeys, KeySource},
     missing::{Allowance, Prepared, StatesAt},
     receive::Outcome,
@@ -987,19 +988,30 @@ impl Federation {
 
     // ------------------------------------------------------------------ outbound leave
 
+    /// `make_leave`: how `user_id` can leave the room, says `server`.
+    pub(crate) async fn leave_template(
+        &self,
+        user_id: &UserId,
+        room_id: &RoomId,
+        server: &ServerName,
+    ) -> Result<prepare_leave_event::v1::Response> {
+        let ml = prepare_leave_event::v1::Request::new(room_id.to_owned(), user_id.to_owned());
+        self.client.send(server, ml).await
+    }
+
     /// Send the leave to one resident. Only an ordinary leave should change local state.
     async fn send_remote_leave(
         &self,
         user_id: &UserId,
         room_id: &RoomId,
         server: &ServerName,
+        template: prepare_leave_event::v1::Response,
+        reason: Option<&str>,
     ) -> Result<Pdu> {
         let services = &self.services;
-        let ml = prepare_leave_event::v1::Request::new(room_id.to_owned(), user_id.to_owned());
-        let ml_resp = self.client.send(server, ml).await?;
-        let version = ml_resp.room_version.unwrap_or(RoomVersionId::V1);
+        let version = template.room_version.unwrap_or(RoomVersionId::V1);
         let rules = room_version::rules(&version)?;
-        let template: Value = serde_json::from_str(ml_resp.event.get())?;
+        let template: Value = serde_json::from_str(template.event.get())?;
         let depth = template
             .get("depth")
             .and_then(serde_json::Value::as_u64)
@@ -1007,7 +1019,7 @@ impl Federation {
         let leave = PduBuilder::new(user_id.to_owned(), TimelineEventType::RoomMember)
             .room_id(room_id.to_owned())
             .state_key(user_id.as_str())
-            .content(&json!({ "membership": "leave" }))?
+            .content(&leave_content(reason))?
             .depth(UInt::try_from(depth).unwrap_or(UInt::MAX))
             .prev_events(EventRef::from_template(template.get("prev_events")))
             .auth_events(EventRef::from_template(template.get("auth_events")))
@@ -1030,52 +1042,78 @@ impl Federation {
         room_id: &RoomId,
         server: &ServerName,
     ) -> Option<Pdu> {
-        self.send_remote_leave(user_id, room_id, server)
-            .await
+        let undo = async {
+            let template = self.leave_template(user_id, room_id, server).await?;
+            self.send_remote_leave(user_id, room_id, server, template, None)
+                .await
+        };
+        undo.await
             .inspect_err(|error| {
                 tracing::warn!(%server, %room_id, %error, "could not undo the join on the resident server");
             })
             .ok()
     }
 
-    /// Reject an invite (or leave) in a room where we have no other members: `make_leave` /
-    /// `send_leave` through one of the given servers. An invite can always be rejected: when
-    /// none of them takes the leave (the server is gone, or no longer counts the user as
-    /// invited), it is recorded here alone.
+    /// Reject an invite, withdraw a knock (or leave) in a room where we have no other members:
+    /// `make_leave` / `send_leave` through one of the given servers. An invite and a knock can
+    /// always be ended: when none of them takes the leave (the server is gone, or no longer
+    /// counts the user as invited), it is recorded here alone.
     pub async fn leave_remote_room(
         &self,
         user_id: &UserId,
         room_id: &RoomId,
         via: &[OwnedServerName],
+        reason: Option<&str>,
     ) -> Result<()> {
-        let mut last_err = Error::Rejected("leave failed".into());
-        for server in remote_via_servers(via, &self.services.config.server_name) {
-            match self.send_remote_leave(user_id, room_id, server).await {
+        let mut candidates = remote_via_servers(via, &self.services.config.server_name).collect();
+        let mut failed = None;
+        let ask = |server| self.leave_template(user_id, room_id, server);
+        loop {
+            let (server, template) =
+                match first_answer(&mut candidates, NEXT_SERVER_AFTER, ask).await {
+                    Ok(answer) => answer,
+                    Err(error) => {
+                        failed = most_telling(failed, error);
+                        break;
+                    }
+                };
+            let sent = self.send_remote_leave(user_id, room_id, server, template, reason);
+            match sent.await {
                 Ok(leave) => {
                     self.record_remote_leave(user_id, &leave).await?;
                     self.fan_out_own_event(room_id, leave.event_id(), server)
                         .await;
                     return Ok(());
                 }
-                Err(e) => last_err = e,
+                Err(e) => failed = most_telling(failed, Some(e)),
             }
         }
-        let Some(leave) = self.leave_after_invite(user_id, room_id).await? else {
-            return Err(last_err);
+        let error = failed.unwrap_or_else(|| Error::Rejected("leave failed".into()));
+        let leave = self.leave_after_invite_or_knock(user_id, room_id, reason);
+        let Some(leave) = leave.await? else {
+            return Err(error);
         };
-        tracing::info!(%room_id, %user_id, error = %last_err, "no server took the rejection of an invite; it is recorded here only");
+        tracing::info!(%room_id, %user_id, %error, "no server took the rejection of an invite or the withdrawal of a knock; it is recorded here only");
         self.record_remote_leave(user_id, &leave).await
     }
 
-    /// The leave of a user who is invited to a room of which this server has only the invite.
-    async fn leave_after_invite(&self, user_id: &UserId, room_id: &RoomId) -> Result<Option<Pdu>> {
+    /// The leave of a user who is invited to a room, or knocks on it, of which this server has
+    /// nothing else.
+    async fn leave_after_invite_or_knock(
+        &self,
+        user_id: &UserId,
+        room_id: &RoomId,
+        reason: Option<&str>,
+    ) -> Result<Option<Pdu>> {
         let services = &self.services;
         let Some(room) = services.store.get_room(room_id).await? else {
             return Ok(None);
         };
         let rules = room_version::rules(&room.room_version)?;
-        self.leave_after_membership(user_id, room_id, &rules, |m| *m == MembershipState::Invite)
-            .await
+        self.leave_after_membership(user_id, room_id, &rules, reason, |m| {
+            matches!(m, MembershipState::Invite | MembershipState::Knock)
+        })
+        .await
     }
 
     /// The user left a room that they had joined over an invitation, without this server ever
@@ -1307,7 +1345,7 @@ impl Federation {
                     );
                     services
                         .store
-                        .set_invite_state(room_id, user_id, &stripped)
+                        .set_invite_state(room_id, user_id, &stripped, Some(server))
                         .await?;
                     services.wake_when_reportable(
                         asaroton_store::SyncStream::Events,
@@ -1948,7 +1986,7 @@ impl Federation {
             .stream_ordering;
         services
             .store
-            .set_invite_state(room_id, &invitee, &stripped_state.unwrap_or_default())
+            .set_invite_state(room_id, &invitee, &stripped_state.unwrap_or_default(), None)
             .await?;
         // The invitation's number is what the invited user's sync goes by: the wake-up waits
         // until a sync can be told about it.

@@ -21,6 +21,9 @@ use crate::{
 pub(super) const SERVER_SET_JOIN_FIELDS: &[&str] =
     &["join_authorised_via_users_server", "third_party_invite"];
 
+/// How many servers are asked to take the withdrawal of a knock, each of which may be silent.
+const MAX_SERVERS_TO_LEAVE_THROUGH: usize = 5;
+
 impl Services {
     pub async fn check_room_admission(&self, room_id: &RoomId) -> Result<()> {
         if self.store.room_admission_closed(room_id).await? {
@@ -390,16 +393,72 @@ impl Services {
             .find(|u| power::can(&ctx.state, u, "invite", &ctx.rules)))
     }
 
-    /// Leave a room (or reject an invite).
+    /// Leave a room, reject an invite or withdraw a knock, here or through the servers that are
+    /// in the room.
     pub async fn leave_room(
         &self,
         room_id: &RoomId,
         user: &UserId,
         reason: Option<&str>,
     ) -> Result<Option<StoredEvent>> {
+        let via = self.servers_to_leave_through(room_id, user).await?;
+        if !via.is_empty() {
+            self.federation()
+                .remote_leave(user, room_id, &via, reason)
+                .await?;
+            return match self.store.get_membership(room_id, user).await? {
+                Some(member) => Ok(self.store.get_event(&member.event_id).await?),
+                None => Ok(None),
+            };
+        }
         let _guard = self.lock_room(room_id).await;
         let mut ctx = self.room_context(room_id).await?;
         self.leave_locked(&mut ctx, user, reason).await
+    }
+
+    /// The servers that can end the invitation or the knock of a user in a room that nobody of
+    /// this server is in, the likeliest first. None when this server can do that itself.
+    async fn servers_to_leave_through(
+        &self,
+        room_id: &RoomId,
+        user: &UserId,
+    ) -> Result<Vec<OwnedServerName>> {
+        let Some(member) = self.store.get_membership(room_id, user).await? else {
+            return Ok(vec![]);
+        };
+        let knocks = member.membership == MembershipState::Knock;
+        if !knocks
+            && (member.membership != MembershipState::Invite || self.is_local(&member.sender))
+        {
+            return Ok(vec![]);
+        }
+        let joined = self.store.members(room_id, Some("join")).await?;
+        if joined.iter().any(|m| self.is_local(&m.user_id)) {
+            return Ok(vec![]);
+        }
+        if !knocks {
+            return Ok(vec![member.sender.server_name().to_owned()]);
+        }
+        // The one that took the knock. It may be gone or have left the room: then whoever else
+        // is known to have been in it.
+        let mut via = Vec::from_iter(self.store.knocked_via(room_id, user).await?);
+        let state = self.store.get_invite_state(room_id, user).await?;
+        let senders = state.iter().flatten().filter_map(|event| {
+            let sender = event.get("sender")?.as_str()?;
+            <&UserId>::try_from(sender).ok()
+        });
+        let known = (joined.iter().map(|m| m.user_id.server_name()))
+            .chain(senders.map(UserId::server_name))
+            .chain(room_id.server_name());
+        for server in known {
+            if via.len() == MAX_SERVERS_TO_LEAVE_THROUGH {
+                break;
+            }
+            if *server != self.config.server_name && !via.iter().any(|known| known == server) {
+                via.push(server.to_owned());
+            }
+        }
+        Ok(via)
     }
 
     pub(crate) async fn leave_locked(
