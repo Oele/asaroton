@@ -170,6 +170,7 @@ if __name__ == "__main__":
         PORT = gateway.server_port
         threading.Thread(target=gateway.serve_forever, daemon=True).start()
         try:
-            run_lab(["mock"], run, federation_extra='disabled = true\nallowed_internal_ranges = ["127.0.0.0/8"]\n')
+            run_lab(["mock"], run, federation_extra='disabled = true\nallowed_internal_ranges = ["127.0.0.0/8"]\n',
+                extra_config='[push]\nbadge = "messages"\n')
         finally:
             gateway.shutdown()

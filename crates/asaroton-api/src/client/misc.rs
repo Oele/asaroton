@@ -49,6 +49,9 @@ pub async fn set_global_account_data(
         .await?;
     // Settles whether a sync that should carry it was too early (tracker issue 56).
     tracing::debug!(user = %sender.user_id, %ty, stream = at, "global account data set");
+    if ty == "m.ignored_user_list" {
+        services.unread_may_be_lower(&sender.user_id);
+    }
     services.wake_when_reportable(
         SyncStream::AccountData,
         at,
@@ -422,6 +425,7 @@ async fn store_receipt(
     let Some(at) = stored else {
         return Ok(());
     };
+    services.unread_may_be_lower(user_id);
     // A private receipt is news for the user alone.
     let private = receipt_type == "m.read.private";
     let news = if private {

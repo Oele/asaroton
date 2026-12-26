@@ -12,6 +12,7 @@ pub mod admin_tasks;
 pub mod announcements;
 pub mod appservice;
 pub mod background;
+pub mod badges;
 pub mod closing;
 pub mod config;
 pub mod cross_signing_reset;
@@ -115,6 +116,8 @@ pub struct Services {
     pub closing: closing::Closing,
     pub typing: typing::TypingState,
     pub presence: presence::PresenceMap,
+    /// Whose number on the app's icon may have gone down.
+    pub badges: badges::Badges,
     /// How far the push worker is.
     pub push_progress: push_progress::PushProgress,
     /// This server's events on their way into the queues for the other servers.
@@ -267,6 +270,7 @@ impl Services {
             closing: closing::Closing::new(),
             typing: typing::TypingState::default(),
             presence: presence::PresenceMap::default(),
+            badges: badges::Badges::default(),
             push_progress: push_progress::PushProgress::default(),
             fan_outs: fan_out::FanOuts::default(),
             exchanged: replaced_tokens::Exchanged::default(),

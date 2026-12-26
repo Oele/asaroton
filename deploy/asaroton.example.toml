@@ -133,6 +133,12 @@ mode = "word"
 # fill the disk by asking for other servers' large files.
 # remote_cache_max_mib = 10240
 
+[push]
+# What the number that a push brings for the app's icon counts: "rooms" (the default), the rooms
+# with something unread, as most clients show it, or "messages", all unread messages, of which the
+# specification speaks.
+# badge = "rooms"
+
 # Voice and video calls: the LiveKit SFU this server offers (MSC4195). Asaroton signs the SFU
 # tokens itself, relays the SFU's signalling and writes its livekit.yaml with
 # `asaroton livekit-config`; see docs/deployment.md.

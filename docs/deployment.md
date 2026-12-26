@@ -494,6 +494,13 @@ proxy; Asaroton answers them with an error when delegation is on. Clients discov
 - A signature on an event counts only while its key was valid: in room versions 5 and later
   an event dated after the validity its server states for the signing key is refused, as
   the specification requires.
+- The number that a push brings for the app's icon (`counts.unread`) is that of the rooms with
+  something unread, as most clients show it; `[push] badge = "messages"` makes it that of the
+  unread messages, of which the specification speaks. When it goes down because the user read on
+  another device, left a room or a message was removed, the user's push gateways get a
+  notification with the number alone: once there was nothing more to read for five seconds, or
+  after half a minute, and only if they were told a higher number since the server started. Zero
+  is sent as `0`, not left out.
 - URL previews can be switched off with `[media] url_previews = false`: `/media/preview_url`
   then answers 403 `M_FORBIDDEN`, and the `m.preview_url` capability tells clients (Matrix
   v1.20) so that they stop asking. The pictures of previews are held to `[media]

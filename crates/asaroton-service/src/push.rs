@@ -390,6 +390,7 @@ impl Services {
         let json = serde_json::to_value(rules)?;
         let at = self.store.set_push_rules(user_id, &json).await?;
         self.remember_push_rules(user_id, Arc::new((rules.clone(), at)));
+        self.unread_may_be_lower(user_id);
         self.wake_when_reportable(
             asaroton_store::SyncStream::AccountData,
             at,

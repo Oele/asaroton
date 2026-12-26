@@ -105,4 +105,5 @@ def exercise(hs, port, pushed, arrived):
 
 
 if __name__ == "__main__":
-    run_lab([], scenario, federation_extra='disabled = true\nallowed_internal_ranges = ["127.0.0.0/8"]\n')
+    run_lab([], scenario, federation_extra='disabled = true\nallowed_internal_ranges = ["127.0.0.0/8"]\n',
+            extra_config='[push]\nbadge = "messages"\n')

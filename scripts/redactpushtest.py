@@ -121,4 +121,5 @@ def exercise(hs, port, pushed, arrived):
 
 if __name__ == "__main__":
     postgres_only("a table lock on pushers pauses the push worker")
-    run_lab([], scenario, federation_extra='disabled = true\nallowed_internal_ranges = ["127.0.0.1/32"]\n')
+    run_lab([], scenario, federation_extra='disabled = true\nallowed_internal_ranges = ["127.0.0.1/32"]\n',
+            extra_config='[push]\nbadge = "messages"\n')

@@ -9,6 +9,10 @@
 //! notifications. A pusher gets its notifications in the order of the events, except that
 //! those of a catch-up can come after newer ones.
 //!
+//! A pusher that was told a number for the app's icon gets a notification with the number alone
+//! when it went down (see [`asaroton_service::badges`]). It is worked out when its turn in the
+//! queue comes: an older number never arrives after a newer one.
+//!
 //! What was dealt with and what still waits is kept in `Services::push_progress`: a stopping
 //! server lets the queues run dry, and the next process begins with a catch-up over what was
 //! left, also after a crash.
@@ -26,7 +30,9 @@ use asaroton_service::{
 };
 use asaroton_store::{PushRecipient, Pusher, StoredEvent};
 use futures::StreamExt;
-use ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, events::StateEventType};
+use ruma::{
+    EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId, events::StateEventType,
+};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 
@@ -103,8 +109,32 @@ struct QueuedNotification {
     body: Value,
 }
 
-/// Keep the registration as it was when this notification was made.
-type PushJob = (Arc<Pusher>, Arc<QueuedNotification>);
+/// What waits in a pusher's queue.
+enum PushJob {
+    /// Keep the registration as it was when this notification was made.
+    Event(Arc<Pusher>, Arc<QueuedNotification>),
+    /// To look at the number on the icon.
+    Number,
+}
+
+/// The number that each pusher of a user was told last; `None` while none has arrived yet.
+type Told = HashMap<OwnedUserId, HashMap<PusherKey, Option<u64>>>;
+
+/// How many times a notification is tried: one that is about an event, and one with the number
+/// alone, which the next one makes up for.
+const ATTEMPTS: u32 = 3;
+const ATTEMPTS_FOR_A_NUMBER: u32 = 2;
+
+/// What became of a notification.
+#[derive(PartialEq, Eq)]
+enum Delivery {
+    /// The gateway took it.
+    Taken,
+    /// It is not wanted any more, or the gateway fails.
+    Dropped,
+    /// The server stops and the gateway does not take it: the next process tries again.
+    Left,
+}
 
 /// The users who have a pusher. Most users have none; the set is kept here rather than queried
 /// per member per event, read again when a pusher is set or removed, and every few seconds for
@@ -154,6 +184,7 @@ struct Pushing {
     outbound: Outbound,
     queues: Arc<PerKeyQueues<PusherKey, PushJob>>,
     claims: Arc<Claims>,
+    told: Arc<parking_lot::Mutex<Told>>,
 }
 
 /// The events of catch-up ranges that the live worker or the catch-up has taken on: whichever
@@ -199,8 +230,16 @@ impl Pushing {
     fn enqueue(&self, (pusher, notification): Push) {
         let key = key_of(&pusher);
         self.services.push_progress.queued(&key, notification.at);
-        let (start, dropped) = self.queues.push(&key, (Arc::new(pusher), notification));
-        if let Some((_, dropped)) = dropped {
+        let mut told = self.told.lock();
+        let of_user = told.entry(key.0.clone()).or_default();
+        of_user.entry(key.clone()).or_default();
+        drop(told);
+        self.enqueue_job(key, PushJob::Event(Arc::new(pusher), notification));
+    }
+
+    fn enqueue_job(&self, key: PusherKey, job: PushJob) {
+        let (start, dropped) = self.queues.push(&key, job);
+        if let Some(PushJob::Event(_, dropped)) = dropped {
             self.services.push_progress.delivered(&key, dropped.at);
             tracing::warn!(user = %key.0, app = %key.1, "push gateway too far behind: its oldest notification was dropped");
         }
@@ -208,15 +247,82 @@ impl Pushing {
             let this = self.clone();
             tokio::spawn(async move {
                 let progress = &this.services.push_progress;
-                while let Some((pusher, notification)) = this.queues.next(&key) {
-                    if !deliver(&this.services, &this.outbound, &pusher, &notification).await {
-                        progress.give_up(&key);
-                        return;
+                while let Some(job) = this.queues.next(&key) {
+                    let PushJob::Event(pusher, notification) = job else {
+                        if let Err(e) = this.tell_lower_number(&key).await {
+                            tracing::warn!(user = %key.0, app = %key.1, error = %e, "could not look at the number on the icon");
+                        }
+                        continue;
+                    };
+                    let (body, event) = (&notification.body, Some(&*notification));
+                    match deliver(&this.services, &this.outbound, &pusher, body, event).await {
+                        Delivery::Taken => this.was_told(&key, body),
+                        Delivery::Dropped => {}
+                        Delivery::Left => {
+                            progress.give_up(&key);
+                            return;
+                        }
                     }
                     progress.delivered(&key, notification.at);
                 }
             });
         }
+    }
+
+    fn was_told(&self, key: &PusherKey, body: &Value) {
+        if let Some(told) = (self.told.lock().get_mut(&key.0)).and_then(|of| of.get_mut(key)) {
+            *told = body["counts"]["unread"].as_u64();
+        }
+    }
+
+    /// Has the pushers of these users look at the number on the icon, as far as they were told
+    /// one, or are about to be.
+    fn look_at_numbers(&self, users: Vec<OwnedUserId>) {
+        for user in users {
+            let keys: Vec<PusherKey> = (self.told.lock().get(&user))
+                .map(|of| of.keys().cloned().collect())
+                .unwrap_or_default();
+            for key in keys {
+                self.enqueue_job(key, PushJob::Number);
+            }
+        }
+    }
+
+    /// Tells a pusher the number on the icon, if that is lower than what it was told last.
+    async fn tell_lower_number(&self, key: &PusherKey) -> ServiceResult<()> {
+        let services = &self.services;
+        let last = (self.told.lock().get(&key.0)).and_then(|of| *of.get(key)?);
+        let Some(last) = last.filter(|n| *n > 0 && !services.closing.has_begun()) else {
+            return Ok(());
+        };
+        let pushers = services.store.pushers(&key.0).await?;
+        let Some(pusher) = pushers
+            .iter()
+            .find(|p| p.kind == "http" && key_of(p) == *key)
+        else {
+            let mut told = self.told.lock();
+            if let Some(of_user) = told.get_mut(&key.0) {
+                of_user.remove(key);
+                if of_user.is_empty() {
+                    told.remove(&key.0);
+                }
+            }
+            return Ok(());
+        };
+        let user = services.store.get_user(&key.0).await?;
+        if !pusher.enabled || user.is_none_or(|u| u.is_locked || u.is_deactivated) {
+            return Ok(());
+        }
+        let unread = services.badge_count(&key.0).await?;
+        if unread < last {
+            // Also when it is zero, which the specification would leave out: without it there is
+            // nothing in the notification that a gateway could act on.
+            let body = json!({ "counts": { "unread": unread }, "prio": "low" });
+            if deliver(services, &self.outbound, pusher, &body, None).await == Delivery::Taken {
+                self.was_told(key, &body);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -382,9 +488,17 @@ async fn worker(services: Arc<Services>, outbound: Outbound) {
         outbound,
         queues: Arc::new(PerKeyQueues::new(MOST_QUEUED_PER_PUSHER)),
         claims: Arc::default(),
+        told: Arc::default(),
     };
     let (catch_up, catch_ups) = mpsc::unbounded_channel();
     tokio::spawn(catch_up_worker(pushing.clone(), catch_ups));
+    let numbers = pushing.clone();
+    tokio::spawn(async move {
+        loop {
+            let users = numbers.services.badges.settled().await;
+            numbers.look_at_numbers(users);
+        }
+    });
     let rx = services.notifier.subscribe();
     let floor = services
         .store
@@ -564,6 +678,13 @@ async fn pushes_for_event(
         Invitee,
     }
 
+    // Who writes has read what came before, and in a room that one left nothing is unread.
+    services.unread_may_be_lower(ev.pdu.sender());
+    if ev.pdu.event_type() == &ruma::events::TimelineEventType::RoomMember
+        && let Some(member) = ev.pdu.state_key().and_then(|k| <&UserId>::try_from(k).ok())
+    {
+        services.unread_may_be_lower(member);
+    }
     // A redaction can land before either worker reads the original event.
     // A rule matching only its type would still wake the device for it.
     if ev.redacted {
@@ -592,6 +713,13 @@ async fn pushes_for_event(
                     .map(|m| (m.event_id.as_ref(), m.stream_ordering)),
             ) {
                 recipients.push((invitee, Recipient::Invitee));
+            }
+        }
+    }
+    if ev.pdu.event_type() == &ruma::events::TimelineEventType::RoomRedaction {
+        for (user_id, _) in &recipients {
+            if with_pushers.contains(user_id) {
+                services.unread_may_be_lower(user_id);
             }
         }
     }
@@ -695,7 +823,7 @@ fn invitee_of(pdu: &asaroton_core::Pdu) -> Option<OwnedUserId> {
     OwnedUserId::try_from(pdu.state_key()?).ok()
 }
 
-/// Unread notifications across every joined room (the badge count).
+/// The number on the app's icon.
 async fn unread_total(services: &Services, user: &ruma::UserId) -> u64 {
     services.badge_count(user).await.unwrap_or(0)
 }
@@ -747,16 +875,17 @@ async fn build_notification(
     Ok(n)
 }
 
-/// POST the notification to one pusher's gateway. Its reply applies to that registration.
-/// False when the server stops and the gateway does not take it: the next process tries again.
+/// POST a notification to one pusher's gateway: about an event, or with the number for the icon
+/// alone. The gateway's reply applies to that registration.
 async fn deliver(
     services: &Services,
     outbound: &Outbound,
     pusher: &Pusher,
-    notification: &QueuedNotification,
-) -> bool {
+    body: &Value,
+    event: Option<&QueuedNotification>,
+) -> Delivery {
     let Some(url) = pusher.data.get("url").and_then(Value::as_str) else {
-        return true;
+        return Delivery::Dropped;
     };
     // The gateway URL is the user's choice: it may only lead to a public address (or one
     // the operator exempted).
@@ -765,18 +894,21 @@ async fn deliver(
         Err(error) => {
             // The parser reports the reason without the potentially sensitive gateway URL.
             tracing::warn!(user = %pusher.user_id, app = %pusher.app_id, %error, "not pushing to this gateway");
-            return true;
+            return Delivery::Dropped;
         }
     };
     let format = pusher.data.get("format").and_then(Value::as_str);
-    let mut n = notification.body.clone();
-    n["event_id"] = json!(notification.event_id);
+    let mut n = body.clone();
+    if let Some(event) = event {
+        n["event_id"] = json!(event.event_id);
+    }
     // The tweaks go to the device whatever the format: an `event_id_only` push rings too.
     let tweaks = n
         .as_object_mut()
         .and_then(|o| o.remove("tweaks"))
         .unwrap_or_else(|| json!({}));
     if format == Some("event_id_only")
+        && event.is_some()
         && let Some(o) = n.as_object_mut()
     {
         o.retain(|k, _| matches!(k.as_str(), "event_id" | "room_id" | "counts"));
@@ -795,15 +927,20 @@ async fn deliver(
     }]);
     let body = json!({ "notification": n });
     let mut delay = Duration::from_secs(1);
-    for attempt in 0..3 {
+    let attempts = event.map_or(ATTEMPTS_FOR_A_NUMBER, |_| ATTEMPTS);
+    for attempt in 1..=attempts {
         // The recipient may have ignored the sender, or the account lock,
         // membership, event or registration may have changed since selection.
-        let response = match services
-            .store
-            .push_is_current(pusher, &notification.event_id, notification.recipient)
-            .await
-        {
-            Ok(false) => return true,
+        let is_current = match event {
+            Some(event) => {
+                (services.store)
+                    .push_is_current(pusher, &event.event_id, event.recipient)
+                    .await
+            }
+            None => Ok(true),
+        };
+        let response = match is_current {
+            Ok(false) => return Delivery::Dropped,
             Ok(true) => Some(
                 outbound
                     .request(reqwest::Method::POST, target.clone())
@@ -838,7 +975,7 @@ async fn deliver(
                         }
                     }
                 }
-                return true;
+                return Delivery::Taken;
             }
             Some(Ok(resp)) => {
                 tracing::debug!(user = %pusher.user_id, app = %pusher.app_id, status = %resp.status(), attempt, "push gateway error");
@@ -852,10 +989,12 @@ async fn deliver(
         }
         tokio::select! {
             () = tokio::time::sleep(delay) => delay *= 2,
-            () = services.closing.begun() => return attempt == 2,
+            () = services.closing.begun() => {
+                return if attempt < attempts { Delivery::Left } else { Delivery::Dropped };
+            }
         }
     }
-    true
+    Delivery::Dropped
 }
 
 /// The most of a push gateway's answer that is read: it is a short list of rejected pushkeys.

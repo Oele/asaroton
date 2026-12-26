@@ -36,7 +36,9 @@ def with_gateway(hs, exercise):
                 return
             notice = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["notification"]
             with arrived:
-                pushed.setdefault(notice["event_id"], notice)
+                # Without an event it is the number for the app's icon alone.
+                if "event_id" in notice:
+                    pushed.setdefault(notice["event_id"], notice)
                 arrived.notify_all()
             reply = b'{"rejected":[]}'
             self.send_response(200)
@@ -183,4 +185,5 @@ def exercise(hs, port, pushed, arrived):
 
 
 if __name__ == "__main__":
-    run_lab([], scenario, federation_extra='disabled = true\nallowed_internal_ranges = ["127.0.0.0/8"]\n')
+    run_lab([], scenario, federation_extra='disabled = true\nallowed_internal_ranges = ["127.0.0.0/8"]\n',
+            extra_config='[push]\nbadge = "messages"\n')

@@ -154,6 +154,7 @@ impl Services {
             .store
             .unsubscribe_thread(user_id, room_id, root, at)
             .await?;
+        self.unread_may_be_lower(user_id);
         self.wake_when_reportable(
             asaroton_store::SyncStream::ThreadSubscriptions,
             position,
