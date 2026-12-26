@@ -145,7 +145,9 @@ impl AppserviceRegistry {
                     other.id, r.id
                 )));
             }
-            if r.as_token.is_empty() || r.hs_token.is_empty() {
+            let url = r.url.clone().filter(|u| !u.is_empty());
+            // The hs_token is what this server shows to the appservice, if it has an address.
+            if r.as_token.is_empty() || (url.is_some() && r.hs_token.is_empty()) {
                 return Err(Error::internal(format!(
                     "the appservice {} has an empty token",
                     r.id
@@ -158,7 +160,7 @@ impl AppserviceRegistry {
             };
             list.push(Arc::new(Appservice {
                 id: r.id.clone(),
-                url: r.url.clone().filter(|u| !u.is_empty()),
+                url,
                 as_token: r.as_token.clone(),
                 hs_token: r.hs_token.clone(),
                 sender,
@@ -485,7 +487,7 @@ mod tests {
         let registry = |of: &[(&str, &str)]| {
             let registration = |(id, token): &(&str, &str)| -> Registration {
                 serde_json::from_value(serde_json::json!({
-                    "id": id, "as_token": token, "hs_token": "hs", "sender_localpart": id
+                    "id": id, "as_token": token, "hs_token": "", "sender_localpart": id
                 }))
                 .unwrap()
             };
@@ -502,6 +504,13 @@ mod tests {
         ] {
             assert!(registry(wrong).is_err(), "{wrong:?}");
         }
+        // With an address it needs an hs_token too.
+        let called = serde_json::json!({
+            "id": "a", "as_token": "one", "hs_token": "", "sender_localpart": "a",
+            "url": "http://localhost:1"
+        });
+        let called: Registration = serde_json::from_value(called).unwrap();
+        assert!(AppserviceRegistry::new(&[called], ruma::server_name!("example.org")).is_err());
     }
 
     #[test]

@@ -1099,9 +1099,15 @@ pub(crate) fn load_appservices(
         files.extend(found);
     }
     let mut out = Vec::new();
+    let mut texts = std::collections::HashSet::new();
     for f in files {
         let text = std::fs::read_to_string(&f)
             .map_err(|e| anyhow::anyhow!("reading appservice registration {}: {e}", f.display()))?;
+        // Named in the list and also in the directory, or a copy next to it.
+        if !texts.insert(text.clone()) {
+            tracing::info!(file = %f.display(), "this appservice registration was read already");
+            continue;
+        }
         let reg = parse_registration(&text)
             .map_err(|e| anyhow::anyhow!("parsing appservice registration {}: {e}", f.display()))?;
         tracing::info!(id = %reg.id, file = %f.display(), "loaded appservice registration");
@@ -1288,6 +1294,27 @@ protocols:
         let reg =
             parse_registration("id: x\nas_token: a\nhs_token: b\nsender_localpart: bot\n").unwrap();
         assert!(reg.url.is_none() && reg.namespaces.users.is_empty() && reg.rate_limited.is_none());
+    }
+
+    #[test]
+    fn a_registration_that_is_named_twice_is_read_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, id: &str| {
+            let text = format!("id: {id}\nas_token: {id}\nhs_token: b\nsender_localpart: bot\n");
+            std::fs::write(dir.path().join(name), text).unwrap();
+        };
+        file("one.yaml", "one");
+        file("one.yml", "one");
+        file("two.yaml", "two");
+        let at = dir.path().display();
+        let config: Config = toml::from_str(&format!(
+            "server_name = \"example.org\"\ndatabase_url = \"postgres://x/y\"\n\
+             [appservices]\nregistration_dir = \"{at}\"\nregistration_files = [\"{at}/two.yaml\"]\n"
+        ))
+        .unwrap();
+        let read = load_appservices(&config).unwrap();
+        let ids: Vec<_> = read.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["two", "one"]);
     }
 
     #[test]

@@ -210,7 +210,8 @@ impl Services {
         let mut looked_up = 0;
         let mut shown = HashSet::new();
         for row in rows.iter().rev().filter(wanted) {
-            // Whatever came in since they joined was said while they were there.
+            // What came in since they joined was as good as always said while they were there,
+            // and for a count that is enough.
             let since_joined = room.joined_at.is_some_and(|at| row.stream_ordering > at);
             let seen = match row.state_group {
                 _ if since_joined => true,
@@ -277,10 +278,11 @@ impl Services {
         };
 
         // m.thread: summary of the thread rooted here.
-        let latest = match shown("m.thread").next_back() {
-            Some(latest) => self.store.get_event(&latest.event_id).await?,
-            None => None,
-        };
+        // Its text goes along, so for the latest one the time it came in is not enough: another
+        // server can send something late that was said before the user joined.
+        let latest = self
+            .first_in_sight(shown("m.thread").rev(), user, sight)
+            .await?;
         if let Some(latest_ev) = latest {
             let latest_ev = match erasure.copy_of(self, &latest_ev).await? {
                 Some(copy) => copy,
