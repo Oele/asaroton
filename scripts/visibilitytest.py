@@ -8,6 +8,8 @@ one that shows its members who is invited:
     `/state`, `/members`, the state of `/context` and the members of `/messages`;
   * their view of what was said before they left does not tell what came after: no later reply or
     edit in `unsigned`, `/relations` and `/threads`, no thread that began later;
+  * in a room that shows its members what was said since they joined, `/members?at=` a moment before
+    that tells who was there when they joined, not who came and went earlier;
   * who is only invited gets none of the relations and threads either;
   * who declined an invitation reads no state, unless the room shows it to the invited;
   * paging back past the moment that a room's history was opened stops there, also when the filter
@@ -80,6 +82,37 @@ def run(hs, peers):
 
     def bodies(events):
         return [e["content"]["body"] for e in events if e["type"] == "m.room.message" and "body" in e["content"]]
+
+    # ---------------------------------------------------------------- who came and went before
+    _, here = create(preset="public_chat", initial_state=[
+        {"type": "m.room.history_visibility", "state_key": "", "content": {"history_visibility": "joined"}}])
+
+    def members_at(token, at):
+        chunk = call("GET", f"{here}/members?at={quote(at)}", None, token)["chunk"]
+        return {e["state_key"]: e["content"]["membership"] for e in chunk}
+
+    def sync_now(token):
+        return call("GET", f"{API}/sync?timeout=0", None, token)
+
+    call("POST", f"{here}/join", {}, c)
+    with_carol = sync_now(a)["next_batch"]
+    call("POST", f"{here}/leave", {}, c)
+    call("POST", f"{here}/join", {}, b)
+    view = sync_now(b)["rooms"]["join"]
+    own_batch = next(r["timeline"]["prev_batch"] for r in view.values())
+    call("POST", f"{here}/join", {}, d)
+    for name, at in (("when Carol was there", with_carol), ("the start of his first sync", own_batch)):
+        seen = members_at(b, at)
+        check(seen.get(carol) != "join" and seen.get(bob) == "join" and dave not in seen,
+              f"the members at {name} are for Bob those of when he joined ({seen})")
+    seen = members_at(a, with_carol)
+    check(seen == {alice: "join", carol: "join"}, f"Alice, who was there, gets them as they were ({seen})")
+    seen = members_at(b, sync_now(b)["next_batch"])
+    check(seen.get(dave) == "join", f"and Bob those of now ({seen})")
+    call("POST", f"{here}/leave", {}, b)
+    call("POST", f"{here}/leave", {}, d)
+    seen = members_at(b, with_carol)
+    check(seen.get(carol) != "join" and seen.get(dave) == "join", f"after he left those of when he did ({seen})")
 
     # ---------------------------------------------------------------- a room that was left
     room, here = create(name="then", invite=[bob, carol])

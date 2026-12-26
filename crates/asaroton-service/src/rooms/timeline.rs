@@ -1136,7 +1136,8 @@ impl Services {
     }
 
     /// Room state as of a stream token (`/members?at=`), with the same visibility rules as
-    /// `room_state`.
+    /// `room_state`. For a moment that the room's history visibility keeps from the user it is
+    /// the state as of their join, or as of when they left.
     pub async fn room_state_at(
         &self,
         room_id: &RoomId,
@@ -1153,9 +1154,23 @@ impl Services {
             .store
             .room_events_in_range(room_id, bound + 1, None, Direction::Backwards, 1)
             .await?;
-        let Some(ev) = latest.into_iter().next() else {
+        let Some(mut ev) = latest.into_iter().next() else {
             return Ok(Vec::new());
         };
+        // Who was in the room at a moment that the user does not see is not for them either.
+        // Clients do ask: the `prev_batch` of a first sync lies before the user's own join.
+        if !self.in_sight(&ev, user, &mut Sight::default()).await? {
+            let joined = self.store.get_membership(room_id, user).await?;
+            let joined = joined.filter(|m| m.membership == MembershipState::Join);
+            let joined = match joined {
+                Some(m) => self.store.get_event(&m.event_id).await?,
+                None => None,
+            };
+            match joined.filter(|join| join.state_group.is_some()) {
+                Some(join) => ev = join,
+                None => return self.room_state(room_id, user).await,
+            }
+        }
         let Some(group) = ev.state_group else {
             return Ok(Vec::new());
         };
