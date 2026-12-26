@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Small points of the specification, each of which a Sytest test found wrong.
 
-  * `PUT /typing` without a `timeout`, which is optional;
+  * `PUT /typing` without a `timeout`, which is optional, and the other server hears that a typing
+    notice ran out;
   * a receipt of a type that does not exist: 400, and nothing is stored;
   * `/context` with `lazy_load_members`: the members who sent the events that are shown, and the
     rest of the state;
@@ -69,6 +70,15 @@ def scenario(hs, peers):
     check(st == 200 and typing() == [ann], f"with a timeout ({st})")
     st, _ = hs.req("PUT", path, {"timeout": 20000}, a)
     check(st == 400, f"without `typing` it is refused ({st})")
+    shared = ok("POST", "/createRoom", {"preset": "public_chat", "room_version": "11"})["room_id"]
+    remote.join(hs.fed, shared, "ria")
+    ok("POST", f"/join/{q(shared)}", {}, b)
+    ok("PUT", f"/rooms/{q(shared)}/typing/{q(ann)}", {"typing": True, "timeout": 700})
+    told = lambda: [e["content"]["typing"] for r in remote.requests() for e in r["body"].get("edus", [])
+                    if e["edu_type"] == "m.typing" and e["content"]["room_id"] == shared]
+    # Ben's client keeps asking who types, also in the moment that Ann's time is up.
+    wait_for(lambda: ok("GET", "/sync?timeout=0", None, b) and told() == [True, False], 5, 0.02)
+    check(told() == [True, False], f"the other server hears when it runs out ({told()})")
 
     print("-- receipts")
     event = say(room, a, "one")
