@@ -289,6 +289,7 @@ rebind its TCP port. Programs outside the lab can still claim the TCP port indep
 | `scripts/rtctest.py` | The MatrixRTC endpoints against a local LiveKit (see the note on its key in the script) |
 | `scripts/fedrtctest.py` | A call across two homeservers: tokens for the other server's SFU (in-process), the legacy flow, which token service an OpenID token is for, the errors (fedlab's `run_pair`) |
 | `scripts/callhistorytest.py` | Paging back in a room ends nobody's call: an old invitation or leave that comes in as history removes nobody from the SFU, somebody who leaves now is removed (`run_pair`) |
+| `scripts/receiptforwardtest.py` | A read receipt only goes forward, per type and thread: one that a device sends late makes nothing unread again and is told to nobody, also from another server, in `read_markers` and of forty at once; `m.fully_read` goes where a client puts it |
 | `scripts/forgetleavetest.py` | A room left and forgotten on one device is shown as left, once, to another device's sliding sync connection; invite and joined, both dialects. |
 | `scripts/reinvitetest.py` | A new invite after one declined and forgotten at once reaches sliding sync, unstable and v4. |
 | `scripts/quarantinetest.py` | Quarantined media is served nowhere, cached thumbnails included. |

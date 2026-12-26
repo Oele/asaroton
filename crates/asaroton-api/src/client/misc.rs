@@ -385,7 +385,7 @@ async fn store_receipt(
     event_id: &ruma::EventId,
 ) -> Result<()> {
     require_place_for_receipt(services, room_id, event_id, thread.as_deref()).await?;
-    let at = services
+    let stored = services
         .store
         .set_receipt(Receipt {
             room_id: room_id.to_owned(),
@@ -418,6 +418,10 @@ async fn store_receipt(
         if let Some(t) = &thread {
             data["thread_id"] = json!(t);
         }
+    // A device that was offline can send the receipt of long ago: another has read further.
+    let Some(at) = stored else {
+        return Ok(());
+    };
         services.send_edu_to(
             servers,
             json!({

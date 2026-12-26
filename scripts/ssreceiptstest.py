@@ -20,7 +20,8 @@ import http.client, json, time, urllib.parse
 from fedlab import check, run_lab
 
 SLIDING = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"
-WORDS = ["one", "two", "three", "four"]
+# Ben reads one after the other: a receipt does not go back.
+WORDS = ["one", "two", "three", "four", "five", "six", "seven"]
 
 
 def run(hs, peers):
@@ -67,21 +68,20 @@ def run(hs, peers):
         return r["pos"], marks, body
 
     reads("one")
-    for label, extension in (("only `rooms` named", {"enabled": True, "rooms": ["*"]}), ("only `lists` named", {"enabled": True, "lists": ["all_rooms"]}), ("neither named", {"enabled": True})):
+    for word, label, extension in (("two", "only `rooms` named", {"enabled": True, "rooms": ["*"]}), ("three", "only `lists` named", {"enabled": True, "lists": ["all_rooms"]}), ("four", "neither named", {"enabled": True})):
         print(f"-- receipts extension with {label}")
         pos, _, _ = sync(extension)
         pos, _, _ = sync(extension, pos)
-        reads("two")
+        reads(word)
         # A missing private receipt would make the visibility check pass vacuously.
-        reads("two", "m.read.private")
+        reads(word, "m.read.private")
         _, own, _ = sync(extension, token=b)
-        check(sorted(own) == [(ids["two"], "m.read"), (ids["two"], "m.read.private")],
+        check(sorted(own) == [(ids[word], "m.read"), (ids[word], "m.read.private")],
               f"Ben sees both of his receipts on the same event ({own})")
         _, marks, _ = sync(extension, pos)
-        check(marks == [(ids["two"], "m.read")], f"Ada sees only Ben's public receipt ({marks})")
+        check(marks == [(ids[word], "m.read")], f"Ada sees only Ben's public receipt ({marks})")
         _, marks, _ = sync(extension, pos)
-        check(marks == [(ids["two"], "m.read")], f"retrying the same position returns only the public receipt ({marks})")
-        reads("one")
+        check(marks == [(ids[word], "m.read")], f"retrying the same position returns only the public receipt ({marks})")
 
     print("-- the answer to a waiting request is never read")
     extension = {"enabled": True, "rooms": ["*"]}
@@ -90,17 +90,17 @@ def run(hs, peers):
     conn = http.client.HTTPConnection("127.0.0.1", hs.client_port, timeout=60)
     conn.request("POST", f"{SLIDING}?timeout=30000&pos={pos}", json.dumps(body), {"Content-Type": "application/json", "Authorization": "Bearer " + a})
     time.sleep(1)
-    reads("three")
+    reads("five")
     time.sleep(2)       # the server answers the waiting request now
     conn.sock.close()   # and the client is gone without having read it
     after, marks, _ = sync(extension, pos)
-    check(marks == [(ids["three"], "m.read")], f"after a lost answer Ada still gets the public receipt ({marks})")
-    reads("four")
+    check(marks == [(ids["five"], "m.read")], f"after a lost answer Ada still gets the public receipt ({marks})")
+    reads("six")
     _, marks, _ = sync(extension, after)
-    check(marks == [(ids["four"], "m.read")], f"and the connection goes on from there ({marks})")
+    check(marks == [(ids["six"], "m.read")], f"and the connection goes on from there ({marks})")
     scoped = {"enabled": True, "lists": ["no_such_list"], "rooms": []}
     pos, _, _ = sync(scoped, expect_empty=True)
-    reads("three")
+    reads("seven")
     sync(scoped, pos, expect_empty=True)
 
 

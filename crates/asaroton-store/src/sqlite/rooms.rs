@@ -570,7 +570,7 @@ impl RoomStore for SqliteStore {
             .await
     }
 
-    async fn set_receipt(&self, receipt: Receipt) -> Result<i64> {
+    async fn set_receipt(&self, receipt: Receipt) -> Result<Option<i64>> {
         SqliteStore::set_receipt(self, receipt).await
     }
 

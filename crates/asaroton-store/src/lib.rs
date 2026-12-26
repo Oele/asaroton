@@ -531,8 +531,11 @@ pub trait RoomStore: Send + Sync {
         Ok(out)
     }
 
-    /// Receipts.
-    async fn set_receipt(&self, receipt: Receipt) -> Result<i64>;
+    /// Moves a user's receipt of this room, type and thread forward: the new position of the
+    /// stream, or `None` when nothing changed. That is when it was at this event already, or at
+    /// one that has a later place here. An event that has no place here (yet) says nothing about
+    /// which of the two is later: then the receipt that comes last counts.
+    async fn set_receipt(&self, receipt: Receipt) -> Result<Option<i64>>;
     async fn receipts_for_room(&self, room_id: &RoomId, since: i64) -> Result<Vec<Receipt>>;
     /// Receipts in any room newer than `since`, oldest first (bounded by `limit`).
     async fn receipts_since(&self, since: i64, limit: usize) -> Result<Vec<Receipt>>;

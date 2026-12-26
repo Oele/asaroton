@@ -2322,8 +2322,9 @@ impl Federation {
                     if !services.server_acl_allows(&room_id, origin).await? {
                         continue;
                     }
-                    // The newest of the room's receipts: the wake-up waits for that one.
-                    let mut newest = 0;
+                    // The newest of the room's receipts: the wake-up waits for that one. None
+                    // when all of them were where they are now.
+                    let mut newest = None;
                     for (user_id, data) in map.read {
                         // Only a member's receipt, for an event of the room (tracker #145: a
                         // receipt was taken from any user of the origin, for any room). An
@@ -2365,11 +2366,13 @@ impl Federation {
                             .await?;
                         newest = newest.max(at);
                     }
-                    services.wake_when_reportable(
-                        asaroton_store::SyncStream::Receipts,
-                        newest,
-                        vec![Notification::RoomEphemeral { room_id }],
-                    );
+                    if let Some(newest) = newest {
+                        services.wake_when_reportable(
+                            asaroton_store::SyncStream::Receipts,
+                            newest,
+                            vec![Notification::RoomEphemeral { room_id }],
+                        );
+                    }
                 }
             }
             Edu::Presence(p) => {
