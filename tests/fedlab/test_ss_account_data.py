@@ -29,7 +29,7 @@ class AccountDataWorkers(unittest.TestCase):
         clock.sleep.side_effect = lambda _: time.sleep(0)
         random = Mock()
         random.Random.return_value.uniform.return_value = 0.15  # Send immediately.
-        self.enterContext(patch.multiple(lab, ROUNDS=1, threading=threads, time=clock, random=random))
+        self.enterContext(patch.multiple(lab, ROUNDS=1, nothing_set=Mock(), threading=threads, time=clock, random=random))
         self.addCleanup(self.stop.set)
 
     def request(self, method, path, body, token):
