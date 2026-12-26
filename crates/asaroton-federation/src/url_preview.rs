@@ -1,9 +1,15 @@
 //! URL previews (`/preview_url`): fetch a page, read its Open Graph tags, and cache any
 //! `og:image` as local media.
 
-use std::time::Duration;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use serde_json::{Value, json};
+use ruma::{OwnedUserId, UserId};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
 
 use crate::{Error, Federation, Result};
 
@@ -25,34 +31,110 @@ const PREVIEW_USER_AGENT: &str = concat!(
 );
 /// How long a preview is given again without fetching the page anew.
 const PREVIEW_KEPT: Duration = Duration::from_hours(1);
+/// How long a page that could not be fetched is not tried again.
+const FAILURE_KEPT: Duration = Duration::from_secs(30);
 /// Previews kept at most; past it the expired ones go, then all.
-const MAX_PREVIEWS_KEPT: usize = 10_000;
+const MAX_PREVIEWS_KEPT: usize = 5_000;
+/// Bytes of a preview, names and values together. What a page says beyond it is left out.
+const MAX_PREVIEW_BYTES: usize = 8 * 1024;
+/// Bytes of one text in a preview; a longer title or description is cut.
+const MAX_TEXT_BYTES: usize = 2 * 1024;
+/// `<meta>` tags looked at in one page.
+const MAX_META_TAGS: usize = 1_000;
+/// Bytes of JSON-LD read in one page.
+const MAX_LINKED_DATA_BYTES: usize = 256 * 1024;
+/// Previews made at once: each holds a page and a picture in memory, for as long as the site
+/// takes to send them. More wait their turn.
+const PREVIEWS_AT_ONCE: usize = 16;
+/// Of which for one user, so that a user who names slow sites holds up only their own.
+const PREVIEWS_AT_ONCE_PER_USER: usize = 4;
+
+/// The previews made lately and the ones being made.
+pub(crate) struct Previews {
+    /// By the hash of the address, with when it was made; `None` for a page that could not be
+    /// fetched.
+    kept: dashmap::DashMap<[u8; 32], (Instant, Option<Value>)>,
+    places: Semaphore,
+    places_of_user: dashmap::DashMap<OwnedUserId, Arc<Semaphore>>,
+}
+
+impl Default for Previews {
+    fn default() -> Self {
+        Self {
+            kept: dashmap::DashMap::new(),
+            places: Semaphore::new(PREVIEWS_AT_ONCE),
+            places_of_user: dashmap::DashMap::new(),
+        }
+    }
+}
+
+impl Previews {
+    fn get(&self, address: &[u8; 32]) -> Option<Result<Value>> {
+        let kept = self.kept.get(address)?;
+        let (at, preview) = kept.value();
+        still_kept(*at, preview.as_ref()).then(|| {
+            (preview.clone())
+                .ok_or_else(|| Error::Protocol("the page could not be fetched a moment ago".into()))
+        })
+    }
+
+    fn keep(&self, address: [u8; 32], preview: Option<Value>) {
+        if self.kept.len() >= MAX_PREVIEWS_KEPT {
+            self.kept
+                .retain(|_, (at, preview)| still_kept(*at, preview.as_ref()));
+            if self.kept.len() >= MAX_PREVIEWS_KEPT {
+                self.kept.clear();
+            }
+        }
+        self.kept.insert(address, (Instant::now(), preview));
+    }
+}
+
+fn still_kept(at: Instant, preview: Option<&Value>) -> bool {
+    at.elapsed()
+        < if preview.is_some() {
+            PREVIEW_KEPT
+        } else {
+            FAILURE_KEPT
+        }
+}
+
+fn address_of(url: &str) -> [u8; 32] {
+    Sha256::digest(url.as_bytes()).into()
+}
 
 impl Federation {
-    /// Build the OpenGraph-style preview object for a URL.
-    /// The preview of `url`. A page that cannot be fetched is an error (502 to the client),
-    /// logged with the site's host and the reason, never the full URL: the weekly look at the
-    /// logs sees which causes are common.
-    pub async fn preview_url(&self, url: &str) -> Result<Value> {
-        // Each request fetched the page again and stored another copy of its image (tracker
-        // #154): a preview made in the last hour is given again.
-        if let Some(kept) = self.preview_cache.get(url)
-            && kept.0.elapsed() < PREVIEW_KEPT
-        {
-            return Ok(kept.1.clone());
+    /// The preview of `url` when it was made in the last hour: it is given again. Each request
+    /// fetched the page again and stored another copy of its image (tracker #154).
+    pub fn kept_preview(&self, url: &str) -> Option<Result<Value>> {
+        self.previews.get(&address_of(url))
+    }
+
+    /// Build the OpenGraph-style preview object for a URL, for this user. A page that cannot
+    /// be fetched is an error (502 to the client), logged with the site's host and the reason,
+    /// never the full URL: the weekly look at the logs sees which causes are common.
+    ///
+    /// One request at a time makes the preview of an address; the others wait and get what it
+    /// found.
+    pub async fn preview_url(&self, user: &UserId, url: &str) -> Result<Value> {
+        let address = address_of(url);
+        let _turn = self.services.preview_turn(&address).await;
+        if let Some(kept) = self.previews.get(&address) {
+            return kept;
         }
+        let closed = |_| Error::Protocol("previews are closed".into());
+        let of_user = Arc::clone(
+            &*self
+                .previews
+                .places_of_user
+                .entry(user.to_owned())
+                .or_insert_with(|| Arc::new(Semaphore::new(PREVIEWS_AT_ONCE_PER_USER))),
+        );
+        let place_of_user = of_user.acquire().await.map_err(closed)?;
+        let place = self.previews.places.acquire().await.map_err(closed)?;
         let result = self.fetch_preview(url).await;
-        if let Ok(preview) = &result {
-            if self.preview_cache.len() >= MAX_PREVIEWS_KEPT {
-                self.preview_cache
-                    .retain(|_, (at, _)| at.elapsed() < PREVIEW_KEPT);
-                if self.preview_cache.len() >= MAX_PREVIEWS_KEPT {
-                    self.preview_cache.clear();
-                }
-            }
-            self.preview_cache
-                .insert(url.to_owned(), (std::time::Instant::now(), preview.clone()));
-        }
+        drop((place, place_of_user));
+        self.previews.keep(address, result.as_ref().ok().cloned());
         if let Err(e) = &result {
             let host = reqwest::Url::parse(url).map_or_else(|_| "?".to_owned(), |u| host_of(&u));
             tracing::warn!(%host, error = %e, "URL preview failed");
@@ -111,7 +193,7 @@ impl Federation {
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
-        let mut og = serde_json::Map::new();
+        let mut og = Map::new();
         if essence.starts_with("image/") {
             let bytes = read_limited(resp, MAX_IMAGE_BYTES).await?;
             self.attach_image(&mut og, bytes, &essence).await;
@@ -223,21 +305,16 @@ impl Federation {
                 "URL preview: none, the page has no title, description or picture"
             );
         }
-        Ok(Value::Object(og))
+        Ok(Value::Object(within_size(og)))
     }
 
     /// Store the image locally and describe it in the preview.
-    async fn attach_image(
-        &self,
-        og: &mut serde_json::Map<String, Value>,
-        bytes: Vec<u8>,
-        ct: &str,
-    ) {
+    async fn attach_image(&self, og: &mut Map<String, Value>, bytes: Vec<u8>, ct: &str) {
         let size = bytes.len();
         // From the header only: decoding an untrusted image just to learn its size would let a
         // small file claim a large amount of memory.
         let dims = asaroton_service::media::image_dimensions(&bytes);
-        match self.services.store_local_media(&bytes, ct, None).await {
+        match self.services.store_preview_picture(&bytes, ct).await {
             Ok(mxc) => {
                 og.insert("og:image".into(), json!(mxc));
                 og.insert("og:image:type".into(), json!(ct));
@@ -256,12 +333,53 @@ impl Federation {
 }
 
 /// Put `value` under `key` unless the preview has that already or the value is empty.
-fn fill(og: &mut serde_json::Map<String, Value>, key: &str, value: Option<String>) {
+fn fill(og: &mut Map<String, Value>, key: &str, value: Option<String>) {
     if !og.contains_key(key)
         && let Some(value) = value.filter(|v| !v.trim().is_empty())
     {
         og.insert(key.into(), Value::String(value));
     }
+}
+
+/// The preview without what is too long: the page chose what is in it, and it is kept in
+/// memory for an hour. What clients show comes first; a long title or description is cut, and
+/// any other long value (an address, which is of no use in part) is left out.
+fn within_size(mut og: Map<String, Value>) -> Map<String, Value> {
+    const SHOWN: &[&str] = &[
+        "og:image",
+        "og:image:type",
+        "og:image:width",
+        "og:image:height",
+        "matrix:image:size",
+        "og:title",
+        "og:description",
+        "og:site_name",
+        "og:type",
+        "og:url",
+    ];
+    let mut kept = Map::new();
+    let mut left = MAX_PREVIEW_BYTES;
+    let shown: Vec<_> = SHOWN
+        .iter()
+        .filter_map(|key| og.remove_entry(*key))
+        .collect();
+    for (key, mut value) in shown.into_iter().chain(og) {
+        if let Value::String(text) = &mut value
+            && text.len() > MAX_TEXT_BYTES
+        {
+            if !matches!(key.as_str(), "og:title" | "og:description" | "og:site_name") {
+                continue;
+            }
+            text.truncate(text.floor_char_boundary(MAX_TEXT_BYTES));
+        }
+        // A number takes eight bytes.
+        let size = key.len() + value.as_str().map_or(8, str::len);
+        if let Some(rest) = left.checked_sub(size) {
+            left = rest;
+            kept.insert(key, value);
+        }
+    }
+    kept
 }
 
 /// The address of the page's JSON oEmbed answer, from its discovery link
@@ -377,7 +495,9 @@ fn meta_tags(html: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let lower = html.to_ascii_lowercase();
     let mut pos = 0;
-    while let Some(i) = lower[pos..].find("<meta") {
+    while out.len() < MAX_META_TAGS
+        && let Some(i) = lower[pos..].find("<meta")
+    {
         let start = pos + i;
         let Some(end_rel) = lower[start..].find('>') else {
             break;
@@ -419,6 +539,7 @@ const NAMED_TYPES: &[&str] = &[
 fn linked_data(html: &str) -> LinkedData {
     let lower = html.to_ascii_lowercase();
     let mut documents = Vec::new();
+    let mut left = MAX_LINKED_DATA_BYTES;
     let mut pos = 0;
     while let Some(i) = lower[pos..].find("<script") {
         let start = pos + i;
@@ -431,8 +552,11 @@ fn linked_data(html: &str) -> LinkedData {
         pos = close;
         let is_linked_data = attr(&html[start..open_end], "type")
             .is_some_and(|t| t.trim().eq_ignore_ascii_case("application/ld+json"));
-        if is_linked_data && let Ok(value) = serde_json::from_str::<Value>(&html[open_end..close]) {
-            documents.push(value);
+        if is_linked_data && let Some(rest) = left.checked_sub(close - open_end) {
+            left = rest;
+            if let Ok(value) = serde_json::from_str::<Value>(&html[open_end..close]) {
+                documents.push(value);
+            }
         }
     }
     let mut things = Vec::new();
@@ -556,6 +680,61 @@ fn decode_entities(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_preview_keeps_to_its_size_whatever_the_page_says() {
+        let mut og = Map::new();
+        for n in 0..5_000 {
+            og.insert(format!("og:a{n}"), json!("x".repeat(100)));
+        }
+        og.insert("og:audio".into(), json!("https://".repeat(1_000)));
+        og.insert("og:title".into(), json!("\u{e9}".repeat(4_000)));
+        og.insert("og:image".into(), json!("mxc://example.org/abc"));
+        og.insert("og:image:width".into(), json!(640));
+        let kept = within_size(og);
+        // The picture and the title are there, the title cut between two characters.
+        assert_eq!(kept["og:image"], "mxc://example.org/abc");
+        assert_eq!(kept["og:image:width"], 640);
+        assert_eq!(kept["og:title"], json!("\u{e9}".repeat(MAX_TEXT_BYTES / 2)));
+        // An address in part is of no use.
+        assert!(!kept.contains_key("og:audio"));
+        let size: usize = kept
+            .iter()
+            .map(|(key, value)| key.len() + value.as_str().map_or(8, str::len))
+            .sum();
+        assert!(size <= MAX_PREVIEW_BYTES, "{size}");
+        // What was there besides is kept as far as it fits.
+        assert!(kept.len() > 40, "{}", kept.len());
+    }
+
+    #[test]
+    fn an_ordinary_preview_is_kept_whole() {
+        let og = json!({
+            "og:title": "Kiln opening", "og:url": "https://example.org/kiln",
+            "og:locale": "en_GB", "og:image:width": 640,
+        });
+        let Value::Object(og) = og else {
+            unreachable!()
+        };
+        assert_eq!(within_size(og.clone()), og);
+    }
+
+    #[test]
+    fn the_previews_kept_are_limited_in_number() {
+        let previews = Previews::default();
+        for n in 0..=MAX_PREVIEWS_KEPT {
+            previews.keep(address_of(&n.to_string()), Some(json!({ "n": n })));
+        }
+        assert!(previews.kept.len() <= MAX_PREVIEWS_KEPT);
+        let last = address_of(&MAX_PREVIEWS_KEPT.to_string());
+        let kept = previews.get(&last).unwrap();
+        assert_eq!(kept.unwrap(), json!({ "n": MAX_PREVIEWS_KEPT }));
+        previews.keep(last, None);
+        assert!(
+            previews.get(&last).unwrap().is_err(),
+            "a failure is kept too"
+        );
+    }
 
     #[test]
     fn reads_open_graph_tags() {

@@ -105,6 +105,21 @@ impl Services {
             .await
     }
 
+    /// Waits for the turn to fetch a file of another server: who comes second finds the copy
+    /// that the first made (tracker #152).
+    pub async fn remote_media_turn(&self, server: &ServerName, media_id: &str) -> TxnTurn<'_> {
+        self.txn_turns
+            .take(format!("\nmedia\n{server}\n{media_id}"))
+            .await
+    }
+
+    /// Waits for the turn to make the preview of a link, by the hash of its address.
+    pub async fn preview_turn(&self, address: &[u8; 32]) -> TxnTurn<'_> {
+        self.txn_turns
+            .take(format!("\npreview\n{}", hex::encode(address)))
+            .await
+    }
+
     /// Waits for the turn to fetch the events that are missing in a room.
     pub async fn missing_events_turn(&self, room_id: &ruma::RoomId) -> TxnTurn<'_> {
         self.txn_turns

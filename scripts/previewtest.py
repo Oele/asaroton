@@ -9,15 +9,23 @@ A page larger than the server reads (1 MB of HTML) is previewed from its beginni
 title and the og: tags are, not refused. A page that cannot be fetched is a 502, and the log
 names the site's host and the reason, not the URL.
 
+What a preview may take is limited (tracker #524): a page with thousands of og: properties gives a
+small preview that still has its title; ten requests at once for one address fetch it once; four
+pages at a time are fetched for one user, and another user's preview does not wait for them; a page
+that could not be fetched is not tried again at once; each user has a rate for the previews that
+have to be made (429 beyond it), which one made before does not count towards; and the pictures are
+held to `media.preview_pictures_max_mib` on disk, where those fetched longest ago go first and what
+a user uploaded stays.
+
 The lab: a small web server on localhost (allowed to the server for this test) with an article,
 a page refused with 406, a redirect to that refusal, an article whose image is missing, and a
 3 MB article.
 
-Needs what scripts/fedlab.py needs. Takes a few seconds.
+Needs what scripts/fedlab.py needs. Takes about half a minute.
 
 Usage: scripts/previewtest.py [--keep]
 """
-import base64, json, threading, urllib.parse
+import base64, json, threading, time, urllib.error, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from fedlab import check, free_port, run_lab
@@ -26,6 +34,9 @@ PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4
 PORT = free_port()
 AGENTS = set()
 HITS, HITS_LOCK = {}, threading.Lock()  # requests per path
+SLOW = {"now": 0, "most": 0}  # pages being sent slowly, and the most at once
+SLOW_SECONDS = 3
+PICTURE = 200 * 1024
 SITE = f"http://127.0.0.1:{PORT}"
 
 
@@ -86,6 +97,22 @@ class Site(BaseHTTPRequestHandler):
         elif self.path == "/app":
             # A page that builds everything with JavaScript: nothing to preview.
             self.answer(200, b'<html><head><script src="/app.js"></script></head><body><div id="root"></div></body></html>')
+        elif self.path == "/greedy":
+            tags = [b'<meta property="og:a%d" content="%s">' % (n, b"clay " * 20) for n in range(6000)]
+            tags[900] = b'<meta property="og:title" content="Too much to say">'
+            self.answer(200, b"<html><head>" + b"".join(tags) + b"</head></html>")
+        elif self.path.startswith("/slow"):
+            with HITS_LOCK:
+                SLOW["now"] += 1
+                SLOW["most"] = max(SLOW["most"], SLOW["now"])
+            time.sleep(SLOW_SECONDS)
+            with HITS_LOCK:
+                SLOW["now"] -= 1
+            self.answer(200, f"<html><head><title>Slow {self.path}</title></head></html>".encode())
+        elif self.path.startswith("/shelf"):
+            self.answer(200, article(f"Shelf {self.path}", self.path.replace("/shelf", "/picture")))
+        elif self.path.startswith("/picture"):
+            self.answer(200, PNG + bytes(PICTURE), "image/png")
         elif self.path == "/big":
             head = article("A very long catalogue", "/kiln.png").replace(b"</body></html>", b"")
             self.answer(200, head + b"<p>" + b"clay " * (3 * 1024 * 1024 // 5) + b"</p></body></html>")
@@ -151,7 +178,105 @@ def run(hs, peers):
     lines = hs.log_lines("URL preview failed")
     check(st == 502 and lines and "127.0.0.1" in lines[-1] and "secret-path" not in lines[-1] and "token" not in lines[-1],
           f"an unreachable site: 502, logged by host without the URL ({st}, {lines[-1][-200:] if lines else None})")
+    limits(hs, alice, a)
+
+
+def at_once(calls):
+    """The answers of `calls`, made at the same time, each with how long it took."""
+    answers = [None] * len(calls)
+
+    def one(n):
+        began = time.monotonic()
+        answers[n] = (*calls[n](), time.monotonic() - began)
+
+    threads = [threading.Thread(target=one, args=(n,)) for n in range(len(calls))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return answers
+
+
+def limits(hs, alice, a):
+    _, b = hs.register("bob")
+
+    def preview(path, token=a, site=SITE):
+        url = urllib.parse.quote(site + path, safe="")
+        return hs.req("GET", f"/_matrix/client/v1/media/preview_url?url={url}", None, token)
+
+    st, r = preview("/greedy")
+    size = len(json.dumps(r))
+    check(st == 200 and r.get("og:title") == "Too much to say" and size < 16 * 1024,
+          f"a page with 6000 properties gives a small preview, with its title ({st}, {r.get('og:title')}, {size} bytes)")
+
+    same = at_once([lambda: preview("/slow-same")] * 10)
+    check(all(s == 200 and r.get("og:title") == "Slow /slow-same" for s, r, _ in same) and HITS["/slow-same"] == 1,
+          f"ten requests at once for one address fetch the page once ({HITS['/slow-same']})")
+
+    SLOW["most"] = 0
+    calls = [lambda n=n: preview(f"/slow-{n}") for n in range(8)]
+
+    def bobs():
+        time.sleep(1)  # once alice's are under way
+        return preview("/kiln?bob", b)
+
+    *hers, (st, r, took) = at_once(calls + [bobs])
+    check(all(s == 200 for s, _, _ in hers) and SLOW["most"] == 4,
+          f"eight slow pages for one user are fetched four at a time ({SLOW['most']})")
+    check(st == 200 and took - 1 < SLOW_SECONDS - 1, f"and another user does not wait for them ({st}, {took - 1:.1f} s)")
+
+    # A site that answers only later: a listener that is not there yet.
+    port = free_port()
+    gone = f"http://127.0.0.1:{port}"
+    st1, _ = preview("/kiln", site=gone)
+    late = ThreadingHTTPServer(("127.0.0.1", port), Site)
+    threading.Thread(target=late.serve_forever, daemon=True).start()
+    before = HITS.get("/kiln", 0)
+    st2, _ = preview("/kiln", site=gone)
+    check(st1 == st2 == 502 and HITS.get("/kiln", 0) == before, f"a page that failed is not tried again at once ({st1}, {st2})")
+    late.shutdown()
+
+    def picture(mxc):
+        r = urllib.request.Request(hs.url + "/_matrix/client/v1/media/download/" + mxc.removeprefix("mxc://"))
+        r.add_header("Authorization", "Bearer " + a)
+        try:
+            with urllib.request.urlopen(r, timeout=30) as resp:
+                return resp.status, len(resp.read())
+        except urllib.error.HTTPError as e:
+            return e.code, 0
+
+    r = urllib.request.Request(hs.url + "/_matrix/media/v3/upload?filename=mine.png", data=PNG + bytes(PICTURE), method="POST")
+    r.add_header("Authorization", "Bearer " + a)
+    r.add_header("Content-Type", "image/png")
+    with urllib.request.urlopen(r, timeout=30) as resp:
+        uploaded = json.load(resp)["content_uri"]
+    shelves = []
+    for n in range(10):
+        st, r = preview(f"/shelf{n}")
+        assert st == 200, (n, st, r)
+        shelves.append(r["og:image"])
+    first, last, mine = picture(shelves[0]), picture(shelves[-1]), picture(uploaded)
+    check(first[0] == 404 and last == (200, len(PNG) + PICTURE),
+          f"the pictures keep to 1 MiB: the oldest is gone, the last is there ({first}, {last})")
+    check(mine == (200, len(PNG) + PICTURE), f"what a user uploaded stays ({mine})")
+
+    # A rate per user, over all their devices.
+    hs.stop()
+    hs.start(rate_limits="enabled = true\n[rate_limiting.previews]\nper_second = 0.01\nburst = 3")
+    seen = [preview(f"/shelf{n}")[0] for n in (0, 1, 2)]
+    st, r = preview("/shelf3")
+    check(seen == [200] * 3 and st == 429 and r.get("errcode") == "M_LIMIT_EXCEEDED" and r.get("retry_after_ms", 0) > 1000,
+          f"past the user's rate a preview is refused, with when to come back ({seen}, {st}, {r})")
+    st, _ = preview("/shelf0")
+    check(st == 200, f"one made before is given still ({st})")
+    st, r = hs.req("POST", "/_matrix/client/v3/login", {
+        "type": "m.login.password", "identifier": {"type": "m.id.user", "user": alice}, "password": "pwpwpwpw"})
+    again = preview("/shelf4", r.get("access_token"))[0]
+    check(again == 429, f"another device of the user gives no more ({again})")
+    st, _ = preview("/shelf5", b)
+    check(st == 200, f"another user has a rate of their own ({st})")
 
 
 if __name__ == "__main__":
-    run_lab(["mock"], run, federation_extra='allowed_internal_ranges = ["127.0.0.0/8"]\n')
+    run_lab(["mock"], run, federation_extra='allowed_internal_ranges = ["127.0.0.0/8"]\n',
+            extra_config="[media]\npreview_pictures_max_mib = 1\n")

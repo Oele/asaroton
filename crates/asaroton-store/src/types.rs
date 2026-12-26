@@ -958,6 +958,17 @@ pub struct DiscoveryEntry {
 
 // ------------------------------------------------------------------ media
 
+/// Files kept here that others published: they are fetched again when asked for, so each kind
+/// can be held to a size on disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaCopies {
+    /// The copies of other servers' media.
+    OtherServers,
+    /// The pictures of link previews. They are this server's media, and the only media of it
+    /// that nobody uploaded.
+    Previews,
+}
+
 /// Stored media metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MediaInfo {

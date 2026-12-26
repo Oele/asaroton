@@ -321,6 +321,9 @@ pub struct RateLimitingConfig {
     /// Per user: inviting.
     #[serde(default = "default_rate_invites")]
     pub invites: RateConfig,
+    /// Per user: previews of links that this server has to fetch.
+    #[serde(default = "default_rate_previews")]
+    pub previews: RateConfig,
 }
 
 /// A token bucket: `burst` requests at once, then `per_second`.
@@ -355,6 +358,13 @@ fn default_rate_joins() -> RateConfig {
         burst: 10,
     }
 }
+/// A room full of links may be opened at once; past that, one every two seconds.
+fn default_rate_previews() -> RateConfig {
+    RateConfig {
+        per_second: 0.5,
+        burst: 100,
+    }
+}
 fn default_rate_invites() -> RateConfig {
     RateConfig {
         per_second: 0.3,
@@ -372,6 +382,7 @@ impl Default for RateLimitingConfig {
             messages: default_rate_messages(),
             joins: default_rate_joins(),
             invites: default_rate_invites(),
+            previews: default_rate_previews(),
         }
     }
 }
@@ -400,10 +411,19 @@ pub struct MediaConfig {
     /// choice, since removing copies loses the files of servers that are gone.
     #[serde(default = "default_remote_cache_max_mib")]
     pub remote_cache_max_mib: u64,
+    /// The most the pictures of link previews may take on disk, thumbnails included, in MiB
+    /// (1024 by default; 0: no limit). Beyond it those fetched longest ago are removed; a
+    /// preview that is asked for again fetches its picture again.
+    #[serde(default = "default_preview_pictures_max_mib")]
+    pub preview_pictures_max_mib: u64,
 }
 
 fn default_remote_cache_max_mib() -> u64 {
     0
+}
+
+fn default_preview_pictures_max_mib() -> u64 {
+    1024
 }
 
 impl Default for MediaConfig {
@@ -413,6 +433,7 @@ impl Default for MediaConfig {
             legacy_unauthenticated: LegacyUnauthenticated::default(),
             legacy_frozen_since: None,
             remote_cache_max_mib: default_remote_cache_max_mib(),
+            preview_pictures_max_mib: default_preview_pictures_max_mib(),
         }
     }
 }

@@ -50,6 +50,8 @@ pub struct Config {
     /// The most bytes the copies of other servers' media may take on disk, thumbnails
     /// included; beyond it the copies fetched longest ago are removed. `None`: no limit.
     pub remote_media_cache_max_bytes: Option<u64>,
+    /// The same for the pictures of link previews.
+    pub preview_pictures_max_bytes: Option<u64>,
     /// What the deprecated unauthenticated download and thumbnail endpoints serve.
     pub legacy_media: LegacyMedia,
     /// Server notices, when enabled.
@@ -243,6 +245,7 @@ pub struct RateLimits {
     pub messages: Rate,
     pub joins: Rate,
     pub invites: Rate,
+    pub previews: Rate,
 }
 
 impl Default for RateLimits {
@@ -269,6 +272,10 @@ impl Default for RateLimits {
             invites: Rate {
                 per_second: 0.3,
                 burst: 10,
+            },
+            previews: Rate {
+                per_second: 0.5,
+                burst: 100,
             },
         }
     }

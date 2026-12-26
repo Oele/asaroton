@@ -2,7 +2,9 @@
 #![cfg(feature = "sqlite")]
 #![allow(clippy::unwrap_used)]
 
-use asaroton_store::{Error, MediaInfo, MediaStore, ThumbnailInfo, sqlite::SqliteStore};
+use asaroton_store::{
+    Error, MediaCopies, MediaInfo, MediaStore, ThumbnailInfo, sqlite::SqliteStore,
+};
 use ruma::{ServerName, server_name, user_id};
 use tempfile::{TempDir, tempdir};
 
@@ -144,13 +146,25 @@ async fn eviction_orders_completed_remote_uploads_and_deletes_only_the_selected_
         store.thumbnails(a, "shared").await.unwrap().as_slice(),
         std::slice::from_ref(&thumbnail)
     );
-    assert_eq!(store.remote_media_bytes(local).await.unwrap(), 46);
     assert_eq!(
-        store.oldest_remote_media(local, 10).await.unwrap(),
+        store
+            .copied_media_bytes(local, MediaCopies::OtherServers)
+            .await
+            .unwrap(),
+        46
+    );
+    assert_eq!(
+        store
+            .oldest_copied_media(local, MediaCopies::OtherServers, 10)
+            .await
+            .unwrap(),
         [first.clone(), a_copy.clone(), later_id, b_copy.clone()]
     );
     assert_eq!(
-        store.oldest_remote_media(local, 2).await.unwrap(),
+        store
+            .oldest_copied_media(local, MediaCopies::OtherServers, 2)
+            .await
+            .unwrap(),
         [first, a_copy]
     );
 
@@ -162,5 +176,20 @@ async fn eviction_orders_completed_remote_uploads_and_deletes_only_the_selected_
     );
     assert_eq!(store.get_media(b, "shared").await.unwrap(), Some(b_copy));
     assert_eq!(store.thumbnails(b, "shared").await.unwrap(), [thumbnail]);
-    assert_eq!(store.remote_media_bytes(local).await.unwrap(), 33);
+    assert_eq!(
+        store
+            .copied_media_bytes(local, MediaCopies::OtherServers)
+            .await
+            .unwrap(),
+        33
+    );
+}
+
+#[path = "fixtures/media_copies.rs"]
+mod media_copies;
+
+#[tokio::test]
+async fn an_upload_is_never_among_the_copies_to_remove() {
+    let (_dir, url) = database();
+    media_copies::check(&SqliteStore::connect(&url).await.unwrap()).await;
 }

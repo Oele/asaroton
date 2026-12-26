@@ -122,15 +122,13 @@ pub struct Services {
     pub password_failures: dashmap::DashMap<ruma::OwnedUserId, (f64, std::time::Instant)>,
     /// How many report alerts each reporter has had this hour ([`report_alerts`]).
     pub report_alerts: report_alerts::AlertLimiter,
-    /// Fetches of other servers' media under way, one per file: a second request for the
-    /// same file waits for the first and is answered from the copy it made (tracker #152).
-    pub remote_media_fetches:
-        dashmap::DashMap<(ruma::OwnedServerName, String), Arc<tokio::sync::Mutex<()>>>,
     /// How many fetches of other servers' media may run at once (each up to the upload limit
     /// in memory).
     pub remote_media_permits: tokio::sync::Semaphore,
-    /// When a fetch last held the remote media cache to its size, and the bytes fetched since.
-    pub remote_media_checked_at: std::sync::Mutex<(Option<std::time::Instant>, u64)>,
+    /// When the copies of other servers' media were last held to their size.
+    pub remote_media_checked: media::SizeCheck,
+    /// When the pictures of link previews were last held to theirs.
+    pub preview_pictures_checked: media::SizeCheck,
     /// Unread counts computed so far per (room, user).
     unread_cache: notifications::UnreadCache,
     /// Sliding sync connections and what each has been sent.
@@ -229,9 +227,9 @@ impl Services {
             cross_signing_reset_allowed: cross_signing_reset::ResetApprovals::default(),
             password_failures: dashmap::DashMap::new(),
             report_alerts: report_alerts::AlertLimiter::default(),
-            remote_media_fetches: dashmap::DashMap::new(),
             remote_media_permits: tokio::sync::Semaphore::new(media::REMOTE_FETCHES_AT_ONCE),
-            remote_media_checked_at: std::sync::Mutex::new((None, 0)),
+            remote_media_checked: media::SizeCheck::default(),
+            preview_pictures_checked: media::SizeCheck::default(),
             unread_cache: notifications::UnreadCache::default(),
             appservices,
             uia: UiaSessions::default(),

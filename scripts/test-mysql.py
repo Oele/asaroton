@@ -33,6 +33,7 @@ STORE_TESTS = {
     "mysql::external_identities::tests::external_identities_survive_reopen": ("external_identities", True),
     "mysql::federation::tests::queues_and_federation_state_survive_reopen": ("federation", True),
     "mysql::key_backup::tests::key_backup_survives_reopen": ("key_backup", True),
+    "mysql::media::tests::an_upload_is_never_among_the_copies_to_remove": ("media_copies", False),
     "mysql::media::tests::media_metadata_survives_reopen": ("media", True),
     "mysql::memberships::tests::memberships_and_changes_survive_reopen": ("memberships", True),
     "mysql::memberships::tests::who_is_put_out_of_a_room_has_left_it": ("departures", False),

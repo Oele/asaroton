@@ -2,7 +2,10 @@
 //! access token (sending, joining, inviting). Exceeding a bucket answers `M_LIMIT_EXCEEDED`
 //! with `retry_after_ms`, as the spec requires.
 
-use std::{net::SocketAddr, time::Instant};
+use std::{
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
 
 use asaroton_service::config::{Rate, RateLimits};
 use axum::{
@@ -12,6 +15,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use dashmap::DashMap;
+use ruma::api::error::{ErrorKind, LimitExceededErrorData, RetryAfter};
 
 use crate::AppState;
 
@@ -22,6 +26,8 @@ pub enum Class {
     Message,
     Join,
     Invite,
+    /// Making the preview of a link, which the handler counts ([`take_preview`]).
+    Preview,
 }
 
 #[derive(Debug)]
@@ -170,6 +176,8 @@ pub async fn middleware(
         return next.run(req).await;
     }
     let (mut rate, mut key) = match class {
+        // Not told by the path: a preview made before costs nothing.
+        Class::Preview => return next.run(req).await,
         Class::Login => (
             limits.logins,
             format!(
@@ -233,6 +241,36 @@ pub async fn middleware(
             resp
         }
     }
+}
+
+/// Count a preview that this server has to make for `sender`, or refuse it. It is counted per
+/// user, so that logging in more often gives no more.
+pub(crate) async fn take_preview(
+    app: &AppState,
+    sender: &asaroton_auth::Sender,
+) -> crate::Result<()> {
+    let limits = &app.config.rate_limits;
+    if !limits.enabled
+        || app
+            .appservices
+            .by_token(&sender.token)
+            .is_some_and(|a| !a.rate_limited)
+        || matches!(app.account_rate(&sender.user_id).await, Some((0, _)))
+    {
+        return Ok(());
+    }
+    let key = format!("user:{}", sender.user_id);
+    app.limiter
+        .check(Class::Preview, &key, limits.previews)
+        .map_err(|retry_after_ms| {
+            let mut limit = LimitExceededErrorData::new();
+            limit.retry_after = Some(RetryAfter::Delay(Duration::from_millis(retry_after_ms)));
+            crate::Error::matrix(
+                ErrorKind::LimitExceeded(limit),
+                StatusCode::TOO_MANY_REQUESTS,
+                "The request rate exceeds the current limit.",
+            )
+        })
 }
 
 /// Tokens are secrets: bucket keys hold a hash of them, not the token.

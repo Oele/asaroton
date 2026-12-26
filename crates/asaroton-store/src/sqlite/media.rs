@@ -4,9 +4,17 @@ use ruma::{OwnedServerName, OwnedUserId, ServerName};
 use sqlx::{Row, sqlite::SqliteRow};
 
 use super::SqliteStore;
-use crate::{Error, MediaInfo, MediaStore, Result, ThumbnailInfo, Ts};
+use crate::{Error, MediaCopies, MediaInfo, MediaStore, Result, ThumbnailInfo, Ts};
 
 const LEGACY_FROZEN_SINCE: &str = "media_legacy_frozen_since";
+
+/// The condition for `copies` on `media m`; `?1` is this server.
+const fn of_kind(copies: MediaCopies) -> &'static str {
+    match copies {
+        MediaCopies::OtherServers => "m.server_name <> ?1",
+        MediaCopies::Previews => "m.server_name = ?1 AND m.user_id IS NULL",
+    }
+}
 
 fn media_from_row(row: &SqliteRow) -> Result<MediaInfo> {
     let corrupt = |e: ruma::IdParseError| Error::Corrupt(e.to_string());
@@ -128,29 +136,32 @@ impl MediaStore for SqliteStore {
             .collect()
     }
 
-    async fn remote_media_bytes(&self, local: &ServerName) -> Result<i64> {
-        Ok(sqlx::query_scalar(
+    async fn copied_media_bytes(&self, local: &ServerName, copies: MediaCopies) -> Result<i64> {
+        let of_kind = of_kind(copies);
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT COALESCE(SUM(size), 0) FROM (
-                 SELECT size FROM media WHERE server_name <> ?1 AND NOT quarantined
+                 SELECT m.size FROM media m WHERE {of_kind} AND NOT m.quarantined
                  UNION ALL
                  SELECT t.size FROM media_thumbnails t JOIN media m USING (server_name, media_id)
-                 WHERE t.server_name <> ?1 AND NOT m.quarantined
+                 WHERE {of_kind} AND NOT m.quarantined
              )",
-        )
+        )))
         .bind(local.as_str())
         .fetch_one(&self.readers)
         .await?)
     }
 
-    async fn oldest_remote_media(
+    async fn oldest_copied_media(
         &self,
         local: &ServerName,
+        copies: MediaCopies,
         limit: usize,
     ) -> Result<Vec<MediaInfo>> {
-        sqlx::query(
-            "SELECT * FROM media WHERE server_name <> ? AND NOT quarantined AND uploaded_ts IS NOT NULL
-             ORDER BY created_ts, server_name, media_id LIMIT ?",
-        )
+        let of_kind = of_kind(copies);
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT * FROM media m WHERE {of_kind} AND NOT quarantined AND uploaded_ts IS NOT NULL
+             ORDER BY created_ts, server_name, media_id LIMIT ?2",
+        )))
         .bind(local.as_str())
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(&self.readers)

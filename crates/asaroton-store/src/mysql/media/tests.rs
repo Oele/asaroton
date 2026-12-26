@@ -2,7 +2,7 @@ use ruma::{ServerName, server_name, user_id};
 use sqlx::{Connection, MySqlConnection};
 
 use crate::mysql::{MySqlStore, tests::read_only_store};
-use crate::{Error, MediaInfo, MediaStore, Result, ThumbnailInfo, Ts};
+use crate::{Error, MediaCopies, MediaInfo, MediaStore, Result, ThumbnailInfo, Ts};
 
 fn local() -> &'static ServerName {
     server_name!("local.test")
@@ -110,7 +110,12 @@ fn eviction_order() -> Vec<MediaInfo> {
 async fn thumbnail_order_and_quota_bounds(store: &dyn MediaStore) -> Result<()> {
     let id = "quota-boundary";
     store.create_media(&upload(a(), id, 1, 2, i64::MAX)).await?;
-    assert_eq!(store.remote_media_bytes(local()).await?, i64::MAX);
+    assert_eq!(
+        store
+            .copied_media_bytes(local(), MediaCopies::OtherServers)
+            .await?,
+        i64::MAX
+    );
 
     let later = thumbnail(&opaque("scale"), 1);
     let earlier = thumbnail(&opaque("Scale"), 0);
@@ -131,17 +136,29 @@ async fn thumbnail_order_and_quota_bounds(store: &dyn MediaStore) -> Result<()> 
         [narrower, shorter, earlier, later]
     );
     assert!(matches!(
-        store.remote_media_bytes(local()).await,
+        store
+            .copied_media_bytes(local(), MediaCopies::OtherServers)
+            .await,
         Err(Error::Corrupt(_))
     ));
 
     store.delete_media(a(), id).await?;
-    assert_eq!(store.remote_media_bytes(local()).await?, 0);
+    assert_eq!(
+        store
+            .copied_media_bytes(local(), MediaCopies::OtherServers)
+            .await?,
+        0
+    );
     Ok(())
 }
 
 async fn populate(store: &dyn MediaStore) -> Result<()> {
-    assert_eq!(store.remote_media_bytes(local()).await?, 0);
+    assert_eq!(
+        store
+            .copied_media_bytes(local(), MediaCopies::OtherServers)
+            .await?,
+        0
+    );
     thumbnail_order_and_quota_bounds(store).await?;
     // Thumbnail metadata may arrive before the parent. Until then its bytes
     // are excluded from the quota, and removing it needs no parent row.
@@ -165,7 +182,12 @@ async fn populate(store: &dyn MediaStore) -> Result<()> {
     store
         .add_thumbnail(a(), &erased, &thumbnail("crop", 4))
         .await?;
-    assert_eq!(store.remote_media_bytes(local()).await?, 0);
+    assert_eq!(
+        store
+            .copied_media_bytes(local(), MediaCopies::OtherServers)
+            .await?,
+        0
+    );
     let order = eviction_order();
     for media in order.iter().rev() {
         store.create_media(media).await?;
@@ -192,9 +214,24 @@ async fn populate(store: &dyn MediaStore) -> Result<()> {
         ..thumbnail("scale", 200)
     };
     store.add_thumbnail(a(), &id, &duplicate).await?;
-    assert_eq!(store.remote_media_bytes(local()).await?, 147);
-    assert_eq!(store.oldest_remote_media(local(), 3).await?, order[..3]);
-    assert_eq!(store.oldest_remote_media(local(), usize::MAX).await?, order);
+    assert_eq!(
+        store
+            .copied_media_bytes(local(), MediaCopies::OtherServers)
+            .await?,
+        147
+    );
+    assert_eq!(
+        store
+            .oldest_copied_media(local(), MediaCopies::OtherServers, 3)
+            .await?,
+        order[..3]
+    );
+    assert_eq!(
+        store
+            .oldest_copied_media(local(), MediaCopies::OtherServers, usize::MAX)
+            .await?,
+        order
+    );
     store.delete_media(a(), &erased).await?;
     store.delete_media(a(), &erased).await?;
     Ok(())
@@ -223,15 +260,29 @@ async fn verify(db: &MySqlStore) -> Result<()> {
     let mut remaining = eviction_order();
     remaining.remove(2);
     assert_eq!(
-        store.oldest_remote_media(local(), 0).await?,
+        store
+            .oldest_copied_media(local(), MediaCopies::OtherServers, 0)
+            .await?,
         Vec::<MediaInfo>::new()
     );
-    assert_eq!(store.oldest_remote_media(local(), 2).await?, remaining[..2]);
     assert_eq!(
-        store.oldest_remote_media(local(), usize::MAX).await?,
+        store
+            .oldest_copied_media(local(), MediaCopies::OtherServers, 2)
+            .await?,
+        remaining[..2]
+    );
+    assert_eq!(
+        store
+            .oldest_copied_media(local(), MediaCopies::OtherServers, usize::MAX)
+            .await?,
         remaining
     );
-    assert_eq!(store.remote_media_bytes(local()).await?, 121);
+    assert_eq!(
+        store
+            .copied_media_bytes(local(), MediaCopies::OtherServers)
+            .await?,
+        121
+    );
 
     assert_eq!(
         store.thumbnails(a(), &opaque("Alpha ")).await?,
@@ -298,4 +349,16 @@ async fn media_metadata_survives_reopen() -> Result<()> {
     verify(&db).await?;
     db.close().await;
     Ok(())
+}
+
+#[path = "../../../tests/fixtures/media_copies.rs"]
+mod media_copies;
+
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_media_copies_test"]
+async fn an_upload_is_never_among_the_copies_to_remove() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    let db = MySqlStore::connect(&url, 4).await.unwrap();
+    media_copies::check(&db).await;
+    db.close().await;
 }

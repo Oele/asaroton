@@ -60,6 +60,7 @@ pub(crate) fn config() -> asaroton_service::Config {
         url_previews: false,
         request_log_client_address: false,
         remote_media_cache_max_bytes: None,
+        preview_pictures_max_bytes: None,
         legacy_media: LegacyMedia::Off,
         server_notices: None,
         server_announcements: AnnouncementConfig::default(),

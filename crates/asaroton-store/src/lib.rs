@@ -1501,13 +1501,17 @@ pub trait MediaStore: AdminMediaStore + Send + Sync {
         server_name: &ServerName,
         media_id: &str,
     ) -> Result<Vec<ThumbnailInfo>>;
-    /// Bytes of the copies of other servers' media held here, thumbnails included (not
-    /// counting quarantined media, which is kept as a record).
-    async fn remote_media_bytes(&self, local: &ServerName) -> Result<i64>;
-    /// The copies of other servers' media fetched longest ago, oldest first, at most `limit`
-    /// (not quarantined, not pending).
-    async fn oldest_remote_media(&self, local: &ServerName, limit: usize)
-    -> Result<Vec<MediaInfo>>;
+    /// Bytes of the `copies` held here, thumbnails included (not counting quarantined media,
+    /// which is kept as a record). `local` is this server.
+    async fn copied_media_bytes(&self, local: &ServerName, copies: MediaCopies) -> Result<i64>;
+    /// The `copies` fetched longest ago, oldest first, at most `limit` (not quarantined, not
+    /// pending).
+    async fn oldest_copied_media(
+        &self,
+        local: &ServerName,
+        copies: MediaCopies,
+        limit: usize,
+    ) -> Result<Vec<MediaInfo>>;
     /// Remove the record of media and of its thumbnails.
     async fn delete_media(&self, server_name: &ServerName, media_id: &str) -> Result<()> {
         self.delete_media_record(server_name, media_id).await?;

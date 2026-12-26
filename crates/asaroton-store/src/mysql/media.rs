@@ -9,7 +9,7 @@ use ruma::{OwnedServerName, OwnedUserId, ServerName};
 use sqlx::{AssertSqlSafe, Row, mysql::MySqlRow};
 
 use super::MySqlStore;
-use crate::{Error, MediaInfo, MediaStore, Result, ThumbnailInfo, Ts};
+use crate::{Error, MediaCopies, MediaInfo, MediaStore, Result, ThumbnailInfo, Ts};
 
 #[cfg(test)]
 mod tests;
@@ -20,7 +20,15 @@ const KEY: &str = "server_hash=UNHEX(SHA2(?,256)) AND media_hash=UNHEX(SHA2(?,25
 const COLUMNS: &str = "CONVERT(server_name USING utf8mb4) AS server_name,
                       CONVERT(media_id USING utf8mb4) AS media_id, user_id,content_type,size,
                       upload_name,sha256,created_ts,uploaded_ts,quarantined";
-const EVICTABLE: &str = "NOT quarantined AND uploaded_ts IS NOT NULL AND server_name<>?";
+const EVICTABLE: &str = "NOT m.quarantined AND m.uploaded_ts IS NOT NULL";
+
+/// The condition for `copies` on `media m`, with this server's name to bind.
+const fn of_kind(copies: MediaCopies) -> &'static str {
+    match copies {
+        MediaCopies::OtherServers => "m.server_name<>?",
+        MediaCopies::Previews => "m.server_name=? AND m.user_id IS NULL",
+    }
+}
 
 fn decode_media(row: &MySqlRow) -> Result<MediaInfo> {
     let corrupt = |err: ruma::IdParseError| Error::Corrupt(err.to_string());
@@ -209,42 +217,47 @@ impl MediaStore for MySqlStore {
         Ok(thumbs)
     }
 
-    async fn remote_media_bytes(&self, local: &ServerName) -> Result<i64> {
+    async fn copied_media_bytes(&self, local: &ServerName, copies: MediaCopies) -> Result<i64> {
+        let of_kind = of_kind(copies);
         let local = local.as_str().as_bytes();
         // SUM(BIGINT) is DECIMAL. Parsing the integer catches an out-of-range
         // total, which a server-side CAST AS SIGNED can truncate with a warning.
-        let total: String = sqlx::query_scalar(
+        let total: String = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT CAST(
-                COALESCE((SELECT SUM(size) FROM media WHERE server_name<>? AND NOT quarantined),0)
+                COALESCE((SELECT SUM(m.size) FROM media m WHERE {of_kind} AND NOT m.quarantined),0)
                 + COALESCE((SELECT SUM(t.size) FROM media_thumbnails t JOIN media m
                     ON m.server_hash=t.server_hash AND m.media_hash=t.media_hash
                     AND m.server_name=t.server_name AND m.media_id=t.media_id
-                    WHERE m.server_name<>? AND NOT m.quarantined),0)
+                    WHERE {of_kind} AND NOT m.quarantined),0)
              AS CHAR)",
-        )
+        )))
         .bind(local)
         .bind(local)
         .fetch_one(&self.pool)
         .await?;
         total
             .parse()
-            .map_err(|err| Error::Corrupt(format!("remote media byte total: {err}")))
+            .map_err(|err| Error::Corrupt(format!("copied media byte total: {err}")))
     }
 
-    async fn oldest_remote_media(
+    async fn oldest_copied_media(
         &self,
         local: &ServerName,
+        copies: MediaCopies,
         limit: usize,
     ) -> Result<Vec<MediaInfo>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
         let local = local.as_str().as_bytes();
+        let of_kind = of_kind(copies);
         // MySQL's BLOB sort compares only a prefix. Stream every candidate at
         // the cutoff timestamp, keeping only the requested page by full ID.
         let mut rows = sqlx::query(AssertSqlSafe(format!(
-            "WITH oldest AS (SELECT created_ts FROM media WHERE {EVICTABLE} ORDER BY created_ts LIMIT ?)
-             SELECT {COLUMNS} FROM media WHERE {EVICTABLE} AND created_ts <= (SELECT MAX(created_ts) FROM oldest)"
+            "WITH oldest AS (SELECT m.created_ts FROM media m WHERE {EVICTABLE} AND {of_kind}
+                             ORDER BY m.created_ts LIMIT ?)
+             SELECT {COLUMNS} FROM media m
+             WHERE {EVICTABLE} AND {of_kind} AND m.created_ts <= (SELECT MAX(created_ts) FROM oldest)"
         )))
         .bind(local)
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))

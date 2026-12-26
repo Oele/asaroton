@@ -6185,3 +6185,11 @@ async fn only_what_may_be_lost_does_not_wait_for_the_disk(pool: PgPool) {
         .unwrap();
     assert_eq!(commits("media").await, ["off"]);
 }
+
+#[path = "fixtures/media_copies.rs"]
+mod media_copies;
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_upload_is_never_among_the_copies_to_remove(pool: PgPool) {
+    media_copies::check(&PostgresStore::from_pool(pool)).await;
+}

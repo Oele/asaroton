@@ -1982,16 +1982,32 @@ fn previews_allowed(services: &AppState) -> Result<()> {
     }
 }
 
+/// The preview of a link: the one made in the last hour, or one that is made now, which counts
+/// towards the user's rate.
+async fn preview_of(
+    services: &AppState,
+    sender: &asaroton_auth::Sender,
+    url: &str,
+) -> Result<Box<serde_json::value::RawValue>> {
+    let federation = services.federation();
+    let preview = if let Some(kept) = federation.kept_preview(url) {
+        kept?
+    } else {
+        crate::ratelimit::take_preview(services, sender).await?;
+        federation.preview_url(&sender.user_id, url).await?
+    };
+    serde_json::value::to_raw_value(&preview).map_err(|e| Error::internal(e.to_string()))
+}
+
 pub async fn preview_url(
     services: AppState,
     req: Ruma<ruma::api::client::authenticated_media::get_media_preview::v1::Request>,
 ) -> Result<ruma::api::client::authenticated_media::get_media_preview::v1::Response> {
-    let _ = req.sender()?;
+    let sender = req.sender()?;
     previews_allowed(&services)?;
-    let data = services.federation().preview_url(&req.body.url).await?;
+    let data = preview_of(&services, sender, &req.body.url).await?;
     let mut resp = ruma::api::client::authenticated_media::get_media_preview::v1::Response::new();
-    resp.data =
-        Some(serde_json::value::to_raw_value(&data).map_err(|e| Error::internal(e.to_string()))?);
+    resp.data = Some(data);
     Ok(resp)
 }
 
@@ -2000,12 +2016,11 @@ pub async fn preview_url_legacy(
     services: AppState,
     req: Ruma<ruma::api::client::media::get_media_preview::v3::Request>,
 ) -> Result<ruma::api::client::media::get_media_preview::v3::Response> {
-    let _ = req.sender()?;
+    let sender = req.sender()?;
     previews_allowed(&services)?;
-    let data = services.federation().preview_url(&req.body.url).await?;
+    let data = preview_of(&services, sender, &req.body.url).await?;
     let mut resp = ruma::api::client::media::get_media_preview::v3::Response::new();
-    resp.data =
-        Some(serde_json::value::to_raw_value(&data).map_err(|e| Error::internal(e.to_string()))?);
+    resp.data = Some(data);
     Ok(resp)
 }
 

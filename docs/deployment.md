@@ -433,8 +433,9 @@ proxy; Asaroton answers them with an error when delegation is on. Clients discov
 
 ## Operations
 
-- `rate_limiting`: token buckets per client address (logins, registration) and per access
-  token (sends, joins, invites), returning `M_LIMIT_EXCEEDED` with `retry_after_ms`.
+- `rate_limiting`: token buckets per client address (logins, registration), per access
+  token (sends, joins, invites) and per user (link previews that have to be made), returning
+  `M_LIMIT_EXCEEDED` with `retry_after_ms`.
 - `retention`: a periodic job purges non-state events older than a room's
   `m.room.retention` `max_lifetime` (or the configured default). A room's own lifetime is
   clamped into `allowed_lifetime_min_ms` (default one day; `0` turns it off) and
@@ -490,7 +491,9 @@ proxy; Asaroton answers them with an error when delegation is on. Clients discov
   the specification requires.
 - URL previews can be switched off with `[media] url_previews = false`: `/media/preview_url`
   then answers 403 `M_FORBIDDEN`, and the `m.preview_url` capability tells clients (Matrix
-  v1.20) so that they stop asking.
+  v1.20) so that they stop asking. The pictures of previews are held to `[media]
+  preview_pictures_max_mib` on disk (1024 by default; 0, no limit): beyond it those fetched
+  longest ago are removed, and a preview that is asked for again fetches its picture again.
 - Copies of other servers' media can be held to `[media] remote_cache_max_mib` on disk,
   thumbnails included (0, no limit, by default; 10240 holds them to 10 GiB). Beyond it the
   copies fetched longest ago are removed, hourly and after fetches, and fetched again when

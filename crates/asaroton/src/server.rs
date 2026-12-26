@@ -305,6 +305,7 @@ pub(super) fn service_config(
                 messages: rate(&rl.messages),
                 joins: rate(&rl.joins),
                 invites: rate(&rl.invites),
+                previews: rate(&rl.previews),
             }
         },
         admins: config
@@ -356,6 +357,8 @@ pub(super) fn service_config(
         request_log_client_address: config.logging.request_client_address,
         remote_media_cache_max_bytes: (config.media.remote_cache_max_mib > 0)
             .then(|| config.media.remote_cache_max_mib.saturating_mul(1024 * 1024)),
+        preview_pictures_max_bytes: (config.media.preview_pictures_max_mib > 0)
+            .then(|| config.media.preview_pictures_max_mib.saturating_mul(1024 * 1024)),
         legacy_media,
         appservices: load_appservices(config)?,
         server_announcements: config.server_announcements.clone(),

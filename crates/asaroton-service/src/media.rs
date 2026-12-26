@@ -3,7 +3,7 @@
 
 use std::{path::PathBuf, sync::Arc};
 
-use asaroton_store::{MediaInfo, ThumbnailInfo, now_ts};
+use asaroton_store::{MediaCopies, MediaInfo, ThumbnailInfo, now_ts};
 use ruma::{OwnedMxcUri, OwnedServerName, ServerName, UserId};
 use sha2::{Digest, Sha256};
 
@@ -89,6 +89,30 @@ fn safe_component(s: &str) -> String {
         format!("_{name}")
     } else {
         name
+    }
+}
+
+/// When copies of media were last held to their size after one was added, and the bytes that
+/// were added since.
+#[derive(Debug, Default)]
+pub struct SizeCheck(std::sync::Mutex<(Option<std::time::Instant>, u64)>);
+
+impl SizeCheck {
+    /// Whether adding `bytes` should hold the copies to `max` now: once a minute, or sooner
+    /// when a tenth of it was added since the last time.
+    fn due(&self, bytes: u64, max: u64) -> bool {
+        let Ok(mut state) = self.0.lock() else {
+            return false;
+        };
+        let (at, added) = &mut *state;
+        *added = added.saturating_add(bytes);
+        let due =
+            at.is_none_or(|t| t.elapsed() >= CACHE_CHECK_AFTER_FETCH_EVERY) || *added >= max / 10;
+        if due {
+            *at = Some(std::time::Instant::now());
+            *added = 0;
+        }
+        due
     }
 }
 
@@ -216,12 +240,13 @@ impl Services {
         Ok(OwnedMxcUri::from(format!("mxc://{server}/{media_id}")))
     }
 
-    /// Store server-generated local media (URL preview images) under a fresh ID.
-    pub async fn store_local_media(
+    /// Store the picture of a link preview under a fresh ID: local media that nobody uploaded,
+    /// which is how [`MediaCopies::Previews`] knows it. Together they are held to
+    /// `preview_pictures_max_bytes`.
+    pub async fn store_preview_picture(
         &self,
         bytes: &[u8],
         content_type: &str,
-        filename: Option<&str>,
     ) -> Result<OwnedMxcUri> {
         let server = self.config.server_name.clone();
         let media_id = random_media_id();
@@ -242,13 +267,14 @@ impl Services {
                 user_id: None,
                 content_type: Some(content_type.to_owned()),
                 size: Some(i64::try_from(bytes.len()).unwrap_or(i64::MAX)),
-                upload_name: filename.map(str::to_owned),
+                upload_name: None,
                 sha256: Some(hex::encode(Sha256::digest(bytes))),
                 created_ts: now,
                 uploaded_ts: Some(now),
                 quarantined: false,
             })
             .await?;
+        self.copied(MediaCopies::Previews, bytes.len()).await;
         Ok(OwnedMxcUri::from(format!("mxc://{server}/{media_id}")))
     }
 
@@ -306,66 +332,70 @@ impl Services {
         server_name: &ServerName,
         media_id: &str,
     ) -> Result<MediaFile> {
-        let key = (server_name.to_owned(), media_id.to_owned());
-        let lock = Arc::clone(&self.remote_media_fetches.entry(key.clone()).or_default());
-        let held = lock.lock().await;
+        // Held until this one is done, or its client is gone.
+        let turn = self.remote_media_turn(server_name, media_id).await;
         if let Some(info) = self.store.get_media(server_name, media_id).await? {
-            drop(held);
+            drop(turn);
             return self.read_media(info).await;
         }
         let fetched = match self.remote_media_permits.acquire().await {
             Ok(_permit) => self.fetch_remote_media(server_name, media_id).await,
             Err(e) => Err(Error::internal(e.to_string())),
         };
-        // Who waits holds the lock it found; who comes later finds the copy, or fetches anew.
-        self.remote_media_fetches.remove(&key);
-        drop(held);
-        if let Ok(file) = &fetched
-            && self.remote_media_check_due(u64::try_from(file.bytes.len()).unwrap_or(u64::MAX))
-            && let Err(e) = self.trim_remote_media_cache().await
-        {
-            tracing::warn!(error = %e, "trimming the remote media cache failed");
+        drop(turn);
+        if let Ok(file) = &fetched {
+            self.copied(MediaCopies::OtherServers, file.bytes.len())
+                .await;
         }
         fetched
     }
 
-    /// Whether a fetch of `bytes` should hold the cache to its size now: once a minute, or
-    /// sooner when a tenth of the limit was fetched since the last time.
-    fn remote_media_check_due(&self, bytes: u64) -> bool {
-        let Some(max) = self.config.remote_media_cache_max_bytes else {
-            return false;
-        };
-        let Ok(mut state) = self.remote_media_checked_at.lock() else {
-            return false;
-        };
-        let (at, fetched) = &mut *state;
-        *fetched = fetched.saturating_add(bytes);
-        let due =
-            at.is_none_or(|t| t.elapsed() >= CACHE_CHECK_AFTER_FETCH_EVERY) || *fetched >= max / 10;
-        if due {
-            *at = Some(std::time::Instant::now());
-            *fetched = 0;
+    /// The most bytes these copies may take on disk, and when they were last held to it.
+    fn copies_limit(&self, copies: MediaCopies) -> (Option<u64>, &SizeCheck) {
+        match copies {
+            MediaCopies::OtherServers => (
+                self.config.remote_media_cache_max_bytes,
+                &self.remote_media_checked,
+            ),
+            MediaCopies::Previews => (
+                self.config.preview_pictures_max_bytes,
+                &self.preview_pictures_checked,
+            ),
         }
-        due
     }
 
-    /// Hold the copies of other servers' media to `remote_media_cache_max_bytes`: when they
-    /// take more, remove those fetched longest ago until they take nine tenths of it. They
-    /// are fetched again when asked for.
-    pub async fn trim_remote_media_cache(&self) -> Result<()> {
-        let Some(max) = self.config.remote_media_cache_max_bytes else {
+    /// After a copy of `bytes` was stored: hold its kind to its size, when that is due.
+    async fn copied(&self, copies: MediaCopies, bytes: usize) {
+        let (Some(max), checked) = self.copies_limit(copies) else {
+            return;
+        };
+        if checked.due(u64::try_from(bytes).unwrap_or(u64::MAX), max) {
+            self.trim_copies_logged(copies).await;
+        }
+    }
+
+    async fn trim_copies_logged(&self, copies: MediaCopies) {
+        if let Err(e) = self.trim_copies(copies).await {
+            tracing::warn!(error = %e, ?copies, "holding the copies of media to their size failed");
+        }
+    }
+
+    /// Hold copies of media to their size: when they take more, remove those fetched longest
+    /// ago until they take nine tenths of it. They are fetched again when asked for.
+    pub async fn trim_copies(&self, copies: MediaCopies) -> Result<()> {
+        let (Some(max), _) = self.copies_limit(copies) else {
             return Ok(());
         };
         let max = i64::try_from(max).unwrap_or(i64::MAX);
         let local = &self.config.server_name;
-        let mut total = self.store.remote_media_bytes(local).await?;
+        let mut total = self.store.copied_media_bytes(local, copies).await?;
         if total <= max {
             return Ok(());
         }
         let target = max / 10 * 9;
         let (mut removed, mut freed) = (0u64, 0i64);
         while total > target {
-            let oldest = self.store.oldest_remote_media(local, 100).await?;
+            let oldest = self.store.oldest_copied_media(local, copies, 100).await?;
             if oldest.is_empty() {
                 break;
             }
@@ -399,11 +429,12 @@ impl Services {
             }
         }
         tracing::info!(
+            ?copies,
             removed,
             freed_bytes = freed,
             left_bytes = total,
             max_bytes = max,
-            "the remote media cache was over its size: removed the copies fetched longest ago"
+            "the copies of media were over their size: removed those fetched longest ago"
         );
         Ok(())
     }
@@ -804,21 +835,24 @@ fn generate_thumbnail(
     Ok(out.into_inner())
 }
 
-/// Hold the remote media cache to its size, hourly, starting a few minutes after start.
+/// Hold the copies of media to their sizes, hourly, starting a few minutes after start.
 pub fn start_worker(services: Arc<Services>) {
-    let Some(max) = services.config.remote_media_cache_max_bytes else {
-        tracing::info!("copies of other servers' media: no size limit");
-        return;
+    let mib = |max: Option<u64>| {
+        max.map_or_else(
+            || "no limit".to_owned(),
+            |max| format!("{} MiB", max / (1024 * 1024)),
+        )
     };
     tracing::info!(
-        max_mib = max / (1024 * 1024),
-        "copies of other servers' media: held to a size, checked hourly"
+        other_servers = mib(services.config.remote_media_cache_max_bytes),
+        preview_pictures = mib(services.config.preview_pictures_max_bytes),
+        "the most that copies of media take on disk, checked hourly"
     );
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_mins(5)).await;
         loop {
-            if let Err(e) = services.trim_remote_media_cache().await {
-                tracing::warn!(error = %e, "trimming the remote media cache failed");
+            for copies in [MediaCopies::OtherServers, MediaCopies::Previews] {
+                services.trim_copies_logged(copies).await;
             }
             tokio::time::sleep(CACHE_CHECK_EVERY).await;
         }
