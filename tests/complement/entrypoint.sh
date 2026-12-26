@@ -16,6 +16,11 @@ postgres)
   if [ ! -s "$PGDATA/PG_VERSION" ]; then
     mkdir -p "$PGDATA" && chown postgres:postgres "$PGDATA"
     su postgres -c "$PGBIN/initdb -D $PGDATA --auth=trust -U postgres" >/dev/null
+  else
+    # An image that Complement made of a container: the first writer of each file waits while the
+    # storage driver copies it. PostgreSQL fails when a signal comes in that time ("could not
+    # open file ...: Interrupted system call"), as happened on a busy machine. So copy them now.
+    find "$PGDATA"/base/[0-9][0-9]* "$PGDATA/global" -type f -exec sh -c 'for f; do : >> "$f"; done' sh {} +
   fi
   su postgres -c "$PGBIN/pg_ctl -D $PGDATA -o '-c listen_addresses=localhost -c fsync=off -c synchronous_commit=off -c full_page_writes=off' -w start" >/dev/null
   su postgres -c "psql -tc \"SELECT 1 FROM pg_database WHERE datname='asaroton'\" | grep -q 1 || createdb asaroton" >/dev/null
