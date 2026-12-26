@@ -1414,6 +1414,7 @@ impl EventStore for PostgresStore {
             "SELECT r.relates_to, r.event_id, r.rel_type, r.event_type, r.sender, r.origin_server_ts, r.stream_ordering, e.state_group
                FROM event_relations r JOIN events e ON e.event_id = r.event_id
               WHERE r.relates_to = ANY($1) AND NOT e.rejected AND NOT e.soft_failed
+                AND NOT EXISTS (SELECT 1 FROM events root WHERE root.event_id = r.relates_to AND root.room_id <> r.room_id)
               ORDER BY r.stream_ordering ASC",
         )
         .bind(&ids)
@@ -1442,6 +1443,7 @@ impl EventStore for PostgresStore {
             "SELECT r.event_id, r.rel_type, r.event_type, r.sender, r.origin_server_ts, r.stream_ordering, e.state_group
                FROM event_relations r JOIN events e ON e.event_id = r.event_id
               WHERE r.relates_to = $1 AND NOT e.rejected AND NOT e.soft_failed
+                AND NOT EXISTS (SELECT 1 FROM events root WHERE root.event_id = r.relates_to AND root.room_id <> r.room_id)
               ORDER BY r.stream_ordering ASC",
         )
         .bind(event_id.as_str())
@@ -1474,7 +1476,7 @@ impl EventStore for PostgresStore {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let rows = sqlx::query(
             "SELECT r.relates_to, MAX(r.stream_ordering) AS latest
-               FROM event_relations r JOIN events root ON root.event_id = r.relates_to
+               FROM event_relations r JOIN events root ON root.event_id = r.relates_to AND root.room_id = r.room_id
               WHERE r.room_id = $1 AND r.rel_type = 'm.thread' AND NOT root.rejected
               GROUP BY r.relates_to
              HAVING ($2::bigint IS NULL OR MAX(r.stream_ordering) < $2)
