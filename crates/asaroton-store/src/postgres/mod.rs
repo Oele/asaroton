@@ -4,13 +4,14 @@
 /// commit does not wait until the disk has it, which on a busy disk takes seconds. `PostgreSQL`
 /// loses at most the last three `wal_writer_delay` of such commits (0.6 s), and never part of one.
 ///
-/// Only for a statement that is a transaction of its own: in a longer one it would hold for
-/// everything that is committed with it.
+/// It holds for the whole transaction that the statement is part of, so nothing else may be in
+/// there that has to last.
 macro_rules! unflushed {
     () => {
         "set_config('synchronous_commit', 'off', true)"
     };
 }
+pub(crate) use unflushed;
 
 mod account_data;
 mod account_email;

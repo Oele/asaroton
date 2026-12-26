@@ -349,13 +349,29 @@ const TEXT_DESTINATIONS: &str = "
 const TEXT_ROOMS: &str =
     "SELECT destination, room_id, stream_ordering FROM federation_delivered_rooms";
 
-implement_diagnostics!(crate::PostgresStore, sqlx::Postgres, pool, pool, TEXT_DESTINATIONS, TEXT_ROOMS, "destination",
-    "INSERT INTO federation_destinations (last_successful_ts,destination,retry_interval_ms) VALUES ($1,$2,0)
+// A presence update goes to every server at once, and their answers come at once as well. If each
+// of those waited for a busy disk, they would hold every connection for that long. What a crash
+// of the database server takes of them is sent once more, and the other server knows it by then.
+implement_diagnostics!(
+    crate::PostgresStore,
+    sqlx::Postgres,
+    pool,
+    pool,
+    TEXT_DESTINATIONS,
+    TEXT_ROOMS,
+    "destination",
+    concat!(
+        "INSERT INTO federation_destinations (last_successful_ts,destination,retry_interval_ms)
+     SELECT $1,$2,0 FROM ",
+        crate::postgres::unflushed!(),
+        "
      ON CONFLICT(destination) DO UPDATE SET last_successful_ts=excluded.last_successful_ts,
-     failure_ts=NULL,retry_last_ts=NULL,retry_interval_ms=0,last_failure=NULL",
+     failure_ts=NULL,retry_last_ts=NULL,retry_interval_ms=0,last_failure=NULL"
+    ),
     "INSERT INTO federation_delivered_rooms (destination,room_id,stream_ordering) VALUES ($1,$2,$3)
      ON CONFLICT(destination,room_id) DO UPDATE SET stream_ordering=excluded.stream_ordering
-     WHERE excluded.stream_ordering > federation_delivered_rooms.stream_ordering");
+     WHERE excluded.stream_ordering > federation_delivered_rooms.stream_ordering"
+);
 
 #[cfg(feature = "sqlite")]
 implement_diagnostics!(crate::sqlite::SqliteStore, sqlx::Sqlite, readers, writer, TEXT_DESTINATIONS, TEXT_ROOMS, "destination",

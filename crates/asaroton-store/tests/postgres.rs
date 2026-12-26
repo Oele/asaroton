@@ -6030,7 +6030,9 @@ async fn a_restart_still_being_committed_keeps_the_leave_from_the_worker(pool: P
 /// and nothing else is, also not on the same connection.
 #[sqlx::test(migrations = "./migrations")]
 async fn only_what_may_be_lost_does_not_wait_for_the_disk(pool: PgPool) {
-    use asaroton_store::{AdminMediaStore, DestinationState, DiscoveryEntry, FederationStore};
+    use asaroton_store::{
+        AdminMediaStore, DestinationState, DiscoveryEntry, FederationDiagnostics, FederationStore,
+    };
 
     // Runs as the transaction is committed, and notes how.
     sqlx::raw_sql(
@@ -6041,7 +6043,8 @@ async fn only_what_may_be_lost_does_not_wait_for_the_disk(pool: PgPool) {
          END $$;
          DO $$ DECLARE t TEXT; BEGIN
              FOREACH t IN ARRAY ARRAY['devices', 'media', 'federation_destinations',
-                 'federation_received_transactions', 'federation_server_discovery'] LOOP
+                 'federation_received_transactions', 'federation_server_discovery',
+                 'federation_outbox'] LOOP
                  EXECUTE format('CREATE CONSTRAINT TRIGGER note AFTER INSERT OR UPDATE ON %I
                      DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION note_commit()', t);
              END LOOP;
@@ -6137,6 +6140,37 @@ async fn only_what_may_be_lost_does_not_wait_for_the_disk(pool: PgPool) {
         let stored = store.get_discovery(other).await.unwrap().unwrap();
         assert_eq!((stored.port, stored.expires_ts), (8448, n));
     }
+
+    // What another server took in is off its queue; what is put on the queue has to last.
+    let room = ruma::room_id!("!room:example.org");
+    let typing = json!({ "edu_type": "m.typing", "content": {} });
+    store
+        .enqueue_edu(&[other.to_owned()], &typing)
+        .await
+        .unwrap();
+    assert_eq!(commits("federation_outbox").await, ["on"]);
+    let queued = store.outbox_for(other, 10, 10, &[]).await.unwrap();
+    let rows: Vec<i64> = queued.iter().map(|item| item.id).collect();
+    assert_eq!(rows.len(), 1);
+    let rooms = std::collections::BTreeMap::from([(room.to_owned(), 7)]);
+    store
+        .acknowledge_transaction(other, &rows, &rooms, 9)
+        .await
+        .unwrap();
+    assert_eq!(commits("federation_destinations").await, ["off"]);
+    let left = store.outbox_for(other, 10, 10, &[]).await.unwrap();
+    assert!(left.is_empty());
+    let state = store.destination_state(other).await.unwrap();
+    assert_eq!(
+        (state.failure_ts, state.last_successful_ts),
+        (None, Some(9))
+    );
+    // Not for what the same connection does next.
+    store
+        .enqueue_edu(&[other.to_owned()], &typing)
+        .await
+        .unwrap();
+    assert_eq!(commits("federation_outbox").await, ["on"]);
 
     sqlx::query(
         "INSERT INTO media (server_name, media_id, created_ts) VALUES ('example.org', 'm', 1)",
