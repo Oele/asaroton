@@ -166,6 +166,16 @@ impl EventFilter {
             && !self.not_types.iter().any(|p| glob_match(p, ty))
     }
 
+    fn lets_all_through(&self) -> bool {
+        self.types.is_none()
+            && self.not_types.is_empty()
+            && self.senders.is_none()
+            && self.not_senders.is_empty()
+            && self.rooms.is_none()
+            && self.not_rooms.is_empty()
+            && self.contains_url.is_none()
+    }
+
     fn sender_allowed(&self, sender: &UserId) -> bool {
         self.senders
             .as_ref()
@@ -228,6 +238,11 @@ impl SyncFilter {
     /// Whether the client asks for members, and only for those it needs.
     fn lazy_members(&self) -> bool {
         self.lazy_load_members && self.state.type_allowed("m.room.member")
+    }
+
+    /// Whether the client may be shown nothing of a new event.
+    fn hides_events(&self) -> bool {
+        self.timeline_limit == 0 || !self.timeline.lets_all_through()
     }
 
     fn room_allowed(&self, room_id: &RoomId) -> bool {
@@ -1305,9 +1320,6 @@ impl Services {
 
         // Worth an answer by itself, except for a client that asked for no timeline at all.
         let cut_short = room.limited && limit > 0;
-        // The user read something, on this device or another: the unread counts are new, also
-        // for a client that wants no receipts.
-        let mut read = false;
         // Ephemeral: receipts and typing (joined rooms only).
         if leave_at.is_none() {
             let rc_since = since.map_or(0, |s| s.receipts);
@@ -1321,7 +1333,9 @@ impl Services {
                 r.stream_id <= now.receipts
                     && (r.receipt_type != "m.read.private" || r.user_id == *user)
             });
-            read = receipts.iter().any(|r| r.user_id == *user);
+            // The user read something, on this device or another: the unread counts are new, also
+            // for a client that wants no receipts.
+            let read = receipts.iter().any(|r| r.user_id == *user);
             receipts.retain(|r| {
                 here && wanted.type_allowed("m.receipt") && wanted.sender_allowed(&r.user_id)
             });
@@ -1345,7 +1359,7 @@ impl Services {
 
             // An idle room in an incremental sync: nothing to report, so skip the counting and
             // summary queries (most rooms are idle most of the time).
-            if since.is_some()
+            let quiet = since.is_some()
                 && !full_state
                 && !refresh_counts
                 && !read
@@ -1354,8 +1368,10 @@ impl Services {
                 && room.sticky.is_empty()
                 && room.state.is_empty()
                 && room.state_after.as_ref().is_none_or(Vec::is_empty)
-                && room.ephemeral.is_empty()
-            {
+                && room.ephemeral.is_empty();
+            // What the filter keeps from the client may still count as unread, or as read.
+            let hidden = scanned > 0 && filter.hides_events();
+            if quiet && !hidden {
                 return Ok(None);
             }
             // Unread notification counts.
@@ -1378,6 +1394,10 @@ impl Services {
                     }
                 }
                 Err(e) => self.unread_counts_failed(room_id, &e),
+            }
+            // Only new counts are worth an answer: such a client is not told of every event.
+            if quiet && known.has_counts(room_id, &room) {
+                return Ok(None);
             }
             // Summary.
             let members = self.store.members(room_id, None).await?;
@@ -1426,20 +1446,6 @@ impl Services {
             }
         }
 
-        let nothing_new = since.is_some()
-            && !full_state
-            && !refresh_counts
-            && !read
-            && leave_at.is_none()
-            && !cut_short
-            && room.timeline.is_empty()
-            && room.sticky.is_empty()
-            && room.state.is_empty()
-            && room.state_after.as_ref().is_none_or(Vec::is_empty)
-            && room.ephemeral.is_empty();
-        if nothing_new {
-            return Ok(None);
-        }
         Ok(Some(room))
     }
 

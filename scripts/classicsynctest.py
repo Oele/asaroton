@@ -11,7 +11,11 @@ back from it, each once, and a receipt for the last event shown leaves nothing u
 event that comes late like that is in the state, or in the timeline when it is not the room's
 state.
 
-Needs what scripts/fedlab.py needs. Takes about fifteen seconds.
+A client whose filter hides messages is told when they change the unread counts of a room:
+Bo's mention and Ada's own message do, a silent message and one more of her own do not, and
+the wait goes on.
+
+Needs what scripts/fedlab.py needs. Takes about half a minute.
 
 Usage: scripts/classicsynctest.py [--keep]
 """
@@ -176,10 +180,35 @@ def late_messages(hs, users, mock):
           f"one that did not become the room's name is in the timeline ({name}, {where(small, refused)})")
 
 
+def hidden_events(hs, users):
+    for name, timeline in (("no timeline", {"limit": 0}), ("no messages", {"not_types": ["m.room.message"]})):
+        print(f"-- counts for a client that wants {name}")
+        (ada, a), (_, b) = users["ada"], users["bo"]
+        room = new_room(hs, b, a)
+        quiet = {"room": {"timeline": timeline}}
+        since = sync(hs, a, presence={"types": []}, **quiet)["next_batch"]
+
+        def told(what, wanted, during):
+            nonlocal since
+            answer, took = waits(hs, a, since, during, **quiet)
+            since = answer["next_batch"]
+            part = joined(answer, room)
+            counts = part and tuple(part["unread_notifications"][key] for key in ("notification_count", "highlight_count"))
+            shown = [e["type"] for e in part["timeline"]["events"]] if part else []
+            check(counts == wanted and not shown and (took < 4) == (wanted is not None),
+                  f"{what}: {counts}, expected {wanted} ({took:.1f} s, timeline {shown})")
+
+        told("Bo's mention", (1, 1), lambda: say(hs, b, room, "Ada", **{"m.mentions": {"user_ids": [ada]}}))
+        told("a notice of his", None, lambda: say(hs, b, room, "for the record", msgtype="m.notice"))
+        told("her own message", (0, 0), lambda: say(hs, a, room, "yes?"))
+        told("one more of hers", None, lambda: say(hs, a, room, "Bo?"))
+
+
 def scenario(hs, peers):
     users = {name: hs.register(name) for name in ("ada", "bo")}
     private_receipts(hs, users)
     late_messages(hs, users, peers["mock"])
+    hidden_events(hs, users)
 
 
 if __name__ == "__main__":
