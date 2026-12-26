@@ -1,7 +1,9 @@
 //! The newest events of a room for the timeline of a sync, classic or sliding.
 
+use std::collections::HashSet;
+
 use asaroton_store::{Direction, StoredEvent};
-use ruma::RoomId;
+use ruma::{EventId, RoomId, events::StateEventType};
 
 use crate::{Result, Services};
 
@@ -21,10 +23,12 @@ pub(crate) struct NewestEvents {
 impl NewestEvents {
     /// The newest `limit` events up to `upper` that `keep` lets through. Those it stops take no
     /// places: the events before them are read too, or `more` says that there may be some.
-    /// `read` gives the events before a position, newest first, as many as it is asked for.
+    /// `read` gives the events before a position, newest first, as many as it is asked for; it
+    /// is not asked again once `most` are read.
     async fn gather<F>(
         upper: i64,
         limit: usize,
+        most: usize,
         keep: impl Fn(&StoredEvent) -> bool,
         read: impl Fn(i64, usize) -> F,
     ) -> Result<Self>
@@ -41,7 +45,7 @@ impl NewestEvents {
             out.scanned += batch.len();
             before = batch.last().map_or(before, |e| e.stream_ordering);
             out.events.extend(batch.into_iter().filter(&keep));
-            out.more = out.events.len() > limit || (!all_read && out.scanned >= MOST_SCANNED);
+            out.more = out.events.len() > limit || (!all_read && out.scanned >= most);
             if out.more || all_read {
                 out.events.truncate(limit);
                 return Ok(out);
@@ -61,12 +65,72 @@ impl Services {
         limit: usize,
         keep: impl Fn(&StoredEvent) -> bool,
     ) -> Result<NewestEvents> {
+        self.newest_of_at_most(room_id, lower, upper, limit, MOST_SCANNED, keep)
+            .await
+    }
+
+    /// The newest `limit` of a room's events up to `upper` that `keep` lets through, for a
+    /// client that has nothing of the room. In the order in which they came, as `/messages`
+    /// pages back from them and a receipt covers them: what a server that was cut off sends
+    /// later is not left out for being built on old events. Such a late state event gives way
+    /// to newer ones of the room, though, if the client gets it `in_state`.
+    pub(super) async fn first_events(
+        &self,
+        room_id: &RoomId,
+        upper: i64,
+        limit: usize,
+        keep: impl Fn(&StoredEvent) -> bool,
+        in_state: impl Fn(&StoredEvent) -> bool,
+    ) -> Result<NewestEvents> {
+        // Not many: a first sync does this for every room, also when the filter stops them all.
+        let most = (limit * 3).clamp(50, 1000);
+        let newest = self
+            .newest_of_at_most(room_id, None, upper, limit, most, &keep)
+            .await?;
+        if !newest.events.iter().any(|e| e.pdu.is_state()) {
+            return Ok(newest);
+        }
+        let mut in_order = self
+            .store
+            .room_events_topological(room_id, upper, most)
+            .await?;
+        in_order.retain(&keep);
+        let further = in_order.split_off(limit.min(in_order.len()));
+        let in_place: HashSet<&EventId> = in_order.iter().map(StoredEvent::event_id).collect();
+        let is_late =
+            |e: &StoredEvent| e.pdu.is_state() && !in_place.contains(e.event_id()) && in_state(e);
+        if !newest.events.iter().any(is_late) {
+            return Ok(newest);
+        }
+        // One that lost to another when the room's state was resolved is not in the state.
+        let keys: Vec<(StateEventType, String)> = (newest.events.iter().chain(&further))
+            .filter(|e| is_late(e))
+            .filter_map(|e| e.pdu.state_tuple())
+            .map(|(ty, key)| (ty, key.to_owned()))
+            .collect();
+        let current = self.store.current_state_pdus_for(room_id, &keys).await?;
+        let current: HashSet<&EventId> = current.iter().map(StoredEvent::event_id).collect();
+        self.newest_of_at_most(room_id, None, upper, limit, most, |e| {
+            keep(e) && !(is_late(e) && current.contains(e.event_id()))
+        })
+        .await
+    }
+
+    async fn newest_of_at_most(
+        &self,
+        room_id: &RoomId,
+        lower: Option<i64>,
+        upper: i64,
+        limit: usize,
+        most: usize,
+        keep: impl Fn(&StoredEvent) -> bool,
+    ) -> Result<NewestEvents> {
         // Not into history that is being stored: what is still to come would be passed over by who
         // reads on from here.
         let arriving = self.arriving_history.until(room_id);
         let cut = arriving.is_some_and(|a| a <= upper && lower.is_none_or(|l| l < a));
         let from = (if cut { arriving } else { lower }).map(|l| l + 1);
-        let mut newest = NewestEvents::gather(upper, limit, keep, |before, ask| {
+        let mut newest = NewestEvents::gather(upper, limit, most, keep, |before, ask| {
             self.store
                 .room_events_in_range(room_id, before, from, Direction::Backwards, ask)
         })
@@ -117,6 +181,7 @@ mod tests {
             let found = NewestEvents::gather(
                 total,
                 limit,
+                MOST_SCANNED,
                 |e| e.stream_ordering <= kept,
                 async |before, ask| {
                     Ok((1..before)

@@ -6,6 +6,9 @@
 //! the client then shows a sender without a name. So what an answer carried counts only once
 //! the client comes back with that answer's token; a lost answer, an older token (a client
 //! that starts again from its last save) or a second sync loop starts from nothing.
+//!
+//! The same is kept of the unread counts that a client was told whose filter hides events, so
+//! that a hidden event that does not change them makes no answer.
 
 use std::{
     collections::HashMap,
@@ -15,7 +18,7 @@ use std::{
 };
 
 use asaroton_store::StoredEvent;
-use ruma::{OwnedDeviceId, OwnedUserId, RoomId};
+use ruma::{OwnedDeviceId, OwnedRoomId, OwnedUserId, RoomId};
 
 use super::{RoomSync, SyncRequest, SyncResult, SyncToken, member_of};
 
@@ -26,7 +29,7 @@ const MOST_SESSIONS: NonZeroUsize = NonZeroUsize::new(5_000).unwrap();
 /// more starts from nothing.
 const MOST_MEMBERS: usize = 2_000;
 
-/// The event that was given per member of a room, both as hashes.
+/// The event that was given per member of a room, and the counts per room, all as hashes.
 type Members = HashMap<u64, u64>;
 
 /// One sync loop: a session with one filter.
@@ -73,15 +76,35 @@ impl KnownMembers {
         )
     }
 
+    /// Whether the client was told these unread counts of the room last.
+    pub(super) fn has_counts(&self, room_id: &RoomId, room: &RoomSync) -> bool {
+        let (key, counts) = told_counts(&self.keys, room_id, room);
+        self.members.get(&key) == Some(&counts)
+    }
+
     fn has_event(&self, room: &RoomId, member: &str, event: &str) -> bool {
         self.members.get(&self.keys.hash_one((room, member))) == Some(&self.keys.hash_one(event))
     }
 }
 
+/// The key and value under which a room's unread counts are kept.
+fn told_counts(keys: &RandomState, room_id: &RoomId, room: &RoomSync) -> (u64, u64) {
+    let counts = (
+        room.unread_notifications,
+        room.unread_highlights,
+        &room.unread_threads,
+    );
+    (keys.hash_one(("counts", room_id)), keys.hash_one(counts))
+}
+
+fn leaves_out_members(req: &SyncRequest) -> bool {
+    req.filter.lazy_load_members && !req.filter.include_redundant_members
+}
+
 impl MembersGiven {
-    /// The loop a request belongs to, if it leaves out members the client has.
+    /// The loop a request belongs to, if there is something to remember of it.
     fn of(&self, req: &SyncRequest) -> Option<Loop> {
-        if !req.filter.lazy_load_members || req.filter.include_redundant_members {
+        if !leaves_out_members(req) && !req.filter.hides_events() {
             return None;
         }
         let device = req.device_id.clone()?;
@@ -106,14 +129,20 @@ impl MembersGiven {
             return;
         };
         let mut given = Members::new();
-        for (room_id, room) in answer.join.iter().chain(&answer.leave) {
-            for ev in given_members(room) {
-                given.insert(
-                    self.keys
-                        .hash_one((&**room_id, ev.pdu.state_key().unwrap_or_default())),
-                    self.keys.hash_one(ev.pdu.event_id().as_str()),
-                );
+        if leaves_out_members(req) {
+            for (room_id, room) in answer.join.iter().chain(&answer.leave) {
+                for ev in given_members(room) {
+                    given.insert(
+                        self.keys
+                            .hash_one((&**room_id, ev.pdu.state_key().unwrap_or_default())),
+                        self.keys.hash_one(ev.pdu.event_id().as_str()),
+                    );
+                }
             }
+        }
+        if req.filter.hides_events() {
+            let told = |(id, room): (&OwnedRoomId, &RoomSync)| told_counts(&self.keys, id, room);
+            given.extend(answer.join.iter().map(told));
         }
         self.give(of, req.since, answer.next_batch, given);
     }
@@ -148,7 +177,8 @@ impl MembersGiven {
         let given = loops.get_or_insert_mut(of, Given::default);
         // Two answers with the same token: the client may have got either.
         if let Some((_, other)) = given.next.take_if(|(t, _)| *t == token) {
-            added.retain(|member, event| other.get(member) == Some(event));
+            let before = &given.members;
+            added.retain(|k, event| other.get(k).or_else(|| before.get(k)) == Some(event));
         }
         if since.is_none() || given.token != since {
             given.token = since;
@@ -250,6 +280,12 @@ mod tests {
             members(&[(1, 100), (2, 201)]),
         );
         assert_eq!(*given.come_back(&of, at(10)), members(&[(1, 100)]));
+        // What the client had before the first of them counts for it as well.
+        given.give(of.clone(), Some(at(10)), at(12), members(&[]));
+        given.give(of.clone(), None, at(12), members(&[(1, 100), (5, 500)]));
+        assert_eq!(*given.come_back(&of, at(12)), members(&[(1, 100)]));
+        given.give(of.clone(), None, at(10), members(&[(1, 100)]));
+        assert_eq!(*given.come_back(&of, at(10)), members(&[(1, 100)]));
         // An answer that does not move the token cannot be told from none.
         given.give(of.clone(), Some(at(10)), at(10), members(&[(4, 400)]));
         assert_eq!(*given.come_back(&of, at(10)), members(&[(1, 100)]));
@@ -266,5 +302,45 @@ mod tests {
         assert_eq!(given.come_back(&of, at(2)).len(), MOST_MEMBERS);
         given.give(of.clone(), Some(at(2)), at(3), many(9_000, 5));
         assert_eq!(*given.come_back(&of, at(3)), many(9_000, 5));
+    }
+    #[test]
+    fn counts_are_known_once_the_client_comes_back_and_only_with_a_filter_that_hides_events() {
+        let given = MembersGiven::default();
+        let room_id = ruma::room_id!("!r:one.test");
+        let unread = |n: u64| RoomSync {
+            unread_notifications: n,
+            ..RoomSync::default()
+        };
+        let request = |timeline_limit: usize, since: Option<i64>| SyncRequest {
+            user_id: OwnedUserId::try_from("@alice:one.test").unwrap(),
+            device_id: Some(OwnedDeviceId::from("PHONE")),
+            since: since.map(at),
+            timeout: std::time::Duration::ZERO,
+            full_state: false,
+            filter: crate::sync::SyncFilter {
+                timeline_limit,
+                ..crate::sync::SyncFilter::default()
+            },
+            set_presence: ruma::presence::PresenceState::Offline,
+            use_state_after: false,
+        };
+        let answer = |token: i64, n: u64| SyncResult {
+            next_batch: at(token),
+            join: [(room_id.to_owned(), unread(n))].into(),
+            ..SyncResult::default()
+        };
+        given.answered(&request(0, None), &answer(10, 1));
+        let known = given.known(&request(0, Some(10)));
+        assert!(known.has_counts(room_id, &unread(1)));
+        assert!(!known.has_counts(room_id, &unread(2)));
+        assert!(!known.has_counts(ruma::room_id!("!other:one.test"), &unread(1)));
+        // This answer is lost: the client still has the counts from before.
+        given.answered(&request(0, Some(10)), &answer(11, 2));
+        let known = given.known(&request(0, Some(10)));
+        assert!(known.has_counts(room_id, &unread(1)));
+        // A client that is shown every event is not remembered.
+        given.answered(&request(5, None), &answer(10, 1));
+        let known = given.known(&request(5, Some(10)));
+        assert!(!known.has_counts(room_id, &unread(1)));
     }
 }

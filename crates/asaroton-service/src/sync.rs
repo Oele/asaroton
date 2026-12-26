@@ -166,6 +166,16 @@ impl EventFilter {
             && !self.not_types.iter().any(|p| glob_match(p, ty))
     }
 
+    fn lets_all_through(&self) -> bool {
+        self.types.is_none()
+            && self.not_types.is_empty()
+            && self.senders.is_none()
+            && self.not_senders.is_empty()
+            && self.rooms.is_none()
+            && self.not_rooms.is_empty()
+            && self.contains_url.is_none()
+    }
+
     fn sender_allowed(&self, sender: &UserId) -> bool {
         self.senders
             .as_ref()
@@ -228,6 +238,11 @@ impl SyncFilter {
     /// Whether the client asks for members, and only for those it needs.
     fn lazy_members(&self) -> bool {
         self.lazy_load_members && self.state.type_allowed("m.room.member")
+    }
+
+    /// Whether the client may be shown nothing of a new event.
+    fn hides_events(&self) -> bool {
+        self.timeline_limit == 0 || !self.timeline.lets_all_through()
     }
 
     fn room_allowed(&self, room_id: &RoomId) -> bool {
@@ -754,6 +769,7 @@ impl Services {
             };
         let known = self.members_given.known(req);
         let mut newly_joined: Vec<OwnedRoomId> = Vec::new();
+        let mut all_room_data = None;
         for m in &memberships {
             let changed_in_window = since.is_none_or(|s| m.stream_ordering > s.events);
             match m.membership {
@@ -767,7 +783,19 @@ impl Services {
                         None => false,
                     };
                     let full = req.full_state || since.is_none() || came_in;
-                    let data = room_data.remove(&m.room_id).unwrap_or_default();
+                    let mut data = room_data.remove(&m.room_id).unwrap_or_default();
+                    if came_in {
+                        // With what was set before: while the user was not in the room, no
+                        // answer had it.
+                        let all = match &mut all_room_data {
+                            Some(all) => all,
+                            None => all_room_data.insert(
+                                self.all_room_data(user, now, &filter.room_account_data)
+                                    .await?,
+                            ),
+                        };
+                        data = all.remove(&m.room_id).unwrap_or_default();
+                    }
                     let refresh_counts = refresh_all_counts
                         || !data.is_empty()
                         || subscription_rooms.contains(&m.room_id);
@@ -932,6 +960,28 @@ impl Services {
         Ok(out)
     }
 
+    /// The user's account data of every room that `wanted` lets through, deleted ones included:
+    /// a client may still have those from when the user was in the room before.
+    async fn all_room_data(
+        &self,
+        user: &UserId,
+        now: SyncToken,
+        wanted: &EventFilter,
+    ) -> Result<HashMap<OwnedRoomId, Vec<Value>>> {
+        let mut out: HashMap<OwnedRoomId, Vec<Value>> = HashMap::new();
+        for ad in self.store.account_data_since(user, 0).await? {
+            if let Some(room_id) = ad.room_id
+                && ad.stream_id <= now.account_data
+                && wanted.allows_data(&ad.data_type, &ad.content)
+                && wanted.room_allowed(&room_id)
+            {
+                let ev = json!({ "type": ad.data_type, "content": ad.content });
+                out.entry(room_id).or_default().push(ev);
+            }
+        }
+        Ok(out)
+    }
+
     /// Profile updates for a sync that asked for them (MSC4429): the requested fields of the
     /// local users who share a room with `user`, and of `user` (for their other devices).
     /// Without a token that is every such field, with one the fields that changed since: each
@@ -1084,27 +1134,12 @@ impl Services {
             self.newest_events(room_id, lower, upper, limit, keep)
                 .await?
         } else {
-            // A first view of the room: the newest events in topological order, so a state
-            // event that arrived late (on a fork) is reported in `state` rather than
-            // displacing the recent timeline.
-            let want = (limit * 3).clamp(50, 1000);
-            // Without history that is being stored: see `newest_events`.
-            let arriving = self.arriving_history.until(room_id);
-            let mut candidates = self
-                .store
-                .room_events_topological(room_id, upper, want)
-                .await?;
-            // The topological window may have ended before the room's history did.
-            let more_beyond = candidates.len() >= want || arriving.is_some();
-            candidates.retain(|e| arriving.is_none_or(|a| e.stream_ordering > a));
-            let mut events: Vec<StoredEvent> = candidates.into_iter().filter(keep).collect();
-            let more = events.len() > limit || more_beyond;
-            events.truncate(limit);
-            NewestEvents {
-                events,
-                more,
-                scanned: 0,
-            }
+            let lazy = filter.lazy_members();
+            let in_state = |ev: &StoredEvent| {
+                leave_at.is_none() && filter.state.allows(ev) && !(lazy && member_of(ev).is_some())
+            };
+            self.first_events(room_id, upper, limit, keep, in_state)
+                .await?
         };
         events.reverse();
         // A gap (events arrived whose history we do not have) cuts the timeline: only the
@@ -1320,9 +1355,6 @@ impl Services {
 
         // Worth an answer by itself, except for a client that asked for no timeline at all.
         let cut_short = room.limited && limit > 0;
-        // The user read something, on this device or another: the unread counts are new, also
-        // for a client that wants no receipts.
-        let mut read = false;
         // Ephemeral: receipts and typing (joined rooms only).
         if leave_at.is_none() {
             let rc_since = since.map_or(0, |s| s.receipts);
@@ -1331,8 +1363,14 @@ impl Services {
             let mut receipts = self.store.receipts_for_room(room_id, rc_since).await?;
             let wanted = &filter.ephemeral;
             let here = wanted.room_allowed(room_id) && wanted.contains_url != Some(true);
-            receipts.retain(|r| r.stream_id <= now.receipts);
-            read = receipts.iter().any(|r| r.user_id == *user);
+            receipts.retain(|r| {
+                // Another member's private receipt is no news for this user.
+                r.stream_id <= now.receipts
+                    && (r.receipt_type != "m.read.private" || r.user_id == *user)
+            });
+            // The user read something, on this device or another: the unread counts are new, also
+            // for a client that wants no receipts.
+            let read = receipts.iter().any(|r| r.user_id == *user);
             receipts.retain(|r| {
                 here && wanted.type_allowed("m.receipt") && wanted.sender_allowed(&r.user_id)
             });
@@ -1356,7 +1394,7 @@ impl Services {
 
             // An idle room in an incremental sync: nothing to report, so skip the counting and
             // summary queries (most rooms are idle most of the time).
-            if since.is_some()
+            let quiet = since.is_some()
                 && !full_state
                 && !refresh_counts
                 && !read
@@ -1365,8 +1403,10 @@ impl Services {
                 && room.sticky.is_empty()
                 && room.state.is_empty()
                 && room.state_after.as_ref().is_none_or(Vec::is_empty)
-                && room.ephemeral.is_empty()
-            {
+                && room.ephemeral.is_empty();
+            // What the filter keeps from the client may still count as unread, or as read.
+            let hidden = scanned > 0 && filter.hides_events();
+            if quiet && !hidden {
                 return Ok(None);
             }
             // Unread notification counts.
@@ -1389,6 +1429,10 @@ impl Services {
                     }
                 }
                 Err(e) => self.unread_counts_failed(room_id, &e),
+            }
+            // Only new counts are worth an answer: such a client is not told of every event.
+            if quiet && known.has_counts(room_id, &room) {
+                return Ok(None);
             }
             // Summary.
             let members = self.store.members(room_id, None).await?;
@@ -1437,20 +1481,6 @@ impl Services {
             }
         }
 
-        let nothing_new = since.is_some()
-            && !full_state
-            && !refresh_counts
-            && !read
-            && leave_at.is_none()
-            && !cut_short
-            && room.timeline.is_empty()
-            && room.sticky.is_empty()
-            && room.state.is_empty()
-            && room.state_after.as_ref().is_none_or(Vec::is_empty)
-            && room.ephemeral.is_empty();
-        if nothing_new {
-            return Ok(None);
-        }
         Ok(Some(room))
     }
 

@@ -837,8 +837,8 @@ pub trait EventStore: Send + Sync {
         limit: usize,
     ) -> Result<Vec<StoredEvent>>;
     /// The newest events of a room at or before `upto`, in topological order (depth, then
-    /// stream position), newest first. Initial syncs show history this way, like the
-    /// reference implementation, so state that arrived late sits in `state`, not the timeline.
+    /// stream position), newest first. A first view of a room finds with it the state events
+    /// that arrived late, which it leaves to `state`.
     async fn room_events_topological(
         &self,
         room_id: &RoomId,

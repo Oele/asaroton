@@ -407,6 +407,16 @@ impl StoredEvent {
             .ok()?
             .thread_root()
     }
+
+    /// The event that this one relates to or redacts. When it names no thread itself, it is in
+    /// the thread of that one.
+    pub fn target(&self) -> Option<OwnedEventId> {
+        if let Some(redacted) = self.pdu.redacts() {
+            return Some(redacted.to_owned());
+        }
+        let content = serde_json::from_str::<ReadContent>(self.pdu.content().get()).ok()?;
+        content.relation.map(|relation| relation.event_id)
+    }
 }
 
 #[derive(serde::Deserialize)]

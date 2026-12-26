@@ -9,7 +9,7 @@ use std::{
 use asaroton_store::{Direction, StoredEvent, StreamOrdering};
 use dashmap::DashMap;
 use ruma::{
-    OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
+    EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
     events::room::member::MembershipState,
     events::{StateEventType, TimelineEventType},
     push::{Action, HighlightTweakValue, PushConditionPowerLevelsCtx, PushConditionRoomCtx, Tweak},
@@ -95,10 +95,25 @@ pub struct UnreadCounts {
 /// How many of the newest events after the user's read position are considered per scan.
 const MAX_SCANNED: usize = 2000;
 
+/// How far an event's relations are followed to find its thread, as the specification
+/// recommends.
+const MOST_HOPS: usize = 3;
+
 fn joins(ev: &StoredEvent, user: &UserId) -> bool {
     ev.pdu.event_type() == &TimelineEventType::RoomMember
         && ev.pdu.state_key() == Some(user.as_str())
         && asaroton_core::policy::is_join(ev.pdu.content())
+}
+
+fn is_call_membership(ev: &StoredEvent) -> bool {
+    crate::rtc::CALL_MEMBER_TYPES.contains(&ev.pdu.event_type().to_string().as_str())
+}
+
+/// A deleted reaction no longer says what it was a reaction to, so it may have been in a thread.
+fn thread_forgotten(ev: &StoredEvent) -> bool {
+    ev.redacted
+        && ev.redacted_thread_root.is_none()
+        && ev.pdu.event_type() == &TimelineEventType::Reaction
 }
 
 /// Process the newest window in chronological order so a user's own sends clear only
@@ -359,6 +374,69 @@ impl Services {
             && joins(&prev, user))
     }
 
+    /// Which of the user's own events in `window` mark something as read, and in which thread
+    /// (`None`: the main timeline). What the server wrote in the user's name does not: a new
+    /// name or picture, which is a join, and a delayed event. Nor does a call membership, which
+    /// an app sends, renews and ends by itself.
+    async fn read_by_sending(
+        &self,
+        user: &UserId,
+        window: &[StoredEvent],
+    ) -> Result<HashMap<OwnedEventId, Option<OwnedEventId>>> {
+        let own: Vec<&StoredEvent> = window
+            .iter()
+            .filter(|ev| ev.pdu.sender() == user && !joins(ev, user) && !is_call_membership(ev))
+            .collect();
+        let ids: Vec<OwnedEventId> = own.iter().map(|ev| ev.event_id().to_owned()).collect();
+        let delayed = self.store.delay_ids_for_events(user, &ids).await?;
+        let mut reads = HashMap::new();
+        // Events in the thread of another one, and that other one.
+        let mut pending: Vec<(OwnedEventId, OwnedEventId)> = Vec::new();
+        for (ev, id) in own.into_iter().zip(ids) {
+            if delayed.contains_key(&id) || thread_forgotten(ev) {
+                continue;
+            }
+            match (ev.read_thread_root(), ev.target()) {
+                (None, Some(target)) => pending.push((id, target)),
+                (root, _) => {
+                    reads.insert(id, root);
+                }
+            }
+        }
+        // Most targets are near, and the others are read together.
+        let near: HashMap<&EventId, &StoredEvent> =
+            window.iter().map(|ev| (ev.event_id(), ev)).collect();
+        for _ in 0..MOST_HOPS {
+            let mut far: Vec<OwnedEventId> = (pending.iter())
+                .map(|(_, target)| target.clone())
+                .filter(|target| !near.contains_key(&**target))
+                .collect();
+            far.sort_unstable();
+            far.dedup();
+            let far: HashMap<OwnedEventId, StoredEvent> = if far.is_empty() {
+                HashMap::new()
+            } else {
+                let found = self.store.get_events(&far).await?;
+                let by_id = |ev: StoredEvent| (ev.event_id().to_owned(), ev);
+                found.into_iter().map(by_id).collect()
+            };
+            for (id, target) in std::mem::take(&mut pending) {
+                let found = near.get(&*target).copied().or_else(|| far.get(&target));
+                if found.is_some_and(thread_forgotten) {
+                    continue;
+                }
+                match found.map(|ev| (ev.read_thread_root(), ev.target())) {
+                    Some((None, Some(next))) => pending.push((id, next)),
+                    found => {
+                        reads.insert(id, found.and_then(|(root, _)| root));
+                    }
+                }
+            }
+        }
+        reads.extend(pending.into_iter().map(|(id, _)| (id, None)));
+        Ok(reads)
+    }
+
     /// [`Services::unread_counts`] from the user's read positions in the room, the position
     /// of their membership (when they have no room-wide receipt) and, when known, the
     /// room's newest event (no event after the cached counts means nothing to read).
@@ -514,20 +592,31 @@ impl Services {
                 break;
             }
         }
-        for ev in unread_window(newest, &mut out) {
+        let window = unread_window(newest, &mut out);
+        let mut own_reads = None;
+        for ev in &window {
             // A redacted message cannot notify. Its sender still read the
             // original timeline by replying, even if a moderator removed it.
             if ev.redacted && ev.pdu.sender() != user {
                 continue;
             }
-            let thread_root = ev.read_thread_root();
             if ev.pdu.sender() == user {
+                if out.total.notification_count == 0 {
+                    continue;
+                }
                 // Sending an event moves the user's read position to it ("Marking notifications
                 // as read": "either by using the API or by sending an event"): what came before
                 // it in its thread, or in the main timeline, no longer counts. Only the counts
                 // change; no receipt is stored or sent, as clients send none for their own
                 // events either.
-                let cleared = match &thread_root {
+                let reads = match &own_reads {
+                    Some(reads) => reads,
+                    None => own_reads.insert(self.read_by_sending(user, &window).await?),
+                };
+                let Some(thread_root) = reads.get(ev.event_id()) else {
+                    continue;
+                };
+                let cleared = match thread_root {
                     None => std::mem::take(&mut out.main),
                     Some(root) => out.threads.remove(root).unwrap_or_default(),
                 };
@@ -546,6 +635,7 @@ impl Services {
             if ignored.users.contains(ev.pdu.sender()) {
                 continue;
             }
+            let thread_root = ev.read_thread_root();
             let pos = ev.stream_ordering;
             let read = unthreaded.is_some_and(|u| pos <= u)
                 || match &thread_root {
