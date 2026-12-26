@@ -22,15 +22,17 @@ use asaroton_core::{Pdu, auth};
 use asaroton_service::txn::TxnTurn;
 use ruma::{
     MilliSecondsSinceUnixEpoch, OwnedEventId, RoomId, ServerName, UInt,
-    api::federation::event::get_missing_events, events::TimelineEventType,
-    room_version_rules::RoomVersionRules, state_res::StateMap,
+    api::federation::{authorization::get_event_authorization, event::get_missing_events},
+    events::TimelineEventType,
+    room_version_rules::RoomVersionRules,
+    state_res::StateMap,
 };
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 
 use crate::{
     Error, Federation, Result,
     client::{MAX_SMALL_LONG_RESPONSE_BYTES, REQUEST_TIMEOUT},
-    receive::{AUTH_MISS_TTL, Arrival, LeftOut, auth_event_ids},
+    receive::{AUTH_MISS_TTL, Arrival, LeftOut, auth_event_ids, event_object, is_join_via},
 };
 
 /// What the events that are missing in a room may take in memory together. An ordinary event
@@ -46,9 +48,13 @@ const MAX_TIME: Duration = Duration::from_secs(10);
 /// How often the state at a gap, or auth events, are asked for in one room for one
 /// transaction. A gap needs it once for every branch that the room had there.
 const MAX_LOOKUPS: usize = 20;
-/// How many auth events a server outside the room may show for one event. A join that we missed
-/// comes with a few: the join itself, perhaps an invite and the changes to a profile.
-const MAX_SHOWN: usize = 20;
+/// How long a server outside a room may take, in one transaction, to show how the senders of its
+/// events came in. Not again for every event it sends along, as with the rest.
+const MAX_LOOKING: Duration = Duration::from_secs(15);
+/// How many auth events it may show for one event, and how large an auth chain it may give for
+/// that. A member event cites the one before it, so every change of a name counts.
+const MAX_SHOWN: usize = 500;
+const MAX_SHOWN_BYTES: usize = 4 * 1024 * 1024;
 /// How many state events are taken in above a gap that stays. Each has the states on both
 /// sides of the gap resolved, which is most of what an event can cost.
 const MAX_STATE_EVENTS: usize = 30;
@@ -67,6 +73,8 @@ pub(crate) struct Allowance {
     time: Duration,
     lookups: usize,
     memory: usize,
+    /// For a server outside the room: see [`MAX_LOOKING`]. For all rooms together.
+    looking: Duration,
     /// Whether the room that is being worked on has had its first request.
     asked: bool,
 }
@@ -78,6 +86,7 @@ impl Default for Allowance {
             time: MAX_TIME,
             lookups: MAX_LOOKUPS,
             memory: MAX_MISSING_MEMORY,
+            looking: MAX_LOOKING,
             asked: false,
         }
     }
@@ -151,7 +160,7 @@ impl Federation {
         {
             return Ok(Prepared::default());
         }
-        if !self.may_fill_gap(origin, pdu, rules).await? {
+        if !self.may_fill_gap(origin, pdu, rules, allowance).await? {
             tracing::info!(event_id = %pdu.event_id(), %room_id, %origin, "not fetching what an event builds on: its server is not in the room, and the event does not show that it was");
             return Ok(Prepared::default());
         }
@@ -211,11 +220,12 @@ impl Federation {
     /// Whether `origin` may tell us what `pdu` builds on: the events before it, and the room's
     /// state there. A server in the room may. Of any other we may have missed how it came in; the
     /// event then has to come from there itself, and to show how its sender came in.
-    async fn may_fill_gap(
+    pub(crate) async fn may_fill_gap(
         &self,
         origin: &ServerName,
         pdu: &Pdu,
         rules: &RoomVersionRules,
+        allowance: &mut Allowance,
     ) -> Result<bool> {
         // Our own event comes back this way when another server has let one of us in.
         if self.services.is_local(pdu.sender())
@@ -225,13 +235,24 @@ impl Federation {
         {
             return Ok(true);
         }
-        if pdu.sender().server_name() != origin {
+        // Or it is the join of someone whom that server let in.
+        if pdu.sender().server_name() != origin && !is_join_via(pdu, origin) {
             return Ok(false);
         }
+        if allowance.looking.is_zero() {
+            return Ok(false);
+        }
+        let started = Instant::now();
         let shown = self.shows_how_it_came_in(origin, pdu, rules);
-        match tokio::time::timeout(REQUEST_TIMEOUT, shown).await {
+        let shown = tokio::time::timeout(allowance.looking, shown).await;
+        allowance.looking = allowance.looking.saturating_sub(started.elapsed());
+        match shown {
             Ok(Err(e)) if !e.is_local() => {
                 tracing::debug!(event_id = %pdu.event_id(), %origin, error = %e, "an auth event of a server outside the room could not be had");
+                // A server that does not answer is not waited for again.
+                if matches!(e, Error::Transport(..) | Error::Discovery(..)) {
+                    allowance.looking = Duration::ZERO;
+                }
                 Ok(false)
             }
             Ok(shown) => shown,
@@ -251,6 +272,7 @@ impl Federation {
         let room_id = pdu.room_id();
         let mut stored: HashMap<OwnedEventId, Pdu> = HashMap::new();
         let mut fetched: HashMap<OwnedEventId, Pdu> = HashMap::new();
+        let mut chain: Option<HashMap<OwnedEventId, Box<RawValue>>> = None;
         let mut look = vec![pdu.clone()];
         while let Some(event) = look.pop() {
             let ids = auth_event_ids(&event, room_id, rules);
@@ -262,7 +284,17 @@ impl Federation {
                 if fetched.len() >= MAX_SHOWN {
                     return Ok(false);
                 }
-                let auth_event = self.fetch_event(origin, &id, rules).await?;
+                if chain.is_none() {
+                    chain = Some(self.unchecked_auth_chain(origin, pdu, rules).await?);
+                }
+                let auth_event = match chain.as_mut().and_then(|chain| chain.remove(&id)) {
+                    Some(raw) => {
+                        let raw = raw.get();
+                        self.verified_event_of_room(origin, raw, room_id, rules, "event_auth", None)
+                            .await?
+                    }
+                    None => self.fetch_event(origin, &id, rules).await?,
+                };
                 look.push(auth_event.clone());
                 fetched.insert(id, auth_event);
             }
@@ -277,6 +309,37 @@ impl Federation {
                 && auth::check_state_independent(event, rules, fetch).is_ok()
                 && auth::check_against_auth_events(event, rules, fetch).is_ok()
         }))
+    }
+
+    /// The auth chain of `pdu` as `origin` gives it, by event ID and with no signature checked.
+    /// Nothing when it does not give one: some servers have the events, but not the chain.
+    async fn unchecked_auth_chain(
+        &self,
+        origin: &ServerName,
+        pdu: &Pdu,
+        rules: &RoomVersionRules,
+    ) -> Result<HashMap<OwnedEventId, Box<RawValue>>> {
+        let request = get_event_authorization::v1::Request::new(
+            pdu.room_id().to_owned(),
+            pdu.event_id().to_owned(),
+        );
+        let answer = self
+            .client
+            .send_with_timeout(origin, request, REQUEST_TIMEOUT, Some(MAX_SHOWN_BYTES))
+            .await;
+        let chain = match answer {
+            Ok(answer) => answer.auth_chain,
+            Err(e @ (Error::Transport(..) | Error::Discovery(..))) => return Err(e),
+            Err(e) if e.is_local() => return Err(e),
+            Err(_) => Vec::new(),
+        };
+        Ok(chain
+            .into_iter()
+            .filter_map(|raw| {
+                let event = Pdu::from_canonical(event_object(raw.get()).ok()?, rules).ok()?;
+                Some((event.event_id().to_owned(), raw))
+            })
+            .collect())
     }
 
     /// The events between what we have of the room and `pdu`, oldest first, as far as
@@ -469,7 +532,7 @@ impl Federation {
     /// Ask for what has to be here to process `pdu` and is not: the state at prev events that
     /// are missing or are here without, and auth events. Auth events that cannot be had are no
     /// error: the event is then set aside when it is processed.
-    async fn states_and_auth_events(
+    pub(crate) async fn states_and_auth_events(
         &self,
         origin: &ServerName,
         pdu: &Pdu,
@@ -544,7 +607,7 @@ impl Federation {
     /// The prev events of `pdu` at which only another server can tell the room's state: we do
     /// not have them, or have them without state, and their own prev events as well (see
     /// `state_before_event`).
-    async fn prevs_without_state(&self, pdu: &Pdu) -> Result<Vec<OwnedEventId>> {
+    pub(crate) async fn prevs_without_state(&self, pdu: &Pdu) -> Result<Vec<OwnedEventId>> {
         let store = &self.services.store;
         let stored = store.get_events(pdu.prev_events()).await?;
         let mut without = Vec::new();

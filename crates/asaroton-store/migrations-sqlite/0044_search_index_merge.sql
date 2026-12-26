@@ -5,7 +5,8 @@ CREATE TABLE search_index_merge (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     deleted BOOLEAN NOT NULL,
     active BOOLEAN NOT NULL,
-    started_ts BIGINT NOT NULL
+    started_ts BIGINT NOT NULL,
+    restarts INTEGER NOT NULL DEFAULT 0
 );
 -- What was deleted before this version is still in the index.
 INSERT INTO search_index_merge (singleton, deleted, active, started_ts) VALUES (1, TRUE, FALSE, 0);

@@ -327,7 +327,16 @@ impl PresenceMap {
             if is_local(entry.key()) {
                 continue;
             }
-            let heard = *self.remote_heard.entry(entry.key().clone()).or_insert(now);
+            // After a restart the clock of who was offline goes on, or they would stay for good on
+            // a server that restarts every week.
+            let since = match entry.state {
+                PresenceState::Offline => entry.last_active_ts.min(now),
+                _ => now,
+            };
+            let heard = *self
+                .remote_heard
+                .entry(entry.key().clone())
+                .or_insert(since);
             if entry.state != PresenceState::Offline && now - heard > REMOTE_TIMEOUT_MS {
                 silent.push(entry.key().clone());
             }
@@ -1063,8 +1072,22 @@ mod tests {
             restored.expire_remote_at(t + REMOTE_TIMEOUT_MS + 1, local),
             vec![gone.clone()]
         );
-        // One who was offline already is not kept for good either.
-        restored.expire_remote_at(t + REMOTE_FORGET_MS + 1, local);
-        assert!(restored.users.is_empty() && restored.remote_heard.is_empty());
+        // One who was offline already when the server stopped is not kept for good either, also
+        // when it is started again every few days.
+        for (stopped_for, left) in [(REMOTE_FORGET_MS, 1), (REMOTE_FORGET_MS + 1, 0)] {
+            let restored = PresenceMap::default();
+            let entry = PresenceEntry {
+                state: PresenceState::Offline,
+                status_msg: None,
+                last_active_ts: start,
+                stream: 1,
+            };
+            restored.users.insert(gone.clone(), entry);
+            assert_eq!(
+                restored.expire_remote_at(start + stopped_for, local),
+                nothing
+            );
+            assert_eq!(restored.users.len(), left);
+        }
     }
 }

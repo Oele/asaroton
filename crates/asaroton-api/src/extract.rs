@@ -1,6 +1,6 @@
 //! Bridging axum and ruma: the [`Ruma<T>`] extractor and the [`RumaResponse<T>`] responder.
 
-use std::{any::TypeId, time::Duration};
+use std::{any::TypeId, sync::LazyLock, time::Duration};
 
 use asaroton_auth::{AuthError, Sender};
 use axum::{
@@ -9,6 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use bytes::BytesMut;
+use dashmap::{DashMap, Entry};
 use futures::StreamExt as _;
 use http::{StatusCode, header};
 use ruma::{
@@ -58,9 +59,72 @@ static MEMORY: Semaphore = Semaphore::const_new(MEMORY_SLOTS);
 const SMALL_BODY: usize = 1024 * 1024;
 /// What the larger bodies may take together as text, in units of [`MEMORY_UNIT`].
 static LARGE_BODIES: Semaphore = Semaphore::const_new(512);
-/// How long a larger body waits for its place, and how long it then may take to arrive.
+/// How long a larger body waits for its place, and how long all of it may take to arrive.
 const LARGE_BODY_WAIT: Duration = Duration::from_secs(10);
 const LARGE_BODY_TIME: Duration = Duration::from_secs(60);
+/// How many of the larger requests one server may have here at the same time. A server sends its
+/// transactions one after another, but may send one again before it has the answer.
+const LARGE_PER_SERVER: usize = 3;
+static LARGE_OF_SERVERS: LazyLock<DashMap<OwnedServerName, usize>> = LazyLock::new(DashMap::new);
+
+/// The place of a larger body among [`LARGE_BODIES`], given back when this is dropped.
+#[derive(Debug)]
+pub(crate) struct Place {
+    slots: SemaphorePermit<'static>,
+    /// Whose request it is, once that is known.
+    server: Option<OwnedServerName>,
+}
+
+impl Place {
+    /// More slots for a body that has grown to `length`.
+    async fn take(place: Option<Self>, length: usize) -> Result<Option<Self>, Error> {
+        let held = place.as_ref().map_or(0, |place| place.slots.num_permits());
+        let more = length.div_ceil(MEMORY_UNIT).saturating_sub(held);
+        if more == 0 {
+            return Ok(place);
+        }
+        let more = u32::try_from(more).unwrap_or(u32::MAX);
+        let more = tokio::time::timeout(LARGE_BODY_WAIT, LARGE_BODIES.acquire_many(more));
+        let more = (more.await)
+            .map_err(|_| not_now("Too many large requests at the same time."))?
+            .map_err(|e| Error::internal(e.to_string()))?;
+        Ok(Some(match place {
+            Some(mut place) => {
+                place.slots.merge(more);
+                place
+            }
+            None => Self {
+                slots: more,
+                server: None,
+            },
+        }))
+    }
+
+    /// Counts the request as one of `server`, which has just turned out to have sent it.
+    fn is_of(&mut self, server: &ServerName) -> Result<(), Error> {
+        let mut held = LARGE_OF_SERVERS.entry(server.to_owned()).or_insert(0);
+        if *held >= LARGE_PER_SERVER {
+            return Err(not_now("Other large requests of your server are not done."));
+        }
+        *held += 1;
+        self.server = Some(server.to_owned());
+        Ok(())
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        if let Some(server) = self.server.take()
+            && let Entry::Occupied(mut held) = LARGE_OF_SERVERS.entry(server)
+        {
+            if *held.get() > 1 {
+                *held.get_mut() -= 1;
+            } else {
+                held.remove();
+            }
+        }
+    }
+}
 
 /// The body of a request that another server says it sent.
 pub(crate) struct ServerBody {
@@ -68,7 +132,7 @@ pub(crate) struct ServerBody {
     /// Hold on to this while the signature is checked, and not while anything is waited for.
     pub(crate) values: Option<SemaphorePermit<'static>>,
     /// Hold on to this for as long as the request is worked on.
-    pub(crate) place: Option<SemaphorePermit<'static>>,
+    pub(crate) place: Option<Place>,
 }
 
 /// Reads the body of a request that another server says it sent. To check its signature the body
@@ -95,14 +159,8 @@ fn too_large(message: &str) -> Error {
     Error::matrix(ErrorKind::TooLarge, StatusCode::PAYLOAD_TOO_LARGE, message)
 }
 
-async fn server_text(
-    body: Body,
-    limit: usize,
-) -> Result<(Bytes, Option<SemaphorePermit<'static>>), Error> {
+async fn server_text(body: Body, limit: usize) -> Result<(Bytes, Option<Place>), Error> {
     let over = || too_large("The request body is too large.");
-    // What the request says its length is. Without that it can be anything up to the limit.
-    let most = body.size_hint().upper().unwrap_or(limit as u64);
-    let most = usize::try_from(most).unwrap_or(usize::MAX);
     if body.size_hint().lower() > limit as u64 {
         return Err(over());
     }
@@ -122,13 +180,10 @@ async fn server_text(
         if length > limit {
             return Err(over());
         }
-        if length > SMALL_BODY && place.is_none() {
-            let slots = u32::try_from(most.min(limit).div_ceil(MEMORY_UNIT)).unwrap_or(u32::MAX);
-            let permit = tokio::time::timeout(LARGE_BODY_WAIT, LARGE_BODIES.acquire_many(slots));
-            place = (permit.await)
-                .map_err(|_| not_now("Too many large requests at the same time."))?
-                .ok();
-            until = Some(tokio::time::Instant::now() + LARGE_BODY_TIME);
+        // For what has arrived, not for what the request says will: to say so costs nothing.
+        if length > SMALL_BODY {
+            place = Place::take(place, length).await?;
+            until.get_or_insert_with(|| tokio::time::Instant::now() + LARGE_BODY_TIME);
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -167,7 +222,7 @@ pub struct Ruma<T> {
     /// The raw query string, for parameters ruma's request type does not model.
     pub query: Option<String>,
     /// The place of a server's large request, for as long as it is worked on.
-    _place: Option<SemaphorePermit<'static>>,
+    _place: Option<Place>,
 }
 
 impl<T> Ruma<T> {
@@ -578,6 +633,9 @@ where
                 .authenticate_request(keys, &http_req)
                 .map_err(Error::federation_auth)?;
             drop(values);
+            if let Some(place) = &mut place {
+                place.is_of(&origin)?;
+            }
             if let Some(who) = &who {
                 who.server(&origin);
             }

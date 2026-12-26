@@ -9,14 +9,13 @@ pub fn start_worker(services: Arc<Services>) {
             let worked = async {
                 if services.store.background_step().await?
                     || services.store.forget_redacted_step().await?
-                    || services.store.search_forget_step().await?
+                    || (services.store)
+                        .event_resign_step(&services.config.server_name, &services.signing_key)
+                        .await?
                 {
                     return Ok(true);
                 }
-                services
-                    .store
-                    .event_resign_step(&services.config.server_name, &services.signing_key)
-                    .await
+                services.store.search_forget_step().await
             }
             .await;
             let pause = match worked {

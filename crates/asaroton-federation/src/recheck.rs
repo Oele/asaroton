@@ -18,7 +18,8 @@ use asaroton_store::{AwaitingAuth, now_ts};
 use ruma::{EventId, OwnedEventId, OwnedServerName, RoomId, room_version_rules::RoomVersionRules};
 
 use crate::{
-    Federation, Result,
+    Error, Federation, Result,
+    missing::{Allowance, StatesAt},
     receive::{AUTH_UNAVAILABLE, Arrival, Outcome, auth_event_ids},
 };
 
@@ -30,6 +31,8 @@ const DEFAULT_FIRST_DELAY: Duration = Duration::from_mins(2);
 const MAX_DELAY: Duration = Duration::from_hours(6);
 /// After this long an event is taken off the list and stays rejected.
 const GIVE_UP_AFTER: Duration = Duration::from_hours(7 * 24);
+/// How long the room's state before one event may take to fetch. The others on the list wait.
+const STATE_TIME: Duration = Duration::from_mins(5);
 /// How far a chain of rejected auth events is followed when judging one again.
 const MAX_CHAIN: u32 = 8;
 /// How many rejected events of a room are looked at again after one acceptance.
@@ -155,6 +158,13 @@ impl Federation {
         let mut via: Option<&OwnedServerName> = None;
         let mut last_error = String::new();
         for server in &servers {
+            // As for an event that arrives now: a server that is not in the room is not asked
+            // for whatever its event names.
+            let allowance = &mut Allowance::default();
+            if !self.may_fill_gap(server, &pdu, &rules, allowance).await? {
+                last_error = format!("{server} is not in the room, nor does the event show it was");
+                continue;
+            }
             match self
                 .ensure_auth_events(server, room_id, &pdu, &rules, 0, miss_ttl)
                 .await
@@ -177,6 +187,15 @@ impl Federation {
             }
             return Ok(());
         };
+        // The same goes for the state before it, where that has to come from there.
+        let allowance = &mut Allowance::default();
+        let states = self.states_and_auth_events(via, &pdu, &rules, allowance);
+        let states = (tokio::time::timeout(STATE_TIME, states).await)
+            .map_err(|_| Error::Rejected(format!("{via} takes too long to give the state")))??;
+        let arrival = Arrival::Fetched {
+            states: &states,
+            quiet: false,
+        };
 
         let _guard = services.lock_room(room_id).await;
         if store
@@ -188,7 +207,7 @@ impl Federation {
             return Ok(());
         }
         let outcome = self
-            .process_pdu_inner(via, pdu.clone(), &rules, false, Arrival::Alone, None)
+            .process_pdu_inner(via, pdu.clone(), &rules, false, arrival, None)
             .await?;
         match outcome {
             Outcome::Rejected(reason) if reason.starts_with(AUTH_UNAVAILABLE) => {
@@ -251,8 +270,21 @@ impl Federation {
                 continue;
             }
             let pdu = ev.pdu.with_rejected(false);
-            match Box::pin(self.process_pdu_inner(&origin, pdu, rules, false, Arrival::Alone, None))
-                .await
+            // Nobody is asked for anything while the room is locked. Where another server gave
+            // the state before the event, that is still what the event is stored with.
+            let mut states = StatesAt::new();
+            if let Some(group) = ev.state_group {
+                for prev in self.prevs_without_state(&pdu).await? {
+                    let state = store.state_at_group(group).await?.into_iter();
+                    let state = state.map(|e| ((e.event_type, e.state_key), e.event_id));
+                    states.insert(prev, state.collect());
+                }
+            }
+            let arrival = Arrival::Fetched {
+                states: &states,
+                quiet: false,
+            };
+            match Box::pin(self.process_pdu_inner(&origin, pdu, rules, false, arrival, None)).await
             {
                 Ok(Outcome::Accepted | Outcome::SoftFailed) => restored += 1,
                 Ok(_) => {}

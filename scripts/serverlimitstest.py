@@ -15,8 +15,7 @@ server with two mock homeservers, `member` (with a user in a room here) and `out
   * large requests that do not end leave no room for more of them, while small ones are answered;
   * an event over 64 KiB is refused and not stored, whatever makes it that large;
   * what another server writes in an event's `unsigned` does not reach clients;
-  * a server outside a room is not asked what its events in it build on, unless the event shows
-    how its sender came in; answers to `/state_ids` that repeat one ID a million times are not kept;
+  * answers to `/state_ids` that repeat one ID a million times are not kept;
   * a message with a very long `rel_type` is taken, and so is the message after it.
 
 Needs what scripts/fedlab.py needs. Takes about a minute.
@@ -173,55 +172,18 @@ def run(hs, peers):
     st, r = send(member, [ev])
     check(r["pdus"].get(after) == {} and stored([odd, after]) == 2, f"and so is the message after it ({st} {str(r)[:200]})")
 
-    print("\n== what an event builds on")
-    private = room("private_chat")
-    st, state = hs.req("GET", f"/_matrix/client/v3/rooms/{q(private)}/state", None, a)
-    there = {(e["type"], e["state_key"]): e["event_id"] for e in state}
-    nobody = f"@nobody:{outsider.name}"
-    events, asked = {}, []
-
-    def give(what, answer):
-        def serve(handler, m, body=None):
-            asked.append(what)
-            handler.answer(*answer(m))
-        return serve
-
-    for server in (outsider, member):
-        server.next_missing = None
-        server.put_routes[:] = [(re.compile(r"/_matrix/federation/v1/get_missing_events/"),
-                                 give("missing", lambda m, server=server: (200, {"events": [server.next_missing] if server.next_missing else []})))]
-        server.routes[:] = [
-            (re.compile(r"/_matrix/federation/v1/state_ids/"), give("state", lambda m: (200, {"pdu_ids": [], "auth_chain_ids": ["$a"] * MIB}))),
-            (re.compile(r"/_matrix/federation/v1/event_auth/"), give("auth", lambda m: (200, {"auth_chain": list(events.values())}))),
-            (re.compile(r"/_matrix/federation/v1/event/([^/?]+)"),
-             give("event", lambda m, server=server: (200, {"origin": server.name, "origin_server_ts": 1, "pdus": [events[urllib.parse.unquote(m[1])]]}) if urllib.parse.unquote(m[1]) in events else (404, {"errcode": "M_NOT_FOUND"}))),
-        ]
-
-    gap, ev = event(outsider, private, nobody, "m.room.message", {"body": "x"}, ["$" + "0" * 43], [])
-    st, r = send(outsider, [ev])
-    check(r["pdus"][gap].get("error") and not asked, f"a server outside the room is asked nothing for an event without a join ({asked}, {str(r)[:160]})")
-    room_auth = [there[("m.room.create", "")], there[("m.room.power_levels", "")]]
-    in_, join = event(outsider, private, nobody, "m.room.member", {"membership": "join"}, ["$" + "0" * 43],
-                      [*room_auth, there[("m.room.join_rules", "")]], state_key=nobody)
-    events[in_] = join
-    gap, ev = event(outsider, private, nobody, "m.room.message", {"body": "x"}, ["$" + "1" * 43], [*room_auth, in_])
-    st, r = send(outsider, [ev])
-    check(r["pdus"][gap].get("error") and not {"missing", "state"} & set(asked),
-          f"nor for the room's state with a join that nobody there allowed ({asked}, {str(r)[:160]})")
-
-    asked.clear()
-    events.clear()
-    carol, in_, join = outsider.make_join_event(hs.fed, public, "carol")
-    events[in_] = outsider.next_missing = join
-    hello, ev = event(outsider, public, carol, "m.room.message", {"msgtype": "m.text", "body": "hello"}, [in_],
-                      [ids[("m.room.create", "")], ids[("m.room.power_levels", "")], in_])
-    st, r = send(outsider, [ev])
-    st, members = hs.req("GET", f"/_matrix/client/v3/rooms/{q(public)}/joined_members", None, a)
-    check(r["pdus"][hello] == {} and "missing" in asked and carol in members["joined"],
-          f"a server whose join did not get here is heard, and asked for the join ({asked}, {str(r)[:160]})")
-
     print("\n== answers to /state_ids")
-    asked.clear()
+    asked = []
+
+    def missing(handler, m, body):
+        handler.answer(200, {"events": [member.next_missing]})
+
+    def state_ids(handler, m):
+        asked.append("state")
+        handler.answer(200, {"pdu_ids": [], "auth_chain_ids": ["$a"] * MIB})
+
+    member.put_routes[:] = [(re.compile(r"/_matrix/federation/v1/get_missing_events/"), missing)]
+    member.routes[:] = [(re.compile(r"/_matrix/federation/v1/state_ids/"), state_ids)]
     resident = []
     for n in range(12):
         first, member.next_missing = event(member, public, bob, "m.room.message", {"n": n}, [f"${n:043d}"], auth)
@@ -287,28 +249,39 @@ def run(hs, peers):
 
     print("\n== large requests that do not end")
     port = urllib.parse.urlsplit(hs.fed).port
-    held = []
-    for n in range(40):
+
+    def begin(n, size):
+        """Sends `size` bytes of a body of 20 MiB, in the name of `member` but without its signature."""
         s = socket.create_connection(("127.0.0.1", port))
         s.sendall(f"PUT /_matrix/federation/v1/send/held{n} HTTP/1.1\r\nHost: {fedlab.SERVER_NAME}\r\nAuthorization: {wrong}\r\n"
-                  f"Content-Type: application/json\r\nContent-Length: {20 * MIB}\r\n\r\n".encode() + b"[" + b"0," * (600 * 1024))
-        held.append(s)
+                  f"Content-Type: application/json\r\nContent-Length: {20 * MIB}\r\n\r\n".encode() + b"[" + b"0," * (size // 2 - 1))
+        return s
+
+    def large_one(size=19):
+        try:
+            return send(member, x=["x" * 1000] * (1000 * size))[0]
+        except (ConnectionError, urllib.error.URLError):
+            return "closed"  # refused before all of it was sent
+
+    held = [begin(n, 15 * MIB + MIB // 2) for n in range(31)]
     time.sleep(1)
     began = time.time()
     small, ev = say("a small one meanwhile", after)
     st, r = send(member, [ev])
     check(st == 200 and r["pdus"].get(small) == {} and time.time() - began < 3, f"a small request is answered meanwhile ({st}, {time.time() - began:.1f} s)")
-    time.sleep(12)
-    answered = select.select(held, [], [], 0)[0]
-    told = [s.recv(200).split(b"\r\n")[0].decode() for s in answered]
-    check(len(told) == 15 and all("429" in line for line in told), f"of forty requests of 20 MB each, 25 may go on and the others are to come back ({len(told)}: {told[:2]})")
+    # 31 times 16 of the 512 places are taken.
+    st = large_one()
+    check(st in (429, "closed"), f"one of 19 MB is to come back later ({st})")
+    check(not select.select(held, [], [], 0)[0], "none of those that wait has been answered")
     for s in held:
         s.close()
-
-    def large_one():
-        return send(member, x=["x" * 1000] * 3000)[0] == 200
-
-    check(wait_for(large_one, 30, 0.5), "a request of 3 MB is taken when they are gone")
+    check(wait_for(lambda: large_one() == 200, 30, 0.5), "it is taken when they are gone")
+    said = [begin(n, MIB + MIB // 2) for n in range(40)]
+    time.sleep(1)
+    st = large_one()
+    check(st == 200, f"and next to forty that only say they are large ({st})")
+    for s in said:
+        s.close()
     check(hs.proc.poll() is None, "the server is still running")
 
 

@@ -65,6 +65,10 @@ const STATE_CACHE_ENTRIES: usize = 500_000;
 /// Events of a fetched state that are fetched at once (`fetch_state_at`). Synapse, for one,
 /// queues a peer's requests beyond a few at a time and refuses beyond fifty.
 const STATE_FETCH_PARALLEL: usize = 10;
+/// How many events of one state are fetched at most, and how many requests for them may go without
+/// an answer before the state is given up.
+const MAX_STATE_FETCHED: usize = 50_000;
+const MAX_STATE_UNANSWERED: usize = 20;
 /// How a rejection starts when the event could not be checked at all: an auth event it cites
 /// could not be obtained. That says nothing about the event, and it is looked at again
 /// (see `recheck`).
@@ -95,11 +99,12 @@ pub(crate) enum Arrival<'a> {
     /// (see `missing`), and nothing is asked for now. Without its prev events it is refused.
     /// The states are those at prev events that are here without.
     Pushed(&'a StatesAt),
-    /// It was fetched because a pushed event builds on it. Again nothing is asked for now, but
-    /// it may come after a gap, with one of the states. `quiet`: no device is notified of it.
+    /// It was fetched because a pushed event builds on it, or is looked at again. Again nothing is
+    /// asked for now, but it may come after a gap, with one of the states. `quiet`: no device is
+    /// notified of it.
     Fetched { states: &'a StatesAt, quiet: bool },
-    /// It comes by itself: history for a client, or an event that is looked at again. What it
-    /// lacks is asked for as it is processed.
+    /// It comes by itself: history for a client. What it lacks is asked for as it is processed,
+    /// so the room must not be locked.
     Alone,
 }
 
@@ -651,6 +656,10 @@ impl Federation {
             };
         if !self.we_are_in_room(room_id).await? && !membership_change_of_known_user {
             return Err(Error::Rejected(NOT_IN_ROOM.into()));
+        }
+        // It would have no state to be checked against. Not to be kept for a later look either.
+        if pdu.prev_events().is_empty() && !pdu.is_create() {
+            return Err(Error::Rejected("event has no prev events".into()));
         }
 
         if self.is_placed(pdu.event_id()).await? {
@@ -1903,6 +1912,12 @@ impl Federation {
         // within what a server lets one peer have in flight.
         let missing: Vec<OwnedEventId> =
             all.iter().filter(|i| !have.contains(*i)).cloned().collect();
+        if missing.len() > MAX_STATE_FETCHED {
+            return Err(Error::Rejected(format!(
+                "{} events of the state are not here, which is too many to fetch",
+                missing.len()
+            )));
+        }
         let mut results = futures::stream::iter(missing)
             .map(|id: OwnedEventId| async move {
                 let result = self.fetch_event(origin, &id, rules).await;
@@ -1911,6 +1926,7 @@ impl Federation {
             .buffer_unordered(STATE_FETCH_PARALLEL);
         let mut fetched: Vec<Pdu> = Vec::new();
         let mut memory = 0;
+        let mut unanswered = 0;
         while let Some((id, result)) = results.next().await {
             match result {
                 Ok(p) => {
@@ -1922,7 +1938,13 @@ impl Federation {
                 }
                 // Without it the state would be wrong, and kept so in `state_at_cache`.
                 Err(e) if e.is_local() => return Err(e),
-                Err(e) => tracing::warn!(%id, error = %e, "could not fetch state event"),
+                Err(e) => {
+                    unanswered += usize::from(matches!(e, Error::Transport(..)));
+                    if unanswered > MAX_STATE_UNANSWERED {
+                        return Err(e);
+                    }
+                    tracing::warn!(%id, error = %e, "could not fetch state event");
+                }
             }
         }
         drop(results);
@@ -2348,7 +2370,7 @@ impl Federation {
 
 /// A join event may arrive from the resident server that authorised it rather than from the
 /// joining user's server (restricted rooms).
-fn is_join_via(pdu: &Pdu, origin: &ServerName) -> bool {
+pub(crate) fn is_join_via(pdu: &Pdu, origin: &ServerName) -> bool {
     if pdu.event_type() != &ruma::events::TimelineEventType::RoomMember {
         return false;
     }

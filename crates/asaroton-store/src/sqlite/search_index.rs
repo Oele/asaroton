@@ -8,12 +8,76 @@ use super::SqliteStore;
 use crate::Result;
 
 /// How many pages of the index one step merges, more or less.
-const MERGE_PAGES: i64 = 200;
+const MERGE_PAGES: i64 = if cfg!(test) { 20 } else { 500 };
 /// A merge writes the whole index anew, so one round of it starts at most once a day. A clock that
 /// was set back does not hold it up.
 const MERGE_DUE: &str =
     "SELECT m.active FROM search_index_merge m JOIN background_control c ON c.singleton=1
     WHERE c.enabled AND (m.active OR (m.deleted AND abs(unixepoch()-m.started_ts)>=86400))";
+/// How often one round starts anew because of messages that came in meanwhile. Each time its steps
+/// get twice as large, so that in the end one step does it all.
+const MERGE_RESTARTS: i64 = 14;
+
+/// What the index's own record of its parts says: see `fts5StructureDecode` in `SQLite`.
+struct Parts {
+    /// How many there are, the one that a merge is writing included.
+    count: u64,
+    /// How many of them are being merged into that one.
+    merging: u64,
+    /// Whether any holds deleted rows. The words of a deleted row can be nowhere else.
+    deleted: bool,
+}
+
+impl Parts {
+    fn read(record: &[u8]) -> Option<Self> {
+        // Four bytes that change with every write come first.
+        let mut at = record.get(4..)?;
+        let counted = at.strip_prefix(&[0xff, 0, 0, 1]);
+        at = counted.unwrap_or(at);
+        let mut next = || -> Option<u64> {
+            let mut value = 0u64;
+            for _ in 0..8 {
+                let (byte, rest) = at.split_first()?;
+                at = rest;
+                value = (value << 7) | u64::from(byte & 0x7f);
+                if byte & 0x80 == 0 {
+                    return Some(value);
+                }
+            }
+            let (byte, rest) = at.split_first()?;
+            at = rest;
+            Some((value << 8) | u64::from(*byte))
+        };
+        let (levels, count, _written) = (next()?, next()?, next()?);
+        let mut parts = Self {
+            count,
+            merging: 0,
+            deleted: false,
+        };
+        for _ in 0..levels {
+            parts.merging = parts.merging.max(next()?);
+            for _ in 0..next()? {
+                let (_id, _first, _last) = (next()?, next()?, next()?);
+                if counted.is_some() {
+                    let (_oldest, _newest) = (next()?, next()?);
+                    parts.deleted |= next()? > 0;
+                    let (_deleted_rows, _rows) = (next()?, next()?);
+                }
+            }
+        }
+        Some(parts)
+    }
+
+    async fn of_index(conn: &mut SqliteConnection) -> Result<Self> {
+        let record: Vec<u8> =
+            sqlx::query_scalar("SELECT block FROM event_search_fts_data WHERE id=10")
+                .fetch_one(conn)
+                .await?;
+        Self::read(&record).ok_or_else(|| {
+            crate::Error::Corrupt("the record of the search index cannot be read".into())
+        })
+    }
+}
 
 impl SqliteStore {
     /// Deleting a row of the index leaves its words in the file, until the parts that hold them
@@ -35,21 +99,35 @@ impl SqliteStore {
         };
         if !active {
             // What is deleted from here on may miss this round, and marks the row for the next.
-            sqlx::query("UPDATE search_index_merge SET deleted=FALSE,started_ts=unixepoch()")
-                .execute(&mut *tx)
-                .await?;
-        }
-        let changes = "SELECT total_changes()";
-        let before: i64 = sqlx::query_scalar(changes).fetch_one(&mut *tx).await?;
-        // A negative number starts a merge of all parts, a positive one goes on with it.
-        sqlx::query("INSERT INTO event_search_fts(event_search_fts,rank) VALUES('merge',?)")
-            .bind(if active { MERGE_PAGES } else { -MERGE_PAGES })
+            sqlx::query(
+                "UPDATE search_index_merge SET deleted=FALSE,active=TRUE,restarts=-1,started_ts=unixepoch()",
+            )
             .execute(&mut *tx)
             .await?;
-        let after: i64 = sqlx::query_scalar(changes).fetch_one(&mut *tx).await?;
-        // With fewer than two changes there was nothing left to merge.
-        sqlx::query("UPDATE search_index_merge SET active=?")
-            .bind(after - before >= 2)
+        }
+        let (again, mut restarts): (bool, i64) =
+            sqlx::query_as("SELECT deleted,restarts FROM search_index_merge")
+                .fetch_one(&mut *tx)
+                .await?;
+        let mut parts = Parts::of_index(&mut tx).await?;
+        let mut wrote = false;
+        if parts.deleted {
+            // `SQLite` goes on with a merge of all parts but the one it writes. If messages came
+            // in since, there are more, and it starts with all of them again.
+            if parts.merging == 0 || parts.merging + 1 != parts.count {
+                restarts += 1;
+            }
+            if restarts <= MERGE_RESTARTS {
+                wrote = merge_all(&mut tx, MERGE_PAGES << restarts).await?;
+                parts = Parts::of_index(&mut tx).await?;
+            }
+        }
+        // Rows that were deleted during this round are for the next, once all is merged.
+        let done = !parts.deleted || (again && parts.merging == 0);
+        sqlx::query("UPDATE search_index_merge SET active=?,deleted=?,restarts=?")
+            .bind(!done && wrote)
+            .bind(again || (!done && !wrote))
+            .bind(restarts)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
@@ -99,6 +177,20 @@ impl SqliteStore {
             Some(last),
         ))
     }
+}
+
+/// One step of a merge of all parts of the index. False when there was nothing to merge, which
+/// `SQLite` tells by fewer than two changes.
+async fn merge_all(conn: &mut SqliteConnection, pages: i64) -> Result<bool> {
+    let changes = "SELECT total_changes()";
+    let before: i64 = sqlx::query_scalar(changes).fetch_one(&mut *conn).await?;
+    // The minus sign says that it is to be all parts.
+    sqlx::query("INSERT INTO event_search_fts(event_search_fts,rank) VALUES('merge',?)")
+        .bind(-pages)
+        .execute(&mut *conn)
+        .await?;
+    let after: i64 = sqlx::query_scalar(changes).fetch_one(&mut *conn).await?;
+    Ok(after - before >= 2)
 }
 
 pub(super) async fn retain_plaintext(conn: &mut SqliteConnection, positions: &[i64]) -> Result<()> {
@@ -192,6 +284,111 @@ mod tests {
         assert_eq!(count, 0);
     }
 
+    #[allow(clippy::unwrap_used)]
+    async fn add(raw: &mut SqliteConnection, pos: i64, body: String) {
+        sqlx::query("INSERT INTO events
+            (stream_ordering,event_id,room_id,event_type,sender,origin_server_ts,depth,json,received_ts)
+            VALUES (?,?,'!room:x','m.room.message','@user:x',10,1,?,11)")
+            .bind(pos).bind(format!("${pos}")).bind(json!({"content":{"body":body}}).to_string())
+            .execute(raw).await.unwrap();
+    }
+
+    #[allow(clippy::unwrap_used)]
+    async fn redact(raw: &mut SqliteConnection, pos: i64) {
+        sqlx::query("UPDATE events SET original_json='{}',json='{}' WHERE stream_ordering=?")
+            .bind(pos)
+            .execute(raw)
+            .await
+            .unwrap();
+    }
+
+    /// Whether the word is in the file, not whether a search finds it.
+    #[allow(clippy::unwrap_used)]
+    async fn held(raw: &mut SqliteConnection, word: &str) -> bool {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM event_search_fts_data WHERE instr(block,CAST(? AS BLOB))>0)",
+        )
+        .bind(word)
+        .fetch_one(raw)
+        .await
+        .unwrap()
+    }
+
+    /// Messages that arrive between the steps of a merge must not end it halfway.
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn messages_that_come_in_do_not_stop_a_merge() {
+        for parts in [1, 2, 3, 5] {
+            for arriving in [0, 1, 2, 3, 5] {
+                let dir = tempfile::tempdir().unwrap();
+                let url = format!(
+                    "sqlite://{}?mode=rwc",
+                    dir.path().join("search.db").display()
+                );
+                let db = SqliteStore::connect(&url).await.unwrap();
+                let mut raw = SqliteConnection::connect(&url).await.unwrap();
+                assert!(db.search_forget_step().await.unwrap());
+                let mut last = 0;
+                let mut message = async |raw: &mut SqliteConnection, more: &str| {
+                    last += 1;
+                    let words: Vec<String> = (0..150)
+                        .map(|n| format!("w{}x{n}", (last * 7919 + n * 104_729) % 1_000_003))
+                        .collect();
+                    add(raw, last, format!("{}{more}", words.join(" "))).await;
+                };
+                sqlx::query("BEGIN").execute(&mut raw).await.unwrap();
+                for n in 1..=300 {
+                    message(&mut raw, if n == 150 { " 7secret" } else { "" }).await;
+                }
+                sqlx::query("COMMIT").execute(&mut raw).await.unwrap();
+                sqlx::query("INSERT INTO event_search_fts(event_search_fts) VALUES('optimize')")
+                    .execute(&mut raw)
+                    .await
+                    .unwrap();
+                for _ in 1..parts {
+                    message(&mut raw, "").await;
+                }
+                redact(&mut raw, 150).await;
+                sqlx::query("UPDATE search_index_merge SET started_ts=0")
+                    .execute(&mut raw)
+                    .await
+                    .unwrap();
+                assert!(held(&mut raw, "7secret").await);
+                let mut steps = 0;
+                while db.search_forget_step().await.unwrap() {
+                    steps += 1;
+                    assert!(steps < 150, "{parts} parts, {arriving} arriving: no end");
+                    for _ in 0..arriving {
+                        message(&mut raw, "").await;
+                    }
+                }
+                assert!(
+                    steps > 3,
+                    "{parts} parts, {arriving} arriving: {steps} steps say little"
+                );
+                let left: (bool, bool) =
+                    sqlx::query_as("SELECT active,deleted FROM search_index_merge")
+                        .fetch_one(&mut raw)
+                        .await
+                        .unwrap();
+                assert_eq!(left, (false, false), "{parts} parts, {arriving} arriving");
+                let restarts: i64 = sqlx::query_scalar("SELECT restarts FROM search_index_merge")
+                    .fetch_one(&mut raw)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    restarts > 0,
+                    arriving > 0,
+                    "{parts} parts, {arriving} arriving"
+                );
+                assert!(
+                    !held(&mut raw, "7secret").await,
+                    "{parts} parts, {arriving} arriving: the word is still there after {steps} steps"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     #[allow(clippy::unwrap_used)]
     async fn the_words_of_a_deleted_message_leave_the_index() {
@@ -202,30 +399,6 @@ mod tests {
         );
         let db = SqliteStore::connect(&url).await.unwrap();
         let mut raw = SqliteConnection::connect(&url).await.unwrap();
-        let add = async |raw: &mut SqliteConnection, pos: i64, body: String| {
-            sqlx::query("INSERT INTO events
-                (stream_ordering,event_id,room_id,event_type,sender,origin_server_ts,depth,json,received_ts)
-                VALUES (?,?,'!room:x','m.room.message','@user:x',10,1,?,11)")
-                .bind(pos).bind(format!("${pos}")).bind(json!({"content":{"body":body}}).to_string())
-                .execute(raw).await.unwrap();
-        };
-        let redact = async |raw: &mut SqliteConnection, pos: i64| {
-            sqlx::query("UPDATE events SET original_json='{}',json='{}' WHERE stream_ordering=?")
-                .bind(pos)
-                .execute(raw)
-                .await
-                .unwrap();
-        };
-        // The word as it is in the file, not whether a search finds it.
-        let held = async |raw: &mut SqliteConnection, word: &str| -> bool {
-            sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM event_search_fts_data WHERE instr(block,CAST(? AS BLOB))>0)",
-            )
-            .bind(word)
-            .fetch_one(raw)
-            .await
-            .unwrap()
-        };
         let rounds = async || {
             let mut steps = 0;
             while db.search_forget_step().await.unwrap() {
