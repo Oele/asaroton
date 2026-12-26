@@ -11,6 +11,7 @@ import re
 import tempfile
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from email import policy
 from email.parser import BytesParser
 from pathlib import Path
@@ -97,6 +98,34 @@ def authorization_code_sign_in(hs, meta, client, user, password, device, *, logi
     return browser, tokens
 
 
+def wrong_passwords(hs, meta, client, name):
+    """What fifteen wrong passwords for `name` are answered, and how long the answers took: over
+    the API, first five and then eight at once, and two on the OAuth page."""
+    def over_api(_):
+        begin = time.monotonic()
+        status, data = hs.req("POST", API + "/login", {
+            "type": "m.login.password", "password": "not the password",
+            "identifier": {"type": "m.id.thirdparty", "medium": "email", "address": name}})
+        return (status, data), time.monotonic() - begin
+
+    def on_page(_):
+        browser = Browser()
+        page = browser.open(meta["authorization_endpoint"] + "?" + urllib.parse.urlencode({
+            "response_type": "code", "client_id": client, "redirect_uri": REDIRECT, "state": "s",
+            "scope": "urn:matrix:client:api:* urn:matrix:client:device:TRIES",
+            "code_challenge": b64(hashlib.sha256(b"x" * 43).digest()), "code_challenge_method": "S256"}))
+        begin = time.monotonic()
+        status, _, text = submit(browser, page, {"username": name, "password": "not the password"})
+        said = re.sub(r"<[^>]*>|\s+", " ", text.replace(name, "NAME"))
+        return (status, " ".join(said.split())), time.monotonic() - begin
+
+    answers = []
+    for ask, count in ((over_api, 5), (over_api, 8), (on_page, 2)):
+        with ThreadPoolExecutor(count) as pool:
+            answers += pool.map(ask, range(count))
+    return [answer for answer, _ in answers], [seconds for _, seconds in answers]
+
+
 def run(hs, maildir):
     user, original_access = hs.register("alice")
     status, meta = hs.req("GET", "/_matrix/client/v1/auth_metadata")
@@ -173,6 +202,17 @@ def run(hs, maildir):
     check(status == 200 and who.get("user_id") == user and who.get("device_id") == "CLASSICEMAIL",
           "the refreshed token identifies the same user and device")
     fresh_browser, _ = authorization_code_sign_in(hs, meta, client_id, user, NEW_PASSWORD, "MAILAFTER")
+    # Whether an address is somebody's here is not to be learned by trying passwords.
+    known, times = wrong_passwords(hs, meta, client_id, ADDRESS)
+    status, data = hs.req("POST", API + "/login", email_login)
+    check(status == 403 and data.get("errcode") == "M_FORBIDDEN", "after that many even the right password is refused as wrong")
+    unknown, other_times = wrong_passwords(hs, meta, client_id, "nobody@example.org")
+    check(known == unknown, f"wrong passwords are answered alike for a known and an unknown address ({known[0]}, {known[12]}, {known[-1]}; {unknown[12]}, {unknown[-1]})")
+    check(all(1 <= t < 1.9 for t in times + other_times),
+          f"and after the same time ({[round(t, 2) for t in times]}, {[round(t, 2) for t in other_times]})")
+    time.sleep(7)
+    status, data = hs.req("POST", API + "/login", email_login)
+    check(status == 200, "and some seconds later it is accepted")
     status, _ = hs.req("POST", API + "/account/3pid/delete",
                        {"medium": "email", "address": listed_address}, login["access_token"])
     require(status == 200, "the classic account API accepts removal of the exact listed address")

@@ -19,6 +19,10 @@ pub const PASSWORD_FAILURE_EVERY: std::time::Duration = std::time::Duration::fro
 /// Passwords hashed or checked at the same time: each keeps a processor core busy and takes
 /// 19 MiB.
 const PASSWORDS_AT_ONCE: usize = 8;
+/// A refused sign-in is answered this long after it was asked for, or a whole number of times
+/// this, where the one who asks is not to learn whether there is such an account (see
+/// [`refuse_sign_in`]).
+const REFUSED_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Maximum size of a password submitted through interactive signup.
 pub const MAX_REGISTRATION_PASSWORD_BYTES: usize = 512;
@@ -335,20 +339,36 @@ impl Services {
     /// Check a password for a user. Returns the user if it matches. A user ID whose localpart
     /// contains upper-case letters falls back to the lower-cased form, like Synapse.
     pub async fn check_password(&self, user_id: &UserId, password: &str) -> Result<Option<User>> {
-        Ok(self
-            .check_password_versioned(user_id, password)
-            .await?
-            .map(|(user, _)| user))
+        let turn = Turns::OneAtATime;
+        let checked = self
+            .verify_password_credential(user_id, password, turn)
+            .await?;
+        let owner = self.owner_of_password(checked).await?;
+        Ok(owner.map(|(user, _)| user))
     }
 
-    /// Return the account with the credential version read alongside the checked hash.
-    pub async fn check_password_versioned(
+    /// As [`Self::check_password`], with the version of the password, for a sign-in with a name
+    /// that may be an email address. Whoever tries may not learn from it whose address it is, or
+    /// if it is anybody's: `None` also when too many wrong passwords were tried, and checks at the
+    /// same time do not wait for each other. The caller says no with [`refuse_sign_in`].
+    pub async fn check_sign_in(
         &self,
         user_id: &UserId,
         password: &str,
     ) -> Result<Option<(User, i64)>> {
-        let Some((user_id, version)) = self.verify_password_credential(user_id, password).await?
-        else {
+        let turn = Turns::Together;
+        let checked = self
+            .verify_password_credential(user_id, password, turn)
+            .await;
+        self.owner_of_password(limited_as_wrong(user_id, checked)?)
+            .await
+    }
+
+    async fn owner_of_password(
+        &self,
+        checked: Option<(OwnedUserId, i64)>,
+    ) -> Result<Option<(User, i64)>> {
+        let Some((user_id, version)) = checked else {
             return Ok(None);
         };
         self.auth.remaining_account_validity(&user_id).await?;
@@ -364,6 +384,7 @@ impl Services {
         &self,
         user_id: &UserId,
         password: &str,
+        turns: Turns,
     ) -> Result<Option<(OwnedUserId, i64)>> {
         let mut candidate = user_id.to_owned();
         let mut credential = self.store.get_password_credential(&candidate).await?;
@@ -382,7 +403,7 @@ impl Services {
             return Ok(None);
         };
         let valid = self
-            .check_stored_password(&candidate, password, hash, version)
+            .check_stored_password(&candidate, password, hash, version, turns)
             .await?;
         Ok(valid.then_some((candidate, version)))
     }
@@ -393,11 +414,14 @@ impl Services {
         password: &str,
         hash: String,
         version: i64,
+        turns: Turns,
     ) -> Result<bool> {
-        // One at a time for an account: who has many checked waits behind their own. Counted
-        // only then: of the requests that wait together, those that may no longer try are told
-        // so.
-        let _turn = self.password_turn(user_id).await;
+        // Counted only after the wait: of the requests that wait together, those that may no
+        // longer try are told so.
+        let _turn = match turns {
+            Turns::OneAtATime => Some(self.password_turn(user_id).await),
+            Turns::Together => None,
+        };
         if let Err(wait) = self.take_password_try(user_id) {
             let mut limit = ruma::api::error::LimitExceededErrorData::new();
             limit.retry_after = Some(ruma::api::error::RetryAfter::Delay(wait));
@@ -497,8 +521,9 @@ impl Services {
         initial_display_name: Option<&str>,
         refreshable: bool,
     ) -> Result<Session> {
-        let Some((user_id, version)) = self.verify_password_credential(user_id, password).await?
-        else {
+        let turn = Turns::OneAtATime;
+        let checked = self.verify_password_credential(user_id, password, turn);
+        let Some((user_id, version)) = checked.await? else {
             return Err(Error::forbidden(
                 "Sign-in failed. Check the account name and password.",
             ));
@@ -527,23 +552,13 @@ impl Services {
             return Err(Error::unknown("Unsupported identifier type."));
         }
         let address = crate::threepid::email_lookup_address(address);
-        let Some((user, hash, version)) =
-            self.store.get_email_password_credential(&address).await?
-        else {
-            // Spend one password hash whether or not a verified account has a password.
-            drop(hash_password_async(password).await?);
+        let begun = tokio::time::Instant::now();
+        let Some((user, version)) = self.owner_of_address(&address, password).await? else {
+            refuse_sign_in(begun).await;
             return Err(Error::forbidden(
                 "Sign-in failed. Check the account name and password.",
             ));
         };
-        if !self
-            .check_stored_password(&user, password, hash, version)
-            .await?
-        {
-            return Err(Error::forbidden(
-                "Sign-in failed. Check the account name and password.",
-            ));
-        }
         self.auth.remaining_account_validity(&user).await?;
         let session = Session::mint(
             &user,
@@ -559,6 +574,25 @@ impl Services {
             .await
             .map_err(session_write_error)?;
         Ok(session)
+    }
+
+    /// Whose verified address it is, if the password is theirs.
+    async fn owner_of_address(
+        &self,
+        address: &str,
+        password: &str,
+    ) -> Result<Option<(OwnedUserId, i64)>> {
+        let credential = self.store.get_email_password_credential(address).await?;
+        let Some((user, hash, version)) = credential else {
+            // The same work as for an address that is somebody's.
+            drop(hash_password_async(password).await?);
+            return Ok(None);
+        };
+        let checked = self
+            .check_stored_password(&user, password, hash, version, Turns::Together)
+            .await
+            .map(|valid| valid.then(|| (user.clone(), version)));
+        limited_as_wrong(&user, checked)
     }
 
     async fn issue_session(
@@ -894,6 +928,39 @@ fn session_write_error(error: asaroton_store::Error) -> Error {
 fn password_tries_left((left, at): (f64, std::time::Instant), now: std::time::Instant) -> f64 {
     (left + now.duration_since(at).as_secs_f64() / PASSWORD_FAILURE_EVERY.as_secs_f64())
         .min(PASSWORD_FAILURES_ALLOWED)
+}
+
+/// Whether the passwords that are tried for an account wait for each other.
+#[derive(Clone, Copy, Debug)]
+enum Turns {
+    /// Who has many checked waits behind their own.
+    OneAtATime,
+    /// How long it takes tells nothing of what else is tried for the same account.
+    Together,
+}
+
+/// Too many wrong passwords, as one more wrong one: that there is a limit tells that there is an
+/// account.
+fn limited_as_wrong<T>(user_id: &UserId, checked: Result<Option<T>>) -> Result<Option<T>> {
+    match checked {
+        Err(Error::Matrix {
+            kind: ruma::api::error::ErrorKind::LimitExceeded(_),
+            ..
+        }) => {
+            // The owner of the account is told that the password is wrong too.
+            tracing::info!(%user_id, "a sign-in was refused: too many wrong passwords were tried for this account");
+            Ok(None)
+        }
+        checked => checked,
+    }
+}
+
+/// Waits with the answer to a sign-in that is refused, so that the time it took does not tell
+/// whether there is such an account: a hash that came with an import takes longer to check than
+/// one of ours, and no check at all no time.
+pub async fn refuse_sign_in(begun: tokio::time::Instant) {
+    let steps = begun.elapsed().as_secs_f64() / REFUSED_AFTER.as_secs_f64();
+    tokio::time::sleep_until(begun + REFUSED_AFTER.mul_f64(steps.floor() + 1.0)).await;
 }
 
 /// A place to hash or check a password. The work keeps it until it is done, also when nobody

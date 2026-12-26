@@ -190,6 +190,19 @@ impl AsarotonHost {
         username: &str,
         password: &str,
     ) -> Result<Option<(User, i64)>, HostError> {
+        let begun = tokio::time::Instant::now();
+        let found = self.owner_of_password(username, password).await?;
+        if found.is_none() {
+            asaroton_service::account::refuse_sign_in(begun).await;
+        }
+        Ok(found)
+    }
+
+    async fn owner_of_password(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<Option<(User, i64)>, HostError> {
         let Ok(user_id) = self.services.resolve_user_identifier(username.trim()) else {
             verify_against_dummy(password).await;
             return Ok(None);
@@ -200,7 +213,7 @@ impl AsarotonHost {
         }
         let checked = self
             .services
-            .check_password_versioned(&user_id, password)
+            .check_sign_in(&user_id, password)
             .await
             .map_err(host_error)?;
         Ok(checked
