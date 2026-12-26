@@ -12,9 +12,10 @@ homeservers, neither of them in the room as far as is known here:
   * an event that was set aside for want of an auth event is looked at again, and still the state
     is not asked for;
   * a server whose join got lost is heard and asked for that join, also when it cannot give an
-    auth chain;
+    auth chain, or takes long to;
   * so is the server that let someone else in after its own join got lost;
-  * a server that does not answer costs a transaction a limited time, however many events it has.
+  * a server that does not answer costs a transaction a limited time, however many events it has;
+  * the state events that a server in the room did give are kept when it stops answering.
 
 Needs what scripts/fedlab.py needs. Takes about a minute.
 
@@ -37,12 +38,12 @@ def run(hs, peers):
     alice, a = hs.register("alice")
     # What `outsider` hands out, and what it was asked for.
     events, missing, asked = {}, [], []
-    chain_known, delay = True, 0
+    chain_known, delay, chain_delay = True, 0, 0
 
     def give(what, answer):
         def serve(handler, m, body=None):
             asked.append(what)
-            time.sleep(delay)
+            time.sleep(delay or (chain_delay if what == "chain" else 0))
             handler.answer(*answer(m))
         return serve
 
@@ -138,7 +139,7 @@ def run(hs, peers):
     check(st == 200 and time.time() - began < 1, f"and the room goes on ({st}, {time.time() - began:.2f} s)")
 
     print("\n== a join that got lost")
-    for chain_known in (True, False):
+    for how, chain_known, chain_delay in (("with", True, 0), ("without", False, 0), ("with a slow", True, 12)):
         public = room(preset="public_chat")
         ids = state(public)
         events.clear()
@@ -149,9 +150,8 @@ def run(hs, peers):
         hello, ev = event(outsider, public, carol, {"msgtype": "m.text", "body": "hello"}, [in_],
                           [ids[("m.room.create", "")], ids[("m.room.power_levels", "")], in_])
         pdus, _ = send(outsider, ev)
-        how = "with" if chain_known else "without"
-        check(pdus[hello] == {} and "missing" in asked and carol in joined(public), f"its server is heard, {how} an auth chain ({asked}, {str(pdus)[:160]})")
-    chain_known = True
+        check(pdus[hello] == {} and "missing" in asked and carol in joined(public), f"its server is heard, {how} auth chain ({asked}, {str(pdus)[:160]})")
+    chain_known, chain_delay = True, 0
 
     restricted = room(preset="private_chat", initial_state=[{"type": "m.room.join_rules", "state_key": "", "content": {
         "join_rule": "restricted", "allow": [{"type": "m.room_membership", "room_id": public}]}}])
@@ -179,6 +179,33 @@ def run(hs, peers):
     many = [event(outsider, private, nobody, {"n": n}, [nowhere(100 + n)], [nowhere(200 + n)]) for n in range(50)]
     pdus, took = send(outsider, *(ev for _, ev in many))
     check(len(pdus) == 50 and all(p.get("error") for p in pdus.values()) and took < 20, f"fifty events of it take {took:.0f} s together, {len(asked)} requests")
+
+    print("\n== a server in the room that stops answering halfway")
+    dave = other.join(hs.fed, public, "dave")
+    ids = state(public)
+    in_ = ids[("m.room.member", dave)]
+    auth = [ids[("m.room.create", "")], ids[("m.room.power_levels", "")], in_]
+    above, ev = event(other, public, dave, {"body": "above"}, [nowhere(300)], auth)
+    given = dict(event(other, public, dave, {"n": n}, [in_], auth) for n in range(25))
+    never = [nowhere(400 + n) for n in range(50)]
+
+    def halfway(handler, m):
+        event_id = urllib.parse.unquote(m[1])
+        if event_id in given:
+            handler.answer(200, {"origin": other.name, "origin_server_ts": 1, "pdus": [given[event_id]]})
+        else:
+            time.sleep(0.5)  # until those above have arrived
+            handler.close_connection = True
+
+    other.put_routes[:] = [(re.compile(r"/_matrix/federation/v1/get_missing_events/"), lambda handler, m, body: handler.answer(200, {"events": [ev]}))]
+    other.routes[:] = [
+        (re.compile(r"/_matrix/federation/v1/state_ids/"), lambda handler, m: handler.answer(200, {"pdu_ids": [*given, *never], "auth_chain_ids": []})),
+        (re.compile(r"/_matrix/federation/v1/event/([^/?]+)"), halfway),
+    ]
+    top, pushed = event(other, public, dave, {"body": "top"}, [above], auth)
+    pdus, took = send(other, pushed)
+    kept = sum(stored(event_id) for event_id in given)
+    check(pdus[top].get("error") and kept == len(given), f"{kept} of {len(given)} events it gave are kept ({took:.0f} s, {str(pdus)[:160]})")
 
 
 if __name__ == "__main__":

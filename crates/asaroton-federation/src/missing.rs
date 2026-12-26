@@ -48,9 +48,15 @@ const MAX_TIME: Duration = Duration::from_secs(10);
 /// How often the state at a gap, or auth events, are asked for in one room for one
 /// transaction. A gap needs it once for every branch that the room had there.
 const MAX_LOOKUPS: usize = 20;
+/// How long the state at gaps and auth events may take to fetch, for one transaction or for one
+/// event that is looked at again.
+pub(crate) const MAX_STATE_TIME: Duration = Duration::from_mins(5);
 /// How long a server outside a room may take, in one transaction, to show how the senders of its
 /// events came in. Not again for every event it sends along, as with the rest.
 const MAX_LOOKING: Duration = Duration::from_secs(15);
+/// How much of that is for the auth chain in one answer. Some servers take long to put it
+/// together, and still give single events at once.
+const CHAIN_TIME: Duration = Duration::from_secs(5);
 /// How many auth events it may show for one event, and how large an auth chain it may give for
 /// that. A member event cites the one before it, so every change of a name counts.
 const MAX_SHOWN: usize = 500;
@@ -73,6 +79,8 @@ pub(crate) struct Allowance {
     time: Duration,
     lookups: usize,
     memory: usize,
+    /// For the state at gaps and auth events, of all rooms together.
+    states: Duration,
     /// For a server outside the room: see [`MAX_LOOKING`]. For all rooms together.
     looking: Duration,
     /// Whether the room that is being worked on has had its first request.
@@ -86,6 +94,7 @@ impl Default for Allowance {
             time: MAX_TIME,
             lookups: MAX_LOOKUPS,
             memory: MAX_MISSING_MEMORY,
+            states: MAX_STATE_TIME,
             looking: MAX_LOOKING,
             asked: false,
         }
@@ -113,7 +122,7 @@ impl Allowance {
 
     /// Whether the state at a gap or auth events may be asked for once more.
     fn lookup(&mut self) -> bool {
-        let left = self.lookups > 0;
+        let left = self.lookups > 0 && !self.states.is_zero();
         self.lookups = self.lookups.saturating_sub(1);
         left
     }
@@ -325,11 +334,11 @@ impl Federation {
         );
         let answer = self
             .client
-            .send_with_timeout(origin, request, REQUEST_TIMEOUT, Some(MAX_SHOWN_BYTES))
+            .send_with_timeout(origin, request, CHAIN_TIME, Some(MAX_SHOWN_BYTES))
             .await;
         let chain = match answer {
             Ok(answer) => answer.auth_chain,
-            Err(e @ (Error::Transport(..) | Error::Discovery(..))) => return Err(e),
+            Err(e @ Error::Discovery(..)) => return Err(e),
             Err(e) if e.is_local() => return Err(e),
             Err(_) => Vec::new(),
         };
@@ -554,15 +563,19 @@ impl Federation {
             states.insert(prev, state);
         }
         if self.lacks_auth_events(pdu, rules).await? {
-            if allowance.lookup()
-                && let Err(e) = self
-                    .ensure_auth_events(origin, room_id, pdu, rules, 0, AUTH_MISS_TTL)
-                    .await
-            {
-                if e.is_local() {
-                    return Err(e);
+            if allowance.lookup() {
+                let started = Instant::now();
+                let ensured =
+                    self.ensure_auth_events(origin, room_id, pdu, rules, 0, AUTH_MISS_TTL);
+                let ensured = (tokio::time::timeout(allowance.states, ensured).await)
+                    .unwrap_or_else(|_| Err(Error::Rejected("it takes too long".into())));
+                allowance.states = allowance.states.saturating_sub(started.elapsed());
+                if let Err(e) = ensured {
+                    if e.is_local() {
+                        return Err(e);
+                    }
+                    tracing::debug!(event_id = %pdu.event_id(), %origin, error = %e, "auth events could not be obtained");
                 }
-                tracing::debug!(event_id = %pdu.event_id(), %origin, error = %e, "auth events could not be obtained");
             }
             // An event that is set aside needs no state.
             if self.lacks_auth_events(pdu, rules).await? {
@@ -592,7 +605,12 @@ impl Federation {
                 "the state at {event_id} is missing, and {origin} is not asked for more"
             )));
         }
-        match self.fetch_state_at(origin, room_id, event_id, rules).await {
+        let started = Instant::now();
+        let state = self
+            .fetch_state_at(origin, room_id, event_id, rules, allowance.states)
+            .await;
+        allowance.states = allowance.states.saturating_sub(started.elapsed());
+        match state {
             Ok(state) => Ok(state),
             Err(e) => {
                 // A server that does not answer is not waited for again.

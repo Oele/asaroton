@@ -40,7 +40,7 @@ use serde_json::Value;
 use crate::{
     Error, Federation, Result, failed_txns,
     keys::{KeySource, named_keys, signed_at},
-    missing::{Allowance, StatesAt},
+    missing::{Allowance, MAX_STATE_TIME, StatesAt},
 };
 
 /// Bound on recursive auth-event fetching.
@@ -949,7 +949,8 @@ impl Federation {
             // its auth chain, comes from the origin.
             Arrival::Alone => {
                 for prev in self.not_stored(pdu.prev_events()).await? {
-                    match self.fetch_state_at(origin, &room_id, &prev, rules).await {
+                    let state = self.fetch_state_at(origin, &room_id, &prev, rules, MAX_STATE_TIME);
+                    match state.await {
                         Ok(_) => {}
                         Err(e) if e.is_local() => return Err(e),
                         Err(e) => {
@@ -1872,22 +1873,28 @@ impl Federation {
                     Error::Rejected(format!("the state at {event_id} is not available"))
                 })
             }
-            Arrival::Alone => self.fetch_state_at(origin, room_id, event_id, rules).await,
+            Arrival::Alone => {
+                self.fetch_state_at(origin, room_id, event_id, rules, MAX_STATE_TIME)
+                    .await
+            }
         }
     }
 
     /// Fetch `/state_ids` at an event from the origin, make sure we have all those events
-    /// (persisting them as outliers), and return the state map.
+    /// (persisting them as outliers), and return the state map. What has arrived when the time is
+    /// over is stored all the same, so that a next try has less to ask for.
     pub(crate) async fn fetch_state_at(
         &self,
         origin: &ServerName,
         room_id: &RoomId,
         event_id: &ruma::EventId,
         rules: &RoomVersionRules,
+        time: std::time::Duration,
     ) -> Result<StateMap<OwnedEventId>> {
         if let Some(cached) = self.state_at_cache.get(event_id) {
             return Ok(cached.clone());
         }
+        let until = tokio::time::Instant::now() + time;
         let req = get_room_state_ids::v1::Request::new(event_id.to_owned(), room_id.to_owned());
         // Event IDs only: 64 MiB holds a million of them (#156).
         let resp = self
@@ -1927,7 +1934,15 @@ impl Federation {
         let mut fetched: Vec<Pdu> = Vec::new();
         let mut memory = 0;
         let mut unanswered = 0;
-        while let Some((id, result)) = results.next().await {
+        let mut given_up = None;
+        loop {
+            let Ok(next) = tokio::time::timeout_at(until, results.next()).await else {
+                given_up = Some(Error::Rejected(format!(
+                    "{origin} takes too long to give the state at {event_id}"
+                )));
+                break;
+            };
+            let Some((id, result)) = next else { break };
             match result {
                 Ok(p) => {
                     memory += asaroton_core::canonical::memory_of(p.raw());
@@ -1941,7 +1956,8 @@ impl Federation {
                 Err(e) => {
                     unanswered += usize::from(matches!(e, Error::Transport(..)));
                     if unanswered > MAX_STATE_UNANSWERED {
-                        return Err(e);
+                        given_up = Some(e);
+                        break;
                     }
                     tracing::warn!(%id, error = %e, "could not fetch state event");
                 }
@@ -1985,6 +2001,9 @@ impl Federation {
                     forward_extremities: None,
                 })
                 .await?;
+        }
+        if let Some(why) = given_up {
+            return Err(why);
         }
         let events = self.events_by_id(&resp.pdu_ids).await?;
         let mut map = StateMap::new();

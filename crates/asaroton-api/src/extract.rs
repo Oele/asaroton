@@ -100,6 +100,16 @@ impl Place {
         }))
     }
 
+    /// The place of a request of which only `length` bytes are still held.
+    fn shrink(mut self, length: usize) -> Option<Self> {
+        if length <= SMALL_BODY {
+            return None;
+        }
+        let spare = (self.slots.num_permits()).saturating_sub(length.div_ceil(MEMORY_UNIT));
+        drop(self.slots.split(spare));
+        Some(self)
+    }
+
     /// Counts the request as one of `server`, which has just turned out to have sent it.
     fn is_of(&mut self, server: &ServerName) -> Result<(), Error> {
         let mut held = LARGE_OF_SERVERS.entry(server.to_owned()).or_insert(0);
@@ -222,10 +232,16 @@ pub struct Ruma<T> {
     /// The raw query string, for parameters ruma's request type does not model.
     pub query: Option<String>,
     /// The place of a server's large request, for as long as it is worked on.
-    _place: Option<Place>,
+    place: Option<Place>,
 }
 
 impl<T> Ruma<T> {
+    /// Gives back what a large request of a server takes beyond `length`: the fields that nobody
+    /// reads are gone once it is parsed.
+    pub(crate) fn holds(&mut self, length: usize) {
+        self.place = self.place.take().and_then(|place| place.shrink(length));
+    }
+
     /// The sender, or a `M_MISSING_TOKEN` error for endpoints where it is optional but the
     /// handler needs it after all.
     pub fn sender(&self) -> Result<&Sender, Error> {
@@ -667,7 +683,7 @@ where
             raw,
             raw_len,
             query,
-            _place: place,
+            place,
         })
     }
 }
@@ -849,6 +865,22 @@ pub(crate) fn add_cors(headers: &mut http::HeaderMap) {
 
 #[cfg(test)]
 mod tests {
+    /// A large request keeps room for what it still holds, and none once that is little.
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn a_large_request_gives_back_what_it_no_longer_holds() {
+        use super::{MEMORY_UNIT, Place};
+        let place = Place::take(None, 7 * MEMORY_UNIT + 1).await.unwrap();
+        assert_eq!(place.as_ref().unwrap().slots.num_permits(), 8);
+        let place = Place::take(place, 9 * MEMORY_UNIT).await.unwrap().unwrap();
+        assert_eq!(place.slots.num_permits(), 9);
+        let place = place.shrink(20 * MEMORY_UNIT).unwrap();
+        assert_eq!(place.slots.num_permits(), 9);
+        let place = place.shrink(2 * MEMORY_UNIT + 1).unwrap();
+        assert_eq!(place.slots.num_permits(), 3);
+        assert!(place.shrink(1000).is_none());
+    }
+
     /// The endpoints the spec lists as ones the server ACL MUST protect are protected by the
     /// room in their path, so each path has to name it as `room_id`.
     #[test]

@@ -112,13 +112,14 @@ impl SqliteStore {
         let mut parts = Parts::of_index(&mut tx).await?;
         let mut wrote = false;
         if parts.deleted {
-            // `SQLite` goes on with a merge of all parts but the one it writes. If messages came
+            // `SQLite` goes on with a merge of all parts but the one it writes, also one that it
+            // began by itself before this round. If messages came
             // in since, there are more, and it starts with all of them again.
             if parts.merging == 0 || parts.merging + 1 != parts.count {
                 restarts += 1;
             }
             if restarts <= MERGE_RESTARTS {
-                wrote = merge_all(&mut tx, MERGE_PAGES << restarts).await?;
+                wrote = merge_all(&mut tx, MERGE_PAGES << restarts.max(0)).await?;
                 parts = Parts::of_index(&mut tx).await?;
             }
         }
@@ -207,6 +208,7 @@ pub(super) async fn retain_plaintext(conn: &mut SqliteConnection, positions: &[i
 
 #[cfg(test)]
 mod tests {
+    use super::{MERGE_PAGES, Parts, merge_all};
     use crate::sqlite::{MIGRATOR, SqliteStore};
     use ruma::event_id;
     use serde_json::json;
@@ -316,77 +318,97 @@ mod tests {
 
     /// Messages that arrive between the steps of a merge must not end it halfway.
     #[tokio::test]
-    #[allow(clippy::unwrap_used)]
     async fn messages_that_come_in_do_not_stop_a_merge() {
         for parts in [1, 2, 3, 5] {
             for arriving in [0, 1, 2, 3, 5] {
-                let dir = tempfile::tempdir().unwrap();
-                let url = format!(
-                    "sqlite://{}?mode=rwc",
-                    dir.path().join("search.db").display()
-                );
-                let db = SqliteStore::connect(&url).await.unwrap();
-                let mut raw = SqliteConnection::connect(&url).await.unwrap();
-                assert!(db.search_forget_step().await.unwrap());
-                let mut last = 0;
-                let mut message = async |raw: &mut SqliteConnection, more: &str| {
-                    last += 1;
-                    let words: Vec<String> = (0..150)
-                        .map(|n| format!("w{}x{n}", (last * 7919 + n * 104_729) % 1_000_003))
-                        .collect();
-                    add(raw, last, format!("{}{more}", words.join(" "))).await;
-                };
-                sqlx::query("BEGIN").execute(&mut raw).await.unwrap();
-                for n in 1..=300 {
-                    message(&mut raw, if n == 150 { " 7secret" } else { "" }).await;
-                }
-                sqlx::query("COMMIT").execute(&mut raw).await.unwrap();
-                sqlx::query("INSERT INTO event_search_fts(event_search_fts) VALUES('optimize')")
-                    .execute(&mut raw)
-                    .await
-                    .unwrap();
-                for _ in 1..parts {
-                    message(&mut raw, "").await;
-                }
-                redact(&mut raw, 150).await;
-                sqlx::query("UPDATE search_index_merge SET started_ts=0")
-                    .execute(&mut raw)
-                    .await
-                    .unwrap();
-                assert!(held(&mut raw, "7secret").await);
-                let mut steps = 0;
-                while db.search_forget_step().await.unwrap() {
-                    steps += 1;
-                    assert!(steps < 150, "{parts} parts, {arriving} arriving: no end");
-                    for _ in 0..arriving {
-                        message(&mut raw, "").await;
-                    }
-                }
-                assert!(
-                    steps > 3,
-                    "{parts} parts, {arriving} arriving: {steps} steps say little"
-                );
-                let left: (bool, bool) =
-                    sqlx::query_as("SELECT active,deleted FROM search_index_merge")
-                        .fetch_one(&mut raw)
-                        .await
-                        .unwrap();
-                assert_eq!(left, (false, false), "{parts} parts, {arriving} arriving");
-                let restarts: i64 = sqlx::query_scalar("SELECT restarts FROM search_index_merge")
-                    .fetch_one(&mut raw)
-                    .await
-                    .unwrap();
+                let restarts = merged_away(parts, arriving, false).await;
                 assert_eq!(
                     restarts > 0,
                     arriving > 0,
                     "{parts} parts, {arriving} arriving"
                 );
-                assert!(
-                    !held(&mut raw, "7secret").await,
-                    "{parts} parts, {arriving} arriving: the word is still there after {steps} steps"
-                );
             }
         }
+    }
+
+    /// `SQLite` begins merges by itself as well. A round may find one that has all parts already.
+    #[tokio::test]
+    async fn a_merge_that_was_under_way_is_gone_on_with() {
+        for parts in [2, 3, 5] {
+            for arriving in [0, 1, 3] {
+                merged_away(parts, arriving, true).await;
+            }
+        }
+    }
+
+    /// Deletes a message from an index of `parts` parts and has them merged, with so many
+    /// messages `arriving` after every step. `begun`: a merge of all parts is under way already.
+    /// Returns how often the merge had to start anew.
+    #[allow(clippy::unwrap_used)]
+    async fn merged_away(parts: usize, arriving: usize, begun: bool) -> i64 {
+        let case = format!("{parts} parts, {arriving} arriving, begun: {begun}");
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("search.db").display()
+        );
+        let db = SqliteStore::connect(&url).await.unwrap();
+        let mut raw = SqliteConnection::connect(&url).await.unwrap();
+        assert!(db.search_forget_step().await.unwrap());
+        let mut last = 0;
+        let mut message = async |raw: &mut SqliteConnection, more: &str| {
+            last += 1;
+            let words: Vec<String> = (0..150)
+                .map(|n| format!("w{}x{n}", (last * 7919 + n * 104_729) % 1_000_003))
+                .collect();
+            add(raw, last, format!("{}{more}", words.join(" "))).await;
+        };
+        sqlx::query("BEGIN").execute(&mut raw).await.unwrap();
+        for n in 1..=300 {
+            message(&mut raw, if n == 150 { " 7secret zsecret" } else { "" }).await;
+        }
+        sqlx::query("COMMIT").execute(&mut raw).await.unwrap();
+        sqlx::query("INSERT INTO event_search_fts(event_search_fts) VALUES('optimize')")
+            .execute(&mut raw)
+            .await
+            .unwrap();
+        for _ in 1..parts {
+            message(&mut raw, "").await;
+        }
+        redact(&mut raw, 150).await;
+        if begun {
+            assert!(merge_all(&mut raw, MERGE_PAGES).await.unwrap());
+            let now = Parts::of_index(&mut raw).await.unwrap();
+            assert!(now.deleted && now.merging + 1 == now.count, "{case}");
+        }
+        sqlx::query("UPDATE search_index_merge SET started_ts=0")
+            .execute(&mut raw)
+            .await
+            .unwrap();
+        assert!(held(&mut raw, "zsecret").await);
+        let mut steps = 0;
+        while db.search_forget_step().await.unwrap() {
+            steps += 1;
+            assert!(steps < 150, "{case}: no end");
+            for _ in 0..arriving {
+                message(&mut raw, "").await;
+            }
+        }
+        assert!(steps > 3, "{case}: {steps} steps say little");
+        let (active, deleted, restarts): (bool, bool, i64) =
+            sqlx::query_as("SELECT active,deleted,restarts FROM search_index_merge")
+                .fetch_one(&mut raw)
+                .await
+                .unwrap();
+        assert!(!active && !deleted, "{case}");
+        // The first word of the index is out after one step, the last one only at the end.
+        for word in ["7secret", "zsecret"] {
+            assert!(
+                !held(&mut raw, word).await,
+                "{case}: {word} is still there after {steps} steps"
+            );
+        }
+        restarts
     }
 
     #[tokio::test]

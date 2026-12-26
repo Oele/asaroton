@@ -18,7 +18,7 @@ use asaroton_store::{AwaitingAuth, now_ts};
 use ruma::{EventId, OwnedEventId, OwnedServerName, RoomId, room_version_rules::RoomVersionRules};
 
 use crate::{
-    Error, Federation, Result,
+    Federation, Result,
     missing::{Allowance, StatesAt},
     receive::{AUTH_UNAVAILABLE, Arrival, Outcome, auth_event_ids},
 };
@@ -31,8 +31,9 @@ const DEFAULT_FIRST_DELAY: Duration = Duration::from_mins(2);
 const MAX_DELAY: Duration = Duration::from_hours(6);
 /// After this long an event is taken off the list and stays rejected.
 const GIVE_UP_AFTER: Duration = Duration::from_hours(7 * 24);
-/// How long the room's state before one event may take to fetch. The others on the list wait.
-const STATE_TIME: Duration = Duration::from_mins(5);
+/// How long the auth events of one event may take to fetch, as the others on the list wait. What
+/// was fetched by then is stored, so the next try goes on from there.
+const AUTH_TIME: Duration = Duration::from_mins(1);
 /// How far a chain of rejected auth events is followed when judging one again.
 const MAX_CHAIN: u32 = 8;
 /// How many rejected events of a room are looked at again after one acceptance.
@@ -83,8 +84,10 @@ impl Federation {
             .store
             .events_awaiting_auth_due(now_ts(), PER_ROUND)
             .await?;
+        // A server that takes too long is not asked again in this round.
+        let mut slow = HashSet::new();
         for row in due {
-            if let Err(e) = self.recheck_one(&row).await {
+            if let Err(e) = self.recheck_one(&row, &mut slow).await {
                 tracing::warn!(event_id = %row.event_id, room_id = %row.room_id, error = %e, "looking again at an event that was set aside failed");
                 self.wait_or_give_up(&row).await?;
             }
@@ -106,7 +109,11 @@ impl Federation {
         Ok(false)
     }
 
-    async fn recheck_one(&self, row: &AwaitingAuth) -> Result<()> {
+    async fn recheck_one(
+        &self,
+        row: &AwaitingAuth,
+        slow: &mut HashSet<OwnedServerName>,
+    ) -> Result<()> {
         let services = &self.services;
         let store = &services.store;
         let room_id = &row.room_id;
@@ -158,6 +165,10 @@ impl Federation {
         let mut via: Option<&OwnedServerName> = None;
         let mut last_error = String::new();
         for server in &servers {
+            if slow.contains(server) {
+                last_error = format!("{server} took too long for another event");
+                continue;
+            }
             // As for an event that arrives now: a server that is not in the room is not asked
             // for whatever its event names.
             let allowance = &mut Allowance::default();
@@ -165,10 +176,13 @@ impl Federation {
                 last_error = format!("{server} is not in the room, nor does the event show it was");
                 continue;
             }
-            match self
-                .ensure_auth_events(server, room_id, &pdu, &rules, 0, miss_ttl)
-                .await
-            {
+            let ensured = self.ensure_auth_events(server, room_id, &pdu, &rules, 0, miss_ttl);
+            let Ok(ensured) = tokio::time::timeout(AUTH_TIME, ensured).await else {
+                last_error = format!("{server} takes too long to give the auth events");
+                slow.insert(server.clone());
+                continue;
+            };
+            match ensured {
                 Ok(()) => {
                     via = Some(server);
                     break;
@@ -189,9 +203,9 @@ impl Federation {
         };
         // The same goes for the state before it, where that has to come from there.
         let allowance = &mut Allowance::default();
-        let states = self.states_and_auth_events(via, &pdu, &rules, allowance);
-        let states = (tokio::time::timeout(STATE_TIME, states).await)
-            .map_err(|_| Error::Rejected(format!("{via} takes too long to give the state")))??;
+        let states = self
+            .states_and_auth_events(via, &pdu, &rules, allowance)
+            .await?;
         let arrival = Arrival::Fetched {
             states: &states,
             quiet: false,

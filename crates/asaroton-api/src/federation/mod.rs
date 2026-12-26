@@ -343,9 +343,13 @@ pub async fn notary_query_batch(
 
 pub async fn send_transaction(
     app: AppState,
-    req: Ruma<send_transaction_message::v1::Request>,
+    mut req: Ruma<send_transaction_message::v1::Request>,
 ) -> Result<send_transaction_message::v1::Response> {
     let origin = req.origin()?.clone();
+    let pdus = req.body.pdus.iter().map(|pdu| pdu.get().len());
+    let edus = req.body.edus.iter().map(|edu| edu.json().get().len());
+    let held = pdus.chain(edus).sum();
+    req.holds(held);
     let fed = app.fed()?;
     fed.handle_transaction(&origin, req.body)
         .await
