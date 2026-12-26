@@ -1548,6 +1548,7 @@ pub trait MediaStore: AdminMediaStore + EventMediaStore + Send + Sync {
         server_name: &ServerName,
         media_id: &str,
     ) -> Result<Option<MediaInfo>>;
+    /// Record a thumbnail, in place of what was recorded for its size and method.
     async fn add_thumbnail(
         &self,
         server_name: &ServerName,
@@ -1578,6 +1579,8 @@ pub trait MediaStore: AdminMediaStore + EventMediaStore + Send + Sync {
     }
     /// Return whether an original record was removed in the same transaction as its thumbnails.
     async fn delete_media_record(&self, server_name: &ServerName, media_id: &str) -> Result<bool>;
+    /// Remove the reservations made before `before` that no file came for; how many.
+    async fn delete_unused_media_ids(&self, before: Ts) -> Result<u64>;
     /// When the deprecated unauthenticated download and thumbnail endpoints were frozen (ms
     /// since the epoch): the time recorded before, or else `now`, which is recorded and kept.
     async fn legacy_media_frozen_since(&self, now: Ts) -> Result<Ts>;

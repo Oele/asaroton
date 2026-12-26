@@ -10,18 +10,24 @@ was stored as the two bytes "{}". On a throwaway server:
     JSON that names a NUL character, and an empty file, by both ways to upload;
   * while six uploads of 40 MiB are waiting for their last byte, the server has not grown by what
     they hold, and other requests are answered; finished, each is stored whole;
+  * a file whose ID was reserved is waited for by who asks for it, here and on another server, for as
+    long as the request says (`timeout_ms`), and no longer; for an unknown ID nobody waits;
+  * a user has a hundred of such IDs at once, and one more when a file came for one of them;
+  * a file that lost its bytes, as after a power failure, is not given as if it were empty; one that
+    is longer than its record says is given whole;
   * an upload that breaks off leaves nothing on the disk, nor does one that is too large, whether it
     says so beforehand or not; the reserved ID of one that broke off can still be used;
   * a user who holds back three large requests of another kind cannot start a fourth, while another
     user can.
 
-Needs what scripts/fedlab.py needs. Takes about ten seconds, and 400 MB of disk for that time.
+Needs what scripts/fedlab.py needs. Takes about twenty seconds, and 400 MB of disk for that time.
 
 Usage: scripts/uploadtest.py [--keep]
 """
-import hashlib, http.client, json, os, socket, time
+import base64, hashlib, http.client, json, os, socket, time
+from concurrent.futures import ThreadPoolExecutor
 
-from fedlab import check, run_lab
+from fedlab import SERVER_NAME, check, run_lab
 
 MIB = 1024 * 1024
 
@@ -102,6 +108,71 @@ def run(hs, peers):
     st, r = upload(hs, a, binary, ["Content-Type: image/png"], "/_matrix/media/v3/upload?filename=a%00b.png")
     name = download(hs, a, r["content_uri"], ["Content-Disposition"])[2] if st == 200 else None
     check(st == 200 and "ab.png" in name, f"a NUL character in its name is left out ({st}, {name or r})")
+
+    mock = peers["mock"]
+
+    def timed(port, path, authorization):
+        started = time.monotonic()
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+        c.request("GET", path, headers={"Authorization": authorization})
+        r = c.getresponse()
+        return r.status, r.read(), time.monotonic() - started
+
+    def asked_here(kind, media_id, query):
+        return timed(hs.client_port, f"/_matrix/client/v1/media/{kind}/{SERVER_NAME}/{media_id}?{query}", f"Bearer {a}")
+
+    def asked_elsewhere(kind, media_id, query):
+        uri = f"/_matrix/federation/v1/media/{kind}/{media_id}?{query}"
+        sig = mock.sign({"method": "GET", "uri": uri, "origin": mock.name, "destination": mock.destination})
+        return timed(hs.fed_port, uri, f'X-Matrix origin="{mock.name}",destination="{mock.destination}",key="ed25519:k1",sig="{sig}"')
+
+    picture = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+    small = "width=32&height=32&method=crop&"
+    mxc = reserve()
+    media_id = mxc.rsplit("/", 1)[1]
+    with ThreadPoolExecutor(6) as pool:
+        ways = {
+            "a download": (asked_here, "download", "timeout_ms=15000"),
+            "a download that does not say how long": (asked_here, "download", ""),
+            "a thumbnail": (asked_here, "thumbnail", small + "timeout_ms=15000"),
+            "a download by another server": (asked_elsewhere, "download", "timeout_ms=15000"),
+            "a thumbnail for another server": (asked_elsewhere, "thumbnail", small + "timeout_ms=15000"),
+        }
+        waiting = {what: pool.submit(ask, kind, media_id, query) for what, (ask, kind, query) in ways.items()}
+        impatient = pool.submit(asked_here, "download", media_id, "timeout_ms=500").result()
+        time.sleep(1)
+        st, r = upload(hs, a, picture, ["Content-Type: image/png"], "/_matrix/media/v3/upload/" + mxc.removeprefix("mxc://"), "PUT")
+        assert st == 200, (st, r)
+        answers = {what: f.result() for what, f in waiting.items()}
+    st, body, took = impatient
+    check(st == 504 and b"M_NOT_YET_UPLOADED" in body and 0.4 < took < 1.4, f"a file that is still to come is waited for as long as was asked ({st}, {body[:80]}, {took:.1f} s)")
+    for what, (st, body, took) in answers.items():
+        check(st == 200 and b"\x89PNG" in body and 1 < took < 5, f"{what} waits until the file came ({st}, {body[:60]}, {took:.1f} s)")
+    st, body, took = asked_here("download", "nosuchmedia", "timeout_ms=15000")
+    check(st == 404 and took < 1, f"for an ID that nobody reserved there is nothing to wait for ({st}, {took:.1f} s)")
+
+    def reserved(token):
+        st, r = hs.req("POST", "/_matrix/media/v1/create", None, token)
+        return (st, r["content_uri"]) if st == 200 else (st, r["errcode"])
+
+    ids = []
+    while len(ids) < 200 and (last := reserved(b))[0] == 200:
+        ids.append(last[1])
+    check(len(ids) == 100 and last == (429, "M_LIMIT_EXCEEDED"), f"a user has a hundred reserved IDs at once ({len(ids)}, {last})")
+    st, _ = upload(hs, b, b"one of them", ["Content-Type: text/plain"], "/_matrix/media/v3/upload/" + ids[0].removeprefix("mxc://"), "PUT")
+    check((st, reserved(a)[0], reserved(b)[0], reserved(b)[0]) == (200, 200, 200, 429), "a file that comes makes room for one more, and another user has their own")
+
+    st, r = upload(hs, a, binary, ["Content-Type: image/png"])
+    name = r["content_uri"].rsplit("/", 1)[1]
+    path = next(f for f in stored(hs) if f.endswith("/" + name))
+    with open(path, "ab") as f:
+        f.write(b"more")
+    st, body, *_ = download(hs, a, r["content_uri"])
+    check(st == 200 and body == binary + b"more" and not hs.log_lines("is shorter than was recorded"), f"a file that is longer than recorded is given whole ({st}, {len(body)} of {len(binary) + 4} bytes)")
+    os.truncate(path, 0)
+    st, body, *_ = download(hs, a, r["content_uri"])
+    lines = hs.log_lines("is shorter than was recorded")
+    check(st == 404 and lines and name in lines[-1], f"a file that lost its bytes is not given as if it were whole, and the log says which ({st}, {body[:80]}, {lines[-1][-250:] if lines else None})")
 
     # Six files of which the last byte is held back.
     files = [os.urandom(MIB) * 40 for _ in range(6)]

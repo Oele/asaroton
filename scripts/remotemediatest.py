@@ -5,6 +5,7 @@ Starts a throwaway Asaroton and a mock homeserver that serves media, and checks 
 
   * ordinary remote media is fetched (over the authenticated endpoint and the legacy one) and
     cached;
+  * one whose copy lost its bytes, as after a power failure, is fetched again, for a thumbnail too;
   * a remote file larger than an upload may be is refused with M_TOO_LARGE: at once when the
     size is announced, and after reading no more than the limit when it is not;
   * an image that declares enormous dimensions is not decoded for a thumbnail, whether it was
@@ -15,7 +16,7 @@ Needs what scripts/fedlab.py needs. Takes a few seconds.
 
 Usage: scripts/remotemediatest.py [--keep]
 """
-import json, re, struct, time, urllib.error, urllib.parse, urllib.request, zlib
+import json, os, re, struct, time, urllib.error, urllib.parse, urllib.request, zlib
 
 from fedlab import SERVER_NAME, check, run_lab
 
@@ -139,6 +140,18 @@ def run(hs, peers):
     check(st == 200 and body == SMALL and ct == "image/png", f"a remote file is fetched over the authenticated endpoint ({st})")
     st, body, ct, _ = fetch(hs, token, f"{thumbnail}/small?width=32&height=32&method=crop")
     check(st == 200 and ct == "image/png" and body[:4] == b"\x89PNG", f"a remote image is thumbnailed ({st})")
+
+    # ---- a copy that lost its bytes
+    copy = next(os.path.join(d, "small") for d, _, names in os.walk(os.path.join(hs.work, "data", "media")) if "small" in names)
+    for what, path in [("fetched", f"{download}/small"), ("thumbnailed", f"{thumbnail}/small?width=96&height=96&method=crop")]:
+        os.truncate(copy, 10)
+        before = peer.hits.count(("legacy", "small"))
+        st, body, _, _ = fetch(hs, token, path)
+        again = peer.hits.count(("legacy", "small")) - before
+        check(st == 200 and (body == SMALL or what == "thumbnailed") and again == 1 and os.path.getsize(copy) == len(SMALL),
+              f"a copy that is not whole is fetched again when it is to be {what} ({st}, {len(body)} bytes, {again} times)")
+    st, body, _, _ = fetch(hs, token, f"{download}/small")
+    check(st == 200 and body == SMALL and peer.hits.count(("legacy", "small")) == 3, "and then served from the cache again")
 
     # ---- too large
     st, body, _, took = fetch(hs, token, f"{download}/announced")

@@ -8,6 +8,10 @@ with pictures of 31 million pixels in one colour, which are small files:
     by what two take, and other requests are answered meanwhile;
   * the work was not for nothing: those thumbnails are kept, and served at once from then on;
   * ten requests at the same time for one thumbnail all get it, and it is one file;
+  * the thumbnail of a photo from a camera that was held upright stands upright, and none is larger
+    than its picture;
+  * one of which the file was damaged is made again, and so is one that is kept under the name that
+    was used until the end of 2026;
   * a file that is no picture has none (400), nor has media that does not exist (404), and neither
     waits for a place.
 
@@ -23,11 +27,17 @@ from fedlab import SERVER_NAME, check, run_lab
 PICTURES = 12
 
 
-def png(side, shade):
+def png(side, shade, height=None, orientation=None):
     def chunk(kind, data):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
-    rows = (b"\0" + bytes([shade, 80, 160]) * side) * side
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+    height = height or side
+    rows = (b"\0" + bytes([shade, 80, 160]) * side) * height
+    exif = b"" if orientation is None else chunk(b"eXIf", struct.pack("<2sHIHHHIII", b"II", 42, 8, 1, 0x0112, 3, 1, orientation, 0))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", side, height, 8, 2, 0, 0, 0)) + exif + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+
+def dimensions(body):
+    return struct.unpack(">II", body[16:24]) if body[:4] == b"\x89PNG" else body
 
 
 def resident(hs):
@@ -46,17 +56,17 @@ def run(hs, _):
         assert r.status == 200, r.read()
         return r.read().decode().split('"mxc://')[1].split('"')[0]
 
-    def path(mxc):
-        return f"/_matrix/client/v1/media/thumbnail/{mxc}?width=800&height=600&method=scale"
+    def path(mxc, size="width=800&height=600&method=scale"):
+        return f"/_matrix/client/v1/media/thumbnail/{mxc}?{size}"
 
-    def thumbnail(mxc):
+    def thumbnail(mxc, *size):
         c = http.client.HTTPConnection("127.0.0.1", hs.client_port, timeout=120)
-        c.request("GET", path(mxc), headers={"Authorization": f"Bearer {a}"})
+        c.request("GET", path(mxc, *size), headers={"Authorization": f"Bearer {a}"})
         r = c.getresponse()
         return r.status, r.read()
 
     def kept(mxc):
-        name = mxc.split("/")[1] + ".thumb.800x600.scale"
+        name = mxc.split("/")[1] + ".thumbnail.800x600.scale"
         return [os.path.join(d, n) for d, _, names in os.walk(os.path.join(hs.work, "data", "media")) for n in names if n == name]
 
     big = png(5_600, 10)
@@ -99,6 +109,26 @@ def run(hs, _):
         answers = list(pool.map(lambda _: thumbnail(small), range(10)))
     check(len({body for _, body in answers}) == 1 and {st for st, _ in answers} == {200} and len(kept(small)) == 1,
           f"ten requests at once for one thumbnail all get it ({sorted({st for st, _ in answers})})")
+    for what, orientation, w, h, size, expected in [
+            ("a photo", None, 1000, 500, "width=320&height=240&method=scale", (320, 160)),
+            ("a photo taken upright", 6, 1000, 500, "width=320&height=240&method=scale", (120, 240)),
+            ("a small picture", None, 100, 50, "width=640&height=480&method=scale", (100, 50)),
+            ("a small picture that is cropped", None, 60, 200, "width=96&height=96&method=crop", (60, 96)),
+            ("a small photo taken upright", 8, 100, 50, "width=640&height=480&method=scale", (50, 100))]:
+        st, body = thumbnail(upload(png(w, 40, h, orientation), "image/png"), size)
+        check((st, dimensions(body)) == (200, expected), f"{what} of {w}x{h} has a thumbnail of {expected[0]}x{expected[1]} ({st}, {dimensions(body)})")
+
+    good, file = thumbnail(small)[1], kept(small)
+    for f in file:
+        os.truncate(f, 0)
+    check(thumbnail(small)[1] == good and [os.path.getsize(f) for f in file] == [len(good)], "a thumbnail that lost its bytes is made again")
+    old = [f.replace(".thumbnail.", ".thumb.") for f in file]
+    for f, name in zip(file, old):
+        os.rename(f, name)
+        with open(name, "wb") as out:
+            out.write(b"\x89PNG and on its side")
+    check(thumbnail(small)[1] == good and kept(small) == file and not any(map(os.path.exists, old)), f"one that was made before 2027 is made again, and does not stay ({len(file)})")
+
     arriving = [n for d, _, names in os.walk(os.path.join(hs.work, "data", "media")) if d.endswith(".arriving") for n in names]
     check(not arriving, f"nothing is left half-way ({arriving})")
 

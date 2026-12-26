@@ -110,7 +110,9 @@ impl MediaStore for PostgresStore {
     ) -> Result<()> {
         sqlx::query(
             "INSERT INTO media_thumbnails (server_name, media_id, width, height, method, content_type, size)
-             VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING",
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (server_name, media_id, width, height, method)
+             DO UPDATE SET content_type = excluded.content_type, size = excluded.size",
         )
         .bind(server_name.as_str())
         .bind(media_id)
@@ -203,6 +205,15 @@ impl MediaStore for PostgresStore {
         let removed = result.rows_affected() != 0;
         tx.commit().await?;
         Ok(removed)
+    }
+
+    async fn delete_unused_media_ids(&self, before: Ts) -> Result<u64> {
+        let removed =
+            sqlx::query("DELETE FROM media WHERE uploaded_ts IS NULL AND created_ts < $1")
+                .bind(before)
+                .execute(&self.pool)
+                .await?;
+        Ok(removed.rows_affected())
     }
 
     async fn legacy_media_frozen_since(&self, now: Ts) -> Result<Ts> {

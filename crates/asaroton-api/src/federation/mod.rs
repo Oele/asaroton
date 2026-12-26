@@ -188,7 +188,7 @@ pub async fn media_download(
 ) -> Result<axum::response::Response> {
     let _ = req.origin()?;
     let media = app
-        .serve_media(app.server_name(), &req.body.media_id)
+        .serve_media(app.server_name(), &req.body.media_id, req.body.timeout_ms)
         .await?;
     Ok(multipart_media_response(media))
 }
@@ -213,6 +213,7 @@ pub async fn media_thumbnail(
             width,
             height,
             &method,
+            req.body.timeout_ms,
         )
         .await?;
     Ok(multipart_media_response(file.into()))

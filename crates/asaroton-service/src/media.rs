@@ -4,6 +4,7 @@
 use std::{path::PathBuf, sync::Arc};
 
 use asaroton_store::{MediaCopies, MediaHold, MediaInfo, ThumbnailInfo, now_ts};
+use image::{ImageDecoder as _, metadata::Orientation};
 use ruma::{OwnedMxcUri, OwnedServerName, ServerName, UserId};
 use sha2::{Digest, Sha256};
 
@@ -35,6 +36,8 @@ const PENDING_UPLOAD_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 /// The answer to whoever wants to delete a file that something here still shows. MSC2278 has none
 /// for that.
 const IN_USE: &str = "NET.OELE.MEDIA_IN_USE";
+/// What the names of thumbnail files have between the ID and the size.
+const THUMBNAIL: &str = "thumbnail";
 /// Images with more pixels than this are not decoded for a thumbnail: a small file can
 /// declare enormous dimensions. (Synapse's default is the same.)
 const MAX_IMAGE_PIXELS: u64 = 32_000_000;
@@ -190,7 +193,7 @@ impl Services {
             .media_dir
             .join(safe_component(server_name.as_str()))
             .join(format!(
-                "{}.thumb.{}x{}.{}",
+                "{}.{THUMBNAIL}.{}x{}.{}",
                 safe_component(media_id),
                 t.width,
                 t.height,
@@ -198,11 +201,21 @@ impl Services {
             ))
     }
 
-    /// Reserve a media ID for a later upload (`/media/v1/create`).
-    pub async fn create_media_id(&self, user: &UserId) -> Result<(OwnedMxcUri, i64)> {
+    /// Reserve a media ID for a later upload (`/media/v1/create`). With `limited`, a user has
+    /// only so many of them that wait for their file.
+    pub async fn create_media_id(
+        &self,
+        user: &UserId,
+        limited: bool,
+    ) -> Result<(OwnedMxcUri, i64)> {
         let media_id = random_media_id();
         let now = now_ts();
-        self.store
+        if limited {
+            self.pending_uploads
+                .add(user, &media_id, now, now + PENDING_UPLOAD_TTL_MS)?;
+        }
+        let reserved = self
+            .store
             .create_media(&MediaInfo {
                 server_name: self.config.server_name.clone(),
                 media_id: media_id.clone(),
@@ -215,7 +228,11 @@ impl Services {
                 uploaded_ts: None,
                 quarantined: false,
             })
-            .await?;
+            .await;
+        if let Err(e) = reserved {
+            self.pending_uploads.done(user, &media_id);
+            return Err(e.into());
+        }
         let uri = OwnedMxcUri::from(format!("mxc://{}/{media_id}", self.config.server_name));
         Ok((uri, now + PENDING_UPLOAD_TTL_MS))
     }
@@ -238,10 +255,36 @@ impl Services {
                 "Media already uploaded.",
             ));
         }
-        if now_ts() - reserved.created_ts > PENDING_UPLOAD_TTL_MS {
+        if has_expired(&reserved) {
             return Err(Error::not_found("Media ID expired."));
         }
         Ok(reserved)
+    }
+
+    /// The record of media. When its file is still to come, as its ID was reserved here, that is
+    /// waited for, for `wait` at most.
+    async fn media_when_uploaded(
+        &self,
+        server_name: &ServerName,
+        media_id: &str,
+        wait: std::time::Duration,
+    ) -> Result<Option<MediaInfo>> {
+        let mut arrivals = self.pending_uploads.arrivals(wait);
+        loop {
+            let found = self.store.get_media(server_name, media_id).await?;
+            let to_come = (found.as_ref())
+                .is_some_and(|info| info.uploaded_ts.is_none() && !has_expired(info));
+            if !to_come {
+                return Ok(found);
+            }
+            let look_again = tokio::select! {
+                again = arrivals.may_have(media_id) => again,
+                () = self.closing.begun() => false,
+            };
+            if !look_again {
+                return Ok(found);
+            }
+        }
     }
 
     fn arriving_dir(&self) -> PathBuf {
@@ -317,6 +360,9 @@ impl Services {
             remove_unrecorded(&self.store, &server, &media_id, &path).await;
             return Err(e.into());
         }
+        if existing.is_some() {
+            self.pending_uploads.done(user, &media_id);
+        }
         Ok(OwnedMxcUri::from(format!("mxc://{server}/{media_id}")))
     }
 
@@ -347,7 +393,9 @@ impl Services {
                     info.sha256 = Some(sha256);
                     match store.create_media(&info).await {
                         // One whose file was gone, or that was fetched twice at once.
-                        Err(asaroton_store::Error::AlreadyExists(_)) => Ok(()),
+                        Err(asaroton_store::Error::AlreadyExists(_)) => {
+                            record_new_file(&store, &info).await
+                        }
                         created => created.map_err(Error::from),
                     }
                 }
@@ -391,15 +439,19 @@ impl Services {
         Ok(OwnedMxcUri::from(format!("mxc://{server}/{media_id}")))
     }
 
-    /// Media bytes. Another server's media that is not here yet is fetched over federation and
-    /// cached.
-    /// Like [`Self::get_media`], to send on: a stored file is opened, not read.
+    /// Media to send on: a stored file is opened, not read. Another server's media that is not here
+    /// yet is fetched over federation and cached. A file that is still to be uploaded here is
+    /// waited for, for `wait` at most.
     pub async fn serve_media(
         &self,
         server_name: &ServerName,
         media_id: &str,
+        wait: std::time::Duration,
     ) -> Result<ServedMedia> {
-        let served = match self.store.get_media(server_name, media_id).await? {
+        let info = self
+            .media_when_uploaded(server_name, media_id, wait)
+            .await?;
+        let served = match info {
             Some(info) => self.open_if_here(info).await?,
             None => None,
         };
@@ -418,9 +470,10 @@ impl Services {
         &self,
         server_name: &ServerName,
         media_id: &str,
+        wait: std::time::Duration,
     ) -> Result<ServedMedia> {
         match self.config.legacy_media {
-            LegacyMedia::Open => self.serve_media(server_name, media_id).await,
+            LegacyMedia::Open => self.serve_media(server_name, media_id, wait).await,
             LegacyMedia::FrozenSince(since) => {
                 let info = self
                     .media_stored_before(server_name, media_id, since)
@@ -453,6 +506,19 @@ impl Services {
         };
         drop(turn);
         fetched
+    }
+
+    /// Forgets the IDs that were reserved and that no file came for in time.
+    async fn forget_unused_ids(&self) {
+        let now = now_ts();
+        self.pending_uploads.sweep(now);
+        // An hour more: an upload may be finishing.
+        let before = now - PENDING_UPLOAD_TTL_MS - 60 * 60 * 1000;
+        match self.store.delete_unused_media_ids(before).await {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!(removed, "forgot media IDs that were never used"),
+            Err(e) => tracing::warn!(error = %e, "removing unused media IDs failed"),
+        }
     }
 
     async fn trim_copies_logged(&self, copies: MediaCopies) {
@@ -638,7 +704,9 @@ impl Services {
                 content_type: String::new(),
                 size: 0,
             };
-            let _ = tokio::fs::remove_file(self.thumbnail_path(server, id, &info)).await;
+            let path = self.thumbnail_path(server, id, &info);
+            let _ = tokio::fs::remove_file(old_thumbnail(&path)).await;
+            let _ = tokio::fs::remove_file(path).await;
         }
     }
 
@@ -661,7 +729,18 @@ impl Services {
         (self.open_if_here(info).await?).ok_or_else(|| Error::not_found("Media not found."))
     }
 
-    /// As [`Self::open_media`]; `None` when there is a record, but no file.
+    /// Whether the file of this media is here, whole.
+    async fn is_here(&self, server_name: &ServerName, media_id: &str) -> bool {
+        let Ok(Some(info)) = self.store.get_media(server_name, media_id).await else {
+            return false;
+        };
+        match tokio::fs::metadata(self.media_path(server_name, media_id)).await {
+            Ok(file) => is_whole(&info, file.len()),
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        }
+    }
+
+    /// As [`Self::open_media`]; `None` when there is a record, but no file, or not all of it.
     async fn open_if_here(&self, info: MediaInfo) -> Result<Option<ServedMedia>> {
         Self::servable(&info)?;
         let path = self.media_path(&info.server_name, &info.media_id);
@@ -675,6 +754,9 @@ impl Services {
             .await
             .map_err(|_| Error::not_found("Media not found."))?
             .len();
+        if !is_whole(&info, len) {
+            return Ok(None);
+        }
         self.store
             .mark_media_accessed(info.server_name.as_str(), &info.media_id, now_ts())
             .await?;
@@ -752,7 +834,8 @@ impl Services {
         .into())
     }
 
-    /// A thumbnail, generated on first request and cached on disk.
+    /// A thumbnail, generated on first request and cached on disk. A picture that is still to be
+    /// uploaded here is waited for, for `wait` at most.
     pub async fn get_thumbnail(
         &self,
         server_name: &ServerName,
@@ -760,7 +843,10 @@ impl Services {
         width: u32,
         height: u32,
         method: &str,
+        wait: std::time::Duration,
     ) -> Result<MediaFile> {
+        self.media_when_uploaded(server_name, media_id, wait)
+            .await?;
         self.thumbnail(server_name, media_id, width, height, method, true)
             .await
     }
@@ -775,10 +861,11 @@ impl Services {
         width: u32,
         height: u32,
         method: &str,
+        wait: std::time::Duration,
     ) -> Result<MediaFile> {
         match self.config.legacy_media {
             LegacyMedia::Open => {
-                self.get_thumbnail(server_name, media_id, width, height, method)
+                self.get_thumbnail(server_name, media_id, width, height, method, wait)
                     .await
             }
             LegacyMedia::FrozenSince(since) => {
@@ -814,13 +901,7 @@ impl Services {
         match self.thumbnail_of_copy(server_name, media_id, size).await {
             // The copy was removed meanwhile, or had lost its file.
             // One that was fetched just now could not be kept, and would be lost again.
-            Err(_)
-                if !fetched
-                    && matches!(
-                        tokio::fs::try_exists(self.media_path(server_name, media_id)).await,
-                        Ok(false)
-                    ) =>
-            {
+            Err(_) if !fetched && !self.is_here(server_name, media_id).await => {
                 self.fetch_remote_media_once(server_name, media_id).await?;
                 self.thumbnail_of_copy(server_name, media_id, size).await
             }
@@ -880,6 +961,9 @@ impl Services {
         else {
             return Ok(None);
         };
+        if i64::try_from(bytes.len()) != Ok(kept.size) {
+            return Ok(None);
+        }
         self.store
             .mark_media_accessed(server_name.as_str(), media_id, now_ts())
             .await?;
@@ -919,6 +1003,10 @@ impl Services {
             let src = tokio::fs::read(original)
                 .await
                 .map_err(|_| Error::not_found("Media not found."))?;
+            let recorded = store.get_media(&server_name, &media_id).await?;
+            if !recorded.is_none_or(|info| is_whole(&info, src.len() as u64)) {
+                return Err(Error::not_found("Media not found."));
+            }
             let bytes = tokio::task::spawn_blocking(move || {
                 generate_thumbnail(&src, width, height, method, local)
             })
@@ -946,6 +1034,7 @@ impl Services {
                 tracing::warn!(%server_name, media_id, error = %e, "could not keep a thumbnail");
                 let _ = tokio::fs::remove_file(&path).await;
             }
+            let _ = tokio::fs::remove_file(old_thumbnail(&path)).await;
             // The picture may have been removed meanwhile, and its thumbnails with it.
             if matches!(store.get_media(&server_name, &media_id).await, Ok(None)) {
                 store.delete_media(&server_name, &media_id).await?;
@@ -959,6 +1048,55 @@ impl Services {
             filename: None,
         })
     }
+}
+
+/// Whether an ID that was reserved can no longer be used.
+fn has_expired(reserved: &MediaInfo) -> bool {
+    now_ts() - reserved.created_ts > PENDING_UPLOAD_TTL_MS
+}
+
+/// Whether a file of `len` bytes is all of the media with this record. After a power failure
+/// a file may be there without what was in it. Of one that is longer the record is wrong, as it
+/// can be when it came from another server's database: nothing is missing from the file.
+fn is_whole(info: &MediaInfo, len: u64) -> bool {
+    let whole = (info.size).is_none_or(|size| u64::try_from(size).is_ok_and(|size| len >= size));
+    if !whole {
+        tracing::warn!(
+            server_name = %info.server_name,
+            media_id = info.media_id,
+            recorded = info.size,
+            found = len,
+            "a media file is shorter than was recorded for it, and is not served"
+        );
+    }
+    whole
+}
+
+/// Records the size and the hash of a file that was fetched again. The rest stays as it was: the
+/// freeze of the unauthenticated endpoints goes by when the first copy was made.
+async fn record_new_file(store: &asaroton_store::DynStore, file: &MediaInfo) -> Result<()> {
+    if let Some(kept) = store.get_media(&file.server_name, &file.media_id).await?
+        && kept.size != file.size
+    {
+        let kept = MediaInfo {
+            size: file.size,
+            sha256: file.sha256.clone(),
+            ..kept
+        };
+        store.complete_media_upload(&kept).await?;
+    }
+    Ok(())
+}
+
+/// Where the thumbnail that is now at `path` was kept until the end of 2026. Those of photos that
+/// were taken with the camera held upright lay on their side, so all are made again when they are
+/// asked for.
+fn old_thumbnail(path: &std::path::Path) -> PathBuf {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let (id, size) = name
+        .rsplit_once(&format!(".{THUMBNAIL}."))
+        .unwrap_or((&name, ""));
+    path.with_file_name(format!("{id}.thumb.{size}"))
 }
 
 /// Whether the frozen unauthenticated endpoints may serve media with this record: it was
@@ -1060,12 +1198,30 @@ fn generate_thumbnail(
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(MAX_DECODE_BYTES);
     reader.limits(limits);
-    let img = reader.decode().map_err(|e| undecodable(&e))?;
-    let thumb = if method == "crop" {
-        img.resize_to_fill(width, height, image::imageops::FilterType::Lanczos3)
+    let mut decoder = reader.into_decoder().map_err(|e| undecodable(&e))?;
+    // A camera that was held upright tells so beside the picture, and a thumbnail does not.
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let img = image::DynamicImage::from_decoder(decoder).map_err(|e| undecodable(&e))?;
+    let (width, height) = match orientation {
+        Orientation::Rotate90
+        | Orientation::Rotate270
+        | Orientation::Rotate90FlipH
+        | Orientation::Rotate270FlipH => (height, width),
+        _ => (width, height),
+    };
+    // "Servers MUST NOT upscale thumbnails under any circumstance."
+    let mut thumb = if method == "crop" {
+        img.resize_to_fill(
+            width.min(w),
+            height.min(h),
+            image::imageops::FilterType::Lanczos3,
+        )
+    } else if w <= width && h <= height {
+        img
     } else {
         img.resize(width, height, image::imageops::FilterType::Lanczos3)
     };
+    thumb.apply_orientation(orientation);
     let mut out = std::io::Cursor::new(Vec::new());
     thumb
         .write_to(&mut out, image::ImageFormat::Png)
@@ -1169,6 +1325,8 @@ impl ArrivingFile {
             out.write_all(piece).await.map_err(writing)?;
         }
         out.flush().await.map_err(writing)?;
+        // A power failure must not leave a record of a file without its bytes.
+        out.get_ref().sync_all().await.map_err(writing)?;
         arriving.sha256 = hex::encode(digest.finalize());
         Ok(arriving)
     }
@@ -1179,13 +1337,14 @@ impl ArrivingFile {
             if let Some(parent) = path.parent() {
                 tokio::fs::create_dir_all(parent).await?;
             }
-            match tokio::fs::rename(&self.path, path).await {
+            let renamed = match tokio::fs::rename(&self.path, path).await {
                 // The directory of another server's media may be a link to another disk.
                 Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
                     let mut beside = path.as_os_str().to_owned();
                     beside.push(".arriving");
                     let stored = async {
                         tokio::fs::copy(&self.path, &beside).await?;
+                        tokio::fs::File::open(&beside).await?.sync_all().await?;
                         tokio::fs::rename(&beside, path).await
                     };
                     let stored = stored.await;
@@ -1195,7 +1354,13 @@ impl ArrivingFile {
                     stored
                 }
                 renamed => renamed,
+            };
+            renamed?;
+            // The new name is to be there after a power failure, too.
+            if let Some(parent) = path.parent() {
+                tokio::fs::File::open(parent).await?.sync_all().await?;
             }
+            Ok::<_, std::io::Error>(())
         };
         store
             .await
@@ -1255,6 +1420,7 @@ pub fn start_worker(services: Arc<Services>) {
                     Ok(removed) => tracing::info!(removed, "removed uploads that never finished"),
                     Err(e) => tracing::warn!(error = %e, "looking for unfinished uploads failed"),
                 }
+                services.forget_unused_ids().await;
             }
             for copies in [MediaCopies::OtherServers, MediaCopies::Previews] {
                 services.trim_copies_logged(copies).await;
@@ -1516,5 +1682,82 @@ mod tests {
                 .and_then(|e| status(&e)),
             Some(http::StatusCode::BAD_REQUEST)
         );
+    }
+
+    #[test]
+    fn a_thumbnail_is_never_larger_than_its_picture() {
+        for (w, h, method, expected) in [
+            (320, 240, "scale", (64, 48)),
+            (32, 32, "scale", (32, 24)),
+            (96, 96, "crop", (64, 48)),
+            (32, 32, "crop", (32, 32)),
+            (50, 96, "crop", (50, 48)),
+        ] {
+            let out = generate_thumbnail(&real_png(64, 48), w, h, method, true).unwrap();
+            assert_eq!(image_dimensions(&out), Some(expected), "{method} {w}x{h}");
+        }
+    }
+
+    /// A photo of 400x200 that is red on its left and blue on its right, with what a camera notes
+    /// about how it was held.
+    fn photo(orientation: u8) -> Vec<u8> {
+        let img = image::RgbImage::from_fn(400, 200, |x, _| {
+            image::Rgb(if x < 200 { [255, 0, 0] } else { [0, 0, 255] })
+        });
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Jpeg).unwrap();
+        let mut jpeg = out.into_inner();
+        let mut exif =
+            b"\xff\xe1\0\x22Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+        exif.extend_from_slice(&[orientation, 0, 0, 0, 0, 0, 0, 0]);
+        jpeg.splice(2..2, exif);
+        jpeg
+    }
+
+    #[test]
+    fn a_thumbnail_stands_as_its_photo_is_shown() {
+        // Per orientation: whether red is at the top left, and at the bottom right.
+        for (orientation, upright, red) in [
+            (1, false, (true, false)),
+            (3, false, (false, true)),
+            (6, true, (true, false)),
+            (8, true, (false, true)),
+        ] {
+            for (w, h, method) in [(320, 240, "scale"), (96, 96, "crop"), (640, 480, "scale")] {
+                let out = generate_thumbnail(&photo(orientation), w, h, method, true).unwrap();
+                let out = image::load_from_memory(&out).unwrap().to_rgb8();
+                let expected = match (w, upright) {
+                    (320, false) => (320, 160),
+                    (320, true) => (120, 240),
+                    (640, false) => (400, 200),
+                    (640, true) => (200, 400),
+                    _ => (96, 96),
+                };
+                let what = format!("orientation {orientation}, {method} {w}x{h}");
+                assert_eq!(out.dimensions(), expected, "{what}");
+                let is_red = |x, y| out.get_pixel(x, y).0[0] > 128;
+                let corners = (is_red(2, 2), is_red(expected.0 - 3, expected.1 - 3));
+                assert_eq!(corners, red, "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_old_name_of_a_thumbnail_is_known() {
+        let path = std::path::Path::new("/media/example.org/a.thumbnail.b.thumbnail.96x96.crop");
+        let old = "/media/example.org/a.thumbnail.b.thumb.96x96.crop";
+        assert_eq!(old_thumbnail(path), std::path::Path::new(old));
+    }
+
+    #[test]
+    fn a_file_is_whole_when_it_is_not_shorter_than_recorded() {
+        let file = MediaInfo {
+            size: Some(5),
+            ..media(Some(1), false)
+        };
+        assert!(!is_whole(&file, 0) && !is_whole(&file, 4));
+        assert!(is_whole(&file, 5) && is_whole(&file, 6));
+        // Not every record from another server's database has a size.
+        assert!(is_whole(&MediaInfo { size: None, ..file }, 7));
     }
 }

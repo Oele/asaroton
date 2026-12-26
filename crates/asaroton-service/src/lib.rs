@@ -32,6 +32,7 @@ pub mod notifications;
 mod notified;
 pub mod notifier;
 pub mod openid;
+mod pending_uploads;
 pub mod places;
 pub mod presence;
 pub mod profile;
@@ -139,6 +140,8 @@ pub struct Services {
     /// How many fetches of other servers' media may run at once (each up to the upload limit
     /// in memory).
     pub remote_media_permits: tokio::sync::Semaphore,
+    /// The media IDs that wait for their file.
+    pub(crate) pending_uploads: pending_uploads::PendingUploads,
     /// What the copies of media may take on disk.
     copies_limits: Arc<media::CopiesLimits>,
     /// Rooms whose older history is being stored.
@@ -248,6 +251,7 @@ impl Services {
             password_sweep: asaroton_auth::Sweep::default(),
             report_alerts: report_alerts::AlertLimiter::default(),
             remote_media_permits: tokio::sync::Semaphore::new(media::REMOTE_FETCHES_AT_ONCE),
+            pending_uploads: pending_uploads::PendingUploads::default(),
             copies_limits: Arc::new(media::CopiesLimits::new(&config)),
             arriving_history: rooms::arriving_history::ArrivingHistory::default(),
             searches: places::Places::new(
