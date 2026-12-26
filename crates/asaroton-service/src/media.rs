@@ -296,7 +296,7 @@ impl Services {
             content_type: Some(
                 content_type.map_or_else(|| "application/octet-stream".to_owned(), kept_type),
             ),
-            size: Some(i64::try_from(size).unwrap_or(i64::MAX)),
+            size: Some(size),
             upload_name: filename.map(kept_name),
             sha256: Some(sha256),
             created_ts: existing.as_ref().map_or(now, |e| e.created_ts),
@@ -333,14 +333,12 @@ impl Services {
         let stored = tokio::spawn(async move {
             let _writing = writing;
             let written = async {
-                let whole = [Ok::<_, std::convert::Infallible>(bytes.as_slice())];
-                let arrived =
-                    ArrivingFile::receive(&arriving, futures::stream::iter(whole)).await?;
+                let arrived = ArrivingFile::whole(&arriving, &bytes).await?;
                 arrived.store_as(&path).await
             };
             let stored = match written.await {
                 Ok((size, sha256)) => {
-                    info.size = Some(i64::try_from(size).unwrap_or(i64::MAX));
+                    info.size = Some(size);
                     info.sha256 = Some(sha256);
                     store.create_media(&info).await.map_err(Error::from)
                 }
@@ -679,7 +677,7 @@ impl Services {
         height: u32,
         method: &str,
     ) -> Result<MediaFile> {
-        self.thumbnail(server_name, media_id, width, height, method, None)
+        self.thumbnail(server_name, media_id, width, height, method, true)
             .await
     }
 
@@ -700,18 +698,17 @@ impl Services {
                     .await
             }
             LegacyMedia::FrozenSince(since) => {
-                let info = self
-                    .media_stored_before(server_name, media_id, since)
+                self.media_stored_before(server_name, media_id, since)
                     .await?;
-                self.thumbnail(server_name, media_id, width, height, method, Some(info))
+                self.thumbnail(server_name, media_id, width, height, method, false)
                     .await
             }
             LegacyMedia::Off => Err(legacy_media_off()),
         }
     }
 
-    /// A thumbnail, generated on first request and cached on disk. With `original`, the record
-    /// of the original the caller looked up, the original is read from here and never fetched.
+    /// A thumbnail, made on first request and kept on disk. With `fetch`, a picture of another
+    /// server that is not here is fetched for it.
     async fn thumbnail(
         &self,
         server_name: &ServerName,
@@ -719,78 +716,136 @@ impl Services {
         width: u32,
         height: u32,
         method: &str,
-        original: Option<MediaInfo>,
+        fetch: bool,
     ) -> Result<MediaFile> {
         // Snap to the spec's suggested sizes so the cache stays small.
-        let (width, height, method) = snap_thumbnail_size(width, height, method);
+        let size = snap_thumbnail_size(width, height, method);
+        if fetch
+            && server_name != self.config.server_name
+            && (self.store.get_media(server_name, media_id).await?).is_none()
+        {
+            self.fetch_remote_media_once(server_name, media_id).await?;
+        }
+        if let Some(kept) = self.kept_thumbnail(server_name, media_id, size).await? {
+            return Ok(kept);
+        }
+        let slot = THUMBNAIL_SLOTS
+            .acquire()
+            .await
+            .map_err(|e| Error::internal(e.to_string()))?;
+        // Another request may have made it while this one waited.
+        if let Some(kept) = self.kept_thumbnail(server_name, media_id, size).await? {
+            return Ok(kept);
+        }
+        self.make_thumbnail(slot, server_name, media_id, size).await
+    }
+
+    /// The thumbnail of this size if it was made before. Refuses when the picture may not be
+    /// seen, or cannot have thumbnails.
+    async fn kept_thumbnail(
+        &self,
+        server_name: &ServerName,
+        media_id: &str,
+        (width, height, method): (u32, u32, &str),
+    ) -> Result<Option<MediaFile>> {
+        let Some(original) = self.store.get_media(server_name, media_id).await? else {
+            return Err(Error::not_found("Media not found."));
+        };
         // A quarantined original has no thumbnails either, cached or not (tracker #123): a
         // thumbnail made before the quarantine must not keep showing it.
-        let quarantined = match &original {
-            Some(info) => info.quarantined,
-            None => self
-                .store
-                .get_media(server_name, media_id)
-                .await?
-                .is_some_and(|info| info.quarantined),
-        };
-        if quarantined {
-            return Err(Error::not_found("Media not found."));
-        }
-        let existing = self.store.thumbnails(server_name, media_id).await?;
-        if let Some(t) = existing
-            .iter()
-            .find(|t| t.width == width && t.height == height && t.method == method)
-            && let Ok(bytes) = tokio::fs::read(self.thumbnail_path(server_name, media_id, t)).await
-        {
-            self.store
-                .mark_media_accessed(server_name.as_str(), media_id, now_ts())
-                .await?;
-            return Ok(MediaFile {
-                bytes,
-                content_type: t.content_type.clone(),
-                filename: None,
-            });
-        }
-        let original = match original {
-            Some(info) => self.read_media(info).await?,
-            None => self.get_media(server_name, media_id).await?,
-        };
-        if !original.content_type.starts_with("image/") {
+        Self::servable(&original)?;
+        if !(original.content_type).is_some_and(|t| t.starts_with("image/")) {
             return Err(Error::matrix(
                 ruma::api::error::ErrorKind::Unknown,
                 http::StatusCode::BAD_REQUEST,
                 "Cannot thumbnail non-image media.",
             ));
         }
-        let src = original.bytes;
-        let method_owned = method.to_owned();
-        let local = *server_name == self.config.server_name;
-        let slot = THUMBNAIL_SLOTS
-            .acquire()
-            .await
-            .map_err(|e| Error::internal(e.to_string()))?;
-        let generated = tokio::task::spawn_blocking(move || {
-            generate_thumbnail(&src, width, height, &method_owned, local)
-        })
-        .await
-        .map_err(|e| Error::internal(e.to_string()))?;
-        drop(slot);
-        let generated = generated?;
-        let info = ThumbnailInfo {
+        let made = self.store.thumbnails(server_name, media_id).await?;
+        let Some(kept) = (made.iter())
+            .find(|t| (t.width, t.height, t.method.as_str()) == (width, height, method))
+        else {
+            return Ok(None);
+        };
+        let Ok(bytes) = tokio::fs::read(self.thumbnail_path(server_name, media_id, kept)).await
+        else {
+            return Ok(None);
+        };
+        self.store
+            .mark_media_accessed(server_name.as_str(), media_id, now_ts())
+            .await?;
+        Ok(Some(MediaFile {
+            bytes,
+            content_type: kept.content_type.clone(),
+            filename: None,
+        }))
+    }
+
+    /// Makes a thumbnail and keeps it. This has a task of its own, which holds the `slot`: the
+    /// work goes on when the client hangs up, and must count for as long as it does.
+    async fn make_thumbnail(
+        &self,
+        slot: tokio::sync::SemaphorePermit<'static>,
+        server_name: &ServerName,
+        media_id: &str,
+        (width, height, method): (u32, u32, &'static str),
+    ) -> Result<MediaFile> {
+        let mut info = ThumbnailInfo {
             width,
             height,
             method: method.to_owned(),
             content_type: "image/png".to_owned(),
-            size: i64::try_from(generated.len()).unwrap_or(i64::MAX),
+            size: 0,
         };
+        let original = self.media_path(server_name, media_id);
         let path = self.thumbnail_path(server_name, media_id, &info);
-        if let Some(parent) = path.parent() {
-            let _ = tokio::fs::create_dir_all(parent).await;
-        }
-        let _ = tokio::fs::write(&path, &generated).await;
-        let _ = self.store.add_thumbnail(server_name, media_id, &info).await;
+        let (server_name, media_id) = (server_name.to_owned(), media_id.to_owned());
+        let local = server_name == self.config.server_name;
+        let arriving = self.arriving_dir();
+        let store = Arc::clone(&self.store);
+        let limits = Arc::clone(&self.copies_limits);
+        let writing = self.closing.write();
+        let made = tokio::spawn(async move {
+            let _held = (slot, writing);
+            let src = tokio::fs::read(original)
+                .await
+                .map_err(|_| Error::not_found("Media not found."))?;
+            let bytes = tokio::task::spawn_blocking(move || {
+                generate_thumbnail(&src, width, height, method, local)
+            })
+            .await
+            .map_err(|e| Error::internal(e.to_string()))??;
+            store
+                .mark_media_accessed(server_name.as_str(), &media_id, now_ts())
+                .await?;
+            // One that cannot be kept is made again the next time.
+            let kept = async {
+                let arrived = ArrivingFile::whole(&arriving, &bytes).await?;
+                (info.size, _) = arrived.store_as(&path).await?;
+                store.add_thumbnail(&server_name, &media_id, &info).await?;
+                limits.added(
+                    if local {
+                        MediaCopies::Previews
+                    } else {
+                        MediaCopies::OtherServers
+                    },
+                    info.size,
+                );
+                Ok::<_, Error>(())
+            };
+            if let Err(e) = kept.await {
+                tracing::warn!(%server_name, media_id, error = %e, "could not keep a thumbnail");
+                let _ = tokio::fs::remove_file(&path).await;
+            }
+            // The picture may have been removed meanwhile, and its thumbnails with it.
+            if matches!(store.get_media(&server_name, &media_id).await, Ok(None)) {
+                store.delete_media(&server_name, &media_id).await?;
+                let _ = tokio::fs::remove_file(&path).await;
+            }
+            Ok::<_, Error>(bytes)
+        });
         Ok(MediaFile {
-            bytes: generated,
+            bytes: (made.await).map_err(|e| Error::internal(e.to_string()))??,
             content_type: "image/png".to_owned(),
             filename: None,
         })
@@ -963,6 +1018,12 @@ impl Drop for ArrivingFile {
 }
 
 impl ArrivingFile {
+    /// A file that is here already.
+    async fn whole(dir: &std::path::Path, bytes: &[u8]) -> Result<Self> {
+        let whole = [Ok::<_, std::convert::Infallible>(bytes)];
+        Self::receive(dir, futures::stream::iter(whole)).await
+    }
+
     async fn receive<B: AsRef<[u8]>, E: std::fmt::Display>(
         dir: &std::path::Path,
         file: impl futures::Stream<Item = std::result::Result<B, E>>,
@@ -1004,7 +1065,7 @@ impl ArrivingFile {
     }
 
     /// Gives the file its place in the store; its size and its hash.
-    async fn store_as(mut self, path: &std::path::Path) -> Result<(u64, String)> {
+    async fn store_as(mut self, path: &std::path::Path) -> Result<(i64, String)> {
         let store = async {
             if let Some(parent) = path.parent() {
                 tokio::fs::create_dir_all(parent).await?;
@@ -1012,7 +1073,10 @@ impl ArrivingFile {
             match tokio::fs::rename(&self.path, path).await {
                 // The directory of another server's media may be a link to another disk.
                 Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
-                    tokio::fs::copy(&self.path, path).await.map(|_| ())
+                    let mut beside = path.as_os_str().to_owned();
+                    beside.push(".arriving");
+                    tokio::fs::copy(&self.path, &beside).await?;
+                    tokio::fs::rename(&beside, path).await
                 }
                 renamed => renamed,
             }
@@ -1020,7 +1084,8 @@ impl ArrivingFile {
         store
             .await
             .map_err(|e| Error::internal(format!("storing media: {e}")))?;
-        Ok((self.size, std::mem::take(&mut self.sha256)))
+        let size = i64::try_from(self.size).unwrap_or(i64::MAX);
+        Ok((size, std::mem::take(&mut self.sha256)))
     }
 
     /// Removes what a stop of the server left half-way.

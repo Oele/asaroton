@@ -507,6 +507,9 @@ impl FederationHooks for Hooks {
             }
         };
         match resp.content {
+            FileOrLocation::File(c) if c.file.len() > max => {
+                Err(crate::Error::TooLarge(server_name.to_owned(), max).into())
+            }
             FileOrLocation::File(c) => {
                 let filename = c
                     .content_disposition
