@@ -76,13 +76,6 @@ pub struct MediaFile {
     pub filename: Option<String>,
 }
 
-/// A file of another server. Once it is kept here its record is enough: many may have waited for
-/// it, and each would hold all of it in memory.
-enum Fetched {
-    Kept(MediaInfo),
-    NotKept(MediaFile),
-}
-
 fn random_media_id() -> String {
     use rand::{Rng, distr::Alphanumeric};
     rand::rng()
@@ -350,7 +343,11 @@ impl Services {
                 Ok((size, sha256)) => {
                     info.size = Some(size);
                     info.sha256 = Some(sha256);
-                    store.create_media(&info).await.map_err(Error::from)
+                    match store.create_media(&info).await {
+                        // One whose file was gone, or that was fetched twice at once.
+                        Err(asaroton_store::Error::AlreadyExists(_)) => Ok(()),
+                        created => created.map_err(Error::from),
+                    }
                 }
                 Err(e) => Err(e),
             };
@@ -400,13 +397,14 @@ impl Services {
         server_name: &ServerName,
         media_id: &str,
     ) -> Result<ServedMedia> {
-        match self.store.get_media(server_name, media_id).await? {
-            Some(info) => self.open_media(info).await,
+        let served = match self.store.get_media(server_name, media_id).await? {
+            Some(info) => self.open_if_here(info).await?,
+            None => None,
+        };
+        match served {
+            Some(served) => Ok(served),
             None if server_name != self.config.server_name => {
-                match self.fetch_remote_media_once(server_name, media_id).await? {
-                    Fetched::Kept(info) => self.open_media(info).await,
-                    Fetched::NotKept(file) => Ok(file.into()),
-                }
+                self.fetch_remote_media_once(server_name, media_id).await
             }
             None => Err(Error::not_found("Media not found.")),
         }
@@ -438,11 +436,14 @@ impl Services {
         &self,
         server_name: &ServerName,
         media_id: &str,
-    ) -> Result<Fetched> {
-        // Held until this one is done, or its client is gone.
+    ) -> Result<ServedMedia> {
+        // Held until this one is done, or its client is gone. Nobody removes the copy before it
+        // is open here.
         let turn = self.remote_media_turn(server_name, media_id).await;
-        if let Some(info) = self.store.get_media(server_name, media_id).await? {
-            return Ok(Fetched::Kept(info));
+        if let Some(info) = self.store.get_media(server_name, media_id).await?
+            && let Some(served) = self.open_if_here(info).await?
+        {
+            return Ok(served);
         }
         let fetched = match self.remote_media_permits.acquire().await {
             Ok(_permit) => self.fetch_remote_media(server_name, media_id).await,
@@ -481,6 +482,10 @@ impl Services {
                 if total <= target {
                     break;
                 }
+                // A fetch of the same file would lose it again, and keep its record.
+                let _turn = self
+                    .remote_media_turn(&info.server_name, &info.media_id)
+                    .await;
                 // The record and the file go together, also when the server is told to stop.
                 let Some(_removing) = self.closing.own_write() else {
                     return Ok(());
@@ -569,6 +574,7 @@ impl Services {
     /// Remove an original and its recorded thumbnails. A retry tolerates already removed
     /// files while retaining the database record until file cleanup has succeeded.
     pub async fn delete_managed_media(&self, server: &ServerName, id: &str) -> Result<bool> {
+        let _turn = self.remote_media_turn(server, id).await;
         if self.store.get_media(server, id).await?.is_none() {
             return Ok(false);
         }
@@ -621,10 +627,18 @@ impl Services {
 
     /// Media that has a record here, opened to be streamed.
     async fn open_media(&self, info: MediaInfo) -> Result<ServedMedia> {
+        (self.open_if_here(info).await?).ok_or_else(|| Error::not_found("Media not found."))
+    }
+
+    /// As [`Self::open_media`]; `None` when there is a record, but no file.
+    async fn open_if_here(&self, info: MediaInfo) -> Result<Option<ServedMedia>> {
         Self::servable(&info)?;
-        let file = tokio::fs::File::open(self.media_path(&info.server_name, &info.media_id))
-            .await
-            .map_err(|_| Error::not_found("Media not found."))?;
+        let path = self.media_path(&info.server_name, &info.media_id);
+        let file = match tokio::fs::File::open(path).await {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(Error::not_found("Media not found.")),
+        };
         let len = file
             .metadata()
             .await
@@ -633,13 +647,13 @@ impl Services {
         self.store
             .mark_media_accessed(info.server_name.as_str(), &info.media_id, now_ts())
             .await?;
-        Ok(ServedMedia {
+        Ok(Some(ServedMedia {
             body: MediaBody::File { file, len },
             content_type: info
                 .content_type
                 .unwrap_or_else(|| "application/octet-stream".into()),
             filename: info.upload_name,
-        })
+        }))
     }
 
     /// Whether media with this record may be served: uploaded, and not quarantined.
@@ -657,11 +671,13 @@ impl Services {
         Ok(())
     }
 
+    /// Fetches the file and keeps it. From then on it is read from its copy: many may have waited
+    /// for it, and each would hold all of it in memory.
     async fn fetch_remote_media(
         &self,
         server_name: &ServerName,
         media_id: &str,
-    ) -> Result<Fetched> {
+    ) -> Result<ServedMedia> {
         let (bytes, content_type, filename) = self
             .federation()
             .remote_media(server_name, media_id)
@@ -685,23 +701,24 @@ impl Services {
         let (bytes, stored) = self
             .store_copy(MediaCopies::OtherServers, info, bytes)
             .await?;
-        let kept = match stored {
-            Ok(()) => self.store.get_media(server_name, media_id).await?,
+        match stored {
+            Ok(()) => {
+                if let Some(info) = self.store.get_media(server_name, media_id).await?
+                    && let Some(served) = self.open_if_here(info).await?
+                {
+                    return Ok(served);
+                }
+            }
             Err(e) => {
                 tracing::warn!(%server_name, media_id, error = %e, "could not cache remote media");
-                None
             }
-        };
-        Ok(kept.map_or_else(
-            || {
-                Fetched::NotKept(MediaFile {
-                    bytes,
-                    content_type,
-                    filename,
-                })
-            },
-            Fetched::Kept,
-        ))
+        }
+        Ok(MediaFile {
+            bytes,
+            content_type,
+            filename,
+        }
+        .into())
     }
 
     /// A thumbnail, generated on first request and cached on disk.
@@ -756,12 +773,34 @@ impl Services {
     ) -> Result<MediaFile> {
         // Snap to the spec's suggested sizes so the cache stays small.
         let size = snap_thumbnail_size(width, height, method);
-        if fetch
-            && server_name != self.config.server_name
-            && (self.store.get_media(server_name, media_id).await?).is_none()
-        {
+        if !fetch || server_name == self.config.server_name {
+            return self.thumbnail_of_copy(server_name, media_id, size).await;
+        }
+        if (self.store.get_media(server_name, media_id).await?).is_none() {
             self.fetch_remote_media_once(server_name, media_id).await?;
         }
+        match self.thumbnail_of_copy(server_name, media_id, size).await {
+            // The copy was removed meanwhile, or had lost its file.
+            Err(_)
+                if matches!(
+                    tokio::fs::try_exists(self.media_path(server_name, media_id)).await,
+                    Ok(false)
+                ) =>
+            {
+                self.fetch_remote_media_once(server_name, media_id).await?;
+                self.thumbnail_of_copy(server_name, media_id, size).await
+            }
+            made => made,
+        }
+    }
+
+    /// A thumbnail of a picture that is here.
+    async fn thumbnail_of_copy(
+        &self,
+        server_name: &ServerName,
+        media_id: &str,
+        size: (u32, u32, &'static str),
+    ) -> Result<MediaFile> {
         if let Some(kept) = self.kept_thumbnail(server_name, media_id, size).await? {
             return Ok(kept);
         }

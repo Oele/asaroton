@@ -15,17 +15,26 @@ of 1 MiB, and a mock server with eight files of 300 KiB:
   * every answer holds the file's own bytes;
   * fifteen users' worth of requests for one file of 60 MiB, whose clients do not read on, do not
     hold it in memory each;
-  * a file whose server gives it a type of 300 kB is served, and kept, without that type.
+  * a file whose server gives it a type of 300 kB is served, and kept, without that type;
+  * a copy that has a record but no file any more is fetched again, for a thumbnail as well.
 
 Needs what scripts/fedlab.py needs. Takes a few seconds.
 
 Usage: scripts/mediacachetest.py [--keep]     (--keep leaves the work directory and database)
 """
-import os, socket, threading, time, urllib.error, urllib.request
+import os, pathlib, socket, struct, threading, time, urllib.error, urllib.request, zlib
 
 from fedlab import check, run_lab
 
 KIB = 1024
+
+
+def png():
+    """A picture of 64 by 64."""
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    rows = b"".join(b"\0" + bytes([n, 0, 0]) * 64 for n in range(64))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 64, 64, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
 
 
 def main():
@@ -94,6 +103,18 @@ def run(hs, peers):
               f"a file with a type of 300 kB loses it, {kept} ({st}, {body}, {str(ctype)[:60]})")
     check(st7 == 200 and body7 == files["f7"][1] and asked("f7") == before[1],
           f"the last is served from its copy ({st7}, asked {asked('f7')} times)")
+
+    files["lost"] = ("image/png", png())
+    for path in ("download", "thumbnail"):
+        url = f"/_matrix/client/v1/media/{path}/{mock.name}/lost" + ("?width=32&height=32" if path == "thumbnail" else "")
+        kept, _ = download("lost")
+        copies = [p for p in pathlib.Path(hs.work).rglob("*lost*") if p.is_file()]
+        for copy in copies:
+            copy.unlink()
+        before = asked("lost")
+        again = [fetch(hs, a, url)[0] for _ in range(2)]
+        check(kept == 200 and copies and again == [200, 200] and asked("lost") == before + 1,
+              f"a copy without its file is fetched again for a {path}, once ({again}, asked {asked('lost') - before} times)")
 
     files["film"] = ("video/mp4", os.urandom(KIB * KIB) * 60)
     before, most, waiting = resident(hs), 0, []
