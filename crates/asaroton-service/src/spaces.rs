@@ -2,9 +2,13 @@
 
 use std::collections::{BTreeSet, VecDeque};
 
-use ruma::{OwnedRoomId, OwnedServerName, RoomId, ServerName, UserId, events::StateEventType};
+use ruma::{
+    OwnedRoomId, OwnedServerName, RoomId, RoomVersionId, ServerName, UserId,
+    events::StateEventType,
+    room::{JoinRuleSummary, RoomSummary},
+};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 
 use crate::{Error, Result, Services, rooms::pipeline::RoomContext};
 
@@ -27,6 +31,104 @@ struct Cursor {
     seen: Vec<OwnedRoomId>,
     suggested_only: bool,
     max_depth: Option<usize>,
+}
+
+/// What another server says of a room and the rooms in it.
+#[derive(Debug)]
+pub struct RemoteHierarchy {
+    /// The summary of the room, in the form that clients get.
+    pub room: Value,
+    /// Its `m.space.child` events.
+    pub children_state: Vec<Value>,
+    /// The summaries of those of its children that the server knows, by their IDs.
+    pub children: Vec<(OwnedRoomId, Value)>,
+}
+
+impl RemoteHierarchy {
+    /// Reads the answer to a question for `room_id`. A child whose summary is not a valid one is
+    /// left out, and does not take the others with it.
+    pub fn read(answer: &[u8], room_id: &RoomId) -> serde_json::Result<Self> {
+        #[derive(Deserialize)]
+        struct Answer<'a> {
+            #[serde(borrow)]
+            room: &'a RawValue,
+            #[serde(borrow, default)]
+            children: Vec<&'a RawValue>,
+        }
+        #[derive(Deserialize)]
+        struct Children {
+            #[serde(default)]
+            children_state: Vec<Value>,
+        }
+        let answer: Answer<'_> = serde_json::from_slice(answer)?;
+        let room: RoomSummary = serde_json::from_str(answer.room.get())?;
+        if room.room_id != room_id {
+            return Err(serde::de::Error::custom("the answer is for another room"));
+        }
+        let Children { children_state } = serde_json::from_str(answer.room.get())?;
+        let children = (answer.children.into_iter())
+            .filter_map(|child| serde_json::from_str::<RoomSummary>(child.get()).ok())
+            .map(|child| (child.room_id.clone(), summary_json(&child)))
+            .collect();
+        Ok(Self {
+            room: summary_json(&room),
+            children_state,
+            children,
+        })
+    }
+}
+
+/// A summary from another server as clients get it. Not what serde makes of it: that leaves out
+/// a join rule that is the default (`public`), and has no form for one that is not in the
+/// specification.
+fn summary_json(room: &RoomSummary) -> Value {
+    let mut v = json!({
+        "room_id": room.room_id,
+        "num_joined_members": room.num_joined_members,
+        "join_rule": room.join_rule.as_str(),
+        "world_readable": room.world_readable,
+        "guest_can_join": room.guest_can_join,
+    });
+    let opt = [
+        ("name", room.name.as_deref()),
+        ("topic", room.topic.as_deref()),
+        (
+            "canonical_alias",
+            room.canonical_alias
+                .as_deref()
+                .map(ruma::RoomAliasId::as_str),
+        ),
+        (
+            "avatar_url",
+            room.avatar_url.as_deref().map(ruma::MxcUri::as_str),
+        ),
+        (
+            "room_type",
+            room.room_type.as_ref().map(ruma::room::RoomType::as_str),
+        ),
+        (
+            "encryption",
+            room.encryption
+                .as_ref()
+                .map(ruma::EventEncryptionAlgorithm::as_str),
+        ),
+        (
+            "room_version",
+            room.room_version.as_ref().map(RoomVersionId::as_str),
+        ),
+    ];
+    for (key, value) in opt {
+        if let Some(value) = value {
+            v[key] = json!(value);
+        }
+    }
+    if let JoinRuleSummary::Restricted(rule) | JoinRuleSummary::KnockRestricted(rule) =
+        &room.join_rule
+        && !rule.allowed_room_ids.is_empty()
+    {
+        v["allowed_room_ids"] = json!(rule.allowed_room_ids);
+    }
+    v
 }
 
 fn state_str(ctx: &RoomContext, ty: StateEventType, field: &str) -> Option<String> {
@@ -172,8 +274,6 @@ impl Services {
         Ok(false)
     }
 
-    /// Whether a remote server may see a room: public, knockable, world readable, or a member
-    /// of that server is in it.
     /// Whether `user` may see a room we only know from another server's hierarchy summary.
     async fn summary_accessible_to_user(&self, summary: &Value, user: &UserId) -> Result<bool> {
         if summary.get("world_readable").and_then(Value::as_bool) == Some(true) {
@@ -213,6 +313,8 @@ impl Services {
         Ok(false)
     }
 
+    /// Whether a remote server may see a room: public, knockable, world readable, or a member
+    /// of that server is in it.
     pub async fn room_accessible_to_server(
         &self,
         room_id: &RoomId,
@@ -357,33 +459,8 @@ impl Services {
                     else {
                         continue;
                     };
-                    let Some(room) = resp.get("room").cloned() else {
-                        continue;
-                    };
-                    for child in resp
-                        .get("children")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                    {
-                        if let Some(id) = child
-                            .get("room_id")
-                            .and_then(Value::as_str)
-                            .and_then(|r| OwnedRoomId::try_from(r).ok())
-                        {
-                            remote_cache.insert(id, child.clone());
-                        }
-                    }
-                    let children = room
-                        .get("children_state")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    let mut summary = room;
-                    if let Some(o) = summary.as_object_mut() {
-                        o.remove("children_state");
-                    }
-                    (summary, children)
+                    remote_cache.extend(resp.children);
+                    (resp.room, resp.children_state)
                 }
             };
             if !is_local && !self.summary_accessible_to_user(&summary, user).await? {
@@ -720,5 +797,80 @@ mod acl_tests {
             &strict,
             <&ServerName>::try_from("other.example").unwrap()
         ));
+    }
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use ruma::{RoomId, owned_room_id, room_id};
+    use serde_json::{Value, json};
+
+    use super::RemoteHierarchy;
+
+    fn space() -> &'static RoomId {
+        room_id!("!space:far.example")
+    }
+
+    fn summary(room: &RoomId, extra: Value) -> Value {
+        let mut summary = json!({
+            "room_id": room,
+            "num_joined_members": 3,
+            "world_readable": false,
+            "guest_can_join": false,
+        });
+        if let (Some(summary), Value::Object(extra)) = (summary.as_object_mut(), extra) {
+            summary.extend(extra);
+        }
+        summary
+    }
+
+    fn read(answer: &Value) -> serde_json::Result<RemoteHierarchy> {
+        RemoteHierarchy::read(answer.to_string().as_bytes(), space())
+    }
+
+    #[test]
+    fn a_summary_says_the_join_rule_whatever_it_is() {
+        let of = |extra| summary(room_id!("!child:far.example"), extra);
+        let answer = read(&json!({
+            "room": summary(space(), json!({ "children_state": [{ "state_key": "!child:far.example" }] })),
+            "children": [
+                of(json!({})),
+                of(json!({ "join_rule": "knock" })),
+                of(json!({ "join_rule": "org.example.x", "name": "Odd" })),
+                of(json!({ "join_rule": "restricted", "allowed_room_ids": [space()] })),
+            ],
+        }))
+        .unwrap();
+        let rule = |v: &Value| v["join_rule"].as_str().map(str::to_owned);
+        assert_eq!(rule(&answer.room).as_deref(), Some("public"));
+        assert_eq!(answer.children_state.len(), 1);
+        assert!(answer.room.get("children_state").is_none());
+        let rules: Vec<_> = answer.children.iter().filter_map(|c| rule(&c.1)).collect();
+        assert_eq!(rules, ["public", "knock", "org.example.x", "restricted"]);
+        assert_eq!(answer.children[2].1["name"], "Odd");
+        assert_eq!(answer.children[3].1["allowed_room_ids"], json!([space()]));
+    }
+
+    #[test]
+    fn a_child_that_makes_no_sense_is_left_out() {
+        let good = owned_room_id!("!good:far.example");
+        let answer = read(&json!({
+            "room": summary(space(), json!({})),
+            "children": [
+                { "room_id": "no room" },
+                summary(&good, json!({ "avatar_url": 7 })),
+                summary(&good, json!({ "join_rule": ["public"] })),
+                summary(&good, json!({})),
+            ],
+        }))
+        .unwrap();
+        let ids: Vec<_> = answer.children.iter().map(|c| &c.0).collect();
+        assert_eq!(ids, [&good]);
+    }
+
+    #[test]
+    fn an_answer_for_another_room_is_none() {
+        let other = summary(room_id!("!other:far.example"), json!({}));
+        assert!(read(&json!({ "room": other, "children": [] })).is_err());
     }
 }

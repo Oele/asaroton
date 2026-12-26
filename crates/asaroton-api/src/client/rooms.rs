@@ -2158,19 +2158,12 @@ pub async fn room_summary(
         {
             via.push(server.to_owned());
         }
-        let resp = services
+        services
             .federation()
             .remote_hierarchy(&via, &room_id, false)
             .await
-            .map_err(|_| Error::not_found("Room is not accessible."))?;
-        let mut room = resp
-            .get("room")
-            .cloned()
-            .ok_or_else(|| Error::not_found("Room is not accessible."))?;
-        if let Some(o) = room.as_object_mut() {
-            o.remove("children_state");
-        }
-        room
+            .map_err(|_| Error::not_found("Room is not accessible."))?
+            .room
     };
     let mut body = summary_json;
     if let Some(u) = &user

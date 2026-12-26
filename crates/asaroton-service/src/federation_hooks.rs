@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use ruma::{OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId, ServerName, UserId};
 use serde_json::Value;
 
-use crate::{Error, Result, Services, rooms::policy::PolicyRefusal};
+use crate::{Error, Result, Services, rooms::policy::PolicyRefusal, spaces::RemoteHierarchy};
 
 /// One page of another server's public room directory (federation `/publicRooms`).
 #[derive(Debug, Default)]
@@ -103,14 +103,13 @@ pub trait FederationHooks: Send + Sync {
         server: &ServerName,
         access_token: &str,
     ) -> Result<OpenIdOwner>;
-    /// A room's hierarchy summary from one of `servers` (federation `/hierarchy`), as the
-    /// raw response object.
+    /// What one of `servers` says of a room and the rooms in it (federation `/hierarchy`).
     async fn remote_hierarchy(
         &self,
         servers: &[OwnedServerName],
         room_id: &RoomId,
         suggested_only: bool,
-    ) -> Result<Value>;
+    ) -> Result<RemoteHierarchy>;
     /// Another server's public room directory (federation `/publicRooms`): a GET, or a POST
     /// when `filter` is not empty.
     async fn remote_public_rooms(
@@ -250,7 +249,12 @@ impl FederationHooks for NoFederation {
     async fn remote_openid_userinfo(&self, _: &ServerName, _: &str) -> Result<OpenIdOwner> {
         Err(disabled())
     }
-    async fn remote_hierarchy(&self, _: &[OwnedServerName], _: &RoomId, _: bool) -> Result<Value> {
+    async fn remote_hierarchy(
+        &self,
+        _: &[OwnedServerName],
+        _: &RoomId,
+        _: bool,
+    ) -> Result<RemoteHierarchy> {
         Err(disabled())
     }
     async fn remote_public_rooms(

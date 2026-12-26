@@ -3,7 +3,10 @@
 use std::{sync::Arc, time::Duration};
 
 use asaroton_core::Pdu;
-use asaroton_service::federation_hooks::{FederationHooks, RemoteJoin, RemotePublicRooms};
+use asaroton_service::{
+    federation_hooks::{FederationHooks, RemoteJoin, RemotePublicRooms},
+    spaces::RemoteHierarchy,
+};
 use asaroton_store::OpenIdOwner;
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -157,24 +160,20 @@ impl FederationHooks for Hooks {
         servers: &[OwnedServerName],
         room_id: &ruma::RoomId,
         suggested_only: bool,
-    ) -> asaroton_service::Result<Value> {
+    ) -> asaroton_service::Result<RemoteHierarchy> {
         use ruma::api::federation::space::get_hierarchy;
         let mut servers: Vec<_> = servers.iter().map(AsRef::as_ref).collect();
-        let answer = first_answer(&mut servers, NEXT_SERVER_AFTER, |server| {
+        let ask = async |server| {
             let mut req = get_hierarchy::v1::Request::new(room_id.to_owned());
             req.suggested_only = suggested_only;
-            self.0
-                .client
-                .send_with_timeout(server, req, REQUEST_TIMEOUT, Some(MAX_LISTING_BYTES))
-        })
-        .await;
-        match answer {
-            Ok((_, resp)) => serde_json::to_value(serde_json::json!({
-                "room": resp.room,
-                "children": resp.children,
-                "inaccessible_children": resp.inaccessible_children,
-            }))
-            .map_err(Into::into),
+            let answer = (self.0.client)
+                .send_for_body(server, req, REQUEST_TIMEOUT, MAX_LISTING_BYTES)
+                .await?;
+            RemoteHierarchy::read(&answer, room_id)
+                .map_err(|e| Error::Protocol(format!("{server}: bad response: {e}")))
+        };
+        match first_answer(&mut servers, NEXT_SERVER_AFTER, ask).await {
+            Ok((_, answer)) => Ok(answer),
             Err(Some(e)) => Err(e.into()),
             Err(None) => Err(asaroton_service::Error::not_found(
                 "No server could provide the room.",
