@@ -385,6 +385,16 @@ impl RoomStore for PostgresStore {
     async fn purge_room(&self, room_id: &RoomId) -> Result<()> {
         let mut tx = self.begin().await?;
         let r = room_id.as_str();
+        sqlx::query(
+            "UPDATE federation_outbox o
+                SET kind = 'edu', event_id = NULL, edu_json = jsonb_build_object(
+                    'edu_type', $2::text, 'content', jsonb_build_object('pdu', e.json))
+               FROM events e WHERE e.event_id = o.event_id AND e.room_id = $1",
+        )
+        .bind(r)
+        .bind(crate::KEPT_PDU)
+        .execute(&mut *tx)
+        .await?;
         // Tables keyed by event: find the room's event IDs first.
         for sql in [
             "DELETE FROM event_edges WHERE event_id IN (SELECT event_id FROM events WHERE room_id = $1)",
@@ -392,7 +402,6 @@ impl RoomStore for PostgresStore {
             "DELETE FROM event_txn_ids WHERE event_id IN (SELECT event_id FROM events WHERE room_id = $1)",
             "DELETE FROM waiting_redactions WHERE event_id IN (SELECT event_id FROM events WHERE room_id = $1)",
             "DELETE FROM event_media WHERE event_id IN (SELECT event_id FROM events WHERE room_id = $1)",
-            "DELETE FROM federation_outbox WHERE event_id IN (SELECT event_id FROM events WHERE room_id = $1)",
             "DELETE FROM event_relations WHERE room_id = $1",
             "DELETE FROM event_search WHERE room_id = $1",
             "DELETE FROM receipts WHERE room_id = $1",

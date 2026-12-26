@@ -5910,6 +5910,14 @@ async fn who_is_put_out_of_a_room_has_left_it(pool: PgPool) {
     departures::check(&PostgresStore::from_pool(pool)).await;
 }
 
+#[path = "fixtures/own_events.rs"]
+mod own_events;
+
+#[sqlx::test(migrations = "./migrations")]
+async fn what_this_server_owes_the_others(pool: PgPool) {
+    own_events::check(&PostgresStore::from_pool(pool)).await;
+}
+
 #[path = "fixtures/guest_upgrade.rs"]
 mod guest_upgrade;
 

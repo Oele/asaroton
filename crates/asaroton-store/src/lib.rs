@@ -417,6 +417,8 @@ pub trait RoomStore: Send + Sync {
     /// Rooms whose current state has an event of this type.
     async fn rooms_with_state_type(&self, event_type: &str) -> Result<Vec<OwnedRoomId>>;
     /// Remove every trace of a room: events, state, memberships, aliases, receipts...
+    /// The room's events that are still queued for other servers are kept there
+    /// ([`KEPT_PDU`]): its last ones say that our users left.
     async fn purge_room(&self, room_id: &RoomId) -> Result<()>;
     /// Delete non-state events of a room with a stream position below `before` (keeping
     /// forward extremities); returns how many were deleted. Redactions of them that stay are

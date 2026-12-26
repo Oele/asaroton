@@ -49,6 +49,17 @@ impl SqliteStore {
                 redacted.extend(redacted_by(&json).map(|redaction| (redaction, event)));
             }
         }
+        if before.is_none() {
+            sqlx::query(
+                "UPDATE federation_outbox SET kind = 'edu', event_id = NULL, edu_json = json_object(
+                    'edu_type', ?, 'content', json_object('pdu', e.json))
+                 FROM events e WHERE e.event_id = federation_outbox.event_id
+                  AND e.event_id IN purge_event_ids",
+            )
+            .bind(crate::KEPT_PDU)
+            .execute(&mut *tx)
+            .await?;
+        }
         for stmt in [
             "DELETE FROM event_auth WHERE event_id IN purge_event_ids",
             "DELETE FROM event_edges WHERE event_id IN purge_event_ids",

@@ -621,3 +621,13 @@ async fn federation_history_is_breadth_first_and_stops_at_known_history() {
         Vec::<i64>::new()
     );
 }
+
+#[path = "fixtures/own_events.rs"]
+mod own_events;
+
+#[tokio::test]
+async fn what_this_server_owes_the_others() {
+    let dir = tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("own.db").display());
+    own_events::check(&SqliteStore::connect(&url).await.unwrap()).await;
+}

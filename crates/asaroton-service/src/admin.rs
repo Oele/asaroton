@@ -304,6 +304,10 @@ impl Services {
                 }
             }
         }
+        if request.purge {
+            // The other servers are only told of those leaves by what is in the queues.
+            self.fan_outs.room_done(room_id).await?;
+        }
         let _guard = self.lock_room(room_id).await;
         for alias in self.store.aliases_for_room(room_id).await? {
             out.local_aliases.push(alias.alias.to_string());
