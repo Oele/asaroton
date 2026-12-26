@@ -18,7 +18,7 @@ musivum = { git = "https://github.com/Oele/musivum", rev = "6e03737e8facd79f910b
 musivum-server = { git = "https://github.com/Oele/musivum", rev = "6e03737e8facd79f910bb4d15653c4dfbc87f5f3" }
 # The OAuth 2.0 authorization server that runs in Asaroton's process (`[oauth]`): Lithostroton,
 # Apache-2.0, written from the Matrix spec and the RFCs. Pinned to a commit.
-lithostroton = { git = "https://github.com/Oele/lithostroton", rev = "bc046d2d27dfb6f6fd08e47d1922c1deca197614" }
+lithostroton = { git = "https://github.com/Oele/lithostroton", rev = "2b77df9c5153d6937f0b62a2ff7eb6806b623e4b" }
 html-escape = "0.3.0"
 # Mail for email addresses on accounts (`[email]`): SMTP, with rustls for STARTTLS/TLS.
 lettre = { version = "=0.11.26", default-features = false, features = ["builder", "smtp-transport", "hostname", "tokio1", "tokio1-rustls-tls", "webpki-roots"] }
