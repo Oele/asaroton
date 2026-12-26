@@ -578,6 +578,10 @@ filter = "info,asaroton=debug,ruma_state_res=warn"
             self.proc = None
 
     def log_lines(self, needle):
+        """The lines of the server's log that have `needle`. A thread of its own writes the log:
+        what belongs to the last answer can come a moment after it."""
+        if self.proc:
+            time.sleep(0.05)
         ansi = re.compile(r"\x1b\[[0-9;]*m")
         with open(self.log, errors="replace") as f:
             return [line for line in (ansi.sub("", l) for l in f) if needle in line]
