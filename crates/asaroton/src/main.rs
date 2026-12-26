@@ -8,6 +8,7 @@ mod config;
 mod convert_database;
 mod import_synapse;
 mod livekit_config;
+mod log_queue;
 mod oauth;
 mod server;
 mod sfu;
@@ -109,6 +110,9 @@ fn main() -> std::process::ExitCode {
     } else {
         Vec::new()
     };
+    if let Err(e) = log_queue::LOG.start(std::io::stdout()) {
+        tracing::warn!(error = %e, "the log has no thread of its own: whoever logs waits for it");
+    }
     let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -138,7 +142,7 @@ fn main() -> std::process::ExitCode {
             runtime.shutdown_background();
             result
         });
-    match result {
+    let code = match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             // Through the logger, with every cause: a server that cannot start (database
@@ -147,7 +151,9 @@ fn main() -> std::process::ExitCode {
             tracing::error!(error = %format!("{e:#}"), "asaroton stopped with an error");
             std::process::ExitCode::FAILURE
         }
-    }
+    };
+    log_queue::LOG.finish();
+    code
 }
 
 /// Reports an error from before the logger exists (it is set up from the configuration).

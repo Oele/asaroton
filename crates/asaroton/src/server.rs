@@ -9,7 +9,7 @@ use asaroton_service::{Services, config::LegacyMedia};
 use asaroton_store::{DynStore, EventStore, MediaStore, PostgresStore, Store, UserStore};
 use tracing_subscriber::{EnvFilter, Layer as _, layer::SubscriberExt, util::SubscriberInitExt};
 
-use crate::config::Config;
+use crate::{config::Config, log_queue::LOG};
 
 /// Initialise `tracing`. `RUST_LOG` overrides the configured filter.
 /// The WebRTC library under the SFU in the process (webrtc-rs) logs what goes wrong on single
@@ -50,12 +50,17 @@ pub fn init_tracing(config: &Config) {
             .with(
                 tracing_subscriber::fmt::layer()
                     .json()
+                    .with_writer(|| &LOG)
                     .with_filter(components),
             )
             .init();
     } else {
         registry
-            .with(tracing_subscriber::fmt::layer().with_filter(components))
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(|| &LOG)
+                    .with_filter(components),
+            )
             .init();
     }
 }
