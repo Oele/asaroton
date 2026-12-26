@@ -11,7 +11,10 @@ more every six seconds; a right one clears the count. On a throwaway server:
   * the eleventh try, even with the right password, is refused as too many (M_LIMIT_EXCEEDED);
   * so is /login for alice (429), while bob logs in;
   * after the wait, the right password passes, and clears the count: a wrong one after it is
-    refused as wrong again.
+    refused as wrong again;
+  * forty wrong passwords for carol that come together are not all tried: ten are, the rest is too
+    many;
+  * eight sign-ins of dave at the same time with the right password all pass.
 
 Needs what scripts/fedlab.py needs. Takes about fifteen seconds.
 
@@ -19,6 +22,7 @@ Usage: scripts/passwordlimittest.py [--keep]     (--keep leaves the work directo
 """
 import time
 
+from concurrent.futures import ThreadPoolExecutor
 from fedlab import SQL_TRUE, base, check, query, run_lab
 
 
@@ -64,6 +68,31 @@ def run(hs, peers):
     check(st == 200, f"after the wait the right password passes ({st} {r.get('errcode')})")
     st, r = delete_devices("one more guess")
     check(st == 401 and r.get("errcode") == "M_FORBIDDEN", f"and cleared the count: a wrong one is wrong again ({st} {r.get('errcode')})")
+
+    # Over the interactive auth, since /login has a limit per address as well.
+    carol, c = hs.register("carol")
+    dave, d = hs.register("dave")
+
+    def together(user, token, passwords):
+        def session(_):
+            return hs.req("POST", "/_matrix/client/v3/delete_devices", {"devices": ["NOSUCHDEVICE"]}, token)[1]["session"]
+
+        def attempt(tried):
+            auth = {"type": "m.login.password", "session": tried[0], "password": tried[1],
+                    "identifier": {"type": "m.id.user", "user": user}}
+            st, r = hs.req("POST", "/_matrix/client/v3/delete_devices", {"devices": ["NOSUCHDEVICE"], "auth": auth}, token)
+            return r.get("errcode") or st
+
+        sessions = [session(p) for p in passwords]
+        with ThreadPoolExecutor(len(passwords)) as pool:
+            return list(pool.map(attempt, zip(sessions, passwords)))
+
+    answers = together(carol, c, [f"guess{n}" for n in range(40)])
+    tried = answers.count("M_FORBIDDEN")
+    # One more may be tried for every six seconds that they take.
+    check(10 <= tried <= 11 and tried + answers.count("M_LIMIT_EXCEEDED") == 40, f"of forty wrong ones at once ten are tried ({tried})")
+    answers = together(dave, d, ["pwpwpwpw"] * 8)
+    check(answers == [200] * 8, f"eight right ones at once all pass ({answers})")
 
 
 if __name__ == "__main__":

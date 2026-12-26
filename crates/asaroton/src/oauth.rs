@@ -154,7 +154,11 @@ static DUMMY_HASH: OnceLock<String> = OnceLock::new();
 
 async fn verify_against_dummy(password: &str) {
     let password = password.to_owned();
+    let Ok(place) = asaroton_service::account::password_place().await else {
+        return;
+    };
     let _ = tokio::task::spawn_blocking(move || {
+        let _place = place;
         let hash = DUMMY_HASH.get_or_init(|| {
             asaroton_auth::hash_password("lithostroton: no such user").unwrap_or_default()
         });

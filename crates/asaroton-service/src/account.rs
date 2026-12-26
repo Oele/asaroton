@@ -16,6 +16,10 @@ use crate::{Error, Result, Services};
 /// verification, and nothing else stopped guessing, nor the work it costs (tracker #153).
 pub const PASSWORD_FAILURES_ALLOWED: f64 = 10.0;
 pub const PASSWORD_FAILURE_EVERY: std::time::Duration = std::time::Duration::from_secs(6);
+/// Passwords hashed or checked at the same time: each keeps a processor core busy and takes
+/// 19 MiB. Fewer than [`PASSWORD_FAILURES_ALLOWED`], so that an account that signs in many times
+/// at once with the right password is not refused.
+const PASSWORDS_AT_ONCE: usize = 8;
 
 /// Maximum size of a password submitted through interactive signup.
 pub const MAX_REGISTRATION_PASSWORD_BYTES: usize = 512;
@@ -391,7 +395,10 @@ impl Services {
         hash: String,
         version: i64,
     ) -> Result<bool> {
-        if let Some(wait) = self.password_failure_wait(user_id) {
+        // Tried only once there is a place: of the requests that wait together, those that may
+        // no longer try are told so then.
+        let place = password_place().await?;
+        if let Err(wait) = self.take_password_try(user_id) {
             let mut limit = ruma::api::error::LimitExceededErrorData::new();
             limit.retry_after = Some(ruma::api::error::RetryAfter::Delay(wait));
             return Err(Error::matrix(
@@ -403,6 +410,7 @@ impl Services {
         let password = password.to_owned();
         let legacy = asaroton_auth::is_bcrypt(&hash);
         let (ok, rehashed) = tokio::task::spawn_blocking(move || {
+            let _place = place;
             let ok = verify_password(&hash, &password);
             // A bcrypt hash from an imported Synapse account becomes argon2 once it is known
             // to match.
@@ -414,7 +422,6 @@ impl Services {
         .await
         .map_err(|e| Error::internal(e.to_string()))?;
         if !ok {
-            self.count_password_failure(user_id);
             return Ok(false);
         }
         self.password_failures.remove(user_id);
@@ -426,33 +433,28 @@ impl Services {
         Ok(true)
     }
 
-    /// What is left of an account's allowance of wrong passwords, refilled for the time since.
-    fn password_allowance(&self, user_id: &UserId, now: std::time::Instant) -> f64 {
-        self.password_failures
-            .get(user_id)
-            .map_or(PASSWORD_FAILURES_ALLOWED, |e| {
-                let (left, at) = *e;
-                (left + now.duration_since(at).as_secs_f64() / PASSWORD_FAILURE_EVERY.as_secs_f64())
-                    .min(PASSWORD_FAILURES_ALLOWED)
-            })
-    }
-
-    /// How long until the account's password may be checked again, if it may not be now.
-    fn password_failure_wait(&self, user_id: &UserId) -> Option<std::time::Duration> {
-        let left = self.password_allowance(user_id, std::time::Instant::now());
-        (left < 1.0).then(|| PASSWORD_FAILURE_EVERY.mul_f64(1.0 - left))
-    }
-
-    fn count_password_failure(&self, user_id: &UserId) {
+    /// Counts a check of the account's password as a wrong one, until it turns out right. If it
+    /// may not be checked now: how long until it may.
+    ///
+    /// Counted beforehand, since requests that come together would otherwise all be let through
+    /// before the first of them is found wrong.
+    fn take_password_try(&self, user_id: &UserId) -> std::result::Result<(), std::time::Duration> {
         let now = std::time::Instant::now();
         if self.password_failures.len() > 100_000 {
             self.password_failures.retain(|_, (_, at)| {
                 now.duration_since(*at) < PASSWORD_FAILURE_EVERY.mul_f64(PASSWORD_FAILURES_ALLOWED)
             });
         }
-        let left = self.password_allowance(user_id, now) - 1.0;
-        self.password_failures
-            .insert(user_id.to_owned(), (left.max(0.0), now));
+        let mut tries = self
+            .password_failures
+            .entry(user_id.to_owned())
+            .or_insert((PASSWORD_FAILURES_ALLOWED, now));
+        let left = password_tries_left(*tries, now);
+        if left < 1.0 {
+            return Err(PASSWORD_FAILURE_EVERY.mul_f64(1.0 - left));
+        }
+        *tries = (left - 1.0, now);
+        Ok(())
     }
 
     /// Resolve a login identifier (`@user:server` or bare localpart) to a local user ID.
@@ -886,12 +888,30 @@ fn session_write_error(error: asaroton_store::Error) -> Error {
     }
 }
 
+/// What is left at `now` of the wrong passwords that an account may take, given what was left at
+/// an earlier moment.
+fn password_tries_left((left, at): (f64, std::time::Instant), now: std::time::Instant) -> f64 {
+    (left + now.duration_since(at).as_secs_f64() / PASSWORD_FAILURE_EVERY.as_secs_f64())
+        .min(PASSWORD_FAILURES_ALLOWED)
+}
+
+/// A place to hash or check a password. The work keeps it until it is done, also when nobody
+/// waits for the outcome any more.
+pub async fn password_place() -> Result<tokio::sync::SemaphorePermit<'static>> {
+    static PLACES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(PASSWORDS_AT_ONCE);
+    (PLACES.acquire().await).map_err(|e| Error::internal(e.to_string()))
+}
+
 async fn hash_password_async(password: &str) -> Result<String> {
     let password = password.to_owned();
-    tokio::task::spawn_blocking(move || hash_password(&password))
-        .await
-        .map_err(|e| Error::internal(e.to_string()))?
-        .map_err(|e| Error::internal(e.to_string()))
+    let place = password_place().await?;
+    tokio::task::spawn_blocking(move || {
+        let _place = place;
+        hash_password(&password)
+    })
+    .await
+    .map_err(|e| Error::internal(e.to_string()))?
+    .map_err(|e| Error::internal(e.to_string()))
 }
 
 fn unknown_token_data(soft_logout: bool) -> ruma::api::error::UnknownTokenErrorData {
