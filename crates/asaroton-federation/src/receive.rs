@@ -108,6 +108,14 @@ pub(crate) enum Arrival<'a> {
     Alone { until: std::time::Instant },
 }
 
+/// What a server gives comes too late for an event that is history ([`Arrival::Alone`]). The event
+/// is left as it was.
+fn out_of_time(origin: &ServerName) -> Error {
+    Error::Protocol(format!(
+        "{origin} takes too long to give what the event builds on"
+    ))
+}
+
 /// The events an event has to be checked against: the auth events it names, and in room
 /// versions that leave the create event out of those, the create event.
 pub(crate) fn auth_event_ids(
@@ -959,6 +967,9 @@ impl Federation {
                         }
                     }
                 }
+                if std::time::Instant::now() >= until {
+                    return Err(out_of_time(origin));
+                }
             }
         }
 
@@ -971,7 +982,8 @@ impl Federation {
                     self.ensure_auth_events(origin, &room_id, &pdu, rules, 0, AUTH_MISS_TTL);
                 match tokio::time::timeout_at(until.into(), ensured).await {
                     Ok(ensured) => ensured.err().map(|e| e.to_string()),
-                    Err(_) => Some(format!("{origin} takes too long to give its auth events")),
+                    // That says nothing about the event, which may be here as an accepted one.
+                    Err(_) => return Err(out_of_time(origin)),
                 }
             }
             Arrival::Pushed(_) | Arrival::Fetched { .. } => self
@@ -1454,6 +1466,11 @@ impl Federation {
     ) -> Result<Outcome> {
         let services = &self.services;
         let reason = format!("{AUTH_UNAVAILABLE}: {why}");
+        // One that was accepted before stays that: others were accepted because of it.
+        let known = services.store.get_event(pdu.event_id()).await?;
+        if known.is_some_and(|e| !e.pdu.rejected()) {
+            return Ok(Outcome::Rejected(reason));
+        }
         let stored = pdu.with_rejected(true);
         services
             .store

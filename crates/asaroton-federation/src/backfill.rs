@@ -13,6 +13,7 @@ use ruma::{
     OwnedEventId, OwnedRoomId, OwnedServerName, RoomId, UInt, UserId,
     api::federation::backfill::get_backfill,
 };
+use tokio::sync::OwnedSemaphorePermit;
 
 use crate::{Federation, Result, receive::Arrival, sender::servers_except_self};
 
@@ -49,8 +50,9 @@ impl Federation {
     /// as backfilled history, and return how many new events were stored. The `user` who asks
     /// has seen all that is here from before the position `below`: nothing.
     ///
-    /// One at a time in a room: whoever waited for another has their answer. Who waits holds up
-    /// nobody, and lets go of everything when they stop waiting.
+    /// One at a time in a room: whoever waited for another has their answer. Who stops waiting
+    /// lets go of everything. The user's own place comes before the turn of the room, so that who
+    /// waits behind their own slow rooms holds up nobody in this one.
     pub async fn backfill_room(
         self: &Arc<Self>,
         user: &UserId,
@@ -59,6 +61,7 @@ impl Federation {
         below: i64,
     ) -> Result<usize> {
         let asked = Instant::now();
+        let of_user = self.history.places.of_user(user).await?;
         let turn = self.services.backfill_turn(room_id).await;
         let store = &self.services.store;
         let fetched = store
@@ -72,7 +75,7 @@ impl Federation {
             return Ok(0);
         }
         let room = room_id.to_owned();
-        self.see_through(user, async move |federation| {
+        self.see_through(of_user, async move |federation| {
             let _turn = turn;
             let stored = federation.ask_for_history(&room, limit).await;
             let nothing_found = &federation.history.nothing_found;
@@ -89,7 +92,8 @@ impl Federation {
         .await
     }
 
-    /// Asks other servers for history on behalf of a user, once there is a place for it.
+    /// Asks other servers for history on behalf of a user who has a place for it, once there is
+    /// one of the common places.
     ///
     /// What they send is stored, event after event, each with the steps that follow it. The
     /// request that wants it only reads and ends when its client hangs up, so this gets a task
@@ -97,14 +101,13 @@ impl Federation {
     /// server that stops waits for it.
     async fn see_through<T, F>(
         self: &Arc<Self>,
-        user: &UserId,
+        of_user: OwnedSemaphorePermit,
         work: impl FnOnce(Arc<Self>) -> F,
     ) -> Result<T>
     where
         T: Send + 'static,
         F: Future<Output = Result<T>> + Send + 'static,
     {
-        let of_user = self.history.places.of_user(user).await?;
         let common = self.history.places.common().await?;
         let write = self.services.closing.write();
         let work = work(Arc::clone(self));
@@ -185,17 +188,20 @@ impl Federation {
             let mut pdus: Vec<Pdu> = Vec::new();
             let mut left_out = crate::receive::LeftOut::default();
             for raw in resp.pdus.into_iter().take(limit) {
-                match self
-                    .verified_event_of_room(
-                        &server,
-                        raw.get(),
-                        room_id,
-                        &rules,
-                        "backfill",
-                        Some(&room.room_version),
-                    )
-                    .await
-                {
+                // Each may be signed with a key that has to be asked for.
+                let verified = self.verified_event_of_room(
+                    &server,
+                    raw.get(),
+                    room_id,
+                    &rules,
+                    "backfill",
+                    Some(&room.room_version),
+                );
+                let Ok(verified) = tokio::time::timeout_at(until.into(), verified).await else {
+                    tracing::debug!(%server, %room_id, "checking the history takes too long: the rest is left");
+                    break;
+                };
+                match verified {
                     Ok(p) => pdus.push(p),
                     Err(e) => left_out.note(&e),
                 }
@@ -273,7 +279,8 @@ impl Federation {
         dir: Direction,
     ) -> Result<Option<(OwnedEventId, u64)>> {
         let room = room_id.to_owned();
-        self.see_through(user, async move |federation| {
+        let of_user = self.history.places.of_user(user).await?;
+        self.see_through(of_user, async move |federation| {
             federation.ask_for_event_near(&room, ts, dir).await
         })
         .await
@@ -358,3 +365,6 @@ impl Federation {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

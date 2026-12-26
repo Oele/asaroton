@@ -1088,12 +1088,15 @@ impl Services {
             // event that arrived late (on a fork) is reported in `state` rather than
             // displacing the recent timeline.
             let want = (limit * 3).clamp(50, 1000);
-            let candidates = self
+            // Without history that is being stored: see `newest_events`.
+            let arriving = self.arriving_history.until(room_id);
+            let mut candidates = self
                 .store
                 .room_events_topological(room_id, upper, want)
                 .await?;
             // The topological window may have ended before the room's history did.
-            let more_beyond = candidates.len() >= want;
+            let more_beyond = candidates.len() >= want || arriving.is_some();
+            candidates.retain(|e| arriving.is_none_or(|a| e.stream_ordering > a));
             let mut events: Vec<StoredEvent> = candidates.into_iter().filter(keep).collect();
             let more = events.len() > limit || more_beyond;
             events.truncate(limit);

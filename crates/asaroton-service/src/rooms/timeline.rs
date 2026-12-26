@@ -557,19 +557,12 @@ impl Services {
             .filter(|e| e.pdu.room_id() == room_id && !e.outlier && !e.soft_failed)
             .ok_or_else(|| Error::not_found("This event is unavailable."))?;
         let half = limit.clamp(1, 1000).div_ceil(2);
+        let at = ev.stream_ordering;
         let before = self
-            .store
-            .room_events_in_range(
-                room_id,
-                ev.stream_ordering,
-                None,
-                Direction::Backwards,
-                half,
-            )
+            .page_without_holes(room_id, at, None, Direction::Backwards, half)
             .await?;
         let after = self
-            .store
-            .room_events_in_range(room_id, ev.stream_ordering, None, Direction::Forwards, half)
+            .page_without_holes(room_id, at, None, Direction::Forwards, half)
             .await?;
         let start = StreamToken(
             before

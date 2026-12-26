@@ -76,13 +76,13 @@ pub(crate) fn config() -> asaroton_service::Config {
 }
 
 /// Another server, whose signing key we hold already (no key is fetched over the network).
-struct Remote {
-    name: OwnedServerName,
-    key: SigningKey,
+pub(crate) struct Remote {
+    pub(crate) name: OwnedServerName,
+    pub(crate) key: SigningKey,
 }
 
 impl Remote {
-    async fn new(services: &Services, name: &str) -> Self {
+    pub(crate) async fn new(services: &Services, name: &str) -> Self {
         let name = OwnedServerName::try_from(name).unwrap();
         let key = SigningKey::generate("t").unwrap();
         services
@@ -121,7 +121,7 @@ impl Remote {
     }
 }
 
-async fn register(services: &Services, localpart: &str) -> OwnedUserId {
+pub(crate) async fn register(services: &Services, localpart: &str) -> OwnedUserId {
     services
         .register(Registration {
             localpart: Some(localpart.into()),
@@ -132,7 +132,7 @@ async fn register(services: &Services, localpart: &str) -> OwnedUserId {
         .user_id
 }
 
-async fn create_room(
+pub(crate) async fn create_room(
     services: &Services,
     creator: &UserId,
     version: RoomVersionId,
@@ -176,7 +176,7 @@ async fn invite(services: &Services, room_id: &RoomId, inviter: &UserId, invitee
         .unwrap();
 }
 
-async fn join_template(fed: &Federation, room_id: &RoomId, user: &UserId) -> Value {
+pub(crate) async fn join_template(fed: &Federation, room_id: &RoomId, user: &UserId) -> Value {
     fed.make_join(user.server_name(), room_id, user, &[VERSION])
         .await
         .unwrap()

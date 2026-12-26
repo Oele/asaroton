@@ -140,17 +140,36 @@ def run(hs1, hs2):
     first.start()
     check(state_asked.wait(20), "half-way the history the state is asked for")
     time.sleep(1)
-    seen, token = [], None
-    for _ in range(8):
-        st, r = hs1.req("GET", messages + (f"&from={q(token)}" if token else ""), None, b)
-        assert st == 200, r
-        seen += [e["event_id"] for e in r["chunk"]]
-        token = r.get("end")
-        if not token:
-            break
+
+    def lost(seen, token):
+        """The numbers of the messages that `seen` and the pages from `token` on do not have."""
+        for _ in range(8):
+            st, r = hs1.req("GET", messages + (f"&from={q(token)}" if token else ""), None, b)
+            assert st == 200, r
+            seen += [e["event_id"] for e in r["chunk"]]
+            token = r.get("end")
+            if not token:
+                break
+        return [n for n, e in enumerate(sent, 1) if e not in seen and n != 15]
+
+    st, r = hs1.req("GET", f"/_matrix/client/v3/rooms/{q(room)}/event/{q(sent[13])}", None, b)
+    check(st == 200, f"the one before the gap is here already ({st})")
+    st, r = hs1.req("GET", "/_matrix/client/v3/sync?timeout=0", None, b)
+    assert st == 200, r
+    view = r["rooms"]["join"][room]["timeline"]
+    around = []
+    context = f"/_matrix/client/v3/rooms/{q(room)}/context/{q(sent[13])}?limit=4"
+    second = threading.Thread(target=lambda: around.append(hs1.req("GET", context, None, b)))
+    second.start()
+    missed = lost([], None)
+    check(not missed, f"who pages back meanwhile misses none of the others ({missed})")
     first.join()
-    lost = [n for n, e in enumerate(sent, 1) if e not in seen and n != 15]
-    check(not lost, f"who pages back meanwhile misses none of the others ({lost})")
+    second.join()
+    st, r = around[0]
+    after = [sent.index(e["event_id"]) + 1 for e in r.get("events_after", []) if e["event_id"] in sent]
+    check(st == 200 and after == [16, 17], f"what follows an event half-way is what comes next ({st}, {after})")
+    missed = lost([e["event_id"] for e in view["events"]], view.get("prev_batch"))
+    check(not missed, f"nor does who had a first sync then and pages back from it ({missed})")
 
 
 if __name__ == "__main__":

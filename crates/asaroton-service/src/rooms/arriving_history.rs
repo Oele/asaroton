@@ -5,20 +5,41 @@
 //! from the newest events would go from those that were there to the few that are stored already,
 //! and a client that goes on from its end would never see what was still to come in between.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    hash::{BuildHasher as _, RandomState},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use asaroton_store::{Direction, StoredEvent};
 use ruma::{OwnedRoomId, RoomId};
 
-use crate::{Error, Result, Services};
+use crate::{Result, Services};
+
+/// Counters of what began and ended, each for the rooms that fall to it.
+const COUNTERS: usize = 256;
+/// How often a page is read again because history began or ended to be stored meanwhile, before
+/// its reader takes the room's turn.
+const READ_AGAIN: usize = 3;
 
 /// The rooms whose history is being stored now.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ArrivingHistory {
     /// By room the newest position that is still to be filled, or was just now.
     newest: dashmap::DashMap<OwnedRoomId, i64>,
-    /// Goes up whenever one is added or removed.
-    changes: AtomicU64,
+    /// Go up whenever one is added or removed.
+    changes: [AtomicU64; COUNTERS],
+    /// Tells which of them is a room's.
+    counter: RandomState,
+}
+
+impl Default for ArrivingHistory {
+    fn default() -> Self {
+        Self {
+            newest: dashmap::DashMap::new(),
+            changes: std::array::from_fn(|_| AtomicU64::new(0)),
+            counter: RandomState::new(),
+        }
+    }
 }
 
 /// A room's history is being stored for as long as this lives.
@@ -33,11 +54,16 @@ impl ArrivingHistory {
     /// ([`Services::backfill_turn`]); `newest` is the highest of the positions.
     pub fn begin(&self, room_id: &RoomId, newest: i64) -> Arriving<'_> {
         self.newest.insert(room_id.to_owned(), newest);
-        self.changes.fetch_add(1, Ordering::SeqCst);
+        self.changes(room_id).fetch_add(1, Ordering::SeqCst);
         Arriving {
             all: self,
             room_id: room_id.to_owned(),
         }
+    }
+
+    fn changes(&self, room_id: &RoomId) -> &AtomicU64 {
+        let hash = usize::try_from(self.counter.hash_one(room_id) % COUNTERS as u64);
+        &self.changes[hash.unwrap_or(0)]
     }
 
     /// The position up to which the room's events are not all there yet.
@@ -49,7 +75,9 @@ impl ArrivingHistory {
 impl Drop for Arriving<'_> {
     fn drop(&mut self) {
         self.all.newest.remove(&self.room_id);
-        self.all.changes.fetch_add(1, Ordering::SeqCst);
+        self.all
+            .changes(&self.room_id)
+            .fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -84,22 +112,24 @@ impl Services {
         direction: Direction,
         limit: usize,
     ) -> Result<Vec<StoredEvent>> {
-        loop {
-            let changes = self.arriving_history.changes.load(Ordering::SeqCst);
-            let arriving = self.arriving_history.until(room_id);
-            let page = self
-                .store
+        let read = || {
+            self.store
                 .room_events_in_range(room_id, from, to, direction, limit)
-                .await?;
+        };
+        let changes = self.arriving_history.changes(room_id);
+        for _ in 0..READ_AGAIN {
+            let before = changes.load(Ordering::SeqCst);
+            let arriving = self.arriving_history.until(room_id);
+            let page = read().await?;
             if arriving.is_some_and(|a| may_have_a_hole(&page, a, from, to, direction, limit)) {
-                drop(self.backfill_turn(room_id).await);
-            } else if self.arriving_history.changes.load(Ordering::SeqCst) == changes {
+                break;
+            }
+            if changes.load(Ordering::SeqCst) == before {
                 return Ok(page);
             }
-            // Read again: it is there now, or some was stored while this was read.
-            if self.closing.has_begun() {
-                return Err(Error::internal("this server is stopping"));
-            }
         }
+        // Nothing is stored while this has the turn.
+        let _turn = self.backfill_turn(room_id).await;
+        Ok(read().await?)
     }
 }
