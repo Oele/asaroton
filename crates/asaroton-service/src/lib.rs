@@ -120,7 +120,8 @@ pub struct Services {
     pub(crate) cross_signing_reset_allowed: cross_signing_reset::ResetApprovals,
     /// Failed password checks per account: what is left of the allowance, and when it was last
     /// counted (`account::check_password`).
-    pub password_failures: dashmap::DashMap<ruma::OwnedUserId, (f64, std::time::Instant)>,
+    pub password_failures:
+        dashmap::DashMap<(ruma::OwnedUserId, account::Asked), (f64, std::time::Instant)>,
     /// How many report alerts each reporter has had this hour ([`report_alerts`]).
     pub report_alerts: report_alerts::AlertLimiter,
     /// How many fetches of other servers' media may run at once (each up to the upload limit

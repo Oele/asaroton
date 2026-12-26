@@ -139,15 +139,19 @@ impl AccountEmail for AsarotonHost {
             .as_ref()
             .ok_or(HostError::Unsupported)?
             .reserve()?;
-        if self
-            .services
-            .store
-            .put_email_reset(address, &code.digest(), millis(code.expires_at))
-            .await
-            .map_err(failed)?
-        {
-            permit.send(address, mail::Purpose::Recovery, code);
-        }
+        // Not waited for: how long this takes would tell whether the address is on an account.
+        let (services, address, code) = (self.services.clone(), address.to_owned(), code.clone());
+        tokio::spawn(async move {
+            let until = millis(code.expires_at);
+            match (services.store)
+                .put_email_reset(&address, &code.digest(), until)
+                .await
+            {
+                Ok(true) => permit.send(&address, mail::Purpose::Recovery, &code),
+                Ok(false) => {}
+                Err(e) => tracing::warn!(error = %e, "could not store a code for account recovery"),
+            }
+        });
         Ok(())
     }
 

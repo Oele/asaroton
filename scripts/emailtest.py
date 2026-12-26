@@ -105,7 +105,14 @@ def run(hs, peers):
 
     # One account per address.
     st, r = request(b_token, "ANN@example.org", "secret-b1", 1)
-    check(st == 400 and r.get("errcode") == "M_THREEPID_IN_USE", f"another account cannot claim it ({st}, {r.get('errcode')})")
+    st2, r2 = request(b_token, "nobody@example.org", "secret-b0", 1)
+    check(st == st2 == 200 and r.keys() == r2.keys() and len(r["sid"]) == len(r2["sid"]),
+          f"another account that asks for it is answered as for an address of nobody's ({st}, {sorted(r)}; {st2}, {sorted(r2)})")
+    told, other = ([m for m in mails() if m["to"] == to][-1] for to in ("ann@example.org", "nobody@example.org"))
+    check(told["code"] is None and told["link"] is None and "already on an account" in told["subject"] and other["code"],
+          f"only the mail says that it is on an account, without a code ({told['subject']})")
+    st, r = add(b_token, r["sid"], "secret-b1")
+    check(st == 400 and r.get("errcode") == "M_THREEPID_AUTH_FAILED", f"and it cannot be added ({st}, {r.get('errcode')})")
 
     # The link in the mail confirms it as well.
     st, r = request(b_token, "bob@example.org", "secret-b2", 1)

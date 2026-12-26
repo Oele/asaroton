@@ -339,9 +339,9 @@ impl Services {
     /// Check a password for a user. Returns the user if it matches. A user ID whose localpart
     /// contains upper-case letters falls back to the lower-cased form, like Synapse.
     pub async fn check_password(&self, user_id: &UserId, password: &str) -> Result<Option<User>> {
-        let turn = Turns::OneAtATime;
+        let asked = Asked::ByName;
         let checked = self
-            .verify_password_credential(user_id, password, turn)
+            .verify_password_credential(user_id, password, asked)
             .await?;
         let owner = self.owner_of_password(checked).await?;
         Ok(owner.map(|(user, _)| user))
@@ -349,16 +349,16 @@ impl Services {
 
     /// As [`Self::check_password`], with the version of the password, for a sign-in with a name
     /// that may be an email address. Whoever tries may not learn from it whose address it is, or
-    /// if it is anybody's: `None` also when too many wrong passwords were tried, and checks at the
-    /// same time do not wait for each other. The caller says no with [`refuse_sign_in`].
+    /// if it is anybody's: see [`Asked::ByAddress`]. `None` also when too many wrong passwords were
+    /// tried. The caller says no with [`refuse_sign_in`].
     pub async fn check_sign_in(
         &self,
         user_id: &UserId,
         password: &str,
     ) -> Result<Option<(User, i64)>> {
-        let turn = Turns::Together;
+        let asked = Asked::ByAddress;
         let checked = self
-            .verify_password_credential(user_id, password, turn)
+            .verify_password_credential(user_id, password, asked)
             .await;
         self.owner_of_password(limited_as_wrong(user_id, checked)?)
             .await
@@ -384,7 +384,7 @@ impl Services {
         &self,
         user_id: &UserId,
         password: &str,
-        turns: Turns,
+        asked: Asked,
     ) -> Result<Option<(OwnedUserId, i64)>> {
         let mut candidate = user_id.to_owned();
         let mut credential = self.store.get_password_credential(&candidate).await?;
@@ -403,7 +403,7 @@ impl Services {
             return Ok(None);
         };
         let valid = self
-            .check_stored_password(&candidate, password, hash, version, turns)
+            .check_stored_password(&candidate, password, hash, version, asked)
             .await?;
         Ok(valid.then_some((candidate, version)))
     }
@@ -414,15 +414,19 @@ impl Services {
         password: &str,
         hash: String,
         version: i64,
-        turns: Turns,
+        asked: Asked,
     ) -> Result<bool> {
         // Counted only after the wait: of the requests that wait together, those that may no
         // longer try are told so.
-        let _turn = match turns {
-            Turns::OneAtATime => Some(self.password_turn(user_id).await),
-            Turns::Together => None,
+        let _turn = match asked {
+            Asked::ByName => Some(self.password_turn(user_id).await),
+            Asked::ByAddress => None,
         };
-        if let Err(wait) = self.take_password_try(user_id) {
+        if let Err(wait) = self.take_password_try(user_id, asked) {
+            if matches!(asked, Asked::ByAddress) {
+                // The same work as for every other try.
+                drop(hash_password_async(password).await?);
+            }
             let mut limit = ruma::api::error::LimitExceededErrorData::new();
             limit.retry_after = Some(ruma::api::error::RetryAfter::Delay(wait));
             return Err(Error::matrix(
@@ -449,7 +453,7 @@ impl Services {
         if !ok {
             return Ok(false);
         }
-        self.password_failures.remove(user_id);
+        self.password_failures.remove(&(user_id.to_owned(), asked));
         if let Some((old_hash, new_hash)) = rehashed {
             self.store
                 .upgrade_password_hash(user_id, &old_hash, &new_hash, version)
@@ -463,7 +467,11 @@ impl Services {
     ///
     /// Counted beforehand, since requests that come together would otherwise all be let through
     /// before the first of them is found wrong.
-    fn take_password_try(&self, user_id: &UserId) -> std::result::Result<(), std::time::Duration> {
+    fn take_password_try(
+        &self,
+        user_id: &UserId,
+        asked: Asked,
+    ) -> std::result::Result<(), std::time::Duration> {
         let now = std::time::Instant::now();
         if self.password_failures.len() > 100_000 {
             self.password_failures.retain(|_, (_, at)| {
@@ -472,7 +480,7 @@ impl Services {
         }
         let mut tries = self
             .password_failures
-            .entry(user_id.to_owned())
+            .entry((user_id.to_owned(), asked))
             .or_insert((PASSWORD_FAILURES_ALLOWED, now));
         let left = password_tries_left(*tries, now);
         if left < 1.0 {
@@ -521,8 +529,8 @@ impl Services {
         initial_display_name: Option<&str>,
         refreshable: bool,
     ) -> Result<Session> {
-        let turn = Turns::OneAtATime;
-        let checked = self.verify_password_credential(user_id, password, turn);
+        let asked = Asked::ByName;
+        let checked = self.verify_password_credential(user_id, password, asked);
         let Some((user_id, version)) = checked.await? else {
             return Err(Error::forbidden(
                 "Sign-in failed. Check the account name and password.",
@@ -589,7 +597,7 @@ impl Services {
             return Ok(None);
         };
         let checked = self
-            .check_stored_password(&user, password, hash, version, Turns::Together)
+            .check_stored_password(&user, password, hash, version, Asked::ByAddress)
             .await
             .map(|valid| valid.then(|| (user.clone(), version)));
         limited_as_wrong(&user, checked)
@@ -930,13 +938,16 @@ fn password_tries_left((left, at): (f64, std::time::Instant), now: std::time::In
         .min(PASSWORD_FAILURES_ALLOWED)
 }
 
-/// Whether the passwords that are tried for an account wait for each other.
-#[derive(Clone, Copy, Debug)]
-enum Turns {
-    /// Who has many checked waits behind their own.
-    OneAtATime,
-    /// How long it takes tells nothing of what else is tried for the same account.
-    Together,
+/// How whoever tries a password names the account. Wrong ones are counted apart: if one way showed
+/// what was tried the other way, it would tell whose address it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Asked {
+    /// With its name, which is no secret. The checks for an account wait for each other, and too
+    /// many wrong ones are told of.
+    ByName,
+    /// With something that may be an email address. Neither the answer nor its time tells if
+    /// there is such an account.
+    ByAddress,
 }
 
 /// Too many wrong passwords, as one more wrong one: that there is a limit tells that there is an

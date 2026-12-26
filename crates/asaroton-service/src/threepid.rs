@@ -149,17 +149,8 @@ impl Services {
                 "next_link may take at most {MAX_NEXT_LINK_BYTES} bytes."
             )));
         }
-        if self
-            .store
-            .threepid_owner(MEDIUM_EMAIL, &email)
-            .await?
-            .is_some()
-        {
-            return Err(threepid_error(
-                ErrorKind::ThreepidInUse,
-                "That email address is already on an account.",
-            ));
-        }
+        // Whether the address is on an account here is told to nobody but whoever reads its mail.
+        let owner = self.store.threepid_owner(MEDIUM_EMAIL, &email).await?;
         let submit_url = format!("{}{SUBMIT_PATH}", self.config.public_base_url);
         let send_attempt = i64::try_from(send_attempt).unwrap_or(i64::MAX);
         let now = now_ts();
@@ -215,6 +206,20 @@ impl Services {
              nothing changes unless the code is used.\n"
         );
         let subject = format!("Your code for {server}: {token}");
+        let (subject, body) = if owner.is_some() {
+            // The session waits for a code that nobody is given.
+            (
+                format!("This address is already on an account on {server}"),
+                format!(
+                    "Someone, hopefully you, asked to {purpose_text} on {server}.\n\n\
+                     It is already on an account there, so nothing was changed and there is no code. \
+                     You can sign in with this address and the password of that account.\n\n\
+                     If you did not ask for this, you can ignore this mail.\n"
+                ),
+            )
+        } else {
+            (subject, body)
+        };
         match tokio::time::timeout(DELIVERY_TIMEOUT, self.send_mail(&email, &subject, &body)).await
         {
             Ok(Ok(())) => {}

@@ -23,9 +23,9 @@ pub(super) struct MailQueue {
     server: String,
 }
 
-pub(super) struct Permit<'a> {
-    slot: mpsc::Permit<'a, Message>,
-    server: &'a str,
+pub(super) struct Permit {
+    slot: mpsc::OwnedPermit<Message>,
+    server: String,
 }
 
 impl MailQueue {
@@ -57,21 +57,21 @@ impl MailQueue {
     }
 
     /// Reserve capacity before replacing an outstanding proof. Only a committed proof sends mail.
-    pub(super) fn reserve(&self) -> Result<Permit<'_>, HostError> {
-        let slot = self
-            .sender
-            .try_reserve()
-            .map_err(|_| HostError::Failed("email delivery is temporarily unavailable".into()))?;
+    pub(super) fn reserve(&self) -> Result<Permit, HostError> {
+        let slot =
+            self.sender.clone().try_reserve_owned().map_err(|_| {
+                HostError::Failed("email delivery is temporarily unavailable".into())
+            })?;
         Ok(Permit {
             slot,
-            server: &self.server,
+            server: self.server.clone(),
         })
     }
 }
 
-impl Permit<'_> {
+impl Permit {
     pub(super) fn send(self, address: &str, purpose: Purpose<'_>, code: &EmailCode) {
-        let server = self.server;
+        let server = &self.server;
         let (subject, operation) = match purpose {
             Purpose::Account(user) => (
                 format!("Verify your email address on {server}"),
