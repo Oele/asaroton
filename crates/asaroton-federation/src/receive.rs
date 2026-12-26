@@ -41,6 +41,7 @@ use crate::{
     Error, Federation, Result, failed_txns,
     keys::{KeySource, named_keys, signed_at},
     missing::{Allowance, StatesAt},
+    tips::{MAX_TIPS, States},
 };
 
 /// Bound on recursive auth-event fetching.
@@ -1173,9 +1174,11 @@ impl Federation {
         let (mut delta, extremities) = if soft_failed || backfilled {
             (None, None)
         } else {
-            self.new_current_state(&room_id, &pdu, rules, &state_before, arrival)
+            let before = (&state_before, before_group);
+            self.new_current_state(&room_id, &pdu, rules, before, &current, arrival)
                 .await?
         };
+        let tips = extremities.as_ref().map_or(0, Vec::len);
         let departed = match &mut delta {
             Some(delta) => self.add_departures(&room_id, rules, delta).await,
             None => Vec::new(),
@@ -1228,6 +1231,10 @@ impl Federation {
         services.notify_released(&persisted);
         if guest_access {
             services.recheck_guest_access(&room_id);
+        }
+        // What is taken in before a pushed event mostly gets tied up by that one.
+        if matches!(arrival, Arrival::Pushed(_)) {
+            services.tie_up_tips(&room_id, tips).await;
         }
         Ok(if soft_failed {
             Outcome::SoftFailed
@@ -1828,27 +1835,15 @@ impl Federation {
         if pdu.is_create() {
             return Ok((HashMap::new(), None));
         }
-        let mut state_maps: Vec<StateMap<OwnedEventId>> = Vec::new();
-        let mut groups: Vec<Option<StateGroupId>> = Vec::new();
+        let mut states = States::default();
         for prev_id in pdu.prev_events() {
             match self.services.store.get_event(prev_id).await? {
                 // Never another room's state (tracker #142; such events are no longer stored).
                 Some(prev) if prev.pdu.room_id() != pdu.room_id() => {}
-                Some(prev) if prev.state_group.is_some() => {
-                    let g = prev.state_group;
-                    let entries = self
-                        .services
-                        .store
-                        .state_at_group(g.unwrap_or_default())
-                        .await?;
-                    state_maps.push(
-                        entries
-                            .into_iter()
-                            .map(|e| ((e.event_type, e.state_key), e.event_id))
-                            .collect(),
-                    );
-                    groups.push(g);
-                }
+                Some(StoredEvent {
+                    state_group: Some(group),
+                    ..
+                }) => self.add_state(&mut states, group).await?,
                 Some(prev) => {
                     // Known but without state (rejected or outlier): use the state after its own
                     // prev events instead, which is what the event would have seen.
@@ -1860,14 +1855,7 @@ impl Federation {
                             && ppe.pdu.room_id() == pdu.room_id()
                             && let Some(g) = ppe.state_group
                         {
-                            let entries = self.services.store.state_at_group(g).await?;
-                            state_maps.push(
-                                entries
-                                    .into_iter()
-                                    .map(|e| ((e.event_type, e.state_key), e.event_id))
-                                    .collect(),
-                            );
-                            groups.push(None);
+                            self.add_state(&mut states, g).await?;
                             found = true;
                         }
                     }
@@ -1875,8 +1863,7 @@ impl Federation {
                         let map = self
                             .remote_state_at(origin, room_id, prev_id, rules, arrival)
                             .await?;
-                        state_maps.push(map);
-                        groups.push(None);
+                        states.push(None, map);
                     }
                 }
                 None => {
@@ -1884,21 +1871,16 @@ impl Federation {
                     let map = self
                         .remote_state_at(origin, room_id, prev_id, rules, arrival)
                         .await?;
-                    state_maps.push(map);
-                    groups.push(None);
+                    states.push(None, map);
                 }
             }
         }
-        if state_maps.is_empty() {
+        if states.maps.is_empty() {
             return Err(Error::Rejected("event has no prev events".into()));
         }
-        let resolved: StateMap<OwnedEventId> = if state_maps.len() == 1 {
-            state_maps.remove(0)
-        } else {
-            self.resolve_states(room_id, rules, &state_maps, &[])
-                .await?
-        };
-        let group = if groups.len() == 1 { groups[0] } else { None };
+        let resolved = self.resolve_all(room_id, rules, &states, &[]).await?;
+        // Mostly one of the branches had it all: its group, and not another copy of the state.
+        let group = states.group_of(&resolved);
         let ids: Vec<OwnedEventId> = resolved.values().cloned().collect();
         let mut events = self.events_by_id(&ids).await?;
         let mut out = HashMap::new();
@@ -1915,6 +1897,33 @@ impl Federation {
             }
         }
         Ok((out, group))
+    }
+
+    /// Adds the state of a group to `states`, unless that has it: then it only moves to the end.
+    async fn add_state(&self, states: &mut States, group: StateGroupId) -> Result<()> {
+        if !states.has(group) {
+            let entries = self.services.store.state_at_group(group).await?;
+            let map = entries
+                .into_iter()
+                .map(|e| ((e.event_type, e.state_key), e.event_id))
+                .collect();
+            states.push(Some(group), map);
+        }
+        Ok(())
+    }
+
+    /// The state of the room where these come together.
+    async fn resolve_all(
+        &self,
+        room_id: &RoomId,
+        rules: &RoomVersionRules,
+        states: &States,
+        pinned: &[Pdu],
+    ) -> Result<StateMap<OwnedEventId>> {
+        match states.maps.as_slice() {
+            [only] => Ok(only.clone()),
+            maps => self.resolve_states(room_id, rules, maps, pinned).await,
+        }
     }
 
     /// The state at an event as the origin gives it: from what was asked for before the room
@@ -2176,13 +2185,19 @@ impl Federation {
         Ok(out)
     }
 
-    /// New forward extremities and current-state delta after accepting `pdu`.
+    /// New forward extremities and current-state delta after accepting `pdu`, which changes
+    /// the state `before` it (with the group that holds it) on its own branch. `current` is the
+    /// state of the room.
     async fn new_current_state(
         &self,
         room_id: &RoomId,
         pdu: &Pdu,
         rules: &RoomVersionRules,
-        state_before: &HashMap<(StateEventType, String), Pdu>,
+        (state_before, group_before): (
+            &HashMap<(StateEventType, String), Pdu>,
+            Option<StateGroupId>,
+        ),
+        current: &HashMap<(StateEventType, String), Pdu>,
         arrival: Arrival<'_>,
     ) -> Result<(Option<CurrentStateDelta>, Option<Vec<OwnedEventId>>)> {
         let old_ext = self.services.store.forward_extremities(room_id).await?;
@@ -2237,39 +2252,36 @@ impl Federation {
             after
         } else {
             // Resolve across all extremities' states.
-            let mut maps = vec![after];
-            for ext in &new_ext {
-                if ext == pdu.event_id() {
-                    continue;
-                }
-                if let Some(ev) = self.services.store.get_event(ext).await?
-                    && let Some(g) = ev.state_group
-                {
-                    let entries = self.services.store.state_at_group(g).await?;
-                    maps.push(
-                        entries
-                            .into_iter()
-                            .map(|e| ((e.event_type, e.state_key), e.event_id))
-                            .collect(),
-                    );
-                }
+            let own_group = group_before.filter(|_| !pdu.is_state());
+            let mut states = States::default();
+            states.push(own_group, after);
+            let mut others = self.services.store.get_events(&new_ext).await?;
+            others.retain(|other| other.event_id() != pdu.event_id());
+            let groups: HashMap<&ruma::EventId, Option<StateGroupId>> = others
+                .iter()
+                .map(|other| (other.event_id(), other.state_group))
+                .collect();
+            for group in new_ext.iter().filter_map(|id| *groups.get(&**id)?) {
+                self.add_state(&mut states, group).await?;
             }
-            self.resolve_states(room_id, rules, &maps, std::slice::from_ref(pdu))
-                .await?
+            let resolved = self
+                .resolve_all(room_id, rules, &states, std::slice::from_ref(pdu))
+                .await?;
+            if new_ext.len() > MAX_TIPS {
+                others.sort_by_key(|other| other.stream_ordering);
+                let old: Vec<_> = (others.iter())
+                    .map(|other| (other.event_id(), other.state_group))
+                    .collect();
+                let spare = states.spare(&resolved, &old, own_group);
+                new_ext.retain(|tip| !spare.contains(tip));
+            }
+            resolved
         };
 
         // Diff against the stored current state.
-        let current: BTreeMap<(StateEventType, String), OwnedEventId> = self
-            .services
-            .store
-            .current_state(room_id)
-            .await?
-            .into_iter()
-            .map(|e| ((e.event_type, e.state_key), e.event_id))
-            .collect();
         let mut delta = CurrentStateDelta::default();
         for (k, v) in &new_state {
-            if current.get(k) != Some(v) {
+            if current.get(k).map(Pdu::event_id) != Some(v) {
                 delta.upsert.push((k.clone(), v.clone()));
             }
         }
