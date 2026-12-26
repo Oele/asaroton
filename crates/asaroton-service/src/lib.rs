@@ -191,6 +191,7 @@ impl Services {
     pub async fn new(config: Config, store: DynStore) -> Result<Arc<Self>> {
         let signing_key = signing::load_or_create_signing_key(&*store).await?;
         let config = Arc::new(config);
+        store.set_server_name(&config.server_name);
         let appservices =
             appservice::AppserviceRegistry::new(&config.appservices, &config.server_name)?;
         let mas = config.mas.as_ref().map(|m| {

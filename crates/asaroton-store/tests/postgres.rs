@@ -5832,6 +5832,31 @@ async fn the_content_of_a_redacted_event_is_forgotten(pool: PgPool) {
     .await;
 }
 
+#[sqlx::test(migrations = "./migrations")]
+async fn it_is_known_which_events_name_an_uploaded_file(pool: PgPool) {
+    let db = PostgresStore::from_pool(pool.clone());
+    let migration = (asaroton_store::postgres::MIGRATOR.iter())
+        .find(|m| m.version == 58)
+        .unwrap();
+    waiting_redactions::check_named_files(
+        &db,
+        migration.sql.as_str(),
+        async |sql| {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .unwrap();
+        },
+        async |sql| {
+            sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        },
+    )
+    .await;
+}
+
 #[path = "fixtures/departures.rs"]
 mod departures;
 

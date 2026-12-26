@@ -30,6 +30,7 @@ JOINED = {
     "devices": (USER, {"user_id": "u.user_id"}),
     "event_auth": (EVENT, {"event_id": "e.event_id"}),
     "event_edges": (EVENT, {"event_id": "e.event_id"}),
+    "event_media": (EVENT, {"event_id": "e.event_id"}),
     "event_relations": (EVENT_ROOM, {
         "event_id": "e.event_id", "room_id": "r.room_id", "relates_to": "t.target_id",
         "rel_type": "t.relation_type", "event_type": "e.event_type", "sender": "e.sender",

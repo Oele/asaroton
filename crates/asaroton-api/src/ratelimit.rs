@@ -133,6 +133,8 @@ fn classify(method: &Method, path: &str) -> Option<Class> {
         }
         // Everybody who shares a room with the one whose key it is hears of it.
         Method::POST if rest == "keys/signatures/upload" => Some(Class::Signature),
+        // Deleting an upload (MSC2278), which an app does after redacting the message.
+        Method::DELETE if rest.starts_with("media/") => Some(Class::Message),
         Method::POST
             if rest.starts_with("join/")
                 || rest.starts_with("rooms/") && rest.ends_with("/join") =>
@@ -399,6 +401,9 @@ mod tests {
                 "{delayed}"
             );
         }
+        let upload = "/_matrix/client/unstable/org.matrix.msc2278/media/a.example/abc";
+        assert_eq!(classify(&Method::DELETE, upload), Some(Class::Message));
+        assert_eq!(classify(&Method::GET, upload), None);
         assert_eq!(classify(&Method::GET, "/_matrix/client/v3/sync"), None);
     }
 

@@ -34,6 +34,9 @@ pub async fn versions(
         ("org.matrix.msc4551.stable".to_owned(), true),
         // Account data deletion.
         ("org.matrix.msc3391".to_owned(), true),
+        // Deletion of an upload by who uploaded it. Not the other half of the MSC: the server does
+        // not delete by itself what nothing shows any more.
+        ("org.matrix.msc2278".to_owned(), true),
         // Relation-type filtering of /messages.
         ("org.matrix.msc3874".to_owned(), true),
         // Room types in the filter of /publicRooms. In the specification since v1.4, but the MSC

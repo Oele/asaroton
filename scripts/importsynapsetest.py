@@ -145,12 +145,13 @@ def live(server):
     keys = {f"signed_curve25519:K{n}": {"key": f"key{n}", "signatures": {}} for n in range(5)}
     request(server, "POST", "/keys/upload", a, {"one_time_keys": keys})
     upload = json.loads(raw(server, "POST", "/_matrix/media/v3/upload?filename=box.bin", a, b"\x00box\xff"))
+    box = send(server, a, room, "box.bin", "t8", msgtype="m.file", url=upload["content_uri"])
     request(server, "POST", f"/rooms/{q(room)}/receipt/m.read/{q(first)}", b, {})
     for service, network in (("bridge", "irc"), ("bridge", "xmpp"), ("forgotten", "irc")):
         request(server, "PUT", f"/directory/list/appservice/{network}/{q(room)}", f"as_{service}", {"visibility": "public"})
     device = request(server, "GET", "/account/whoami", b)["device_id"]
     request(server, "PUT", f"/sendToDevice/m.test/{uuid.uuid4().hex}", a, {"messages": {bob: {device: {"box": 1}}}})
-    return dict(alice=alice, a=a, b=b, room=room, first=first, reply=reply, gone=gone, kept=kept, filter=chosen,
+    return dict(alice=alice, a=a, b=b, room=room, first=first, reply=reply, gone=gone, kept=kept, box=box, filter=chosen,
                 media=urllib.parse.urlsplit(upload["content_uri"]))
 
 
@@ -161,7 +162,7 @@ def verify(hs, left, key, where):
     seen = [event["content"].get("body") for event in ours["rooms"]["join"][room]["timeline"]["events"]
             if event["type"] == "m.room.message"]
     say(seen == ["the walrus was running", "in the thread", None, "bob takes this back",
-                   "alice keeps this"], f"the session of before, with the messages ({seen})")
+                   "alice keeps this", "box.bin"], f"the session of before, with the messages ({seen})")
     inbox = [event["content"] for event in theirs.get("to_device", {}).get("events", [])]
     say(inbox == [{"box": 1}], "the to-device message that was waiting")
     new = send(hs, b, room, "from the new house", "n1")
@@ -189,6 +190,12 @@ def verify(hs, left, key, where):
     say(request(hs, "POST", "/keys/upload", a, {})["one_time_key_counts"]["signed_curve25519"] == 5, "one-time keys")
     data = raw(hs, "GET", f"/_matrix/client/v1/media/download/{left['media'].netloc}{left['media'].path}", a)
     say(data == b"\x00box\xff", "the uploaded file")
+    delete = lambda: hs.req(
+        "DELETE", f"/_matrix/client/unstable/org.matrix.msc2278/media/{left['media'].netloc}{left['media'].path}", None, a)
+    status, answer = delete()
+    say(status == 409, f"the uploaded file stays while a message shows it ({status} {answer.get('errcode')})")
+    request(hs, "PUT", f"/rooms/{q(room)}/redact/{q(left['box'])}/n2", a, {})
+    say(wait_for(lambda: delete()[0] == 200, 20, 0.3), "and can be deleted after that is redacted")
     login = request(hs, "POST", "/login", None, {"type": "m.login.password", "password": "pwpwpwpw",
                     "identifier": {"type": "m.id.user", "user": "alice"}})
     say(login["user_id"] == left["alice"], "the password logs in")

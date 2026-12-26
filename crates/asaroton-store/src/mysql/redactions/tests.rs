@@ -55,23 +55,23 @@ async fn an_event_and_its_redaction_meet_in_any_order() {
     })
     .await;
     waiting_redactions::check(&db).await;
-    let migration = MIGRATOR.iter().find(|m| m.version == 51).unwrap();
-    waiting_redactions::check_forgotten(
-        &db,
-        migration.sql.as_str(),
-        async |sql| {
-            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
-                .execute(&db.pool)
-                .await
-                .unwrap();
-        },
-        async |sql| {
-            sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-                .fetch_one(&db.pool)
-                .await
-                .unwrap()
-        },
-    )
-    .await;
+    let run = async |sql: String| {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    };
+    let read = async |sql: String| -> Option<String> {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+    };
+    let migration = |version| {
+        let migration = MIGRATOR.iter().find(|m| m.version == version).unwrap();
+        migration.sql.as_str()
+    };
+    waiting_redactions::check_forgotten(&db, migration(51), run, read).await;
+    waiting_redactions::check_named_files(&db, migration(52), run, read).await;
     db.close().await;
 }

@@ -26,6 +26,18 @@ crate::event_resign::resign_store!(
     ""
 );
 crate::forget_redacted::forget_redacted_store!(SqliteStore, Sqlite, readers, writer);
+crate::event_media::event_media_store!(
+    SqliteStore,
+    Sqlite,
+    readers,
+    writer,
+    String,
+    events::record_named_files,
+    "event_id",
+    "e.event_id=n.event_id",
+    "instr",
+    ("m.server_name=", "m.media_id=", "")
+);
 crate::background::background_store!(
     SqliteStore,
     Sqlite,
@@ -125,6 +137,7 @@ pub struct SqliteStore {
     pub(super) writer: SqlitePool,
     pub(super) readers: SqlitePool,
     search_plaintext: Arc<AtomicBool>,
+    own_name: crate::event_media::OwnName,
 }
 
 impl crate::Store for SqliteStore {
@@ -154,6 +167,7 @@ impl SqliteStore {
                 .max_connections(4)
                 .connect_lazy_with(options.pragma("query_only", "ON")),
             search_plaintext: Arc::default(),
+            own_name: crate::event_media::OwnName::default(),
         };
         store.migrate_schema().await?;
         if tracing::enabled!(target: "asaroton::storage_timing", tracing::Level::TRACE) {

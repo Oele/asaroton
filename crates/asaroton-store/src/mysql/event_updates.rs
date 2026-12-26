@@ -45,6 +45,7 @@ pub(super) async fn write_redacted(
     for remove in [
         "DELETE FROM event_search WHERE event_pk=?",
         "DELETE FROM event_relations WHERE event_pk=?",
+        "DELETE FROM event_media WHERE event_pk=?",
         "UPDATE room_memberships SET display_name=NULL, avatar_url=NULL WHERE event_pk=?",
     ] {
         sqlx::query(remove).bind(pk).execute(&mut **tx).await?;

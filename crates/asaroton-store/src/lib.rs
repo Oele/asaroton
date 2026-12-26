@@ -10,6 +10,8 @@
 extern crate self as asaroton_store;
 
 mod account_rows;
+mod event_media;
+pub use event_media::{EventMediaStore, MediaHold};
 mod event_resign;
 pub use event_resign::{EventResignStore, ResignSelection};
 mod forget_redacted;
@@ -1494,7 +1496,7 @@ pub trait FederationStore: FederationDiagnostics + Send + Sync {
 
 /// Media metadata.
 #[async_trait]
-pub trait MediaStore: AdminMediaStore + Send + Sync {
+pub trait MediaStore: AdminMediaStore + EventMediaStore + Send + Sync {
     async fn create_media(&self, info: &MediaInfo) -> Result<()>;
     /// Record file metadata and upload time for a reservation. Its stored owner, creation
     /// time and quarantine status remain authoritative.

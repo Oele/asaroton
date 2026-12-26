@@ -133,7 +133,9 @@ The following operations require a current server administrator.
 
 `regenerate_directory` verifies the live membership data used by the people search. It compares current membership events with the searchable join entries, including the display name and avatar. It repairs stale display fields from the effective current member event after locking that event and the matching state and membership rows. Each batch scans up to 128 events from the history present when the job was queued. The status includes the number of entries checked, rows repaired and unresolved differences. A missing or conflicting membership record produces a failure for operator review. The operation preserves event content and signatures, membership, sender, stream order and the user’s forgotten-room flag.
 
-All three jobs persist across restarts. A database lock permits one maintenance batch at a time across processes.
+The `jobs` array also has the jobs that an upgrade queues, which cannot be started by hand: `forget_redacted` and `event_media` (see [storage](storage.md#deleted-messages)). Pausing the worker pauses these too, and users cannot delete older uploads until `event_media` has completed.
+
+All these jobs persist across restarts. A database lock permits one maintenance batch at a time across processes.
 
 Use `event_resign` after the homeserver has rotated its own signing key. `old_key` optionally selects one retired local key by its published ID and base64 public key, separated by a space. Omitting it selects the local keys already retired when the job started. An unknown key or an installation with no retired key returns HTTP 400. `before_ts` optionally limits the job to events received strictly before that Unix time in milliseconds.
 

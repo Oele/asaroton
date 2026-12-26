@@ -5,6 +5,7 @@ use sqlx::{FromRow, PgConnection, Row};
 use std::time::{Duration, Instant};
 
 use super::{EVENT_COLUMNS, EventRow, PostgresStore, streams, strings};
+use crate::event_media::files_named_in;
 use crate::history;
 use crate::redactions::{
     Settled, WaitingReach, WaitingRow, can_be_filed, is_waited_for_already, judge,
@@ -48,6 +49,7 @@ impl PostgresStore {
         let keep = self
             .search_plaintext
             .load(std::sync::atomic::Ordering::Relaxed);
+        let own = self.own_name.get();
         // An event and its redaction written at the same time would not see each other. The
         // turns come before the connection: whoever has a turn may still need one.
         let _turns = self.room_turns.take(&events).await;
@@ -66,9 +68,9 @@ impl PostgresStore {
         let mut left = Vec::new();
         for ev in events {
             for leave in ev.departures() {
-                left.push(persist_one(&mut tx, leave, None, keep).await?);
+                left.push(persist_one(&mut tx, leave, None, keep, own).await?);
             }
-            out.push(persist_one(&mut tx, ev, redaction, keep).await?);
+            out.push(persist_one(&mut tx, ev, redaction, keep, own).await?);
         }
         if let (Some(sent), Some(stored)) = (&sent, out.first()) {
             super::settle_sent(&mut tx, sent, &stored.event_id).await?;
@@ -91,6 +93,7 @@ async fn persist_one(
     ev: PersistEvent,
     redaction: Option<RedactionRule>,
     keep_plaintext: bool,
+    own: Option<&ServerName>,
 ) -> Result<PersistedEvent> {
     let pdu = &ev.pdu;
     let room_id = pdu.room_id();
@@ -174,6 +177,7 @@ async fn persist_one(
             if let Some(ext) = &ev.forward_extremities {
                 set_forward_extremities(&mut *conn, room_id, ext).await?;
             }
+            record_content(&mut *conn, pdu, own).await?;
             let mut placed = PersistedEvent::new(existing.event_id, new_ordering, group);
             settle_event(&mut *conn, &ev, redaction, waited_for, &mut placed).await?;
             return Ok(placed);
@@ -297,9 +301,49 @@ async fn persist_one(
         set_forward_extremities(&mut *conn, room_id, ext).await?;
     }
 
+    record_content(&mut *conn, pdu, own).await?;
     let mut stored = PersistedEvent::new(pdu.event_id().to_owned(), stream_ordering, state_group);
     settle_event(&mut *conn, &ev, redaction, waited_for, &mut stored).await?;
     Ok(stored)
+}
+
+/// File which of this server's uploads the event names (see `crate::event_media`).
+async fn record_content(
+    conn: &mut PgConnection,
+    pdu: &Pdu,
+    own: Option<&ServerName>,
+) -> Result<()> {
+    let Some(server) = own else { return Ok(()) };
+    let files = files_named_in(server, pdu.content().get());
+    record_named_files(conn, pdu.event_id().as_str(), server, &files).await?;
+    Ok(())
+}
+
+/// Returns how many rows that made. A file that nobody uploaded here is left out, and so is an
+/// event that was redacted.
+pub(super) async fn record_named_files(
+    conn: &mut PgConnection,
+    event_id: &str,
+    server: &ServerName,
+    files: &[String],
+) -> Result<u64> {
+    if files.is_empty() {
+        return Ok(0);
+    }
+    let done = sqlx::query(
+        "INSERT INTO event_media (media_id, event_id)
+         SELECT m.media_id, $1 FROM media m
+          WHERE m.server_name = $2 AND m.media_id = ANY($3) AND m.user_id IS NOT NULL
+            AND EXISTS (SELECT 1 FROM events WHERE event_id = $1 AND original_json IS NULL)
+          ORDER BY m.media_id
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(event_id)
+    .bind(server.as_str())
+    .bind(files)
+    .execute(conn)
+    .await?;
+    Ok(done.rows_affected())
 }
 
 /// The last step of a write: apply the redactions that waited for the event, and the event
@@ -432,7 +476,7 @@ async fn write_redacted(conn: &mut PgConnection, event_id: &EventId, redacted: &
     .bind(current.as_deref().map(crate::kept_of_redacted))
     .execute(&mut *conn)
     .await?;
-    for table in ["event_relations", "event_search"] {
+    for table in ["event_relations", "event_search", "event_media"] {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {table} WHERE event_id = $1"
         )))

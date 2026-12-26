@@ -151,6 +151,7 @@ async fn import(config: &Config, args: &ImportArgs) -> anyhow::Result<()> {
     // First of all, so that a registration that cannot be read does not end a long import.
     let appservices = crate::server::load_appservices(config)?;
     imp.select().await?;
+    imp.look_for_media_again().await?;
     imp.users().await?;
     imp.sessions().await?;
     imp.e2ee().await?;
@@ -1264,6 +1265,21 @@ impl Importer {
             .rows_affected() as usize;
         }
         println!("erased users: {n}");
+        Ok(())
+    }
+
+    /// The import writes the events itself, and before the media that they name. So let the server
+    /// go through all of them once it runs: until then no imported file can be deleted.
+    async fn look_for_media_again(&self) -> anyhow::Result<()> {
+        sqlx::query(
+            "UPDATE background_jobs SET phase = 'queued', requested_ts = $1, cursor_pos = $2,
+                    item_count = 0, elapsed_ms = 0, repaired = 0
+              WHERE job_name = 'event_media'",
+        )
+        .bind(self.now)
+        .bind(i64::MIN)
+        .execute(&self.dst)
+        .await?;
         Ok(())
     }
 

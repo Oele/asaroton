@@ -100,8 +100,26 @@ number of events when it is done.
 The text can outlive that in backups made before the deletion, and in the free space of the
 database files until the database uses that space again. On SQLite the words of a deleted message
 also stay in the search index for up to a day, where a search no longer finds them: once a day, if
-something was deleted, the server writes that index anew, in small steps. Pictures and other
-uploaded files are not deleted with the message that shows them.
+something was deleted, the server writes that index anew, in small steps.
+
+## Deleted files
+
+Pictures and other uploaded files are not deleted with the message that shows them. An app can ask
+for that after it deleted the message: `DELETE
+/_matrix/client/unstable/org.matrix.msc2278/media/{serverName}/{mediaId}` ([MSC2278]) takes the
+file, its thumbnails and its record away, for the user who uploaded it. The server does not delete
+a file by itself when nothing shows it any more.
+
+A file stays as long as a user of this server has it as avatar, or an event that is not deleted
+names it anywhere in its content. The table `event_media` has which events those are (the first 100
+files of an event). In an encrypted room the server cannot see that, and deletes the file. After
+the upgrade to the first version with this table, a background job goes through the events that
+were stored before, and logs one line when it is done. Until then all files of before the upgrade
+stay.
+
+Other servers that have fetched the file keep their copy, and so do backups.
+
+[MSC2278]: https://github.com/matrix-org/matrix-spec-proposals/pull/2278
 
 ## Backup and restore
 

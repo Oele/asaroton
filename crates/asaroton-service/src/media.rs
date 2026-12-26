@@ -3,7 +3,7 @@
 
 use std::{path::PathBuf, sync::Arc};
 
-use asaroton_store::{MediaCopies, MediaInfo, ThumbnailInfo, now_ts};
+use asaroton_store::{MediaCopies, MediaHold, MediaInfo, ThumbnailInfo, now_ts};
 use ruma::{OwnedMxcUri, OwnedServerName, ServerName, UserId};
 use sha2::{Digest, Sha256};
 
@@ -30,6 +30,9 @@ const MAX_TYPE_BYTES: usize = 255;
 const MAX_NAME_BYTES: usize = 1024;
 /// Async uploads must complete within this long.
 const PENDING_UPLOAD_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+/// The answer to whoever wants to delete a file that something here still shows. MSC2278 has none
+/// for that.
+const IN_USE: &str = "NET.OELE.MEDIA_IN_USE";
 /// Images with more pixels than this are not decoded for a thumbnail: a small file can
 /// declare enormous dimensions. (Synapse's default is the same.)
 const MAX_IMAGE_PIXELS: u64 = 32_000_000;
@@ -518,6 +521,49 @@ impl Services {
             "the copies of media were over their size: removed those fetched longest ago"
         );
         Ok(())
+    }
+
+    /// Delete a file for the user who uploaded it (MSC2278), unless something here still shows it.
+    pub async fn delete_own_media(
+        &self,
+        user: &UserId,
+        server: &ServerName,
+        id: &str,
+    ) -> Result<()> {
+        if server != self.server_name() {
+            return Err(Error::forbidden(
+                "Only the server that a file was uploaded to can delete it.",
+            ));
+        }
+        let absent = || Error::not_found("There is no such file here.");
+        // An ID for which the upload has yet to come has no file.
+        let file = (self.store.get_media(server, id).await?)
+            .filter(|file| file.uploaded_ts.is_some())
+            .ok_or_else(absent)?;
+        if file.user_id.as_deref() != Some(user) {
+            return Err(Error::forbidden("Someone else uploaded this file."));
+        }
+        let hold = self.store.media_hold(&file).await?;
+        if file.quarantined || hold == Some(MediaHold::Protected) {
+            return Err(Error::forbidden("An administrator keeps this file."));
+        }
+        let in_use = |message| Err(Error::custom(IN_USE, http::StatusCode::CONFLICT, message));
+        match hold {
+            Some(MediaHold::InUse) => {
+                return in_use("A profile or an event that is not redacted still shows this file.");
+            }
+            Some(MediaHold::NotYetKnown) => {
+                return in_use(
+                    "The server is still finding out where its older files are shown. Try again later.",
+                );
+            }
+            Some(MediaHold::Protected) | None => {}
+        }
+        if self.delete_managed_media(server, id).await? {
+            Ok(())
+        } else {
+            Err(absent())
+        }
     }
 
     /// Remove an original and its recorded thumbnails. A retry tolerates already removed

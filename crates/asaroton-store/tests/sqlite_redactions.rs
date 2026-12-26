@@ -92,3 +92,29 @@ async fn the_content_of_a_redacted_event_is_forgotten() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn it_is_known_which_events_name_an_uploaded_file() {
+    let dir = tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("files.sqlite").display());
+    let db = SqliteStore::connect(&url).await.unwrap();
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    let migration = MIGRATOR.iter().find(|m| m.version == 45).unwrap();
+    waiting_redactions::check_named_files(
+        &db,
+        migration.sql.as_str(),
+        async |sql| {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .unwrap();
+        },
+        async |sql| {
+            sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        },
+    )
+    .await;
+}

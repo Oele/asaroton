@@ -43,6 +43,22 @@ crate::event_resign::resign_store!(
     " FOR UPDATE"
 );
 crate::forget_redacted::forget_redacted_store!(MySqlStore, MySql, pool, pool);
+crate::event_media::event_media_store!(
+    MySqlStore,
+    MySql,
+    pool,
+    pool,
+    i64,
+    events::record_named_files,
+    "id",
+    "e.id=n.event_pk",
+    "INSTR",
+    (
+        "m.server_hash=UNHEX(SHA2(",
+        "m.media_hash=UNHEX(SHA2(",
+        ",256))"
+    )
+);
 crate::background::background_store!(
     MySqlStore,
     MySql,
@@ -119,6 +135,7 @@ const RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct MySqlStore {
     pub(super) pool: MySqlPool,
     search_plaintext: Arc<AtomicBool>,
+    own_name: crate::event_media::OwnName,
 }
 
 impl crate::Store for MySqlStore {
@@ -183,6 +200,7 @@ impl MySqlStore {
         Self {
             pool,
             search_plaintext: Arc::default(),
+            own_name: crate::event_media::OwnName::default(),
         }
     }
 
