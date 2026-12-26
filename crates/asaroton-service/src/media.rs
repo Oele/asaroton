@@ -17,6 +17,8 @@ pub const REMOTE_FETCHES_AT_ONCE: usize = 8;
 /// minute or once a tenth of the limit was fetched, so that a burst does not wait an hour.
 const CACHE_CHECK_EVERY: std::time::Duration = std::time::Duration::from_hours(1);
 const CACHE_CHECK_AFTER_FETCH_EVERY: std::time::Duration = std::time::Duration::from_mins(1);
+/// How long the removal of old copies waits for one that is being fetched.
+const TRIM_WAITS: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long an upload may go without anything arriving.
 const UPLOAD_STALL: std::time::Duration = std::time::Duration::from_mins(1);
 /// What arrives of an upload is written in pieces of this size.
@@ -439,7 +441,7 @@ impl Services {
     ) -> Result<ServedMedia> {
         // Held until this one is done, or its client is gone. Nobody removes the copy before it
         // is open here.
-        let turn = self.remote_media_turn(server_name, media_id).await;
+        let turn = self.media_turn(server_name, media_id).await;
         if let Some(info) = self.store.get_media(server_name, media_id).await?
             && let Some(served) = self.open_if_here(info).await?
         {
@@ -473,19 +475,24 @@ impl Services {
         }
         let target = max / 10 * 9;
         let (mut removed, mut freed) = (0u64, 0i64);
-        while total > target {
-            let oldest = self.store.oldest_copied_media(local, copies, 100).await?;
-            if oldest.is_empty() {
-                break;
-            }
-            for info in oldest {
+        loop {
+            let before = removed;
+            for info in self.store.oldest_copied_media(local, copies, 100).await? {
                 if total <= target {
                     break;
                 }
-                // A fetch of the same file would lose it again, and keep its record.
-                let _turn = self
-                    .remote_media_turn(&info.server_name, &info.media_id)
-                    .await;
+                // A fetch of the same file would lose it again, and keep its record. One that
+                // takes long does not hold up the others.
+                let turn = self.media_turn(&info.server_name, &info.media_id);
+                let Ok(_turn) = tokio::time::timeout(TRIM_WAITS, turn).await else {
+                    continue;
+                };
+                // An administrator may keep it by now, or it was fetched again.
+                let now = self.store.get_media(&info.server_name, &info.media_id);
+                if !(now.await?).is_some_and(|f| !f.quarantined && f.created_ts == info.created_ts)
+                {
+                    continue;
+                }
                 // The record and the file go together, also when the server is told to stop.
                 let Some(_removing) = self.closing.own_write() else {
                     return Ok(());
@@ -516,6 +523,10 @@ impl Services {
                 freed += bytes;
                 removed += 1;
             }
+            // Where nothing could go, the next round finds the same ones.
+            if total <= target || removed == before {
+                break;
+            }
         }
         tracing::info!(
             ?copies,
@@ -541,6 +552,8 @@ impl Services {
             ));
         }
         let absent = || Error::not_found("There is no such file here.");
+        // Nobody else does something with it between the look and the removal.
+        let turn = self.media_turn(server, id).await;
         // An ID for which the upload has yet to come has no file.
         let file = (self.store.get_media(server, id).await?)
             .filter(|file| file.uploaded_ts.is_some())
@@ -555,7 +568,7 @@ impl Services {
         let in_use = |message| Err(Error::custom(IN_USE, http::StatusCode::CONFLICT, message));
         match hold {
             Some(MediaHold::InUse) => {
-                return in_use("A profile or an event that is not redacted still shows this file.");
+                return in_use("An avatar or an event that is not redacted still shows this file.");
             }
             Some(MediaHold::NotYetKnown) => {
                 return in_use(
@@ -564,7 +577,7 @@ impl Services {
             }
             Some(MediaHold::Protected) | None => {}
         }
-        if self.delete_managed_media(server, id).await? {
+        if self.remove_media(&turn, server, id).await? {
             Ok(())
         } else {
             Err(absent())
@@ -574,10 +587,28 @@ impl Services {
     /// Remove an original and its recorded thumbnails. A retry tolerates already removed
     /// files while retaining the database record until file cleanup has succeeded.
     pub async fn delete_managed_media(&self, server: &ServerName, id: &str) -> Result<bool> {
-        let _turn = self.remote_media_turn(server, id).await;
+        let turn = self.media_turn(server, id).await;
         if self.store.get_media(server, id).await?.is_none() {
             return Ok(false);
         }
+        self.remove_media(&turn, server, id).await
+    }
+
+    /// As [`Self::delete_managed_media`], but not when it is quarantined by now.
+    pub async fn delete_unless_quarantined(&self, server: &ServerName, id: &str) -> Result<bool> {
+        let turn = self.media_turn(server, id).await;
+        match self.store.get_media(server, id).await? {
+            Some(file) if !file.quarantined => self.remove_media(&turn, server, id).await,
+            _ => Ok(false),
+        }
+    }
+
+    async fn remove_media(
+        &self,
+        _: &crate::txn::TxnTurn,
+        server: &ServerName,
+        id: &str,
+    ) -> Result<bool> {
         let thumbs = self.store.thumbnails(server, id).await?;
         let mut paths: Vec<_> = thumbs
             .iter()
@@ -776,16 +807,19 @@ impl Services {
         if !fetch || server_name == self.config.server_name {
             return self.thumbnail_of_copy(server_name, media_id, size).await;
         }
-        if (self.store.get_media(server_name, media_id).await?).is_none() {
+        let fetched = (self.store.get_media(server_name, media_id).await?).is_none();
+        if fetched {
             self.fetch_remote_media_once(server_name, media_id).await?;
         }
         match self.thumbnail_of_copy(server_name, media_id, size).await {
             // The copy was removed meanwhile, or had lost its file.
+            // One that was fetched just now could not be kept, and would be lost again.
             Err(_)
-                if matches!(
-                    tokio::fs::try_exists(self.media_path(server_name, media_id)).await,
-                    Ok(false)
-                ) =>
+                if !fetched
+                    && matches!(
+                        tokio::fs::try_exists(self.media_path(server_name, media_id)).await,
+                        Ok(false)
+                    ) =>
             {
                 self.fetch_remote_media_once(server_name, media_id).await?;
                 self.thumbnail_of_copy(server_name, media_id, size).await

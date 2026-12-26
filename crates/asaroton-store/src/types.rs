@@ -373,8 +373,9 @@ pub struct StoredEvent {
     pub outlier: bool,
     /// Once the event has been redacted, `pdu` holds the redacted copy.
     pub redacted: bool,
-    /// The original thread of a redacted send, solely for its sender's implicit
-    /// read position. Never include it in the event or in relation summaries.
+    /// The original thread of a redacted send, for read positions alone: its sender's own, and
+    /// whether a receipt in a thread names an event of it. Never include it in the event or in
+    /// relation summaries.
     pub redacted_thread_root: Option<OwnedEventId>,
     /// When this server received the event (ms; for its own, when it made it).
     pub received_ts: Ts,

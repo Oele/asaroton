@@ -655,7 +655,7 @@ async fn purge_cache(
     .await?;
     let mut n = 0;
     for r in rows {
-        if !r.quarantined && s.delete_managed_media(&origin(&r.origin)?, &r.id).await? {
+        if (s.delete_unless_quarantined(&origin(&r.origin)?, &r.id)).await? {
             n += 1;
         }
     }

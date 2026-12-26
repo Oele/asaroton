@@ -105,9 +105,9 @@ impl Services {
             .await
     }
 
-    /// Waits for the turn to fetch a file of another server: who comes second finds the copy
-    /// that the first made (tracker #152).
-    pub async fn remote_media_turn(&self, server: &ServerName, media_id: &str) -> TxnTurn {
+    /// Waits for the turn to fetch a file of another server, or to remove a file: who comes second
+    /// finds the copy that the first made (tracker #152), or that there is none.
+    pub async fn media_turn(&self, server: &ServerName, media_id: &str) -> TxnTurn {
         self.txn_turns
             .take(format!("\nmedia\n{server}\n{media_id}"))
             .await

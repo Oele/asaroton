@@ -18,7 +18,8 @@ pub enum MediaHold {
     /// An administrator protected it.
     Protected,
     /// A user of this server has it as avatar, or an event that is not redacted names it. The edit
-    /// of an event that is redacted does not count.
+    /// of an event that is redacted does not count, nor does an event that this server did not
+    /// accept: nobody here is shown those.
     InUse,
     /// The events of before have not all been gone through, and it was here at the time.
     NotYetKnown,
@@ -145,7 +146,8 @@ macro_rules! event_media_store {
                     .push(concat!(
                         "), EXISTS (SELECT 1 FROM event_media n JOIN events e ON ",
                         $of_event,
-                        " WHERE e.original_json IS NULL AND n.media_id="
+                        " WHERE e.original_json IS NULL AND NOT e.rejected AND NOT e.soft_failed
+                             AND n.media_id="
                     ))
                     .push_bind(&file.media_id)
                     // An edit names the file again, but is not shown once the event that it edits is

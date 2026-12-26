@@ -472,6 +472,21 @@ async fn edited_files(db: &dyn Store, room: &Room<'_>) -> MediaInfo {
         room.put(&PersistEvent { state, ..event }).await;
         assert_eq!(hold(&file).await, Some(MediaHold::InUse), "{id}");
     }
+
+    // Nobody is shown an event that was not accepted, until it is after all.
+    let refused = upload(db, "refused", 999).await;
+    let mut event = room.build(ANN, &picture("refused"), None);
+    event.pdu = event.pdu.with_rejected(true);
+    room.put(&event).await;
+    assert_eq!(hold(&refused).await, None);
+    let accepted = [event.pdu.event_id().to_owned()];
+    assert_eq!(db.clear_rejected(&accepted).await.unwrap(), 1);
+    assert_eq!(hold(&refused).await, Some(MediaHold::InUse));
+    let unseen = upload(db, "unseen", 999).await;
+    let mut event = room.build(ANN, &picture("unseen"), None);
+    event.soft_failed = true;
+    room.put(&event).await;
+    assert_eq!(hold(&unseen).await, None);
     edited
 }
 
