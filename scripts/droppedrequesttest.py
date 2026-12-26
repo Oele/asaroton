@@ -287,7 +287,8 @@ def run(hs, peers):
     once("each to-device message is waiting for its device once", 2,
          query(f"SELECT {sql_json('content', 'marker')}, stream_id FROM to_device_messages WHERE event_type = 'm.test.again'"), answered=False)
     once("each delayed event is scheduled once, under the ID the second attempt was answered with", 3,
-         query("SELECT txn_id, delay_id FROM delayed_events"))
+         # A transaction ID counts within its room and event type, which are stored with it.
+         [(txn.rsplit(":", 1)[-1], delay_id) for txn, delay_id in query("SELECT txn_id, delay_id FROM delayed_events")])
 
     concurrent_retries(hs, peers["peer"], carol)
 
