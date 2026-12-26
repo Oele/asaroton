@@ -11,6 +11,9 @@ Vic's device follows a sliding sync connection with the account data extension. 
 over, Uma writes in a room they share and Vic sets a new ignore list a moment before or
 after; every list has to arrive on the connection within a few seconds, in order.
 
+Before that, on a server where nobody has set anything yet: a connection gets the push rules once,
+on both endpoints, and its next request waits until they change (tracker #561).
+
 Needs what scripts/fedlab.py needs. Takes about a minute.
 
 Usage: scripts/ssaccountdatatest.py [--keep] [ROUNDS]
@@ -21,14 +24,45 @@ from concurrent.futures import ThreadPoolExecutor
 from fedlab import check, run_lab
 
 SLIDING = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"
+V4 = "/_matrix/client/v4/sync"
 ROUNDS = int(next((a for a in sys.argv[1:] if a.isdigit()), 150))
 WITHIN = 5.0
+
+
+def nothing_set(hs, token):
+    """The push rules of a user without account data, on a server without any."""
+    def sync(path, pos, timeout):
+        body = {"conn_id": "rules", "extensions": {"account_data": {"enabled": True}}}
+        if path == V4:
+            body.update({"pos": pos, "timeout": timeout} if pos else {})
+        began = time.monotonic()
+        st, r = hs.req("POST", path + (f"?timeout={timeout}&pos={pos}" if pos and path == SLIDING else ""), body, token)
+        assert st == 200, (st, r)
+        return [e["type"] for e in r["extensions"].get("account_data", {}).get("global", [])], r["pos"], time.monotonic() - began
+
+    at = {}
+    for path in (SLIDING, V4):
+        got, at[path], _ = sync(path, None, 0)
+        check(got == ["m.push_rules"], f"{path}: a new connection gets the push rules ({got})")
+        for n in (1, 2):
+            got, at[path], took = sync(path, at[path], 1000)
+            check(got == [] and took > 0.8, f"and request {n} after that waits, without them ({got}, {took:.2f} s)")
+    st, r = hs.req("PUT", "/_matrix/client/v3/pushrules/global/override/.m.rule.master/enabled", {"enabled": True}, token)
+    assert st == 200, r
+    for path in (SLIDING, V4):
+        got, at[path], _ = sync(path, at[path], 5000)
+        check(got == ["m.push_rules"], f"{path}: a change of them comes ({got})")
+        got, at[path], took = sync(path, at[path], 1000)
+        check(got == [] and took > 0.8, f"and once ({got}, {took:.2f} s)")
+    st, r = hs.req("PUT", "/_matrix/client/v3/pushrules/global/override/.m.rule.master/enabled", {"enabled": False}, token)
+    assert st == 200, r
 
 
 def run(hs, peers):
     q = urllib.parse.quote
     vic, v = hs.register("vic")
     uma, u = hs.register("uma")
+    nothing_set(hs, v)
     st, r = hs.req("POST", "/_matrix/client/v3/createRoom", {"invite": [uma]}, v)
     assert st == 200, r
     room = r["room_id"]

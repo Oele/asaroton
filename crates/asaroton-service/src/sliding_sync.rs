@@ -1985,7 +1985,7 @@ impl Services {
         let mut global: Vec<Value> = Vec::new();
         let mut rooms: BTreeMap<OwnedRoomId, Vec<Value>> = BTreeMap::new();
         let pr_stream = self.push_rules_stream_id(user).await?;
-        if global_from == 0 || (pr_stream > global_from && pr_stream <= now.account_data) {
+        if previous.is_none() || (pr_stream > global_from && pr_stream <= now.account_data) {
             global.push(
                 json!({ "type": "m.push_rules", "content": self.push_rules_account_data(user).await? }),
             );
