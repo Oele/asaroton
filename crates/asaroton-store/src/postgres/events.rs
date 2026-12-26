@@ -95,13 +95,19 @@ async fn persist_one(
     // Idempotency: an event we already have is not written twice.
     if let Some(row) = sqlx::query(
         "SELECT stream_ordering, state_group, outlier, rejected, received_ts,
-                original_json IS NOT NULL AS redacted
+                original_json IS NOT NULL AS redacted, room_id
            FROM events WHERE event_id = $1",
     )
     .bind(pdu.event_id().as_str())
     .fetch_optional(&mut *conn)
     .await?
     {
+        // In rooms of version 1 and 2 the sender chooses the ID.
+        if row.get::<&str, _>("room_id") != room_id.as_str() {
+            return Err(Error::Refused(
+                "an event of another room has the same ID".into(),
+            ));
+        }
         let existing = PersistedEvent::new(
             pdu.event_id().to_owned(),
             row.get("stream_ordering"),
@@ -723,7 +729,10 @@ async fn resolve_state_group(
 ) -> Result<Option<i64>> {
     Ok(match state {
         EventState::Outlier => None,
-        EventState::Existing(g) => Some(*g),
+        EventState::Existing(g) => {
+            super::state::check_room_of_state(&mut *conn, room_id, Some(*g), &[]).await?;
+            Some(*g)
+        }
         EventState::New { prev, delta } => {
             Some(super::state::create_state_group(&mut *conn, room_id, *prev, delta).await?)
         }

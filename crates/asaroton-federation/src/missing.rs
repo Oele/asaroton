@@ -526,7 +526,7 @@ impl Federation {
             .states_and_auth_events(origin, pdu, rules, allowance)
             .await?;
         let _guard = self.services.lock_room(pdu.room_id()).await;
-        if self.is_placed(pdu.event_id()).await? {
+        if self.is_placed(pdu).await? {
             return Ok(());
         }
         let arrival = Arrival::Fetched {
@@ -639,7 +639,7 @@ impl Federation {
                             .get_events(prev.pdu.prev_events())
                             .await?
                             .iter()
-                            .any(|e| e.state_group.is_some())
+                            .any(|e| e.state_group.is_some() && e.pdu.room_id() == pdu.room_id())
                 }
             };
             if !known {
@@ -666,10 +666,19 @@ impl Federation {
         Ok(missing)
     }
 
-    /// Whether the event has its place in the timeline.
-    pub(crate) async fn is_placed(&self, id: &ruma::EventId) -> Result<bool> {
-        let stored = self.services.store.get_event(id).await?;
-        Ok(stored.is_some_and(|e| !e.outlier))
+    /// Whether the event has its place in the timeline. In rooms of version 1 and 2, where the
+    /// sender chooses the ID, there can be an event of another room with the same one: then
+    /// this one is refused.
+    pub(crate) async fn is_placed(&self, pdu: &Pdu) -> Result<bool> {
+        let Some(stored) = self.services.store.get_event(pdu.event_id()).await? else {
+            return Ok(false);
+        };
+        if stored.pdu.room_id() != pdu.room_id() {
+            return Err(Error::Rejected(
+                "an event of another room has the same ID".into(),
+            ));
+        }
+        Ok(!stored.outlier)
     }
 
     /// The join that began our stay in the room, going by the member of ours who has been in

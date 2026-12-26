@@ -114,9 +114,11 @@ pub struct Federation {
     pub(crate) previews: url_preview::Previews,
     /// History that is asked of other servers.
     pub(crate) history: backfill::History,
-    /// The state of `/state_ids` answers fetched while processing events, keyed by event: the
-    /// state at a gap is needed more than once while the events around it are processed.
-    state_at_cache: dashmap::DashMap<ruma::OwnedEventId, asaroton_core::state::StateMap>,
+    /// The state of `/state_ids` answers fetched while processing events, keyed by room and
+    /// event: the state at a gap is needed more than once while the events around it are
+    /// processed. An answer is about the room that was asked for, whatever room the event is in.
+    state_at_cache:
+        dashmap::DashMap<(ruma::OwnedRoomId, ruma::OwnedEventId), asaroton_core::state::StateMap>,
     /// Auth events a server could not give us, and when that was last tried.
     auth_misses: dashmap::DashMap<(ruma::OwnedServerName, ruma::OwnedEventId), std::time::Instant>,
     /// Events refused since the last hourly report because they were for a room this server
@@ -199,6 +201,7 @@ impl Federation {
         sender::start(Arc::clone(&fed));
         housekeeping::start(Arc::clone(&fed.services));
         recheck::start(&fed);
+        fed.report_foreign_state();
         start_local_workers(&fed.services, fed.outbound.clone());
         // Keep the event cache bounded.
         let cache_owner = Arc::clone(&fed);
