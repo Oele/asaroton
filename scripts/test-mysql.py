@@ -27,6 +27,7 @@ STORE_TESTS = {
     "mysql::device_lists::tests::device_lists_survive_reopen": ("device_lists", True),
     "mysql::device_settings::tests::sync_inbox_and_device_settings_survive_reopen": ("device_settings", True),
     "mysql::event_graph::tests::federation_graph_survives_reopen": ("event_graph", True),
+    "mysql::event_reads::tests::a_deleted_room_leaves_its_users_the_event_they_left_with": ("gone_rooms", False),
     "mysql::event_reads::tests::event_pages_and_lookups_survive_reopen": ("event_reads", True),
     "mysql::event_reads::tests::what_this_server_owes_the_others": ("own_events", False),
     "mysql::events::history_tests::outliers_promotions_and_reserved_backfill_survive_reopen": ("history", True),

@@ -462,7 +462,7 @@ impl Services {
         if req.since.is_some() && result.is_empty() && !req.timeout.is_zero() {
             let user_id = req.user_id.clone();
             let rooms: Vec<OwnedRoomId> = self
-                .memberships_with_announcements(&user_id)
+                .memberships_for_sync(&user_id, req.since)
                 .await?
                 .into_iter()
                 .map(|m| m.room_id)
@@ -594,6 +594,8 @@ impl Services {
         let filter = &req.filter;
 
         let mut all_memberships = self.store.memberships_for_user(user).await?;
+        self.add_gone_rooms(user, since, &mut all_memberships)
+            .await?;
         // A room that `createRoom` is still writing is not shown yet: asked after the
         // memberships were read, as `rooms::making` explains. This answer then also stops
         // short of the room's first event, so that the next one finds the room joined inside
@@ -865,7 +867,7 @@ impl Services {
                             since,
                             now,
                             since.is_none() || came_and_went,
-                            Some(m.stream_ordering),
+                            Some(m),
                             came_and_went,
                             &known,
                             &ignored,
@@ -1094,7 +1096,8 @@ impl Services {
         Ok(sharing)
     }
 
-    /// One room's delta. `leave_at` bounds the timeline for rooms the user left.
+    /// One room's delta. `left` is the membership that bounds the timeline of a room the user
+    /// is no longer in.
     #[allow(clippy::too_many_arguments)]
     async fn sync_room(
         &self,
@@ -1103,7 +1106,7 @@ impl Services {
         since: Option<SyncToken>,
         now: SyncToken,
         full_state: bool,
-        leave_at: Option<i64>,
+        left: Option<&Membership>,
         newly_joined: bool,
         known: &KnownMembers,
         ignored: &IgnoreList,
@@ -1113,6 +1116,7 @@ impl Services {
         let user = &req.user_id;
         let filter = &req.filter;
         let limit = filter.timeline_limit.min(1000);
+        let leave_at = left.map(|m| m.stream_ordering);
         let mut room = RoomSync::default();
 
         // Timeline: newest `limit` matching events in (since, upper], oldest first.
@@ -1185,14 +1189,14 @@ impl Services {
             );
         }
         // Our own leave (or a kick/rejection) of a room we never had state for is an outlier,
-        // which the timeline query skips; the client still needs to see it.
-        if leave_at.is_some()
+        // which the timeline query skips; the client still needs to see it. So is that of a room
+        // that is gone.
+        if let Some(m) = left
             && !events.iter().any(|e| {
                 e.pdu.event_type() == &ruma::events::TimelineEventType::RoomMember
                     && e.pdu.state_key() == Some(user.as_str())
             })
-            && let Some(m) = self.store.get_membership(room_id, user).await?
-            && let Some(ev) = self.store.get_event(&m.event_id).await?
+            && let Some(ev) = self.membership_event(m).await?
             && ev.outlier
         {
             events.push(ev);

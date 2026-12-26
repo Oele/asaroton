@@ -493,6 +493,15 @@ impl RoomStore for PostgresStore {
         .bind(crate::KEPT_PDU)
         .execute(&mut *tx)
         .await?;
+        sqlx::query(crate::gone_rooms::DROP_OLD)
+            .bind(r)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(crate::gone_rooms::KEEP)
+            .bind(r)
+            .bind(now_ts())
+            .execute(&mut *tx)
+            .await?;
         // Tables keyed by event: find the room's event IDs first.
         for sql in [
             "DELETE FROM event_edges WHERE event_id IN (SELECT event_id FROM events WHERE room_id = $1)",

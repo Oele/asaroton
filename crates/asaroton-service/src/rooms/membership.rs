@@ -721,8 +721,11 @@ impl Services {
             )),
             Some(_) => {
                 self.store.set_forgotten(room_id, user, true).await?;
+                self.store.forget_gone_room(room_id, user).await?;
                 Ok(())
             }
+            // The room was deleted, or was never there.
+            None if self.store.forget_gone_room(room_id, user).await? => Ok(()),
             None => Err(Error::not_found("You have never been in this room.")),
         }
     }

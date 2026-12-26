@@ -61,6 +61,15 @@ impl SqliteStore {
             .bind(crate::KEPT_PDU)
             .execute(&mut *tx)
             .await?;
+            sqlx::query(crate::gone_rooms::DROP_OLD)
+                .bind(room)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(crate::gone_rooms::KEEP)
+                .bind(room)
+                .bind(crate::now_ts())
+                .execute(&mut *tx)
+                .await?;
         }
         for stmt in [
             "DELETE FROM event_auth WHERE event_id IN purge_event_ids",

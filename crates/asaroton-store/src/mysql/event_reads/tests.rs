@@ -431,6 +431,18 @@ async fn event_pages_and_lookups_survive_reopen() {
     reader.close().await;
 }
 
+#[path = "../../../tests/fixtures/gone_rooms.rs"]
+mod gone_rooms;
+
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_gone_rooms_test"]
+async fn a_deleted_room_leaves_its_users_the_event_they_left_with() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    let db = MySqlStore::connect(&url, 4).await.unwrap();
+    gone_rooms::check(&db).await;
+    db.close().await;
+}
+
 #[path = "../../../tests/fixtures/own_events.rs"]
 mod own_events;
 

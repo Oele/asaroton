@@ -153,6 +153,8 @@ impl Streams {
     /// `committed` has to have been read before this is called.
     pub(crate) fn settled(&self, stream: SyncStream, committed: i64) -> i64 {
         let mut state = self.state(stream);
+        // Rows can be gone again: a room that is deleted takes its events with it.
+        let committed = committed.max(state.written);
         let settled = match state.lowest_floor(stream) {
             Some(lowest) => committed.min(lowest),
             None => committed,
@@ -316,6 +318,25 @@ mod tests {
         assert_eq!(streams.settled(Stream::Receipts, 9), 9);
         // Rows that were deleted do not take the position back either.
         assert_eq!(streams.settled(Stream::Receipts, 2), 9);
+    }
+
+    #[test]
+    fn a_position_is_reported_though_its_row_is_gone() {
+        let streams = Streams::default();
+        streams.seed(Stream::Events, 10);
+        let mut first = streams.writing(Stream::Events);
+        first.wrote(12);
+        drop(first);
+        assert_eq!(streams.settled(Stream::Events, 9), 12);
+        // Not above what is under way.
+        let mut second = streams.writing(Stream::Events);
+        let mut third = streams.writing(Stream::Events);
+        third.wrote(14);
+        drop(third);
+        assert_eq!(streams.settled(Stream::Events, 9), 12);
+        second.wrote(13);
+        drop(second);
+        assert_eq!(streams.settled(Stream::Events, 9), 14);
     }
 
     #[test]

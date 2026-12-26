@@ -1235,7 +1235,7 @@ impl Services {
         if base.is_some() && result.quiet && !req.timeout.is_zero() {
             let user_id = req.user_id.clone();
             let rooms: Vec<OwnedRoomId> = self
-                .memberships_with_announcements(&user_id)
+                .memberships_for_sync(&user_id, base.as_ref().map(|b| b.token))
                 .await?
                 .into_iter()
                 .map(|m| m.room_id)
@@ -1338,7 +1338,7 @@ impl Services {
         // Invites are hidden while the user refuses all invites.
         let invites_blocked = self.invites_blocked(user).await?;
         let mut memberships: Vec<Membership> = self
-            .memberships_with_announcements(user)
+            .memberships_for_sync(user, since)
             .await?
             .into_iter()
             // A forgotten room is not shown, except once to a connection that showed it before
@@ -2508,7 +2508,7 @@ impl Services {
                     e.pdu.event_type() == &TimelineEventType::RoomMember
                         && e.pdu.state_key() == Some(user.as_str())
                 })
-                && let Some(ev) = self.store.get_event(&m.event_id).await?
+                && let Some(ev) = self.membership_event(m).await?
                 && ev.outlier
             {
                 events.push(ev);
@@ -2605,12 +2605,9 @@ impl Services {
                 // Never a member: no room state, but the user's own membership event is
                 // always theirs. Clients built on the Rust SDK learn that an invite was
                 // declined from this event in `required_state`, not from the timeline.
-                (None, _) if full || lower.is_some_and(|l| l < upper) => self
-                    .store
-                    .get_event(&m.event_id)
-                    .await?
-                    .into_iter()
-                    .collect(),
+                (None, _) if full || lower.is_some_and(|l| l < upper) => {
+                    self.membership_event(m).await?.into_iter().collect()
+                }
                 _ => Vec::new(),
             }
         } else if full {
@@ -2686,7 +2683,7 @@ impl Services {
         let reported_gone = left && (initial || track.is_none_or(|t| t.membership != m.membership));
         if reported_gone
             && !state.iter().any(&own)
-            && let Some(ev) = self.store.get_event(&m.event_id).await?
+            && let Some(ev) = self.membership_event(m).await?
             && required_state_matches(&sel.required_state, &ev, user, |_| false)
         {
             state.push(ev);
@@ -2728,8 +2725,8 @@ impl Services {
                     .state_content_at(group, StateEventType::RoomAvatar)
                     .await?
                     .and_then(|c| c.get("url").and_then(Value::as_str).map(str::to_owned));
+                (out.name_cleared, out.avatar_cleared) = cleared(shown_before, &out);
             }
-            (out.name_cleared, out.avatar_cleared) = cleared(shown_before, &out);
             out.timeline = events;
             return Ok(out);
         }

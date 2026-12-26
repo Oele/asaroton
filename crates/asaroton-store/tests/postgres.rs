@@ -5916,6 +5916,14 @@ async fn who_is_put_out_of_a_room_has_left_it(pool: PgPool) {
     departures::check(&PostgresStore::from_pool(pool)).await;
 }
 
+#[path = "fixtures/gone_rooms.rs"]
+mod gone_rooms;
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_deleted_room_leaves_its_users_the_event_they_left_with(pool: PgPool) {
+    gone_rooms::check(&PostgresStore::from_pool(pool)).await;
+}
+
 #[path = "fixtures/own_events.rs"]
 mod own_events;
 

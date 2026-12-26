@@ -80,6 +80,7 @@ impl MySqlStore {
             .bind(pk)
             .execute(&mut *tx)
             .await?;
+            keep_leaves(&mut tx, pk).await?;
         }
         for statement in [
             "DELETE a FROM events_awaiting_auth a
@@ -191,6 +192,34 @@ impl MySqlStore {
         tx.commit().await?;
         Ok(count)
     }
+}
+
+/// As `gone_rooms::DROP_OLD` and `gone_rooms::KEEP`.
+async fn keep_leaves(tx: &mut Transaction<'_, MySql>, pk: Option<i64>) -> Result<()> {
+    sqlx::query(
+        "DELETE g FROM gone_rooms g JOIN rooms r ON r.room_hash=g.room_hash
+          JOIN room_memberships m ON m.room_pk=r.id AND m.user_hash=g.user_hash
+          WHERE r.id=?",
+    )
+    .bind(pk)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO gone_rooms
+                (user_id,room_id,room_version,event_id,json,stream_ordering,deleted_ts)
+         SELECT m.user_id,r.room_id,r.room_version,e.event_id,e.json,m.stream_ordering,?
+           FROM room_memberships m JOIN rooms r ON r.id=m.room_pk
+           JOIN events e ON e.id=m.event_pk
+          WHERE m.room_pk=? AND NOT m.forgotten
+            AND CAST(m.membership AS BINARY) IN (_binary'leave',_binary'ban')
+            AND EXISTS (SELECT 1 FROM users u JOIN devices d ON d.user_pk=u.id
+                         WHERE u.user_hash=m.user_hash AND u.user_id=m.user_id)",
+    )
+    .bind(crate::now_ts())
+    .bind(pk)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 async fn delete_room_records(

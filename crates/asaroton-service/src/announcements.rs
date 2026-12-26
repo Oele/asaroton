@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use crate::{
     Error, Result, Services,
     rooms::{create::CreateRoomRequest, membership::OtherMembership},
+    sync::SyncToken,
 };
 
 const MANAGEMENT_ACCOUNT: &str = "io.asaroton.internal.announcements";
@@ -218,12 +219,15 @@ impl Services {
         )
     }
 
-    /// Keep synthetic readership out of the membership tables, presence and joined-member lists.
-    pub(crate) async fn memberships_with_announcements(
+    /// Every membership that a sync from `since` may be about. Synthetic readership is added
+    /// here and kept out of the membership tables, presence and joined-member lists.
+    pub(crate) async fn memberships_for_sync(
         &self,
         user: &UserId,
+        since: Option<SyncToken>,
     ) -> Result<Vec<Membership>> {
         let mut list = self.store.memberships_for_user(user).await?;
+        self.add_gone_rooms(user, since, &mut list).await?;
         self.add_announcement_memberships(user, &mut list).await?;
         Ok(list)
     }

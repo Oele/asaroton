@@ -104,6 +104,7 @@ const TABLE_VERSIONS: &[(&str, i64)] = &[
     ("waiting_redactions", 47),
     ("event_media", 52),
     ("unfinished_departures", 56),
+    ("gone_rooms", 57),
 ];
 
 pub(super) const CREATE_HISTORY: &str = "CREATE TABLE IF NOT EXISTS asaroton_mysql_migrations (

@@ -294,6 +294,7 @@ rebind its TCP port. Programs outside the lab can still claim the TCP port indep
 | `scripts/rtctest.py` | The MatrixRTC endpoints against a local LiveKit (see the note on its key in the script) |
 | `scripts/fedrtctest.py` | A call across two homeservers: tokens for the other server's SFU (in-process), the legacy flow, which token service an OpenID token is for, the errors (fedlab's `run_pair`) |
 | `scripts/forgetleavetest.py` | A room left and forgotten on one device is shown as left, once, to another device's sliding sync connection; invite and joined, both dialects. |
+| `scripts/goneroomtest.py` | A room that an administrator deleted is told as left, once, to the devices of its members, waiting or away, over `/sync` and both sliding sync endpoints: nothing else of the room, not in a first sync, not after `/forget`, not after a new join or invite. `--sqlite` and `--mysql`. |
 | `scripts/reinvitetest.py` | A new invite after one declined and forgotten at once reaches sliding sync, unstable and v4. |
 | `scripts/quarantinetest.py` | Quarantined media is served nowhere, cached thumbnails included. |
 | `scripts/forgettest.py` | `/forget` is refused while an invite or knock is pending and works once rejected or withdrawn. |
