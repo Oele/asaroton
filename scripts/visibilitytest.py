@@ -14,7 +14,9 @@ one that shows its members who is invited:
     of the client leaves out the event that says so; so do `/context` and `/sync`;
   * `/search` finds nothing in what is hidden, and neither its count nor its pages say that there
     was something; the events around a result are those that the searcher may see;
-  * a member sees all of this, as before.
+  * a member sees all of this, as before;
+  * a message counts as a reply, an edit or a reference only in the room of what it answers, and
+    a deletion works only there.
 
 Needs what scripts/fedlab.py needs. Takes about ten seconds.
 
@@ -201,6 +203,33 @@ def run(hs, peers):
     check(len(found) == 4 and more, f"Alice finds all of it ({len(found)}, {count})")
     found, count, more, _ = search("pearwood", a, 4, batch=more)
     check(len(found) == 2 and not more, f"over two pages ({len(found)}, {count})")
+
+
+    # ---------------------------------------------------------------- relations to another room
+    room, here = create(name="here")
+    root = say(here, "root")
+    early = reply(here, root, "early reply")
+    for visibility in ("joined", "world_readable"):
+        # Carol is not in the room, and makes one of her own.
+        other = call("POST", f"{API}/createRoom", {"preset": "public_chat", "room_version": "11", "initial_state": [
+            {"type": "m.room.history_visibility", "state_key": "", "content": {"history_visibility": visibility}}]}, c)["room_id"]
+        elsewhere = f"{API}/rooms/{quote(other)}"
+        call("POST", f"{elsewhere}/join", {}, a)
+        reply(elsewhere, root, "from elsewhere", c)
+        say(elsewhere, "from elsewhere", c, **{"m.relates_to": {"rel_type": "m.reference", "event_id": root}})
+        # An edit counts only when it is by the same sender.
+        edit(elsewhere, root, "from elsewhere", a)
+        hs.req("PUT", f"{elsewhere}/redact/{quote(early)}/{uuid.uuid4().hex}", {}, c)
+        for name, shown in (("the message", call("GET", f"{here}/event/{quote(root)}", None, a)),
+                            ("paging back", next(e for e in pages(here, a)[0] if e["event_id"] == root)),
+                            ("the threads", call("GET", f"{here.replace('/v3/', '/v1/')}/threads", None, a)["chunk"][0])):
+            found = shown.get("unsigned", {}).get("m.relations", {})
+            thread = found.get("m.thread", {})
+            check(list(found) == ["m.thread"] and thread["latest_event"]["event_id"] == early and thread["count"] == 1
+                  and thread["latest_event"]["content"].get("body") == "early reply",
+                  f"{name} has nothing of a room that is {visibility} ({ {k: v.get('count', '') for k, v in found.items()} })")
+        st, found = threads(elsewhere, a)
+        check(st == 200 and not found, f"and that room has no thread of this one ({st}, {len(found)})")
 
 
 if __name__ == "__main__":
