@@ -1222,7 +1222,10 @@ impl Federation {
             } else {
                 services.notify_room_event(&pdu, persisted.stream_ordering);
             }
-            services.rtc_on_event(&pdu);
+            // Old history says nothing about who is in a call now.
+            if !backfilled {
+                services.rtc_on_event(&pdu);
+            }
             self.welcome_joining_server(&room_id, &pdu).await;
             if delta_applied && pdu.is_state() {
                 self.recheck_soft_failed_sticky(&room_id).await;

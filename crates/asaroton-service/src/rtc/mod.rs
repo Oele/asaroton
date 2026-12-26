@@ -20,7 +20,10 @@ use asaroton_core::Pdu;
 use asaroton_store::{DelegatedLeave, RtcParticipant, now_ts};
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use reqwest::Url;
-use ruma::{OwnedRoomId, OwnedServerName, OwnedUserId, RoomId, ServerName, UserId};
+use ruma::{
+    OwnedRoomId, OwnedServerName, OwnedUserId, RoomId, ServerName, UserId,
+    events::room::member::MembershipState,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -802,8 +805,9 @@ impl Services {
 
     // --------------------------------------------------------------------- membership changes
 
-    /// A membership event was persisted: a user who left or was removed is also removed
-    /// from the SFU rooms this server issued tokens for.
+    /// A membership event was persisted: a user who is no longer in the room by it is also
+    /// removed from the SFU rooms this server issued tokens for. The event alone does not tell:
+    /// they may have joined again since, or the state of the room may have another in its place.
     pub fn rtc_on_event(&self, pdu: &Pdu) {
         let Some(rooms) = self.rtc.rooms() else {
             return;
@@ -825,15 +829,21 @@ impl Services {
         let rooms = Arc::clone(rooms);
         let room_id = pdu.room_id().to_owned();
         tokio::spawn(async move {
-            if let Err(e) = remove_user(
-                &*store,
-                &*rooms,
-                &room_id,
-                &user_id,
-                "no longer in the room",
-            )
-            .await
-            {
+            let removed = async {
+                let now = store.get_membership(&room_id, &user_id).await?;
+                if now.is_some_and(|m| m.membership == MembershipState::Join) {
+                    return Ok(());
+                }
+                remove_user(
+                    &*store,
+                    &*rooms,
+                    &room_id,
+                    &user_id,
+                    "no longer in the room",
+                )
+                .await
+            };
+            if let Err(e) = removed.await {
                 tracing::warn!(error = %e, "removing SFU participants after membership change failed");
             }
         });
