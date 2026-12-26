@@ -741,6 +741,11 @@ needs `none`), or for labs into a directory as `.eml` files (`transport = "direc
 rules out a setgid `sendmail`; use SMTP to the local mail server instead. Password reset by
 email is available on the embedded OAuth server when both `[oauth]` and `[email]` are enabled.
 
+Whether an address is on an account here is told to nobody but its owner. A request for a code for
+such an address is answered like any other, where the specification has `M_THREEPID_IN_USE`, and the
+mail says that it is on an account. A sign-in with an address that is refused gets the same answer
+after the same time, whether there is such an account or not.
+
 With `[email]` enabled, a Matrix client can sign in with a verified address and a password
 by sending an `m.id.thirdparty` identifier with `medium` set to `email`. Use the mailbox
 local-part as it appears in the verified address list. Domain names are case-insensitive.
