@@ -220,8 +220,8 @@ compare("joined members per room",
         f"SELECT room_id, count(*) FROM current_state_events WHERE room_id = ANY({arr}) AND type = 'm.room.member' AND membership = 'join' GROUP BY 1",
         f"SELECT room_id, count(*) FROM current_state_events WHERE room_id = ANY({arr}) AND event_type = 'm.room.member' AND membership = 'join' GROUP BY 1")
 compare("forward extremities per room",
-        f"SELECT room_id, string_agg(event_id, ',' ORDER BY event_id) FROM event_forward_extremities WHERE room_id = ANY({arr}) GROUP BY 1",
-        f"SELECT room_id, string_agg(event_id, ',' ORDER BY event_id) FROM forward_extremities WHERE room_id = ANY({arr}) GROUP BY 1")
+        f"SELECT room_id, string_agg(event_id, ',' ORDER BY event_id COLLATE \"C\") FROM event_forward_extremities WHERE room_id = ANY({arr}) GROUP BY 1",
+        f"SELECT room_id, string_agg(event_id, ',' ORDER BY event_id COLLATE \"C\") FROM forward_extremities WHERE room_id = ANY({arr}) GROUP BY 1")
 compare("latest event per room",
         f"SELECT room_id, max(stream_ordering) FROM events WHERE room_id = ANY({arr}) GROUP BY 1",
         f"SELECT room_id, max(stream_ordering) FROM events WHERE room_id = ANY({arr}) GROUP BY 1")
