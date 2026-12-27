@@ -1,13 +1,15 @@
 //! What this server owes the others: its events after a position of the stream, its sticky
-//! events of a room among more of others, and what is queued when a room is removed. Every
-//! database has to say the same (tracker #564, #565, #571).
+//! events of a room among more of others, and what is queued when a room is removed, which takes
+//! in no events after that. Every database has to say the same (tracker #564, #565, #571, #610).
 use asaroton_core::{
     Pdu, SigningKey,
     builder::PduBuilder,
     canonical, room_version,
     sticky::{Sticky, StickyMarker},
 };
-use asaroton_store::{EventState, KEPT_PDU, OutboxKind, PersistEvent, RoomInfo, Store, now_ts};
+use asaroton_store::{
+    Error, EventState, KEPT_PDU, OutboxKind, PersistEvent, RoomInfo, Store, now_ts,
+};
 use ruma::{
     MilliSecondsSinceUnixEpoch, OwnedUserId, RoomId, RoomVersionId, events::TimelineEventType,
     room_id, server_name,
@@ -130,4 +132,19 @@ pub(crate) async fn check(db: &dyn Store) {
     let kept = json!({ "edu_type": KEPT_PDU, "content": { "pdu": pdu } });
     assert_eq!(queued[1].kind, OutboxKind::Edu(kept));
     assert!(db.get_event(last.event_id()).await.unwrap().is_none());
+
+    // What another server says of the room after that is not stored.
+    let late = PersistEvent {
+        pdu: message(room, "@bob:there.test", "late", now),
+        state: EventState::Outlier,
+        soft_failed: false,
+        backfilled: false,
+        stream_ordering: None,
+        current_state_delta: None,
+        forward_extremities: None,
+    };
+    let refused = db.persist_event(late.clone()).await;
+    assert!(matches!(refused, Err(Error::NotFound("room"))));
+    let refused = db.persist_events(vec![late]).await;
+    assert!(matches!(refused, Err(Error::NotFound("room"))));
 }

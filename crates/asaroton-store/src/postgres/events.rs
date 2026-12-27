@@ -57,6 +57,8 @@ impl PostgresStore {
         let streams = self.streams().await?;
         // The connection before the registration: waiting for one is no part of the write.
         let mut tx = crate::begin_event_transaction(self.begin()).await?;
+        // Neither is waiting for a room that is being deleted.
+        hold_rooms(&mut tx, &events).await?;
         let mut writing = events.iter().any(takes_a_place_in_the_stream).then(|| {
             if events.len() > streams::MANY {
                 streams.writing_within(Stream::Events, streams::PATIENCE_WITH_MANY)
@@ -86,6 +88,21 @@ impl PostgresStore {
         }
         Ok(out)
     }
+}
+
+/// A room that was deleted takes in nothing more: what another server still says of it would stay
+/// here for good. While this transaction lasts, `purge_room` waits, so it sees what is written.
+async fn hold_rooms(conn: &mut PgConnection, events: &[PersistEvent]) -> Result<()> {
+    let rooms: std::collections::BTreeSet<&str> =
+        events.iter().map(|e| e.pdu.room_id().as_str()).collect();
+    let held = sqlx::query("SELECT FROM rooms WHERE room_id = ANY($1) FOR KEY SHARE")
+        .bind(rooms.iter().copied().collect::<Vec<_>>())
+        .fetch_all(conn)
+        .await?;
+    if held.len() < rooms.len() {
+        return Err(Error::NotFound("room"));
+    }
+    Ok(())
 }
 
 async fn persist_one(
