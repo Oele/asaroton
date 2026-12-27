@@ -65,10 +65,6 @@ impl Default for ShutdownRoom {
 }
 
 impl Services {
-    pub async fn has_account_rates(&self) -> bool {
-        !self.account_rates.read().await.is_empty()
-    }
-
     pub async fn account_rate(&self, user: &UserId) -> Option<(u32, u32)> {
         self.account_rates.read().await.get(user.as_str()).copied()
     }

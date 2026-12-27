@@ -1,8 +1,9 @@
-//! Request rate limiting: token buckets per client address (logins, registrations) or per
-//! access token (sending, joining, inviting); each user of an application service has its own.
+//! Request rate limiting: token buckets per client address (logins, registrations) or per user
+//! (sending, joining, inviting), whatever the access token.
 //! Exceeding a bucket answers `M_LIMIT_EXCEEDED` with `retry_after_ms`, as the spec requires.
 
 use std::{
+    collections::HashSet,
     net::SocketAddr,
     time::{Duration, Instant},
 };
@@ -64,6 +65,12 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 impl Limiter {
     /// Take one token from the bucket, or say how long until one is available.
     fn check(&self, class: Class, key: &str, rate: Rate) -> Result<(), u64> {
+        self.take(class, key, rate, 1)
+    }
+
+    /// Take `count` tokens from the bucket, or none and say how long until there are as many.
+    fn take(&self, class: Class, key: &str, rate: Rate, count: u32) -> Result<(), u64> {
+        let count = f64::from(count);
         let now = Instant::now();
         self.sweep(now);
         let mut entry = self
@@ -77,16 +84,16 @@ impl Limiter {
         let elapsed = now.duration_since(entry.last).as_secs_f64();
         entry.tokens = (entry.tokens + elapsed * rate.per_second).min(f64::from(rate.burst));
         entry.last = now;
-        let allowed = entry.tokens >= 1.0;
+        let allowed = entry.tokens >= count;
         if allowed {
-            entry.tokens -= 1.0;
+            entry.tokens -= count;
         }
         let missing = (f64::from(rate.burst) - entry.tokens) / rate.per_second.max(1e-9);
         entry.full_at = now + Duration::from_secs_f64(missing.clamp(0.0, 86_400.0));
         if allowed {
             Ok(())
         } else {
-            let wait = (1.0 - entry.tokens) / rate.per_second.max(1e-9);
+            let wait = (count - entry.tokens) / rate.per_second.max(1e-9);
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             Err((wait * 1000.0).ceil().max(1.0) as u64)
         }
@@ -247,7 +254,7 @@ pub async fn middleware(
     {
         return next.run(req).await;
     }
-    let (mut rate, mut key) = match class {
+    let (rate, key) = match class {
         // Not told by the path: a preview made before costs nothing.
         Class::Preview | Class::Call | Class::CallOrigin => return next.run(req).await,
         Class::Login => (
@@ -277,38 +284,23 @@ pub async fn middleware(
                 Class::Join => limits.joins,
                 _ => limits.invites,
             };
-            let key = match (&masqueraded, &token) {
-                (Some(user), _) => format!("user:{user}"),
-                (None, Some(t)) => format!("tok:{}", token_key(t)),
-                (None, None) => format!(
-                    "ip:{}",
-                    client_ip(req.headers(), addr, limits.trust_x_forwarded_for)
-                ),
+            // Per user, so that logging in more often or refreshing a token gives no more.
+            let user = match (masqueraded, token) {
+                (None, Some(token)) => {
+                    (app.auth.authenticate(&token).await.ok()).map(|s| s.user_id)
+                }
+                (user, _) => user,
             };
-            (rate, key)
+            // Without one it is refused later on.
+            let Some(user) = user else {
+                return next.run(req).await;
+            };
+            let Some(rate) = user_rate(&app, &user, rate).await else {
+                return next.run(req).await;
+            };
+            (rate, format!("user:{user}"))
         }
     };
-    if !matches!(class, Class::Login | Class::Register | Class::Directory)
-        && app.has_account_rates().await
-    {
-        let user = match (masqueraded, token) {
-            (None, Some(token)) => (app.auth.authenticate(&token).await.ok()).map(|s| s.user_id),
-            (user, _) => user,
-        };
-        if let Some(user) = user
-            && let Some((per_second, burst)) = app.account_rate(&user).await
-        {
-            if per_second == 0 {
-                return next.run(req).await;
-            }
-            rate = Rate {
-                per_second: f64::from(per_second),
-                burst,
-            };
-            // Additional devices for an overridden account share its allowance.
-            key = format!("user:{user}");
-        }
-    }
     match app.limiter.check(class, &key, rate) {
         Ok(()) => next.run(req).await,
         Err(retry_after_ms) => {
@@ -326,6 +318,47 @@ pub async fn middleware(
             resp
         }
     }
+}
+
+/// The rate for this user: one of its own that an administrator gave it, or else `rate`. `None` when
+/// the administrator freed it.
+async fn user_rate(app: &AppState, user: &UserId, rate: Rate) -> Option<Rate> {
+    match app.account_rate(user).await {
+        Some((0, _)) => None,
+        Some((per_second, burst)) => Some(Rate {
+            per_second: f64::from(per_second),
+            burst,
+        }),
+        None => Some(rate),
+    }
+}
+
+/// Counts the invitations that come with a new room, before it is made, like those to a room that
+/// is there. More of them than one may send at once are refused for good, and not to be tried
+/// again later.
+pub(crate) async fn count_invites(
+    app: &AppState,
+    sender: &asaroton_auth::Sender,
+    invited: &[OwnedUserId],
+) -> crate::Result<()> {
+    let limits = &app.config.rate_limits;
+    let others = invited.iter().filter(|user| **user != sender.user_id);
+    let count = others.collect::<HashSet<_>>().len();
+    if count == 0 || !limits.enabled || is_exempt(app, sender).await {
+        return Ok(());
+    }
+    let Some(rate) = user_rate(app, &sender.user_id, limits.invites).await else {
+        return Ok(());
+    };
+    let count = u32::try_from(count).unwrap_or(u32::MAX);
+    if count > rate.burst {
+        return Err(crate::Error::invalid_param(format!(
+            "At most {} people can be invited along with a new room. Invite the others when it is there.",
+            rate.burst
+        )));
+    }
+    let key = format!("user:{}", sender.user_id);
+    (app.limiter.take(Class::Invite, &key, rate, count)).map_err(|wait| limited(wait).into())
 }
 
 /// Whether nothing is counted for this sender: an application service that opted out, or an account
@@ -410,17 +443,6 @@ pub(crate) fn count_call_from(
     let address = client_ip(headers, addr, limits.trust_x_forwarded_for);
     let key = format!("ip:{address}");
     count(app, Class::CallOrigin, &key, limits.calls_per_origin)
-}
-
-/// Tokens are secrets: bucket keys hold a hash of them, not the token.
-fn token_key(token: &str) -> String {
-    use sha2::{Digest, Sha256};
-    use std::fmt::Write as _;
-    let digest = Sha256::digest(token.as_bytes());
-    digest.iter().take(16).fold(String::new(), |mut out, b| {
-        let _ = write!(out, "{b:02x}");
-        out
-    })
 }
 
 #[cfg(test)]
@@ -553,5 +575,11 @@ mod tests {
         };
         assert!(l.check(Class::Login, "ip", slow).is_ok());
         assert!(l.check(Class::Login, "ip", slow).unwrap_err() > 0);
+        // Several at once: all or none.
+        let slow = Rate { burst: 5, ..slow };
+        assert!(l.take(Class::Invite, "k", slow, 3).is_ok());
+        let wait = l.take(Class::Invite, "k", slow, 3).unwrap_err();
+        assert!((990_000..=1_000_000).contains(&wait), "{wait}");
+        assert!(l.take(Class::Invite, "k", slow, 2).is_ok());
     }
 }

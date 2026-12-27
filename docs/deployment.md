@@ -495,9 +495,11 @@ proxy; Asaroton answers them with an error when delegation is on. Clients discov
 ## Operations
 
 - `rate_limiting`: token buckets per client address (logins, registration, and the public room
-  list and room summaries for who is not signed in: `directory`), per access
-  token (sends, joins, invites) and per user (link previews that have to be made), returning
-  `M_LIMIT_EXCEEDED` with `retry_after_ms`. An application service that acts as one of its
+  list and room summaries for who is not signed in: `directory`) and per user, on all devices
+  together (sends, joins, invites and link previews that have to be made), returning
+  `M_LIMIT_EXCEEDED` with `retry_after_ms`. The people invited along with a new room count as
+  invites as well, and there can be no more of them than the `burst` of `invites` (10 by
+  default). An application service that acts as one of its
   users is counted per user, unless its registration has `rate_limited: false`; what it does
   as itself is not counted.
   For calls there are two: `calls`, per user, for the tokens to join one and the delayed
