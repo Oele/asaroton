@@ -32,6 +32,9 @@ pub enum Class {
     /// Signing somebody's key. At the rate of messages, from a bucket of its own: who verifies
     /// somebody right after sending much is not to be left with half of it.
     Signature,
+    /// Looking for the event of a moment, here and on other servers. At the rate of messages, from
+    /// a bucket of its own.
+    Moment,
     /// Making the preview of a link, which the handler counts ([`preview_counter`]).
     Preview,
     /// A token for a call, or handing over a leave, by one user. The handler counts it, as it
@@ -121,6 +124,9 @@ fn classify(method: &Method, path: &str) -> Option<Class> {
                 || rest.starts_with("im.nheko.summary/") =>
         {
             Some(Class::Directory)
+        }
+        Method::GET if rest.starts_with("rooms/") && rest.ends_with("/timestamp_to_event") => {
+            Some(Class::Moment)
         }
         Method::POST if rest == "login" => Some(Class::Login),
         Method::POST if rest == "register" => Some(Class::Register),
@@ -266,9 +272,9 @@ pub async fn middleware(
                 client_ip(req.headers(), addr, limits.trust_x_forwarded_for)
             ),
         ),
-        Class::Message | Class::Join | Class::Invite | Class::Signature => {
+        Class::Message | Class::Join | Class::Invite | Class::Signature | Class::Moment => {
             let rate = match class {
-                Class::Message | Class::Signature => limits.messages,
+                Class::Message | Class::Signature | Class::Moment => limits.messages,
                 Class::Join => limits.joins,
                 _ => limits.invites,
             };
@@ -481,6 +487,13 @@ mod tests {
             classify(&Method::POST, "/_matrix/client/v3/keys/signatures/upload"),
             Some(Class::Signature)
         );
+        for moment in [
+            "/_matrix/client/v1/rooms/!a:b/timestamp_to_event",
+            "/_matrix/client/unstable/org.matrix.msc3030/rooms/!a:b/timestamp_to_event",
+        ] {
+            let class = classify(&Method::GET, moment);
+            assert_eq!(class, Some(Class::Moment), "{moment}");
+        }
         for delayed in [
             "/_matrix/client/v3/rooms/!a:b/delayed_event/m.room.message/t1",
             "/_matrix/client/unstable/org.matrix.msc4140/rooms/!a:b/delayed_event/m.room.message/t1",

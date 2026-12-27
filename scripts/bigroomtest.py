@@ -9,6 +9,7 @@ longer than the one for the small room: nothing reads every member to say someth
   up on its own: `prev_content` and `replaces_state` name the membership before it.
 - Sliding sync, on `/v4/sync` and the unstable endpoint: an answer with one message, with a new
   display name, and with nothing; the number of members is right.
+- `/timestamp_to_event`, where the large room has 65,536 events more (copied in the database).
 
 Needs what scripts/fedlab.py needs. Takes about a minute.
 
@@ -17,7 +18,7 @@ Usage: scripts/bigroomtest.py [--members N] [--keep]     (--keep leaves the work
 import itertools, json, re, sys, time, urllib.request
 from urllib.parse import quote
 
-from fedlab import check, run_lab, signed_event
+from fedlab import BACKEND, base, changed, check, run_lab, signed_event
 
 API, FED = "/_matrix/client/v3", "/_matrix/federation"
 V4, UNSTABLE = "/_matrix/client/v4/sync", "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"
@@ -138,6 +139,27 @@ def run(hs, peers):
         check(len(got) == 50 and fits == [(e["content"]["displayname"], e["event_id"]) for e in got[1:]],
               f"each membership on a filtered page names the one before it, in the {name} room")
     quick("a filtered page of 50 memberships", page)
+
+    # -- the event of a moment
+    for path in rooms.values():
+        note = ok("PUT", f"{path}/send/org.example.note/n", {})["event_id"]
+    first, events, room = ok("GET", f"{path}/event/{quote(note)}")["origin_server_ts"], base("events"), "room_pk" if BACKEND == "mysql" else "room_id"
+    for n in (2 ** k for k in range(16)):
+        copied = changed(f"""
+            INSERT INTO {events} (stream_ordering, event_id, {room}, event_type, sender, origin_server_ts, depth, json, state_group, received_ts, topo)
+            SELECT stream_ordering + {n}, event_id || 'x{n}', {room}, event_type, sender, origin_server_ts + {n * 1000}, depth,
+                   REPLACE(json, '' || origin_server_ts, '' || (origin_server_ts + {n * 1000})), state_group, received_ts, topo
+              FROM {events} WHERE event_type = 'org.example.note' AND stream_ordering >= (SELECT stream_ordering FROM {events} WHERE event_id = '{note}')""")
+        assert copied == n, (copied, n)
+
+    def near(path, ts, direction):
+        st, r = hs.req("GET", f"{path.replace('/rooms', '/_matrix/client/v1/rooms')}/timestamp_to_event?ts={ts}&dir={direction}", None, a)
+        return r.get("origin_server_ts")
+
+    there, half = rooms["large"], first + 30_000_000
+    check((near(there, half - 1, "f"), near(there, half - 1, "b")) == (half, half - 1000), "the event of a moment among 65,536")
+    quick("the event of a moment, looking on", lambda path: near(path, first - 1, "f") == first or path != there or 1 / 0)
+    quick("the event of a moment, looking back", lambda path: near(path, first + 70_000_000, "b"))
 
 
 if __name__ == "__main__":

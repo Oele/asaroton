@@ -797,6 +797,51 @@ impl Sight {
     }
 }
 
+/// How many events [`Services::event_near`] looks at.
+const MOST_LOOKED_AT: usize = 500;
+
+/// The events of a room's timeline by the time that they say, from a moment on and page by page,
+/// for who looks for the nearest one that somebody may see. It ends after a number of events:
+/// whether each may be seen can take a look at the state of the room then.
+#[derive(Debug)]
+pub struct NearestFirst<'a> {
+    room_id: &'a RoomId,
+    from: (i64, asaroton_store::StreamOrdering),
+    direction: Direction,
+    left: usize,
+}
+
+impl<'a> NearestFirst<'a> {
+    pub fn new(room_id: &'a RoomId, ts: i64, direction: Direction, most: usize) -> Self {
+        Self {
+            room_id,
+            from: (ts, direction.first_position()),
+            direction,
+            left: most,
+        }
+    }
+
+    /// The next page; empty at the end.
+    pub async fn next(&mut self, services: &Services) -> Result<Vec<StoredEvent>> {
+        let limit = self.left.min(20);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let page = (services.store)
+            .events_by_time(self.room_id, self.from, self.direction, limit)
+            .await?;
+        self.left -= limit;
+        if let Some(last) = page.last() {
+            let next = match self.direction {
+                Direction::Forwards => last.stream_ordering.saturating_add(1),
+                Direction::Backwards => last.stream_ordering.saturating_sub(1),
+            };
+            self.from = (last.pdu.origin_server_ts().0.into(), next);
+        }
+        Ok(page)
+    }
+}
+
 /// What one user may see of a room.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RoomSight {
@@ -876,10 +921,46 @@ impl Services {
     /// Whether `user` may see `ev` under the room's history visibility rules, and does not
     /// ignore its sender (see `sent_by_ignored`).
     pub async fn event_visible_to(&self, ev: &StoredEvent, user: &UserId) -> Result<bool> {
-        if sent_by_ignored(ev, &self.ignored_users(user).await?) {
-            return Ok(false);
+        let ignored = self.ignored_users(user).await?;
+        self.shown_to(ev, user, &ignored, &mut Sight::default())
+            .await
+    }
+
+    /// What [`Self::event_visible_to`] says, for one of several events.
+    async fn shown_to(
+        &self,
+        ev: &StoredEvent,
+        user: &UserId,
+        ignored: &std::collections::HashSet<ruma::OwnedUserId>,
+        sight: &mut Sight,
+    ) -> Result<bool> {
+        Ok(!sent_by_ignored(ev, ignored) && self.in_sight(ev, user, sight).await?)
+    }
+
+    /// The event of the room's timeline nearest to `ts` in this direction, of those that `user`
+    /// may see. Those that they may not see are passed over, but no more than a number of them:
+    /// then there is no answer.
+    pub async fn event_near(
+        &self,
+        room_id: &RoomId,
+        user: &UserId,
+        ts: i64,
+        direction: Direction,
+    ) -> Result<Option<StoredEvent>> {
+        let ignored = self.ignored_users(user).await?;
+        let mut sight = Sight::default();
+        let mut nearest = NearestFirst::new(room_id, ts, direction, MOST_LOOKED_AT);
+        loop {
+            let page = nearest.next(self).await?;
+            if page.is_empty() {
+                return Ok(None);
+            }
+            for ev in page {
+                if self.shown_to(&ev, user, &ignored, &mut sight).await? {
+                    return Ok(Some(ev));
+                }
+            }
         }
-        self.in_sight(ev, user, &mut Sight::default()).await
     }
 
     /// What `user` may see of the room by being in it.

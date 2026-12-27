@@ -76,13 +76,14 @@ impl EventStore for MySqlStore {
         Self::persist_sent_event(self, event, rule, sent).await
     }
 
-    async fn event_at_timestamp(
+    async fn events_by_time(
         &self,
         room_id: &RoomId,
-        ts: i64,
+        from: (i64, StreamOrdering),
         direction: Direction,
-    ) -> Result<Option<StoredEvent>> {
-        Self::event_at_timestamp(self, room_id, ts, direction).await
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>> {
+        Self::events_by_time(self, room_id, from, direction, limit).await
     }
 
     async fn events_after(&self, after: StreamOrdering, limit: usize) -> Result<Vec<StoredEvent>> {

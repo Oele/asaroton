@@ -1036,30 +1036,32 @@ impl EventStore for PostgresStore {
         }
     }
 
-    async fn event_at_timestamp(
+    async fn events_by_time(
         &self,
         room_id: &RoomId,
-        ts: i64,
+        from: (i64, StreamOrdering),
         direction: Direction,
-    ) -> Result<Option<StoredEvent>> {
-        let sql = match direction {
-            Direction::Forwards => format!(
-                "SELECT {EVENT_COLUMNS} FROM events e JOIN rooms r ON r.room_id = e.room_id
-                  WHERE e.room_id = $1 AND e.origin_server_ts >= $2 AND NOT e.rejected AND NOT e.outlier AND NOT e.soft_failed
-                  ORDER BY e.origin_server_ts ASC, e.stream_ordering ASC LIMIT 1"
-            ),
-            Direction::Backwards => format!(
-                "SELECT {EVENT_COLUMNS} FROM events e JOIN rooms r ON r.room_id = e.room_id
-                  WHERE e.room_id = $1 AND e.origin_server_ts <= $2 AND NOT e.rejected AND NOT e.outlier AND NOT e.soft_failed
-                  ORDER BY e.origin_server_ts DESC, e.stream_ordering DESC LIMIT 1"
-            ),
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>> {
+        let (beyond, order) = match direction {
+            Direction::Forwards => (">", "ASC"),
+            Direction::Backwards => ("<", "DESC"),
         };
-        let row: Option<EventRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(room_id.as_str())
-            .bind(ts)
-            .fetch_optional(&self.pool)
-            .await?;
-        row.map(StoredEvent::try_from).transpose()
+        // The time stands by itself too: that is where reading `events_room_time_idx` begins.
+        let rows: Vec<EventRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {EVENT_COLUMNS} FROM events e JOIN rooms r ON r.room_id = e.room_id
+              WHERE e.room_id = $1 AND NOT e.rejected AND NOT e.outlier AND NOT e.soft_failed
+                AND e.origin_server_ts {beyond}= $2
+                AND (e.origin_server_ts {beyond} $2 OR e.stream_ordering {beyond}= $3)
+              ORDER BY e.origin_server_ts {order}, e.stream_ordering {order} LIMIT $4"
+        )))
+        .bind(room_id.as_str())
+        .bind(from.0)
+        .bind(from.1)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(StoredEvent::try_from).collect()
     }
 
     async fn events_after(&self, after: StreamOrdering, limit: usize) -> Result<Vec<StoredEvent>> {

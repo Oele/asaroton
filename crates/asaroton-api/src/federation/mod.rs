@@ -1,5 +1,7 @@
 //! Server-Server API handlers.
 
+use std::collections::HashMap;
+
 use asaroton_core::Pdu;
 use asaroton_federation::{join::PduFederationJson, notary::NotaryQuery};
 use axum::{Json, Router, extract::State, response::IntoResponse};
@@ -1052,124 +1054,134 @@ fn _versions(_: RoomVersionId) {}
 /// members could not see at that point is served in redacted form (as Synapse does), so the
 /// receiver still gets a complete DAG. So is an event of an erased account when no user of the
 /// origin had joined or been invited before the erasure (Matrix v1.10, see
-/// `asaroton_service::erasure`). A sticky event (MSC4354) that is still sticky goes out whole
-/// to a server with a member in the room now, whatever the history visibility, as it does to a
-/// joined user in sync: a server that joined after it was sent and fetches it (it is named in
-/// `prev_events`, or backfilled) needs its content as much as one that had it pushed (tracker
-/// #216). Once it has expired the ordinary rules apply again.
+/// `asaroton_service::erasure`).
 async fn filter_visible_to_server(
     app: &AppState,
     origin: &ruma::ServerName,
     events: Vec<asaroton_store::StoredEvent>,
     rules: &RoomVersionRules,
 ) -> Result<Vec<asaroton_core::Pdu>> {
-    use ruma::events::StateEventType;
     let events = app
         .erasure_copies(asaroton_service::erasure::Viewer::Server(origin), events)
         .await?;
-    let suffix = format!(":{origin}");
-    let now = asaroton_store::now_ts();
-    // Whether the origin has a member in each room now, asked once per room.
-    let mut origin_joined: std::collections::HashMap<ruma::OwnedRoomId, bool> =
-        std::collections::HashMap::new();
+    let mut sight = ServerSight::new(app, origin);
     let mut out = Vec::with_capacity(events.len());
     for ev in events {
-        if asaroton_service::rooms::relations::sticky_left(&ev, now).is_some() {
-            let room_id = ev.pdu.room_id().to_owned();
-            let joined = match origin_joined.get(&room_id) {
-                Some(joined) => *joined,
-                None => {
-                    let joined = app
-                        .store
-                        .servers_in_room(&room_id)
-                        .await?
-                        .iter()
-                        .any(|s| s.as_str() == origin.as_str());
-                    origin_joined.insert(room_id, joined);
-                    joined
-                }
-            };
-            if joined {
-                out.push(ev.pdu);
-                continue;
-            }
-        }
-        // A membership change is visible to the server of its subject.
-        let about_origin = ev.pdu.event_type() == &ruma::events::TimelineEventType::RoomMember
-            && ev.pdu.state_key().is_some_and(|k| k.ends_with(&suffix));
-        let group = if ev.pdu.is_state() {
-            app.store.state_group_before(ev.pdu.event_id()).await?
-        } else {
-            ev.state_group
-        };
-        let Some(group) = group else {
-            // The state at the event is not known: the create event, which has nothing
-            // before it, or an outlier (fetched on its own, or as an auth event). Whether the
-            // origin may see an outlier cannot be told, so it goes out redacted, which keeps
-            // what auth checks need; it went out whole (tracker #137).
-            if about_origin || ev.pdu.event_type() == &ruma::events::TimelineEventType::RoomCreate {
-                out.push(ev.pdu);
-            } else if let Ok(redacted) = asaroton_core::redaction::redact_pdu(&ev.pdu, rules, None)
-            {
-                out.push(redacted);
-            }
-            continue;
-        };
-        let state = app.store.state_at_group(group).await?;
-        let hv_id = state
-            .iter()
-            .find(|e| {
-                e.event_type == StateEventType::RoomHistoryVisibility && e.state_key.is_empty()
-            })
-            .map(|e| e.event_id.clone());
-        let visibility = match hv_id {
-            Some(id) => app
-                .store
-                .get_event(&id)
-                .await?
-                .and_then(|e| serde_json::from_str::<Value>(e.pdu.content().get()).ok())
-                .and_then(|v| {
-                    v.get("history_visibility")
-                        .and_then(|h| h.as_str())
-                        .map(str::to_owned)
-                })
-                .unwrap_or_else(|| "shared".to_owned()),
-            None => "shared".to_owned(),
-        };
-        let member_ids: Vec<OwnedEventId> = state
-            .iter()
-            .filter(|e| {
-                e.event_type == StateEventType::RoomMember && e.state_key.ends_with(&suffix)
-            })
-            .map(|e| e.event_id.clone())
-            .collect();
-        let mut best = String::new();
-        for m in app.store.get_events(&member_ids).await? {
-            if let Ok(v) = serde_json::from_str::<Value>(m.pdu.content().get())
-                && let Some(ms) = v.get("membership").and_then(|m| m.as_str())
-            {
-                if ms == "join" {
-                    best = "join".into();
-                } else if ms == "invite" && best != "join" {
-                    best = "invite".into();
-                }
-            }
-        }
-        if about_origin {
-            best = "join".into();
-        }
-        let visible = match visibility.as_str() {
-            "world_readable" | "shared" => true,
-            "invited" => best == "join" || best == "invite",
-            _ => best == "join",
-        };
-        if visible {
+        if sight.sees(&ev).await? {
             out.push(ev.pdu);
         } else if let Ok(redacted) = asaroton_core::redaction::redact_pdu(&ev.pdu, rules, None) {
             out.push(redacted);
         }
     }
     Ok(out)
+}
+
+/// What another server may see of the events of rooms by their history visibility. What was
+/// looked up for one event serves the next.
+struct ServerSight<'a> {
+    app: &'a AppState,
+    origin: &'a ruma::ServerName,
+    /// Whether the origin has a member in each room now.
+    joined: HashMap<ruma::OwnedRoomId, bool>,
+    /// Whether it sees what was sent in each state of a room.
+    states: HashMap<asaroton_store::StateGroupId, bool>,
+}
+
+impl<'a> ServerSight<'a> {
+    fn new(app: &'a AppState, origin: &'a ruma::ServerName) -> Self {
+        Self {
+            app,
+            origin,
+            joined: HashMap::new(),
+            states: HashMap::new(),
+        }
+    }
+
+    /// Whether the origin's members could see `ev` when it was sent. A sticky event (MSC4354)
+    /// that is still sticky is seen by a server with a member in the room now, whatever the
+    /// history visibility, as it is by a joined user in sync: a server that joined after it was
+    /// sent and fetches it (it is named in `prev_events`, or backfilled) needs its content as
+    /// much as one that had it pushed (tracker #216). Once it has expired the ordinary rules
+    /// apply again.
+    async fn sees(&mut self, ev: &asaroton_store::StoredEvent) -> Result<bool> {
+        let now = asaroton_store::now_ts();
+        if asaroton_service::rooms::relations::sticky_left(ev, now).is_some()
+            && self.is_joined(ev.pdu.room_id()).await?
+        {
+            return Ok(true);
+        }
+        // A membership change is visible to the server of its subject.
+        if ev.pdu.event_type() == &ruma::events::TimelineEventType::RoomMember
+            && (ev.pdu.state_key()).is_some_and(|user| self.is_of_origin(user))
+        {
+            return Ok(true);
+        }
+        let group = if ev.pdu.is_state() {
+            (self.app.store.state_group_before(ev.pdu.event_id())).await?
+        } else {
+            ev.state_group
+        };
+        // The state at the event is not known: the create event, which has nothing before it,
+        // or an outlier (fetched on its own, or as an auth event). Whether the origin may see an
+        // outlier cannot be told, so it goes out redacted, which keeps what auth checks need; it
+        // went out whole (tracker #137).
+        let Some(group) = group else {
+            return Ok(ev.pdu.event_type() == &ruma::events::TimelineEventType::RoomCreate);
+        };
+        if let Some(seen) = self.states.get(&group) {
+            return Ok(*seen);
+        }
+        let seen = self.sees_state(group).await?;
+        self.states.insert(group, seen);
+        Ok(seen)
+    }
+
+    async fn is_joined(&mut self, room_id: &ruma::RoomId) -> Result<bool> {
+        if let Some(joined) = self.joined.get(room_id) {
+            return Ok(*joined);
+        }
+        let servers = self.app.store.servers_in_room(room_id).await?;
+        let joined = servers.iter().any(|s| s == self.origin);
+        self.joined.insert(room_id.to_owned(), joined);
+        Ok(joined)
+    }
+
+    fn is_of_origin(&self, user: &str) -> bool {
+        (user.split_once(':')).is_some_and(|(_, server)| server == self.origin.as_str())
+    }
+
+    async fn sees_state(&self, group: asaroton_store::StateGroupId) -> Result<bool> {
+        use ruma::events::StateEventType;
+        let store = &self.app.store;
+        // Most rooms are open to who joins later: their members are not read.
+        let setting = [(StateEventType::RoomHistoryVisibility, String::new())];
+        let mut visibility = "shared".to_owned();
+        if let Some(entry) = (store.state_at_group_filtered(group, &setting).await?).first()
+            && let Some(ev) = store.get_event(&entry.event_id).await?
+            && let Ok(content) = serde_json::from_str::<Value>(ev.pdu.content().get())
+            && let Some(set) = content.get("history_visibility").and_then(Value::as_str)
+        {
+            set.clone_into(&mut visibility);
+        }
+        if matches!(visibility.as_str(), "world_readable" | "shared") {
+            return Ok(true);
+        }
+        let members: Vec<OwnedEventId> = (store.state_at_group(group).await?)
+            .into_iter()
+            .filter(|e| {
+                e.event_type == StateEventType::RoomMember && self.is_of_origin(&e.state_key)
+            })
+            .map(|e| e.event_id)
+            .collect();
+        Ok(store.get_events(&members).await?.iter().any(|m| {
+            let content = serde_json::from_str::<Value>(m.pdu.content().get()).ok();
+            match content.as_ref().and_then(|c| c.get("membership")?.as_str()) {
+                Some("join") => true,
+                Some("invite") => visibility == "invited",
+                _ => false,
+            }
+        }))
+    }
 }
 
 async fn hierarchy_handler(
@@ -1212,15 +1224,24 @@ pub async fn timestamp_to_event(
         ruma::api::Direction::Backward => asaroton_store::Direction::Backwards,
     };
     let ts = i64::try_from(u64::from(req.body.ts.0)).unwrap_or(i64::MAX);
-    let ev = app
-        .store
-        .event_at_timestamp(&req.body.room_id, ts, dir)
-        .await?
-        .ok_or_else(|| Error::not_found("No event found in that direction."))?;
-    Ok(
-        ruma::api::federation::event::get_event_by_timestamp::v1::Response::new(
-            ev.pdu.event_id().to_owned(),
-            ev.pdu.origin_server_ts(),
-        ),
-    )
+    // What the server may not see is passed over, up to a number of events.
+    let mut sight = ServerSight::new(&app, &origin);
+    let mut nearest =
+        asaroton_service::rooms::timeline::NearestFirst::new(&req.body.room_id, ts, dir, 100);
+    loop {
+        let page = nearest.next(&app).await?;
+        if page.is_empty() {
+            return Err(Error::not_found("No event found in that direction."));
+        }
+        for ev in page {
+            if sight.sees(&ev).await? {
+                return Ok(
+                    ruma::api::federation::event::get_event_by_timestamp::v1::Response::new(
+                        ev.pdu.event_id().to_owned(),
+                        ev.pdu.origin_server_ts(),
+                    ),
+                );
+            }
+        }
+    }
 }

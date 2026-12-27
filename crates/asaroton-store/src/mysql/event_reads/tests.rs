@@ -11,7 +11,7 @@ use sqlx::{Connection, MySqlConnection};
 use super::MySqlStore;
 use crate::{
     Direction::{Backwards, Forwards},
-    EventState, PersistEvent, RoomInfo, StateStore, StoredEvent,
+    EventState, EventStore, PersistEvent, RoomInfo, StateStore, StoredEvent,
 };
 
 struct Fixture {
@@ -351,6 +351,16 @@ impl Fixture {
                 .unwrap()
                 .is_none()
         );
+        for (from, direction, limit, found) in [
+            ((100, 1), Forwards, 10, vec![1, 6]),
+            ((100, 1), Backwards, 10, vec![1, -1]),
+            ((100, 1), Backwards, 1, vec![1]),
+            ((99, 7), Forwards, 10, vec![-1, 1, 6]),
+            ((100, 7), Forwards, 10, vec![]),
+        ] {
+            let page = store.events_by_time(room, from, direction, limit).await;
+            assert_eq!(positions(page.unwrap()), found, "{from:?} {direction:?}");
+        }
         let rejected = store.event_at_stream_ordering(2).await.unwrap().unwrap();
         assert_eq!(
             positions(

@@ -2038,47 +2038,41 @@ pub async fn timestamp_to_event(
         ruma::api::Direction::Backward => Direction::Backwards,
     };
     let ts = i64::try_from(u64::from(req.body.ts.0)).unwrap_or(i64::MAX);
-    let local = services
-        .store
-        .event_at_timestamp(&req.body.room_id, ts, dir)
-        .await?
-        .map(|ev| {
-            (
-                ev.pdu.event_id().to_owned(),
-                u64::from(ev.pdu.origin_server_ts().0),
-            )
-        });
+    let time = |ev: &StoredEvent| i64::from(ev.pdu.origin_server_ts().0);
+    let (room_id, user) = (&req.body.room_id, &sender.user_id);
+    let local = services.event_near(room_id, user, ts, dir).await?;
     // Other servers may know history we never fetched; take their answer when it is
-    // closer to the requested time than ours.
-    let wanted = u64::from(req.body.ts.0);
-    let exact = local.as_ref().is_some_and(|(_, t)| *t == wanted);
-    let best = if exact {
-        local
-    } else {
-        let remote = (services.federation())
-            .remote_timestamp_to_event(&sender.user_id, &req.body.room_id, wanted, dir)
+    // closer to the requested time than ours, and an event that the user may see.
+    let mut remote = None;
+    if local.as_ref().is_none_or(|ev| time(ev) != ts) {
+        let told = (services.federation())
+            .remote_timestamp_to_event(user, room_id, u64::from(req.body.ts.0), dir)
             .await
             .ok()
             .flatten();
-        match (local, remote) {
-            (Some(l), Some(r)) => {
-                let closer = match dir {
-                    Direction::Forwards => r.1 < l.1,
-                    Direction::Backwards => r.1 > l.1,
-                };
-                Some(if closer { r } else { l })
-            }
-            (l, r) => l.or(r),
+        if let Some((event_id, _)) = told
+            && let Some(ev) = services.store.get_event(&event_id).await?
+            && ev.pdu.room_id() == room_id
+            && !(ev.outlier || ev.soft_failed || ev.pdu.rejected())
+            && services.event_visible_to(&ev, user).await?
+        {
+            remote = Some(ev);
         }
+    }
+    let nearest = match dir {
+        Direction::Forwards => (local.into_iter().chain(remote))
+            .filter(|ev| time(ev) >= ts)
+            .min_by_key(time),
+        // Of two at the same time, our own.
+        Direction::Backwards => (remote.into_iter().chain(local))
+            .filter(|ev| time(ev) <= ts)
+            .max_by_key(time),
     };
-    let (event_id, origin_server_ts) =
-        best.ok_or_else(|| Error::not_found("No event found in that direction."))?;
+    let ev = nearest.ok_or_else(|| Error::not_found("No event found in that direction."))?;
     Ok(
         ruma::api::client::room::get_event_by_timestamp::v1::Response::new(
-            event_id,
-            ruma::MilliSecondsSinceUnixEpoch(
-                ruma::UInt::try_from(origin_server_ts).unwrap_or(ruma::UInt::MAX),
-            ),
+            ev.pdu.event_id().to_owned(),
+            ev.pdu.origin_server_ts(),
         ),
     )
 }

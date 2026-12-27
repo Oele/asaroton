@@ -665,6 +665,16 @@ pub trait EventStore: Send + Sync {
         sent: SentAs,
     ) -> Result<PersistedEvent>;
 
+    /// Up to `limit` events of the room's timeline in the order of the time that they say, and
+    /// of the stream where that is the same: from the place `from` (a time and a position) on in
+    /// this direction, that place included.
+    async fn events_by_time(
+        &self,
+        room_id: &RoomId,
+        from: (i64, StreamOrdering),
+        direction: Direction,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>>;
     /// The event closest to `ts` in the given direction (forwards: the earliest event at or
     /// after `ts`; backwards: the latest at or before), ties broken by stream order.
     async fn event_at_timestamp(
@@ -672,7 +682,11 @@ pub trait EventStore: Send + Sync {
         room_id: &RoomId,
         ts: i64,
         direction: Direction,
-    ) -> Result<Option<StoredEvent>>;
+    ) -> Result<Option<StoredEvent>> {
+        let from = (ts, direction.first_position());
+        let nearest = self.events_by_time(room_id, from, direction, 1).await?;
+        Ok(nearest.into_iter().next())
+    }
     /// Live (non-backfilled, non-outlier, non-rejected) events after a global stream position.
     async fn events_after(&self, after: StreamOrdering, limit: usize) -> Result<Vec<StoredEvent>>;
     /// The events of the users of `server` after a global stream position that were stored no
