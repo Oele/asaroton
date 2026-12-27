@@ -6,9 +6,14 @@ of her own. The same is done and asked in both, and the answer for the large roo
 longer than the one for the small room: nothing reads every member to say something about a few.
 
 - `/messages` with a filter that leaves events out, so that each member event on the page is looked
-  up on its own: `prev_content` and `replaces_state` name the membership before it.
+  up on its own: `prev_content` and `replaces_state` name the membership before it. And a page with
+  lazily loaded members, which comes with those of its senders.
+- One key of the state.
 - Sliding sync, on `/v4/sync` and the unstable endpoint: an answer with one message, with a new
   display name, and with nothing; the number of members is right.
+- `/v3/sync` with `use_state_after`: an answer with one message, and with a new display name.
+- The unread counts of somebody without a receipt: in a room where they took a new name 300 times
+  about what they cost in a room where they did not.
 - `/timestamp_to_event`, where the large room has 65,536 events more (copied in the database).
 
 Needs what scripts/fedlab.py needs. Takes about a minute.
@@ -77,18 +82,20 @@ def run(hs, peers):
     check(len(here) == MEMBERS + 1, f"a room with {len(here)} members, joined in {time.time() - began:.0f} s")
     rooms = {"small": f"/rooms/{quote(small, safe='')}", "large": f"/rooms/{quote(large, safe='')}"}
 
-    def quick(what, ask, first=lambda path: None):
-        """Asks the same of both rooms in turns; the best of each is what counts. `first` is done
-        before that each time, and does not count."""
-        took = {name: [] for name in rooms}
+    def quick(what, ask, first=lambda path: None, among=rooms, times=1):
+        """Asks the same of both rooms in turns, so many times; the best of each is what counts.
+        `first` is done before that each time, and does not count."""
+        took = {name: [] for name in among}
         for _ in range(6):
-            for name, path in rooms.items():
+            for name, path in among.items():
                 first(path)
                 began = time.time()
-                ask(path)
+                for _ in range(times):
+                    ask(path)
                 took[name].append(time.time() - began)
-        best = {name: min(times) for name, times in took.items()}
-        check(best["large"] < 2 * best["small"] + 0.05, f"{what}: {best['large'] * 1000:.0f} ms in the large room, {best['small'] * 1000:.0f} ms in the small one")
+        (less, least), (more, most) = ((name, min(all_times)) for name, all_times in took.items())
+        many = f" for {times} times" if times > 1 else ""
+        check(most < 2 * least + 0.05, f"{what}: {most * 1000:.0f} ms in the {more} room, {least * 1000:.0f} ms in the {less} one{many}")
 
     # -- sliding sync
     ids, said = {rooms["small"]: small, rooms["large"]: large}, itertools.count(1)
@@ -139,6 +146,57 @@ def run(hs, peers):
         check(len(got) == 50 and fits == [(e["content"]["displayname"], e["event_id"]) for e in got[1:]],
               f"each membership on a filtered page names the one before it, in the {name} room")
     quick("a filtered page of 50 memberships", page)
+
+    lazy = quote(json.dumps({"lazy_load_members": True}))
+
+    def with_members(path):
+        got = ok("GET", f"{path}/messages?dir=b&limit=10&filter={lazy}")
+        assert len(got["chunk"]) == 10 and [e["state_key"] for e in got["state"]] == [ann], got
+
+    quick("a page with the members of its senders", with_members, times=5)
+
+    # -- one key of the state
+    own = f"state/m.room.member/{quote(ann)}"
+    quick("one key of the state", lambda path: ok("GET", f"{path}/{own}")["displayname"] == "Ann 59" or 1 / 0, times=5)
+
+    # -- /v3/sync with use_state_after: the same token can be asked from again
+    since, only_here = {}, {path: quote(json.dumps({"room": {"rooms": [ids[path]], "state": {"lazy_load_members": True}}})) for path in ids}
+
+    def since_then(path):
+        asked = f"&since={since[path]}" if path in since else ""
+        return ok("GET", f"/sync?timeout=0&use_state_after=true&filter={only_here[path]}{asked}")
+
+    def told(path):
+        here = since_then(path)["rooms"]["join"][ids[path]]
+        return here["timeline"]["events"][-1]["content"], [e["content"] for e in here["state_after"]["events"]]
+
+    def goes_on(write):
+        def first(path):
+            since[path] = since_then(path)["next_batch"]
+            write(path)
+        return first
+
+    new_name = lambda path: [{"membership": "join", "displayname": names[path]}]
+    quick("use_state_after: an answer with a message", lambda path: told(path)[0]["body"] == "hello" or 1 / 0, goes_on(talk), times=5)
+    quick("use_state_after: an answer with a new display name", lambda path: told(path)[1] == new_name(path) or 1 / 0, goes_on(rename), times=5)
+
+    # -- unread counts without a receipt
+    bob, b = hs.register("bob")
+    both = {}
+    for name in ("quiet", "renamed"):
+        room = ok("POST", "/createRoom", {"preset": "public_chat", "room_version": "11"})["room_id"]
+        both[name], ids[both[name]] = f"/rooms/{quote(room, safe='')}", room
+        ok("POST", f"/join/{quote(room)}", {}, b)
+        ok("PUT", f"{both[name]}/send/m.room.message/unread", {"msgtype": "m.text", "body": "unread"}, b)
+    for n in range(300):
+        rename(both["renamed"])
+
+    def unread(path):
+        body = {"conn_id": f"unread {next(said)}", "room_subscriptions": {ids[path]: {"timeline_limit": 1, "required_state": []}}}
+        st, r = hs.req("POST", UNSTABLE, body, a)
+        assert st == 200 and r["rooms"][ids[path]]["notification_count"] == 1, (st, r)
+
+    quick("the unread counts after a new name", unread, rename, both)
 
     # -- the event of a moment
     for path in rooms.values():
