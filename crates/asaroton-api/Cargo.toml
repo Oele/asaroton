@@ -42,3 +42,6 @@ futures.workspace = true
 hmac.workspace = true
 sha1.workspace = true
 hex.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

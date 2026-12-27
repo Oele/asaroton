@@ -215,13 +215,10 @@ async fn body_text(
     let mut chunks = body.into_data_stream();
     let mut bytes = BytesMut::new();
     let mut place = None;
-    let mut until = None;
+    let mut until = tokio::time::Instant::now() + among.time;
     loop {
-        let chunk = match until {
-            None => chunks.next().await,
-            Some(until) => (tokio::time::timeout_at(until, chunks.next()).await)
-                .map_err(|_| not_now("The request body took too long to arrive."))?,
-        };
+        let chunk = (tokio::time::timeout_at(until, chunks.next()).await)
+            .map_err(|_| not_now("The request body took too long to arrive."))?;
         let Some(chunk) = chunk else { break };
         let chunk = chunk.map_err(|e| Error::unknown(e.to_string()))?;
         let length = bytes.len() + chunk.len();
@@ -232,13 +229,15 @@ async fn body_text(
         if length > SMALL_BODY {
             let first = place.is_none();
             place = Place::take(place, among, length).await?;
-            if first
-                && let Some(place) = &mut place
-                && let Some(sender) = sender
-            {
-                place.is_of(sender)?;
+            if first {
+                if let Some(place) = &mut place
+                    && let Some(sender) = sender
+                {
+                    place.is_of(sender)?;
+                }
+                // The wait for its place does not count.
+                until = tokio::time::Instant::now() + among.time;
             }
-            until.get_or_insert_with(|| tokio::time::Instant::now() + among.time);
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -1052,6 +1051,18 @@ mod tests {
         let place = place.shrink(2 * MEMORY_UNIT + 1).unwrap();
         assert_eq!(place.slots.num_permits(), 3);
         assert!(place.shrink(1000).is_none());
+    }
+
+    /// Also of a body that stays small.
+    #[tokio::test(start_paused = true)]
+    async fn a_body_has_to_arrive_in_time() {
+        use super::{Body, Bytes, OF_USERS, body_text};
+        use futures::{StreamExt as _, stream};
+        let begun = tokio::time::Instant::now();
+        let start = stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"{"))]);
+        let body = Body::from_stream(start.chain(stream::pending()));
+        assert!(body_text(body, 1000, &OF_USERS, None).await.is_err());
+        assert!(begun.elapsed() >= OF_USERS.time);
     }
 
     /// The endpoints the spec lists as ones the server ACL MUST protect are protected by the
