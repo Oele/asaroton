@@ -180,6 +180,8 @@ impl Services {
             && let Some(user) = pdu.state_key().and_then(|k| OwnedUserId::try_from(k).ok())
             && self.is_local(&user)
         {
+            // An invitation ends here, and in a room that one left nothing is unread.
+            self.unread_may_be_lower(&user);
             wake.push(Notification::User { user_id: user });
         }
         self.wake_when_reportable(asaroton_store::SyncStream::Events, stream_ordering, wake);

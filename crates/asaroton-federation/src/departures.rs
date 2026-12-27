@@ -78,6 +78,9 @@ impl Federation {
     /// Wakes the syncs of users who are out of a room since the write at `position`.
     pub(crate) fn wake_departed(&self, users: Vec<OwnedUserId>, position: i64) {
         if !users.is_empty() {
+            for user in &users {
+                self.services.unread_may_be_lower(user);
+            }
             let wake = users
                 .into_iter()
                 .map(|user_id| Notification::User { user_id })

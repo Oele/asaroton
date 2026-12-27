@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use asaroton_store::{Direction, MOST_HOPS, StoredEvent, StreamOrdering};
+use asaroton_store::{Direction, MOST_HOPS, Membership, StoredEvent, StreamOrdering};
 use dashmap::DashMap;
 use ruma::{
     EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
@@ -16,11 +16,12 @@ use ruma::{
     room_version_rules::RoomPowerLevelsRules,
     serde::Raw,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{
     Result, Services,
     config::Badge,
+    invite_filter::InviteDecision,
     push::{UnreadRoomState, UnreadRules},
     sync::IgnoreList,
 };
@@ -75,6 +76,28 @@ pub(crate) async fn notifying_actions(
     let actions = actions_of(ruleset, &Raw::from_json(raw), ctx).await;
     let highlight = notification_highlight(actions)?;
     Some((actions.to_vec(), highlight))
+}
+
+/// Whether the user's push rules notify of an invitation. The rules see what every invitation
+/// has: neither its event nor the room is read for it.
+async fn notifies_of_invitation(rules: &ruma::push::Ruleset, invitation: &Membership) -> bool {
+    let user = &invitation.user_id;
+    let event = Raw::new(&json!({
+        "type": "m.room.member",
+        "room_id": invitation.room_id,
+        "event_id": invitation.event_id,
+        "sender": invitation.sender,
+        "state_key": user,
+        "content": { "membership": "invite" },
+    }));
+    let Ok(event) = event else { return false };
+    let ctx = PushConditionRoomCtx::new(
+        invitation.room_id.clone(),
+        ruma::UInt::MIN,
+        user.clone(),
+        user.localpart().to_owned(),
+    );
+    notification_highlight(actions_of(rules, &event, &ctx).await).is_some()
 }
 
 /// Notification and highlight counts.
@@ -300,11 +323,13 @@ impl Services {
     }
 
     /// The number of a push for the app's icon: the rooms with unread notifications, or all of
-    /// those notifications (`push.badge`).
+    /// those notifications (`push.badge`), and the open invitations that the user is notified of.
+    /// The one that the push is about, to the room `invited_to`, always counts: one from another
+    /// server may not be the user's membership yet.
     /// The read positions, the memberships and each room's newest event are read once for
     /// all rooms, and a room whose counts were worked out before and that has had no event
     /// since costs no query (where each room on its own costs several: tracker #100).
-    pub async fn badge_count(&self, user: &UserId) -> Result<u64> {
+    pub async fn badge_count(&self, user: &UserId, invited_to: Option<&RoomId>) -> Result<u64> {
         // Up to the position below which every event is written, as sync counts: the highest
         // visible one can lie above events still being written, and the counts cached up to it
         // never took those in, here or in sync (tracker #158).
@@ -314,21 +339,37 @@ impl Services {
             .unread_rules(user, positions.thread_subscriptions)
             .await?;
         let ignored = self.ignore_list(user).await?;
-        let joined: Vec<(OwnedRoomId, StreamOrdering)> = self
-            .store
-            .memberships_for_user(user)
-            .await?
-            .into_iter()
-            .filter(|m| m.membership == MembershipState::Join)
-            .map(|m| (m.room_id, m.stream_ordering))
-            .collect();
+        let mut joined: Vec<(OwnedRoomId, StreamOrdering)> = Vec::new();
+        let mut invitations = Vec::new();
+        for m in self.store.memberships_for_user(user).await? {
+            match m.membership {
+                MembershipState::Join => joined.push((m.room_id, m.stream_ordering)),
+                MembershipState::Invite
+                    if invited_to != Some(&*m.room_id) && !ignored.users.contains(&m.sender) =>
+                {
+                    invitations.push(m);
+                }
+                _ => {}
+            }
+        }
         let ids: Vec<OwnedRoomId> = joined.iter().map(|(r, _)| r.clone()).collect();
         let newest = self.store.latest_stream_orderings(&ids, None).await?;
         let mut marks: HashMap<OwnedRoomId, ReadMarks> = HashMap::new();
         for (room, thread, pos) in self.store.user_read_positions(user).await? {
             marks.entry(room).or_default().add(thread.as_deref(), pos);
         }
-        let mut total = 0;
+        let mut total = u64::from(invited_to.is_some());
+        if !invitations.is_empty() {
+            let filter = self.invite_filter(user).await?;
+            let push_rules = self.push_rules(user).await?;
+            for invitation in &invitations {
+                if filter.decide(&invitation.sender) == InviteDecision::Allow
+                    && notifies_of_invitation(&push_rules, invitation).await
+                {
+                    total += 1;
+                }
+            }
+        }
         for (room_id, member_since) in joined {
             let marks = marks.remove(&room_id).unwrap_or_default();
             let newest = newest.get(&room_id).copied();
@@ -831,6 +872,31 @@ mod tests {
             notification_highlight(&[off, on, Action::Notify]),
             Some(true)
         );
+    }
+
+    #[tokio::test]
+    async fn an_invitation_counts_as_the_push_rules_say() {
+        let user = ruma::user_id!("@ada:example.org");
+        let invitation = Membership {
+            room_id: ruma::owned_room_id!("!room:example.org"),
+            user_id: user.to_owned(),
+            membership: MembershipState::Invite,
+            event_id: ruma::owned_event_id!("$invite"),
+            sender: ruma::owned_user_id!("@bob:example.org"),
+            display_name: None,
+            avatar_url: None,
+            stream_ordering: 1,
+            forgotten: false,
+        };
+        let rules = ruma::push::Ruleset::server_default(user);
+        assert!(notifies_of_invitation(&rules, &invitation).await);
+        for (rule, enabled) in [(".m.rule.invite_for_me", false), (".m.rule.master", true)] {
+            let mut rules = rules.clone();
+            rules
+                .set_enabled(ruma::push::RuleKind::Override, rule, enabled)
+                .unwrap();
+            assert!(!notifies_of_invitation(&rules, &invitation).await, "{rule}");
+        }
     }
 
     #[test]

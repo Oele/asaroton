@@ -1193,6 +1193,7 @@ impl Federation {
                 .await?
                 .stream_ordering;
         }
+        services.unread_may_be_lower(user_id);
         services.wake_when_reportable(
             asaroton_store::SyncStream::Events,
             at,

@@ -2,7 +2,10 @@
 
 use std::time::Duration;
 
-use asaroton_service::Notification;
+use asaroton_service::{
+    Notification,
+    invite_filter::{INVITE_BLOCKING_CONFIG, INVITE_PERMISSION_CONFIG},
+};
 use asaroton_store::{Receipt, SyncStream};
 use ruma::{
     MilliSecondsSinceUnixEpoch, RoomId, UInt, UserId,
@@ -49,7 +52,10 @@ pub async fn set_global_account_data(
         .await?;
     // Settles whether a sync that should carry it was too early (tracker issue 56).
     tracing::debug!(user = %sender.user_id, %ty, stream = at, "global account data set");
-    if ty == "m.ignored_user_list" {
+    if ty == "m.ignored_user_list"
+        || ty == INVITE_PERMISSION_CONFIG
+        || INVITE_BLOCKING_CONFIG.contains(&ty.as_str())
+    {
         services.unread_may_be_lower(&sender.user_id);
     }
     services.wake_when_reportable(
