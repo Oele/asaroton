@@ -75,9 +75,21 @@ const COUNTS: &[(&str, &str, &str)] = &[
 ];
 
 impl Importer {
-    pub(super) async fn left_behind(&self, providers: &[OidcProvider]) -> Result<()> {
+    /// `skipped` is the number of events that could not be read, and `entries` that of the
+    /// entries of the state of rooms that name them.
+    pub(super) async fn left_behind(
+        &self,
+        providers: &[OidcProvider],
+        skipped: usize,
+        entries: usize,
+    ) -> Result<()> {
         println!("left behind in Synapse:");
-        let mut nothing = true;
+        let mut nothing = skipped == 0;
+        if skipped > 0 {
+            println!(
+                "  {skipped} events that this server cannot read, named above, and {entries} entries of the state of rooms that are such an event"
+            );
+        }
         for &(table, what, count) in COUNTS {
             // An older or a newer Synapse can lack the table.
             let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")

@@ -36,14 +36,21 @@ async fn import_current_state_and_room_pairs_across_batches(pool: PgPool) -> any
            INSERT INTO synapse.room_memberships VALUES ('!a:test', '@u3:test', '$before3', 1);
            INSERT INTO synapse.event_forward_extremities SELECT room_id, event_id FROM synapse.current_state_events;
            INSERT INTO synapse.event_forward_extremities VALUES ('!a:test', '$e1');
+           -- An event that could not be read is the only one that the next can come after.
+           INSERT INTO synapse.event_forward_extremities VALUES ('!c:test', '$unreadable');
 
-           -- Most memberships already exist. Only two event bodies are needed to exercise
-           -- membership derivation, one for each of the non-null and null cases.
+           -- Most memberships already exist. Of one entry of the state the event could not be read.
            INSERT INTO events (stream_ordering, event_id, room_id, event_type, state_key, sender,
                                origin_server_ts, depth, json, received_ts)
                SELECT row_number() OVER (ORDER BY event_id), event_id, room_id, type, state_key,
-                      '@sender:test', 0, 1, '{"content":{"displayname":"One","avatar_url":"mxc://test/one"}}', 0
-               FROM synapse.current_state_events WHERE event_id IN ('$e1', '$unknown');
+                      '@sender:test', 0, 1, '{"content":{"displayname":"One\u0000","avatar_url":"mxc://test/one"}}', 0
+               FROM synapse.current_state_events WHERE event_id <> '$e6' AND room_id <> '!excluded:test';
+           INSERT INTO events (stream_ordering, event_id, room_id, event_type, sender, origin_server_ts,
+                               depth, json, received_ts, state_group, rejected, outlier)
+               VALUES (9001, '$c1', '!c:test', 'm.room.message', '@a:test', 0, 1, '{}', 0, 1, FALSE, FALSE),
+                      (9002, '$c2', '!c:test', 'm.room.message', '@a:test', 0, 2, '{}', 0, 1, FALSE, FALSE),
+                      (9003, '$c3', '!c:test', 'm.room.message', '@a:test', 0, 3, '{}', 0, 1, TRUE, FALSE),
+                      (9004, '$c4', '!c:test', 'm.room.message', '@a:test', 0, 3, '{}', 0, NULL, FALSE, TRUE);
            INSERT INTO room_memberships (room_id, user_id, event_id, membership, sender, stream_ordering)
                SELECT room_id, state_key, event_id, membership, state_key, 1 FROM synapse.current_state_events
                WHERE membership IS NOT NULL AND event_id <> '$e1';
@@ -68,15 +75,16 @@ async fn import_current_state_and_room_pairs_across_batches(pool: PgPool) -> any
         media_dir: PathBuf::new(),
         now: 0,
         active_users: (1..=5002).map(|i| format!("@u{i}:test")).collect(),
-        rooms: vec!["!a:test".into(), "!b:test".into()],
+        rooms: vec!["!a:test".into(), "!b:test".into(), "!c:test".into()],
         rules: HashMap::new(),
     };
 
     for _ in 0..2 {
-        importer.memberships_and_extremities().await?;
+        assert_eq!(importer.memberships_and_extremities().await?, 1);
         let state_differences: i64 = sqlx::query_scalar(
             "WITH expected AS (SELECT room_id, type AS event_type, state_key, event_id, membership
-                               FROM synapse.current_state_events WHERE room_id <> '!excluded:test')
+                               FROM synapse.current_state_events
+                               WHERE room_id <> '!excluded:test' AND event_id <> '$e6')
              SELECT count(*) FROM expected s FULL JOIN current_state_events d USING (room_id, event_type, state_key)
              WHERE s.event_id IS DISTINCT FROM d.event_id OR s.membership IS DISTINCT FROM d.membership",
         )
@@ -98,7 +106,8 @@ async fn import_current_state_and_room_pairs_across_batches(pool: PgPool) -> any
 
         let extremity_differences: i64 = sqlx::query_scalar(
             "WITH expected AS (SELECT DISTINCT room_id, event_id FROM synapse.event_forward_extremities
-                               WHERE room_id <> '!excluded:test')
+                               WHERE room_id <> '!excluded:test' AND event_id NOT IN ('$e6', '$unreadable')
+                               UNION ALL VALUES ('!c:test', '$c2'))
              SELECT count(*) FROM expected s FULL JOIN forward_extremities d USING (room_id, event_id)
              WHERE s.event_id IS NULL OR d.event_id IS NULL",
         )
@@ -109,7 +118,7 @@ async fn import_current_state_and_room_pairs_across_batches(pool: PgPool) -> any
         let derived: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT FROM room_memberships WHERE (room_id, user_id) = ('!a:test', '@u1:test')
                             AND membership = 'leave' AND event_id = '$e1' AND sender = '@sender:test'
-                            AND display_name = 'One' AND avatar_url = 'mxc://test/one' AND stream_ordering = 1)
+                            AND display_name = 'One' || chr(65533) AND avatar_url = 'mxc://test/one' AND stream_ordering = 1)
                 AND NOT EXISTS (SELECT FROM room_memberships WHERE user_id = '@unknown:test')",
         )
         .fetch_one(&pool)

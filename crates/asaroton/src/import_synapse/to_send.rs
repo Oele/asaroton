@@ -38,7 +38,7 @@ impl Importer {
                 unreadable += 1;
                 continue;
             }
-            let done = sqlx::query(
+            n += sqlx::query(
                 "INSERT INTO federation_outbox (destination, kind, edu_json, created_ts)
                  VALUES ($1, 'edu', $2, $3)",
             )
@@ -46,13 +46,8 @@ impl Importer {
             .bind(json!({ "edu_type": "m.direct_to_device", "content": content }))
             .bind(queued)
             .execute(&self.dst)
-            .await;
-            match done {
-                Ok(_) => n += 1,
-                // One with a character that a jsonb column cannot hold.
-                Err(sqlx::Error::Database(_)) => unreadable += 1,
-                Err(e) => return Err(e.into()),
-            }
+            .await?
+            .rows_affected();
         }
         println!("messages between devices for other servers: {n}, {unreadable} unreadable");
         Ok(())

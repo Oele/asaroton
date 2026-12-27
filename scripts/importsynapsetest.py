@@ -22,7 +22,13 @@ And what is easily forgotten:
     those of another server; reports, registration tokens, blocked rooms and rate limits;
   * messages between devices that wait for a server that does not answer reach it, in their order;
   * a scheduled event can be restarted, sent and cancelled, and one whose time has passed is sent;
+  * a NUL in a name, in keys, in settings or in a message between devices is left out, and the rest
+    of it comes along (tracker #644);
   * the import says how much it left behind.
+
+At last an import into MySQL with an event that cannot be read: a number with a fraction in the
+state of a room of version 5. It is left out with the entries of the state that name it, the import
+says so, and somebody can go on in that room.
 
 Needs a binary with both backends, Docker and `openssl`. SYNAPSE_IMAGE names another Synapse.
 """
@@ -378,6 +384,60 @@ def accounts(server, there, left):
     assert status == 200, (status, answer)
 
 
+def old_room(server, left):
+    """Its last event is one of its state."""
+    room = request(server, "POST", "/createRoom", left["b"], {"room_version": "5"})["room_id"]
+    left["old message"] = send(server, left["b"], room, "before", "r1")
+    event = request(server, "PUT", f"/rooms/{q(room)}/state/org.example.level", left["b"], {"level": 1})["event_id"]
+    left["old room"] = room, event
+
+
+def nuls(server, left):
+    """Synapse takes a NUL in all of these."""
+    zero, token = left["zero"] = server.register("zero")
+    me, text = q(zero), "ze\0ro"
+    device = request(server, "GET", "/account/whoami", token)["device_id"]
+    room = left["null island"] = request(server, "POST", "/createRoom", token, {"preset": "public_chat", "name": text})["room_id"]
+    request(server, "PUT", f"/rooms/{q(room)}/state/m.room.member/{me}", token, {"membership": "join", "displayname": text})
+    send(server, token, room, text, "z1")
+    request(server, "PUT", f"/user/{me}/account_data/org.example.zero", token, {text: [text]})
+    request(server, "PUT", f"/user/{me}/rooms/{q(room)}/account_data/org.example.zero", token, {"box": text})
+    left["zero filter"] = request(server, "POST", f"/user/{me}/filter", token, {"event_fields": [text]})["filter_id"]
+    request(server, "PUT", "/pushrules/global/content/zero", token, {"actions": ["notify"], "pattern": text})
+    request(server, "POST", "/pushers/set", token, {
+        "kind": "http", "app_id": "org.example.zero", "pushkey": "key", "app_display_name": "App", "lang": "en",
+        "device_display_name": "Device", "data": {"url": "https://push.invalid/_matrix/push/v1/notify", "box": text}})
+    signed = lambda **more: {**more, "box": text, "signatures": {zero: {f"ed25519:{device}": "s"}}}
+    request(server, "POST", "/keys/upload", token, {
+        "device_keys": signed(user_id=zero, device_id=device, algorithms=["m.olm.v1.curve25519-aes-sha2"], keys={f"ed25519:{device}": "e"}),
+        "one_time_keys": {"signed_curve25519:Z": signed(key="z")}, "fallback_keys": {"signed_curve25519:F": signed(key="f")}})
+    request(server, "POST", "/room_keys/version", token, {"algorithm": "m.megolm_backup.v1", "auth_data": {"box": text}})
+    request(server, "PUT", f"/sendToDevice/m.test/{uuid.uuid4().hex}", token, {"messages": {zero: {device: {"box": text}}}})
+
+
+def verify_nuls(hs, left, say):
+    (zero, token), room = left["zero"], q(left["null island"])
+    me = q(zero)
+    seen = request(hs, "GET", "/sync?timeout=0", token)
+    names = [e["content"]["displayname"] for part in ("state", "timeline") for e in seen["rooms"]["join"][left["null island"]][part]["events"]
+             if e["type"] == "m.room.member"]
+    say(names[-1:] == ["ze\0ro"], f"a NUL in a name: the event is as it was ({names})")
+    inbox = [e["content"] for e in seen.get("to_device", {}).get("events", [])]
+    got = {
+        "message": inbox == [{"box": "zero"}],
+        "account data": request(hs, "GET", f"/user/{me}/account_data/org.example.zero", token) == {"zero": ["zero"]},
+        "of a room": request(hs, "GET", f"/user/{me}/rooms/{room}/account_data/org.example.zero", token) == {"box": "zero"},
+        "filter": request(hs, "GET", f"/user/{me}/filter/{left['zero filter']}", token)["event_fields"] == ["zero"],
+        "push rule": request(hs, "GET", "/pushrules/global/content/zero", token)["pattern"] == "zero",
+        "pusher": request(hs, "GET", "/pushers", token)["pushers"][0]["data"]["box"] == "zero",
+        "key backup": request(hs, "GET", "/room_keys/version", token)["auth_data"] == {"box": "zero"},
+        "one-time keys": request(hs, "POST", "/keys/upload", token, {})["one_time_key_counts"]["signed_curve25519"] == 1,
+        "device keys": [keys["box"] for keys in request(hs, "POST", "/keys/query", token, {"device_keys": {zero: []}})[
+            "device_keys"][zero].values()] == ["zero"],
+    }
+    say(all(got.values()), f"and is left out of the rest ({[what for what, ok in got.items() if not ok]})")
+
+
 def waiting(server, there, left):
     """What Synapse has still to send when it stops."""
     refuse = re.compile(r"/_matrix/federation/v1/send/"), lambda handler, _m, _body: handler.answer(503, {"errcode": "M_UNKNOWN"})
@@ -385,6 +445,7 @@ def waiting(server, there, left):
     left["far"] = far = f"@far:{there.name}"
     for n in range(3):
         request(server, "PUT", f"/sendToDevice/m.test/{uuid.uuid4().hex}", left["a"], {"messages": {far: {"FAR": {"n": n}}}})
+    request(server, "PUT", f"/sendToDevice/m.zero/{uuid.uuid4().hex}", left["zero"][1], {"messages": {far: {"FAR": {"n": "ze\0ro"}}}})
     room = q(left["rooms"]["back"])
     left["later"] = {name: request(server, "PUT", f"/rooms/{room}/send/m.room.message/{name}?org.matrix.msc4140.delay=3600000",
                                    left["a"], {"msgtype": "m.text", "body": name})["delay_id"] for name in ("overdue", "wanted", "unwanted")}
@@ -400,8 +461,8 @@ def verify_waiting(hs, left, there, since, say):
     def reached():
         edus = [edu for r in there.requests(since) for edu in r["body"].get("edus", []) if edu["edu_type"] == "m.direct_to_device"]
         return [(e["content"]["sender"], e["content"]["type"], e["content"]["messages"][left["far"]]["FAR"]["n"]) for e in edus]
-    wait_for(lambda: len(reached()) >= 3, 20, 0.2)
-    say(reached() == [(left["alice"], "m.test", n) for n in range(3)],
+    wait_for(lambda: len(reached()) >= 4, 20, 0.2)
+    say(reached() == [*((left["alice"], "m.test", n) for n in range(3)), (left["zero"][0], "m.zero", "zero")],
         f"the messages for a device on another server reach it, in their order ({reached()})")
 
     a, later, path = left["a"], left["later"], "/_matrix/client/unstable/org.matrix.msc4140/delayed_events"
@@ -553,11 +614,11 @@ def verify(hs, left, key, where):
     say(keys == {key[0]: {"key": key[1]}}, "Synapse's signing key")
 
 
-def bring_over(source, data, kind, work, storages, left, key, resident):
-    target = Storage(kind, work, f"asaroton_fedlab_{os.getpid()}_{kind}")
+def run_import(source, data, kind, work, storages, name, services=""):
+    """What the import said, the database, and the one that compare-synapse.py can read."""
+    target = Storage(kind, work, f"asaroton_fedlab_{os.getpid()}_{name}")
     storages.append(target)
     config = Path(work) / "import.toml"
-    services = f'\n[appservices]\nregistration_files = ["{data}/bridge.yaml"]\n{PROVIDER}'
     config.write_text(
         f'server_name = "{NAME}"\ndatabase_url = {json.dumps(target.url)}\ndata_dir = "{work}/data"\n{services}')
     command = [fedlab.BINARY, "--config", str(config), "import-synapse", "--from", source.database,
@@ -567,8 +628,14 @@ def bring_over(source, data, kind, work, storages, left, key, resident):
         compared = Storage("postgres", work, f"{target.name}_staging")
         storages.append(compared)
         command += ["--staging", compared.url]
-    started = time.monotonic()
     done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180)
+    return done, target, compared
+
+
+def bring_over(source, data, kind, work, storages, left, key, resident):
+    services = f'\n[appservices]\nregistration_files = ["{data}/bridge.yaml"]\n{PROVIDER}'
+    started = time.monotonic()
+    done, target, compared = run_import(source, data, kind, work, storages, kind, services)
     check(done.returncode == 0, f"{kind}: imported in {time.monotonic() - started:.0f} s")
     if done.returncode:
         print(done.stdout[-3000:])
@@ -608,7 +675,34 @@ def bring_over(source, data, kind, work, storages, left, key, resident):
         verify_waiting(hs, left, resident.peer, since, say)
         verify_outside(hs, left, resident, say)
         verify_accounts(hs, left, say)
+        verify_nuls(hs, left, say)
         verify(hs, left, key, kind)
+    finally:
+        hs.stop()
+
+
+def unreadable(source, data, work, storages, left, resident):
+    """The state of a room of version 5 can have a fraction, which this server does not read. As
+    everything there refers to that event, MySQL is the database that would refuse it."""
+    room, event = left["old room"]
+    sql(source, f"UPDATE event_json SET json = jsonb_set(json::jsonb, '{{content,level}}', '1.5')::text WHERE event_id = '{event}'")
+    done, target, _ = run_import(source, data, "mysql", work, storages, "unreadable")
+    check(done.returncode == 0, "an event that cannot be read: imported into MySQL")
+    if done.returncode:
+        print(done.stdout[-3000:])
+        return
+    said = f"{event}: unparsable JSON" in done.stdout, f"WARNING: {room} goes on without its org.example.level" in done.stdout
+    behind = re.search(r"  1 events that this server cannot read, named above, and (\d+) entries", done.stdout)
+    check(all(said) and behind and int(behind[1]) >= 2, f"the import names it, and counts what refers to it ({said}, {behind and behind[0]})")
+    hs = fedlab.Homeserver(work, [resident.peer], server_name=NAME)
+    hs.storage_url = target.url
+    try:
+        hs.start()
+        new = send(hs, left["b"], room, "and on", "u1")
+        status, _ = hs.req("GET", f"/_matrix/client/v3/rooms/{q(room)}/state/org.example.level", None, left["b"])
+        seen = request(hs, "GET", f"/rooms/{q(room)}/messages?dir=b&limit=3", left["b"])["chunk"]
+        got = status, [e["event_id"] for e in seen][:2]
+        check(got == (404, [new, left["old message"]]), f"the room goes on without it ({got})")
     finally:
         hs.stop()
 
@@ -633,6 +727,8 @@ def main():
     try:
         with within_reach(there, data), synapse(data, there) as source:
             left = live(source)
+            old_room(source, left)
+            nuls(source, left)
             outside(source, there, left)
             bans(source, left)
             accounts(source, there, left)
@@ -643,6 +739,9 @@ def main():
                 work = root / kind
                 work.mkdir()
                 bring_over(source, data, kind, str(work), storages, left, key, resident)
+            work = root / "unreadable"
+            work.mkdir()
+            unreadable(source, data, str(work), storages, left, resident)
         done = True
     finally:
         if not done or fedlab.failures or fedlab.KEEP:

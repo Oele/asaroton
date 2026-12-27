@@ -7,7 +7,7 @@ use ruma::{
     },
 };
 
-use super::Importer;
+use super::{Importer, strip_nul};
 
 #[derive(sqlx::FromRow)]
 struct StoredRule {
@@ -125,8 +125,10 @@ impl Importer {
                 }
             }
             if applied {
+                let mut rules = serde_json::to_value(rules)?;
+                strip_nul(&mut rules);
                 sqlx::query("INSERT INTO push_rules (user_id, ruleset, stream_id) VALUES ($1, $2, nextval('account_data_seq')) ON CONFLICT (user_id) DO UPDATE SET ruleset = EXCLUDED.ruleset, stream_id = EXCLUDED.stream_id")
-                    .bind(user).bind(serde_json::to_value(rules)?)
+                    .bind(user).bind(rules)
                     .execute(&self.dst).await?;
                 count += 1;
             }

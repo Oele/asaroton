@@ -25,7 +25,12 @@ async fn import_state_groups_at_and_beyond_batch_size(pool: PgPool) -> anyhow::R
          SELECT g.id, g.room_id, CASE WHEN i % 2 = 0 THEN 'm.room.member' ELSE 'example.flag' END,
                 (i / 2)::text, '$event-' || g.id || '-' || i
          FROM synapse.state_groups g JOIN (VALUES (1, 20000), (2, 20003), (3, 4), (4, 2), (6, 1)) AS sizes(id, n)
-           ON sizes.id = g.id CROSS JOIN LATERAL generate_series(1, sizes.n) AS i;",
+           ON sizes.id = g.id CROSS JOIN LATERAL generate_series(1, sizes.n) AS i;
+         -- Two of the events could not be read.
+         INSERT INTO events (stream_ordering, event_id, room_id, event_type, state_key, sender,
+                             origin_server_ts, depth, json, received_ts)
+         SELECT row_number() OVER (), event_id, room_id, type, state_key, '@a:test', 0, 1, '{}', 0
+         FROM synapse.state_groups_state WHERE event_id NOT IN ('$event-2-7', '$event-3-4');",
     )
     .execute(&pool)
     .await?;
@@ -48,7 +53,8 @@ async fn import_state_groups_at_and_beyond_batch_size(pool: PgPool) -> anyhow::R
 
     for _ in 0..2 {
         // A group filling a whole batch used to make the import reread that batch forever.
-        tokio::time::timeout(Duration::from_secs(30), importer.state()).await??;
+        let left_out = tokio::time::timeout(Duration::from_secs(30), importer.state()).await??;
+        assert_eq!(left_out, 2);
         let wrong_groups: Vec<i64> = sqlx::query_scalar(
             "SELECT id FROM (
                  SELECT id, room_id, CASE id WHEN 2 THEN 1 WHEN 3 THEN 2
@@ -69,6 +75,7 @@ async fn import_state_groups_at_and_beyond_batch_size(pool: PgPool) -> anyhow::R
             "SELECT count(*) FROM (
                  SELECT state_group, type AS event_type, state_key, event_id
                  FROM synapse.state_groups_state WHERE room_id IN ('!selected:test', '!other:test')
+                  AND event_id NOT IN ('$event-2-7', '$event-3-4')
              ) src FULL JOIN state_groups_state dst USING (state_group, event_type, state_key)
              WHERE src.event_id IS DISTINCT FROM dst.event_id",
         )

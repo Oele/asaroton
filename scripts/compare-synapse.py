@@ -8,6 +8,7 @@ import csv
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -68,6 +69,8 @@ def json_number(value):
     return (Decimal(value),)
 
 def parse_definition(text, kind, label):
+    # The import leaves out a NUL. This finds its escape, and not that of a backslash before "u0000".
+    text = re.sub(r"(?<!\\)((?:\\\\)*)\\u0000", r"\1", text)
     try:
         return json.loads(text, parse_int=json_number, parse_float=json_number)
     except ValueError:

@@ -20,7 +20,7 @@
 )]
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -176,11 +176,10 @@ async fn import(config: &Config, args: &ImportArgs) -> anyhow::Result<()> {
     imp.pushers().await?;
     imp.rooms().await?;
     imp.appservice_directories(&appservices).await?;
-    imp.events().await?;
+    let skipped = imp.events().await?;
     imp.waiting_redactions().await?;
     imp.scheduled_events().await?;
-    imp.state().await?;
-    imp.memberships_and_extremities().await?;
+    let entries = imp.state().await? + imp.memberships_and_extremities().await?;
     imp.receipts().await?;
     imp.erased_users().await?;
     imp.media(args.media_src.as_deref()).await?;
@@ -191,7 +190,8 @@ async fn import(config: &Config, args: &ImportArgs) -> anyhow::Result<()> {
     }
     imp.appservice_positions(&appservices).await?;
     imp.sequences().await?;
-    imp.left_behind(&config.oauth.oidc_providers).await?;
+    imp.left_behind(&config.oauth.oidc_providers, skipped, entries)
+        .await?;
     println!("import finished");
     imp.src.close().await;
     imp.dst.close().await;
@@ -220,13 +220,28 @@ fn key_in_document(json: &str, server: &str, key_id: &str) -> Option<(String, Op
     (key.as_bytes().len() == 32).then(|| (key.encode(), expired_ts))
 }
 
-/// Synapse stores JSON as text; a few rows carry a NUL escape PostgreSQL's jsonb rejects.
+/// Synapse stores JSON as text; a few rows carry a NUL, which neither jsonb nor text can hold here.
 fn to_jsonb(text: &str) -> Value {
-    serde_json::from_str::<Value>(text).unwrap_or(Value::Null)
+    let mut value = serde_json::from_str(text).unwrap_or(Value::Null);
+    if text.contains("\\u0000") {
+        strip_nul(&mut value);
+    }
+    value
 }
 
-fn strip_nul(s: &str) -> String {
-    s.replace('\0', "")
+fn strip_nul(value: &mut Value) {
+    match value {
+        Value::String(text) => text.retain(|c| c != '\0'),
+        Value::Array(items) => items.iter_mut().for_each(strip_nul),
+        Value::Object(fields) => {
+            for (mut name, mut value) in std::mem::take(fields) {
+                name.retain(|c| c != '\0');
+                strip_nul(&mut value);
+                fields.insert(name, value);
+            }
+        }
+        _ => {}
+    }
 }
 
 impl Importer {
@@ -769,7 +784,8 @@ impl Importer {
         Ok(())
     }
 
-    async fn events(&self) -> anyhow::Result<()> {
+    /// Says how many could not be read.
+    async fn events(&self) -> anyhow::Result<usize> {
         // Redactions that apply within the selected rooms: target -> redaction event.
         let rows = sqlx::query(
             "SELECT r.redacts, r.event_id FROM redactions r JOIN events e ON e.event_id = r.event_id
@@ -859,9 +875,7 @@ impl Importer {
                 let Some(rules) = self.rules.get(&room_id) else {
                     continue;
                 };
-                let raw = match asaroton_core::canonical::from_str(&strip_nul(
-                    &r.get::<String, _>("json"),
-                )) {
+                let raw = match asaroton_core::canonical::from_str(&r.get::<String, _>("json")) {
                     Ok(o) => o,
                     Err(e) => {
                         eprintln!("{event_id}: unparsable JSON ({e}); skipped");
@@ -961,42 +975,21 @@ impl Importer {
                     auth_a.push(a.to_string());
                 }
                 if !is_rejected && !was_redacted {
-                    let content: Value =
-                        serde_json::from_str(pdu.content().get()).unwrap_or_default();
-                    if let Some(relm) = content.get("m.relates_to")
-                        && let (Some(rt), Some(target)) = (
-                            relm.get("rel_type").and_then(Value::as_str),
-                            relm.get("event_id").and_then(Value::as_str),
-                        )
-                        && ruma::EventId::parse(target).is_ok()
-                    {
+                    let sent = asaroton_store::uint_to_i64(pdu.origin_server_ts().0);
+                    if let Some((target, rel_type)) = asaroton_store::relation_of(&pdu) {
                         rel_rows.push((
                             event_id.clone(),
                             room_id.clone(),
-                            target.to_owned(),
-                            rt.to_owned(),
+                            target,
+                            rel_type,
                             pdu.event_type().to_string(),
                             pdu.sender().to_string(),
-                            asaroton_store::uint_to_i64(pdu.origin_server_ts().0),
+                            sent,
                             stream,
                         ));
                     }
-                    let key = match pdu.event_type().to_string().as_str() {
-                        "m.room.message" => Some("body"),
-                        "m.room.name" => Some("name"),
-                        "m.room.topic" => Some("topic"),
-                        _ => None,
-                    };
-                    if let Some(k) = key
-                        && let Some(text) = content.get(k).and_then(Value::as_str)
-                    {
-                        search_rows.push((
-                            event_id.clone(),
-                            room_id.clone(),
-                            stream,
-                            asaroton_store::uint_to_i64(pdu.origin_server_ts().0),
-                            strip_nul(text),
-                        ));
+                    if let Some(text) = asaroton_store::search_text_of(&pdu) {
+                        search_rows.push((event_id, room_id, stream, sent, text));
                     }
                 }
             }
@@ -1080,7 +1073,24 @@ impl Importer {
         );
         println!("events redacted since a ban hid them: {hidden}");
         println!("redactions left out, as their senders may not redact the event: {without_power}");
-        Ok(())
+        Ok(skipped)
+    }
+
+    /// Those of these events that did not come along. Neither do the entries of the state that
+    /// name them.
+    async fn skipped_of(
+        &self,
+        events: impl IntoIterator<Item = &String>,
+    ) -> anyhow::Result<HashSet<String>> {
+        let events: HashSet<&String> = events.into_iter().collect();
+        let skipped: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM UNNEST($1::text[]) AS asked(id)
+              WHERE NOT EXISTS (SELECT 1 FROM events WHERE event_id = id)",
+        )
+        .bind(events.into_iter().collect::<Vec<_>>())
+        .fetch_all(&self.dst)
+        .await?;
+        Ok(skipped.into_iter().collect())
     }
 
     /// Whether this server lets `redaction` redact `target`: Synapse keeps every redaction it
@@ -1167,15 +1177,15 @@ impl Importer {
             .fetch_optional(&self.src)
             .await
             .ok()??;
-        let mut raw =
-            asaroton_core::canonical::from_str(&strip_nul(&row.get::<String, _>("json"))).ok()?;
+        let mut raw = asaroton_core::canonical::from_str(&row.get::<String, _>("json")).ok()?;
         // What Synapse noted there for itself.
         raw.remove("unsigned");
         let eid = OwnedEventId::try_from(event_id).ok()?;
         Pdu::from_canonical_trusted(raw, rules, eid).ok()
     }
 
-    async fn state(&self) -> anyhow::Result<()> {
+    /// Says how many entries of the state it left out.
+    async fn state(&self) -> anyhow::Result<usize> {
         // A parent outside the selection is omitted. Read by ID so older
         // groups are in the destination when later batches refer to them.
         let mut chunks = sqlx::query_as::<_, (i64, String, Option<i64>)>(
@@ -1210,14 +1220,19 @@ impl Importer {
         .bind(&self.rooms)
         .fetch(&self.src)
         .chunks(20_000);
-        let mut rows_n = 0usize;
+        let (mut rows_n, mut left_out) = (0usize, 0usize);
         while let Some(chunk) = chunks.next().await {
+            let chunk = chunk.into_iter().collect::<sqlx::Result<Vec<_>>>()?;
+            let skipped = self.skipped_of(chunk.iter().map(|row| &row.3)).await?;
             let mut groups = Vec::with_capacity(chunk.len());
             let mut types = Vec::with_capacity(chunk.len());
             let mut keys = Vec::with_capacity(chunk.len());
             let mut events = Vec::with_capacity(chunk.len());
-            for row in chunk {
-                let (group, event_type, state_key, event_id) = row?;
+            for (group, event_type, state_key, event_id) in chunk {
+                if skipped.contains(&event_id) {
+                    left_out += 1;
+                    continue;
+                }
                 groups.push(group);
                 types.push(event_type);
                 keys.push(state_key);
@@ -1239,10 +1254,11 @@ impl Importer {
             .await?;
         }
         println!("state groups: {n}, state rows: {rows_n}");
-        Ok(())
+        Ok(left_out)
     }
 
-    async fn memberships_and_extremities(&self) -> anyhow::Result<()> {
+    /// Says how many entries of the current state it left out.
+    async fn memberships_and_extremities(&self) -> anyhow::Result<usize> {
         const BATCH_SIZE: usize = 5_000;
         let mut chunks = sqlx::query_as::<_, (String, String, String, String, Option<String>)>(
             "SELECT room_id, type, state_key, event_id, membership FROM current_state_events WHERE room_id = ANY($1)",
@@ -1250,11 +1266,23 @@ impl Importer {
         .bind(&self.rooms)
         .fetch(&self.src)
         .chunks(BATCH_SIZE);
-        let mut n = 0usize;
+        let (mut n, mut left_out) = (0usize, 0usize);
         while let Some(chunk) = chunks.next().await {
-            let (rooms, types, keys, events, memberships) = chunk
-                .into_iter()
-                .collect::<sqlx::Result<(Vec<_>, Vec<_>, Vec<_>, Vec<_>, Vec<_>)>>()?;
+            let mut chunk = chunk.into_iter().collect::<sqlx::Result<Vec<_>>>()?;
+            let skipped = self.skipped_of(chunk.iter().map(|row| &row.3)).await?;
+            for (room, kind, key, event, _) in
+                chunk.extract_if(.., |(_, _, _, event, _)| skipped.contains(event))
+            {
+                println!("WARNING: {room} goes on without its {kind} {key:?}: {event} was skipped");
+                left_out += 1;
+            }
+            let (rooms, types, keys, events, memberships): (
+                Vec<_>,
+                Vec<_>,
+                Vec<_>,
+                Vec<_>,
+                Vec<_>,
+            ) = chunk.into_iter().collect();
             n += sqlx::query("INSERT INTO current_state_events (room_id, event_type, state_key, event_id, membership) SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[]) ON CONFLICT DO NOTHING")
                 .bind(&rooms).bind(&types).bind(&keys).bind(&events).bind(&memberships)
                 .execute(&self.dst).await?.rows_affected() as usize;
@@ -1263,10 +1291,12 @@ impl Importer {
         let nm = sqlx::query(
             "INSERT INTO room_memberships (room_id, user_id, membership, event_id, sender, display_name, avatar_url, stream_ordering, forgotten)
              SELECT c.room_id, c.state_key, c.membership, c.event_id, e.sender,
-                    CASE WHEN jsonb_typeof((e.json::jsonb)->'content'->'displayname') = 'string' THEN (e.json::jsonb)->'content'->>'displayname' END,
-                    CASE WHEN jsonb_typeof((e.json::jsonb)->'content'->'avatar_url') = 'string' THEN (e.json::jsonb)->'content'->>'avatar_url' END,
+                    CASE WHEN jsonb_typeof(content->'displayname') = 'string' THEN content->>'displayname' END,
+                    CASE WHEN jsonb_typeof(content->'avatar_url') = 'string' THEN content->>'avatar_url' END,
                     e.stream_ordering, FALSE
                FROM current_state_events c JOIN events e ON e.event_id = c.event_id
+               -- jsonb cannot hold a NUL.
+               CROSS JOIN LATERAL (SELECT replace(e.json, '\\u0000', '\\ufffd')::jsonb->'content' AS content) j
               WHERE c.event_type = 'm.room.member' AND c.membership IS NOT NULL
              ON CONFLICT (room_id, user_id) DO NOTHING",
         )
@@ -1306,9 +1336,13 @@ impl Importer {
         .fetch(&self.src)
         .chunks(BATCH_SIZE);
         let mut extremities = 0usize;
+        let mut without = BTreeSet::new();
         while let Some(chunk) = chunks.next().await {
-            let (rooms, events): (Vec<_>, Vec<_>) =
-                chunk.into_iter().collect::<sqlx::Result<_>>()?;
+            let mut chunk = chunk.into_iter().collect::<sqlx::Result<Vec<_>>>()?;
+            let skipped = self.skipped_of(chunk.iter().map(|row| &row.1)).await?;
+            let left_out = chunk.extract_if(.., |(_, event)| skipped.contains(event));
+            without.extend(left_out.map(|(room, _)| room));
+            let (rooms, events): (Vec<_>, Vec<_>) = chunk.into_iter().collect();
             sqlx::query(
                 "INSERT INTO forward_extremities (room_id, event_id)
                  SELECT * FROM UNNEST($1::text[], $2::text[]) ON CONFLICT DO NOTHING",
@@ -1319,6 +1353,18 @@ impl Importer {
             .await?;
             extremities += rooms.len();
         }
+        // A room goes on after its newest event, when that is not one that came along.
+        sqlx::query(
+            "INSERT INTO forward_extremities (room_id, event_id)
+             SELECT room_id, event_id FROM UNNEST($1::text[]) AS r(id) CROSS JOIN LATERAL (
+                 SELECT room_id, event_id FROM events
+                  WHERE room_id = id AND state_group IS NOT NULL AND NOT rejected AND NOT soft_failed
+                  ORDER BY stream_ordering DESC LIMIT 1) newest
+              WHERE NOT EXISTS (SELECT 1 FROM forward_extremities WHERE room_id = id)",
+        )
+        .bind(without.into_iter().collect::<Vec<_>>())
+        .execute(&self.dst)
+        .await?;
         // Gaps: prev events referenced but not held.
         let missing = sqlx::query(
             "INSERT INTO missing_events (room_id, event_id, referenced_by)
@@ -1330,7 +1376,7 @@ impl Importer {
         println!(
             "current state: {n}, memberships: {nm}, forgotten: {forgotten}, extremities: {extremities}, missing prevs: {missing}"
         );
-        Ok(())
+        Ok(left_out)
     }
 
     async fn receipts(&self) -> anyhow::Result<()> {
@@ -1642,7 +1688,15 @@ fn _room_id_check(s: &str) -> Option<OwnedRoomId> {
 
 #[cfg(test)]
 mod tests {
-    use super::key_in_document;
+    use super::{key_in_document, to_jsonb};
+
+    #[test]
+    fn a_nul_is_left_out_of_json() {
+        assert_eq!(
+            to_jsonb(r#"{"a\u0000b": ["x\u0000y", {"c": "\\u0000", "d": "\u0000"}], "n": 1.50}"#),
+            serde_json::json!({ "ab": ["xy", { "c": "\\u0000", "d": "" }], "n": 1.5 })
+        );
+    }
 
     #[test]
     fn reads_a_key_out_of_a_key_document() {
