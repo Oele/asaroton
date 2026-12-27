@@ -270,11 +270,11 @@ compare("pending, completed, quarantined and protected media per user",
 compare("quarantined media of other servers",
         "SELECT media_origin || '/' || media_id, quarantined_by FROM remote_media_cache WHERE quarantined_by IS NOT NULL",
         f"SELECT server_name || '/' || media_id, quarantine_actor FROM media WHERE server_name <> {local} AND quarantined")
-compare("pushers per active user",
-        f"""SELECT user_name, count(*), count(*) FILTER (WHERE COALESCE(enabled, true))
-            FROM pushers WHERE user_name = ANY({users_arr}) GROUP BY 1""",
-        f"""SELECT user_id, count(*), count(*) FILTER (WHERE pusher_enabled)
-            FROM pushers WHERE user_id = ANY({users_arr}) GROUP BY 1""")
+compare("pushers of active users",
+        f"""SELECT user_name || ' ' || app_id || ' ' || pushkey, COALESCE(enabled, true), to_jsonb(p)->>'device_id'
+            FROM pushers p WHERE user_name = ANY({users_arr})""",
+        f"""SELECT user_id || ' ' || app_id || ' ' || pushkey, pusher_enabled, pusher_device_id
+            FROM pushers WHERE user_id = ANY({users_arr})""")
 # A sign-in matches the domain in lower case.
 compare("email addresses of active users",
         f"""SELECT split_part(address, '@', 1) || '@' || lower(split_part(address, '@', 2)), user_id
