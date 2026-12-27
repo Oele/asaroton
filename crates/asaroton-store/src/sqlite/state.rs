@@ -5,6 +5,7 @@ use sqlx::{SqliteConnection, SqlitePool};
 
 use super::SqliteStore;
 use crate::postgres::{EVENT_COLUMNS, EventRow};
+use crate::room_rows::NOT_LEAVING;
 use crate::{
     CurrentStateDelta, CurrentStateEntry, Error, EventState, Result, StateDelta, StateGroupId,
     StateStore, StoredEvent, StreamOrdering,
@@ -321,10 +322,10 @@ impl StateStore for SqliteStore {
 
     async fn current_state(&self, room: &RoomId) -> Result<Vec<CurrentStateEntry>> {
         entries(
-            sqlx::query_as::<_, EntryRow>(
+            sqlx::query_as::<_, EntryRow>(sqlx::AssertSqlSafe(format!(
                 "SELECT event_type, state_key, event_id FROM current_state_events
-             WHERE room_id = ? ORDER BY event_type, state_key",
-            )
+                  WHERE room_id = ?1 AND {NOT_LEAVING} ORDER BY event_type, state_key"
+            )))
             .bind(room.as_str())
             .fetch_all(&self.readers)
             .await?,
@@ -337,10 +338,10 @@ impl StateStore for SqliteStore {
         ty: &StateEventType,
         key: &str,
     ) -> Result<Option<OwnedEventId>> {
-        let result: Option<String> = sqlx::query_scalar(
+        let result: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT event_id FROM current_state_events
-             WHERE room_id = ? AND event_type = ? AND state_key = ?",
-        )
+              WHERE room_id = ?1 AND event_type = ?2 AND state_key = ?3 AND {NOT_LEAVING}"
+        )))
         .bind(room.as_str())
         .bind(ty.to_string())
         .bind(key)

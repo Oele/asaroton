@@ -1,32 +1,25 @@
-//! Atomic deletion of room history and all records owned by a purged room.
+//! Deletion of old history, and of a room: gone in one transaction, and the rest of it in parts.
 
 use futures::TryStreamExt;
-use ruma::RoomId;
+use ruma::{OwnedRoomId, RoomId};
 use sqlx::{MySql, Transaction, types::Json};
 
 use super::{MySqlStore, streams};
-use crate::{OldHistory, Result, StreamOrdering, SyncStream, redactions::redacted_by};
+use crate::{
+    OldHistory, Result, RoomRemains, StreamOrdering, SyncStream, parse_ids, redactions::redacted_by,
+};
 
 mod outbox;
 
 // The caller holds the event stream and the room row until commit. This set
 // stays fixed across statements without a connection-scoped temporary table.
-const SELECTED: &str = "e.room_pk=? AND (? IS NULL OR
-    (e.stream_ordering > ? AND e.stream_ordering < ? AND GREATEST(e.origin_server_ts, e.received_ts) < ? AND (? IS NULL OR SUBSTRING(e.sender, LOCATE(':', e.sender)+1) <> CAST(? AS BINARY)) AND e.state_key IS NULL AND NOT EXISTS (
-        SELECT 1 FROM forward_extremities f WHERE f.room_pk=e.room_pk AND f.event_pk=e.id)))";
+const SELECTED: &str = "e.room_pk=? AND e.stream_ordering > ? AND e.stream_ordering < ?
+    AND GREATEST(e.origin_server_ts, e.received_ts) < ?
+    AND (? IS NULL OR SUBSTRING(e.sender, LOCATE(':', e.sender)+1) <> CAST(? AS BINARY))
+    AND e.state_key IS NULL AND NOT EXISTS (
+        SELECT 1 FROM forward_extremities f WHERE f.room_pk=e.room_pk AND f.event_pk=e.id)";
 
 impl MySqlStore {
-    pub async fn purge_room(&self, room: &RoomId) -> Result<()> {
-        let noted = self.state_changes.write_all(room);
-        self.purge_room_events(room, None).await?;
-        noted.done(0);
-        Ok(())
-    }
-
-    pub async fn purge_history(&self, room: &RoomId, old: &OldHistory<'_>) -> Result<u64> {
-        self.purge_room_events(room, Some(old)).await
-    }
-
     pub async fn old_history_end(
         &self,
         room: &RoomId,
@@ -46,7 +39,6 @@ impl MySqlStore {
               WHERE {SELECTED} ORDER BY e.stream_ordering LIMIT ?) part"
         )))
         .bind(pk)
-        .bind(old.before)
         .bind(old.after)
         .bind(old.before)
         .bind(old.older_than)
@@ -57,15 +49,7 @@ impl MySqlStore {
         .await?)
     }
 
-    /// Deletes the old history of a room, or without that the room.
-    async fn purge_room_events(
-        &self,
-        room: &RoomId,
-        history: Option<&OldHistory<'_>>,
-    ) -> Result<u64> {
-        let (after, before) = history.map(|old| (old.after, old.before)).unzip();
-        let older_than = history.map(|old| old.older_than);
-        let preserve_server = history.and_then(|old| old.preserve_server);
+    pub async fn purge_history(&self, room: &RoomId, old: &OldHistory<'_>) -> Result<u64> {
         let mut tx = self.pool.begin().await?;
         let identity = room.as_str().as_bytes();
         streams::lock(&mut tx, SyncStream::Events).await?;
@@ -76,27 +60,9 @@ impl MySqlStore {
         .bind(identity)
         .fetch_optional(&mut *tx)
         .await?;
-        if history.is_none() {
-            streams::lock(&mut tx, SyncStream::AccountData).await?;
-        }
         streams::lock(&mut tx, SyncStream::Receipts).await?;
         streams::lock(&mut tx, SyncStream::ThreadSubscriptions).await?;
-        outbox::prune(&mut tx, room, pk, history).await?;
-        if history.is_none() {
-            sqlx::query(
-                "UPDATE federation_outbox q JOIN events e
-                    ON e.event_hash=UNHEX(SHA2(q.event_id,256)) AND e.event_id=q.event_id
-                    SET q.event_id=NULL, q.edu_type=?,
-                        q.edu_json=JSON_OBJECT('edu_type',?,'content',JSON_OBJECT('pdu',e.json))
-                  WHERE e.room_pk=?",
-            )
-            .bind(crate::KEPT_PDU.as_bytes())
-            .bind(crate::KEPT_PDU)
-            .bind(pk)
-            .execute(&mut *tx)
-            .await?;
-            keep_leaves(&mut tx, pk).await?;
-        }
+        outbox::prune(&mut tx, room, pk, Some(old)).await?;
         for statement in [
             "DELETE a FROM events_awaiting_auth a
              JOIN events e ON a.event_hash=e.event_hash AND a.event_id=e.event_id
@@ -107,58 +73,51 @@ impl MySqlStore {
         ] {
             sqlx::query(sqlx::AssertSqlSafe(format!("{statement} WHERE {SELECTED}")))
                 .bind(pk)
-                .bind(before)
-                .bind(after)
-                .bind(before)
-                .bind(older_than)
-                .bind(preserve_server)
-                .bind(preserve_server)
+                .bind(old.after)
+                .bind(old.before)
+                .bind(old.older_than)
+                .bind(old.preserve_server)
+                .bind(old.preserve_server)
                 .execute(&mut *tx)
                 .await?;
         }
-        if history.is_none() {
-            delete_room_records(&mut tx, identity, pk).await?;
-        } else {
-            for statement in [
-                format!(
-                    "DELETE r FROM receipts r WHERE r.room_hash=UNHEX(SHA2(?,256))
-                     AND r.room_id=? AND EXISTS (SELECT 1 FROM events e WHERE {SELECTED}
-                     AND (e.event_id=r.event_id OR e.event_id=r.thread_id))"
-                ),
-                format!(
-                    "DELETE t FROM thread_subscriptions t JOIN events e
-                     ON t.root_hash=e.event_hash AND t.thread_root=e.event_id
-                     WHERE t.room_hash=UNHEX(SHA2(?,256)) AND t.room_id=? AND {SELECTED}"
-                ),
-            ] {
-                sqlx::query(sqlx::AssertSqlSafe(statement))
-                    .bind(identity)
-                    .bind(identity)
-                    .bind(pk)
-                    .bind(before)
-                    .bind(after)
-                    .bind(before)
-                    .bind(older_than)
-                    .bind(preserve_server)
-                    .bind(preserve_server)
-                    .execute(&mut *tx)
-                    .await?;
-            }
+        for statement in [
+            format!(
+                "DELETE r FROM receipts r WHERE r.room_hash=UNHEX(SHA2(?,256))
+                 AND r.room_id=? AND EXISTS (SELECT 1 FROM events e WHERE {SELECTED}
+                 AND (e.event_id=r.event_id OR e.event_id=r.thread_id))"
+            ),
+            format!(
+                "DELETE t FROM thread_subscriptions t JOIN events e
+                 ON t.root_hash=e.event_hash AND t.thread_root=e.event_id
+                 WHERE t.room_hash=UNHEX(SHA2(?,256)) AND t.room_id=? AND {SELECTED}"
+            ),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(statement))
+                .bind(identity)
+                .bind(identity)
+                .bind(pk)
+                .bind(old.after)
+                .bind(old.before)
+                .bind(old.older_than)
+                .bind(old.preserve_server)
+                .bind(old.preserve_server)
+                .execute(&mut *tx)
+                .await?;
         }
         // Pairs of a redaction and the event it redacted.
         let mut redacted = Vec::new();
-        if history.is_some() {
+        {
             let mut rows = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(format!(
                 "SELECT CONVERT(e.event_id USING utf8mb4), e.json FROM events e
                   WHERE e.original_json IS NOT NULL AND {SELECTED}"
             )))
             .bind(pk)
-            .bind(before)
-            .bind(after)
-            .bind(before)
-            .bind(older_than)
-            .bind(preserve_server)
-            .bind(preserve_server)
+            .bind(old.after)
+            .bind(old.before)
+            .bind(old.older_than)
+            .bind(old.preserve_server)
+            .bind(old.preserve_server)
             .fetch(&mut *tx);
             while let Some((event, json)) = rows.try_next().await? {
                 redacted.extend(redacted_by(&json).map(|redaction| (redaction, event)));
@@ -170,12 +129,11 @@ impl MySqlStore {
             "DELETE e FROM events e WHERE {SELECTED}"
         )))
         .bind(pk)
-        .bind(before)
-        .bind(after)
-        .bind(before)
-        .bind(older_than)
-        .bind(preserve_server)
-        .bind(preserve_server)
+        .bind(old.after)
+        .bind(old.before)
+        .bind(old.older_than)
+        .bind(old.preserve_server)
+        .bind(old.preserve_server)
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -197,25 +155,237 @@ impl MySqlStore {
             .execute(&mut *tx)
             .await?;
         }
-        if history.is_none()
-            && let Some(pk) = pk
-        {
-            // InnoDB enforces the self-reference immediately on each row.
+        tx.commit().await?;
+        Ok(count)
+    }
+
+    pub async fn remove_room(&self, room: &RoomId) -> Result<()> {
+        let noted = self.state_changes.write_all(room);
+        let mut tx = self.pool.begin().await?;
+        let identity = room.as_str().as_bytes();
+        streams::lock(&mut tx, SyncStream::Events).await?;
+        let pk: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM rooms WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=? FOR UPDATE",
+        )
+        .bind(identity)
+        .bind(identity)
+        .fetch_optional(&mut *tx)
+        .await?;
+        streams::lock(&mut tx, SyncStream::AccountData).await?;
+        streams::lock(&mut tx, SyncStream::Receipts).await?;
+        streams::lock(&mut tx, SyncStream::ThreadSubscriptions).await?;
+        outbox::prune(&mut tx, room, pk, None).await?;
+        if let Some(pk) = pk {
+            outbox::keep_events(&mut tx, pk).await?;
+            keep_leaves(&mut tx, pk).await?;
+            // The rest of what belongs to the room and its events is only found by way of this row
+            // in `rooms`, and is for `remove_room_part`.
             for stmt in [
-                "UPDATE state_groups SET prev_group=NULL WHERE room_pk=?",
-                "DELETE FROM state_groups WHERE room_pk=?",
+                "INSERT INTO deleted_rooms (room_pk,room_id) SELECT id,room_id FROM rooms WHERE id=?",
+                "DELETE m FROM room_memberships m
+                   JOIN users u ON u.user_hash=m.user_hash AND u.user_id=m.user_id
+                  WHERE m.room_pk=?",
                 "DELETE FROM rooms WHERE id=?",
             ] {
                 sqlx::query(stmt).bind(pk).execute(&mut *tx).await?;
             }
         }
+        // Remote invites, aliases, receipts and scoped account data can exist before
+        // the local server learns the room; these use the complete protocol ID.
+        for stmt in [
+            "DELETE FROM events_awaiting_auth WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?",
+            "DELETE FROM invite_state WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?",
+            "DELETE FROM room_aliases WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?",
+            "DELETE FROM thread_subscriptions WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?",
+            "DELETE FROM receipts WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?",
+        ] {
+            sqlx::query(stmt)
+                .bind(identity)
+                .bind(identity)
+                .execute(&mut *tx)
+                .await?;
+        }
+        // No index has the room. Looked up without a lock on the account data of everybody.
+        let settings: Vec<i64> =
+            sqlx::query_scalar("SELECT stream_id FROM account_data WHERE room_id=?")
+                .bind(identity)
+                .fetch_all(&mut *tx)
+                .await?;
+        by_ids(
+            &mut tx,
+            "DELETE a FROM {part} STRAIGHT_JOIN account_data a FORCE INDEX (PRIMARY) ON a.stream_id=part.id",
+            &settings,
+        )
+        .await?;
         tx.commit().await?;
-        Ok(count)
+        noted.done(0);
+        Ok(())
+    }
+
+    pub async fn remove_room_part(
+        &self,
+        room: &RoomId,
+        at: RoomRemains,
+        events: i64,
+    ) -> Result<Option<RoomRemains>> {
+        // No index has the ID: locked by its number, so that another room can be deleted meanwhile.
+        let marked: Option<i64> =
+            sqlx::query_scalar("SELECT room_pk FROM deleted_rooms WHERE room_id=?")
+                .bind(room.as_str().as_bytes())
+                .fetch_optional(&self.pool)
+                .await?;
+        let mut tx = self.pool.begin().await?;
+        // Somebody else may have taken the last of it away, and then the room can be here again.
+        let still: Option<i64> =
+            sqlx::query_scalar("SELECT room_pk FROM deleted_rooms WHERE room_pk=? FOR UPDATE")
+                .bind(marked)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(pk) = still else {
+            return Ok(None);
+        };
+        // Each step takes away what the rows of the next are referred to by. The rows are found
+        // without a lock, so that who writes in another room does not wait for the space next to
+        // them.
+        let next = match at {
+            RoomRemains::Members => {
+                let mut more = false;
+                for stmt in [
+                    "DELETE FROM room_memberships WHERE room_pk=? LIMIT ?",
+                    "DELETE FROM current_state_events WHERE room_pk=? LIMIT ?",
+                ] {
+                    let gone = sqlx::query(stmt)
+                        .bind(pk)
+                        .bind(events)
+                        .execute(&mut *tx)
+                        .await?;
+                    more |= i64::try_from(gone.rows_affected()).unwrap_or(i64::MAX) >= events;
+                }
+                Some(if more { at } else { RoomRemains::State(0) })
+            }
+            RoomRemains::State(after) => {
+                let groups: Vec<i64> = sqlx::query_scalar(
+                    "SELECT id FROM state_groups WHERE room_pk=? AND id>? ORDER BY id LIMIT ?",
+                )
+                .bind(pk)
+                .bind(after)
+                .bind(events)
+                .fetch_all(&mut *tx)
+                .await?;
+                // One group can hold the state of a room with very many members.
+                let most = events.saturating_mul(10);
+                let gone = by_ids(
+                    &mut tx,
+                    &format!(
+                        "DELETE s FROM (SELECT g.state_group,g.event_pk
+                                  FROM {{part}} STRAIGHT_JOIN state_groups_state g FORCE INDEX (PRIMARY)
+                                    ON g.state_group=part.id LIMIT {most}) taken
+                           STRAIGHT_JOIN state_groups_state s FORCE INDEX (PRIMARY)
+                             ON s.state_group=taken.state_group AND s.event_pk=taken.event_pk"
+                    ),
+                    &groups,
+                )
+                .await?;
+                // InnoDB enforces the self-reference on each row that goes.
+                by_ids(
+                    &mut tx,
+                    "UPDATE {part} STRAIGHT_JOIN state_groups g FORCE INDEX (PRIMARY) ON g.id=part.id
+                        SET g.prev_group=NULL",
+                    &groups,
+                )
+                .await?;
+                Some(match groups.last() {
+                    None => RoomRemains::Events(StreamOrdering::MIN),
+                    Some(last) if gone < most => RoomRemains::State(*last),
+                    Some(_) => at,
+                })
+            }
+            RoomRemains::Events(after) => {
+                let part: Vec<(i64, i64)> = sqlx::query_as(
+                    "SELECT id,stream_ordering FROM events
+                      WHERE room_pk=? AND stream_ordering>? ORDER BY stream_ordering LIMIT ?",
+                )
+                .bind(pk)
+                .bind(after)
+                .bind(events)
+                .fetch_all(&mut *tx)
+                .await?;
+                let last = part.last().map(|(_, position)| *position);
+                let ids: Vec<i64> = part.into_iter().map(|(id, _)| id).collect();
+                for stmt in [
+                    "DELETE t FROM {part} STRAIGHT_JOIN events e FORCE INDEX (PRIMARY) ON e.id=part.id
+                       STRAIGHT_JOIN event_txn_ids t FORCE INDEX (mapped_event)
+                         ON t.event_hash=e.event_hash AND t.event_id=e.event_id",
+                    "DELETE d FROM {part} STRAIGHT_JOIN events e FORCE INDEX (PRIMARY) ON e.id=part.id
+                       STRAIGHT_JOIN event_delay_ids d FORCE INDEX (sent_event)
+                         ON d.event_hash=e.event_hash AND d.event_id=e.event_id",
+                    // The rest goes with the event, by foreign key.
+                    "DELETE e FROM {part} STRAIGHT_JOIN events e FORCE INDEX (PRIMARY) ON e.id=part.id",
+                ] {
+                    by_ids(&mut tx, stmt, &ids).await?;
+                }
+                Some(last.map_or(RoomRemains::Groups, RoomRemains::Events))
+            }
+            RoomRemains::Groups => {
+                let groups: Vec<i64> =
+                    sqlx::query_scalar("SELECT id FROM state_groups WHERE room_pk=? LIMIT ?")
+                        .bind(pk)
+                        .bind(events)
+                        .fetch_all(&mut *tx)
+                        .await?;
+                by_ids(
+                    &mut tx,
+                    "DELETE g FROM {part} STRAIGHT_JOIN state_groups g FORCE INDEX (PRIMARY) ON g.id=part.id",
+                    &groups,
+                )
+                .await?;
+                (!groups.is_empty()).then_some(at)
+            }
+        };
+        if next.is_none() {
+            sqlx::query("DELETE FROM deleted_rooms WHERE room_pk=?")
+                .bind(pk)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(next)
+    }
+
+    pub async fn room_is_leaving(&self, room: &RoomId) -> Result<bool> {
+        Ok(
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM deleted_rooms WHERE room_id=?)")
+                .bind(room.as_str().as_bytes())
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    pub async fn rooms_left_over(&self) -> Result<Vec<OwnedRoomId>> {
+        let rooms: Vec<String> =
+            sqlx::query_scalar("SELECT CONVERT(room_id USING utf8mb4) FROM deleted_rooms")
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(parse_ids(rooms))
     }
 }
 
+/// Runs a statement on the rows with these numbers. It has to name the index: MySQL may think that
+/// a table is small and read all of it, and then it locks the rows of every room.
+async fn by_ids(tx: &mut Transaction<'_, MySql>, statement: &str, ids: &[i64]) -> Result<i64> {
+    let statement = statement.replace(
+        "{part}",
+        "JSON_TABLE(?, '$[*]' COLUMNS (id BIGINT PATH '$')) part",
+    );
+    let done = sqlx::query(sqlx::AssertSqlSafe(statement))
+        .bind(Json(ids))
+        .execute(&mut **tx)
+        .await?;
+    Ok(i64::try_from(done.rows_affected()).unwrap_or(i64::MAX))
+}
+
 /// As `gone_rooms::DROP_OLD` and `gone_rooms::KEEP`.
-async fn keep_leaves(tx: &mut Transaction<'_, MySql>, pk: Option<i64>) -> Result<()> {
+async fn keep_leaves(tx: &mut Transaction<'_, MySql>, pk: i64) -> Result<()> {
     sqlx::query(
         "DELETE g FROM gone_rooms g JOIN rooms r ON r.room_hash=g.room_hash
           JOIN room_memberships m ON m.room_pk=r.id AND m.user_hash=g.user_hash
@@ -239,39 +409,5 @@ async fn keep_leaves(tx: &mut Transaction<'_, MySql>, pk: Option<i64>) -> Result
     .bind(pk)
     .execute(&mut **tx)
     .await?;
-    Ok(())
-}
-
-async fn delete_room_records(
-    tx: &mut Transaction<'_, MySql>,
-    identity: &[u8],
-    pk: Option<i64>,
-) -> Result<()> {
-    for stmt in [
-        "DELETE FROM room_memberships WHERE room_pk=?",
-        "DELETE FROM current_state_events WHERE room_pk=?",
-        "DELETE FROM state_groups_state WHERE room_pk=?",
-    ] {
-        sqlx::query(stmt).bind(pk).execute(&mut **tx).await?;
-    }
-    // Remote invites, aliases, receipts and scoped account data can exist before
-    // the local server learns the room; these use the complete protocol ID.
-    for stmt in [
-        "DELETE FROM events_awaiting_auth WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?",
-        "DELETE FROM invite_state WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?",
-        "DELETE FROM room_aliases WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?",
-        "DELETE FROM thread_subscriptions WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?",
-        "DELETE FROM receipts WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?",
-    ] {
-        sqlx::query(stmt)
-            .bind(identity)
-            .bind(identity)
-            .execute(&mut **tx)
-            .await?;
-    }
-    sqlx::query("DELETE FROM account_data WHERE room_id=?")
-        .bind(identity)
-        .execute(&mut **tx)
-        .await?;
     Ok(())
 }

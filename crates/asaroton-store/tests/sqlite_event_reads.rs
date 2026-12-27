@@ -663,6 +663,16 @@ async fn a_deleted_room_leaves_its_users_the_event_they_left_with() {
     gone_rooms::check(&SqliteStore::connect(&url).await.unwrap()).await;
 }
 
+#[path = "fixtures/leaving_room.rs"]
+mod leaving_room;
+
+#[tokio::test]
+async fn a_deleted_room_is_gone_before_its_events_are() {
+    let dir = tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("leaving.db").display());
+    leaving_room::check(&SqliteStore::connect(&url).await.unwrap()).await;
+}
+
 #[path = "fixtures/own_events.rs"]
 mod own_events;
 

@@ -11,7 +11,7 @@ use ruma::{
 use super::MySqlStore;
 use crate::{
     DirectoryRoom, DirectoryUser, Membership, OldHistory, PublicRoomText, Receipt, Result,
-    RoomAlias, RoomInfo, RoomStore, StreamOrdering,
+    RoomAlias, RoomInfo, RoomRemains, RoomStore, StreamOrdering,
 };
 
 #[retry_deadlocks]
@@ -179,8 +179,25 @@ impl RoomStore for MySqlStore {
         Self::rooms_with_state_type(self, event_type).await
     }
 
-    async fn purge_room(&self, room_id: &RoomId) -> Result<()> {
-        Self::purge_room(self, room_id).await
+    async fn remove_room(&self, room_id: &RoomId) -> Result<()> {
+        Self::remove_room(self, room_id).await
+    }
+
+    async fn remove_room_part(
+        &self,
+        room_id: &RoomId,
+        at: RoomRemains,
+        events: i64,
+    ) -> Result<Option<RoomRemains>> {
+        Self::remove_room_part(self, room_id, at, events).await
+    }
+
+    async fn room_is_leaving(&self, room_id: &RoomId) -> Result<bool> {
+        Self::room_is_leaving(self, room_id).await
+    }
+
+    async fn rooms_left_over(&self) -> Result<Vec<OwnedRoomId>> {
+        Self::rooms_left_over(self).await
     }
 
     async fn old_history_end(

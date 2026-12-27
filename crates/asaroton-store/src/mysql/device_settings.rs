@@ -354,7 +354,7 @@ impl MySqlStore {
                  AND u.user_id=pushers.user_id AND (u.is_locked OR u.is_deactivated)
              )
              AND EXISTS (
-                 SELECT 1 FROM events e
+                 SELECT 1 FROM events e JOIN rooms r ON r.id=e.room_pk
                  LEFT JOIN room_memberships m ON m.room_pk=e.room_pk
                      AND m.user_hash=UNHEX(SHA2(?,256)) AND m.user_id=?
                  WHERE e.event_hash=UNHEX(SHA2(?,256)) AND e.event_id=? AND e.original_json IS NULL

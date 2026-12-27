@@ -7,7 +7,7 @@ use serde_json::json;
 use sqlx::{Connection, MySqlConnection};
 
 use super::MySqlStore;
-use crate::{AwaitingAuth, EventState, OldHistory, PersistEvent, RoomInfo};
+use crate::{AwaitingAuth, EventState, OldHistory, PersistEvent, RoomInfo, RoomStore};
 
 fn outlier(room: &RoomId, depth: u32) -> Pdu {
     PduBuilder::new(

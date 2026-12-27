@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use asaroton_store::OldHistory;
+use asaroton_store::{OldHistory, RoomRemains};
 use ruma::{
     OwnedRoomId, OwnedUserId, RoomId, UserId,
     events::{StateEventType, TimelineEventType, room::member::MembershipState},
@@ -20,6 +20,17 @@ use crate::{
 
 /// How many events of a purge go at a time.
 const PURGE_PART: i64 = 500;
+
+/// The deleted rooms of which the rest is being removed right now.
+pub(crate) type Removals = parking_lot::Mutex<HashSet<OwnedRoomId>>;
+
+struct Removal<'a>(&'a Removals, OwnedRoomId);
+
+impl Drop for Removal<'_> {
+    fn drop(&mut self) {
+        self.0.lock().remove(&self.1);
+    }
+}
 
 /// What deleting a room did.
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -269,9 +280,10 @@ impl Services {
         room_id: &RoomId,
         request: &ShutdownRoom,
         operator: &UserId,
+        task: &AdminTask,
     ) -> Result<RoomDeletion> {
         // Wait for outbound joins that began before the shutdown task was registered.
-        let _admission = self.lock_room_admission(room_id).await;
+        let admission = self.lock_room_admission(room_id).await;
         {
             let _guard = self.lock_room(room_id).await;
             if request.block {
@@ -353,7 +365,7 @@ impl Services {
             // The other servers are only told of those leaves by what is in the queues.
             self.fan_outs.room_done(room_id).await?;
         }
-        let _guard = self.lock_room(room_id).await;
+        let guard = self.lock_room(room_id).await;
         self.keep_leaves_for_appservices(room_id).await?;
         for alias in self.store.aliases_for_room(room_id).await? {
             out.local_aliases.push(alias.alias.to_string());
@@ -367,15 +379,42 @@ impl Services {
         self.store.set_room_public(room_id, false).await?;
         self.leave_appservice_directories(room_id).await?;
         if request.purge && (out.failed_to_kick_users.is_empty() || request.force_purge) {
-            self.store.purge_room(room_id).await?;
+            self.store.remove_room(room_id).await?;
             self.forget_room_context(room_id);
             self.people.read_again(room_id);
             // Their memberships went with the room.
             for user in &out.failed_to_kick_users {
                 self.unread_may_be_lower(user);
             }
+            // The room is gone, and nobody has to wait for the rest of it.
+            drop((guard, admission));
+            task.note(self.store.as_ref(), &json!(out).to_string())
+                .await;
+            if let Err(e) = self.remove_room_remains(room_id).await {
+                tracing::error!(%room_id, error = %e, "not all of a deleted room could be removed: the hourly clean-up goes on with it");
+            }
         }
         Ok(out)
+    }
+
+    /// Takes away what is left of a room that was removed from the store, part by part: who writes
+    /// waits for one part and not for all of it. False when somebody else is at it already.
+    pub async fn remove_room_remains(&self, room_id: &RoomId) -> Result<bool> {
+        if !self.removals.lock().insert(room_id.to_owned()) {
+            return Ok(false);
+        }
+        let _removal = Removal(&self.removals, room_id.to_owned());
+        let mut at = Some(RoomRemains::default());
+        while let Some(part) = at {
+            let started = Instant::now();
+            at = self
+                .store
+                .remove_room_part(room_id, part, PURGE_PART)
+                .await?;
+            // Others get as much of the database as this does.
+            tokio::time::sleep(started.elapsed().min(Duration::from_secs(1))).await;
+        }
+        Ok(true)
     }
 
     /// Delete old non-state history of a room, part by part: who sends a message to the room, or on

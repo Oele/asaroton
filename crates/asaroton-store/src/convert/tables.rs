@@ -1492,6 +1492,8 @@ pub(super) const LEFT_OUT: &[(&str, &str)] = &[
     ("one_time_key_scopes", "*"),
     ("key_backup_users", "*"),
     ("registration_email_signups", "*"),
+    // Empty: `check_source` refuses a source in which it is not.
+    ("deleted_rooms", "*"),
     // The counters.
     ("event_stream_positions", "*"),
     ("sync_stream_positions", "*"),

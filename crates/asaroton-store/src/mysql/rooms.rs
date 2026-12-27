@@ -61,6 +61,18 @@ impl MySqlStore {
             identity,
         )
         .await?;
+        if new {
+            // The first read here, and after the insert, which waits for a deletion of the room.
+            // No lock, as there is no index: another room can be leaving.
+            let leaving: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM deleted_rooms WHERE room_id=?)")
+                    .bind(identity)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if leaving {
+                return Err(Error::RoomIsLeaving);
+            }
+        }
         tx.commit().await?;
         Ok(new)
     }

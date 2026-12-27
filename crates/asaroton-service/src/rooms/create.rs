@@ -56,7 +56,10 @@ impl Services {
         let approximated = room_version::rules(&room.room_version)
             .is_ok_and(|rules| asaroton_core::state::needs_state_res_v1(&rules));
         let (room_id, version) = (room.room_id.clone(), room.room_version.clone());
-        let is_new = self.store.create_room(room).await?;
+        let is_new = match self.store.create_room(room).await {
+            Err(asaroton_store::Error::RoomIsLeaving) => return Err(Error::room_is_leaving()),
+            done => done?,
+        };
         if is_new && approximated {
             tracing::warn!(
                 %room_id,

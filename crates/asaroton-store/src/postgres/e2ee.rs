@@ -1087,7 +1087,7 @@ impl E2eeStore for PostgresStore {
              FROM pushers WHERE user_id = $1 AND app_id = $2 AND pushkey = $3
              AND NOT EXISTS (SELECT 1 FROM users WHERE user_id = $1 AND (is_locked OR is_deactivated))
              AND EXISTS (
-                 SELECT 1 FROM events e
+                 SELECT 1 FROM events e JOIN rooms r ON r.room_id = e.room_id
                  LEFT JOIN room_memberships m ON m.room_id = e.room_id AND m.user_id = $1
                  WHERE e.event_id = $4 AND e.original_json IS NULL
                  AND NOT EXISTS (

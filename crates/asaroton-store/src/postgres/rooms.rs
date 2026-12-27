@@ -12,10 +12,12 @@ use crate::SyncStream as Stream;
 use crate::room_receipts::{receipt_targets, remove_receipts};
 use crate::{
     DirectoryRoom, DirectoryUser, Error, Membership, OldHistory, PublicRoomText, Result, RoomAlias,
-    RoomInfo, RoomStore, StreamOrdering, directory_rooms, now_ts, parse_ids,
+    RoomInfo, RoomRemains, RoomStore, StreamOrdering, directory_rooms, now_ts, parse_ids,
 };
 
-use crate::room_rows::{MEMBERSHIP_COLUMNS, MembershipRow, ROOM_COLUMNS, RoomRow, decode_alias};
+use crate::room_rows::{
+    MEMBERSHIP_COLUMNS, MembershipRow, NOT_LEAVING, ROOM_COLUMNS, RoomRow, decode_alias,
+};
 use crate::user_directory::{self, DirectoryUserRow};
 
 /// An accepted membership event (`e`) that makes its subject joined or invited. jsonb refuses
@@ -154,6 +156,15 @@ impl PostgresStore {
         tx.commit().await?;
         Ok(deleted)
     }
+}
+
+async fn room_is_leaving(db: impl sqlx::PgExecutor<'_>, room_id: &RoomId) -> Result<bool> {
+    Ok(
+        sqlx::query_scalar("SELECT EXISTS (SELECT FROM deleted_rooms WHERE room_id = $1)")
+            .bind(room_id.as_str())
+            .fetch_one(db)
+            .await?,
+    )
 }
 
 /// Takes the events that go out of the receipts that are queued for other servers. A receipt EDU can
@@ -304,6 +315,7 @@ impl RoomStore for PostgresStore {
     }
 
     async fn create_room(&self, room: RoomInfo) -> Result<bool> {
+        let mut tx = self.begin().await?;
         let done = sqlx::query(
             "INSERT INTO rooms (room_id, room_version, creator, is_public, created_ts) VALUES ($1, $2, $3, $4, $5)
              ON CONFLICT (room_id) DO NOTHING",
@@ -313,9 +325,15 @@ impl RoomStore for PostgresStore {
         .bind(room.creator.as_ref().map(|u| u.as_str()))
         .bind(room.is_public)
         .bind(room.created_ts)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        Ok(done.rows_affected() == 1)
+        let new = done.rows_affected() == 1;
+        // Looked at after the insert, which waits for a deletion of the room.
+        if new && room_is_leaving(&mut *tx, &room.room_id).await? {
+            return Err(Error::RoomIsLeaving);
+        }
+        tx.commit().await?;
+        Ok(new)
     }
 
     async fn get_room(&self, room_id: &RoomId) -> Result<Option<RoomInfo>> {
@@ -604,9 +622,10 @@ impl RoomStore for PostgresStore {
     }
 
     async fn rooms_with_state_type(&self, event_type: &str) -> Result<Vec<OwnedRoomId>> {
-        let rows = sqlx::query(
-            "SELECT DISTINCT room_id FROM current_state_events WHERE event_type = $1 AND state_key = ''",
-        )
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT DISTINCT room_id FROM current_state_events
+              WHERE event_type = $1 AND state_key = '' AND {NOT_LEAVING}"
+        )))
         .bind(event_type)
         .fetch_all(&self.pool)
         .await?;
@@ -616,7 +635,7 @@ impl RoomStore for PostgresStore {
             .collect())
     }
 
-    async fn purge_room(&self, room_id: &RoomId) -> Result<()> {
+    async fn remove_room(&self, room_id: &RoomId) -> Result<()> {
         let noted = self.state_changes.write_all(room_id);
         let mut tx = self.begin().await?;
         let r = room_id.as_str();
@@ -644,35 +663,23 @@ impl RoomStore for PostgresStore {
             .bind(now_ts())
             .execute(&mut *tx)
             .await?;
-        // Tables keyed by event: find the room's event IDs first.
         for sql in [
-            "DELETE FROM event_edges WHERE event_id IN (SELECT event_id FROM events WHERE room_id = $1)",
-            "DELETE FROM event_auth WHERE event_id IN (SELECT event_id FROM events WHERE room_id = $1)",
-            "DELETE FROM event_txn_ids WHERE (user_id, device_id, txn_id) IN (
-                SELECT user_id, device_id, 'event:' || event_id FROM event_txn_ids
-                 WHERE event_id IN (SELECT event_id FROM events WHERE room_id = $1))",
-            "DELETE FROM event_txn_ids WHERE txn_id NOT LIKE 'event:%'
-                AND event_id IN (SELECT event_id FROM events WHERE room_id = $1)",
-            "DELETE FROM event_delay_ids WHERE event_id IN (SELECT event_id FROM events WHERE room_id = $1)",
-            "DELETE FROM waiting_redactions WHERE event_id IN (SELECT event_id FROM events WHERE room_id = $1)",
-            "DELETE FROM event_media WHERE event_id IN (SELECT event_id FROM events WHERE room_id = $1)",
-            "DELETE FROM event_relations WHERE room_id = $1",
-            "DELETE FROM event_search WHERE room_id = $1",
+            "INSERT INTO deleted_rooms (room_id) VALUES ($1) ON CONFLICT DO NOTHING",
+            // What a user of this server is told goes by their own rows. Those of all other members
+            // are for `remove_room_part`: nobody asks for the members of a room that is not here.
+            "DELETE FROM room_memberships WHERE room_id = $1 AND user_id IN (
+                 SELECT m.user_id FROM room_memberships m JOIN users u ON u.user_id = m.user_id
+                  WHERE m.room_id = $1)",
             "DELETE FROM receipts WHERE room_id = $1",
             "DELETE FROM missing_events WHERE room_id = $1",
             "DELETE FROM events_awaiting_auth WHERE room_id = $1",
             "DELETE FROM sticky_events WHERE room_id = $1",
             "DELETE FROM soft_failed_sticky WHERE room_id = $1",
             "DELETE FROM forward_extremities WHERE room_id = $1",
-            "DELETE FROM current_state_events WHERE room_id = $1",
-            "DELETE FROM room_memberships WHERE room_id = $1",
             "DELETE FROM invite_state WHERE room_id = $1",
             "DELETE FROM thread_subscriptions WHERE room_id = $1",
             "DELETE FROM account_data WHERE room_id = $1",
             "DELETE FROM room_aliases WHERE room_id = $1",
-            "UPDATE events SET state_group = NULL WHERE room_id = $1",
-            "DELETE FROM state_groups WHERE room_id = $1",
-            "DELETE FROM events WHERE room_id = $1",
             "DELETE FROM rooms WHERE room_id = $1",
             "DELETE FROM federation_outbox WHERE edu_json->>'edu_type' = 'm.typing'
                 AND edu_json #>> '{content,room_id}' = $1",
@@ -694,6 +701,124 @@ impl RoomStore for PostgresStore {
         Ok(())
     }
 
+    async fn remove_room_part(
+        &self,
+        room_id: &RoomId,
+        at: RoomRemains,
+        events: i64,
+    ) -> Result<Option<RoomRemains>> {
+        let mut tx = self.begin().await?;
+        let r = room_id.as_str();
+        // Somebody else may have taken the last of it away, and then the room can be here again.
+        let marked = sqlx::query("SELECT FROM deleted_rooms WHERE room_id = $1 FOR UPDATE")
+            .bind(r)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if marked.is_none() {
+            return Ok(None);
+        }
+        let next = match at {
+            RoomRemains::Members => {
+                let mut more = false;
+                for sql in [
+                    "DELETE FROM room_memberships WHERE room_id = $1 AND user_id IN (
+                         SELECT user_id FROM room_memberships WHERE room_id = $1 LIMIT $2)",
+                    "DELETE FROM current_state_events
+                      WHERE room_id = $1 AND (event_type, state_key) IN (
+                         SELECT event_type, state_key FROM current_state_events
+                          WHERE room_id = $1 LIMIT $2)",
+                ] {
+                    let gone = sqlx::query(sql)
+                        .bind(r)
+                        .bind(events)
+                        .execute(&mut *tx)
+                        .await?;
+                    more |= i64::try_from(gone.rows_affected()).unwrap_or(i64::MAX) >= events;
+                }
+                Some(if more { at } else { RoomRemains::State(0) })
+            }
+            RoomRemains::State(_) => {
+                let groups: Vec<i64> =
+                    sqlx::query_scalar("SELECT id FROM state_groups WHERE room_id = $1 LIMIT $2")
+                        .bind(r)
+                        .bind(events)
+                        .fetch_all(&mut *tx)
+                        .await?;
+                // One group can hold the state of a room with very many members.
+                let most = events.saturating_mul(10);
+                let gone = sqlx::query(
+                    "DELETE FROM state_groups_state WHERE (state_group, event_type, state_key) IN (
+                         SELECT state_group, event_type, state_key FROM state_groups_state
+                          WHERE state_group = ANY($1) LIMIT $2)",
+                )
+                .bind(&groups)
+                .bind(most)
+                .execute(&mut *tx)
+                .await?;
+                if i64::try_from(gone.rows_affected()).unwrap_or(i64::MAX) < most {
+                    for sql in [
+                        "UPDATE state_groups SET prev_group = NULL
+                          WHERE prev_group = ANY($1) AND NOT id = ANY($1)",
+                        "DELETE FROM state_groups WHERE id = ANY($1)",
+                    ] {
+                        sqlx::query(sql).bind(&groups).execute(&mut *tx).await?;
+                    }
+                }
+                Some(if groups.is_empty() {
+                    RoomRemains::Events(StreamOrdering::MIN)
+                } else {
+                    at
+                })
+            }
+            RoomRemains::Events(after) => {
+                let part: Vec<(String, i64)> = sqlx::query_as(
+                    "SELECT event_id, stream_ordering FROM events
+                      WHERE room_id = $1 AND stream_ordering > $2
+                      ORDER BY stream_ordering LIMIT $3",
+                )
+                .bind(r)
+                .bind(after)
+                .bind(events)
+                .fetch_all(&mut *tx)
+                .await?;
+                let last = part.last().map(|(_, position)| *position);
+                let ids: Vec<String> = part.into_iter().map(|(id, _)| id).collect();
+                for sql in [
+                    "DELETE FROM event_edges WHERE event_id = ANY($1)",
+                    "DELETE FROM event_auth WHERE event_id = ANY($1)",
+                    // The echo row of an event, and then the other: see `purge_events`.
+                    "DELETE FROM event_txn_ids WHERE (user_id, device_id, txn_id) IN (
+                        SELECT user_id, device_id, 'event:' || event_id FROM event_txn_ids
+                         WHERE event_id = ANY($1))",
+                    "DELETE FROM event_txn_ids
+                      WHERE txn_id NOT LIKE 'event:%' AND event_id = ANY($1)",
+                    "DELETE FROM event_delay_ids WHERE event_id = ANY($1)",
+                    "DELETE FROM waiting_redactions WHERE event_id = ANY($1)",
+                    "DELETE FROM event_media WHERE event_id = ANY($1)",
+                    "DELETE FROM event_relations WHERE event_id = ANY($1)",
+                    "DELETE FROM event_search WHERE event_id = ANY($1)",
+                    "DELETE FROM events WHERE event_id = ANY($1)",
+                ] {
+                    sqlx::query(sql).bind(&ids).execute(&mut *tx).await?;
+                }
+                last.map(RoomRemains::Events)
+            }
+            RoomRemains::Groups => None,
+        };
+        if next.is_none() {
+            sqlx::query("DELETE FROM deleted_rooms WHERE room_id = $1")
+                .bind(r)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(next)
+    }
+
+    async fn room_is_leaving(&self, room_id: &RoomId) -> Result<bool> {
+        room_is_leaving(&self.pool, room_id).await
+    }
+
     async fn rooms_left_over(&self) -> Result<Vec<OwnedRoomId>> {
         // From one room to the next in the index, and not over all events.
         let rows = sqlx::query(
@@ -708,7 +833,8 @@ impl RoomStore for PostgresStore {
                 AND NOT EXISTS (SELECT FROM rooms r WHERE r.room_id = k.room_id)
                 AND NOT EXISTS (SELECT FROM current_state_events c WHERE c.room_id = k.room_id)
                 AND NOT EXISTS (SELECT FROM room_memberships m WHERE m.room_id = k.room_id)
-                AND NOT EXISTS (SELECT FROM forward_extremities f WHERE f.room_id = k.room_id)",
+                AND NOT EXISTS (SELECT FROM forward_extremities f WHERE f.room_id = k.room_id)
+             UNION SELECT room_id FROM deleted_rooms",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -791,9 +917,10 @@ impl RoomStore for PostgresStore {
     }
 
     async fn rooms_for_user(&self, user_id: &UserId, membership: &str) -> Result<Vec<OwnedRoomId>> {
-        let rows = sqlx::query(
-            "SELECT room_id FROM room_memberships WHERE user_id = $1 AND membership = $2",
-        )
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT room_id FROM room_memberships
+              WHERE user_id = $1 AND membership = $2 AND {NOT_LEAVING}"
+        )))
         .bind(user_id.as_str())
         .bind(membership)
         .fetch_all(&self.pool)
@@ -809,7 +936,8 @@ impl RoomStore for PostgresStore {
         user_id: &UserId,
     ) -> Result<Option<Membership>> {
         let row: Option<MembershipRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships WHERE room_id = $1 AND user_id = $2"
+            "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships
+              WHERE room_id = $1 AND user_id = $2 AND {NOT_LEAVING}"
         )))
         .bind(room_id.as_str())
         .bind(user_id.as_str())
@@ -821,7 +949,8 @@ impl RoomStore for PostgresStore {
     async fn members(&self, room_id: &RoomId, membership: Option<&str>) -> Result<Vec<Membership>> {
         let rows: Vec<MembershipRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships
-             WHERE room_id = $1 AND ($2::text IS NULL OR membership = $2) ORDER BY stream_ordering, user_id"
+              WHERE room_id = $1 AND ($2::text IS NULL OR membership = $2) AND {NOT_LEAVING}
+              ORDER BY stream_ordering, user_id"
         )))
         .bind(room_id.as_str())
         .bind(membership)
@@ -837,6 +966,7 @@ impl RoomStore for PostgresStore {
             "WITH RECURSIVE hop(server) AS (
                  SELECT (SELECT {SERVER} FROM room_memberships
                           WHERE room_id = $1 AND membership = 'join' ORDER BY 1 LIMIT 1)
+                  WHERE NOT EXISTS (SELECT FROM deleted_rooms WHERE room_id = $1)
                  UNION ALL
                  SELECT (SELECT {SERVER} FROM room_memberships
                           WHERE room_id = $1 AND membership = 'join' AND {SERVER} > hop.server
@@ -859,7 +989,7 @@ impl RoomStore for PostgresStore {
     ) -> Result<Vec<OwnedServerName>> {
         let servers = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT server FROM (SELECT {SERVER} AS server FROM room_memberships
-                                  WHERE room_id = $1 AND membership = 'join') joined
+                                  WHERE room_id = $1 AND membership = 'join' AND {NOT_LEAVING}) joined
               WHERE server <> $2 GROUP BY server ORDER BY count(*) DESC, server LIMIT $3"
         )))
         .bind(room_id.as_str())
@@ -873,7 +1003,8 @@ impl RoomStore for PostgresStore {
     async fn server_in_room(&self, room_id: &RoomId, server: &ServerName) -> Result<bool> {
         Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT EXISTS (SELECT 1 FROM room_memberships
-                             WHERE room_id = $1 AND membership = 'join' AND {SERVER} = $2)"
+                             WHERE room_id = $1 AND membership = 'join' AND {SERVER} = $2
+                               AND {NOT_LEAVING})"
         )))
         .bind(room_id.as_str())
         .bind(server.as_str())
@@ -889,7 +1020,7 @@ impl RoomStore for PostgresStore {
     ) -> Result<Vec<Membership>> {
         let rows: Vec<MembershipRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships
-              WHERE room_id = $1 AND membership = 'join' AND {SERVER} = $2
+              WHERE room_id = $1 AND membership = 'join' AND {SERVER} = $2 AND {NOT_LEAVING}
               ORDER BY stream_ordering, user_id LIMIT $3"
         )))
         .bind(room_id.as_str())
@@ -902,7 +1033,8 @@ impl RoomStore for PostgresStore {
 
     async fn memberships_for_user(&self, user_id: &UserId) -> Result<Vec<Membership>> {
         let rows: Vec<MembershipRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships WHERE user_id = $1 ORDER BY stream_ordering"
+            "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships
+              WHERE user_id = $1 AND {NOT_LEAVING} ORDER BY stream_ordering"
         )))
         .bind(user_id.as_str())
         .fetch_all(&self.pool)
@@ -988,7 +1120,8 @@ impl RoomStore for PostgresStore {
         since: i64,
     ) -> Result<Vec<Membership>> {
         let rows: Vec<MembershipRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships WHERE user_id = $1 AND stream_ordering > $2 ORDER BY stream_ordering"
+            "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships
+              WHERE user_id = $1 AND stream_ordering > $2 AND {NOT_LEAVING} ORDER BY stream_ordering"
         )))
         .bind(user_id.as_str())
         .bind(since)
@@ -1250,9 +1383,10 @@ impl RoomStore for PostgresStore {
     }
 
     async fn joined_member_count(&self, room_id: &RoomId) -> Result<i64> {
-        let row = sqlx::query(
-            "SELECT count(*) FROM room_memberships WHERE room_id = $1 AND membership = 'join'",
-        )
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM room_memberships
+              WHERE room_id = $1 AND membership = 'join' AND {NOT_LEAVING}"
+        )))
         .bind(room_id.as_str())
         .fetch_one(&self.pool)
         .await?;
@@ -1260,11 +1394,11 @@ impl RoomStore for PostgresStore {
     }
 
     async fn member_counts(&self, room_id: &RoomId) -> Result<(i64, i64)> {
-        Ok(sqlx::query_as(
+        Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT count(*) FILTER (WHERE membership = 'join'),
                     count(*) FILTER (WHERE membership = 'invite')
-               FROM room_memberships WHERE room_id = $1",
-        )
+               FROM room_memberships WHERE room_id = $1 AND {NOT_LEAVING}"
+        )))
         .bind(room_id.as_str())
         .fetch_one(&self.pool)
         .await?)
@@ -1279,7 +1413,7 @@ impl RoomStore for PostgresStore {
     ) -> Result<Vec<Membership>> {
         let rows: Vec<MembershipRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships
-             WHERE room_id = $1 AND membership = ANY($2) AND user_id <> $3
+             WHERE room_id = $1 AND membership = ANY($2) AND user_id <> $3 AND {NOT_LEAVING}
              ORDER BY stream_ordering, user_id LIMIT $4"
         )))
         .bind(room_id.as_str())

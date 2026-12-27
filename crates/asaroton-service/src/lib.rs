@@ -190,6 +190,8 @@ pub struct Services {
     pub(crate) room_locks: dashmap::DashMap<ruma::OwnedRoomId, Arc<tokio::sync::Mutex<()>>>,
     /// Rooms that `createRoom` is still writing, which sync does not show yet.
     pub(crate) rooms_in_the_making: rooms::making::RoomsInTheMaking,
+    /// Deleted rooms that are being cleaned up (see [`Services::remove_room_remains`]).
+    pub(crate) removals: admin::Removals,
     /// Rooms whose guests may have to leave (see [`rooms::guests`]).
     pub(crate) guest_access: rooms::guests::GuestAccessChanges,
     /// Transaction IDs that requests are answering right now (see [`txn`]).
@@ -304,6 +306,7 @@ impl Services {
             room_locks: dashmap::DashMap::new(),
             late_state: dashmap::DashMap::new(),
             rooms_in_the_making: rooms::making::RoomsInTheMaking::default(),
+            removals: admin::Removals::default(),
             guest_access: rooms::guests::GuestAccessChanges::default(),
             txn_turns: txn::Turns::default(),
             announcements: std::sync::OnceLock::new(),

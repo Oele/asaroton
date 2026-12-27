@@ -455,14 +455,39 @@ pub trait RoomStore: GoneRoomStore + Send + Sync {
     /// The room's events that are still queued for other servers are kept there
     /// ([`KEPT_PDU`]): its last ones say that our users left. For our own users the event that
     /// ended their membership is kept ([`GoneRoomStore`]), except for who forgot the room.
-    async fn purge_room(&self, room_id: &RoomId) -> Result<()>;
-    /// Rooms that are not here but of which events are: what was still coming in while they were
-    /// deleted. [`Self::purge_room`] takes that away. A room of which there is any state, member or
-    /// tip is not among them. PostgreSQL refuses such events since December 2026. The other
-    /// databases always did, and answer with none.
-    async fn rooms_left_over(&self) -> Result<Vec<OwnedRoomId>> {
-        Ok(Vec::new())
+    ///
+    /// All at once, for a small room: everybody who writes waits for a part, and a caller lets
+    /// them go first after each one of a large room.
+    async fn purge_room(&self, room_id: &RoomId) -> Result<()> {
+        self.remove_room(room_id).await?;
+        let mut at = Some(RoomRemains::default());
+        while let Some(part) = at {
+            at = self.remove_room_part(room_id, part, i64::MAX).await?;
+        }
+        Ok(())
     }
+    /// The first step of [`Self::purge_room`]. With it the room is gone for everybody: what still
+    /// refers to its events is not shown, and nothing can be written in it. That stays until the
+    /// last of it is taken away by [`Self::remove_room_part`], also after a restart
+    /// ([`Self::rooms_left_over`]). The ID of the room cannot be used again before that
+    /// ([`Self::room_is_leaving`]).
+    async fn remove_room(&self, room_id: &RoomId) -> Result<()>;
+    /// Takes away some of what is left of a room that was removed: at most `events` events with what
+    /// belongs to them, or as many rows of another kind. Returns where to go on, or `None` when
+    /// nothing is left.
+    async fn remove_room_part(
+        &self,
+        room_id: &RoomId,
+        at: RoomRemains,
+        events: i64,
+    ) -> Result<Option<RoomRemains>>;
+    /// Whether something is left of a deleted room, so that it cannot be made known again yet.
+    async fn room_is_leaving(&self, room_id: &RoomId) -> Result<bool>;
+    /// Deleted rooms of which something is left. On PostgreSQL also rooms that are not here but of
+    /// which events are: what was still coming in while they were deleted, which is refused since
+    /// December 2026. [`Self::purge_room`] takes that away. A room of which there is any state,
+    /// member or tip is not among those.
+    async fn rooms_left_over(&self) -> Result<Vec<OwnedRoomId>>;
     /// Where to stop for `old` to hold no more than `events` that go: at the position of the last
     /// of them. `None` if nothing in it goes.
     async fn old_history_end(

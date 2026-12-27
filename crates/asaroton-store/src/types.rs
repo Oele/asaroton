@@ -249,6 +249,21 @@ impl OldHistory<'_> {
     }
 }
 
+/// How far the removal of what is left of a deleted room is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RoomRemains {
+    /// The members of other servers, and then the current state.
+    #[default]
+    Members,
+    /// The state in the room's state groups. MySQL goes on after this group; the others start with
+    /// what is left and remove the groups along with it.
+    State(StateGroupId),
+    /// The events after this position, with what belongs to them.
+    Events(StreamOrdering),
+    /// The state groups themselves, on MySQL, where the events refer to them.
+    Groups,
+}
+
 /// A room as the public room directory shows it, from its current state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirectoryRoom {

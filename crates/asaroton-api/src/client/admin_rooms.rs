@@ -173,7 +173,7 @@ async fn shutdown(
     let services = s.clone();
     let work = tokio::spawn(async move {
         let result = services
-            .shutdown_room(&room, &req, &operator)
+            .shutdown_room(&room, &req, &operator, &task)
             .await
             .map_err(Error::from);
         let result = match result {

@@ -8,6 +8,7 @@ use sqlx::SqliteConnection;
 
 use super::{
     SqliteStore, redactions,
+    room_purge::room_is_leaving,
     search_index::retain_plaintext,
     state::{apply_state_delta, group_for_event},
 };
@@ -32,6 +33,10 @@ impl SqliteStore {
 
     /// Record the room version used to decode this room's federation events.
     pub async fn create_room(&self, room: &RoomInfo) -> Result<bool> {
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
+        if room_is_leaving(&mut *tx, &room.room_id).await? {
+            return Err(Error::RoomIsLeaving);
+        }
         let written = sqlx::query(
             "INSERT INTO rooms (room_id, room_version, creator, is_public, created_ts)
              VALUES (?, ?, ?, ?, ?) ON CONFLICT (room_id) DO NOTHING",
@@ -41,8 +46,9 @@ impl SqliteStore {
         .bind(room.creator.as_ref().map(|u| u.as_str()))
         .bind(room.is_public)
         .bind(room.created_ts)
-        .execute(&self.writer)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(written.rows_affected() != 0)
     }
 

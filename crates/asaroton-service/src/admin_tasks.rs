@@ -11,6 +11,7 @@ use std::{
 
 use crate::{Error, Result, Services};
 use asaroton_store::{DynStore, Store};
+use ruma::RoomId;
 
 fn identity(file: &File) -> Result<String> {
     // All participating processes on Linux see the same kernel boot ID. With no boot
@@ -151,6 +152,17 @@ impl Services {
         Ok(Some(task))
     }
 
+    /// Whether the task was the deletion of a room that is gone but for its remains.
+    async fn removed_its_room(&self, task: &str) -> Result<bool> {
+        let task = self.store.room_task(task).await?;
+        match task.map(|task| (task.action, RoomId::parse(task.room_id))) {
+            Some((action, Ok(room))) if action == "shutdown" => {
+                Ok(self.store.room_is_leaving(&room).await?)
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// The kernel releases an interrupted worker's lock. A copied file or a different boot
     /// does not prove death, and never authorizes clearing the database reservation.
     pub async fn recover_admin_tasks(&self) -> Result<()> {
@@ -177,9 +189,23 @@ impl Services {
                 Err(TryLockError::WouldBlock) => continue,
                 Err(TryLockError::Error(e)) => return Err(Error::AdminTaskLock(e)),
             }
+            // A room that is gone stays so, and the hourly clean-up goes on with what is left of it.
+            let (status, failure) = if self.removed_its_room(&id).await? {
+                ("complete", None)
+            } else {
+                (
+                    "failed",
+                    Some(
+                        "The original worker stopped. Earlier changes may already have taken effect.",
+                    ),
+                )
+            };
             // The status could have become final between reading the list and taking the lock.
-            if self.store.finish_admin_task(&id, &owner, "failed", None,
-                Some("The original worker stopped. Earlier changes may already have taken effect.")).await? {
+            if self
+                .store
+                .finish_admin_task(&id, &owner, status, None, failure)
+                .await?
+            {
                 tracing::warn!(task_id=%id, "recovered interrupted operator task");
             }
             if let Err(e) = fs::remove_file(&path)

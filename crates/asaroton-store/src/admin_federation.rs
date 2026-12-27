@@ -47,6 +47,7 @@ impl RoomSizeStatistics for crate::PostgresStore {
              JOIN pg_catalog.pg_class c ON c.relnamespace=n.oid AND c.relname=s.tablename
              CROSS JOIN LATERAL (SELECT pg_catalog.pg_total_relation_size(c.oid) AS bytes) allocated
              CROSS JOIN LATERAL unnest(s.most_common_vals::text::text[],s.most_common_freqs) AS freq(room_id,fraction)
+             JOIN rooms r ON r.room_id=freq.room_id
              WHERE s.schemaname=current_schema() AND s.attname='room_id' AND NOT s.inherited
                AND s.tablename IN ('events','room_memberships','current_state_events','state_groups',
                    'receipts','event_search','forward_extremities','missing_events')
@@ -75,7 +76,7 @@ impl RoomSizeStatistics for crate::sqlite::SqliteStore {
                 UNION ALL SELECT room_id, SUM(octet_length(user_id) + octet_length(event_id)
                     + octet_length(sender) + octet_length(room_id) + COALESCE(octet_length(display_name),0)
                     + COALESCE(octet_length(avatar_url),0)) FROM room_memberships GROUP BY room_id
-             ) SELECT room_id, SUM(bytes) AS estimated_size FROM payloads
+             ) SELECT room_id, SUM(bytes) AS estimated_size FROM payloads JOIN rooms USING (room_id)
                GROUP BY room_id ORDER BY estimated_size DESC, room_id LIMIT 10"
         ).fetch_all(&self.readers).await?;
         Ok(rooms)

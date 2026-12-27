@@ -27,9 +27,21 @@ const MAX_SERVERS_TO_LEAVE_THROUGH: usize = 5;
 impl Services {
     pub async fn check_room_admission(&self, room_id: &RoomId) -> Result<()> {
         if self.store.room_admission_closed(room_id).await? {
+            // Deleting a room closes it too, and only until it is gone.
+            if self.store.room_blocked_by(room_id).await?.is_none() {
+                self.check_room_not_leaving(room_id).await?;
+            }
             return Err(Error::forbidden(
                 "This homeserver has closed admission to this room.",
             ));
+        }
+        self.check_room_not_leaving(room_id).await
+    }
+
+    /// A room that was deleted cannot come back before the last of it is gone.
+    pub async fn check_room_not_leaving(&self, room_id: &RoomId) -> Result<()> {
+        if self.store.room_is_leaving(room_id).await? {
+            return Err(Error::room_is_leaving());
         }
         Ok(())
     }

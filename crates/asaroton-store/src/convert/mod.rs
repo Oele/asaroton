@@ -296,6 +296,13 @@ async fn check_source(source: &mut dyn Engine) -> Result<()> {
             "the source is itself the result of an unfinished conversion".into(),
         ));
     }
+    let leaving = source.number("SELECT COUNT(*) FROM deleted_rooms").await?;
+    if leaving > 0 {
+        return Err(Error::Refused(format!(
+            "{leaving} deleted rooms are not all gone from the source: let Asaroton run on it until \
+             its hourly clean-up has removed them"
+        )));
+    }
     let others = source.other_connections().await?;
     if others > 0 {
         return Err(Error::Refused(format!(

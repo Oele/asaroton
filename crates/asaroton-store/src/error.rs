@@ -64,6 +64,10 @@ pub enum Error {
     #[error("refused: {0}")]
     Refused(String),
 
+    /// A room with this ID was deleted, and not all of it is gone.
+    #[error("the room is still being removed")]
+    RoomIsLeaving,
+
     /// The delayed event was sent, cancelled or restarted in the meantime.
     #[error("the delayed event is no longer pending")]
     NotPending,

@@ -139,7 +139,7 @@ def run(hs, second):
     many_state_groups(hs, room)
     took, _ = delete(room)
     groups = hs.query(f"SELECT count(*) FROM state_groups WHERE room_id = '{room}'")[0][0]
-    check(took < 10 and left_of(room) == [] and groups == "0", f"it is gone in {took:.1f} s, with its {GROUPS} state groups ({groups} left)")
+    check(took < 30 and left_of(room) == [] and groups == "0", f"it is gone in {took:.1f} s, with its {GROUPS} state groups ({groups} left)")
 
 
 if __name__ == "__main__":

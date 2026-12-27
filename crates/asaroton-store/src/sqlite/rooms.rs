@@ -9,11 +9,13 @@ use ruma::{
 };
 use sqlx::Row;
 
-use super::{SqliteStore, room_directory};
-use crate::room_rows::{MEMBERSHIP_COLUMNS, MembershipRow, ROOM_COLUMNS, RoomRow, decode_alias};
+use super::{SqliteStore, room_directory, room_purge::room_is_leaving};
+use crate::room_rows::{
+    MEMBERSHIP_COLUMNS, MembershipRow, NOT_LEAVING, ROOM_COLUMNS, RoomRow, decode_alias,
+};
 use crate::{
     DirectoryRoom, DirectoryUser, Error, Membership, OldHistory, PublicRoomText, Receipt, Result,
-    RoomAlias, RoomInfo, RoomStore, StreamOrdering, now_ts, parse_ids,
+    RoomAlias, RoomInfo, RoomRemains, RoomStore, StreamOrdering, now_ts, parse_ids,
 };
 
 /// The server of a user, written as in the index `room_memberships_server_idx`. The first `:` ends
@@ -352,9 +354,10 @@ impl RoomStore for SqliteStore {
     }
 
     async fn rooms_for_user(&self, user_id: &UserId, membership: &str) -> Result<Vec<OwnedRoomId>> {
-        let rows = sqlx::query(
-            "SELECT room_id FROM room_memberships WHERE user_id = ?1 AND membership = ?2",
-        )
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT room_id FROM room_memberships
+              WHERE user_id = ?1 AND membership = ?2 AND {NOT_LEAVING}"
+        )))
         .bind(user_id.as_str())
         .bind(membership)
         .fetch_all(&self.readers)
@@ -370,7 +373,8 @@ impl RoomStore for SqliteStore {
         user_id: &UserId,
     ) -> Result<Option<Membership>> {
         let row: Option<MembershipRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships WHERE room_id = ?1 AND user_id = ?2"
+            "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships
+              WHERE room_id = ?1 AND user_id = ?2 AND {NOT_LEAVING}"
         )))
         .bind(room_id.as_str())
         .bind(user_id.as_str())
@@ -382,7 +386,8 @@ impl RoomStore for SqliteStore {
     async fn members(&self, room_id: &RoomId, membership: Option<&str>) -> Result<Vec<Membership>> {
         let rows: Vec<MembershipRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships
-             WHERE room_id = ?1 AND (?2 IS NULL OR membership = ?2) ORDER BY stream_ordering, user_id"
+              WHERE room_id = ?1 AND (?2 IS NULL OR membership = ?2) AND {NOT_LEAVING}
+              ORDER BY stream_ordering, user_id"
         )))
         .bind(room_id.as_str())
         .bind(membership)
@@ -394,7 +399,7 @@ impl RoomStore for SqliteStore {
     async fn servers_in_room(&self, room_id: &RoomId) -> Result<Vec<OwnedServerName>> {
         let servers = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT DISTINCT {SERVER} FROM room_memberships
-              WHERE room_id = ?1 AND membership = 'join' ORDER BY 1"
+              WHERE room_id = ?1 AND membership = 'join' AND {NOT_LEAVING} ORDER BY 1"
         )))
         .bind(room_id.as_str())
         .fetch_all(&self.readers)
@@ -410,7 +415,7 @@ impl RoomStore for SqliteStore {
     ) -> Result<Vec<OwnedServerName>> {
         let servers = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT server FROM (SELECT {SERVER} AS server FROM room_memberships
-                                  WHERE room_id = ?1 AND membership = 'join') joined
+                                  WHERE room_id = ?1 AND membership = 'join' AND {NOT_LEAVING}) joined
               WHERE server <> ?2 GROUP BY server ORDER BY count(*) DESC, server LIMIT ?3"
         )))
         .bind(room_id.as_str())
@@ -424,7 +429,8 @@ impl RoomStore for SqliteStore {
     async fn server_in_room(&self, room_id: &RoomId, server: &ServerName) -> Result<bool> {
         Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT EXISTS (SELECT 1 FROM room_memberships
-                             WHERE room_id = ?1 AND membership = 'join' AND {SERVER} = ?2)"
+                             WHERE room_id = ?1 AND membership = 'join' AND {SERVER} = ?2
+                               AND {NOT_LEAVING})"
         )))
         .bind(room_id.as_str())
         .bind(server.as_str())
@@ -438,9 +444,11 @@ impl RoomStore for SqliteStore {
         server: &ServerName,
         limit: i64,
     ) -> Result<Vec<Membership>> {
+        // Without statistics SQLite would take the primary key, and read every member. The
+        // index is there: migration 0056 makes it.
         let rows: Vec<MembershipRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships
-              WHERE room_id = ?1 AND membership = 'join' AND {SERVER} = ?2
+            "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships INDEXED BY room_memberships_server_idx
+              WHERE room_id = ?1 AND membership = 'join' AND {SERVER} = ?2 AND {NOT_LEAVING}
               ORDER BY stream_ordering, user_id LIMIT ?3"
         )))
         .bind(room_id.as_str())
@@ -453,7 +461,8 @@ impl RoomStore for SqliteStore {
 
     async fn memberships_for_user(&self, user_id: &UserId) -> Result<Vec<Membership>> {
         let rows: Vec<MembershipRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships WHERE user_id = ?1 ORDER BY stream_ordering"
+            "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships
+              WHERE user_id = ?1 AND {NOT_LEAVING} ORDER BY stream_ordering"
         )))
         .bind(user_id.as_str())
         .fetch_all(&self.readers)
@@ -467,7 +476,8 @@ impl RoomStore for SqliteStore {
         since: i64,
     ) -> Result<Vec<Membership>> {
         let rows: Vec<MembershipRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships WHERE user_id = ?1 AND stream_ordering > ?2 ORDER BY stream_ordering"
+            "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships
+              WHERE user_id = ?1 AND stream_ordering > ?2 AND {NOT_LEAVING} ORDER BY stream_ordering"
         )))
         .bind(user_id.as_str())
         .bind(since)
@@ -544,9 +554,10 @@ impl RoomStore for SqliteStore {
     }
 
     async fn joined_member_count(&self, room_id: &RoomId) -> Result<i64> {
-        let row = sqlx::query(
-            "SELECT count(*) FROM room_memberships WHERE room_id = ? AND membership = 'join'",
-        )
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM room_memberships
+              WHERE room_id = ?1 AND membership = 'join' AND {NOT_LEAVING}"
+        )))
         .bind(room_id.as_str())
         .fetch_one(&self.readers)
         .await?;
@@ -554,11 +565,11 @@ impl RoomStore for SqliteStore {
     }
 
     async fn member_counts(&self, room_id: &RoomId) -> Result<(i64, i64)> {
-        Ok(sqlx::query_as(
+        Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT count(*) FILTER (WHERE membership = 'join'),
                     count(*) FILTER (WHERE membership = 'invite')
-               FROM room_memberships WHERE room_id = ?",
-        )
+               FROM room_memberships WHERE room_id = ? AND {NOT_LEAVING}"
+        )))
         .bind(room_id.as_str())
         .fetch_one(&self.readers)
         .await?)
@@ -574,6 +585,7 @@ impl RoomStore for SqliteStore {
         let rows: Vec<MembershipRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships
              WHERE room_id = ?1 AND membership IN (SELECT value FROM json_each(?2)) AND user_id <> ?3
+               AND {NOT_LEAVING}
              ORDER BY stream_ordering, user_id LIMIT ?4"
         )))
         .bind(room_id.as_str())
@@ -598,9 +610,13 @@ impl RoomStore for SqliteStore {
     }
 
     async fn rooms_with_state_type(&self, event_type: &str) -> Result<Vec<OwnedRoomId>> {
-        let ids = sqlx::query_scalar(
-            "SELECT DISTINCT room_id FROM current_state_events WHERE event_type = ? AND state_key = '' ORDER BY room_id",
-        ).bind(event_type).fetch_all(&self.readers).await?;
+        let ids = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT DISTINCT room_id FROM current_state_events
+              WHERE event_type = ? AND state_key = '' AND {NOT_LEAVING} ORDER BY room_id"
+        )))
+        .bind(event_type)
+        .fetch_all(&self.readers)
+        .await?;
         Ok(crate::parse_ids(ids))
     }
 
@@ -659,11 +675,31 @@ impl RoomStore for SqliteStore {
         room_directory::list_rooms(self, search, limit, offset).await
     }
 
-    async fn purge_room(&self, room: &RoomId) -> Result<()> {
+    async fn remove_room(&self, room: &RoomId) -> Result<()> {
         let noted = self.state_changes.write_all(room);
-        self.purge_room_events(room, None).await?;
+        SqliteStore::remove_room(self, room).await?;
         noted.done(0);
         Ok(())
+    }
+
+    async fn remove_room_part(
+        &self,
+        room: &RoomId,
+        at: RoomRemains,
+        events: i64,
+    ) -> Result<Option<RoomRemains>> {
+        SqliteStore::remove_room_part(self, room, at, events).await
+    }
+
+    async fn room_is_leaving(&self, room: &RoomId) -> Result<bool> {
+        room_is_leaving(&self.readers, room).await
+    }
+
+    async fn rooms_left_over(&self) -> Result<Vec<OwnedRoomId>> {
+        let rooms: Vec<String> = sqlx::query_scalar("SELECT room_id FROM deleted_rooms")
+            .fetch_all(&self.readers)
+            .await?;
+        Ok(parse_ids(rooms))
     }
 
     async fn old_history_end(
@@ -676,7 +712,7 @@ impl RoomStore for SqliteStore {
     }
 
     async fn purge_history(&self, room: &RoomId, old: &OldHistory<'_>) -> Result<u64> {
-        self.purge_room_events(room, Some(old)).await
+        SqliteStore::purge_history(self, room, old).await
     }
 
     async fn set_receipt(&self, receipt: Receipt) -> Result<Option<i64>> {
