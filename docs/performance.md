@@ -130,6 +130,23 @@ at most. While a room of 130,000 members was being read in, beside 7,221 others,
 who is not in it took 138-141 ms, and nine in ten took no more than 243 ms (medians of three runs of
 40 seconds, load average 63-67). Without that it took 54-71 ms.
 
+## Public room list (2026-12-27)
+
+A page of the list takes two queries: one for the state events that its entries show, one that counts
+the members of its rooms. The rest of the state is not read, so what grows with the size of a room is
+the count.
+
+Measured with a `dev` build, on a machine that was busy with other work (load average 37-47 on 16
+cores). A page with five rooms of 20,001 members each, medians of 5 first and 80 later requests over
+ten starts of the server:
+
+| | SQLite | PostgreSQL |
+|---|---|---|
+| First request after a start | 36 ms (23-83) | 75 ms (64-83) |
+| Later requests | 32 ms | 60 ms |
+
+A page with one of those rooms takes 8 ms on SQLite and 13 ms on PostgreSQL (medians of 40).
+
 ## Follow-up ideas from the benchmark runs
 
 1. The incremental sync with new events still spends most of its statements per room (timeline,

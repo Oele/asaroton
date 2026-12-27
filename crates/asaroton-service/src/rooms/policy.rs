@@ -139,12 +139,7 @@ impl Services {
         else {
             return Ok(None);
         };
-        let joined = self
-            .store
-            .servers_in_room(room_id)
-            .await?
-            .iter()
-            .any(|s| s == policy.via());
+        let joined = self.store.server_in_room(room_id, policy.via()).await?;
         Ok(joined.then_some(policy))
     }
 }

@@ -18,6 +18,9 @@ A room that this server is not in is not told about as if it were:
     left of it here is shown to those who may see it;
   * other servers are not told about either.
 
+Of a room that is not open to everyone, other servers are told when somebody of theirs is in it, or
+in a room whose members may join it.
+
 A large space comes in pages:
 
   * the token for the next page is short enough for the address of a request, is for the user who
@@ -226,6 +229,18 @@ def scenario(hs, peers):
     for name, room_id in (("a room that alice is invited to", party), ("one that we have left", was_open)):
         st, r = other.fed(hs.fed, "GET", f"/_matrix/federation/v1/hierarchy/{q(room_id)}")
         check(st == 404, f"nothing of {name} ({st}, {r.get('room', {}).get('name')})")
+
+    def told_of(server, room_id):
+        return server.fed(hs.fed, "GET", f"/_matrix/federation/v1/hierarchy/{q(room_id)}")[0]
+
+    # Somebody of the other server comes in while the room is open.
+    shut, by_membership = (hs.req("POST", "/_matrix/client/v3/createRoom", {"preset": "public_chat", "room_version": "11"}, alice)[1]["room_id"] for _ in range(2))
+    other.join(hs.fed, shut, "member")
+    for room_id, rule in ((shut, {"join_rule": "invite"}), (by_membership, {"join_rule": "restricted", "allow": [{"type": "m.room_membership", "room_id": shut}]})):
+        st, r = hs.req("PUT", f"/_matrix/client/v3/rooms/{q(room_id)}/state/m.room.join_rules/", rule, alice)
+        assert st == 200, r
+    told = [told_of(server, room_id) for room_id in (shut, by_membership) for server in (other, far.peer)]
+    check(told == [200, 404] * 2, f"a closed room to a server with somebody in it, one for its members to their server ({told})")
 
     print("-- a large space")
     names_of = [f"room {n}" for n in range(60)]
