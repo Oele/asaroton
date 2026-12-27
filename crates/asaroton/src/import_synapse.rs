@@ -1148,7 +1148,7 @@ impl Importer {
                 .bind(&rooms).bind(&types).bind(&keys).bind(&events).bind(&memberships)
                 .execute(&self.dst).await?.rows_affected() as usize;
         }
-        // Membership rows from the current member events, with Synapse's forgotten flag.
+        // Membership rows from the current member events.
         let nm = sqlx::query(
             "INSERT INTO room_memberships (room_id, user_id, membership, event_id, sender, display_name, avatar_url, stream_ordering, forgotten)
              SELECT c.room_id, c.state_key, c.membership, c.event_id, e.sender,
@@ -1160,9 +1160,13 @@ impl Importer {
              ON CONFLICT (room_id, user_id) DO NOTHING",
         )
         .execute(&self.dst).await?.rows_affected();
+        // Synapse has a row for each membership that there was. Who forgot the room and came back
+        // later has not forgotten it.
         let mut chunks = sqlx::query_as::<_, (String, String)>(
-            "SELECT DISTINCT room_id, user_id FROM room_memberships
-             WHERE forgotten = 1 AND user_id = ANY($1) AND room_id = ANY($2)",
+            "SELECT DISTINCT m.room_id, m.user_id FROM room_memberships m
+             JOIN local_current_membership l
+               ON l.room_id = m.room_id AND l.user_id = m.user_id AND l.event_id = m.event_id
+             WHERE m.forgotten = 1 AND m.user_id = ANY($1) AND m.room_id = ANY($2)",
         )
         .bind(&self.active_users)
         .bind(&self.rooms)
