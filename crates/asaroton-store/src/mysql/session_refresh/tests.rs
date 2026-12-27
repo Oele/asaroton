@@ -1,4 +1,4 @@
-use ruma::{device_id, user_id};
+use ruma::{DeviceId, device_id, user_id};
 use sqlx::{Connection, MySqlConnection};
 
 use super::MySqlStore;
@@ -11,11 +11,11 @@ fn rotated(result: RefreshRotation) -> RotatedTokens {
     }
 }
 
-async fn issue(store: &MySqlStore, access: &str, refresh: &str) {
+async fn issue(store: &MySqlStore, device: &DeviceId, access: &str, refresh: &str) {
     store
         .create_device_session(NewDeviceSession {
             user_id: user_id!("@alice:example.org"),
-            device_id: device_id!("雪 "),
+            device_id: device,
             display_name: None,
             access_token: access,
             access_expires_ts: None,
@@ -26,7 +26,7 @@ async fn issue(store: &MySqlStore, access: &str, refresh: &str) {
 }
 
 async fn race_for_first_pair(a: &MySqlStore, b: &MySqlStore, old: &str) -> RotatedTokens {
-    issue(a, "old bearer", old).await;
+    issue(a, device_id!("雪 "), "old bearer", old).await;
     assert_eq!(
         b.rotate_refresh_token(old.trim_end(), "unused", "unused", 60000)
             .await
@@ -185,7 +185,8 @@ async fn check_chain(store: &MySqlStore, old: &str, pair: &RotatedTokens) {
 }
 
 async fn check_grant_and_status(store: &MySqlStore, raw: &mut MySqlConnection) {
-    issue(store, "scope bearer", "scope refresh").await;
+    let device = device_id!("scope");
+    issue(store, device, "scope bearer", "scope refresh").await;
     sqlx::query("UPDATE refresh_tokens SET oauth_client_id='Client', oauth_scope='read' WHERE token='scope refresh'")
         .execute(&mut *raw).await.unwrap();
     let pair = rotated(

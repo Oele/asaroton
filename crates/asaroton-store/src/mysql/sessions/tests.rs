@@ -24,12 +24,15 @@ fn session<'a>(
 }
 
 async fn duplicate_and_replace(a: &MySqlStore, b: &MySqlStore, user: &UserId, device: &DeviceId) {
-    // An ordinary second login to the same device may update its display name
-    // and add a credential. It preserves the first login and its creation time.
+    // A second login to the same device may update its display name and takes the
+    // place of the first. The device keeps its creation time.
     let old = a.get_device(user, device).await.unwrap().unwrap();
-    b.create_device_session(session(user, device, Some("second name"), "Second", None))
-        .await
-        .unwrap();
+    let login = session(user, device, Some("second name"), "Second", None);
+    assert_eq!(b.create_device_session(login).await.unwrap(), ["Bearer"]);
+    assert!(a.get_access_token("Bearer").await.unwrap().is_none());
+    assert!(a.get_refresh_token("Refresh").await.unwrap().is_none());
+    let login = session(user, device, None, "Bearer", Some("Refresh"));
+    assert_eq!(a.create_device_session(login).await.unwrap(), ["Second"]);
     let second = a.get_device(user, device).await.unwrap().unwrap();
     assert_eq!(second.created_ts, old.created_ts);
     assert_eq!(second.display_name.as_deref(), Some("second name"));
@@ -38,7 +41,7 @@ async fn duplicate_and_replace(a: &MySqlStore, b: &MySqlStore, user: &UserId, de
             user,
             device,
             Some("must roll back"),
-            "Bearer",
+            "expired",
             Some("new refresh"),
         ))
         .await
@@ -46,6 +49,7 @@ async fn duplicate_and_replace(a: &MySqlStore, b: &MySqlStore, user: &UserId, de
     assert!(failure.is_unique_violation());
     assert_eq!(a.get_device(user, device).await.unwrap().unwrap(), second);
     assert!(a.get_refresh_token("new refresh").await.unwrap().is_none());
+    assert!(a.get_access_token("Bearer").await.unwrap().is_some());
 
     let d1 = device_id!("race-a");
     let d2 = device_id!("race-b");
@@ -54,8 +58,8 @@ async fn duplicate_and_replace(a: &MySqlStore, b: &MySqlStore, user: &UserId, de
         b.create_device_session(session(user, d2, None, "shared bearer", Some("right"))),
     );
     let (won, lost, winner_refresh, loser_refresh) = match (left, right) {
-        (Ok(()), Err(e)) if e.is_unique_violation() => (d1, d2, "left", "right"),
-        (Err(e), Ok(())) if e.is_unique_violation() => (d2, d1, "right", "left"),
+        (Ok(_), Err(e)) if e.is_unique_violation() => (d1, d2, "left", "right"),
+        (Err(e), Ok(_)) if e.is_unique_violation() => (d2, d1, "right", "left"),
         other => panic!("expected exactly one committed login: {other:?}"),
     };
     let bearer = b.get_access_token("shared bearer").await.unwrap().unwrap();

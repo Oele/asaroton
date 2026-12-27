@@ -511,7 +511,7 @@ impl Services {
         }
     }
 
-    /// Create (or reuse) a device and mint tokens for it.
+    /// Create (or reuse) a device and mint tokens for it, in place of those it had.
     pub async fn create_session(
         &self,
         user_id: &UserId,
@@ -576,15 +576,15 @@ impl Services {
             device_id.unwrap_or_else(generate_device_id),
             refreshable,
         );
-        self.store
+        let revoked = self
+            .store
             .create_device_session_for_email(
                 session.device_session(initial_display_name),
                 &address,
                 version,
             )
-            .await
-            .map_err(session_write_error)?;
-        Ok(session)
+            .await;
+        self.finish_session(session, revoked)
     }
 
     /// Whose verified address it is, if the password is theirs.
@@ -621,16 +621,15 @@ impl Services {
             refreshable,
         );
         let device = session.device_session(initial_display_name);
-        match password_version {
+        let revoked = match password_version {
             Some(version) => {
                 self.store
                     .create_device_session_for_password(device, version)
                     .await
             }
             None => self.store.create_device_session(device).await,
-        }
-        .map_err(session_write_error)?;
-        Ok(session)
+        };
+        self.finish_session(session, revoked)
     }
 
     /// Issue the OAuth grant for a device and retire its previous tokens together.
@@ -655,7 +654,7 @@ impl Services {
                 credential_version,
             )
             .await;
-        self.finish_oauth_session(session, revoked)
+        self.finish_session(session, revoked)
     }
 
     /// Issue the requested administrative grant after rechecking the role, trusted client and
@@ -681,10 +680,12 @@ impl Services {
                 &self.config.oauth_admin_clients,
             )
             .await;
-        self.finish_oauth_session(session, revoked)
+        self.finish_session(session, revoked)
     }
 
-    fn finish_oauth_session(
+    /// The credentials that the device had before end with a new session: those revoked are to be
+    /// forgotten too.
+    fn finish_session(
         &self,
         session: Session,
         revoked: asaroton_store::Result<Vec<String>>,

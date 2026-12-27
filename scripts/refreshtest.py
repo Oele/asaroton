@@ -11,6 +11,9 @@ attempt was answered M_UNKNOWN_TOKEN, which tells a client that its session is o
 A session that was refreshed is still the same device: who changes the password from it keeps
 its pusher.
 
+Who signs in again under the same device ID ends the earlier tokens of that device, as the
+specification says; its keys and those of other devices stay.
+
 Needs what scripts/fedlab.py needs. Takes a few seconds.
 
 Usage: scripts/refreshtest.py [--keep]
@@ -101,6 +104,31 @@ def run(hs, peers):
     body["auth"] = {"type": "m.login.password", "identifier": {"type": "m.id.user", "user": user}, "password": "pwpwpwpw", "session": r["session"]}
     st, r = hs.req("POST", path, body, access)
     check(st == 200 and pushers(access) == ["this phone"] and not works(there[0]), f"it keeps its own pusher, and those of the other devices go ({st}, {pushers(access)})")
+
+    print("-- a second sign-in under the same device ID")
+    whoami = lambda access: hs.req("GET", api + "/account/whoami", None, access)
+    device = whoami(access)[1]["device_id"]
+    keys = {"user_id": user, "device_id": device, "algorithms": ["m.olm.v1.curve25519-aes-sha2"],
+            "keys": {f"curve25519:{device}": "A" * 43, f"ed25519:{device}": "B" * 43}, "signatures": {user: {f"ed25519:{device}": "C" * 86}}}
+    st, r = hs.req("POST", api + "/keys/upload", {"device_keys": keys}, access)
+    assert st == 200, r
+    other, _ = login("a new password")
+    for kind, more in (("one that is refreshed", {"refresh_token": True}), ("one that is not", {}), ("and again", {})):
+        before, refresher = access, r["refresh_token"] if "refresh_token" in r else None
+        whoami(before)  # so that the server has the token at hand
+        st, r = hs.req("POST", api + "/login", {"type": "m.login.password", "identifier": {"type": "m.id.user", "user": user},
+                                                "password": "a new password", "device_id": device, **more})
+        assert st == 200 and r["device_id"] == device, r
+        access = r["access_token"]
+        st, old = whoami(before)
+        check(st == 401 and old.get("errcode") == "M_UNKNOWN_TOKEN" and works(access),
+              f"the token that the device had is over at once, the new one works: {kind} ({st})")
+        check(refresher is None or revoked(refresher), "and so is its refresh token")
+    left = query(f"SELECT (SELECT count(*) FROM access_tokens WHERE device_id = '{device}'), (SELECT count(*) FROM refresh_tokens WHERE device_id = '{device}')")[0]
+    check(left == ["1", "0"], f"only the last token of the device is kept ({left})")
+    st, r = hs.req("POST", api + "/keys/query", {"device_keys": {user: []}}, access)
+    check(r["device_keys"][user].get(device, {}).get("keys") == keys["keys"] and pushers(access) == ["this phone"], "the device keeps its keys and its pusher")
+    check(works(other), "and another device its session")
 
 
 if __name__ == "__main__":

@@ -240,22 +240,24 @@ pub trait UserStore:
     async fn admin_membership_count(&self, user: &UserId, since: Ts, invites: bool) -> Result<i64>;
     async fn admin_users(&self, query: &AdminUserQuery) -> Result<(Vec<AdminUser>, i64)>;
 
-    /// Issue a device and its credentials atomically, unless the account is deactivated.
-    async fn create_device_session(&self, session: NewDeviceSession<'_>) -> Result<()>;
+    /// Issue a device and its credentials atomically, unless the account is deactivated. Those
+    /// that the device had before are revoked, and it keeps its keys. Returns the revoked access
+    /// tokens to evict after commit, as do the others below.
+    async fn create_device_session(&self, session: NewDeviceSession<'_>) -> Result<Vec<String>>;
     /// Issue a password login's session only while the checked credential is current
     /// and the account accepts password logins.
     async fn create_device_session_for_password(
         &self,
         session: NewDeviceSession<'_>,
         credential_version: i64,
-    ) -> Result<()>;
+    ) -> Result<Vec<String>>;
     /// Recheck both the verified address and the password version at session issuance.
     async fn create_device_session_for_email(
         &self,
         session: NewDeviceSession<'_>,
         address: &str,
         credential_version: i64,
-    ) -> Result<()>;
+    ) -> Result<Vec<String>>;
     /// Replace a device's credentials and OAuth grant together, retaining its keys.
     /// A locked or deactivated account, or a stale credential version, leaves the device
     /// unchanged. Returns the revoked access tokens to evict after commit.

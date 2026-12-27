@@ -250,7 +250,7 @@ impl UserStore for MySqlStore {
         Self::list_users(self, query).await
     }
 
-    async fn create_device_session(&self, session: NewDeviceSession<'_>) -> Result<()> {
+    async fn create_device_session(&self, session: NewDeviceSession<'_>) -> Result<Vec<String>> {
         Self::create_device_session(self, session).await
     }
 
@@ -258,7 +258,7 @@ impl UserStore for MySqlStore {
         &self,
         session: NewDeviceSession<'_>,
         credential_version: i64,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         Self::create_device_session_for_password(self, session, credential_version).await
     }
 
@@ -267,7 +267,7 @@ impl UserStore for MySqlStore {
         session: NewDeviceSession<'_>,
         address: &str,
         credential_version: i64,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         Self::create_device_session_for_email(self, session, address, credential_version).await
     }
 
