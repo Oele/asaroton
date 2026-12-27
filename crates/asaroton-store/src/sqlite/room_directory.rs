@@ -116,18 +116,26 @@ pub(super) async fn open_rooms(
     store: &SqliteStore,
     rooms: Option<&[OwnedRoomId]>,
 ) -> Result<Vec<OwnedRoomId>> {
-    let rows = sqlx::query_as(
+    // Asked for in one query with "or all of them", the rooms are not looked up by their ID. The
+    // order of the tables is given: the state of a room is mostly its members.
+    let wanted = match rooms {
+        Some(_) => "r.room_id IN (SELECT value FROM json_each(?1)) AND",
+        None => "",
+    };
+    let sql = format!(
         "SELECT r.room_id, c.event_type, e.json
          FROM rooms r
-         JOIN current_state_events c ON c.room_id = r.room_id AND c.state_key = ''
+         CROSS JOIN current_state_events c ON c.room_id = r.room_id AND c.state_key = ''
           AND c.event_type IN ('m.room.join_rules', 'm.room.history_visibility')
          JOIN events e ON e.event_id = c.event_id
-         WHERE (?1 IS NULL OR r.room_id IN (SELECT value FROM json_each(?1)))
-           AND EXISTS (SELECT 1 FROM room_memberships m JOIN users u ON u.user_id = m.user_id
-                       WHERE m.room_id = r.room_id AND m.membership = 'join')",
-    )
-    .bind(rooms.map(Json))
-    .fetch(&store.readers);
+         WHERE {wanted} EXISTS (SELECT 1 FROM room_memberships m JOIN users u ON u.user_id = m.user_id
+                       WHERE m.room_id = r.room_id AND m.membership = 'join')"
+    );
+    let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql));
+    if let Some(rooms) = rooms {
+        query = query.bind(Json(rooms));
+    }
+    let rows = query.fetch(&store.readers);
     user_directory::open_rooms(rows).await
 }
 
