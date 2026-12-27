@@ -421,6 +421,11 @@ impl Shown {
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct StateGiven(BTreeMap<String, BTreeMap<String, OwnedEventId>>);
 
+/// Stands in [`StateGiven`] for the event of a key that the connection was told is gone.
+fn no_event() -> &'static ruma::EventId {
+    ruma::event_id!("$gone")
+}
+
 impl StateGiven {
     fn has_member(&self, user: &UserId) -> bool {
         self.0
@@ -430,21 +435,23 @@ impl StateGiven {
 
     /// Whether the connection has an event for `(ty, key)`.
     fn has_key(&self, ty: &str, key: &str) -> bool {
-        self.0.get(ty).is_some_and(|keys| keys.contains_key(key))
+        self.0
+            .get(ty)
+            .and_then(|keys| keys.get(key))
+            .is_some_and(|id| id != no_event())
     }
 
-    /// What the connection has once it was told that these keys are gone.
+    /// What the connection has once it was told that these keys are gone. That is remembered:
+    /// when the room has one of them again, the connection has another one, also where it is the
+    /// event from before.
     fn without(given: &Arc<Self>, gone: &[(String, String)]) -> Arc<Self> {
         if gone.is_empty() {
             return Arc::clone(given);
         }
         let mut next = (**given).clone();
         for (ty, key) in gone {
-            if let Some(keys) = next.0.get_mut(ty) {
-                keys.remove(key);
-                if keys.is_empty() {
-                    next.0.remove(ty);
-                }
+            if let Some(had) = next.0.get_mut(ty).and_then(|keys| keys.get_mut(key)) {
+                no_event().clone_into(had);
             }
         }
         Arc::new(next)
@@ -3012,6 +3019,7 @@ impl Services {
                 .0
                 .iter()
                 .flat_map(|(ty, keys)| keys.keys().map(|key| (ty.clone(), key.clone())))
+                .filter(|(ty, key)| given.has_key(ty, key))
                 .collect(),
         };
         let mut gone = Vec::new();
@@ -3762,7 +3770,7 @@ mod tests {
     }
 
     #[test]
-    fn a_connection_forgets_state_it_was_told_is_gone() {
+    fn a_connection_remembers_state_it_was_told_is_gone() {
         let user = OwnedUserId::try_from("@a:x.test").unwrap();
         let topic = state_event("m.room.topic", "", 1);
         let name = state_event("m.room.name", "", 2);
@@ -3770,11 +3778,9 @@ mod tests {
         assert!(given.has_key("m.room.topic", "") && given.has_key("m.room.name", ""));
         let after = StateGiven::without(&given, &[("m.room.topic".to_owned(), String::new())]);
         assert!(!after.has_key("m.room.topic", "") && !after.has(&topic));
+        // It is sent when it is back, and not told to be gone a second time.
+        assert!(after.has_another(&state_entry(&topic).unwrap()));
         assert!(after.has(&name));
-        assert!(
-            !after.0.contains_key("m.room.topic"),
-            "no empty type is left behind"
-        );
     }
 
     #[test]
