@@ -174,6 +174,7 @@ async fn import(config: &Config, args: &ImportArgs) -> anyhow::Result<()> {
     imp.receipts().await?;
     imp.erased_users().await?;
     imp.media(args.media_src.as_deref()).await?;
+    imp.quarantined_elsewhere().await?;
     imp.server_keys().await?;
     if let Some(path) = &args.signing_key {
         imp.signing_key(path).await?;
@@ -1323,12 +1324,16 @@ impl Importer {
         Ok(())
     }
 
+    /// All that was uploaded, whoever did it: the pictures that somebody put in a room stay there
+    /// when the account is deactivated. Not the pictures of link previews, which are fetched anew.
     async fn media(&self, src: Option<&Path>) -> anyhow::Result<()> {
         let rows = sqlx::query(
-            "SELECT media_id, media_type, media_length, created_ts, upload_name, user_id, quarantined_by, sha256
-               FROM local_media_repository WHERE user_id = ANY($1)",
+            "SELECT media_id, media_type, media_length, created_ts, upload_name, user_id, quarantined_by, sha256,
+                    COALESCE((to_jsonb(m)->>'safe_from_quarantine')::boolean, false) AS protected,
+                    (to_jsonb(m)->>'last_access_ts')::bigint AS last_access_ts
+               FROM local_media_repository m WHERE to_jsonb(m)->>'url_cache' IS NULL",
         )
-        .bind(&self.active_users).fetch_all(&self.src).await?;
+        .fetch_all(&self.src).await?;
         let (mut n, mut linked, mut missing) = (0usize, 0usize, 0usize);
         let dst_dir = self.media_dir.join(safe_component(&self.server_name));
         if src.is_some() {
@@ -1345,15 +1350,16 @@ impl Importer {
             // A rehearsal rerun can repair reservations an older importer stamped as uploaded.
             // An upload completed since that import has a size (including zero).
             n += sqlx::query(
-                "INSERT INTO media (server_name, media_id, user_id, content_type, size, upload_name, sha256, created_ts, uploaded_ts, quarantined)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                "INSERT INTO media (server_name, media_id, user_id, content_type, size, upload_name, sha256, created_ts, uploaded_ts, quarantined, quarantine_actor, protected_media, last_access_ts)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10 IS NOT NULL, $10, $11, $12)
                  ON CONFLICT (server_name, media_id) DO UPDATE SET uploaded_ts = NULL, created_ts = EXCLUDED.created_ts
                  WHERE EXCLUDED.size IS NULL AND media.size IS NULL AND media.user_id = EXCLUDED.user_id
                    AND media.uploaded_ts = media.created_ts",
             )
             .bind(&self.server_name).bind(&media_id).bind(r.get::<Option<String>, _>("user_id")).bind(r.get::<Option<String>, _>("media_type"))
             .bind(size).bind(r.get::<Option<String>, _>("upload_name")).bind(r.get::<Option<String>, _>("sha256"))
-            .bind(created_ts).bind(uploaded_ts).bind(r.get::<Option<String>, _>("quarantined_by").is_some())
+            .bind(created_ts).bind(uploaded_ts).bind(r.get::<Option<String>, _>("quarantined_by"))
+            .bind(r.get::<bool, _>("protected")).bind(r.get::<Option<i64>, _>("last_access_ts"))
             .execute(&self.dst).await?.rows_affected() as usize;
             if let Some(src) = src
                 && uploaded_ts.is_some()
@@ -1379,6 +1385,33 @@ impl Importer {
             }
         }
         println!("media: {n} rows, {linked} files linked, {missing} files missing");
+        Ok(())
+    }
+
+    /// Files of other servers are fetched anew when somebody asks for them, except those that an
+    /// administrator put in quarantine: the record keeps them out.
+    async fn quarantined_elsewhere(&self) -> anyhow::Result<()> {
+        let rows: Vec<(String, String, String, Option<i64>)> = sqlx::query_as(
+            "SELECT media_origin, media_id, quarantined_by, created_ts FROM remote_media_cache
+              WHERE quarantined_by IS NOT NULL",
+        )
+        .fetch_all(&self.src)
+        .await?;
+        let mut n = 0u64;
+        for (server, media_id, actor, created) in &rows {
+            n += sqlx::query(
+                "INSERT INTO media (server_name, media_id, created_ts, uploaded_ts, quarantined, quarantine_actor)
+                 VALUES ($1, $2, $3, $3, TRUE, $4) ON CONFLICT DO NOTHING",
+            )
+            .bind(server)
+            .bind(media_id)
+            .bind(created.unwrap_or(self.now))
+            .bind(actor)
+            .execute(&self.dst)
+            .await?
+            .rows_affected();
+        }
+        println!("quarantined media of other servers: {n}");
         Ok(())
     }
 
