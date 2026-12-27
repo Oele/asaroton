@@ -55,6 +55,80 @@ pub(crate) async fn check(db: &dyn Store) {
     take_out(db, room_id!("!one:example.org"), false).await;
     take_out(db, room_id!("!several:example.org"), true).await;
     what_changed(db, room_id!("!noted:example.org")).await;
+    replaced(db, room_id!("!replaced:example.org")).await;
+}
+
+/// What a state event replaced is found by the state before it, wherever that was set.
+async fn replaced(db: &dyn Store, room: &RoomId) {
+    let alice = user_id!("@alice:remote.test");
+    let info = RoomInfo {
+        room_id: room.to_owned(),
+        room_version: RoomVersionId::V10,
+        creator: Some(alice.to_owned()),
+        is_public: false,
+        created_ts: 1,
+    };
+    assert!(db.create_room(info).await.unwrap());
+    let mut depth = 0;
+    let mut store = async |prev: Option<i64>, kind: &str, key: &str, content: Value| {
+        depth += 1;
+        let pdu = state(room, alice, kind, key, &content, depth);
+        let delta = sets(&pdu);
+        let event = PersistEvent {
+            state: EventState::New {
+                prev,
+                delta: delta.upsert.clone(),
+            },
+            ..write(&pdu, 0, delta)
+        };
+        let group = db.persist_event(event).await.unwrap().state_group;
+        (pdu.event_id().to_owned(), group)
+    };
+    let member = "m.room.member";
+    let (joined, there) = store(None, member, "@a:b.test", json!({ "membership": "join" })).await;
+    let (topic, group) = store(there, "m.room.topic", "", json!({ "topic": "a" })).await;
+    // The same key of another type, and another key of the same type.
+    let (note, group) = store(group, "org.example.note", "@a:b.test", json!({})).await;
+    let other = json!({ "membership": "join" });
+    let (other, group) = store(group, member, "@A:b.test", other).await;
+    let named = json!({ "membership": "join", "displayname": "A" });
+    let (named, group) = store(group, member, "@a:b.test", named).await;
+    let left = json!({ "membership": "leave" });
+    let (left, _) = store(group, member, "@a:b.test", left).await;
+    // On another branch, that begins before all of these.
+    let apart = json!({ "membership": "join", "displayname": "B" });
+    let (apart, _) = store(there, member, "@a:b.test", apart).await;
+    let outside = state(
+        room,
+        alice,
+        member,
+        "@a:b.test",
+        &json!({ "membership": "ban" }),
+        9,
+    );
+    let outside = PersistEvent {
+        state: EventState::Outlier,
+        current_state_delta: None,
+        ..write(&outside, 0, CurrentStateDelta::default())
+    };
+    let unplaced = outside.pdu.event_id().to_owned();
+    db.persist_event(outside).await.unwrap();
+
+    let found = db.replaced_state(&[]).await.unwrap();
+    assert!(found.is_empty());
+    let all = [
+        &joined, &topic, &note, &other, &named, &left, &apart, &unplaced,
+    ]
+    .map(Clone::clone);
+    let mut found: Vec<_> = db.replaced_state(&all).await.unwrap().into_iter().collect();
+    let mut expected = vec![
+        (named.clone(), joined.clone()),
+        (left, named),
+        (apart, joined),
+    ];
+    found.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(found, expected);
 }
 
 /// Each write of a room's state is noted with the keys that it writes, whatever the state groups

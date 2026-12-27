@@ -1000,6 +1000,12 @@ pub trait StateStore: Send + Sync {
     /// State group *before* an event: for a state event the parent of its group, otherwise
     /// its own group.
     async fn state_group_before(&self, event_id: &EventId) -> Result<Option<StateGroupId>>;
+    /// The state event that each of these replaced: what the state before it has for its type
+    /// and state key. One that replaced nothing is left out, as is one without a state group.
+    async fn replaced_state(
+        &self,
+        event_ids: &[OwnedEventId],
+    ) -> Result<std::collections::HashMap<OwnedEventId, OwnedEventId>>;
     async fn create_state_group(
         &self,
         room_id: &RoomId,
@@ -1963,6 +1969,12 @@ pub fn membership_str(m: &ruma::events::room::member::MembershipState) -> String
 /// What comes after every token that begins with `line`: the rest of one is letters and digits.
 pub(crate) fn end_of_refresh_line(line: &str) -> String {
     format!("{line}\u{7f}")
+}
+
+/// A row of two event IDs.
+pub(crate) fn pair_of_events((a, b): (String, String)) -> Result<(OwnedEventId, OwnedEventId)> {
+    let id = |raw: String| OwnedEventId::try_from(raw).map_err(|e| Error::Corrupt(e.to_string()));
+    Ok((id(a)?, id(b)?))
 }
 
 /// `invite_state.via`.
