@@ -37,7 +37,7 @@ use crate::{
     ask::{NEXT_SERVER_AFTER, first_answer, most_telling},
     departures::leave_content,
     keys::{GatheredKeys, KeySource},
-    missing::{Allowance, Prepared, StatesAt},
+    missing::{Allowance, Prepared, StatesAfter},
     receive::Outcome,
 };
 
@@ -610,7 +610,7 @@ impl Federation {
         via: &ServerName,
         join: Pdu,
         rules: &RoomVersionRules,
-        states: &StatesAt,
+        states: &StatesAfter,
     ) -> Result<JoinAttempt> {
         let event_id = join.event_id().to_owned();
         let refusal = match self.process_pdu(via, join, rules, states).await? {
@@ -629,7 +629,7 @@ impl Federation {
     pub(crate) async fn take_in_own_event(&self, pdu: &Pdu, version: &RoomVersionId) -> Result<()> {
         let rules = room_version::rules(version)?;
         // What it builds on was the end of the room here: nothing has to be fetched.
-        let states = StatesAt::default();
+        let states = StatesAfter::default();
         match self
             .process_pdu(self.server_name(), pdu.clone(), &rules, &states)
             .await?
@@ -728,15 +728,8 @@ impl Federation {
 
         // Everything in dependency order: after the auth events it cites, not by the wire
         // depth, which the sending server chose (tracker #99).
-        let ordered: Vec<Pdu> = auth_order(
-            to_check
-                .iter()
-                .filter_map(|id| all.get(id).cloned())
-                .collect(),
-            |p| p.event_id().to_string(),
-            |p| p.auth_events().iter().map(ToString::to_string).collect(),
-            |p| u64::from(p.depth()),
-        );
+        let ordered = to_check.iter().filter_map(|id| all.get(id).cloned());
+        let ordered = auth_events_first(ordered.collect());
 
         let mut rejected: HashSet<OwnedEventId> = HashSet::new();
         let mut unchecked: HashSet<OwnedEventId> = HashSet::new();
@@ -2192,6 +2185,16 @@ impl PduFederationJson for Pdu {
         }
         obj
     }
+}
+
+/// [`auth_order`] for events.
+pub(crate) fn auth_events_first(events: Vec<Pdu>) -> Vec<Pdu> {
+    auth_order(
+        events,
+        |p| p.event_id().to_string(),
+        |p| p.auth_events().iter().map(ToString::to_string).collect(),
+        |p| u64::from(p.depth()),
+    )
 }
 
 /// Orders events so that each comes after the auth events it cites among them (Kahn's

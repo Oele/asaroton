@@ -69,7 +69,8 @@ pub struct FederationConfig {
     /// homeservers may be reached at although they are not on the public internet.
     pub allowed_internal_ranges: Vec<String>,
     /// Seconds before an event that could not be checked for want of its auth events is tried
-    /// again for the first time (the waits double from there). Zero selects the default.
+    /// again for the first time (the waits double from there). Five times as long a part of a state
+    /// that cannot be fetched holds up its room. Zero selects the default.
     pub unchecked_event_retry_secs: u32,
     /// Seconds for which an incoming transaction that fails on a local error is answered with
     /// an error at least (with three failed attempts at least), so that its sender sends it
@@ -117,11 +118,16 @@ pub struct Federation {
     pub(crate) previews: url_preview::Previews,
     /// History that is asked of other servers.
     pub(crate) history: backfill::History,
-    /// The state of `/state_ids` answers fetched while processing events, keyed by room and
-    /// event: the state at a gap is needed more than once while the events around it are
-    /// processed. An answer is about the room that was asked for, whatever room the event is in.
-    state_at_cache:
-        dashmap::DashMap<(ruma::OwnedRoomId, ruma::OwnedEventId), asaroton_core::state::StateMap>,
+    /// The state after events that are missing, as other servers told it, keyed by room and event:
+    /// the state at a gap is needed more than once while the events around it are processed. An
+    /// answer is about the room that was asked for, whatever room the event is in.
+    /// And whether it is whole, or lacks an event whose signature could not be checked.
+    state_after_cache: dashmap::DashMap<
+        (ruma::OwnedRoomId, ruma::OwnedEventId),
+        (asaroton_core::state::StateMap, bool),
+    >,
+    /// Events of a state after a gap that could not be had, and since when.
+    state_lacks: dashmap::DashMap<ruma::OwnedEventId, std::time::Instant>,
     /// Auth events a server could not give us, and when that was last tried.
     auth_misses: dashmap::DashMap<(ruma::OwnedServerName, ruma::OwnedEventId), std::time::Instant>,
     /// Events refused since the last hourly report because they were for a room this server
@@ -191,7 +197,8 @@ impl Federation {
             event_cache_added: std::sync::atomic::AtomicUsize::new(0),
             previews: url_preview::Previews::default(),
             history: backfill::History::default(),
-            state_at_cache: dashmap::DashMap::new(),
+            state_after_cache: dashmap::DashMap::new(),
+            state_lacks: dashmap::DashMap::new(),
             auth_misses: dashmap::DashMap::new(),
             foreign_room_events: dashmap::DashMap::new(),
             key_misses: dashmap::DashMap::new(),
@@ -224,7 +231,10 @@ impl Federation {
                     cache_owner.event_cache.clear();
                 }
                 cache_owner.trim_event_cache();
-                cache_owner.state_at_cache.clear();
+                cache_owner.state_after_cache.clear();
+                cache_owner
+                    .state_lacks
+                    .retain(|_, at| at.elapsed() < std::time::Duration::from_hours(24));
                 cache_owner
                     .auth_misses
                     .retain(|_, at| at.elapsed() < receive::AUTH_MISS_TTL);

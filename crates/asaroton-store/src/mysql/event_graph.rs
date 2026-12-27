@@ -93,15 +93,21 @@ impl MySqlStore {
              FROM missing_events m JOIN rooms r ON r.id=m.room_pk
              JOIN events c ON c.id=m.referenced_by
              LEFT JOIN events p ON p.event_hash=m.event_hash AND p.event_id=m.event_id
-             WHERE {ROOM} AND NOT c.outlier AND NOT c.rejected AND p.id IS NULL
+             WHERE {ROOM} AND (NOT c.outlier OR c.state_key IS NULL) AND p.id IS NULL
              UNION ALL
              SELECT c.stream_ordering, CONVERT(p.event_id USING utf8mb4)
              FROM rooms r JOIN events p ON p.room_pk=r.id
              JOIN event_edges g ON g.prev_hash=p.event_hash AND g.prev_event_id=p.event_id
              JOIN events c ON c.id=g.event_pk AND c.room_pk=p.room_pk
-             WHERE {ROOM} AND p.outlier AND p.state_key IS NOT NULL AND NOT c.outlier AND NOT c.rejected
+             WHERE {ROOM} AND p.outlier AND p.state_key IS NOT NULL
+               AND (NOT c.outlier OR c.state_key IS NULL)
              ORDER BY position"
-        ))).bind(bytes).bind(bytes).bind(bytes).bind(bytes).fetch(&self.pool);
+        )))
+        .bind(bytes)
+        .bind(bytes)
+        .bind(bytes)
+        .bind(bytes)
+        .fetch(&self.pool);
         let mut seen = BTreeSet::new();
         let mut points = Vec::new();
         let mut last_position = None;

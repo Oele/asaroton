@@ -30,13 +30,37 @@ impl SqliteStore {
         Ok(())
     }
 
+    pub async fn limit_awaiting_auth(
+        &self,
+        room_id: &RoomId,
+        origin: &ServerName,
+        most: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            "DELETE FROM events_awaiting_auth WHERE event_id IN (
+                SELECT a.event_id FROM events_awaiting_auth a
+                WHERE a.room_id = ? AND a.origin = ?
+                  AND NOT EXISTS (SELECT 1 FROM events e WHERE e.event_id = a.event_id)
+                ORDER BY a.first_ts DESC, a.event_id DESC LIMIT -1 OFFSET ?)",
+        )
+        .bind(room_id.as_str())
+        .bind(origin.as_str())
+        .bind(most)
+        .execute(&self.writer)
+        .await?;
+        Ok(())
+    }
+
     pub async fn events_awaiting_auth_due(&self, now: Ts, limit: i64) -> Result<Vec<AwaitingAuth>> {
         if limit < 0 {
             return Err(Error::Refused("negative auth recheck query limit".into()));
         }
         let rows = sqlx::query(
             "SELECT event_id, room_id, origin, first_ts, tries FROM events_awaiting_auth
-             WHERE next_try_ts <= ? ORDER BY first_ts, event_id LIMIT ?",
+             WHERE next_try_ts <= ?
+             ORDER BY ROW_NUMBER() OVER (PARTITION BY room_id ORDER BY first_ts, event_id),
+                first_ts, event_id
+             LIMIT ?",
         )
         .bind(now)
         .bind(limit)

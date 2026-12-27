@@ -229,7 +229,7 @@ async fn check_gaps(store: &MySqlStore) {
     let (upper, lower) = (gap('X'), gap('x'));
     assert_eq!(
         store.backfill_points(room, usize::MAX).await.unwrap(),
-        ids(&[&upper, &lower, "outlier"])
+        ids(&[&upper, &lower, "outlier", "rejected-gap"])
     );
     assert_eq!(
         store.backfill_points(room, 1).await.unwrap(),

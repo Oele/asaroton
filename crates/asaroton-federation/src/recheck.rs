@@ -10,6 +10,10 @@
 //!
 //! An event that is accepted this way gets a fresh place in the stream, so clients receive it
 //! as a message that arrived late, which is what it is.
+//!
+//! A pushed event of which the events or the state before it could not be had is listed as well
+//! (`Federation::come_back_to`). It is not stored, as it could not be judged: the server that
+//! pushed it is asked for it again, and it goes through everything as if it was pushed then.
 
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
@@ -18,8 +22,8 @@ use asaroton_store::{AwaitingAuth, now_ts};
 use ruma::{EventId, OwnedEventId, OwnedServerName, RoomId, room_version_rules::RoomVersionRules};
 
 use crate::{
-    Federation, Result,
-    missing::{Allowance, StatesAt},
+    Error, Federation, Result,
+    missing::{Allowance, StatesAfter},
     receive::{AUTH_UNAVAILABLE, Arrival, Outcome, auth_event_ids},
 };
 
@@ -66,7 +70,7 @@ pub(crate) fn start(fed: &Arc<Federation>) {
 }
 
 impl Federation {
-    fn first_recheck_delay(&self) -> Duration {
+    pub(crate) fn first_recheck_delay(&self) -> Duration {
         match self.config.unchecked_event_retry_secs {
             0 => DEFAULT_FIRST_DELAY,
             secs => Duration::from_secs(u64::from(secs)),
@@ -117,12 +121,12 @@ impl Federation {
         let services = &self.services;
         let store = &services.store;
         let room_id = &row.room_id;
-        let (Some(stored), Some(room)) = (
-            store.get_event(&row.event_id).await?,
-            store.get_room(room_id).await?,
-        ) else {
-            // The room or the event has been purged.
+        let Some(room) = store.get_room(room_id).await? else {
+            // The room has been purged.
             return Ok(store.forget_awaiting_auth(&row.event_id).await?);
+        };
+        let Some(stored) = store.get_event(&row.event_id).await? else {
+            return self.take_in_again(row, slow).await;
         };
         // A restart may have taken the sender out of the private federation.
         if !services
@@ -240,6 +244,60 @@ impl Federation {
         Ok(())
     }
 
+    /// Ask for an event that was pushed and is not here, as what it builds on could not be had
+    /// then, and take it in as if it was pushed now.
+    async fn take_in_again(
+        &self,
+        row: &AwaitingAuth,
+        slow: &mut HashSet<OwnedServerName>,
+    ) -> Result<()> {
+        let (services, room_id) = (&self.services, &row.room_id);
+        // What goes for a transaction before its events are looked at: it comes from a server that
+        // this one talks to, and waits for a join of the room. `handle_incoming_pdu` sees to the
+        // rest. Nobody is asked about a room that we left, or by which they are shut out now.
+        if slow.contains(&row.origin)
+            || !services.config.allows_federation_with(&row.origin)
+            || !self.we_are_in_room(room_id).await?
+            || (self.joins_in_progress.wait(std::iter::once(room_id)).await).is_err()
+        {
+            self.wait_or_give_up(row).await?;
+            return Ok(());
+        }
+        let asked = async {
+            if !services.server_acl_allows(room_id, &row.origin).await? {
+                return Err(Error::FederationDenied(row.origin.clone()));
+            }
+            let event = self.ask_for_event(&row.origin, &row.event_id).await;
+            if matches!(event, Err(Error::Transport(..) | Error::Discovery(..))) {
+                slow.insert(row.origin.clone());
+            }
+            let allowance = &mut Allowance::default();
+            self.handle_incoming_pdu(&row.origin, room_id, event?, allowance)
+                .await
+        };
+        let store = &services.store;
+        let error = match asked.await {
+            // It is stored now, and stays on the list for its auth events.
+            Ok((_, Outcome::Rejected(reason))) if reason.starts_with(AUTH_UNAVAILABLE) => reason,
+            Ok(_) => {
+                tracing::info!(event_id = %row.event_id, %room_id, origin = %row.origin, "what an event builds on could be had now, and it was taken in");
+                return Ok(store.forget_awaiting_auth(&row.event_id).await?);
+            }
+            Err(e) if e.is_local() => return Err(e),
+            Err(e) if e.may_pass() => e.to_string(),
+            Err(e) => {
+                tracing::info!(event_id = %row.event_id, %room_id, origin = %row.origin, error = %e, "an event that had to wait for what it builds on is refused");
+                return Ok(store.forget_awaiting_auth(&row.event_id).await?);
+            }
+        };
+        if self.wait_or_give_up(row).await? {
+            tracing::warn!(event_id = %row.event_id, %room_id, origin = %row.origin, %error, "giving up on an event of a week ago: what it builds on can still not be had");
+        } else {
+            tracing::debug!(event_id = %row.event_id, %room_id, tries = row.tries + 1, %error, "what an event builds on can still not be had");
+        }
+        Ok(())
+    }
+
     /// Send the events of a room that were rejected since `since` through the pipeline once
     /// more, oldest first: the ones rejected only for citing an event that could not be
     /// checked then pass now. An event that is rejected for a reason of its own is rejected
@@ -286,7 +344,7 @@ impl Federation {
             let pdu = ev.pdu.with_rejected(false);
             // Nobody is asked for anything while the room is locked. Where another server gave
             // the state before the event, that is still what the event is stored with.
-            let mut states = StatesAt::new();
+            let mut states = StatesAfter::new();
             if let Some(group) = ev.state_group {
                 for prev in self.prevs_without_state(&pdu).await? {
                     let state = store.state_at_group(group).await?.into_iter();

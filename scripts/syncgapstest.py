@@ -64,18 +64,23 @@ def run(hs, peers):
     def state():
         return {(e["type"], e["state_key"]): e["event_id"] for e in ask(a, "GET", f"{here}/state")}
 
-    # The mock server knows the room's state at every event that is missing here, so that this
-    # server can accept what follows one, but never has the missing events themselves.
-    lost, missing = {}, {}
+    # The mock server gives the room's state at every event that is missing here, and the event
+    # itself, so that this server can accept what follows one, but never what came before it.
+    lost, missing, single = {}, {}, {}
 
     def serve_state_ids(handler, m):
         ids = lost.get(urllib.parse.unquote(m.group(1)))
         handler.answer(200, {"pdu_ids": ids, "auth_chain_ids": ids}) if ids else handler.answer(404, {"errcode": "M_NOT_FOUND", "error": "mock"})
 
+    def serve_event(handler, m):
+        event = single.get(urllib.parse.unquote(m.group(1)))
+        handler.answer(200, {"origin": far.name, "origin_server_ts": 1, "pdus": [event]}) if event else handler.answer(404, {"errcode": "M_NOT_FOUND", "error": "mock"})
+
     def serve_missing(handler, m, body):
         handler.answer(200, {"events": [missing[i] for i in body["latest_events"] if i in missing]})
 
     far.routes.append((re.compile(rf"{FED}/v1/state_ids/[^?]+\?event_id=(.+)"), serve_state_ids))
+    far.routes.append((re.compile(rf"{FED}/v1/event/([^/?]+)"), serve_event))
     far.put_routes.append((re.compile(rf"{FED}/v1/get_missing_events/"), serve_missing))
     depth = [100]
 
@@ -104,7 +109,8 @@ def run(hs, peers):
     def push_after_gap(sender, name):
         """What comes of an outage: a message is pushed, this server asks for what it misses
         before it, and gets the last of that only."""
-        before = "$" + (uuid.uuid4().hex * 2)[:43]
+        before, event = message(sender, f"{name} missing", "$" + (uuid.uuid4().hex * 2)[:43])
+        single[before] = event
         lost[before] = list(state().values())
         event_id, event = message(sender, f"{name} fetched", before)
         fetched[event_id] = event

@@ -84,7 +84,7 @@ def run(hs, peers):
         if event_id in silent:
             time.sleep(0.5)  # until the others have arrived
             handler.close_connection = True
-        elif event_id in events and event_id != unseen:
+        elif event_id in events:
             handler.answer(200, {"origin": far.name, "origin_server_ts": 1, "pdus": [events[event_id]]})
         else:
             handler.answer(404, {"errcode": "M_NOT_FOUND", "error": "mock"})

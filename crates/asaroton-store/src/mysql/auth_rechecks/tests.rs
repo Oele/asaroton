@@ -206,3 +206,15 @@ async fn pending_events_and_consumers_survive_reopen() {
     verify(&reader).await;
     reader.close().await;
 }
+
+#[path = "../../../tests/fixtures/awaiting.rs"]
+mod awaiting;
+
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_awaiting_test"]
+async fn no_room_or_server_takes_the_whole_list() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    let db = MySqlStore::connect(&url, 4).await.unwrap();
+    awaiting::check(&db).await;
+    db.close().await;
+}

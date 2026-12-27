@@ -480,6 +480,13 @@ proxy; Asaroton answers them with an error when delegation is on. Clients discov
   means it never could be checked. Leaving and rejoining a room has Asaroton fetch the
   room's state afresh and looks at its set-aside and rejected messages again; that is the
   way to repair a room by hand.
+- After an outage that is too long to catch up with, the state of a room comes from another
+  server. While a part of it cannot be fetched (a server that is too busy, or a key that cannot
+  be had), new events of that room wait rather than being judged by half a state, for at most
+  five times `federation.unchecked_event_retry_secs`. Then the room goes on without that part.
+  The next event of the room brings in those that wait. When none comes, Asaroton asks for them
+  again by itself, at the times given above: for the last twenty that a server sent for a room,
+  as these bring in the ones before them.
 - A resident may send events while Asaroton is still joining its room. An incoming
   transaction with events for that room waits for the join to finish before processing
   any part of the transaction. Normal room and membership checks then apply, including

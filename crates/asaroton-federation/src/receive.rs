@@ -41,8 +41,9 @@ use serde_json::Value;
 
 use crate::{
     Error, Federation, Result, failed_txns,
+    join::auth_events_first,
     keys::{KeySource, named_keys, signed_at},
-    missing::{Allowance, StatesAt},
+    missing::{Allowance, StatesAfter},
     tips::{MAX_TIPS, States},
 };
 
@@ -65,13 +66,19 @@ const BULKY_EVENT: usize = 256 * 1024;
 const MAX_PRESENCE_LOOKUPS: usize = 100;
 /// State entries that the cached answers to `/state_ids` hold together at most.
 const STATE_CACHE_ENTRIES: usize = 500_000;
-/// Events of a fetched state that are fetched at once (`fetch_state_at`). Synapse, for one,
+/// Events of a fetched state that are fetched at once (`fetch_state_before`). Synapse, for one,
 /// queues a peer's requests beyond a few at a time and refuses beyond fifty.
 const STATE_FETCH_PARALLEL: usize = 10;
 /// How many events of one state are fetched at most, and how many requests for them may go without
 /// an answer before the state is given up.
 const MAX_STATE_FETCHED: usize = 50_000;
 const MAX_STATE_UNANSWERED: usize = 20;
+/// Through how many events that were refused is looked for a gap before them (`is_beyond_gap`),
+/// and how many changes in a gap an event may rest on (`passes_beyond_gap`).
+const MAX_LOOK_BACK: usize = 50;
+/// How many pushed events of one server in one room are kept in mind that could not be taken in yet.
+/// The newest are: they bring in what came before them.
+const MAX_WAITING: i64 = 20;
 /// How a rejection starts when the event could not be checked at all: an auth event it cites
 /// could not be obtained. That says nothing about the event, and it is looked at again
 /// (see `recheck`).
@@ -100,23 +107,42 @@ pub enum Outcome {
 pub(crate) enum Arrival<'a> {
     /// Another server pushed it. What it lacked has been asked for before the room was locked
     /// (see `missing`), and nothing is asked for now. Without its prev events it is refused.
-    /// The states are those at prev events that are here without.
-    Pushed(&'a StatesAt),
+    /// The states are those after prev events that are here without.
+    Pushed(&'a StatesAfter),
     /// It was fetched because a pushed event builds on it, or is looked at again. Again nothing is
     /// asked for now, but it may come after a gap, with one of the states. `quiet`: no device is
     /// notified of it.
-    Fetched { states: &'a StatesAt, quiet: bool },
+    Fetched {
+        states: &'a StatesAfter,
+        quiet: bool,
+    },
     /// It comes by itself: history for a client. What it lacks is asked for as it is processed,
     /// `until` the time for that is over, so the room must not be locked.
     Alone { until: std::time::Instant },
 }
 
+/// What becomes of an event in the state after a gap while its signature cannot be checked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lacking {
+    /// What comes after the gap waits for it, for some time: who came in with that event could not
+    /// be heard later.
+    Waits,
+    /// History that a client reads goes on without it.
+    IsLeftOut,
+}
+
 /// What a server gives comes too late for an event that is history ([`Arrival::Alone`]). The event
 /// is left as it was.
 fn out_of_time(origin: &ServerName) -> Error {
-    Error::Protocol(format!(
-        "{origin} takes too long to give what the event builds on"
-    ))
+    Error::Transport(
+        origin.to_owned(),
+        "it takes too long to give what the event builds on".into(),
+    )
+}
+
+fn late_state(origin: &ServerName, event_id: &ruma::EventId) -> Error {
+    let why = format!("it takes too long to give the state at {event_id}");
+    Error::Transport(origin.to_owned(), why)
 }
 
 /// The event, if it is one of the room.
@@ -471,6 +497,9 @@ impl Federation {
                             tracing::warn!(%origin, %room_id, error = %e, "failed to process PDU");
                         }
                         if let Some(id) = event_id_hint {
+                            if matches!(e, Error::Waits(_)) {
+                                self.come_back_to(origin, &room_id, &id).await;
+                            }
                             results.insert(id, Err(e.to_string()));
                         }
                     }
@@ -691,8 +720,11 @@ impl Federation {
         }
         let outcome = self
             .process_pdu(origin, pdu.clone(), &rules, &prepared.states)
-            .await?;
-        Ok((pdu.event_id().to_owned(), outcome))
+            .await;
+        match (outcome, prepared.waits) {
+            (Err(e), Some(why)) if !e.is_local() => Err(Error::Waits(why)),
+            (outcome, _) => Ok((pdu.event_id().to_owned(), outcome?)),
+        }
     }
 
     /// Parse a PDU, check its format and verify hashes and signatures. A content-hash mismatch
@@ -809,12 +841,14 @@ impl Federation {
                 .public_keys_from(source, &server, &key_ids, min_valid)
                 .await
                 .map_err(|e| {
+                    let why =
+                        format!("no keys to verify signature of {server} (via {origin}): {e}");
                     if e.is_local() {
                         e
+                    } else if e.may_pass() {
+                        Error::Unverified(why)
                     } else {
-                        Error::Rejected(format!(
-                            "no keys to verify signature of {server} (via {origin}): {e}"
-                        ))
+                        Error::Rejected(why)
                     }
                 })?;
             keys.insert(server.to_string(), set);
@@ -893,7 +927,7 @@ impl Federation {
         origin: &ServerName,
         pdu: Pdu,
         rules: &RoomVersionRules,
-        states: &StatesAt,
+        states: &StatesAfter,
     ) -> Result<Outcome> {
         self.process_pdu_inner(origin, pdu, rules, false, Arrival::Pushed(states), None)
             .await
@@ -935,11 +969,10 @@ impl Federation {
         if let Err(e) = auth::check_size_limits(&pdu) {
             let reason = e.to_string();
             tracing::info!(event_id = %pdu.event_id(), %reason, "rejecting event");
-            let stored = pdu.with_rejected(true);
             services
                 .store
                 .persist_event(PersistEvent {
-                    pdu: stored.clone(),
+                    pdu: pdu.with_rejected(true),
                     state: EventState::Outlier,
                     soft_failed: false,
                     backfilled,
@@ -948,7 +981,7 @@ impl Federation {
                     forward_extremities: None,
                 })
                 .await?;
-            self.cache_event(pdu.event_id().to_owned(), stored);
+            self.event_cache.remove(pdu.event_id());
             return Ok(Outcome::Rejected(reason));
         }
 
@@ -970,7 +1003,14 @@ impl Federation {
             Arrival::Alone { until } => {
                 for prev in self.not_stored(pdu.prev_events()).await? {
                     let left = until.saturating_duration_since(std::time::Instant::now());
-                    let state = self.fetch_state_at(origin, &room_id, &prev, rules, left);
+                    let state = self.fetch_state_after(
+                        origin,
+                        &room_id,
+                        &prev,
+                        rules,
+                        left,
+                        Lacking::IsLeftOut,
+                    );
                     match state.await {
                         Ok(_) => {}
                         Err(e) if e.is_local() => return Err(e),
@@ -1062,11 +1102,10 @@ impl Federation {
                         .collect(),
                 },
             };
-            let stored = pdu.with_rejected(true);
             services
                 .store
                 .persist_event(PersistEvent {
-                    pdu: stored.clone(),
+                    pdu: pdu.with_rejected(true),
                     state,
                     soft_failed: false,
                     backfilled,
@@ -1075,15 +1114,19 @@ impl Federation {
                     forward_extremities: None,
                 })
                 .await?;
-            self.cache_event(pdu.event_id().to_owned(), stored);
+            // The verdict that counts is the store's, which keeps an outlier that was accepted.
+            self.event_cache.remove(pdu.event_id());
             return Ok(Outcome::Rejected(reason));
         }
 
         // Soft fail: passes its own history but not the current state.
         let current = self.current_state_pdus(&room_id).await?;
         // Old history fetched by backfill is not judged against today's state.
-        let mut soft_failed =
-            !backfilled && auth::check_against_state(&pdu, rules, &current).is_err();
+        let mut soft_failed = !backfilled
+            && auth::check_against_state(&pdu, rules, &current).is_err()
+            && !self
+                .passes_beyond_gap(&room_id, &pdu, rules, &state_before, &current)
+                .await?;
 
         // 7. The room's policy server (v1.18): in a room that uses one, an event needs its
         // valid signature, asked for once when missing or invalid; without one it is
@@ -1467,6 +1510,23 @@ impl Federation {
         Ok(out)
     }
 
+    /// Have an event that was pushed asked for again later, as what it builds on cannot be had now
+    /// and its server does not send it a second time (see `recheck`). It is not stored: it could
+    /// not be judged.
+    async fn come_back_to(&self, origin: &ServerName, room_id: &RoomId, id: &ruma::EventId) {
+        let (now, next) = (asaroton_store::now_ts(), self.next_recheck_ts(0));
+        let store = &self.services.store;
+        let noted = async {
+            store.await_auth(id, room_id, origin, now, next).await?;
+            store
+                .limit_awaiting_auth(room_id, origin, MAX_WAITING)
+                .await
+        };
+        if let Err(e) = noted.await {
+            tracing::warn!(event_id = %id, %room_id, error = %e, "an event that has to wait could not be noted");
+        }
+    }
+
     /// Keep an event that could not be checked: stored as a rejected outlier, which lets
     /// later events build on it, and listed to be tried again. History that a client asked
     /// for is not listed; the next request for it tries again by itself.
@@ -1479,9 +1539,10 @@ impl Federation {
     ) -> Result<Outcome> {
         let services = &self.services;
         let reason = format!("{AUTH_UNAVAILABLE}: {why}");
-        // One that was accepted before stays that: others were accepted because of it.
+        // One that was accepted before stays that: others were accepted because of it. And a
+        // message out of the history is not kept, so that what is missing there is asked for again.
         let known = services.store.get_event(pdu.event_id()).await?;
-        if known.is_none_or(|e| e.pdu.rejected()) {
+        if known.is_none_or(|e| e.pdu.rejected()) && (pdu.is_state() || !backfilled) {
             let stored = pdu.with_rejected(true);
             services
                 .store
@@ -1672,7 +1733,7 @@ impl Federation {
             }
         }
         left_out.report(origin, room_id, "event_auth");
-        chain.sort_by_key(|p| u64::from(p.depth()));
+        let chain = auth_events_first(chain);
         let ids: Vec<OwnedEventId> = chain.iter().map(|p| p.event_id().to_owned()).collect();
         let mut referenced: Vec<OwnedEventId> = chain
             .iter()
@@ -1768,6 +1829,17 @@ impl Federation {
         of_room(pdu, room_id)
     }
 
+    /// `GET /event/{id}` from a server, as it gives it.
+    pub(crate) async fn ask_for_event(
+        &self,
+        origin: &ServerName,
+        event_id: &ruma::EventId,
+    ) -> Result<CanonicalJsonObject> {
+        let request = get_event::v1::Request::new(event_id.to_owned());
+        let answer = self.client.send_small(origin, request).await?;
+        event_object(answer.pdu.get())
+    }
+
     /// `GET /event/{id}` from a server, verified.
     pub async fn fetch_event(
         &self,
@@ -1775,11 +1847,7 @@ impl Federation {
         event_id: &ruma::EventId,
         rules: &RoomVersionRules,
     ) -> Result<Pdu> {
-        let resp = self
-            .client
-            .send_small(origin, get_event::v1::Request::new(event_id.to_owned()))
-            .await?;
-        let obj = event_object(resp.pdu.get())?;
+        let obj = self.ask_for_event(origin, event_id).await?;
         let pdu = self
             .parse_and_verify_from(origin, obj, rules, "event", None)
             .await?;
@@ -1814,32 +1882,32 @@ impl Federation {
                     state_group: Some(group),
                     ..
                 }) => self.add_state(&mut states, group).await?,
-                Some(prev) => {
-                    // Known but without state (rejected or outlier): use the state after its own
-                    // prev events instead, which is what the event would have seen.
-                    let mut found = false;
-                    for pp in prev.pdu.prev_events() {
-                        if let Some(ppe) = self.services.store.get_event(pp).await?
-                            // That one can have come in after `prev`, so what it names was not
-                            // checked then.
-                            && ppe.pdu.room_id() == pdu.room_id()
-                            && let Some(g) = ppe.state_group
-                        {
-                            self.add_state(&mut states, g).await?;
-                            found = true;
+                Some(prev) => match self.groups_before(&prev.pdu).await? {
+                    // Known but without state (rejected or outlier): the state after its own
+                    // prev events tells what it was before it.
+                    Some(groups) => {
+                        let mut before = States::default();
+                        for group in groups {
+                            self.add_state(&mut before, group).await?;
+                        }
+                        let state = self.resolve_all(room_id, rules, &before, &[]).await?;
+                        let after = self.state_with(state, &prev.pdu, rules).await?;
+                        let group = before.group_of(&after);
+                        if !group.is_some_and(|group| states.has(group)) {
+                            states.push(group, after);
                         }
                     }
-                    if !found {
+                    None => {
                         let map = self
-                            .remote_state_at(origin, room_id, prev_id, rules, arrival)
+                            .remote_state_after(origin, room_id, prev_id, rules, arrival)
                             .await?;
                         states.push(None, map);
                     }
-                }
+                },
                 None => {
                     // Unknown prev: the state at that point comes from the origin.
                     let map = self
-                        .remote_state_at(origin, room_id, prev_id, rules, arrival)
+                        .remote_state_after(origin, room_id, prev_id, rules, arrival)
                         .await?;
                     states.push(None, map);
                 }
@@ -1891,14 +1959,63 @@ impl Federation {
         pinned: &[Pdu],
     ) -> Result<StateMap<OwnedEventId>> {
         match states.maps.as_slice() {
+            [] => Ok(StateMap::new()),
             [only] => Ok(only.clone()),
             maps => self.resolve_states(room_id, rules, maps, pinned).await,
         }
     }
 
-    /// The state at an event as the origin gives it: from what was asked for before the room
+    /// The state after the prev events of `pdu`, as groups. `None` when one of them is not here,
+    /// or is here without a state.
+    pub(crate) async fn groups_before(&self, pdu: &Pdu) -> Result<Option<Vec<StateGroupId>>> {
+        let prevs = pdu.prev_events();
+        if prevs.is_empty() && !pdu.is_create() {
+            return Ok(None);
+        }
+        let stored = self.services.store.get_events(prevs).await?;
+        let group = |id: &OwnedEventId| {
+            let prev = stored.iter().find(|e| e.event_id() == id)?;
+            // One that came in after `pdu` was not checked then.
+            prev.state_group
+                .filter(|_| prev.pdu.room_id() == pdu.room_id())
+        };
+        Ok(prevs.iter().map(group).collect())
+    }
+
+    /// The state after `event`, which has no place in the timeline here, from the state `before`
+    /// it: with the event in it, if it is a state event that was allowed there.
+    async fn state_with(
+        &self,
+        mut before: StateMap<OwnedEventId>,
+        event: &Pdu,
+        rules: &RoomVersionRules,
+    ) -> Result<StateMap<OwnedEventId>> {
+        let Some((ty, key)) = event.state_tuple().filter(|_| !event.rejected()) else {
+            return Ok(before);
+        };
+        let mut wanted = auth::auth_types(event, rules)?;
+        wanted.push((StateEventType::RoomCreate, String::new()));
+        let ids: Vec<_> = (wanted.iter())
+            .filter_map(|key| before.get(key).cloned())
+            .collect();
+        let state = self.events_by_id(&ids).await?;
+        let state: HashMap<_, _> = (state.into_values())
+            .filter_map(|p| Some((p.state_tuple().map(|(ty, key)| (ty, key.to_owned()))?, p)))
+            .collect();
+        match auth::check_against_state(event, rules, &state) {
+            Ok(()) => {
+                before.insert((ty, key.to_owned()), event.event_id().to_owned());
+            }
+            Err(e) => {
+                tracing::info!(event_id = %event.event_id(), error = %e, "an event at a gap changes no state: it was not allowed there");
+            }
+        }
+        Ok(before)
+    }
+
+    /// The state after an event as the origin tells it: from what was asked for before the room
     /// was locked, or asked for now when nothing was (see [`Arrival`]).
-    async fn remote_state_at(
+    async fn remote_state_after(
         &self,
         origin: &ServerName,
         room_id: &RoomId,
@@ -1909,32 +2026,215 @@ impl Federation {
         match arrival {
             Arrival::Pushed(states) | Arrival::Fetched { states, .. } => {
                 states.get(event_id).cloned().ok_or_else(|| {
-                    Error::Rejected(format!("the state at {event_id} is not available"))
+                    Error::Rejected(format!("the state after {event_id} is not available"))
                 })
             }
             Arrival::Alone { until } => {
                 let left = until.saturating_duration_since(std::time::Instant::now());
-                self.fetch_state_at(origin, room_id, event_id, rules, left)
+                self.fetch_state_after(origin, room_id, event_id, rules, left, Lacking::IsLeftOut)
                     .await
             }
         }
     }
 
-    /// Fetch `/state_ids` at an event from the origin, make sure we have all those events
-    /// (persisting them as outliers), and return the state map. What has arrived when the time is
-    /// over is stored all the same, so that a next try has less to ask for.
-    pub(crate) async fn fetch_state_at(
+    /// The state of the room just after an event whose place in it is not known here. The origin
+    /// tells the state before the event, and gives the event itself if that is not here either:
+    /// what it changes counts if it passes its checks.
+    ///
+    /// A state event that is fetched is kept as an outlier, so that it can be part of the state. A
+    /// message is not: that would hide the gap (see `backfill_points`).
+    pub(crate) async fn fetch_state_after(
         &self,
         origin: &ServerName,
         room_id: &RoomId,
         event_id: &ruma::EventId,
         rules: &RoomVersionRules,
         time: std::time::Duration,
+        lacking: Lacking,
     ) -> Result<StateMap<OwnedEventId>> {
         let key = (room_id.to_owned(), event_id.to_owned());
-        if let Some(cached) = self.state_at_cache.get(&key) {
-            return Ok(cached.clone());
+        if let Some(cached) = self.state_after_cache.get(&key)
+            && (cached.1 || lacking == Lacking::IsLeftOut)
+        {
+            return Ok(cached.0.clone());
         }
+        let until = tokio::time::Instant::now() + time;
+        let too_late = |_| late_state(origin, event_id);
+        let stored = self.services.store.get_event(event_id).await?;
+        let known = stored.is_some();
+        let mut whole = true;
+        let event = match stored {
+            Some(stored) => Some(of_room(stored.pdu, room_id)?),
+            None => {
+                let given = self.state_event_at_gap(origin, room_id, event_id, rules);
+                let given = tokio::time::timeout_at(until, given).await;
+                match given.map_err(too_late)? {
+                    Err(e @ Error::Unverified(_)) => {
+                        self.may_go_without(event_id, e, lacking)?;
+                        whole = false;
+                        None
+                    }
+                    given => given?,
+                }
+            }
+        };
+        let state = match &event {
+            Some(create) if create.is_create() => StateMap::new(),
+            _ => {
+                let left = until.saturating_duration_since(tokio::time::Instant::now());
+                let (state, all) = self
+                    .fetch_state_before(origin, room_id, event_id, rules, left, lacking)
+                    .await?;
+                whole &= all;
+                state
+            }
+        };
+        let state = match event {
+            Some(event) if known => self.state_with(state, &event, rules).await?,
+            Some(event) => {
+                let kept = self.keep_state_event(origin, room_id, event, rules);
+                let kept = tokio::time::timeout_at(until, kept).await;
+                match kept.map_err(too_late)? {
+                    Ok(Some(event)) => self.state_with(state, &event, rules).await?,
+                    Ok(None) => state,
+                    Err(e @ Error::Unverified(_)) => {
+                        self.may_go_without(event_id, e, lacking)?;
+                        whole = false;
+                        state
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            None => state,
+        };
+        let cached = self.state_after_cache.iter();
+        let held: usize = cached.map(|cached| cached.0.len()).sum();
+        if self.state_after_cache.len() > 5_000 || held + state.len() > STATE_CACHE_ENTRIES {
+            self.state_after_cache.clear();
+        }
+        self.state_after_cache.insert(key, (state.clone(), whole));
+        Ok(state)
+    }
+
+    /// The event that is missing at a gap, from the origin, if it is one that can change the
+    /// state. `None` for a message, and for an event that no server can have accepted.
+    async fn state_event_at_gap(
+        &self,
+        origin: &ServerName,
+        room_id: &RoomId,
+        event_id: &ruma::EventId,
+        rules: &RoomVersionRules,
+    ) -> Result<Option<Pdu>> {
+        let read = |given: CanonicalJsonObject| {
+            let event = Pdu::from_canonical(given.clone(), rules)?;
+            Ok((event, given))
+        };
+        let (event, given) = match self.ask_for_event(origin, event_id).await.and_then(read) {
+            Ok(read) => read,
+            Err(e @ (Error::Core(_) | Error::Rejected(_))) => {
+                tracing::info!(%event_id, %origin, error = %e, "an event at a gap changes no state: it cannot be read");
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        if event.event_id() != event_id {
+            return Err(Error::Protocol(format!(
+                "{origin} returned {} for {event_id}",
+                event.event_id()
+            )));
+        }
+        // Whoever signed a message: it leaves the state as it was.
+        if !of_room(event, room_id)?.is_state() {
+            return Ok(None);
+        }
+        match self
+            .parse_and_verify_from(origin, given, rules, "event", None)
+            .await
+        {
+            Ok(event) => Ok(Some(event)),
+            Err(e @ (Error::Rejected(_) | Error::FederationDenied(_))) => {
+                tracing::info!(%event_id, %origin, error = %e, "an event at a gap changes no state: it is not valid");
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Stores a verified state event as an outlier, with the verdict that its auth events give.
+    /// `None` when it names an event of another room: that is not kept, and has no effect.
+    /// [`Error::Unverified`] when one of its auth events is not to be had.
+    async fn keep_state_event(
+        &self,
+        origin: &ServerName,
+        room_id: &RoomId,
+        event: Pdu,
+        rules: &RoomVersionRules,
+    ) -> Result<Option<Pdu>> {
+        let named = std::slice::from_ref(&event);
+        if !self.foreign_links(room_id, named).await?.is_empty() {
+            return Ok(None);
+        }
+        if let Err(e) = self
+            .ensure_auth_events(origin, room_id, &event, rules, 0, AUTH_MISS_TTL)
+            .await
+        {
+            return Err(if e.is_local() {
+                e
+            } else {
+                Error::Unverified(e.to_string())
+            });
+        }
+        let rejected = (self.outlier_is_rejected(&event, room_id, rules).await?).map_err(|id| {
+            Error::Rejected(format!(
+                "{id}, cited by {}, is no longer stored",
+                event.event_id()
+            ))
+        })?;
+        let event = event.with_rejected(rejected);
+        self.services
+            .store
+            .persist_event(PersistEvent {
+                pdu: event.clone(),
+                state: EventState::Outlier,
+                soft_failed: false,
+                backfilled: false,
+                stream_ordering: None,
+                current_state_delta: None,
+                forward_extremities: None,
+            })
+            .await?;
+        self.cache_event(event.event_id().to_owned(), event.clone());
+        Ok(Some(event))
+    }
+
+    /// Whether the state after a gap may do without an event that cannot be had, for a reason that
+    /// may pass: `why`, which is given back if not. Such an event holds up what comes after the gap
+    /// for some time. Then the room goes on: the server of the event may be gone for good.
+    fn may_go_without(&self, id: &ruma::EventId, why: Error, lacking: Lacking) -> Result<()> {
+        if lacking == Lacking::Waits {
+            let since =
+                *(self.state_lacks.entry(id.to_owned())).or_insert_with(std::time::Instant::now);
+            if since.elapsed() < self.first_recheck_delay() * 5 {
+                return Err(why);
+            }
+        }
+        tracing::warn!(event_id = %id, error = %why, "going on without an event of the state after a gap");
+        Ok(())
+    }
+
+    /// The state of the room just before an event: `/state_ids` from the origin, and whether it is
+    /// whole. Makes sure we have all those events (persisting them as outliers), or fails when one
+    /// is not to be had for now; what is not valid, or what the origin does not have, is left out.
+    /// What has arrived is stored all the same, so that a next try has less to ask for.
+    async fn fetch_state_before(
+        &self,
+        origin: &ServerName,
+        room_id: &RoomId,
+        event_id: &ruma::EventId,
+        rules: &RoomVersionRules,
+        time: std::time::Duration,
+        unverified: Lacking,
+    ) -> Result<(StateMap<OwnedEventId>, bool)> {
         let until = tokio::time::Instant::now() + time;
         let req = get_room_state_ids::v1::Request::new(event_id.to_owned(), room_id.to_owned());
         // Event IDs only: 64 MiB holds a million of them (#156).
@@ -1963,57 +2263,93 @@ impl Federation {
         // hundreds of events (a long chain of member events), and one round trip each in a row
         // outlasted the origin's patience with the transaction that led here. The bound keeps
         // within what a server lets one peer have in flight.
-        let missing: Vec<OwnedEventId> =
-            all.iter().filter(|i| !have.contains(*i)).cloned().collect();
+        let mut missing = all;
+        missing.retain(|id| !have.contains(id));
         if missing.len() > MAX_STATE_FETCHED {
             return Err(Error::Rejected(format!(
                 "{} events of the state are not here, which is too many to fetch",
                 missing.len()
             )));
         }
+        // What was asked for in vain before comes last.
+        missing.sort_by_cached_key(|id| self.state_lacks.contains_key(id));
         let mut results = futures::stream::iter(missing)
             .map(|id: OwnedEventId| async move {
-                let result = self.fetch_event(origin, &id, rules).await;
+                let result = self.ask_for_event(origin, &id).await;
                 (id, result)
             })
             .buffer_unordered(STATE_FETCH_PARALLEL);
-        let mut fetched: Vec<Pdu> = Vec::new();
+        let mut given: Vec<(OwnedEventId, CanonicalJsonObject)> = Vec::new();
         let mut memory = 0;
         let mut unanswered = 0;
-        let mut given_up = None;
+        // Why an event of the state is not to be had now, when it may be later. The state would be
+        // wrong without it, and kept so in `state_after_cache` and in what is stored.
+        let mut lacking = None;
+        let mut whole = true;
         loop {
             let Ok(next) = tokio::time::timeout_at(until, results.next()).await else {
-                given_up = Some(Error::Rejected(format!(
-                    "{origin} takes too long to give the state at {event_id}"
-                )));
+                lacking = Some(late_state(origin, event_id));
                 break;
             };
             let Some((id, result)) = next else { break };
             match result {
-                Ok(p) => {
-                    memory += asaroton_core::canonical::memory_of(p.raw());
+                Ok(event) => {
+                    memory += asaroton_core::canonical::memory_of(&event);
                     if memory > MAX_FETCHED_MEMORY {
                         return Err(Error::Rejected("the state is too large to fetch".into()));
                     }
-                    fetched.push(p);
+                    given.push((id, event));
                 }
-                // Without it the state would be wrong, and kept so in `state_at_cache`.
                 Err(e) if e.is_local() => return Err(e),
-                Err(e) => {
-                    unanswered += usize::from(matches!(e, Error::Transport(..)));
-                    if unanswered > MAX_STATE_UNANSWERED {
-                        given_up = Some(e);
-                        break;
+                Err(e) if e.may_pass() => {
+                    whole = false;
+                    if let Err(e) = self.may_go_without(&id, e, Lacking::Waits) {
+                        lacking = Some(e);
+                        unanswered += 1;
+                        if unanswered > MAX_STATE_UNANSWERED {
+                            break;
+                        }
                     }
+                }
+                Err(e) => {
                     tracing::warn!(%id, error = %e, "could not fetch state event");
+                    self.state_lacks.remove(&id);
                 }
             }
         }
         drop(results);
+        // The keys for all of it at once: each server is asked once, also one that is gone.
+        let events = given.iter().map(|(_, event)| event.clone());
+        let events = events.filter_map(|event| Pdu::from_canonical(event, rules).ok());
+        let keys = self.gather_keys(events, rules, Some(until.into_std()));
+        let keys = keys.await?;
+        let mut fetched: Vec<Pdu> = Vec::new();
+        for (id, event) in given {
+            let keys = KeySource::Gathered(&keys);
+            match self
+                .parse_and_verify_with(keys, origin, event, rules, "event", None)
+                .await
+            {
+                Ok(p) if p.event_id() == id => fetched.push(p),
+                Ok(p) => {
+                    tracing::warn!(%id, given = %p.event_id(), %origin, "another event was given for one of the state");
+                }
+                Err(e) if e.is_local() => return Err(e),
+                Err(e @ Error::Unverified(_)) => {
+                    whole = false;
+                    if let Err(e) = self.may_go_without(&id, e, unverified) {
+                        lacking = Some(e);
+                    }
+                    continue;
+                }
+                Err(e) => tracing::warn!(%id, error = %e, "could not verify state event"),
+            }
+            self.state_lacks.remove(&id);
+        }
         // Persist in dependency order (auth events first) as outliers. An event whose auth
         // events are rejected is rejected too; one whose auth events are not to be had cannot
         // be checked and is left unstored (and so out of the state map below).
-        fetched.sort_by_key(|p| u64::from(p.depth()));
+        let fetched = auth_events_first(fetched);
         let foreign = self.foreign_links(room_id, &fetched).await?;
         for p in fetched {
             // An event of another room, or one that names events of another room, has no
@@ -2049,7 +2385,7 @@ impl Federation {
                 })
                 .await?;
         }
-        if let Some(why) = given_up {
+        if let Some(why) = lacking {
             return Err(why);
         }
         let events = self.events_by_id(&resp.pdu_ids).await?;
@@ -2063,12 +2399,7 @@ impl Federation {
                 map.insert((ty, key.to_owned()), id.clone());
             }
         }
-        let held: usize = self.state_at_cache.iter().map(|state| state.len()).sum();
-        if self.state_at_cache.len() > 5_000 || held + map.len() > STATE_CACHE_ENTRIES {
-            self.state_at_cache.clear();
-        }
-        self.state_at_cache.insert(key, map.clone());
-        Ok(map)
+        Ok((map, whole))
     }
 
     /// State resolution over several state maps of one room.
@@ -2153,6 +2484,124 @@ impl Federation {
             }
         }
         Ok(out)
+    }
+
+    /// Whether an event that the `current` state of the room does not allow is allowed all the
+    /// same, as it comes after events that are missing here: people joined in those.
+    ///
+    /// First our own state has to allow it once the changes that it rests on are added, in the
+    /// order in which they build on one another, as if each came in now. One counts only when it is
+    /// newer than what we have in its place and allowed by the state that it meets. So neither the
+    /// event nor its server can bring back a power level, a join rule, a membership or an
+    /// invitation that was replaced here, nor add one of somebody who may not change it any more.
+    ///
+    /// Then the two states resolved have to allow it, which is what the room's state becomes with
+    /// it. That may not take back anything either: the resolution goes by the power of who wrote an
+    /// event before its age. Who is banned in the current state stays out in any case.
+    async fn passes_beyond_gap(
+        &self,
+        room_id: &RoomId,
+        pdu: &Pdu,
+        rules: &RoomVersionRules,
+        state_before: &HashMap<(StateEventType, String), Pdu>,
+        current: &HashMap<(StateEventType, String), Pdu>,
+    ) -> Result<bool> {
+        let sender = (StateEventType::RoomMember, pdu.sender().to_string());
+        let banned = (current.get(&sender))
+            .and_then(|member| member.content_as::<Value>().ok())
+            .is_some_and(|content| content["membership"] == "ban");
+        if banned || !self.is_beyond_gap(pdu).await? {
+            return Ok(false);
+        }
+        let place = |event: &Pdu| event.state_tuple().map(|(ty, key)| (ty, key.to_owned()));
+        let is_newer = |event: &Pdu| {
+            let held = place(event).map(|key| current.get(&key));
+            !event.rejected()
+                && held.is_some_and(|held| {
+                    held.is_none_or(|held| {
+                        held.event_id() != event.event_id()
+                            && held.origin_server_ts() < event.origin_server_ts()
+                    })
+                })
+        };
+        let mut missed: HashMap<OwnedEventId, Pdu> = HashMap::new();
+        let mut look: Vec<Pdu> = (auth::auth_types(pdu, rules)?.iter())
+            .filter_map(|key| state_before.get(key).cloned())
+            .collect();
+        while !look.is_empty() {
+            look.retain(is_newer);
+            let mut cited: Vec<OwnedEventId> = (look.iter())
+                .flat_map(|event| event.auth_events().iter().cloned())
+                .collect();
+            missed.extend(look.drain(..).map(|p| (p.event_id().to_owned(), p)));
+            if missed.len() > MAX_LOOK_BACK {
+                return Ok(false);
+            }
+            cited.sort_unstable();
+            cited.dedup();
+            cited.retain(|id| !missed.contains_key(id));
+            look = self.events_by_id(&cited).await?.into_values().collect();
+        }
+        let mut added: HashMap<(StateEventType, String), Pdu> = HashMap::new();
+        let allows = |added: &HashMap<(StateEventType, String), Pdu>, event: &Pdu| {
+            let state = |ty: &StateEventType, key: &str| {
+                let key = (ty.clone(), key.to_owned());
+                added.get(&key).or_else(|| current.get(&key)).cloned()
+            };
+            auth::check_state_dependent(event, rules, state).is_ok()
+        };
+        for event in auth_events_first(missed.into_values().collect()) {
+            if let Some(key) = place(&event).filter(|_| allows(&added, &event)) {
+                added.insert(key, event);
+            }
+        }
+        if !allows(&added, pdu) {
+            return Ok(false);
+        }
+
+        let mut states = States::default();
+        for state in [state_before, current] {
+            states.push(None, state::state_map_from_pdus(state.values()));
+        }
+        let resolved = self.resolve_all(room_id, rules, &states, &[]).await?;
+        let ids: Vec<OwnedEventId> = resolved.values().cloned().collect();
+        let mut events = self.events_by_id(&ids).await?;
+        let resolved: HashMap<_, _> = (resolved.into_iter())
+            .filter_map(|(key, id)| Some((key, events.remove(&id)?)))
+            .collect();
+        let goes_back = current.iter().any(|(key, held)| {
+            resolved.get(key).is_none_or(|now| {
+                now.event_id() != held.event_id()
+                    && now.origin_server_ts() <= held.origin_server_ts()
+            })
+        });
+        Ok(!goes_back && auth::check_against_state(pdu, rules, &resolved).is_ok())
+    }
+
+    /// Whether `pdu` comes after events that the room's own state here does not count: they are
+    /// missing, or were fetched as history later. Seen through what was refused in between, up to
+    /// [`MAX_LOOK_BACK`] events.
+    async fn is_beyond_gap(&self, pdu: &Pdu) -> Result<bool> {
+        let mut seen: HashSet<OwnedEventId> = HashSet::new();
+        let mut look = pdu.prev_events().to_vec();
+        while !look.is_empty() && seen.len() < MAX_LOOK_BACK {
+            look.sort_unstable();
+            look.dedup();
+            let stored = self.services.store.get_events(&look).await?;
+            if stored.len() < look.len() {
+                return Ok(true);
+            }
+            seen.extend(look.drain(..));
+            for prev in stored {
+                if prev.pdu.rejected() || prev.soft_failed {
+                    look.extend(prev.pdu.prev_events().iter().cloned());
+                } else if prev.outlier || prev.stream_ordering < 0 {
+                    return Ok(true);
+                }
+            }
+            look.retain(|id| !seen.contains(id));
+        }
+        Ok(false)
     }
 
     /// New forward extremities and current-state delta after accepting `pdu`, which changes
@@ -2487,6 +2936,9 @@ pub fn room_version_of_create(create: &CanonicalJsonObject) -> Option<RoomVersio
         Some(v) => RoomVersionId::try_from(v.as_str()?).ok(),
     }
 }
+
+#[cfg(test)]
+mod beyond_gap_tests;
 
 #[test]
 fn mismatch_diagnostics_keep_private_fields_out_of_logs() {

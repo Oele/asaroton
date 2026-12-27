@@ -113,6 +113,7 @@ impl PostgresStore {
             "receipts",
             "waiting_redactions",
             "event_media",
+            "events_awaiting_auth",
         ] {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {table} WHERE event_id IN ({selector})"
@@ -504,6 +505,7 @@ impl RoomStore for PostgresStore {
             "DELETE FROM event_search WHERE room_id = $1",
             "DELETE FROM receipts WHERE room_id = $1",
             "DELETE FROM missing_events WHERE room_id = $1",
+            "DELETE FROM events_awaiting_auth WHERE room_id = $1",
             "DELETE FROM forward_extremities WHERE room_id = $1",
             "DELETE FROM current_state_events WHERE room_id = $1",
             "DELETE FROM room_memberships WHERE room_id = $1",

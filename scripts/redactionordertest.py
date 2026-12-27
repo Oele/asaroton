@@ -195,6 +195,13 @@ def scenario(hs, peers):
         handler.answer(200, {"pdu_ids": ids, "auth_chain_ids": ids}) if ids else handler.answer(404, {"errcode": "M_NOT_FOUND", "error": "mock"})
 
     far.routes.append((re.compile(rf"{FED}/v1/state_ids/[^?]+\?event_id=(.+)"), serve_state_ids))
+    single = {}
+
+    def serve_event(handler, m):
+        event = single.get(urllib.parse.unquote(m.group(1)))
+        handler.answer(200, {"origin": far.name, "origin_server_ts": 1, "pdus": [event]}) if event else handler.answer(404, {"errcode": "M_NOT_FOUND", "error": "mock"})
+
+    far.routes.append((re.compile(rf"{FED}/v1/event/([^/?]+)"), serve_event))
     older = {}
 
     def serve_backfill(handler, m):
@@ -324,6 +331,7 @@ def scenario(hs, peers):
         redaction = room.redaction(far, bob, message, [message])
         after = room.message(far, bob, [redaction], "newer")
         # The server has to ask for the redaction, and gets it without what came before.
+        single[message] = room.pdus[message]
         missing[after], states[message], older[message] = [room.pdus[redaction]], list(room.state().values()), [room.pdus[message]]
         _, since = room.sync()
         errors = room.push(far, after)

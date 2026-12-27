@@ -173,3 +173,13 @@ async fn reads_stored_outliers_in_order_and_purges_room_and_history_entries() {
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].event_id, other);
 }
+
+#[path = "fixtures/awaiting.rs"]
+mod awaiting;
+
+#[tokio::test]
+async fn no_room_or_server_takes_the_whole_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("awaiting.db").display());
+    awaiting::check(&SqliteStore::connect(&url).await.unwrap()).await;
+}

@@ -8,7 +8,7 @@ once for each of these:
 
   * an event names an event that was refused, and that one names an event which was not here at
     the time and turns out to be in the other room;
-  * the state at an event that is not here was asked for in the other room, and an event of this
+  * the state at an event of the other room that is not here was asked for, and an event of this
     room names the same one;
 
 after which the public room has the state it had, in what its members read and in what may be
@@ -134,7 +134,7 @@ def run(hs, peers):
     what = "through the state asked for elsewhere"
     public, own = rooms()
     was = public.state()
-    nowhere = "$" + "A" * 43
+    nowhere = own.event(["$" + "A" * 43])
     # What the mock says of the state there: in both rooms that of its own room.
     chain = [own.ids[k] for k in (("m.room.create", ""), ("m.room.power_levels", ""), ("m.room.member", mallory))]
     state_at[nowhere] = (list(own.state().values()), chain)
@@ -143,7 +143,7 @@ def run(hs, peers):
         after = room.event([gap])
         before[after] = [gap]
         answer = push(after)
-        print(f"     an event after a gap in {'its own' if room is own else 'the public'} room: {answer}")
+        check((answer == {}) == (room is own), f"{what}: an event after it is {'taken in its own' if room is own else 'refused in the public'} room ({str(answer)[:100]})")
     same(public, was, what)
     rights(public, what)
 

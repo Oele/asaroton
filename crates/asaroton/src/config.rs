@@ -250,7 +250,8 @@ pub struct FederationConfig {
     pub allowed_internal_ranges: Vec<String>,
     /// An event from another server that cannot be checked, because an event it depends on
     /// cannot be obtained, is set aside and tried again: first after this many seconds, then
-    /// after ever longer waits, for a week. The default is 120.
+    /// after ever longer waits, for a week. The default is 120. A part of a room's state that
+    /// cannot be fetched after an outage holds up the room for five times as long at most.
     #[serde(default)]
     pub unchecked_event_retry_secs: Option<u32>,
     /// An incoming transaction that fails on a fault of this server (the database did not

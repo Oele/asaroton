@@ -26,6 +26,13 @@ pub enum Error {
     Unauthorized(String),
     #[error("event rejected: {0}")]
     Rejected(String),
+    /// An event whose signature could not be checked now, as nobody could be asked for the key of
+    /// its server. That says nothing about the event.
+    #[error("event rejected: {0}")]
+    Unverified(String),
+    /// What a pushed event builds on cannot be had now, so that the event cannot be judged yet.
+    #[error("what the event builds on cannot be had now: {0}")]
+    Waits(String),
     /// A room version that one of the two servers cannot use, as this server tells the other.
     #[error("{message} ({room_version})")]
     IncompatibleRoomVersion {
@@ -60,6 +67,21 @@ impl Error {
     pub fn is_local(&self) -> bool {
         match self {
             Error::Store(e) | Error::Service(asaroton_service::Error::Store(e)) => e.is_transient(),
+            _ => false,
+        }
+    }
+
+    /// Whether another server failed to give something in a way that may be over later: it could
+    /// not be reached, was too busy or had a failure of its own. Not when it said no.
+    pub(crate) fn may_pass(&self) -> bool {
+        match self {
+            Error::Transport(..)
+            | Error::Discovery(..)
+            | Error::Unverified(_)
+            | Error::Waits(_) => true,
+            Error::RemoteError { status, .. } => {
+                status.is_server_error() || *status == http::StatusCode::TOO_MANY_REQUESTS
+            }
             _ => false,
         }
     }
@@ -222,11 +244,13 @@ impl From<Error> for asaroton_service::Error {
                 http::StatusCode::UNAUTHORIZED,
                 m,
             ),
-            Error::Rejected(m) => asaroton_service::Error::matrix(
-                ErrorKind::Forbidden,
-                http::StatusCode::FORBIDDEN,
-                m,
-            ),
+            Error::Rejected(m) | Error::Unverified(m) | Error::Waits(m) => {
+                asaroton_service::Error::matrix(
+                    ErrorKind::Forbidden,
+                    http::StatusCode::FORBIDDEN,
+                    m,
+                )
+            }
             Error::Protocol(m) => asaroton_service::Error::matrix(
                 ErrorKind::Unknown,
                 http::StatusCode::BAD_GATEWAY,
