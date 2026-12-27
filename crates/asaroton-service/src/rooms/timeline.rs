@@ -541,7 +541,7 @@ impl Services {
         })
     }
 
-    /// `/context`: events around one event.
+    /// `/context`: up to `limit` events around one event, half of them on each side.
     pub async fn context(
         &self,
         room_id: &RoomId,
@@ -564,13 +564,14 @@ impl Services {
             .await?
             .filter(|e| e.pdu.room_id() == room_id && !e.outlier && !e.soft_failed)
             .ok_or_else(|| Error::not_found("This event is unavailable."))?;
-        let half = limit.clamp(1, 1000).div_ceil(2);
+        let limit = limit.min(1000);
+        let half = limit / 2;
         let at = ev.stream_ordering;
         let before = self
             .page_without_holes(room_id, at, None, Direction::Backwards, half)
             .await?;
         let after = self
-            .page_without_holes(room_id, at, None, Direction::Forwards, half)
+            .page_without_holes(room_id, at, None, Direction::Forwards, limit - half)
             .await?;
         let start = StreamToken(
             before
@@ -629,6 +630,39 @@ impl Services {
             }) => Ok(Vec::new()),
             state => state,
         }
+    }
+
+    /// The same as of `at`, the position of the last of those events (see `room_state_at`), and
+    /// of that state only what `wanted` picks by its type and state key.
+    pub async fn room_state_beside_events_at(
+        &self,
+        room_id: &RoomId,
+        user: &UserId,
+        at: StreamToken,
+        wanted: &(dyn Fn(&StateEventType, &str) -> bool + Sync),
+    ) -> Result<Vec<StoredEvent>> {
+        let group = match self.readable_state_group(room_id, user, at).await {
+            Err(Error::Matrix {
+                status: http::StatusCode::FORBIDDEN,
+                ..
+            }) => return Ok(Vec::new()),
+            group => group?,
+        };
+        let Some(group) = group else {
+            let mut state = self.room_state_beside_events(room_id, user).await?;
+            state.retain(|e| {
+                let key = e.pdu.state_key().unwrap_or_default();
+                wanted(&e.pdu.event_type().to_string().into(), key)
+            });
+            return Ok(state);
+        };
+        // By their IDs first: the members of a large room are not read to be left out.
+        let ids: Vec<_> = (self.store.state_at_group(group).await?)
+            .into_iter()
+            .filter(|e| wanted(&e.event_type, &e.state_key))
+            .map(|e| e.event_id)
+            .collect();
+        Ok(self.store.get_events(&ids).await?)
     }
 
     /// Which state of a room `user` may read, going by their membership in it.
@@ -1274,6 +1308,19 @@ impl Services {
         user: &UserId,
         at: StreamToken,
     ) -> Result<Vec<StoredEvent>> {
+        match self.readable_state_group(room_id, user, at).await? {
+            Some(group) => self.state_events_at(group).await,
+            None => self.room_state(room_id, user).await,
+        }
+    }
+
+    /// The state of [`Self::room_state_at`]; `None` if it is that of `room_state`.
+    async fn readable_state_group(
+        &self,
+        room_id: &RoomId,
+        user: &UserId,
+        at: StreamToken,
+    ) -> Result<Option<asaroton_store::StateGroupId>> {
         self.require_state_readable(room_id, user).await?;
         let bound = match self.state_after_leaving(room_id, user).await? {
             StateAfterLeaving::Current => at.0,
@@ -1307,10 +1354,7 @@ impl Services {
             };
             group = joined.and_then(|join| join.state_group);
         }
-        let Some(group) = group else {
-            return self.room_state(room_id, user).await;
-        };
-        self.state_events_at(group).await
+        Ok(group)
     }
 }
 

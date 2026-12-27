@@ -1,6 +1,6 @@
 //! Room creation, membership, state and timeline endpoints.
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use asaroton_service::appservice::Appservice;
 use asaroton_service::directory::Wanted;
@@ -26,7 +26,7 @@ use ruma::{
     },
     api::client::{relations, search, threads},
     directory::RoomNetwork,
-    events::room::member::MembershipState,
+    events::{StateEventType, room::member::MembershipState},
     room::RoomType,
     serde::Raw,
 };
@@ -888,8 +888,12 @@ pub async fn event_context(
     if !services.event_visible_to(&ev, &sender.user_id).await? {
         return Err(Error::not_found("This event is unavailable."));
     }
-    let before = services.filter_visible(&sender.user_id, before).await?;
-    let after = services.filter_visible(&sender.user_id, after).await?;
+    let mut before = services.filter_visible(&sender.user_id, before).await?;
+    let mut after = services.filter_visible(&sender.user_id, after).await?;
+    // The filter is for what is around the event and for the state, not for the event itself.
+    let filter = super::sync::room_event_filter(&req.body.filter);
+    before.retain(|e| filter.allows(e));
+    after.retain(|e| filter.allows(e));
     let mut resp = get_context::v3::Response::new();
     resp.start = Some(start.to_string());
     resp.end = Some(end.to_string());
@@ -915,14 +919,22 @@ pub async fn event_context(
         .iter()
         .map(raw)
         .collect::<Result<Vec<_>>>()?;
-    let state = services
-        .room_state_beside_events(&req.body.room_id, &sender.user_id)
-        .await?;
+    // The state is that of the last event that is shown.
+    let last = StreamToken(after.last().unwrap_or(&ev).stream_ordering);
     let lazily = loads_members_lazily(&req.body.filter);
-    let shown = || before.iter().chain(std::iter::once(&ev)).chain(&after);
-    resp.state = state
+    let shown = before.iter().chain([&ev]).chain(&after);
+    let senders: HashSet<&str> = shown.map(|e| e.pdu.sender().as_str()).collect();
+    let state = services
+        .room_state_beside_events_at(&req.body.room_id, &sender.user_id, last, &|kind, key| {
+            !lazily || *kind != StateEventType::RoomMember || senders.contains(key)
+        })
+        .await?;
+    // It can be superseded: an erased account's goes out as its redacted copy.
+    let copies = services.state_copies_for(&sender.user_id, &state).await?;
+    resp.state = copies
+        .unwrap_or(state)
         .iter()
-        .filter(|e| !lazily || !is_member(e) || is_member_of_senders(e, shown()))
+        .filter(|e| filter.allows(e))
         .map(|e| raw(&client_event(e)))
         .collect::<Result<Vec<_>>>()?;
     Ok(resp)

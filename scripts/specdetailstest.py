@@ -5,7 +5,8 @@
     notice ran out;
   * a receipt of a type that does not exist: 400, and nothing is stored;
   * `/context` with `lazy_load_members`: the members who sent the events that are shown, and the
-    rest of the state;
+    rest of the state; its `limit` is for the events before and after together, also 0; its filter
+    goes for those and for the state, which is that of the last event in the answer;
   * a user's tags go along to the room that replaces an upgraded one, for whoever upgrades it and
     for whoever follows, but not over tags they gave the new room;
   * the error code another server gives for a join reaches the client, unless the client would
@@ -101,6 +102,41 @@ def scenario(hs, peers):
     check(everyone == sorted([ann, ben, cat]), f"every member without lazy loading ({len(everyone)})")
     lazily, same = context({"lazy_load_members": True})
     check(lazily == sorted([ann, ben]) and same == others and "m.room.create" in same, f"the senders with it, and all other state ({lazily}, {len(same)})")
+
+    place = ok("POST", "/createRoom", {"preset": "public_chat", "room_version": "11", "name": "Then"})["room_id"]
+    ok("POST", f"/join/{q(place)}", {}, b)
+    said = [say(place, a if n % 2 else b, str(n)) for n in range(6)]
+    ok("PUT", f"/rooms/{q(place)}/state/m.room.name/", {"name": "Later"})
+    ok("POST", f"/join/{q(place)}", {}, c)
+    said += [say(place, c, str(n)) for n in range(6, 9)]
+
+    def around(event, limit, token=a, **event_filter):
+        r = ok("GET", f"/rooms/{q(place)}/context/{q(event)}?limit={limit}&filter={q(json.dumps(event_filter))}", None, token)
+        state = {(e["type"], e["state_key"]): e["content"].get("name", e["content"].get("membership")) for e in r["state"]}
+        body = lambda e: e["content"].get("body", e["type"])
+        # An empty list is left out of the answer.
+        return [body(e) for e in r.get("events_before", [])][::-1], body(r["event"]), [body(e) for e in r.get("events_after", [])], state, r
+
+    for limit in (0, 1, 2, 5, 20):
+        before, event, after, _, r = around(said[3], limit)
+        check((event, len(before), len(after)) == ("3", limit // 2, min(limit - limit // 2, 7)) and r["start"] and r["end"],
+              f"limit {limit}: {len(before)} events before it and {len(after)} after it")
+    name, member = ("m.room.name", ""), lambda user: ("m.room.member", user)
+    for event, limit, last, called, there in ((1, 2, "2", "Then", False), (1, 0, "1", "Then", False), (5, 2, "m.room.name", "Later", False), (7, 2, "8", "Later", True)):
+        for lazy in (False, True):
+            _, event_there, after, state, _ = around(said[event], limit, lazy_load_members=lazy)
+            check([event_there, *after][-1] == last and state.get(name) == called and (member(cat) in state) == there and ("m.room.create", "") in state,
+                  f"the state is that of the last event, {last}: the name is {state.get(name)}, Cat is {state.get(member(cat))}{', lazily' if lazy else ''}")
+    before, event, after, state, _ = around(said[5], 10, types=["m.room.name", "m.room.create"])
+    check((before, event, after) == ([], "5", ["m.room.name"]) and set(state) == {name, ("m.room.create", "")}, f"a filter goes for what is around it and for the state, not for the event ({before}, {event}, {after}, {sorted(state)})")
+    before, event, after, state, _ = around(said[5], 10, not_senders=[ann])
+    check((before, event, after) == (["m.room.member", "0", "2", "4"][-len(before):], "5", ["m.room.member", "6", "7", "8"]) and set(state) == {member(ben), member(cat)}, f"also by sender ({before}, {event}, {after}, {sorted(state)})")
+    ok("POST", f"/rooms/{q(place)}/leave", {}, b)
+    ok("PUT", f"/rooms/{q(place)}/state/m.room.name/", {"name": "After Ben"})
+    _, _, _, state, _ = around(said[8], 20, b)
+    check(state.get(name) == "Later" and state.get(member(ben)) == "leave", f"for who left, the state goes no further than the leave ({state.get(name)}, {state.get(member(ben))})")
+    _, _, _, state, _ = around(said[1], 2, b)
+    check(state.get(name) == "Then" and state.get(member(ben)) == "join", f"and before that it is that of the event as well ({state.get(name)}, {state.get(member(ben))})")
 
     print("-- tags")
     tags = lambda room, user, token: ok("GET", f"/user/{q(user)}/rooms/{q(room)}/tags", None, token)["tags"]
