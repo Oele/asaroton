@@ -1,9 +1,11 @@
-//! Periodic cleanup of the federation tables, which otherwise only grow.
+//! Periodic cleanup of the federation tables, which otherwise only grow, and of what is left of
+//! deleted rooms.
 
 use std::{sync::Arc, time::Duration};
 
 use asaroton_service::Services;
 use asaroton_store::now_ts;
+use ruma::RoomId;
 
 /// How long the stored answer to an inbound transaction is kept. It only serves to answer a
 /// retransmission, and those come within minutes. The message IDs of to-device messages from
@@ -17,13 +19,23 @@ const DEAD_AFTER: Duration = Duration::from_hours(7 * 24);
 const FIRST_RUN: Duration = Duration::from_mins(5);
 const INTERVAL: Duration = Duration::from_hours(1);
 
+/// How long to wait where that is `usual`: a second at most in a debug build with
+/// `ASAROTON_TEST_SHORT_WAITS` in its environment, for the labs. A release build does not look.
+pub(crate) fn wait(usual: Duration) -> Duration {
+    if cfg!(debug_assertions) && std::env::var_os("ASAROTON_TEST_SHORT_WAITS").is_some() {
+        usual.min(Duration::from_secs(1))
+    } else {
+        usual
+    }
+}
+
 /// Start the hourly cleanup.
 pub(crate) fn start(services: Arc<Services>) {
     tokio::spawn(async move {
-        tokio::time::sleep(FIRST_RUN).await;
+        tokio::time::sleep(wait(FIRST_RUN)).await;
         loop {
             run(&services).await;
-            tokio::time::sleep(INTERVAL).await;
+            tokio::time::sleep(wait(INTERVAL)).await;
         }
     });
 }
@@ -76,6 +88,34 @@ async fn run(services: &Services) {
         Ok(rows) => tracing::debug!(rows, "forgot expired sticky events"),
         Err(e) => tracing::error!(error = %e, "pruning expired sticky events failed"),
     }
+    match services.store.rooms_left_over().await {
+        Ok(rooms) => {
+            let mut removed = 0_usize;
+            for room_id in &rooms {
+                match remove_left_over(services, room_id).await {
+                    Ok(done) => removed += usize::from(done),
+                    Err(e) => {
+                        tracing::error!(%room_id, error = %e, "removing what is left of a deleted room failed");
+                    }
+                }
+            }
+            if removed > 0 {
+                tracing::info!(rooms = removed, "removed what was left of deleted rooms");
+            }
+        }
+        Err(e) => tracing::error!(error = %e, "looking for what is left of deleted rooms failed"),
+    }
+}
+
+/// Removes what is stored of a room that is not here. False when it has come back meanwhile: a
+/// room is only made known under this lock.
+async fn remove_left_over(services: &Services, room_id: &RoomId) -> asaroton_store::Result<bool> {
+    let _guard = services.lock_room(room_id).await;
+    if services.store.room_exists(room_id).await? {
+        return Ok(false);
+    }
+    services.store.purge_room(room_id).await?;
+    Ok(true)
 }
 
 fn millis(d: Duration) -> i64 {

@@ -577,6 +577,7 @@ impl RoomStore for PostgresStore {
             "DELETE FROM current_state_events WHERE room_id = $1",
             "DELETE FROM room_memberships WHERE room_id = $1",
             "DELETE FROM invite_state WHERE room_id = $1",
+            "DELETE FROM thread_subscriptions WHERE room_id = $1",
             "DELETE FROM account_data WHERE room_id = $1",
             "DELETE FROM room_aliases WHERE room_id = $1",
             "UPDATE events SET state_group = NULL WHERE room_id = $1",
@@ -588,6 +589,30 @@ impl RoomStore for PostgresStore {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn rooms_left_over(&self) -> Result<Vec<OwnedRoomId>> {
+        // From one room to the next in the index, and not over all events.
+        let rows = sqlx::query(
+            "WITH RECURSIVE known AS (
+                 (SELECT room_id FROM events ORDER BY room_id LIMIT 1)
+                 UNION ALL
+                 SELECT (SELECT e.room_id FROM events e WHERE e.room_id > known.room_id
+                          ORDER BY e.room_id LIMIT 1)
+                   FROM known WHERE known.room_id IS NOT NULL
+             )
+             SELECT k.room_id FROM known k WHERE k.room_id IS NOT NULL
+                AND NOT EXISTS (SELECT FROM rooms r WHERE r.room_id = k.room_id)
+                AND NOT EXISTS (SELECT FROM current_state_events c WHERE c.room_id = k.room_id)
+                AND NOT EXISTS (SELECT FROM room_memberships m WHERE m.room_id = k.room_id)
+                AND NOT EXISTS (SELECT FROM forward_extremities f WHERE f.room_id = k.room_id)",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| OwnedRoomId::try_from(r.get::<String, _>(0)).ok())
+            .collect())
     }
 
     async fn old_history_end(

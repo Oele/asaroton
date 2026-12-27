@@ -2,7 +2,7 @@
 use async_trait::async_trait;
 use serde::Serialize;
 
-#[derive(Debug, sqlx::FromRow, Serialize)]
+#[derive(Debug, PartialEq, Eq, sqlx::FromRow, Serialize)]
 pub struct BackgroundJob {
     pub job_name: String,
     pub phase: String,
@@ -22,6 +22,9 @@ pub trait BackgroundStore: Send + Sync {
     async fn set_background_enabled(&self, enabled: bool) -> crate::Result<()>;
     async fn background_jobs(&self) -> crate::Result<Vec<BackgroundJob>>;
     async fn enqueue_background_job(&self, job: &str) -> crate::Result<bool>;
+    /// Write down how far a job is that is not done by [`Self::background_step`]: its phase,
+    /// positions, counts and time.
+    async fn record_background_job(&self, job: &BackgroundJob) -> crate::Result<()>;
     /// Do at most one batch with an exclusive database lock, including its checkpoint.
     async fn background_step(&self) -> crate::Result<bool>;
 }
@@ -283,6 +286,25 @@ macro_rules! background_store {
                     .push_bind(name)
                     .push(" AND phase IN ('idle','complete','failed')");
                 Ok(q.build().execute(&self.$writer).await?.rows_affected() == 1)
+            }
+            async fn record_background_job(&self, job: &crate::BackgroundJob) -> crate::Result<()> {
+                let mut q =
+                    sqlx::QueryBuilder::<sqlx::$driver>::new("UPDATE background_jobs SET phase=");
+                q.push_bind(&job.phase)
+                    .push(",cursor_pos=")
+                    .push_bind(job.cursor_pos)
+                    .push(",end_pos=")
+                    .push_bind(job.end_pos)
+                    .push(",item_count=")
+                    .push_bind(job.item_count)
+                    .push(",elapsed_ms=")
+                    .push_bind(job.elapsed_ms)
+                    .push(",mismatches=")
+                    .push_bind(job.mismatches)
+                    .push(" WHERE job_name=")
+                    .push_bind(&job.job_name);
+                q.build().execute(&self.$writer).await?;
+                Ok(())
             }
             async fn background_step(&self) -> crate::Result<bool> {
                 use crate::background::{DirectoryEntry, Step};

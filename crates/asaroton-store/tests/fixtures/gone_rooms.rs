@@ -98,6 +98,10 @@ pub(crate) async fn check(db: &dyn Store) {
         write(db, group, &member(room, user, user, "leave", 12)).await;
     }
     db.set_forgotten(room, forgot, true).await.unwrap();
+    for id in [room, other] {
+        let thread = left.event_id();
+        db.subscribe_thread(ann, id, thread, false).await.unwrap();
+    }
 
     let gone = async |user: &UserId, since| db.gone_rooms(user, since).await.unwrap();
     assert!(gone(ann, 0).await.is_empty(), "the room is still here");
@@ -127,6 +131,12 @@ pub(crate) async fn check(db: &dyn Store) {
     assert!(!db.room_exists(room).await.unwrap());
     assert!(db.get_event(left.event_id()).await.unwrap().is_none());
     assert!(db.get_membership(room, ann).await.unwrap().is_none());
+    let threads = db.thread_subscription_changes(ann, None, None, 10, false);
+    let threads = threads.await.unwrap();
+    let [thread] = &threads[..] else {
+        panic!("{threads:?}");
+    };
+    assert_eq!(thread.room_id, other, "only of the room that is still here");
 
     // The room comes back and goes again: with Ann in it, nothing is kept; with a new leave, that.
     let group = open(db, room).await;
