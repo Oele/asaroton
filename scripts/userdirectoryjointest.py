@@ -1,60 +1,102 @@
 #!/usr/bin/env python3
 """The user directory after a room was left and joined again over federation (tracker #580).
 
-An open room of the second server. Ann, of the first, is the only one of hers in it. She leaves,
-and what happens in the room after that the first server is not told: one member leaves, and two
-come. She joins again, which brings the room's state with it. Zoe, who shares no room with
-anybody, then finds who is in the room now and nobody else, also under a name that a member took
-meanwhile. The first time nobody searches in between, the second time somebody does.
+An open room of a mock server. Ann is the only one of the homeserver in it. Dave leaves it, and then
+she does. She joins again, and the state that comes with it is what the room has now: Dave's leave
+does not count there, so his first join does, which the homeserver has had all along; Ole left and
+Eve came, which it was not told. Zoe, who shares no room with anybody, then finds who is in the room
+and nobody else. The first time nobody searches while Ann is away, the second time somebody does.
 
-    ASAROTON_BIN=target/debug/asaroton python3 scripts/userdirectoryjointest.py [--sqlite | --mysql]
+Needs what scripts/fedlab.py needs. Takes about ten seconds.
+
+Usage: scripts/userdirectoryjointest.py [--keep]     (--keep leaves the work directory and database)
 """
+import itertools, re, time, uuid
 from urllib.parse import quote
 
-from fedlab import check, run_pair_for_backend, wait_for
-from roomadminfedtest import API, join, ok, room_path
+from fedlab import check, run_lab, signed_event
+
+API, FED = "/_matrix/client/v3", "/_matrix/federation"
 
 
-def run(host, peer):
-    ann, a = host.register("ann")
-    _, z = host.register("zoe")
-    far, f = peer.register("far")
-    room = ok(peer, "POST", API + "/createRoom", {"preset": "public_chat"}, f)["room_id"]
-    members = {far}
+def run(hs, peers):
+    far = peers["far"]
+    ann, a = hs.register("ann")
+    _, z = hs.register("zoe")
+    room = f"!hall:{far.name}"
+    owner, dave, ole, eve = (f"@{name}:{far.name}" for name in ("owner", "dave", "ole", "eve"))
+    depth = itertools.count(1)
+    known = {}
+    tip = []
+
+    def event(kind, key, content, auth, sender=None):
+        at = next(depth)
+        event_id, known_event = signed_event(far.name, far.key, "ed25519:k1", {
+            "type": kind, "room_id": room, "sender": sender or owner, "state_key": key, "content": content, "auth_events": auth,
+            "prev_events": tip[:], "depth": at, "origin_server_ts": int(time.time() * 1000)})
+        known[event_id] = known_event
+        tip[:] = [event_id]
+        return event_id
+
+    create = event("m.room.create", "", {"room_version": "11"}, [])
+    owned = event("m.room.member", owner, {"membership": "join"}, [create])
+    power = event("m.room.power_levels", "", {"users": {owner: 100}}, [create, owned])
+    rules = event("m.room.join_rules", "", {"join_rule": "public"}, [create, owned, power])
+    auth = [create, power, rules]
+
+    def comes(user):
+        return event("m.room.member", user, {"membership": "join", "displayname": user[1:4].title()}, auth, user)
+
+    def leaves(user, came):
+        return event("m.room.member", user, {"membership": "leave"}, [create, power, came], user)
+
+    came = comes(dave)
+    ole_came = comes(ole)
+    state = [create, owned, power, rules, came, ole_came]
+
+    def make_join(handler, _match):
+        handler.answer(200, {"room_version": "11", "event": {
+            "type": "m.room.member", "room_id": room, "sender": ann, "state_key": ann, "content": {"membership": "join"},
+            "auth_events": auth, "prev_events": tip, "depth": next(depth), "origin_server_ts": int(time.time() * 1000)}})
+
+    def send_join(handler, _match, _body):
+        handler.answer(200, {"origin": far.name, "members_omitted": False, "state": [known[e] for e in state], "auth_chain": [known[ole_came]]})
+
+    far.routes.append((re.compile(FED + "/v1/make_join/"), make_join))
+    far.put_routes.append((re.compile(FED + "/v2/send_join/"), send_join))
+
+    def ok(method, path, body, token):
+        st, r = hs.req(method, API + path, body, token)
+        assert st == 200, (method, path, st, r)
+        return r
+
+    def join():
+        ok("POST", f"/join/{quote(room)}?server_name={quote(far.name)}", {}, a)
 
     def search(term=""):
-        r = ok(host, "POST", API + "/user_directory/search", {"search_term": term, "limit": 50}, z)
-        return {user["user_id"] for user in r["results"]}
+        return {user["user_id"] for user in ok("POST", "/user_directory/search", {"search_term": term, "limit": 50}, z)["results"]}
 
-    def there():
-        return set(ok(peer, "GET", room_path(room) + "/joined_members", token=f)["joined"])
-
-    def come(name):
-        user, token = peer.register(name)
-        join(peer, room, peer, token)
-        members.add(user)
-        return user, token
-
-    old, old_token = come("old")
-    join(host, room, peer, a)
-    check(search() == members | {ann}, f"Ann is in the room: Zoe finds its members ({search()})")
-    for turn, between in (("one", False), ("two", True)):
-        ok(host, "POST", room_path(room) + "/leave", {}, a)
-        wait_for(lambda: ann not in there(), 20)
-        assert ann not in there()
+    join()
+    check(search() == {ann, owner, dave, ole}, f"Ann is in the room: Zoe finds its members ({search()})")
+    state[-1:] = [leaves(ole, ole_came), comes(eve)]
+    there = {ann, owner, dave, ole}
+    for between in (False, True):
+        tip[:] = [e["event_id"] for e in ok("GET", f"/rooms/{quote(room)}/state", None, a) if e["state_key"] == ann]
+        left = leaves(dave, came)
+        st, r = far.fed(hs.fed, "PUT", f"{FED}/v1/send/{uuid.uuid4().hex}", {
+            "origin": far.name, "origin_server_ts": int(time.time() * 1000), "pdus": [known[left]], "edus": []})
+        assert st == 200 and r["pdus"] == {left: {}}, (st, r)
+        check(search() == there - {dave}, f"Dave left ({search()})")
+        ok("POST", f"/rooms/{quote(room)}/leave", {}, a)
         if between:
-            check(search() == set(), f"{turn}: she left, and the room is not known here any more ({search()})")
-        ok(peer, "POST", room_path(room) + "/leave", {}, old_token)
-        members.remove(old)
-        old, old_token = come("next" + turn)
-        come("extra" + turn)
-        ok(peer, "PUT", f"{API}/profile/{quote(far)}/displayname", {"displayname": "Farther " + turn}, f)
-        join(host, room, peer, a)
+            check(search() == set(), f"so did Ann, and the room is not known here any more ({search()})")
+        join()
+        there = {ann, owner, dave, eve}
         found = search()
-        check(found == members | {ann}, f"{turn}: she is back, and Zoe finds who is there now"
-              f" (not found {sorted(members - found)}, too many {sorted(found - members - {ann})})")
-        check(search("farther " + turn) == {far}, f"{turn}: also by the name of now ({search('farther ' + turn)})")
+        check(found == there, f"she is back{', after a search' if between else ''}: Zoe finds who is there now"
+              f" (not found {sorted(there - found)}, too many {sorted(found - there)})")
+        check(search("dav") == {dave} and search("ole") == set(), f"also by name ({search('dav')}, {search('ole')})")
 
 
 if __name__ == "__main__":
-    run_pair_for_backend(run)
+    run_lab(["far"], run)
