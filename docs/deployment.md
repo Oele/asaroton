@@ -258,7 +258,10 @@ The rooms that an application service lists in a directory of its own come along
 
 What administrators set comes along: locked, suspended and shadow-banned accounts, the
 account types `bot` and `support`, rate limits per account, blocked rooms, registration tokens,
-quarantined and protected media, and the reports that users made.
+quarantined and protected media, and the reports that users made. Where a ban also hid what the
+user had said in the room (Synapse's experimental MSC4293), those events come along redacted by that
+ban. Asaroton has no such bans itself: it does not hide messages of that user that it fetches from
+another server later.
 
 Links to an OpenID Connect provider come along when `asaroton.toml` names that provider under
 [`[[oauth.oidc_providers]]`](#link-an-external-openid-connect-account) during the import. Give it
@@ -279,8 +282,6 @@ The import counts these at the end, if there are any:
 - that an account waits for approval: here it can sign in, so lock the accounts that should not;
 - end dates of accounts, the version of the terms that an account agreed to, and account types
   other than `bot` and `support`;
-- bans that also hid everything the user had said in the room (Synapse's experimental MSC4293):
-  the messages are shown here, so redact those that should stay away;
 - the pictures of link previews and the copies of files on other servers. Both are fetched again
   when somebody needs them, so a file is lost when its server no longer has it;
 - events that a client had scheduled for later, messages between devices that wait for another

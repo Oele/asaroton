@@ -16,6 +16,7 @@ And what is easily forgotten:
     that was forgotten and joined again is there;
   * the email address signs in, and the link to a sign-in provider that the configuration names is
     there; the picture that a deactivated account put in a room is too;
+  * what a ban hid in a room stays hidden;
   * who is locked, suspended, shadow banned or a bot is so here; quarantined files stay away, also
     those of another server; reports, registration tokens, blocked rooms and rate limits;
   * the import says how much it left behind.
@@ -66,7 +67,7 @@ report_stats: false
 trusted_key_servers: []
 federation_verify_certificates: false
 ip_range_blacklist: []
-experimental_features: {msc3814_enabled: true, msc4306_enabled: true}
+experimental_features: {msc3814_enabled: true, msc4293_enabled: true, msc4306_enabled: true}
 app_service_config_files: [/data/bridge.yaml, /data/forgotten.yaml]
 rc_message: {per_second: 1000, burst_count: 1000}
 rc_registration: {per_second: 1000, burst_count: 1000}
@@ -274,6 +275,41 @@ def outside(server, there, left):
     left.update(theirs=theirs, rooms=rooms)
 
 
+def hall(server, left):
+    """What a client sees of the room with the bans: of each event the content and what hid it."""
+    chunk = request(server, "GET", f"/rooms/{q(left['hall'])}/messages?dir=b&limit=100", left["b"])["chunk"]
+    return {e["event_id"]: (e["type"], e["content"], e.get("unsigned", {}).get("redacted_because", {}).get("event_id")) for e in chunk}
+
+
+def bans(server, left):
+    """Bob bans two people with all that they said, and lets one in again. Alice may ban, and may
+    not redact: she bans somebody whose words stay."""
+    a, b = left["a"], left["b"]
+    people = {name: server.register(name) for name in ("mallory", "trudy", "victor")}
+    left["hall"] = room = request(server, "POST", "/createRoom", b, {
+        "preset": "public_chat", "name": "hall", "room_version": "11", "power_level_content_override": {
+            "users": {left["bob"]: 100, left["alice"]: 50}, "ban": 50, "redact": 75, "events": {"m.room.topic": 0}}})["room_id"]
+    request(server, "POST", f"/join/{q(room)}", a, {})
+    ban = lambda token, name: request(server, "POST", f"/rooms/{q(room)}/ban", token, {
+        "user_id": people[name][0], "reason": "enough", "org.matrix.msc4293.redact_events": True})
+    for name, by in (("mallory", b), ("trudy", b), ("victor", a)):
+        token = people[name][1]
+        request(server, "POST", f"/join/{q(room)}", token, {})
+        send(server, token, room, f"ptarmigan of {name}", "h1")
+        request(server, "PUT", f"/rooms/{q(room)}/state/m.room.topic", token, {"topic": f"topic of {name}"})
+        send(server, a, room, f"what is this, {name}?", f"h{name}")
+        ban(by, name)
+    request(server, "POST", f"/rooms/{q(room)}/unban", b, {"user_id": people["trudy"][0]})
+    request(server, "POST", f"/join/{q(room)}", people["trudy"][1], {})
+    send(server, people["trudy"][1], room, "trudy is sorry", "h2")
+    left["seen in the hall"] = seen = hall(server, left)
+    hidden = [kind for kind, _, by in seen.values() if by]
+    said = {content.get("body") for _, content, _ in seen.values()}
+    print("in Synapse, bans hid:", ", ".join(sorted(hidden)))
+    assert hidden and said >= {"ptarmigan of victor", "trudy is sorry"}, seen
+    assert not said & {"ptarmigan of mallory", "ptarmigan of trudy"}, seen
+
+
 def accounts(server, there, left):
     """What administrators and providers have to do with the accounts, and pictures."""
     a, b, back = left["a"], left["b"], left["rooms"]["back"]
@@ -425,6 +461,11 @@ def verify(hs, left, key, where):
     found = lambda words: [r["result"]["event_id"] for r in request(hs, "POST", "/search", a, {"search_categories": {
         "room_events": {"search_term": words}}})["search_categories"]["room_events"]["results"]]
     say(found("walrus run") == [left["first"]] and found("pelican") == [], "search")
+    now, then = hall(hs, left), left["seen in the hall"]
+    wrong = {event_id: (then.get(event_id), now.get(event_id)) for event_id in then.keys() | now.keys()
+             if then.get(event_id) != now.get(event_id)}
+    say(not wrong, f"what bans hid in a room is as it was on Synapse ({wrong})")
+    say(len(found("ptarmigan")) == 1, f"and search does not find it ({found('ptarmigan')})")
     gone = request(hs, "GET", f"/rooms/{q(room)}/event/{q(left['gone'])}", a)
     say(gone["content"] == {}, "the redaction holds")
     by = gone.get("unsigned", {}).get("redacted_because", {})
@@ -537,6 +578,7 @@ def main():
         with within_reach(there, data), synapse(data, there) as source:
             left = live(source)
             outside(source, there, left)
+            bans(source, left)
             accounts(source, there, left)
             docker("stop", source.container)
             for kind in fedlab.BACKENDS:

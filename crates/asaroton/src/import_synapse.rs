@@ -38,6 +38,7 @@ use serde_json::{Value, json};
 use sqlx::{PgPool, Row, postgres::PgPoolOptions};
 
 use crate::config::Config;
+use administration::{number, text};
 
 mod accounts;
 mod administration;
@@ -776,6 +777,17 @@ impl Importer {
             let of_target = redactions.entry(r.get("redacts")).or_default();
             of_target.push(r.get("event_id"));
         }
+        // Bans that hid what the user had said in the room as well (MSC4293), up to the place in
+        // the stream where the user was let in again. Synapse writes one down when whoever
+        // banned may redact.
+        let mut bans = HashMap::new();
+        for row in self.rows_of("room_ban_redactions").await? {
+            let id = |column| text(&row, column).unwrap_or_default().to_owned();
+            let until = number(&row, "redact_end_ordering").unwrap_or(i64::MAX);
+            let ban = (id("redacting_event_id"), until);
+            bans.insert((id("room_id"), id("user_id")), ban);
+        }
+        let mut hidden = 0usize;
         let mut without_power = 0usize;
         let mut after = i64::MIN;
         let (mut total, mut skipped, mut redacted, mut rel, mut searchable) =
@@ -880,6 +892,14 @@ impl Importer {
                     }
                     because = Some(by);
                     break;
+                }
+                if because.is_none()
+                    && let Some((ban, until)) =
+                        bans.get(&(room_id.clone(), pdu.sender().to_string()))
+                    && stream <= *until
+                {
+                    because = Some(self.load_pdu(ban, rules).await);
+                    hidden += 1;
                 }
                 let (json, original_json) = match because {
                     Some(because) => {
@@ -1054,6 +1074,7 @@ impl Importer {
         println!(
             "events: {total} imported, {skipped} skipped, {redacted} redacted, {rel} relations, {searchable} searchable"
         );
+        println!("events redacted since a ban hid them: {hidden}");
         println!("redactions left out, as their senders may not redact the event: {without_power}");
         Ok(())
     }

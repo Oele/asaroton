@@ -54,11 +54,6 @@ const COUNTS: &[(&str, &str, &str)] = &[
           WHERE u.user_type NOT IN ('', 'support', 'bot')",
     ),
     (
-        "room_ban_redactions",
-        "bans that also hid all that the user had said in the room: it is shown here, so redact it",
-        "SELECT count(*) FROM room_ban_redactions b JOIN taken USING (room_id)",
-    ),
-    (
         "local_media_repository",
         "pictures of link previews: fetched anew when they are needed",
         "SELECT count(*) FROM local_media_repository m WHERE to_jsonb(m)->>'url_cache' IS NOT NULL",
