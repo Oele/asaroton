@@ -134,10 +134,6 @@ impl E2eeStore for MySqlStore {
         .await
     }
 
-    async fn delete_key_signatures(&self, target_user: &UserId, target_key: &str) -> Result<()> {
-        Self::delete_key_signatures(self, target_user, target_key).await
-    }
-
     async fn key_signatures(
         &self,
         target_user: &UserId,
@@ -152,10 +148,6 @@ impl E2eeStore for MySqlStore {
         device_id: Option<&DeviceId>,
     ) -> Result<i64> {
         Self::add_device_list_change(self, user_id, device_id).await
-    }
-
-    async fn add_signature_change(&self, user_id: &UserId, signer: &UserId) -> Result<i64> {
-        Self::add_signature_change(self, user_id, signer).await
     }
 
     async fn device_list_changes_since(

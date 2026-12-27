@@ -1296,8 +1296,58 @@ pub struct UserKeys {
 pub struct UserKeysChange {
     pub devices: std::collections::BTreeMap<OwnedDeviceId, Option<serde_json::Value>>,
     pub of_user: std::collections::BTreeMap<String, Option<serde_json::Value>>,
+    /// The cross-signing keys that lose the signatures on them.
+    pub unsigned: Vec<String>,
+    /// Signatures that the user made.
+    pub signatures: Vec<KeySignature>,
     /// Add the user to the stream of device list changes.
     pub report: bool,
+    /// The same for a user of this server, with what other servers are told. It goes with the
+    /// change: when a client sends the same keys again nothing changes, and nothing is told.
+    pub news: Vec<KeyNews>,
+}
+
+impl UserKeysChange {
+    /// Whose keys, other than `user`'s, the signatures are on.
+    #[must_use]
+    pub fn others_signed(&self, user: &UserId) -> std::collections::BTreeSet<&UserId> {
+        (self.signatures.iter())
+            .map(|s| &*s.target_user)
+            .filter(|target| *target != user)
+            .collect()
+    }
+}
+
+/// A signature on a key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeySignature {
+    pub target_user: OwnedUserId,
+    /// A device ID or a type of cross-signing key.
+    pub target_key: String,
+    pub key_id: String,
+    pub signature: String,
+}
+
+/// A row for the stream of device list changes, and the EDU about it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeyNews {
+    /// None: the cross-signing keys.
+    pub device: Option<OwnedDeviceId>,
+    pub edu: serde_json::Value,
+    pub servers: Vec<OwnedServerName>,
+}
+
+impl KeyNews {
+    /// The EDU for a change at `at`. One about a device names its place in the stream and the
+    /// change to a device of this user before it.
+    pub(crate) fn edu_at(&self, at: i64, before: Option<i64>) -> serde_json::Value {
+        let mut edu = self.edu.clone();
+        if self.device.is_some() {
+            edu["content"]["stream_id"] = at.into();
+            edu["content"]["prev_id"] = Vec::from_iter(before).into();
+        }
+        edu
+    }
 }
 
 #[async_trait]
@@ -1372,7 +1422,8 @@ pub trait E2eeStore: Send + Sync {
         users: &[OwnedUserId],
     ) -> Result<std::collections::HashMap<OwnedUserId, UserKeys>>;
     /// Apply the change in one transaction. Returns the position in the stream of device list
-    /// changes when the change was to be reported there.
+    /// changes when the change was to be reported there. A signature on somebody else's key is
+    /// reported there too, to `user_id` alone.
     async fn change_user_keys(
         &self,
         user_id: &UserId,
@@ -1386,8 +1437,6 @@ pub trait E2eeStore: Send + Sync {
         signing_key: &str,
         signature: &str,
     ) -> Result<()>;
-    /// All signatures that were made on this key.
-    async fn delete_key_signatures(&self, target_user: &UserId, target_key: &str) -> Result<()>;
     async fn key_signatures(
         &self,
         target_user: &UserId,
@@ -1399,9 +1448,6 @@ pub trait E2eeStore: Send + Sync {
         user_id: &UserId,
         device_id: Option<&DeviceId>,
     ) -> Result<i64>;
-    /// `signer` signed a key of `user_id`. Only they are shown that signature, so only they are to
-    /// hear of the change.
-    async fn add_signature_change(&self, user_id: &UserId, signer: &UserId) -> Result<i64>;
     /// Whose keys changed in `(since, to]`, as far as `viewer` can see it.
     async fn device_list_changes_since(
         &self,

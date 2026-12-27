@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use asaroton_core::canonical;
-use asaroton_store::OneTimeKeyRow;
+use asaroton_store::{KeyNews, KeySignature, OneTimeKeyRow, UserKeysChange};
 use ruma::{
     CanonicalJsonValue, DeviceId, OwnedDeviceId, OwnedServerName, OwnedUserId, ServerName, UserId,
     serde::Base64, signatures::PublicKeyMap,
@@ -243,8 +243,11 @@ impl Services {
         if let Some(dk) = device_keys {
             let existing = self.store.get_device_keys(user_id, device_id).await?;
             if existing.as_ref() != Some(&dk) {
-                self.store.set_device_keys(user_id, device_id, &dk).await?;
-                self.notify_device_list_change(user_id, Some(device_id))
+                let change = UserKeysChange {
+                    devices: [(device_id.to_owned(), Some(dk))].into(),
+                    ..UserKeysChange::default()
+                };
+                self.change_own_keys(user_id, change, &[Some(device_id)])
                     .await?;
             }
         }
@@ -431,22 +434,20 @@ impl Services {
                 }
             }
         }
-        let mut changed = false;
-        for (ty, key) in &keys {
-            if let Some(key) = key {
-                let old = self.store.get_cross_signing_key(user_id, ty).await?;
-                if old.is_some_and(|old| old.get("keys") != key.get("keys")) {
-                    // Made on the key that was there.
-                    self.store.delete_key_signatures(user_id, ty).await?;
-                }
-                self.store.set_cross_signing_key(user_id, ty, key).await?;
-                changed = true;
+        let mut change = UserKeysChange::default();
+        for (ty, key) in keys {
+            let Some(key) = key else { continue };
+            let old = self.store.get_cross_signing_key(user_id, ty).await?;
+            if old.is_some_and(|old| old.get("keys") != key.get("keys")) {
+                // Made on the key that was there.
+                change.unsigned.push(ty.to_owned());
             }
+            change.of_user.insert(ty.to_owned(), Some(key));
         }
-        if changed {
-            self.notify_device_list_change(user_id, None).await?;
+        if change.of_user.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        self.change_own_keys(user_id, change, &[None]).await
     }
 
     /// `/keys/signatures/upload`: `user -> key_id -> signed object`.
@@ -463,9 +464,9 @@ impl Services {
         // (other servers cache them, signatures included), the signer's own cross-signing keys
         // (a device signing the master key), and other users' keys (a signature that only the
         // signer may see, so they alone hear of it).
+        let mut change = UserKeysChange::default();
         let mut own_devices: Vec<OwnedDeviceId> = Vec::new();
         let mut own_keys = false;
-        let mut other_users: Vec<OwnedUserId> = Vec::new();
         for (target_user, keys) in signed {
             for (target_key, obj) in keys {
                 // By a device or a cross-signing key of the signer: what is under any other name
@@ -528,15 +529,18 @@ impl Services {
                     continue;
                 }
                 for (key_id, sig) in news {
-                    self.store
-                        .add_key_signature(target_user, &target, signer, key_id, sig)
-                        .await?;
+                    change.signatures.push(KeySignature {
+                        target_user: target_user.clone(),
+                        target_key: target.clone(),
+                        key_id: key_id.clone(),
+                        signature: sig.to_owned(),
+                    });
                 }
+                // The store reports a signature on somebody else's key, to the signer alone.
                 if target_user != signer {
-                    if !other_users.contains(target_user) {
-                        other_users.push(target_user.clone());
-                    }
-                } else if is_device {
+                    continue;
+                }
+                if is_device {
                     let device = OwnedDeviceId::from(target.as_str());
                     if !own_devices.contains(&device) {
                         own_devices.push(device);
@@ -546,22 +550,10 @@ impl Services {
                 }
             }
         }
-        for device in own_devices {
-            self.notify_device_list_change(signer, Some(&device))
-                .await?;
-        }
-        if own_keys {
-            self.notify_device_list_change(signer, None).await?;
-        }
-        for u in other_users {
-            let stream_id = self.store.add_signature_change(&u, signer).await?;
-            self.wake_when_reportable(
-                asaroton_store::SyncStream::DeviceLists,
-                stream_id,
-                vec![Notification::User {
-                    user_id: signer.to_owned(),
-                }],
-            );
+        if !change.signatures.is_empty() {
+            let devices = own_devices.iter().map(|device| Some(&**device));
+            let changed: Vec<_> = devices.chain(own_keys.then_some(None)).collect();
+            self.change_own_keys(signer, change, &changed).await?;
         }
         Ok(failures)
     }
@@ -610,75 +602,120 @@ impl Services {
         user_id: &UserId,
         device_id: Option<&DeviceId>,
     ) -> Result<()> {
-        let stream_id = self
-            .store
-            .add_device_list_change(user_id, device_id)
-            .await?;
-        self.wake_when_reportable(
-            asaroton_store::SyncStream::DeviceLists,
-            stream_id,
-            vec![Notification::DeviceLists {
+        self.change_own_keys(user_id, UserKeysChange::default(), &[device_id])
+            .await
+    }
+
+    /// Changes keys of a user of this server and, in one step with that, reports each of
+    /// `changed` (a device, or `None` for the cross-signing keys) to those who follow the user:
+    /// syncs and the servers that share a room with them.
+    pub(crate) async fn change_own_keys(
+        &self,
+        user_id: &UserId,
+        mut change: UserKeysChange,
+        changed: &[Option<&DeviceId>],
+    ) -> Result<()> {
+        // What the servers are told has everything that was written before it.
+        let _turn = self.txn_turn(user_id, None, "own_keys").await;
+        let mut servers = Vec::new();
+        if !changed.is_empty() && self.is_local(user_id) {
+            servers = self.remote_servers_sharing_rooms_with(user_id).await?;
+            servers.retain(|server| self.config.allows_federation_with(server));
+        }
+        for device in changed {
+            let edu = if servers.is_empty() {
+                Value::Null
+            } else {
+                self.key_edu(user_id, *device, &change).await?
+            };
+            change.news.push(KeyNews {
+                device: device.map(ToOwned::to_owned),
+                edu,
+                servers: servers.clone(),
+            });
+        }
+        let mut told = Vec::new();
+        if !changed.is_empty() {
+            told.push(Notification::DeviceLists {
                 user_id: user_id.to_owned(),
-            }],
-        );
-        if self.is_local(user_id) {
-            let servers = self.remote_servers_sharing_rooms_with(user_id).await?;
-            match device_id {
-                Some(device_id) => {
-                    let keys = match self.store.get_device_keys(user_id, device_id).await? {
-                        Some(k) => Some(
-                            self.device_keys_with_signatures(user_id, device_id, k)
-                                .await?,
-                        ),
-                        None => None,
-                    };
-                    let device = self.store.get_device(user_id, device_id).await?;
-                    let deleted = keys.is_none() && device.is_none();
-                    // The update before this one for the same user: a server that holds it can
-                    // apply this one on top, one that does not knows it missed something and
-                    // fetches the whole list. An empty list says "start from here", which makes
-                    // the receiving server fetch the whole list every time.
-                    let prev_id: Vec<i64> = self
-                        .store
-                        .previous_device_change(user_id, stream_id)
-                        .await?
-                        .into_iter()
-                        .collect();
-                    let mut content = json!({
-                        "user_id": user_id, "device_id": device_id, "stream_id": stream_id, "prev_id": prev_id,
-                        "deleted": deleted,
-                    });
-                    if let Some(n) = device.and_then(|d| self.device_name_for_servers(d)) {
-                        content["device_display_name"] = json!(n);
-                    }
-                    if let Some(k) = keys {
-                        content["keys"] = k;
-                    }
-                    self.send_edu_to(
-                        servers,
-                        json!({ "edu_type": "m.device_list_update", "content": content }),
-                    );
-                }
-                None => {
-                    let mut content = json!({ "user_id": user_id });
-                    if let Some(k) = self.master_key_with_signatures(user_id, None).await? {
-                        content["master_key"] = k;
-                    }
-                    if let Some(k) = self
-                        .store
-                        .get_cross_signing_key(user_id, "self_signing")
-                        .await?
-                    {
-                        content["self_signing_key"] = k;
-                    }
-                    self.send_edu_to(
-                        servers,
-                        json!({ "edu_type": "m.signing_key_update", "content": content }),
-                    );
-                }
+            });
+        }
+        if !change.others_signed(user_id).is_empty() {
+            told.push(Notification::User {
+                user_id: user_id.to_owned(),
+            });
+        }
+        if let Some(at) = self.store.change_user_keys(user_id, &change).await? {
+            self.wake_when_reportable(asaroton_store::SyncStream::DeviceLists, at, told);
+        }
+        if !servers.is_empty() {
+            let hooks = self.federation();
+            for server in &servers {
+                hooks.wake_sender(server, false);
             }
         }
         Ok(())
+    }
+
+    /// What other servers are told of a device of a user, or without one of the cross-signing
+    /// keys, as they are after `change`. The store adds the place of a device's change among the
+    /// others: a server that holds the one before it can apply it on top, one that does not
+    /// knows it missed something and fetches the whole list.
+    async fn key_edu(
+        &self,
+        user_id: &UserId,
+        device_id: Option<&DeviceId>,
+        change: &UserKeysChange,
+    ) -> Result<Value> {
+        let sign = |key: &mut Value, name: &str| {
+            for s in &change.signatures {
+                if s.target_user == *user_id && s.target_key == name {
+                    key["signatures"][user_id.as_str()][&s.key_id] = json!(s.signature);
+                }
+            }
+        };
+        let Some(device_id) = device_id else {
+            let mut content = json!({ "user_id": user_id });
+            for (ty, name) in [
+                ("master", "master_key"),
+                ("self_signing", "self_signing_key"),
+            ] {
+                let key = match change.of_user.get(ty) {
+                    Some(key) => key.clone(),
+                    None => self.store.get_cross_signing_key(user_id, ty).await?,
+                };
+                let Some(mut key) = key else { continue };
+                if ty == "master" {
+                    if !change.unsigned.iter().any(|gone| gone == ty) {
+                        self.add_master_key_signatures(user_id, None, &mut key)
+                            .await?;
+                    }
+                    sign(&mut key, ty);
+                }
+                content[name] = key;
+            }
+            return Ok(json!({ "edu_type": "m.signing_key_update", "content": content }));
+        };
+        let keys = match change.devices.get(device_id) {
+            Some(keys) => keys.clone(),
+            None => self.store.get_device_keys(user_id, device_id).await?,
+        };
+        let device = self.store.get_device(user_id, device_id).await?;
+        let mut content = json!({
+            "user_id": user_id, "device_id": device_id,
+            "deleted": keys.is_none() && device.is_none(),
+        });
+        if let Some(n) = device.and_then(|d| self.device_name_for_servers(d)) {
+            content["device_display_name"] = json!(n);
+        }
+        if let Some(keys) = keys {
+            let mut keys = self
+                .device_keys_with_signatures(user_id, device_id, keys)
+                .await?;
+            sign(&mut keys, device_id.as_str());
+            content["keys"] = keys;
+        }
+        Ok(json!({ "edu_type": "m.device_list_update", "content": content }))
     }
 
     /// Users whose device lists changed in `(since, to]` and share a room with `user`, split
@@ -810,7 +847,7 @@ impl Services {
         if !destinations.is_empty() {
             let hooks = self.federation();
             for server in destinations {
-                hooks.wake_to_device(&server);
+                hooks.wake_sender(&server, true);
             }
         }
         Ok(())

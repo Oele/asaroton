@@ -49,8 +49,8 @@ pub trait FederationHooks: Send + Sync {
     async fn on_new_event(&self, pdu: &Pdu);
     /// Send an EDU to the given servers (typing, receipts, presence, device lists).
     async fn send_edu(&self, destinations: Vec<OwnedServerName>, edu: Value);
-    /// Wake the urgent sender for an already committed to-device EDU.
-    fn wake_to_device(&self, destination: &ServerName);
+    /// Wake the sender for an EDU that is in the queue already; `urgent` for a to-device EDU.
+    fn wake_sender(&self, destination: &ServerName, urgent: bool);
     /// Join a room we are not in yet, via the given candidate servers.
     async fn remote_join(
         &self,
@@ -212,7 +212,7 @@ fn disabled() -> Error {
 impl FederationHooks for NoFederation {
     async fn on_new_event(&self, _pdu: &Pdu) {}
     async fn send_edu(&self, _destinations: Vec<OwnedServerName>, _edu: Value) {}
-    fn wake_to_device(&self, _destination: &ServerName) {}
+    fn wake_sender(&self, _destination: &ServerName, _urgent: bool) {}
     async fn remote_join(
         &self,
         _: &UserId,

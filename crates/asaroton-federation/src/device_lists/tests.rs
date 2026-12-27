@@ -68,7 +68,7 @@ impl Kept {
         let change = UserKeysChange {
             devices: (0..devices).map(device).collect(),
             of_user: of_user.map(|(t, k)| (t.to_owned(), Some(k))).into(),
-            report: false,
+            ..UserKeysChange::default()
         };
         let store = &fed.services.store;
         store.change_user_keys(user(), &change).await.unwrap();

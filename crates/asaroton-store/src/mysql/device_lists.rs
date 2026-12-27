@@ -3,8 +3,8 @@
 use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
 use sqlx::{MySql, MySqlConnection, Transaction};
 
-use super::{MySqlStore, streams};
-use crate::{Error, Result, SyncStream, now_ts, parse_ids};
+use super::{MySqlStore, federation, streams};
+use crate::{Error, KeyNews, Result, SyncStream, now_ts, parse_ids};
 
 #[cfg(test)]
 mod tests;
@@ -52,6 +52,40 @@ pub(super) async fn record_change(
     Ok(at)
 }
 
+async fn change_before(
+    conn: &mut MySqlConnection,
+    user: &UserId,
+    before: i64,
+) -> Result<Option<i64>> {
+    let name = user.as_str().as_bytes();
+    Ok(sqlx::query_scalar(
+        "SELECT MAX(stream_id) FROM device_list_changes
+         WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=? AND device_id IS NOT NULL AND stream_id<?",
+    )
+    .bind(name)
+    .bind(name)
+    .bind(before)
+    .fetch_one(conn)
+    .await?)
+}
+
+pub(super) async fn record_news(
+    tx: &mut Transaction<'_, MySql>,
+    user: &UserId,
+    news: &KeyNews,
+) -> Result<i64> {
+    let at = record_change(tx, user, news.device.as_deref(), None).await?;
+    if !news.servers.is_empty() {
+        let before = change_before(&mut *tx, user, at).await?;
+        let edu = news.edu_at(at, before);
+        let outgoing = (news.servers.iter())
+            .map(|server| (server.clone(), edu.clone()))
+            .collect();
+        federation::enqueue_device_edus(&mut *tx, outgoing, now_ts()).await?;
+    }
+    Ok(at)
+}
+
 async fn current_devices(
     conn: &mut MySqlConnection,
     user: &UserId,
@@ -82,13 +116,6 @@ impl MySqlStore {
     ) -> Result<i64> {
         let mut tx = self.pool.begin().await?;
         let at = record_change(&mut tx, user, device, None).await?;
-        tx.commit().await?;
-        Ok(at)
-    }
-
-    pub async fn add_signature_change(&self, user: &UserId, signer: &UserId) -> Result<i64> {
-        let mut tx = self.pool.begin().await?;
-        let at = record_change(&mut tx, user, None, Some(signer)).await?;
         tx.commit().await?;
         Ok(at)
     }
@@ -130,11 +157,7 @@ impl MySqlStore {
     }
 
     pub async fn previous_device_change(&self, user: &UserId, before: i64) -> Result<Option<i64>> {
-        let name = user.as_str().as_bytes();
-        Ok(sqlx::query_scalar(
-            "SELECT MAX(stream_id) FROM device_list_changes
-             WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=? AND device_id IS NOT NULL AND stream_id<?"
-        ).bind(name).bind(name).bind(before).fetch_one(&self.pool).await?)
+        change_before(&mut *self.pool.acquire().await?, user, before).await
     }
 
     pub async fn device_stream_ids(&self, user: &UserId) -> Result<Vec<(OwnedDeviceId, i64)>> {

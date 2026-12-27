@@ -9,8 +9,8 @@ use sqlx::{Row, sqlite::SqliteRow, types::Json};
 
 use super::{SqliteStore, accounts, device_streams, keys};
 use crate::{
-    DehydratedDeviceChange, DehydratedDeviceUpload, E2eeStore, Error, OneTimeKeyRow, Pusher,
-    Result, ToDeviceMessage, Ts, UserKeys, UserKeysChange, now_ts,
+    DehydratedDeviceChange, DehydratedDeviceUpload, E2eeStore, Error, KeySignature, OneTimeKeyRow,
+    Pusher, Result, ToDeviceMessage, Ts, UserKeys, UserKeysChange, now_ts,
 };
 
 fn decode_user(value: String) -> Result<OwnedUserId> {
@@ -226,11 +226,23 @@ impl E2eeStore for SqliteStore {
                 .execute(&mut *tx)
                 .await?;
         }
-        let at = if change.report {
-            Some(device_streams::record_change(&mut tx, user_id, None, None).await?)
-        } else {
-            None
-        };
+        for key in &change.unsigned {
+            delete_key_signatures(&mut tx, user_id, key).await?;
+        }
+        for s in &change.signatures {
+            add_key_signature(&mut tx, user_id, s).await?;
+        }
+        let mut at = None;
+        for other in change.others_signed(user_id) {
+            let one = device_streams::record_change(&mut tx, other, None, Some(user_id));
+            at = Some(one.await?);
+        }
+        if change.report {
+            at = Some(device_streams::record_change(&mut tx, user_id, None, None).await?);
+        }
+        for news in &change.news {
+            at = Some(device_streams::record_news(&mut tx, user_id, news).await?);
+        }
         tx.commit().await?;
         Ok(at)
     }
@@ -243,28 +255,13 @@ impl E2eeStore for SqliteStore {
         signing_key: &str,
         signature: &str,
     ) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO key_signatures (target_user_id, target_key_id, signing_user_id, signing_key_id, signature)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (target_user_id, target_key_id, signing_user_id, signing_key_id) DO UPDATE SET signature = EXCLUDED.signature",
-        )
-        .bind(target_user.as_str())
-        .bind(target_key)
-        .bind(signing_user.as_str())
-        .bind(signing_key)
-        .bind(signature)
-        .execute(&self.writer)
-        .await?;
-        Ok(())
-    }
-
-    async fn delete_key_signatures(&self, target_user: &UserId, target_key: &str) -> Result<()> {
-        sqlx::query("DELETE FROM key_signatures WHERE target_user_id = ? AND target_key_id = ?")
-            .bind(target_user.as_str())
-            .bind(target_key)
-            .execute(&self.writer)
-            .await?;
-        Ok(())
+        let signature = KeySignature {
+            target_user: target_user.to_owned(),
+            target_key: target_key.to_owned(),
+            key_id: signing_key.to_owned(),
+            signature: signature.to_owned(),
+        };
+        add_key_signature(&mut *self.writer.acquire().await?, signing_user, &signature).await
     }
 
     async fn key_signatures(
@@ -291,10 +288,6 @@ impl E2eeStore for SqliteStore {
         device_id: Option<&DeviceId>,
     ) -> Result<i64> {
         SqliteStore::add_device_list_change(self, user_id, device_id).await
-    }
-
-    async fn add_signature_change(&self, user_id: &UserId, signer: &UserId) -> Result<i64> {
-        SqliteStore::add_signature_change(self, user_id, signer).await
     }
 
     async fn device_list_changes_since(
@@ -681,6 +674,39 @@ async fn set_cross_signing_key(
     Ok(())
 }
 
+async fn add_key_signature(
+    conn: &mut sqlx::SqliteConnection,
+    signing_user: &UserId,
+    s: &KeySignature,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO key_signatures (target_user_id, target_key_id, signing_user_id, signing_key_id, signature)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (target_user_id, target_key_id, signing_user_id, signing_key_id) DO UPDATE SET signature = EXCLUDED.signature",
+    )
+    .bind(s.target_user.as_str())
+    .bind(&s.target_key)
+    .bind(signing_user.as_str())
+    .bind(&s.key_id)
+    .bind(&s.signature)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+async fn delete_key_signatures(
+    conn: &mut sqlx::SqliteConnection,
+    target_user: &UserId,
+    target_key: &str,
+) -> Result<()> {
+    sqlx::query("DELETE FROM key_signatures WHERE target_user_id = ? AND target_key_id = ?")
+        .bind(target_user.as_str())
+        .bind(target_key)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 async fn delete_device_keys(
     conn: &mut sqlx::SqliteConnection,
     user_id: &UserId,
@@ -695,12 +721,7 @@ async fn delete_device_keys(
         .execute(&mut *conn)
         .await?;
     }
-    sqlx::query("DELETE FROM key_signatures WHERE target_user_id = ?1 AND target_key_id = ?2")
-        .bind(user_id.as_str())
-        .bind(device_id.as_str())
-        .execute(conn)
-        .await?;
-    Ok(())
+    delete_key_signatures(conn, user_id, device_id.as_str()).await
 }
 
 async fn set_dehydrated_device(

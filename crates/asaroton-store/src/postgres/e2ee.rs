@@ -11,8 +11,8 @@ use super::{
 use crate::SyncStream as Stream;
 use crate::{
     CLAIMED_KEYS_KNOWN_MS, DehydratedDeviceChange, DehydratedDeviceUpload, E2eeStore, Error,
-    OneTimeKeyRow, Pusher, Result, ToDeviceMessage, Ts, UserKeys, UserKeysChange, now_ts,
-    parse_ids,
+    KeyNews, KeySignature, OneTimeKeyRow, Pusher, Result, ToDeviceMessage, Ts, UserKeys,
+    UserKeysChange, now_ts, parse_ids,
 };
 
 async fn remove_device_keys(
@@ -172,6 +172,72 @@ async fn write_device_list_change(
     .fetch_one(conn)
     .await?;
     Ok(row.get(0))
+}
+
+async fn device_change_before(
+    conn: &mut PgConnection,
+    user_id: &UserId,
+    before: i64,
+) -> Result<Option<i64>> {
+    Ok(sqlx::query_scalar(
+        "SELECT MAX(stream_id) FROM device_list_changes
+         WHERE user_id = $1 AND device_id IS NOT NULL AND stream_id < $2",
+    )
+    .bind(user_id.as_str())
+    .bind(before)
+    .fetch_one(conn)
+    .await?)
+}
+
+async fn write_key_news(conn: &mut PgConnection, user_id: &UserId, news: &KeyNews) -> Result<i64> {
+    let device = news.device.as_deref().map(DeviceId::as_str);
+    let at = write_device_list_change(&mut *conn, user_id.as_str(), device, None).await?;
+    if !news.servers.is_empty() {
+        let before = device_change_before(&mut *conn, user_id, at).await?;
+        sqlx::query(
+            "INSERT INTO federation_outbox (destination, kind, edu_json, created_ts)
+             SELECT d, 'edu', $2, $3 FROM UNNEST($1::text[]) AS d",
+        )
+        .bind(super::strings(&news.servers))
+        .bind(news.edu_at(at, before))
+        .bind(now_ts())
+        .execute(conn)
+        .await?;
+    }
+    Ok(at)
+}
+
+async fn write_key_signature(
+    conn: &mut PgConnection,
+    signing_user: &UserId,
+    s: &KeySignature,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO key_signatures (target_user_id, target_key_id, signing_user_id, signing_key_id, signature)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (target_user_id, target_key_id, signing_user_id, signing_key_id) DO UPDATE SET signature = EXCLUDED.signature",
+    )
+    .bind(s.target_user.as_str())
+    .bind(&s.target_key)
+    .bind(signing_user.as_str())
+    .bind(&s.key_id)
+    .bind(&s.signature)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+async fn delete_key_signatures(
+    conn: &mut PgConnection,
+    target_user: &UserId,
+    target_key: &str,
+) -> Result<()> {
+    sqlx::query("DELETE FROM key_signatures WHERE target_user_id = $1 AND target_key_id = $2")
+        .bind(target_user.as_str())
+        .bind(target_key)
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 enum ToDeviceClaim {
@@ -528,11 +594,24 @@ impl E2eeStore for PostgresStore {
                     .execute(&mut *tx)
                     .await?;
                 }
-                let at = if change.report {
-                    Some(write_device_list_change(&mut tx, user_id.as_str(), None, None).await?)
-                } else {
-                    None
-                };
+                for key in &change.unsigned {
+                    delete_key_signatures(&mut tx, &user_id, key).await?;
+                }
+                for s in &change.signatures {
+                    write_key_signature(&mut tx, &user_id, s).await?;
+                }
+                let user = user_id.as_str();
+                let mut at = None;
+                for other in change.others_signed(&user_id) {
+                    let one = write_device_list_change(&mut tx, other.as_str(), None, Some(user));
+                    at = Some(one.await?);
+                }
+                if change.report {
+                    at = Some(write_device_list_change(&mut tx, user, None, None).await?);
+                }
+                for news in &change.news {
+                    at = Some(write_key_news(&mut tx, &user_id, news).await?);
+                }
                 tx.commit().await?;
                 Ok(at)
             })
@@ -548,28 +627,13 @@ impl E2eeStore for PostgresStore {
         signing_key: &str,
         signature: &str,
     ) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO key_signatures (target_user_id, target_key_id, signing_user_id, signing_key_id, signature)
-             VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT (target_user_id, target_key_id, signing_user_id, signing_key_id) DO UPDATE SET signature = EXCLUDED.signature",
-        )
-        .bind(target_user.as_str())
-        .bind(target_key)
-        .bind(signing_user.as_str())
-        .bind(signing_key)
-        .bind(signature)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    async fn delete_key_signatures(&self, target_user: &UserId, target_key: &str) -> Result<()> {
-        sqlx::query("DELETE FROM key_signatures WHERE target_user_id = $1 AND target_key_id = $2")
-            .bind(target_user.as_str())
-            .bind(target_key)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        let signature = KeySignature {
+            target_user: target_user.to_owned(),
+            target_key: target_key.to_owned(),
+            key_id: signing_key.to_owned(),
+            signature: signature.to_owned(),
+        };
+        write_key_signature(&mut *self.pool.acquire().await?, signing_user, &signature).await
     }
 
     async fn key_signatures(
@@ -613,19 +677,6 @@ impl E2eeStore for PostgresStore {
         Ok(position.unwrap_or_default())
     }
 
-    async fn add_signature_change(&self, user_id: &UserId, signer: &UserId) -> Result<i64> {
-        let (user, signer) = (user_id.to_string(), signer.to_string());
-        let position = self
-            .write_to_stream(Stream::DeviceLists, move |conn| {
-                Box::pin(async move {
-                    let at = write_device_list_change(conn, &user, None, Some(&signer)).await?;
-                    Ok(Some(at))
-                })
-            })
-            .await?;
-        Ok(position.unwrap_or_default())
-    }
-
     async fn device_list_changes_since(
         &self,
         viewer: &UserId,
@@ -654,15 +705,7 @@ impl E2eeStore for PostgresStore {
     }
 
     async fn previous_device_change(&self, user_id: &UserId, before: i64) -> Result<Option<i64>> {
-        let row = sqlx::query(
-            "SELECT MAX(stream_id) FROM device_list_changes
-             WHERE user_id = $1 AND device_id IS NOT NULL AND stream_id < $2",
-        )
-        .bind(user_id.as_str())
-        .bind(before)
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(row.get::<Option<i64>, _>(0))
+        device_change_before(&mut *self.pool.acquire().await?, user_id, before).await
     }
 
     async fn device_stream_ids(&self, user_id: &UserId) -> Result<Vec<(OwnedDeviceId, i64)>> {

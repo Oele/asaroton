@@ -3,14 +3,74 @@ use std::collections::{BTreeSet, HashMap};
 
 use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
 use serde_json::Value;
-use sqlx::{AssertSqlSafe, MySql, Transaction, types::Json};
+use sqlx::{AssertSqlSafe, MySql, MySqlConnection, Transaction, types::Json};
 
 use super::{MySqlStore, device_lists};
-use crate::{Error, Result, UserKeys, UserKeysChange, now_ts};
+use crate::{Error, KeySignature, Result, UserKeys, UserKeysChange, now_ts};
 
 const DELETE_SIGNATURES: &str = "DELETE FROM key_signatures
      WHERE target_user_hash=UNHEX(SHA2(?,256)) AND target_key_hash=UNHEX(SHA2(?,256))
        AND target_user_id=? AND target_key_id=?";
+
+async fn add_signature(
+    tx: &mut Transaction<'_, MySql>,
+    signing_user: &UserId,
+    s: &KeySignature,
+) -> Result<()> {
+    let target_user = s.target_user.as_str().as_bytes();
+    let target_key = s.target_key.as_bytes();
+    let signing_user = signing_user.as_str().as_bytes();
+    let signing_key = s.key_id.as_bytes();
+    sqlx::query(
+        "INSERT INTO key_signatures (target_user_id,target_key_id,signing_user_id,signing_key_id,signature)
+         VALUES (?,?,?,?,?) AS incoming ON DUPLICATE KEY UPDATE signature=IF(
+           key_signatures.target_user_id=incoming.target_user_id AND key_signatures.target_key_id=incoming.target_key_id
+           AND key_signatures.signing_user_id=incoming.signing_user_id AND key_signatures.signing_key_id=incoming.signing_key_id,
+           incoming.signature,key_signatures.signature)",
+    )
+    .bind(target_user)
+    .bind(target_key)
+    .bind(signing_user)
+    .bind(signing_key)
+    .bind(&s.signature)
+    .execute(&mut **tx)
+    .await?;
+    let exact: bool = sqlx::query_scalar(
+        "SELECT target_user_id=? AND target_key_id=? AND signing_user_id=? AND signing_key_id=?
+         FROM key_signatures WHERE target_user_hash=UNHEX(SHA2(?,256)) AND target_key_hash=UNHEX(SHA2(?,256))
+         AND signing_user_hash=UNHEX(SHA2(?,256)) AND signing_key_hash=UNHEX(SHA2(?,256)) FOR SHARE",
+    )
+    .bind(target_user)
+    .bind(target_key)
+    .bind(signing_user)
+    .bind(signing_key)
+    .bind(target_user)
+    .bind(target_key)
+    .bind(signing_user)
+    .bind(signing_key)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !exact {
+        return Err(Error::Refused("signature identity digest collision".into()));
+    }
+    Ok(())
+}
+
+async fn delete_signatures(
+    conn: &mut MySqlConnection,
+    target_user: &UserId,
+    target_key: &str,
+) -> Result<()> {
+    let (user, key) = (target_user.as_str().as_bytes(), target_key.as_bytes());
+    sqlx::query(DELETE_SIGNATURES)
+        .bind(user)
+        .bind(key)
+        .bind(user)
+        .bind(key)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum SignedKeys {
@@ -197,22 +257,6 @@ impl MySqlStore {
         Ok(found)
     }
 
-    pub async fn delete_key_signatures(
-        &self,
-        target_user: &UserId,
-        target_key: &str,
-    ) -> Result<()> {
-        let (user, key) = (target_user.as_str().as_bytes(), target_key.as_bytes());
-        sqlx::query(DELETE_SIGNATURES)
-            .bind(user)
-            .bind(key)
-            .bind(user)
-            .bind(key)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
     pub async fn set_cross_signing_key(
         &self,
         user: &UserId,
@@ -304,11 +348,22 @@ impl MySqlStore {
             .execute(&mut *tx)
             .await?;
         }
-        let at = if change.report {
-            Some(device_lists::record_change(&mut tx, user, None, None).await?)
-        } else {
-            None
-        };
+        for key in &change.unsigned {
+            delete_signatures(&mut tx, user, key).await?;
+        }
+        for s in &change.signatures {
+            add_signature(&mut tx, user, s).await?;
+        }
+        let mut at = None;
+        for other in change.others_signed(user) {
+            at = Some(device_lists::record_change(&mut tx, other, None, Some(user)).await?);
+        }
+        if change.report {
+            at = Some(device_lists::record_change(&mut tx, user, None, None).await?);
+        }
+        for news in &change.news {
+            at = Some(device_lists::record_news(&mut tx, user, news).await?);
+        }
         tx.commit().await?;
         Ok(at)
     }
@@ -321,43 +376,14 @@ impl MySqlStore {
         signing_key: &str,
         signature: &str,
     ) -> Result<()> {
-        let target_user = target_user.as_str().as_bytes();
-        let target_key = target_key.as_bytes();
-        let signing_user = signing_user.as_str().as_bytes();
-        let signing_key = signing_key.as_bytes();
+        let signature = KeySignature {
+            target_user: target_user.to_owned(),
+            target_key: target_key.to_owned(),
+            key_id: signing_key.to_owned(),
+            signature: signature.to_owned(),
+        };
         let mut tx = self.pool.begin().await?;
-        sqlx::query(
-            "INSERT INTO key_signatures (target_user_id,target_key_id,signing_user_id,signing_key_id,signature)
-             VALUES (?,?,?,?,?) AS incoming ON DUPLICATE KEY UPDATE signature=IF(
-               key_signatures.target_user_id=incoming.target_user_id AND key_signatures.target_key_id=incoming.target_key_id
-               AND key_signatures.signing_user_id=incoming.signing_user_id AND key_signatures.signing_key_id=incoming.signing_key_id,
-               incoming.signature,key_signatures.signature)",
-        )
-        .bind(target_user)
-        .bind(target_key)
-        .bind(signing_user)
-        .bind(signing_key)
-        .bind(signature)
-        .execute(&mut *tx)
-        .await?;
-        let exact: bool = sqlx::query_scalar(
-            "SELECT target_user_id=? AND target_key_id=? AND signing_user_id=? AND signing_key_id=?
-             FROM key_signatures WHERE target_user_hash=UNHEX(SHA2(?,256)) AND target_key_hash=UNHEX(SHA2(?,256))
-             AND signing_user_hash=UNHEX(SHA2(?,256)) AND signing_key_hash=UNHEX(SHA2(?,256)) FOR SHARE",
-        )
-        .bind(target_user)
-        .bind(target_key)
-        .bind(signing_user)
-        .bind(signing_key)
-        .bind(target_user)
-        .bind(target_key)
-        .bind(signing_user)
-        .bind(signing_key)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !exact {
-            return Err(Error::Refused("signature identity digest collision".into()));
-        }
+        add_signature(&mut tx, signing_user, &signature).await?;
         tx.commit().await?;
         Ok(())
     }

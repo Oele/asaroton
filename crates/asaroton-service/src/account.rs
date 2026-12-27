@@ -5,7 +5,8 @@ use asaroton_auth::{
     verify_password,
 };
 use asaroton_store::{
-    Device, NewDeviceSession, NewUser, RefreshRotation, RegistrationEmail, User, now_ts,
+    Device, KeyNews, NewDeviceSession, NewUser, RefreshRotation, RegistrationEmail, User,
+    UserKeysChange, now_ts,
 };
 use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
 use sha2::{Digest, Sha256};
@@ -832,34 +833,28 @@ impl Services {
         user_id: &UserId,
         devices: &[OwnedDeviceId],
     ) -> Result<()> {
-        for device_id in devices {
-            self.store.delete_device_keys(user_id, device_id).await?;
-        }
-        self.devices_were_deleted(user_id, devices).await;
-        Ok(())
-    }
-
-    /// Announces devices that are gone. What goes wrong here is logged: whatever deleted them has
-    /// been done by then.
-    async fn devices_were_deleted(&self, user_id: &UserId, devices: &[OwnedDeviceId]) {
         let Some((last, others)) = devices.split_last() else {
-            return;
+            return Ok(());
         };
-        let announced = async {
+        let change = UserKeysChange {
+            devices: devices.iter().map(|d| (d.clone(), None)).collect(),
             // One message to every other server, whatever the number of devices: they see that
             // they missed the changes before the last one, and fetch the list.
-            for device_id in others {
-                self.delete_device_notification_settings(user_id, device_id)
-                    .await?;
-                self.store
-                    .add_device_list_change(user_id, Some(device_id))
-                    .await?;
-            }
-            self.device_was_deleted(user_id, last).await
+            news: (others.iter())
+                .map(|device| KeyNews {
+                    device: Some(device.clone()),
+                    edu: serde_json::Value::Null,
+                    servers: Vec::new(),
+                })
+                .collect(),
+            ..UserKeysChange::default()
         };
-        if let Err(e) = announced.await {
-            tracing::warn!(%user_id, devices = devices.len(), error = %e, "could not announce that devices were deleted");
+        self.change_own_keys(user_id, change, &[Some(last)]).await?;
+        for device_id in devices {
+            self.delete_device_notification_settings(user_id, device_id)
+                .await?;
         }
+        Ok(())
     }
 
     /// Until 27 December 2026, signing out everywhere and changing the password left the keys of
@@ -906,8 +901,9 @@ impl Services {
         }
         // The password and device revocations have already committed. A failed
         // notification must not invite the user to retry with their spent code.
-        self.devices_were_deleted(user_id, &reset.deleted_devices)
-            .await;
+        if let Err(e) = (self.remove_keys_of_deleted(user_id, &reset.deleted_devices)).await {
+            tracing::warn!(%user_id, error = %e, "could not announce that devices were deleted");
+        }
         Ok(true)
     }
 
@@ -1033,8 +1029,8 @@ impl Services {
     pub async fn delete_device_fully(&self, user_id: &UserId, device_id: &DeviceId) -> Result<()> {
         self.store.delete_device(user_id, device_id).await?;
         self.auth.forget_user(user_id);
-        self.store.delete_device_keys(user_id, device_id).await?;
-        self.device_was_deleted(user_id, device_id).await
+        self.remove_keys_of_deleted(user_id, &[device_id.to_owned()])
+            .await
     }
 
     pub(crate) async fn device_was_deleted(

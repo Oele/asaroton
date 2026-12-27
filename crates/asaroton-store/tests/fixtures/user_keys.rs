@@ -1,6 +1,6 @@
 // The keys of several users are read together and changed in one go, on every database alike.
 async fn check_user_keys(db: &dyn asaroton_store::Store) {
-    use asaroton_store::{OneTimeKeyRow, UserKeys, UserKeysChange};
+    use asaroton_store::{KeySignature, OneTimeKeyRow, UserKeys, UserKeysChange};
     use ruma::{OwnedDeviceId, user_id};
     use serde_json::json;
 
@@ -20,7 +20,7 @@ async fn check_user_keys(db: &dyn asaroton_store::Store) {
         of_user: [("master", json!({ "m": 1 })), ("device_list", json!({ "stream_id": 5 }))]
             .map(|(key_type, key)| (key_type.to_owned(), Some(key)))
             .into(),
-        report: false,
+        ..UserKeysChange::default()
     };
     let start = db.max_device_list_stream_id().await.unwrap();
     assert_eq!(db.change_user_keys(ann, &first).await.unwrap(), None);
@@ -62,6 +62,7 @@ async fn check_user_keys(db: &dyn asaroton_store::Store) {
         ]
         .into(),
         report: true,
+        ..UserKeysChange::default()
     };
     let at = db.change_user_keys(ann, &second).await.unwrap().unwrap();
     assert!(at > start);
@@ -94,7 +95,16 @@ async fn check_user_keys(db: &dyn asaroton_store::Store) {
     // Of a signature on somebody else's key only the signer hears, not even whose key it is. A
     // change for everybody that comes before or after it does not get lost behind it.
     let signer = user_id!("@Viewer:here.test");
-    let signed = db.add_signature_change(ann, signer).await.unwrap();
+    let signature = UserKeysChange {
+        signatures: vec![KeySignature {
+            target_user: ann.to_owned(),
+            target_key: "master".into(),
+            key_id: "ed25519:X".into(),
+            signature: "sig".into(),
+        }],
+        ..UserKeysChange::default()
+    };
+    let signed = db.change_user_keys(signer, &signature).await.unwrap().unwrap();
     assert!(signed > next);
     assert_eq!(db.max_device_list_stream_id().await.unwrap(), signed);
     let again = db.change_user_keys(ann, &told).await.unwrap().unwrap();
@@ -110,12 +120,56 @@ async fn check_user_keys(db: &dyn asaroton_store::Store) {
 
     check_device_keys(db).await;
     check_queue_of_dead_server(db).await;
+    check_news_of_keys(db).await;
+}
+
+// With a change goes the news of it: a place in the stream for each, and what other servers are
+// told, which names that place and the one before it if it is about a device.
+async fn check_news_of_keys(db: &dyn asaroton_store::Store) {
+    use asaroton_store::{KeyNews, OutboxKind, UserKeysChange};
+    use ruma::{OwnedDeviceId, server_name, user_id};
+    use serde_json::{Value, json};
+
+    let user = user_id!("@news:here.test");
+    let (one, two) = (server_name!("one.news.test"), server_name!("two.news.test"));
+    let edu = |of: &str| json!({ "edu_type": of, "content": { "user_id": user } });
+    let news = |device: Option<&str>, edu, servers: &[&ruma::ServerName]| KeyNews {
+        device: device.map(OwnedDeviceId::from),
+        edu,
+        servers: servers.iter().map(|s| (*s).to_owned()).collect(),
+    };
+    let change = UserKeysChange {
+        devices: [("A".into(), Some(json!({}))), ("B".into(), None)].into(),
+        news: vec![
+            news(Some("A"), Value::Null, &[]),
+            news(Some("B"), edu("m.device_list_update"), &[one, two]),
+            news(None, edu("m.signing_key_update"), &[one]),
+        ],
+        ..UserKeysChange::default()
+    };
+    let start = db.max_device_list_stream_id().await.unwrap();
+    let last = db.change_user_keys(user, &change).await.unwrap().unwrap();
+    assert_eq!(db.max_device_list_stream_id().await.unwrap(), last);
+    let second = db.previous_device_change(user, last).await.unwrap().unwrap();
+    let first = db.previous_device_change(user, second).await.unwrap().unwrap();
+    assert!(start < first && first < second && second < last);
+    let mut of_device = edu("m.device_list_update");
+    of_device["content"]["stream_id"] = json!(second);
+    of_device["content"]["prev_id"] = json!([first]);
+    for (server, told) in [
+        (one, vec![of_device.clone(), edu("m.signing_key_update")]),
+        (two, vec![of_device]),
+    ] {
+        let queued = db.outbox_for(server, 50, 50, &[]).await.unwrap();
+        let queued: Vec<_> = queued.into_iter().map(|item| item.kind).collect();
+        assert_eq!(queued, told.into_iter().map(OutboxKind::Edu).collect::<Vec<_>>());
+    }
 }
 
 // What stays of the keys of a device: when a key is given out, when the device goes, and when it
 // went without them.
 async fn check_device_keys(db: &dyn asaroton_store::Store) {
-    use asaroton_store::{NewUser, OneTimeKeyRow};
+    use asaroton_store::{NewUser, OneTimeKeyRow, UserKeysChange};
     use ruma::{device_id, user_id};
     use serde_json::json;
 
@@ -177,7 +231,11 @@ async fn check_device_keys(db: &dyn asaroton_store::Store) {
     let signatures = async |user, key| db.key_signatures(user, key).await.unwrap().len();
     assert_eq!(signatures(ann, "GONE").await, 0);
     assert_eq!((signatures(ann, "PHONE").await, signatures(far, "GONE").await), (1, 1));
-    db.delete_key_signatures(ann, "master").await.unwrap();
+    let unsigned = UserKeysChange {
+        unsigned: vec!["master".into()],
+        ..UserKeysChange::default()
+    };
+    db.change_user_keys(ann, &unsigned).await.unwrap();
     assert_eq!((signatures(ann, "master").await, signatures(ann, "PHONE").await), (0, 1));
 
     // Removed keys are forgotten altogether: the next device of that name may use the same IDs.

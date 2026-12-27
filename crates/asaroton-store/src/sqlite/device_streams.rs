@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 
 use ruma::{DeviceId, OwnedDeviceId, OwnedServerName, OwnedUserId, ServerName, UserId};
 use serde_json::Value;
-use sqlx::{Sqlite, Transaction, types::Json};
+use sqlx::{Sqlite, SqliteConnection, Transaction, types::Json};
 
 use super::{SqliteStore, streams};
-use crate::{Error, Result, SyncStream, ToDeviceMessage, Ts, now_ts, parse_ids};
+use crate::{Error, KeyNews, Result, SyncStream, ToDeviceMessage, Ts, now_ts, parse_ids};
 
 pub(super) async fn record_change(
     tx: &mut Transaction<'_, Sqlite>,
@@ -38,6 +38,42 @@ pub(super) async fn record_change(
     Ok(at)
 }
 
+async fn change_before(
+    conn: &mut SqliteConnection,
+    user: &UserId,
+    before: i64,
+) -> Result<Option<i64>> {
+    Ok(sqlx::query_scalar(
+        "SELECT MAX(stream_id) FROM device_list_changes
+         WHERE user_id = ? AND device_id IS NOT NULL AND stream_id < ?",
+    )
+    .bind(user.as_str())
+    .bind(before)
+    .fetch_one(conn)
+    .await?)
+}
+
+pub(super) async fn record_news(
+    tx: &mut Transaction<'_, Sqlite>,
+    user: &UserId,
+    news: &KeyNews,
+) -> Result<i64> {
+    let at = record_change(tx, user, news.device.as_deref(), None).await?;
+    if !news.servers.is_empty() {
+        let before = change_before(&mut *tx, user, at).await?;
+        sqlx::query(
+            "INSERT INTO federation_outbox (destination, kind, edu_json, created_ts)
+             SELECT value, 'edu', ?, ? FROM json_each(?)",
+        )
+        .bind(Json(news.edu_at(at, before)))
+        .bind(now_ts())
+        .bind(Json(&news.servers))
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(at)
+}
+
 impl SqliteStore {
     pub async fn add_device_list_change(
         &self,
@@ -46,13 +82,6 @@ impl SqliteStore {
     ) -> Result<i64> {
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let at = record_change(&mut tx, user, device, None).await?;
-        tx.commit().await?;
-        Ok(at)
-    }
-
-    pub async fn add_signature_change(&self, user: &UserId, signer: &UserId) -> Result<i64> {
-        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
-        let at = record_change(&mut tx, user, None, Some(signer)).await?;
         tx.commit().await?;
         Ok(at)
     }
@@ -84,14 +113,7 @@ impl SqliteStore {
     }
 
     pub async fn previous_device_change(&self, user: &UserId, before: i64) -> Result<Option<i64>> {
-        Ok(sqlx::query_scalar(
-            "SELECT MAX(stream_id) FROM device_list_changes
-             WHERE user_id = ? AND device_id IS NOT NULL AND stream_id < ?",
-        )
-        .bind(user.as_str())
-        .bind(before)
-        .fetch_one(&self.readers)
-        .await?)
+        change_before(&mut *self.readers.acquire().await?, user, before).await
     }
 
     pub async fn device_stream_ids(&self, user: &UserId) -> Result<Vec<(OwnedDeviceId, i64)>> {
