@@ -32,6 +32,7 @@ STORE_TESTS = {
     "mysql::events::history_tests::outliers_promotions_and_reserved_backfill_survive_reopen": ("history", True),
     "mysql::events::tests::graph_room_identity_and_missing_predecessors": ("graph", False),
     "mysql::external_identities::tests::external_identities_survive_reopen": ("external_identities", True),
+    "mysql::federation::tests::old_results_of_discovery_are_forgotten": ("discovery", False),
     "mysql::federation::tests::queues_and_federation_state_survive_reopen": ("federation", True),
     "mysql::key_backup::tests::key_backup_survives_reopen": ("key_backup", True),
     "mysql::media::tests::an_upload_is_never_among_the_copies_to_remove": ("media_copies", False),

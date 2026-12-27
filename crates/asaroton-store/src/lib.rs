@@ -1533,6 +1533,9 @@ pub trait FederationStore: FederationDiagnostics + Send + Sync {
 
     async fn get_discovery(&self, server_name: &ServerName) -> Result<Option<DiscoveryEntry>>;
     async fn set_discovery(&self, entry: &DiscoveryEntry) -> Result<()>;
+    /// Forget where servers were found, of the results that ran out by `now`. Returns the number
+    /// of rows deleted.
+    async fn prune_discovery(&self, now: Ts) -> Result<u64>;
 
     /// Stripped state from a remote invite, or from `via`, the server that took a knock.
     async fn set_invite_state(

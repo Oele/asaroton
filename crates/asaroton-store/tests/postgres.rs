@@ -5749,6 +5749,13 @@ async fn a_deactivation_notes_what_is_left_to_do(pool: PgPool) {
     check_departures(&PostgresStore::from_pool(pool)).await;
 }
 
+include!("fixtures/discovery.rs");
+
+#[sqlx::test(migrations = "./migrations")]
+async fn old_results_of_discovery_are_forgotten(pool: PgPool) {
+    check_prune_discovery(&PostgresStore::from_pool(pool)).await;
+}
+
 include!("fixtures/user_keys.rs");
 
 #[sqlx::test(migrations = "./migrations")]

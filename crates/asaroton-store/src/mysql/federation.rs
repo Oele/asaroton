@@ -274,6 +274,14 @@ impl FederationStore for MySqlStore {
         Ok(())
     }
 
+    async fn prune_discovery(&self, now: Ts) -> Result<u64> {
+        let done = sqlx::query("DELETE FROM federation_server_discovery WHERE expires_ts <= ?")
+            .bind(now)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected())
+    }
+
     async fn set_invite_state(
         &self,
         room_id: &RoomId,

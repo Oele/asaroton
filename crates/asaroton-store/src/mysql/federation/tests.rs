@@ -12,6 +12,19 @@ use crate::{
     PersistEvent, RoomInfo,
 };
 
+use crate as asaroton_store;
+
+include!("../../../tests/fixtures/discovery.rs");
+
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_discovery_test"]
+async fn old_results_of_discovery_are_forgotten() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    let db = MySqlStore::connect(&url, 2).await.unwrap();
+    check_prune_discovery(&db).await;
+    db.close().await;
+}
+
 fn servers() -> [OwnedServerName; 2] {
     [
         server_name!("one.test").to_owned(),

@@ -15,6 +15,15 @@ use serde_json::{Value, json};
 use sqlx::{Connection, SqliteConnection};
 use tempfile::tempdir;
 
+include!("fixtures/discovery.rs");
+
+#[tokio::test]
+async fn old_results_of_discovery_are_forgotten() {
+    let dir = tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("fed.db").display());
+    check_prune_discovery(&SqliteStore::connect(&url).await.unwrap()).await;
+}
+
 async fn pending(db: &SqliteStore, server: &ServerName) -> Vec<OutboxItem> {
     db.outbox_for(server, usize::MAX, usize::MAX, &[])
         .await

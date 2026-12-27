@@ -282,6 +282,7 @@ rebind its TCP port. Programs outside the lab can still claim the TCP port indep
 | `scripts/fedthirdpartyinvitetest.py` | An invite posing as a third-party invite with a broken content hash is used in its redacted form, so it needs the sender's server's signature: no unsigned invites in an admin's name in room versions 1-10 (tracker #438) |
 | `scripts/fedrelaytest.py` | Events relayed by a third server. Two servers using the same transaction ID get their own original replies after the receiver restarts, without rewriting either stored reply. |
 | `scripts/keyrotationtest.py` | A server that changes its signing key |
+| `scripts/notarytest.py` | Other servers ask this one for the keys of a list of servers: 1500 names are answered within ten seconds and at once the next time, each server is asked once in ten minutes and no other notary is, and the keys of a server that nobody here knows stay out of the database |
 | `scripts/outboundtest.py` | Requests to addresses somebody else chose (previews, pushers, media) reach public addresses only |
 | `scripts/remoteleavetest.py` | Leaving and being removed from rooms on other servers |
 | `scripts/remotemediatest.py` | Media fetched from other servers |
