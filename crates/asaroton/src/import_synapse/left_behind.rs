@@ -32,12 +32,6 @@ const COUNTS: &[(&str, &str, &str)] = &[
         "SELECT count(*) FROM user_threepids t JOIN active USING (user_id) WHERE t.medium = 'msisdn'",
     ),
     (
-        "users",
-        "accounts that wait for approval: they can sign in here, so lock those that should not",
-        "SELECT count(*) FROM users u JOIN active ON active.user_id = u.name
-          WHERE (to_jsonb(u)->>'approved')::boolean = false",
-    ),
-    (
         "account_validity",
         "accounts with an end date: set it again as an administrator",
         "SELECT count(*) FROM account_validity JOIN active USING (user_id)",
@@ -54,11 +48,6 @@ const COUNTS: &[(&str, &str, &str)] = &[
           WHERE u.user_type NOT IN ('', 'support', 'bot')",
     ),
     (
-        "room_ban_redactions",
-        "bans that also hid all that the user had said in the room: it is shown here, so redact it",
-        "SELECT count(*) FROM room_ban_redactions b JOIN taken USING (room_id)",
-    ),
-    (
         "local_media_repository",
         "pictures of link previews: fetched anew when they are needed",
         "SELECT count(*) FROM local_media_repository m WHERE to_jsonb(m)->>'url_cache' IS NOT NULL",
@@ -70,14 +59,13 @@ const COUNTS: &[(&str, &str, &str)] = &[
     ),
     (
         "delayed_events",
-        "events that were to be sent later",
+        "scheduled events: with a time of their own, or for a room or an account that stays behind",
         "SELECT count(*) FROM delayed_events d
-          WHERE (to_jsonb(d)->>'is_processed')::boolean IS NOT TRUE",
-    ),
-    (
-        "device_federation_outbox",
-        "batches of messages between devices that wait for another server",
-        "SELECT count(*) FROM device_federation_outbox",
+          WHERE (to_jsonb(d)->>'is_processed')::boolean IS NOT TRUE
+            AND (to_jsonb(d)->>'origin_server_ts' IS NOT NULL
+              OR NOT EXISTS (SELECT 1 FROM taken WHERE taken.room_id = d.room_id)
+              OR NOT EXISTS (SELECT 1 FROM active
+                              WHERE split_part(substr(active.user_id, 2), ':', 1) = d.user_localpart))",
     ),
     (
         "application_services_txns",

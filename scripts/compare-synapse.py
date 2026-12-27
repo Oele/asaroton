@@ -270,11 +270,11 @@ compare("pending, completed, quarantined and protected media per user",
 compare("quarantined media of other servers",
         "SELECT media_origin || '/' || media_id, quarantined_by FROM remote_media_cache WHERE quarantined_by IS NOT NULL",
         f"SELECT server_name || '/' || media_id, quarantine_actor FROM media WHERE server_name <> {local} AND quarantined")
-compare("pushers per active user",
-        f"""SELECT user_name, count(*), count(*) FILTER (WHERE COALESCE(enabled, true))
-            FROM pushers WHERE user_name = ANY({users_arr}) GROUP BY 1""",
-        f"""SELECT user_id, count(*), count(*) FILTER (WHERE pusher_enabled)
-            FROM pushers WHERE user_id = ANY({users_arr}) GROUP BY 1""")
+compare("pushers of active users",
+        f"""SELECT user_name || ' ' || app_id || ' ' || pushkey, COALESCE(enabled, true), to_jsonb(p)->>'device_id'
+            FROM pushers p WHERE user_name = ANY({users_arr})""",
+        f"""SELECT user_id || ' ' || app_id || ' ' || pushkey, pusher_enabled, pusher_device_id
+            FROM pushers WHERE user_id = ANY({users_arr})""")
 # A sign-in matches the domain in lower case.
 compare("email addresses of active users",
         f"""SELECT split_part(address, '@', 1) || '@' || lower(split_part(address, '@', 2)), user_id
@@ -287,12 +287,14 @@ taken = [tuple(r) for r in q(tes, "SELECT subject, user_id FROM external_oidc_id
 strange = [link for link in taken if link not in own]
 print(f"links to sign-in providers of active users: {links} synapse, {len(taken)} asaroton, {len(strange)} unknown to synapse")
 problems += len(strange)
+# The import locks an account that waits for approval.
 compare("deactivation, admin, guest, lock and suspension per account",
         """SELECT name,
                   CASE deactivated WHEN 0 THEN 'active' WHEN 1 THEN 'deactivated' ELSE 'unknown' END,
                   CASE WHEN admin <> 0 THEN 'admin' ELSE 'non-admin' END,
                   CASE WHEN is_guest <> 0 THEN 'guest' ELSE 'non-guest' END,
-                  CASE WHEN (to_jsonb(u)->>'locked')::boolean THEN 'locked' ELSE 'open' END,
+                  CASE WHEN (to_jsonb(u)->>'locked')::boolean
+                         OR deactivated = 0 AND (to_jsonb(u)->>'approved')::boolean IS FALSE THEN 'locked' ELSE 'open' END,
                   CASE WHEN (to_jsonb(u)->>'suspended')::boolean THEN 'suspended' ELSE 'free' END
            FROM users u""",
         """SELECT user_id,
@@ -312,6 +314,15 @@ compare("rate limits per account",
         """SELECT user_id, GREATEST(COALESCE(messages_per_second, 0), 0), GREATEST(COALESCE(burst_count, 0), 0)
            FROM ratelimit_override""",
         "SELECT user_id, messages_per_second, burst_count FROM admin_account_rates")
+compare("messages between devices for other servers",
+        "SELECT destination, count(*) FROM device_federation_outbox GROUP BY 1",
+        """SELECT destination, count(*) FROM federation_outbox
+           WHERE kind = 'edu' AND edu_json->>'edu_type' = 'm.direct_to_device' GROUP BY 1""")
+compare("scheduled events",
+        f"""SELECT delay_id, room_id, event_type, state_key, delay, send_ts
+            FROM delayed_events d WHERE room_id = ANY({arr}) AND NOT is_processed AND to_jsonb(d)->>'origin_server_ts' IS NULL
+              AND user_localpart IN (SELECT split_part(substr(u, 2), ':', 1) FROM UNNEST({users_arr}) u)""",
+        "SELECT delay_id, room_id, event_type, state_key, delay_ms, running_since + delay_ms FROM delayed_events")
 compare("blocked rooms", "SELECT room_id, user_id FROM blocked_rooms", "SELECT room_id, operator_id FROM admin_room_blocks")
 compare("registration tokens",
         "SELECT token, uses_allowed, completed, expiry_time FROM registration_tokens",

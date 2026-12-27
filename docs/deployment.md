@@ -251,18 +251,27 @@ come along too, so that they can be read back, and so do open invitations and kn
 other servers. Deactivated accounts retain their
 IDs. For active users the importer copies the display name, avatar and any custom
 profile fields, including `m.tz`. It also copies sessions, keys, pushers, email addresses,
-dehydrated devices and thread subscriptions. An email address signs in when `asaroton.toml` has an
-`[email]` section. Uploads come along whoever made them, since a
-picture stays in its room when the account that sent it is deactivated. Clients
+dehydrated devices and thread subscriptions. Messages between devices that wait for another server,
+such as room keys, are sent by Asaroton in the same order. Events that a client scheduled come
+along; one whose time has passed is sent when Asaroton starts. An email address signs in when
+`asaroton.toml` has an `[email]` section. Uploads come along whoever made them, since a picture
+stays in its room when the account that sent it is deactivated. Clients
 can finish a pending upload at its original MXC URI within Asaroton's 24-hour
 window, measured from the time the client reserved the ID on Synapse. The
 comparison script checks each user's counts of pending and completed uploads.
 The rooms that an application service lists in a directory of its own come along when
 `asaroton.toml` names its registration; the importer reports the services it does not know.
 
+Asaroton has no approval of new accounts. An account that waits for it in Synapse is locked by the
+import, which lists these accounts. To let one in, an administrator unlocks it:
+`PUT /_synapse/admin/v2/users/<user ID>` with `{"locked": false}`.
+
 What administrators set comes along: locked, suspended and shadow-banned accounts, the
 account types `bot` and `support`, rate limits per account, blocked rooms, registration tokens,
-quarantined and protected media, and the reports that users made.
+quarantined and protected media, and the reports that users made. Where a ban also hid what the
+user had said in the room (Synapse's experimental MSC4293), those events come along redacted by that
+ban. Asaroton has no such bans itself: it does not hide messages of that user that it fetches from
+another server later.
 
 Links to an OpenID Connect provider come along when `asaroton.toml` names that provider under
 [`[[oauth.oidc_providers]]`](#link-an-external-openid-connect-account) during the import. Give it
@@ -280,21 +289,20 @@ The import counts these at the end, if there are any:
   their addresses;
 - phone numbers, since nothing here uses one;
 - links to sign-in providers that `asaroton.toml` does not name;
-- that an account waits for approval: here it can sign in, so lock the accounts that should not;
 - end dates of accounts, the version of the terms that an account agreed to, and account types
   other than `bot` and `support`;
-- bans that also hid everything the user had said in the room (Synapse's experimental MSC4293):
-  the messages are shown here, so redact those that should stay away;
 - the pictures of link previews and the copies of files on other servers. Both are fetched again
   when somebody needs them, so a file is lost when its server no longer has it;
-- events that a client had scheduled for later, messages between devices that wait for another
-  server, and events that an application service has not taken yet. Synapse sends these while it
-  runs: leave it running until the queues are empty, if you can.
+- events that an application service has not taken yet. Synapse sends these while it runs: leave it
+  running until the queue is empty, if you can;
+- scheduled events that an application service gave a time of their own.
 
-Not counted: presence, typing notifications, unread counts (they are made anew from the read
-receipts), and statistics such as the daily active users. Settings in `homeserver.yaml` do not come
-along either; set what you need in `asaroton.toml`. When Synapse has a `pepper` in its
-`password_config`, the imported passwords do not work, and everybody needs a new one: sessions go on.
+Not counted: which experimental features Synapse switched on for single accounts, and which events
+other servers had missed: they fetch those when the next event in the room reaches them. Nor
+presence, typing notifications, unread counts (they are made anew from the read receipts), and
+statistics such as the daily active users. Settings in `homeserver.yaml` do not come along either;
+set what you need in `asaroton.toml`. When Synapse has a `pepper` in its `password_config`, the
+imported passwords do not work, and everybody needs a new one: sessions go on.
 
 ## Federation
 

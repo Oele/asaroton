@@ -16,14 +16,19 @@ And what is easily forgotten:
     that was forgotten and joined again is there;
   * the email address signs in, and the link to a sign-in provider that the configuration names is
     there; the picture that a deactivated account put in a room is too;
+  * what a ban hid in a room stays hidden;
+  * an account that waits for approval is locked, and an administrator can let it in;
   * who is locked, suspended, shadow banned or a bot is so here; quarantined files stay away, also
     those of another server; reports, registration tokens, blocked rooms and rate limits;
+  * messages between devices that wait for a server that does not answer reach it, in their order;
+  * a scheduled event can be restarted, sent and cancelled, and one whose time has passed is sent;
   * the import says how much it left behind.
 
 Needs a binary with both backends, Docker and `openssl`. SYNAPSE_IMAGE names another Synapse.
 """
 import json
 import os
+import re
 import shutil
 import socketserver
 import subprocess
@@ -64,9 +69,10 @@ enable_registration: true
 enable_registration_without_verification: true
 report_stats: false
 trusted_key_servers: []
+max_event_delay_duration: 24h
 federation_verify_certificates: false
 ip_range_blacklist: []
-experimental_features: {msc3814_enabled: true, msc4306_enabled: true}
+experimental_features: {msc3814_enabled: true, msc4293_enabled: true, msc4306_enabled: true}
 app_service_config_files: [/data/bridge.yaml, /data/forgotten.yaml]
 rc_message: {per_second: 1000, burst_count: 1000}
 rc_registration: {per_second: 1000, burst_count: 1000}
@@ -212,7 +218,7 @@ def live(server):
     first = send(server, a, room, "the walrus was running", "t1")
     reply = send(server, b, room, "in the thread", "t2", **{"m.relates_to": {"rel_type": "m.thread", "event_id": first}})
     gone = send(server, a, room, "a secret pelican", "t3")
-    request(server, "PUT", f"/rooms/{q(room)}/redact/{q(gone)}/t4", a, {})
+    redaction = request(server, "PUT", f"/rooms/{q(room)}/redact/{q(gone)}/t4", a, {"reason": "private"})["event_id"]
     # Synapse also keeps a redaction by someone who may not redact the event it names: Bob's
     # is made to name a message of Alice.
     own = send(server, b, room, "bob takes this back", "t5")
@@ -236,7 +242,7 @@ def live(server):
         request(server, "PUT", f"/directory/list/appservice/{network}/{q(room)}", f"as_{service}", {"visibility": "public"})
     device = request(server, "GET", "/account/whoami", b)["device_id"]
     request(server, "PUT", f"/sendToDevice/m.test/{uuid.uuid4().hex}", a, {"messages": {bob: {device: {"box": 1}}}})
-    return dict(alice=alice, a=a, bob=bob, b=b, room=room, first=first, reply=reply, gone=gone, kept=kept, box=box,
+    return dict(alice=alice, a=a, bob=bob, b=b, room=room, first=first, reply=reply, gone=gone, redaction=redaction, kept=kept, box=box,
                 filter=chosen, media=urllib.parse.urlsplit(upload["content_uri"]))
 
 
@@ -274,6 +280,41 @@ def outside(server, there, left):
     left.update(theirs=theirs, rooms=rooms)
 
 
+def hall(server, left):
+    """What a client sees of the room with the bans: of each event the content and what hid it."""
+    chunk = request(server, "GET", f"/rooms/{q(left['hall'])}/messages?dir=b&limit=100", left["b"])["chunk"]
+    return {e["event_id"]: (e["type"], e["content"], e.get("unsigned", {}).get("redacted_because", {}).get("event_id")) for e in chunk}
+
+
+def bans(server, left):
+    """Bob bans two people with all that they said, and lets one in again. Alice may ban, and may
+    not redact: she bans somebody whose words stay."""
+    a, b = left["a"], left["b"]
+    people = {name: server.register(name) for name in ("mallory", "trudy", "victor")}
+    left["hall"] = room = request(server, "POST", "/createRoom", b, {
+        "preset": "public_chat", "name": "hall", "room_version": "11", "power_level_content_override": {
+            "users": {left["bob"]: 100, left["alice"]: 50}, "ban": 50, "redact": 75, "events": {"m.room.topic": 0}}})["room_id"]
+    request(server, "POST", f"/join/{q(room)}", a, {})
+    ban = lambda token, name: request(server, "POST", f"/rooms/{q(room)}/ban", token, {
+        "user_id": people[name][0], "reason": "enough", "org.matrix.msc4293.redact_events": True})
+    for name, by in (("mallory", b), ("trudy", b), ("victor", a)):
+        token = people[name][1]
+        request(server, "POST", f"/join/{q(room)}", token, {})
+        send(server, token, room, f"ptarmigan of {name}", "h1")
+        request(server, "PUT", f"/rooms/{q(room)}/state/m.room.topic", token, {"topic": f"topic of {name}"})
+        send(server, a, room, f"what is this, {name}?", f"h{name}")
+        ban(by, name)
+    request(server, "POST", f"/rooms/{q(room)}/unban", b, {"user_id": people["trudy"][0]})
+    request(server, "POST", f"/join/{q(room)}", people["trudy"][1], {})
+    send(server, people["trudy"][1], room, "trudy is sorry", "h2")
+    left["seen in the hall"] = seen = hall(server, left)
+    hidden = [kind for kind, _, by in seen.values() if by]
+    said = {content.get("body") for _, content, _ in seen.values()}
+    print("in Synapse, bans hid:", ", ".join(sorted(hidden)))
+    assert hidden and said >= {"ptarmigan of victor", "trudy is sorry"}, seen
+    assert not said & {"ptarmigan of mallory", "ptarmigan of trudy"}, seen
+
+
 def accounts(server, there, left):
     """What administrators and providers have to do with the accounts, and pictures."""
     a, b, back = left["a"], left["b"], left["rooms"]["back"]
@@ -289,7 +330,7 @@ def accounts(server, there, left):
         answer = json.loads(raw(server, "POST", "/_matrix/media/v3/upload?filename=picture.png", token, data))
         return answer["content_uri"].removeprefix("mxc://")
 
-    names = ("carol", "dora", "lena", "sven", "shady", "robot")
+    names = ("carol", "dora", "lena", "sven", "shady", "robot", "wendy")
     left.update({name: server.register(name) for name in names})
     account = lambda name: q(left[name][0])
     admin("PUT", f"/v2/users/{account('carol')}", {
@@ -298,6 +339,7 @@ def accounts(server, there, left):
                          {"auth_provider": "saml", "external_id": "carol-2"}]})
     admin("PUT", f"/v2/users/{account('lena')}", {"locked": True})
     admin("PUT", f"/v1/suspend/{account('sven')}", {"suspend": True})
+    sql(server, f"UPDATE users SET approved = false WHERE name = '{left['wendy'][0]}'")
     admin("POST", f"/v1/users/{account('shady')}/shadow_ban", {})
     admin("PUT", f"/v2/users/{account('robot')}", {"user_type": "bot"})
     admin("POST", f"/v1/users/{account('robot')}/override_ratelimit", {"messages_per_second": 7, "burst_count": 9})
@@ -334,6 +376,45 @@ def accounts(server, there, left):
                         "keys": {"curve25519:WAITING": "c", "ed25519:WAITING": "e"}, "signatures": {left["alice"]: {"ed25519:WAITING": "s"}}},
     }, a)
     assert status == 200, (status, answer)
+
+
+def waiting(server, there, left):
+    """What Synapse has still to send when it stops."""
+    refuse = re.compile(r"/_matrix/federation/v1/send/"), lambda handler, _m, _body: handler.answer(503, {"errcode": "M_UNKNOWN"})
+    there.put_routes.insert(0, refuse)
+    left["far"] = far = f"@far:{there.name}"
+    for n in range(3):
+        request(server, "PUT", f"/sendToDevice/m.test/{uuid.uuid4().hex}", left["a"], {"messages": {far: {"FAR": {"n": n}}}})
+    room = q(left["rooms"]["back"])
+    left["later"] = {name: request(server, "PUT", f"/rooms/{room}/send/m.room.message/{name}?org.matrix.msc4140.delay=3600000",
+                                   left["a"], {"msgtype": "m.text", "body": name})["delay_id"] for name in ("overdue", "wanted", "unwanted")}
+
+    def stopped():
+        there.put_routes.remove(refuse)
+        # As when the move takes two hours.
+        sql(server, f"UPDATE delayed_events SET send_ts = send_ts - 7200000 WHERE delay_id = '{left['later']['overdue']}'")
+    return stopped
+
+
+def verify_waiting(hs, left, there, since, say):
+    def reached():
+        edus = [edu for r in there.requests(since) for edu in r["body"].get("edus", []) if edu["edu_type"] == "m.direct_to_device"]
+        return [(e["content"]["sender"], e["content"]["type"], e["content"]["messages"][left["far"]]["FAR"]["n"]) for e in edus]
+    wait_for(lambda: len(reached()) >= 3, 20, 0.2)
+    say(reached() == [(left["alice"], "m.test", n) for n in range(3)],
+        f"the messages for a device on another server reach it, in their order ({reached()})")
+
+    a, later, path = left["a"], left["later"], "/_matrix/client/unstable/org.matrix.msc4140/delayed_events"
+    chunk = lambda: request(hs, "GET", f"/rooms/{q(left['rooms']['back'])}/messages?dir=b&limit=20", a)["chunk"]
+    said = lambda: [e["content"].get("body") for e in chunk() if e["content"].get("body") in later]
+    planned = lambda: {e["delay_id"]: e["delay"] for e in hs.req("GET", path, None, a)[1]["delayed_events"]}
+    say(wait_for(lambda: said() == ["overdue"], 20, 0.2), f"a scheduled event whose time has passed is sent ({said()})")
+    got = planned()
+    say(got == {later["wanted"]: 3600000, later["unwanted"]: 3600000}, f"the others are planned still ({got})")
+    did = [hs.req("POST", f"{path}/{later[name]}", {"action": action}, a)[0]
+           for name, action in (("wanted", "restart"), ("wanted", "send"), ("unwanted", "cancel"))]
+    say(did == [200] * 3 and wait_for(lambda: said() == ["wanted", "overdue"], 20, 0.2) and planned() == {},
+        f"and can be restarted, sent and cancelled ({did}, {said()}, {planned()})")
 
 
 def verify_outside(hs, left, resident, say):
@@ -378,6 +459,11 @@ def verify_accounts(hs, left, say):
     say(links == [{"auth_provider": ISSUER, "external_id": "carol-1"}], f"the link to the sign-in provider ({links})")
     refused = {name: hs.req("POST", "/_matrix/client/v3/createRoom", {}, left[name][1])[1].get("errcode") for name in ("lena", "sven")}
     say(refused == {"lena": "M_USER_LOCKED", "sven": "M_USER_SUSPENDED"}, f"the locked and the suspended account are so ({refused})")
+    create = lambda name: hs.req("POST", "/_matrix/client/v3/createRoom", {}, left[name][1])
+    before, _ = create("wendy")
+    hs.req("PUT", f"/_synapse/admin/v2/users/{q(left['wendy'][0])}", {"locked": False}, root)
+    after, _ = create("wendy")
+    say((before, after) == (401, 200), f"an account that waits for approval is locked until it gets that ({before}, {after})")
     marks = about("shady")["shadow_banned"], about("robot")["user_type"]
     say(marks == (True, "bot"), f"the shadow ban and the type of account ({marks})")
     say(about("dora")["deactivated"] is True, "the deactivated account is so")
@@ -425,7 +511,16 @@ def verify(hs, left, key, where):
     found = lambda words: [r["result"]["event_id"] for r in request(hs, "POST", "/search", a, {"search_categories": {
         "room_events": {"search_term": words}}})["search_categories"]["room_events"]["results"]]
     say(found("walrus run") == [left["first"]] and found("pelican") == [], "search")
-    say(request(hs, "GET", f"/rooms/{q(room)}/event/{q(left['gone'])}", a)["content"] == {}, "the redaction holds")
+    now, then = hall(hs, left), left["seen in the hall"]
+    wrong = {event_id: (then.get(event_id), now.get(event_id)) for event_id in then.keys() | now.keys()
+             if then.get(event_id) != now.get(event_id)}
+    say(not wrong, f"what bans hid in a room is as it was on Synapse ({wrong})")
+    say(len(found("ptarmigan")) == 1, f"and search does not find it ({found('ptarmigan')})")
+    gone = request(hs, "GET", f"/rooms/{q(room)}/event/{q(left['gone'])}", a)
+    say(gone["content"] == {}, "the redaction holds")
+    by = gone.get("unsigned", {}).get("redacted_because", {})
+    got = by.get("event_id"), by.get("sender"), by.get("content", {}).get("reason")
+    say(got == (left["redaction"], left["alice"], "private"), f"and the event says who did it, and why ({got})")
     say(request(hs, "GET", f"/rooms/{q(room)}/event/{q(left['kept'])}", a)["content"]["body"] == "alice keeps this",
         "a redaction by someone who may not redact the event does nothing")
     status, thread = hs.req("GET", f"/_matrix/client/v1/rooms/{q(room)}/relations/{q(left['first'])}/m.thread", None, a)
@@ -480,6 +575,9 @@ def bring_over(source, data, kind, work, storages, left, key, resident):
     check("no registration with that ID" in done.stdout and '"forgotten"' in done.stdout,
           f"{kind}: the import names the application service that is not configured")
     check("may not redact the event: 1\n" in done.stdout, f"{kind}: the import counts the redaction it left out")
+    waiting = done.stdout.partition("accounts that wait for approval, and are locked for that: ")[2].splitlines()
+    check(waiting[:1] and waiting[0].startswith("1. ") and waiting[1] == f"  {left['wendy'][0]}",
+          f"{kind}: the import names the account that waits for approval ({waiting[:2]})")
     behind = done.stdout.partition("left behind in Synapse:\n")[2]
     says = {what: what in behind for what in ("  1 phone numbers", "  1 copies of files of other servers",
                                              "  1 links to accounts of the sign-in provider \"saml\"")}
@@ -503,8 +601,10 @@ def bring_over(source, data, kind, work, storages, left, key, resident):
     hs = fedlab.Homeserver(work, [resident.peer], server_name=NAME, extra_config=services)
     hs.storage_url = target.url
     try:
+        since = resident.peer.count()
         hs.start(registration="enabled = true\nrequire_token = true")
         say = lambda ok, what: check(ok, f"{kind}: {what}")
+        verify_waiting(hs, left, resident.peer, since, say)
         verify_outside(hs, left, resident, say)
         verify_accounts(hs, left, say)
         verify(hs, left, key, kind)
@@ -533,8 +633,11 @@ def main():
         with within_reach(there, data), synapse(data, there) as source:
             left = live(source)
             outside(source, there, left)
+            bans(source, left)
             accounts(source, there, left)
+            stopped = waiting(source, there, left)
             docker("stop", source.container)
+            stopped()
             for kind in fedlab.BACKENDS:
                 work = root / kind
                 work.mkdir()

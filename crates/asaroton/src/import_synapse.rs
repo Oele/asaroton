@@ -38,6 +38,7 @@ use serde_json::{Value, json};
 use sqlx::{PgPool, Row, postgres::PgPoolOptions};
 
 use crate::config::Config;
+use administration::{number, text};
 
 mod accounts;
 mod administration;
@@ -52,6 +53,7 @@ mod profile_tests;
 mod push_rules;
 #[cfg(test)]
 mod state_tests;
+mod to_send;
 
 #[derive(Debug, clap::Args)]
 pub struct ImportArgs {
@@ -162,10 +164,12 @@ async fn import(config: &Config, args: &ImportArgs) -> anyhow::Result<()> {
     imp.users().await?;
     imp.email_addresses().await?;
     imp.sign_in_links(&config.oauth.oidc_providers).await?;
+    imp.accounts_to_approve().await?;
     imp.administration().await?;
     imp.sessions().await?;
     imp.e2ee().await?;
     imp.dehydrated_devices().await?;
+    imp.messages_to_other_servers().await?;
     imp.account_data().await?;
     imp.thread_subscriptions().await?;
     imp.push_rules().await?;
@@ -174,6 +178,7 @@ async fn import(config: &Config, args: &ImportArgs) -> anyhow::Result<()> {
     imp.appservice_directories(&appservices).await?;
     imp.events().await?;
     imp.waiting_redactions().await?;
+    imp.scheduled_events().await?;
     imp.state().await?;
     imp.memberships_and_extremities().await?;
     imp.receipts().await?;
@@ -776,6 +781,17 @@ impl Importer {
             let of_target = redactions.entry(r.get("redacts")).or_default();
             of_target.push(r.get("event_id"));
         }
+        // Bans that hid what the user had said in the room as well (MSC4293), up to the place in
+        // the stream where the user was let in again. Synapse writes one down when whoever
+        // banned may redact.
+        let mut bans = HashMap::new();
+        for row in self.rows_of("room_ban_redactions").await? {
+            let id = |column| text(&row, column).unwrap_or_default().to_owned();
+            let until = number(&row, "redact_end_ordering").unwrap_or(i64::MAX);
+            let ban = (id("redacting_event_id"), until);
+            bans.insert((id("room_id"), id("user_id")), ban);
+        }
+        let mut hidden = 0usize;
         let mut without_power = 0usize;
         let mut after = i64::MIN;
         let (mut total, mut skipped, mut redacted, mut rel, mut searchable) =
@@ -881,15 +897,22 @@ impl Importer {
                     because = Some(by);
                     break;
                 }
+                if because.is_none()
+                    && let Some((ban, until)) =
+                        bans.get(&(room_id.clone(), pdu.sender().to_string()))
+                    && stream <= *until
+                {
+                    because = Some(self.load_pdu(ban, rules).await);
+                    hidden += 1;
+                }
                 let (json, original_json) = match because {
                     Some(because) => {
                         match asaroton_core::redaction::redact_pdu(&pdu, rules, because.as_ref()) {
                             Ok(red) => {
                                 redacted += 1;
-                                let mut o = red.raw().clone();
-                                o.remove("unsigned");
                                 (
-                                    asaroton_core::canonical::to_string(&o),
+                                    // With the redaction: clients know a deleted message by it.
+                                    asaroton_core::canonical::to_string(red.raw()),
                                     // As when this server redacts: the content is gone.
                                     Some(asaroton_store::kept_of_redacted(&original)),
                                 )
@@ -1055,6 +1078,7 @@ impl Importer {
         println!(
             "events: {total} imported, {skipped} skipped, {redacted} redacted, {rel} relations, {searchable} searchable"
         );
+        println!("events redacted since a ban hid them: {hidden}");
         println!("redactions left out, as their senders may not redact the event: {without_power}");
         Ok(())
     }
@@ -1143,8 +1167,10 @@ impl Importer {
             .fetch_optional(&self.src)
             .await
             .ok()??;
-        let raw =
+        let mut raw =
             asaroton_core::canonical::from_str(&strip_nul(&row.get::<String, _>("json"))).ok()?;
+        // What Synapse noted there for itself.
+        raw.remove("unsigned");
         let eid = OwnedEventId::try_from(event_id).ok()?;
         Pdu::from_canonical_trusted(raw, rules, eid).ok()
     }
