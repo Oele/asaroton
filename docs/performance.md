@@ -114,6 +114,23 @@ is about 150 MB for 361,000 rooms. The first read holds no more than what stays 
 one query for every 20 rooms: 0.6 to 2 s for 7,221 rooms and 16 s for 72,201. A search that comes
 before it is done waits for it.
 
+## Public room list (2026-12-27)
+
+A page of the list takes two queries: one for the state events that its entries show, one that counts
+the members of its rooms. The rest of the state is not read, so what grows with the size of a room is
+the count.
+
+Measured with a `dev` build, on a machine that was busy with other work (load average 37-47 on 16
+cores). A page with five rooms of 20,001 members each, medians of 5 first and 80 later requests over
+ten starts of the server:
+
+| | SQLite | PostgreSQL |
+|---|---|---|
+| First request after a start | 36 ms (23-83) | 75 ms (64-83) |
+| Later requests | 32 ms | 60 ms |
+
+A page with one of those rooms takes 8 ms on SQLite and 13 ms on PostgreSQL (medians of 40).
+
 ## Follow-up ideas from the benchmark runs
 
 1. The incremental sync with new events still spends most of its statements per room (timeline,
