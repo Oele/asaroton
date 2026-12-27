@@ -10,6 +10,8 @@ use asaroton_store::now_ts;
 /// other servers are kept as long: they serve to recognise a message in a transaction that is
 /// sent again after an attempt that failed here (tracker issue 114).
 const RECEIVED_TRANSACTION_AGE: Duration = Duration::from_hours(24);
+/// How long it stays known where a server was found, after the time to look again.
+const OLD_DISCOVERY_AGE: Duration = Duration::from_hours(24);
 /// A destination failing for this long has its queue thinned out.
 const DEAD_AFTER: Duration = Duration::from_hours(7 * 24);
 const FIRST_RUN: Duration = Duration::from_mins(5);
@@ -59,6 +61,15 @@ async fn run(services: &Services) {
             );
         }
         Err(e) => tracing::error!(error = %e, "pruning the federation outbox failed"),
+    }
+    match services
+        .store
+        .prune_discovery(now - millis(OLD_DISCOVERY_AGE))
+        .await
+    {
+        Ok(0) => {}
+        Ok(rows) => tracing::debug!(rows, "forgot old results of server discovery"),
+        Err(e) => tracing::error!(error = %e, "pruning the results of server discovery failed"),
     }
     match services.store.prune_expired_sticky(now).await {
         Ok(0) => {}

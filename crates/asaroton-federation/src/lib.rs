@@ -27,6 +27,7 @@ pub mod inbound;
 pub mod join;
 pub mod keys;
 mod missing;
+pub mod notary;
 pub mod outbound;
 mod pending;
 mod policy;
@@ -135,6 +136,8 @@ pub struct Federation {
     foreign_room_events: dashmap::DashMap<ruma::OwnedRoomId, (u64, ruma::OwnedServerName)>,
     /// Signing keys that could not be obtained, and when that was last tried.
     key_misses: dashmap::DashMap<(ruma::OwnedServerName, String), std::time::Instant>,
+    /// Servers that were asked for their keys on behalf of others.
+    notary: notary::Notary,
     /// Invitations and knocks of our users that another server is asked about (see `pending`).
     asked_about: pending::AskedAbout,
     /// Policy servers that could not be reached, and when (see `policy`).
@@ -202,6 +205,7 @@ impl Federation {
             auth_misses: dashmap::DashMap::new(),
             foreign_room_events: dashmap::DashMap::new(),
             key_misses: dashmap::DashMap::new(),
+            notary: notary::Notary::default(),
             asked_about: pending::AskedAbout::default(),
             policy_down: dashmap::DashMap::new(),
             device_lists: device_lists::DeviceLists::default(),
@@ -241,6 +245,7 @@ impl Federation {
                 cache_owner
                     .key_misses
                     .retain(|_, at| at.elapsed() < keys::KEY_MISS_TTL);
+                cache_owner.notary.prune();
                 cache_owner
                     .policy_down
                     .retain(|_, at| at.elapsed() < std::time::Duration::from_mins(5));

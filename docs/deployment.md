@@ -440,7 +440,9 @@ proxy; Asaroton answers them with an error when delegation is on. Clients discov
 
 - `rate_limiting`: token buckets per client address (logins, registration), per access
   token (sends, joins, invites) and per user (link previews that have to be made), returning
-  `M_LIMIT_EXCEEDED` with `retry_after_ms`.
+  `M_LIMIT_EXCEEDED` with `retry_after_ms`. An application service that acts as one of its
+  users is counted per user, unless its registration has `rate_limited: false`; what it does
+  as itself is not counted.
 - `retention`: a periodic job purges non-state events older than a room's
   `m.room.retention` `max_lifetime` (or the configured default), by their own time and by when
   they came here. A room's own lifetime is

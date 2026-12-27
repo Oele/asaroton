@@ -34,14 +34,13 @@ pub(super) async fn advance(tx: &mut SqliteConnection, stream: SyncStream) -> Re
 
 impl SqliteStore {
     /// Last event position delivered to an application service.
-    pub async fn appservice_position(&self, appservice_id: &str) -> Result<StreamOrdering> {
+    pub async fn appservice_position(&self, appservice_id: &str) -> Result<Option<StreamOrdering>> {
         Ok(sqlx::query_scalar(
             "SELECT stream_ordering FROM appservice_positions WHERE appservice_id = ?",
         )
         .bind(appservice_id)
         .fetch_optional(&self.readers)
-        .await?
-        .unwrap_or(0))
+        .await?)
     }
 
     pub async fn set_appservice_position(

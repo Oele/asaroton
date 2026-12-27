@@ -678,8 +678,8 @@ pub trait EventStore: Send + Sync {
         room_ids: &[OwnedRoomId],
         event_types: Option<&[String]>,
     ) -> Result<std::collections::HashMap<OwnedRoomId, StreamOrdering>>;
-    /// The last stream position delivered to an appservice (0 if none).
-    async fn appservice_position(&self, appservice_id: &str) -> Result<StreamOrdering>;
+    /// The last stream position delivered to an appservice; `None` for one that is new here.
+    async fn appservice_position(&self, appservice_id: &str) -> Result<Option<StreamOrdering>>;
     async fn set_appservice_position(
         &self,
         appservice_id: &str,
@@ -1562,6 +1562,9 @@ pub trait FederationStore: FederationDiagnostics + Send + Sync {
 
     async fn get_discovery(&self, server_name: &ServerName) -> Result<Option<DiscoveryEntry>>;
     async fn set_discovery(&self, entry: &DiscoveryEntry) -> Result<()>;
+    /// Forget where servers were found, of the results that ran out by `now`. Returns the number
+    /// of rows deleted.
+    async fn prune_discovery(&self, now: Ts) -> Result<u64>;
 
     /// Stripped state from a remote invite, or from `via`, the server that took a knock.
     async fn set_invite_state(

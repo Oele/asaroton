@@ -1,10 +1,10 @@
 //! Server-Server API handlers.
 
 use asaroton_core::Pdu;
-use asaroton_federation::join::PduFederationJson;
+use asaroton_federation::{join::PduFederationJson, notary::NotaryQuery};
 use axum::{Json, Router, extract::State, response::IntoResponse};
 use ruma::{
-    CanonicalJsonObject, OwnedEventId, RoomVersionId, UInt,
+    CanonicalJsonObject, MilliSecondsSinceUnixEpoch, OwnedEventId, RoomVersionId, UInt,
     api::federation::{
         authenticated_media as fed_media,
         authorization::get_event_authorization,
@@ -296,19 +296,13 @@ pub async fn notary_query_single(
     req: Ruma<get_remote_server_keys::v2::Request>,
 ) -> Result<get_remote_server_keys::v2::Response> {
     let fed = app.fed()?;
-    let min = i64::try_from(u64::from(req.body.minimum_valid_until_ts.0)).unwrap_or(0);
-    let keys = fed
-        .notary_keys_for(&req.body.server_name, &[], min)
-        .await
-        .map_err(fed_err)?;
-    Ok(get_remote_server_keys::v2::Response::new(
-        keys.into_iter()
-            .filter_map(|k| {
-                serde_json::value::to_raw_value(&asaroton_core::canonical::to_json_value(k)).ok()
-            })
-            .map(ruma::serde::Raw::from_json)
-            .collect(),
-    ))
+    let query = NotaryQuery {
+        server: req.body.server_name,
+        key_ids: Vec::new(),
+        valid_until: millis(req.body.minimum_valid_until_ts),
+    };
+    let keys = fed.notary_answer_for(query).await.map_err(fed_err)?;
+    Ok(get_remote_server_keys::v2::Response::new(keys))
 }
 
 pub async fn notary_query_batch(
@@ -316,28 +310,30 @@ pub async fn notary_query_batch(
     req: Ruma<get_remote_server_keys_batch::v2::Request>,
 ) -> Result<get_remote_server_keys_batch::v2::Response> {
     let fed = app.fed()?;
-    let mut out = Vec::new();
-    for (server, criteria) in &req.body.server_keys {
-        let min = criteria
+    let queries = req.body.server_keys.into_iter().map(|(server, criteria)| {
+        let valid_until = criteria
             .values()
             .filter_map(|c| c.minimum_valid_until_ts)
-            .map(|t| i64::try_from(u64::from(t.0)).unwrap_or(0))
+            .map(millis)
             .max()
             // The field is optional; without it the notary's current time counts, so that
             // a cached document that has run out is refreshed before it is handed out.
             .unwrap_or_else(asaroton_store::now_ts);
-        let wanted: Vec<String> = criteria.keys().map(ToString::to_string).collect();
-        if let Ok(keys) = fed.notary_keys_for(server, &wanted, min).await {
-            for k in keys {
-                if let Ok(raw) =
-                    serde_json::value::to_raw_value(&asaroton_core::canonical::to_json_value(k))
-                {
-                    out.push(ruma::serde::Raw::from_json(raw));
-                }
-            }
+        NotaryQuery {
+            server,
+            key_ids: criteria.keys().map(ToString::to_string).collect(),
+            valid_until,
         }
-    }
-    Ok(get_remote_server_keys_batch::v2::Response::new(out))
+    });
+    let keys = fed
+        .notary_answer(queries.collect())
+        .await
+        .map_err(fed_err)?;
+    Ok(get_remote_server_keys_batch::v2::Response::new(keys))
+}
+
+fn millis(ts: MilliSecondsSinceUnixEpoch) -> i64 {
+    i64::try_from(u64::from(ts.0)).unwrap_or(0)
 }
 
 // ---------------------------------------------------------------- transactions

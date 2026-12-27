@@ -5749,6 +5749,13 @@ async fn a_deactivation_notes_what_is_left_to_do(pool: PgPool) {
     check_departures(&PostgresStore::from_pool(pool)).await;
 }
 
+include!("fixtures/discovery.rs");
+
+#[sqlx::test(migrations = "./migrations")]
+async fn old_results_of_discovery_are_forgotten(pool: PgPool) {
+    check_prune_discovery(&PostgresStore::from_pool(pool)).await;
+}
+
 include!("fixtures/user_keys.rs");
 
 #[sqlx::test(migrations = "./migrations")]
@@ -6300,4 +6307,12 @@ mod media_copies;
 #[sqlx::test(migrations = "./migrations")]
 async fn an_upload_is_never_among_the_copies_to_remove(pool: PgPool) {
     media_copies::check(&PostgresStore::from_pool(pool)).await;
+}
+
+#[path = "fixtures/placed_outlier.rs"]
+mod placed_outlier;
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_event_that_gets_its_place_later_is_found_there(pool: PgPool) {
+    placed_outlier::check(&PostgresStore::from_pool(pool)).await;
 }

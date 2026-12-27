@@ -435,3 +435,15 @@ async fn relations_and_threads_survive_reopen() {
     }
     conn.close().await.unwrap();
 }
+
+#[path = "../../../tests/fixtures/placed_outlier.rs"]
+mod placed_outlier;
+
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_placed_test"]
+async fn an_event_that_gets_its_place_later_is_found_there() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    let db = MySqlStore::connect(&url, 2).await.unwrap();
+    placed_outlier::check(&db).await;
+    db.close().await;
+}

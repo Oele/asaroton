@@ -504,7 +504,10 @@ impl Federation {
         }))
     }
 
-    async fn fetch_keys_direct(&self, server_name: &ServerName) -> Result<CanonicalJsonObject> {
+    pub(crate) async fn fetch_keys_direct(
+        &self,
+        server_name: &ServerName,
+    ) -> Result<CanonicalJsonObject> {
         let resp = self
             .client
             .get_json(server_name, "/_matrix/key/v2/server")
@@ -527,13 +530,12 @@ impl Federation {
             .collect()
     }
 
-    /// Verify a `ServerSigningKeys` response against itself and store its keys.
-    async fn store_fetched_keys(
-        &self,
+    /// Verify a `ServerSigningKeys` response against itself and give its keys, as they are stored.
+    pub(crate) fn checked_keys(
         server_name: &ServerName,
         fetched_from: &ServerName,
         keys: CanonicalJsonObject,
-    ) -> Result<()> {
+    ) -> Result<Vec<RemoteVerifyKey>> {
         let key_json = asaroton_core::canonical::to_string(&keys);
         if key_json.len() > MAX_KEY_DOCUMENT_BYTES {
             return Err(Error::Protocol(format!(
@@ -614,6 +616,17 @@ impl Federation {
                 key_json: key_json.clone(),
             });
         }
+        Ok(rows)
+    }
+
+    /// Verify a `ServerSigningKeys` response against itself and store its keys.
+    pub(crate) async fn store_fetched_keys(
+        &self,
+        server_name: &ServerName,
+        fetched_from: &ServerName,
+        keys: CanonicalJsonObject,
+    ) -> Result<()> {
+        let rows = Self::checked_keys(server_name, fetched_from, keys)?;
         // Keys that a server no longer has are kept, for the events they signed: up to a limit.
         let _turn = self.services.server_keys_turn(server_name).await;
         let held = self.services.store.remote_verify_keys(server_name).await?;
@@ -621,56 +634,14 @@ impl Federation {
             .iter()
             .filter(|k| !rows.iter().any(|r| r.key_id == k.key_id));
         let kept: usize = kept.map(|k| k.key_json.len()).sum();
-        if kept + rows.len() * key_json.len() > MAX_STORED_SERVER_KEY_BYTES {
+        let new: usize = rows.iter().map(|k| k.key_json.len()).sum();
+        if kept + new > MAX_STORED_SERVER_KEY_BYTES {
             return Err(Error::Protocol(format!(
                 "{server_name} has more keys here than are kept for one server"
             )));
         }
         self.services.store.store_remote_verify_keys(rows).await?;
         Ok(())
-    }
-
-    /// Notary: the cached key responses we hold for a server (`POST /key/v2/query`), with the
-    /// keys in `wanted`: one that is not held is looked for, whatever else is.
-    pub async fn notary_keys_for(
-        &self,
-        server_name: &ServerName,
-        wanted: &[String],
-        min_valid_until: i64,
-    ) -> Result<Vec<CanonicalJsonObject>> {
-        crate::check_server(&self.services, server_name)?;
-        if server_name == self.services.config.server_name {
-            return Ok(vec![self.our_server_keys().await?]);
-        }
-        let mut cached = self.services.store.remote_verify_keys(server_name).await?;
-        let lacks_one = wanted
-            .iter()
-            .any(|id| !cached.iter().any(|k| k.key_id.as_str() == id));
-        if cached.is_empty()
-            || lacks_one
-            || cached.iter().all(|k| k.valid_until_ts < min_valid_until)
-        {
-            let _ = self
-                .fetch_server_keys(server_name, wanted, min_valid_until)
-                .await;
-            cached = self.services.store.remote_verify_keys(server_name).await?;
-        }
-        // All rows from one fetch share the same signed response JSON; de-duplicate. Each
-        // document goes out with our own signature added: that is what makes it a notary's
-        // answer, and servers that check it (Synapse does) refuse a document without one.
-        let mut seen = std::collections::BTreeSet::new();
-        let mut out = Vec::new();
-        for k in cached {
-            if seen.insert(k.key_json.clone())
-                && let Ok(mut obj) = asaroton_core::canonical::from_str(&k.key_json)
-            {
-                self.services
-                    .signing_key
-                    .sign_json(&self.services.config.server_name, &mut obj)?;
-                out.push(obj);
-            }
-        }
-        Ok(out)
     }
 
     /// The keys of a notary itself, for checking its signature on what it hands out. Only

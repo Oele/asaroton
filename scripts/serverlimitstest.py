@@ -78,16 +78,18 @@ def run(hs, peers):
             return doc
 
         member.server_keys = keys
-        # More validity than there is: a fresh look in any case.
-        far = int(time.time() * 1000) + 10**12 + count
+        # A request signed with a key that is not known here: a fresh look in any case.
+        auth = f'X-Matrix origin="{member.name}",destination="{fedlab.SERVER_NAME}",key="ed25519:x{count}_0",sig="{b64(bytes(64))}"'
+        request = urllib.request.Request(f"{hs.fed}/_matrix/federation/v1/query/profile?user_id={q(alice)}", headers={"Authorization": auth})
         try:
-            urllib.request.urlopen(f"{hs.fed}/_matrix/key/v2/query/{q(member.name)}?minimum_valid_until_ts={far}", timeout=60).read()
+            urllib.request.urlopen(request, timeout=60).read()
         except urllib.error.HTTPError as e:
             e.read()
         del member.server_keys
         [[rows]] = query(f"SELECT count(*) FROM remote_server_keys WHERE server_name = '{member.name}'")
         return int(rows)
 
+    member.join(hs.fed, room("public_chat"), "early")
     few, many = key_rows(10), key_rows(1000)
     check(few == 11, f"a document with 11 keys is stored ({few} rows)")
     check(many == few, f"one with 1001 keys is not ({many} rows)")

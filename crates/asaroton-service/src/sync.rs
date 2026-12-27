@@ -1874,9 +1874,17 @@ pub fn receipts_content(
     receipts: Vec<asaroton_store::Receipt>,
     user: &UserId,
 ) -> serde_json::Map<String, Value> {
+    receipts_content_for(receipts, |reader| reader == user)
+}
+
+/// [`receipts_content`] for who may see the private receipts of the users that `own` says.
+pub fn receipts_content_for(
+    receipts: Vec<asaroton_store::Receipt>,
+    own: impl Fn(&UserId) -> bool,
+) -> serde_json::Map<String, Value> {
     let mut content: serde_json::Map<String, Value> = serde_json::Map::new();
     for r in receipts {
-        if r.receipt_type == "m.read.private" && r.user_id != *user {
+        if r.receipt_type == "m.read.private" && !own(&r.user_id) {
             continue;
         }
         let by_type = content

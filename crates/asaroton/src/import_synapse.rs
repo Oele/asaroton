@@ -170,6 +170,7 @@ async fn import(config: &Config, args: &ImportArgs) -> anyhow::Result<()> {
     if let Some(path) = &args.signing_key {
         imp.signing_key(path).await?;
     }
+    imp.appservice_positions(&appservices).await?;
     imp.sequences().await?;
     println!("import finished");
     imp.src.close().await;
@@ -1430,6 +1431,23 @@ impl Importer {
             anyhow::bail!("no ed25519 key found in {}", path.display());
         }
         println!("signing keys: {n}");
+        Ok(())
+    }
+
+    /// The application services had the events that come along from Synapse: they go on after
+    /// those.
+    async fn appservice_positions(&self, appservices: &[Registration]) -> anyhow::Result<()> {
+        let ids: Vec<&str> = appservices.iter().map(|a| a.id.as_str()).collect();
+        let n = sqlx::query(
+            "INSERT INTO appservice_positions (appservice_id, stream_ordering)
+             SELECT id, (SELECT GREATEST(max(stream_ordering), 0) FROM events) FROM UNNEST($1::text[]) AS id
+             ON CONFLICT (appservice_id) DO UPDATE SET stream_ordering = EXCLUDED.stream_ordering",
+        )
+        .bind(&ids)
+        .execute(&self.dst)
+        .await?
+        .rows_affected();
+        println!("positions of application services: {n}");
         Ok(())
     }
 

@@ -177,7 +177,7 @@ async fn not_found() -> Response {
 /// with its connection, or it would go on waiting for a client that has already asked again.
 /// That, and every GET, can still be dropped anywhere; what they write has to take that, and
 /// where it is more than one statement (history fetched from other servers) it gets a task
-/// of its own there.
+/// of its own there. A POST that only asks (see [`only_asks`]) is like a GET.
 ///
 /// Nothing ends such a task early: a request that is seen through takes as long as it takes,
 /// which is bounded by the time limits on what it asks of other servers. A server that is
@@ -192,6 +192,7 @@ async fn see_writes_through(
 ) -> Response {
     if matches!(*req.method(), http::Method::GET | http::Method::HEAD)
         || waits_for_news(req.uri().path())
+        || only_asks(req.uri().path())
     {
         return next.run(req).await;
     }
@@ -217,6 +218,11 @@ async fn see_writes_through(
 /// something to tell.
 fn waits_for_news(path: &str) -> bool {
     path == crate::client::sliding_sync::PATH || path == crate::client::sliding_sync_v4::PATH
+}
+
+/// Whether a request that is not a GET only asks for something: the keys of a list of servers.
+fn only_asks(path: &str) -> bool {
+    path == "/_matrix/key/v2/query"
 }
 
 /// Answer CORS preflight requests and stamp CORS headers on every response.
@@ -319,6 +325,8 @@ mod tests {
         // `/v4/sync` has its `pos` and `timeout` in the body.
         let v4 = crate::client::sliding_sync_v4::PATH;
         assert_eq!(hang_up(http::Method::POST, v4, "").await, 0);
+        let keys = "/_matrix/key/v2/query";
+        assert_eq!(hang_up(http::Method::POST, keys, "").await, 0);
     }
 
     #[tokio::test]

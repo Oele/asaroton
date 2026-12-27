@@ -89,6 +89,12 @@ impl Appservice {
         user == self.sender || self.users.iter().any(|n| n.regex.is_match(user.as_str()))
     }
 
+    /// Whether the rate limits count what the appservice does as `user`. They never count what
+    /// it does as itself.
+    pub fn is_rate_limited(&self, user: &UserId) -> bool {
+        self.rate_limited && user != self.sender
+    }
+
     /// Whether `user` is the appservice's sender or in one of its exclusive user namespaces.
     pub fn owns_user(&self, user: &UserId) -> bool {
         user == self.sender

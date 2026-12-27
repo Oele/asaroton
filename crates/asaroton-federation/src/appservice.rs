@@ -17,6 +17,8 @@ use crate::{Federation, url_preview::plain_http};
 
 /// Events per transaction.
 const BATCH: usize = 100;
+/// Receipts per transaction.
+const RECEIPTS: usize = 1000;
 const MIN_RETRY: Duration = Duration::from_secs(1);
 const MAX_RETRY: Duration = Duration::from_secs(300);
 
@@ -190,7 +192,7 @@ struct Batch {
     upto: Option<i64>,
     /// Where the ephemeral streams go on after it.
     ephemeral: EphemeralCursor,
-    /// Whether more events may be waiting.
+    /// Whether more events or receipts may be waiting.
     more: bool,
 }
 
@@ -198,6 +200,10 @@ async fn worker(services: Arc<Services>, a: Arc<Appservice>) {
     let services: &Services = &services;
     let mut rx = services.notifier.subscribe();
     let mut retry = MIN_RETRY;
+    while let Err(e) = start_at_now(services, &a).await {
+        tracing::warn!(appservice = %a.id, error = %e, "cannot tell where an appservice is in the event stream");
+        tokio::time::sleep(MIN_RETRY).await;
+    }
     let mut ephemeral = EphemeralCursor {
         typing: services.typing.position(),
         receipts: services
@@ -229,6 +235,16 @@ async fn worker(services: Arc<Services>, a: Arc<Appservice>) {
             }
         }
     }
+}
+
+/// An appservice that is new here is told what happens from now on, not what was here before.
+async fn start_at_now(services: &Services, a: &Appservice) -> ServiceResult<()> {
+    let store = &services.store;
+    if store.appservice_position(&a.id).await?.is_none() {
+        let now = store.stream_positions().await?.events;
+        store.set_appservice_position(&a.id, now).await?;
+    }
+    Ok(())
 }
 
 /// Send the next batch of interesting events; `Ok(true)` if there may be more.
@@ -290,9 +306,10 @@ async fn next_batch(
     cursor: EphemeralCursor,
 ) -> ServiceResult<Batch> {
     let position = services.store.appservice_position(&a.id).await?;
+    let position = position.unwrap_or_default();
     let open_key = open_transaction_key(a);
     let open_upto = services.store.appservice_position(&open_key).await?;
-    let open_upto = (open_upto > position).then_some(open_upto);
+    let open_upto = open_upto.filter(|upto| *upto > position);
     let events = services
         .store
         .events_for_appservices(position, open_upto, BATCH, &services.config.server_name)
@@ -318,7 +335,8 @@ async fn next_batch(
     }
     // Ephemeral data (typing, receipts, presence) for appservices that asked for it.
     let mut ephemeral: Vec<Value> = Vec::new();
-    let now = if open_upto.is_some() {
+    let mut more_receipts = false;
+    let mut now = if open_upto.is_some() {
         // What an earlier server put into this transaction is not known any more, and what is
         // new would be passed over by an appservice that has had it: that comes next.
         cursor
@@ -342,16 +360,24 @@ async fn next_batch(
             }
         }
         let mut by_room: HashMap<OwnedRoomId, Vec<asaroton_store::Receipt>> = HashMap::new();
-        for r in services.store.receipts_since(cursor.receipts, 1000).await? {
-            // Not past the position the cursor moves to: what lies above it comes next time.
-            if r.receipt_type == "m.read.private" || r.stream_id > now.receipts {
-                continue;
-            }
+        let store = &services.store;
+        let mut receipts = store.receipts_since(cursor.receipts, RECEIPTS).await?;
+        if receipts.len() == RECEIPTS
+            && let Some(last) = receipts.last()
+            && last.stream_id < now.receipts
+        {
+            now.receipts = last.stream_id;
+            more_receipts = true;
+        }
+        // Not past the position the cursor moves to: what lies above it comes next time.
+        receipts.retain(|r| r.stream_id <= now.receipts);
+        for r in receipts {
             by_room.entry(r.room_id.clone()).or_default().push(r);
         }
         for (room, receipts) in by_room {
             if interests.of_room(&room).await?.now() {
-                let content = asaroton_service::sync::receipts_content(receipts, &a.sender);
+                let own = |user: &UserId| a.controls_user(user);
+                let content = asaroton_service::sync::receipts_content_for(receipts, own);
                 if !content.is_empty() {
                     ephemeral
                         .push(json!({ "type": "m.receipt", "room_id": room, "content": content }));
@@ -359,17 +385,16 @@ async fn next_batch(
             }
         }
         for (user, entry) in services.presence.changed_since(cursor.presence) {
-            // Presence of the appservice's own users, and of anyone sharing a room with its
-            // sender.
-            let relevant = a.controls_user(&user) || {
-                let mine = services.store.rooms_for_user(&a.sender, "join").await?;
-                services
-                    .store
-                    .rooms_for_user(&user, "join")
-                    .await?
-                    .iter()
-                    .any(|r| mine.contains(r))
-            };
+            // Of the appservice's own users, and of anyone in a room it is interested in.
+            let mut relevant = a.controls_user(&user);
+            if !relevant {
+                for room in services.store.rooms_for_user(&user, "join").await? {
+                    if interests.of_room(&room).await?.now() {
+                        relevant = true;
+                        break;
+                    }
+                }
+            }
             if relevant {
                 ephemeral.push(asaroton_service::presence::presence_event(&user, &entry));
             }
@@ -400,7 +425,7 @@ async fn next_batch(
         transaction,
         upto,
         ephemeral: now,
-        more: full || open_upto.is_some(),
+        more: full || more_receipts || open_upto.is_some(),
     })
 }
 

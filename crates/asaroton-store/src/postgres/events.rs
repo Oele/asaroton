@@ -165,7 +165,9 @@ async fn persist_one(
             .fetch_one(&mut *conn)
             .await?;
             // The text of a redacted event stays out of the indexes, whatever copy came in now.
-            if accepted_after_all && !row.get::<bool, _>("redacted") {
+            if !accepted_after_all {
+                move_index_rows(&mut *conn, pdu.event_id(), new_ordering).await?;
+            } else if !row.get::<bool, _>("redacted") {
                 index_event(&mut *conn, pdu, new_ordering, keep_plaintext).await?;
             }
             if !ev.soft_failed && !pdu.rejected() {
@@ -1165,14 +1167,14 @@ impl EventStore for PostgresStore {
         Ok(out)
     }
 
-    async fn appservice_position(&self, appservice_id: &str) -> Result<StreamOrdering> {
-        let row = sqlx::query(
+    async fn appservice_position(&self, appservice_id: &str) -> Result<Option<StreamOrdering>> {
+        let position = sqlx::query_scalar(
             "SELECT stream_ordering FROM appservice_positions WHERE appservice_id = $1",
-        )
-        .bind(appservice_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.map_or(0, |r| r.get::<i64, _>(0)))
+        );
+        Ok(position
+            .bind(appservice_id)
+            .fetch_optional(&self.pool)
+            .await?)
     }
 
     async fn set_appservice_position(
