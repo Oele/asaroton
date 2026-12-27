@@ -493,6 +493,12 @@ pub(crate) fn token_from(headers: &http::HeaderMap, query: Option<&str>) -> Opti
     None
 }
 
+/// Whom an application service acts as (`?user_id=`), when it says so.
+pub(crate) fn acting_as(query: Option<&str>) -> Option<String> {
+    let user = |pair: &str| pair.strip_prefix("user_id=").and_then(percent_decode);
+    query?.split('&').find_map(user)
+}
+
 /// The signed-in user of a request to an endpoint that ruma declares without authentication,
 /// for the few where a token still matters when there is one (client `GET /publicRooms` that
 /// names another server). `None` without a token; an unknown token is an error, as elsewhere.
@@ -625,11 +631,7 @@ where
         let mut sender = sender;
         if let Some(s) = sender.as_mut()
             && let Some(as_id) = s.appservice_id.clone()
-            && let Some(query) = req.uri().query()
-            && let Some(raw_user) = query
-                .split('&')
-                .find_map(|kv| kv.strip_prefix("user_id="))
-                .and_then(percent_decode)
+            && let Some(raw_user) = acting_as(req.uri().query())
         {
             let user = ruma::OwnedUserId::try_from(raw_user.as_str())
                 .map_err(|_| Error::invalid_param("Invalid user_id."))?;

@@ -1,6 +1,6 @@
 //! Request rate limiting: token buckets per client address (logins, registrations) or per
-//! access token (sending, joining, inviting). Exceeding a bucket answers `M_LIMIT_EXCEEDED`
-//! with `retry_after_ms`, as the spec requires.
+//! access token (sending, joining, inviting); each user of an application service has its own.
+//! Exceeding a bucket answers `M_LIMIT_EXCEEDED` with `retry_after_ms`, as the spec requires.
 
 use std::{
     net::SocketAddr,
@@ -15,9 +15,15 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use dashmap::DashMap;
-use ruma::api::error::{ErrorKind, LimitExceededErrorData, RetryAfter};
+use ruma::{
+    OwnedUserId,
+    api::error::{ErrorKind, LimitExceededErrorData, RetryAfter},
+};
 
-use crate::AppState;
+use crate::{
+    AppState,
+    extract::{acting_as, token_from},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Class {
@@ -148,14 +154,6 @@ fn classify(method: &Method, path: &str) -> Option<Class> {
     }
 }
 
-fn bearer(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::trim)
-}
-
 /// The client's address: the peer's, or behind a trusted reverse proxy the LAST entry of
 /// `X-Forwarded-For`, the one that proxy added. Entries before it come from the client or
 /// proxies nobody vouches for (a proxy that appends, like nginx's `$proxy_add_x_forwarded_for`
@@ -210,12 +208,21 @@ pub async fn middleware(
     let Some(class) = classify(req.method(), req.uri().path()) else {
         return next.run(req).await;
     };
-    let token = bearer(req.headers()).map(str::to_owned);
-    // Appservices that opted out of rate limiting are exempt.
-    if let Some(t) = &token
-        && app.appservices.by_token(t).is_some_and(|a| !a.rate_limited)
-    {
-        return next.run(req).await;
+    let query = req.uri().query();
+    let token = token_from(req.headers(), query);
+    // The users of an appservice are counted one by one, and the appservice itself is not, nor
+    // are the users of one that opted out.
+    let mut masqueraded = None;
+    if let Some(service) = token.as_deref().and_then(|t| app.appservices.by_token(t)) {
+        let user = match acting_as(query) {
+            // One that it may not act as is refused later on.
+            Some(user) => (OwnedUserId::try_from(user).ok()).filter(|u| service.controls_user(u)),
+            None => Some(service.sender.clone()),
+        };
+        if (user.as_deref()).is_some_and(|user| !service.is_rate_limited(user)) {
+            return next.run(req).await;
+        }
+        masqueraded = user;
     }
     let (mut rate, mut key) = match class {
         // Not told by the path: a preview made before costs nothing.
@@ -240,9 +247,10 @@ pub async fn middleware(
                 Class::Join => limits.joins,
                 _ => limits.invites,
             };
-            let key = match &token {
-                Some(t) => format!("tok:{}", token_key(t)),
-                None => format!(
+            let key = match (&masqueraded, &token) {
+                (Some(user), _) => format!("user:{user}"),
+                (None, Some(t)) => format!("tok:{}", token_key(t)),
+                (None, None) => format!(
                     "ip:{}",
                     client_ip(req.headers(), addr, limits.trust_x_forwarded_for)
                 ),
@@ -250,21 +258,24 @@ pub async fn middleware(
             (rate, key)
         }
     };
-    if !matches!(class, Class::Login | Class::Register)
-        && app.has_account_rates().await
-        && let Some(token) = token
-        && let Ok(sender) = app.auth.authenticate(&token).await
-        && let Some((per_second, burst)) = app.account_rate(&sender.user_id).await
-    {
-        if per_second == 0 {
-            return next.run(req).await;
-        }
-        rate = Rate {
-            per_second: f64::from(per_second),
-            burst,
+    if !matches!(class, Class::Login | Class::Register) && app.has_account_rates().await {
+        let user = match (masqueraded, token) {
+            (None, Some(token)) => (app.auth.authenticate(&token).await.ok()).map(|s| s.user_id),
+            (user, _) => user,
         };
-        // Additional devices for an overridden account share its allowance.
-        key = format!("user:{}", sender.user_id);
+        if let Some(user) = user
+            && let Some((per_second, burst)) = app.account_rate(&user).await
+        {
+            if per_second == 0 {
+                return next.run(req).await;
+            }
+            rate = Rate {
+                per_second: f64::from(per_second),
+                burst,
+            };
+            // Additional devices for an overridden account share its allowance.
+            key = format!("user:{user}");
+        }
     }
     match app.limiter.check(class, &key, rate) {
         Ok(()) => next.run(req).await,
@@ -296,7 +307,7 @@ pub(crate) async fn preview_counter<'a>(
         || app
             .appservices
             .by_token(&sender.token)
-            .is_some_and(|a| !a.rate_limited)
+            .is_some_and(|a| !a.is_rate_limited(&sender.user_id))
         || matches!(app.account_rate(&sender.user_id).await, Some((0, _)));
     let key = format!("user:{}", sender.user_id);
     move || {
