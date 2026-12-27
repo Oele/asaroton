@@ -24,10 +24,12 @@ fn entry(ty: String, key: String, id: String) -> Result<CurrentStateEntry> {
     })
 }
 
-const KEY_FILTER: &str =
-    "AND EXISTS (SELECT 1 FROM JSON_TABLE(?, '$[*]' COLUMNS (
+/// By the hashes, which are what the index has: without them every member of the room is read.
+const KEY_FILTER: &str = "AND EXISTS (SELECT 1 FROM JSON_TABLE(?, '$[*]' COLUMNS (
         ty LONGTEXT CHARACTER SET utf8mb4 PATH '$[0]', sk LONGTEXT CHARACTER SET utf8mb4 PATH '$[1]'
-     )) AS wanted WHERE s.event_type = CAST(wanted.ty AS BINARY) AND s.state_key = CAST(wanted.sk AS BINARY))";
+     )) AS wanted WHERE s.type_hash = UNHEX(SHA2(CAST(wanted.ty AS BINARY),256))
+       AND s.key_hash = UNHEX(SHA2(CAST(wanted.sk AS BINARY),256))
+       AND s.event_type = CAST(wanted.ty AS BINARY) AND s.state_key = CAST(wanted.sk AS BINARY))";
 
 #[derive(sqlx::FromRow)]
 struct GroupRow {
