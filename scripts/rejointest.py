@@ -5,7 +5,8 @@ Two servers, and a mock server that is not in the rooms:
 
   * a room that everybody here has left, and that goes on elsewhere, can be joined again and
     knocked on by its ID or by an alias of this server, without a server to join through. That
-    holds for a room that was made here and for one whose ID names no server;
+    holds for a room that was made here and for one whose ID names no server. When the client
+    names servers, only those are asked;
   * a server that does not know the room, or cannot tell whether the user may join, is not the
     last word: the next one is asked. When all refuse, the client hears why it may not join
     rather than that some server does not know;
@@ -88,6 +89,10 @@ def run(hs1, hs2, stranger):
     room = moved_out(room_alias_name=name)
     st, r = enter("join", f"#{name}:{hs1.name}")
     check(st == 200 and r.get("room_id") == room and member(room).get("membership") == "join", f"by an alias of this server ({st}, {r.get('error', '')})")
+    room = moved_out()
+    asked.clear()
+    st, r = enter("join", room, via=[stranger.name])
+    check(st in (403, 404) and asked and member(room).get("membership") == "leave", f"a client that names a server is not taken through another ({st}, {r.get('error', '')})")
     room = moved_out(initial_state=[{"type": "m.room.join_rules", "state_key": "", "content": {"join_rule": "public"}}], power_level_content_override={"users": {alice: 100, bob: 100}})
     st, r = hs2.req("PUT", f"{API}/rooms/{q(room)}/state/m.room.join_rules/", {"join_rule": "knock"}, b)
     assert st == 200, r

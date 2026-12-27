@@ -11,8 +11,9 @@ Of such a room this server has only the knock or the invitation. Two mock server
   * the reason for declining an invitation goes along too;
   * deactivating an account ends its knocks and invitations on the other servers as well, and so
     does closing a room as an administrator;
-  * a moderator on `there` refuses a knock, or takes an invitation back that somebody else sent:
-    the user is told at once, when the event names the knock or invitation as it is here now;
+  * a moderator on `there` refuses a knock, or bans a user that somebody else invited: the user is
+    told at once, when the event names the knock or invitation as it is here now. An invitation
+    that a moderator who did not send it takes back stays, and nobody is asked about it;
   * one on `other` does: `there` is asked whether the user is still in, more than once. Only when
     it says no the event counts, and only for the knock that it was about.
 
@@ -253,10 +254,17 @@ def scenario(hs, peers):
             room, about = pend(kind)
             since, sliding = ann.sync()[0], ann.sliding()
             there.push(room, "second", ann.user, membership, [about])
+            if (kind, membership) == ("invite", "leave"):
+                other.push(room, "mod", ann.user, membership, [about])
+                taken_back = room
+                check(ann.pending(room) == (True, True), "an invitation stays when somebody else takes it back")
+                there.push(room, "mod", ann.user, membership, [about])
+                check(ann.pending(room) == (False, False), "and goes when who invited does")
+                continue
             done, left = ended(room, since, sliding, f"@second:{there.peer.name}", membership)
             check(done and ann.forget(room) == 200 and not there.asked[room], f"{kind}, on the server that has it: {membership} ({left})")
         room, about = pend(kind)
-        there.push(room, "second", ann.user, "leave", ["$" + "o" * 43])
+        there.push(room, "second", ann.user, "ban", ["$" + "o" * 43])
         check(ann.pending(room) == (True, True), f"{kind}: an event that names another one does nothing")
 
     # What is asked about, all at once: when `there` answers what, and what comes of it.
@@ -264,6 +272,8 @@ def scenario(hs, peers):
     cases = []
     for kind in ("knock", "invite"):
         for membership, answers, ends in (("leave", [403], 2), ("ban", [404], 2), ("leave", [200, 403], 15), ("leave", [500, 429, 200], None)):
+            if (kind, membership) == ("invite", "leave"):
+                membership = "ban"
             room, about = pend(kind)
             there.leave[room] = answers
             since, sliding = ann.sync()[0], ann.sliding()
@@ -292,6 +302,7 @@ def scenario(hs, peers):
         done, left = ended(room, since, sliding, f"@mod:{other.peer.name}", membership)
         check(done and took > ends - 1 and ann.forget(room) == 200, f"{what}: ended after {took:.0f} s ({left})")
     check(ann.pending(again) == (True, True), "a knock made since stays")
+    check(not there.asked[taken_back], f"nobody was asked about the invitation that a moderator took back ({there.asked[taken_back]})")
     check(not there.asked[unasked] and ann.pending(unasked) == (True, True), f"nobody is asked about an event that names another knock ({there.asked[unasked]})")
 
 

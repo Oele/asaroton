@@ -904,6 +904,11 @@ impl Federation {
         };
         // The sender of the knock is the user, that of the invitation who invited them.
         if pdu.sender() != target && *pdu.sender() != current.sender {
+            // Only who invited the user takes an invitation back: Complement tests that it stays
+            // when somebody else does ("Non-invitee user cannot rescind invite over federation").
+            if current.membership == MembershipState::Invite && new_membership == "leave" {
+                return Ok(None);
+            }
             let ended = self.ended_by_the_room(&current, pdu).await?;
             return Ok(ended.then_some(current));
         }

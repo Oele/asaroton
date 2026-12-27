@@ -69,14 +69,12 @@ pub(crate) fn most_telling(before: Option<Error>, after: Option<Error>) -> Optio
 /// How much an error says: 0 for a server that gave no answer, 1 for one that sends us to the
 /// others, 2 for a verdict.
 fn tells(error: &Error) -> u8 {
-    const ASK_ANOTHER: [&str; 3] = [
-        "M_NOT_FOUND",
-        "M_UNABLE_TO_AUTHORISE_JOIN",
-        "M_UNABLE_TO_GRANT_JOIN",
-    ];
+    const ASK_ANOTHER: [&str; 2] = ["M_UNABLE_TO_AUTHORISE_JOIN", "M_UNABLE_TO_GRANT_JOIN"];
     match error {
         Error::Discovery(..) | Error::Transport(..) => 0,
         Error::RemoteError { status, .. } if status.is_server_error() => 0,
+        // Also without an error code, from a server that does not know the endpoint.
+        Error::RemoteError { status, .. } if *status == http::StatusCode::NOT_FOUND => 1,
         Error::RemoteError { body, .. } => {
             let body: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
             let code = body["errcode"].as_str();
@@ -160,6 +158,7 @@ mod tests {
         };
         for unsure in [
             said(http::StatusCode::NOT_FOUND, "M_NOT_FOUND"),
+            said(http::StatusCode::NOT_FOUND, "M_UNRECOGNIZED"),
             said(http::StatusCode::BAD_REQUEST, "M_UNABLE_TO_AUTHORISE_JOIN"),
             said(http::StatusCode::BAD_REQUEST, "M_UNABLE_TO_GRANT_JOIN"),
         ] {
