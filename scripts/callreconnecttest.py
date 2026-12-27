@@ -306,7 +306,9 @@ def long_call(call):
     assert st == 200, r
     identity = hashed([bob, "bob"])
     sfu.put(call.lk_room, identity)
-    check(len(issued(call, days=8)) > 1 and wait_for(lambda: len(issued(call)) == 1, 100, 1), "the records of participants are cleaned up after a week")
+    there = len(sfu.rooms[call.lk_room])
+    known = len(issued(call, days=8))
+    check(known > there and wait_for(lambda: len(issued(call)) == there, 100, 1), f"after a week the records of who left are cleaned up ({known} records, {there} in the call, {len(issued(call))} left)")
     call.request("POST", f"v3/rooms/{q(call.room)}/kick", {"user_id": bob})
     removed = ("RemoveParticipant", {"room": call.lk_room, "identity": identity})
     check(wait_for(lambda: removed in sfu.calls, 5), "but who is still in the call is taken out of it when kicked")

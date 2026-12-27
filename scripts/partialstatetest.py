@@ -24,9 +24,11 @@ import socket, time
 
 from fedlab import RoomThere, check, run_lab, wait_for
 
-RETRY_SECS = 1
+RETRY_SECS = 2
 # How long an event that cannot be had holds up a room: five times as long.
 PATIENCE = 5 * RETRY_SECS
+# How long a server is not asked again for keys that it did not give.
+KEY_PAUSE = 5
 
 
 def hang_up(handler):
@@ -74,6 +76,7 @@ def run(hs, peers):
     took = there.after_gap(bob)
     check(bool(took.get("error")) and there.here() == there.state, f"what comes after the gap waits ({str(took)[:100]})")
     late.keys_answer = None
+    time.sleep(KEY_PAUSE)
     took = there.push(there.say(bob, "next"))
     check(took == {} and there.here() == there.after[there.last], f"the next event brings all of it ({took})")
     took = there.push(there.say(lou, "lou", by=late))

@@ -74,13 +74,14 @@ def private_receipts(hs, users):
     print("-- private read receipts of others")
     (_, a), (bo, b) = users["ada"], users["bo"]
     room = new_room(hs, b, a)
-    said = [say(hs, b, room, f"line {n}") for n in range(2)]
+    # A receipt only goes forward: each is for a later message than the one before.
+    said = [say(hs, b, room, f"line {n}") for n in range(27)]
     since = sync(hs, a)["next_batch"]
     his = sync(hs, b)["next_batch"]
 
     def many():
         for n in range(25):
-            receipt(hs, b, room, said[n % 2], "m.read.private")
+            receipt(hs, b, room, said[n], "m.read.private")
 
     answer, took = waits(hs, a, since, many)
     after = answer["next_batch"]
@@ -94,9 +95,9 @@ def private_receipts(hs, users):
         events = (joined(answer, room) or {}).get("ephemeral", {}).get("events", [])
         return [e["content"] for e in events if e["type"] == "m.receipt"]
 
-    answer, took = waits(hs, b, sync(hs, b, his)["next_batch"], lambda: receipt(hs, b, room, said[0], "m.read.private"))
+    answer, took = waits(hs, b, sync(hs, b, his)["next_batch"], lambda: receipt(hs, b, room, said[25], "m.read.private"))
     his_own = content(answer)
-    check(took < 4 and his_own and bo in his_own[0].get(said[0], {}).get("m.read.private", {}),
+    check(took < 4 and his_own and bo in his_own[0].get(said[25], {}).get("m.read.private", {}),
           f"Bo's own sync has his private receipt at once ({took:.1f} s, {his_own})")
     answer, took = waits(hs, a, after, lambda: receipt(hs, b, room, said[1]))
     public = content(answer)
