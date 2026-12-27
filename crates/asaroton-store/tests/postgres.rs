@@ -5976,6 +5976,46 @@ async fn two_devices_back_up_one_session_at_once(pool: PgPool) {
     assert_eq!(kept[0].first_message_index, 0);
 }
 
+/// A device stores a key while another one deletes the backup version. It waits for that, and then
+/// hears that the version is gone.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_key_for_a_backup_version_that_is_being_deleted(pool: PgPool) {
+    use asaroton_store::{BackupKey, Error, KeyBackupStore};
+
+    let store = PostgresStore::from_pool(pool.clone());
+    let alice = user_id!("@alice:example.org");
+    let version = store
+        .create_backup_version(alice, &json!({ "algorithm": "a", "auth_data": {} }))
+        .await
+        .unwrap();
+    let mut other = pool.begin().await.unwrap();
+    sqlx::query("UPDATE key_backup_versions SET deleted = TRUE")
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let keys = [BackupKey {
+        room_id: ruma::room_id!("!room:example.org").to_owned(),
+        session_id: "session".to_owned(),
+        first_message_index: 0,
+        forwarded_count: 0,
+        is_verified: false,
+        data: json!({}),
+    }];
+    let deletion = async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        other.commit().await.unwrap();
+    };
+    let (stored, ()) = tokio::join!(store.put_backup_keys(alice, &version, &keys), deletion);
+    assert!(matches!(stored, Err(Error::NotFound(_))), "{stored:?}");
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM key_backup_keys")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    let removed = store.delete_backup_keys(alice, &version, None, None).await;
+    assert!(matches!(removed, Err(Error::NotFound(_))), "{removed:?}");
+}
+
 #[path = "fixtures/waiting_redactions.rs"]
 mod waiting_redactions;
 
