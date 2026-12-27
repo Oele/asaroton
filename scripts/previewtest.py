@@ -6,7 +6,8 @@ titled after the error. An image that answers with an error is not stored as the
 A preview is given again for an hour without fetching the page anew.
 
 A page larger than the server reads (1 MB of HTML) is previewed from its beginning, where the
-title and the og: tags are, not refused. A page that cannot be fetched is a 502, and the log
+title and the og: tags are, not refused; one whose tags come after more than that of scripts in its
+head (YouTube comes near) is read until the head ends. A page that cannot be fetched is a 502, and the log
 names the site's host and the reason, not the URL.
 
 A page is read in the encoding that it names, in its header or in its first tags.
@@ -134,6 +135,9 @@ class Site(BaseHTTPRequestHandler):
             self.answer(200, article(f"Shelf {self.path}", self.path.replace("/shelf", "/picture")))
         elif self.path.startswith("/picture"):
             self.answer(200, PNG + bytes(PICTURE), "image/png")
+        elif self.path == "/scripts":
+            head = article("Behind the scripts", "/kiln.png").replace(b"<head>", b"<head><script>" + b"clay();" * 200_000 + b"</script>")
+            self.answer(200, head.replace(b"</body>", b"clay " * 1_000_000 + b"</body>"))
         elif self.path == "/big":
             head = article("A very long catalogue", "/kiln.png").replace(b"</body></html>", b"")
             self.answer(200, head + b"<p>" + b"clay " * (3 * 1024 * 1024 // 5) + b"</p></body></html>")
@@ -202,6 +206,9 @@ def run(hs, peers):
     st, r = preview("/big")
     check(st == 200 and r.get("og:title") == "A very long catalogue",
           f"a 3 MB page is previewed from its beginning ({st}, {r.get('og:title') or r})")
+    st, r = preview("/scripts")
+    check(st == 200 and r.get("og:title") == "Behind the scripts",
+          f"one with 1.2 MB of scripts before its tags is read until its head ends ({st}, {r.get('og:title') or r})")
     dead = free_port()
     url = urllib.parse.quote(f"http://127.0.0.1:{dead}/secret-path?token=abc", safe="")
     st, r = hs.req("GET", f"/_matrix/client/v1/media/preview_url?url={url}", None, a)

@@ -11,8 +11,11 @@ use asaroton_service::places::Places;
 
 use crate::{Error, Federation, Result};
 
-/// Bytes of HTML we are willing to read.
+/// Bytes of HTML that are read of a page.
 const MAX_HTML_BYTES: usize = 1024 * 1024;
+/// Bytes of HTML that are read while the page's head goes on, where its tags are (YouTube puts
+/// them behind 830 kB of scripts).
+const MAX_HEAD_BYTES: usize = 2 * MAX_HTML_BYTES;
 /// Where in a page the tag has to be that names its encoding, in bytes.
 const MAX_BEFORE_CHARSET: usize = 4 * 1024;
 /// Bytes of an oEmbed answer we are willing to read.
@@ -244,7 +247,7 @@ impl Federation {
         }
         // What a preview needs sits in the page's head: a page larger than the limit is read
         // up to it, not refused.
-        let bytes = read_prefix(resp, MAX_HTML_BYTES).await?;
+        let bytes = read_page(resp).await?;
         let size = bytes.len();
         let html = page_text(&content_type, bytes).await?;
         let tags = meta_tags(&html);
@@ -516,21 +519,45 @@ pub(crate) fn plain_http() -> reqwest::Client {
         .unwrap_or_default()
 }
 
-/// The first `max` bytes of a body (all of it when shorter); the rest is not read.
-async fn read_prefix(resp: reqwest::Response, max: usize) -> Result<Vec<u8>> {
+/// The beginning of a page: [`MAX_HTML_BYTES`] of it, or more while its head has not ended, up to
+/// [`MAX_HEAD_BYTES`]. The rest is not read.
+async fn read_page(resp: reqwest::Response) -> Result<Vec<u8>> {
     use futures::StreamExt;
     let mut out = Vec::new();
+    // Up to where the end of the head was looked for.
+    let mut looked = 0;
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| Error::Protocol(format!("reading the page: {e}")))?;
-        let room = max - out.len();
-        if chunk.len() >= room {
-            out.extend_from_slice(&chunk[..room]);
+        let room = MAX_HEAD_BYTES - out.len();
+        out.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        if out.len() < MAX_HTML_BYTES {
+            continue;
+        }
+        if let Some(end) = head_end(&out[looked..]) {
+            out.truncate(MAX_HTML_BYTES.max(looked + end));
             break;
         }
-        out.extend_from_slice(&chunk);
+        if out.len() == MAX_HEAD_BYTES {
+            break;
+        }
+        // The tag may be cut in two by the end of this chunk.
+        looked = out.len() - END_OF_HEAD.len();
     }
     Ok(out)
+}
+
+const END_OF_HEAD: &[u8] = b"</head";
+const START_OF_BODY: &[u8] = b"<body";
+
+/// Where the head of a page ends: at its closing tag, or where the body begins.
+fn head_end(page: &[u8]) -> Option<usize> {
+    let is = |at: usize, tag: &[u8]| {
+        (page.get(at..at + tag.len())).is_some_and(|there| there.eq_ignore_ascii_case(tag))
+    };
+    (0..page.len())
+        .filter(|at| page[*at] == b'<')
+        .find(|at| is(*at, END_OF_HEAD) || is(*at, START_OF_BODY))
 }
 
 async fn read_limited(resp: reqwest::Response, max: usize) -> Result<Vec<u8>> {
@@ -933,6 +960,32 @@ mod tests {
             &url("http://example.org/"),
             &url("https://www.example.org/")
         ));
+    }
+
+    #[tokio::test]
+    async fn a_page_is_read_until_its_head_has_ended() {
+        let read = async |page: String| {
+            let chunks: Vec<_> = (page.as_bytes().chunks(10_007))
+                .map(|c| Ok::<_, std::io::Error>(c.to_vec()))
+                .collect();
+            let body = reqwest::Body::wrap_stream(futures::stream::iter(chunks));
+            let read = read_page(http::Response::new(body).into()).await.unwrap();
+            assert!(page.as_bytes().starts_with(&read));
+            read.len()
+        };
+        let head = |scripts: usize| format!("<html><head>{}<title>T</title>", "s".repeat(scripts));
+        let rest = "b".repeat(3 * MAX_HTML_BYTES);
+        // A short page as a whole, a long one up to the limit.
+        assert_eq!(read(head(100) + "</head>").await, head(100).len() + 7);
+        assert_eq!(read(head(100) + "</HEAD>" + &rest).await, MAX_HTML_BYTES);
+        // A long head up to its end, wherever a chunk ends.
+        for more in 0..12 {
+            let long = head(MAX_HTML_BYTES + 5_000 + more);
+            assert_eq!(read(long.clone() + "</head>" + &rest).await, long.len());
+            assert_eq!(read(long.clone() + "<Body>" + &rest).await, long.len());
+        }
+        // One that does not end, up to its own limit.
+        assert_eq!(read(head(100) + &rest).await, MAX_HEAD_BYTES);
     }
 
     #[test]
