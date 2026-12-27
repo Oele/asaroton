@@ -886,10 +886,9 @@ impl Importer {
                         match asaroton_core::redaction::redact_pdu(&pdu, rules, because.as_ref()) {
                             Ok(red) => {
                                 redacted += 1;
-                                let mut o = red.raw().clone();
-                                o.remove("unsigned");
                                 (
-                                    asaroton_core::canonical::to_string(&o),
+                                    // With the redaction: clients know a deleted message by it.
+                                    asaroton_core::canonical::to_string(red.raw()),
                                     // As when this server redacts: the content is gone.
                                     Some(asaroton_store::kept_of_redacted(&original)),
                                 )
@@ -1143,8 +1142,10 @@ impl Importer {
             .fetch_optional(&self.src)
             .await
             .ok()??;
-        let raw =
+        let mut raw =
             asaroton_core::canonical::from_str(&strip_nul(&row.get::<String, _>("json"))).ok()?;
+        // What Synapse noted there for itself.
+        raw.remove("unsigned");
         let eid = OwnedEventId::try_from(event_id).ok()?;
         Pdu::from_canonical_trusted(raw, rules, eid).ok()
     }

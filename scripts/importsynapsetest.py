@@ -212,7 +212,7 @@ def live(server):
     first = send(server, a, room, "the walrus was running", "t1")
     reply = send(server, b, room, "in the thread", "t2", **{"m.relates_to": {"rel_type": "m.thread", "event_id": first}})
     gone = send(server, a, room, "a secret pelican", "t3")
-    request(server, "PUT", f"/rooms/{q(room)}/redact/{q(gone)}/t4", a, {})
+    redaction = request(server, "PUT", f"/rooms/{q(room)}/redact/{q(gone)}/t4", a, {"reason": "private"})["event_id"]
     # Synapse also keeps a redaction by someone who may not redact the event it names: Bob's
     # is made to name a message of Alice.
     own = send(server, b, room, "bob takes this back", "t5")
@@ -236,7 +236,7 @@ def live(server):
         request(server, "PUT", f"/directory/list/appservice/{network}/{q(room)}", f"as_{service}", {"visibility": "public"})
     device = request(server, "GET", "/account/whoami", b)["device_id"]
     request(server, "PUT", f"/sendToDevice/m.test/{uuid.uuid4().hex}", a, {"messages": {bob: {device: {"box": 1}}}})
-    return dict(alice=alice, a=a, bob=bob, b=b, room=room, first=first, reply=reply, gone=gone, kept=kept, box=box,
+    return dict(alice=alice, a=a, bob=bob, b=b, room=room, first=first, reply=reply, gone=gone, redaction=redaction, kept=kept, box=box,
                 filter=chosen, media=urllib.parse.urlsplit(upload["content_uri"]))
 
 
@@ -425,7 +425,11 @@ def verify(hs, left, key, where):
     found = lambda words: [r["result"]["event_id"] for r in request(hs, "POST", "/search", a, {"search_categories": {
         "room_events": {"search_term": words}}})["search_categories"]["room_events"]["results"]]
     say(found("walrus run") == [left["first"]] and found("pelican") == [], "search")
-    say(request(hs, "GET", f"/rooms/{q(room)}/event/{q(left['gone'])}", a)["content"] == {}, "the redaction holds")
+    gone = request(hs, "GET", f"/rooms/{q(room)}/event/{q(left['gone'])}", a)
+    say(gone["content"] == {}, "the redaction holds")
+    by = gone.get("unsigned", {}).get("redacted_because", {})
+    got = by.get("event_id"), by.get("sender"), by.get("content", {}).get("reason")
+    say(got == (left["redaction"], left["alice"], "private"), f"and the event says who did it, and why ({got})")
     say(request(hs, "GET", f"/rooms/{q(room)}/event/{q(left['kept'])}", a)["content"]["body"] == "alice keeps this",
         "a redaction by someone who may not redact the event does nothing")
     status, thread = hs.req("GET", f"/_matrix/client/v1/rooms/{q(room)}/relations/{q(left['first'])}/m.thread", None, a)
