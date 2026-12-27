@@ -24,7 +24,7 @@ Needs what scripts/fedlab.py needs. Takes about a minute.
 
 Usage: scripts/bridgetest.py [--keep]
 """
-import atexit, hashlib, hmac, json, os, re, shutil, subprocess, sys, tempfile, threading, time, uuid
+import atexit, hashlib, hmac, json, os, re, shutil, sys, tempfile, threading, time, uuid
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import quote, unquote
 
@@ -393,11 +393,8 @@ def deleted_rooms(hs, token, admin):
     hs.stop()
     hs.start()
     kept = lambda: query("SELECT COUNT(*) FROM appservice_leaves")[0][0]
-    try:
-        wait_for(lambda: kept() == "0", 15)
-        check(kept() == "0", f"what has been delivered is not kept ({kept()})")
-    except subprocess.CalledProcessError:
-        check(False, "there is a table for the leaves")
+    wait_for(lambda: kept() == "0", 15)
+    check(kept() == "0", f"what has been delivered is not kept ({kept()})")
 
 
 def run(hs, peers):
