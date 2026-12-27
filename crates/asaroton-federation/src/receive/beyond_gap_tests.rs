@@ -21,7 +21,10 @@ use crate::{
 };
 
 /// An event that is missing here.
-const GAP: &EventId = event_id!("$c29tZXRoaW5nLXRoYXQtaXMtbm90LWhlcmUtYXQtYWxsISE");
+fn gap() -> &'static EventId {
+    event_id!("$c29tZXRoaW5nLXRoYXQtaXMtbm90LWhlcmUtYXQtYWxsISE")
+}
+
 const JOIN_RULES: &str = "m.room.join_rules";
 const MEMBER: &str = "m.room.member";
 
@@ -105,7 +108,7 @@ impl Room {
 
     /// Takes in an event after a gap, `state` being what the other server says of the room there.
     async fn after_gap(&self, event: &Pdu, state: &StateMap) -> Outcome {
-        let states = StatesAfter::from([(GAP.to_owned(), state.clone())]);
+        let states = StatesAfter::from([(gap().to_owned(), state.clone())]);
         let arrival = Arrival::Fetched {
             states: &states,
             quiet: true,
@@ -173,7 +176,7 @@ async fn a_room_that_was_closed_stays_closed(pool: sqlx::PgPool) {
         user_id!("@new:remote.test"),
     );
     let (mut room, open, closed) = closed_again(pool, bob).await;
-    let join = room.event((mal, MEMBER, Some(mal.as_str())), &is("join"), GAP, &open);
+    let join = room.event((mal, MEMBER, Some(mal.as_str())), &is("join"), gap(), &open);
     let outcome = room.after_gap(&join, &open).await;
     assert!(matches!(outcome, Outcome::SoftFailed), "{outcome:?}");
     assert_eq!(room.holds(MEMBER, mal.as_str()).await, None);
@@ -182,13 +185,18 @@ async fn a_room_that_was_closed_stays_closed(pool: sqlx::PgPool) {
     // Who was invited in the gap, and joined, is heard.
     let mut state = room.state().await;
     let place = (bob, MEMBER, Some(new.as_str()));
-    let invitation = room.event(place, &is("invite"), GAP, &state);
+    let invitation = room.event(place, &is("invite"), gap(), &state);
     room.in_gap(invitation, &mut state).await;
-    let join = room.event((new, MEMBER, Some(new.as_str())), &is("join"), GAP, &state);
+    let join = room.event(
+        (new, MEMBER, Some(new.as_str())),
+        &is("join"),
+        gap(),
+        &state,
+    );
     let joined = join.event_id().to_owned();
     room.in_gap(join, &mut state).await;
     let hello = json!({ "msgtype": "m.text", "body": "hello" });
-    let message = room.event((new, "m.room.message", None), &hello, GAP, &state);
+    let message = room.event((new, "m.room.message", None), &hello, gap(), &state);
     let outcome = room.after_gap(&message, &state).await;
     assert!(matches!(outcome, Outcome::Accepted), "{outcome:?}");
     assert_eq!(room.holds(MEMBER, new.as_str()).await, Some(joined));
@@ -203,9 +211,14 @@ async fn who_left_does_not_open_the_room(pool: sqlx::PgPool) {
     room.does(bob, MEMBER, bob.as_str(), &is("leave")).await;
     let mut state = open;
     let public = json!({ "join_rule": "public", "n": 2 });
-    let rules = room.event((bob, JOIN_RULES, Some("")), &public, GAP, &state);
+    let rules = room.event((bob, JOIN_RULES, Some("")), &public, gap(), &state);
     room.in_gap(rules, &mut state).await;
-    let join = room.event((mal, MEMBER, Some(mal.as_str())), &is("join"), GAP, &state);
+    let join = room.event(
+        (mal, MEMBER, Some(mal.as_str())),
+        &is("join"),
+        gap(),
+        &state,
+    );
     let outcome = room.after_gap(&join, &state).await;
     assert!(matches!(outcome, Outcome::SoftFailed), "{outcome:?}");
     assert_eq!(room.holds(MEMBER, mal.as_str()).await, None);
@@ -224,16 +237,16 @@ async fn who_left_does_not_come_back_on_the_old_invitation(pool: sqlx::PgPool) {
     let left = Some(left.event_id().to_owned());
 
     let place = (mal, MEMBER, Some(mal.as_str()));
-    let join = room.event(place, &is("join"), GAP, &invited);
+    let join = room.event(place, &is("join"), gap(), &invited);
     let outcome = room.after_gap(&join, &invited).await;
     assert!(matches!(outcome, Outcome::SoftFailed), "{outcome:?}");
     assert_eq!(room.holds(MEMBER, mal.as_str()).await, left);
     // Nor when such a join is part of the state that the other server gives.
     let again = json!({ "membership": "join", "displayname": "mal" });
-    let join = room.event(place, &again, GAP, &invited);
+    let join = room.event(place, &again, gap(), &invited);
     room.in_gap(join, &mut invited).await;
     let hello = json!({ "msgtype": "m.text", "body": "hello" });
-    let message = room.event((mal, "m.room.message", None), &hello, GAP, &invited);
+    let message = room.event((mal, "m.room.message", None), &hello, gap(), &invited);
     let outcome = room.after_gap(&message, &invited).await;
     assert!(matches!(outcome, Outcome::SoftFailed), "{outcome:?}");
     assert_eq!(room.holds(MEMBER, mal.as_str()).await, left);
