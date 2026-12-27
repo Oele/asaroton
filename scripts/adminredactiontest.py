@@ -75,13 +75,47 @@ def run(host, peer):
     local_event=send(host,moderated,local_token,"local-account")
     _,local_fail=finished(local,{"rooms":[moderated],"use_admin":True,"limit":1})
     assert not local_fail and "body" not in ok(host,"GET",event_path(moderated,local_event),token=token)["content"]
+    # A job goes by the operator's account: it outlives the session that started it, and it stops
+    # when the account may no longer moderate.
+    deputy=f"@deputy:{host.name}"
+    account="/_synapse/admin/v2/users/"+encode(deputy)
+    def long_job():
+        events=[send(peer,moderated,remote_token,f"many-{time.time_ns()}") for _ in range(120)]
+        assert wait_for(lambda:host.req("GET",event_path(moderated,events[-1]),token=token)[0]==200,20)
+        session=ok(host,"POST",API+"/login",{"type":"m.login.password","identifier":{"type":"m.id.user","user":"deputy"},
+                                             "password":"pwpwpwpw","refresh_token":True})
+        status,response=submit(remote,{"rooms":[moderated],"use_admin":True},session["access_token"])
+        assert status==200,response
+        return events,session,response["redact_id"]
+    def outcome(job):
+        assert wait_for(lambda:result(job)["status"] in ("failed","complete"),60)
+        return result(job)["status"]
+    def left(events):
+        return sum("body" in ok(host,"GET",event_path(moderated,e),token=token)["content"] for e in events)
+    host.req("PUT",account,{"password":"pwpwpwpw","admin":True},token)
+    levels=ok(host,"GET",f"{API}/rooms/{encode(moderated)}/state/m.room.power_levels/",token=token)
+    levels["users"][deputy]=50
+    joining=ok(host,"POST",API+"/login",{"type":"m.login.password","identifier":{"type":"m.id.user","user":"deputy"},"password":"pwpwpwpw"})
+    join(host,moderated,joining["access_token"])
+    ok(host,"PUT",f"{API}/rooms/{encode(moderated)}/state/m.room.power_levels/",levels,token)
+    events,session,long=long_job()
+    fresh=ok(host,"POST",API+"/refresh",{"refresh_token":session["refresh_token"]})["access_token"]
+    ok(host,"GET",API+"/account/whoami",token=fresh)
+    assert left(events),"the job was over before the token changed"
+    ok(host,"POST",API+"/logout",{},fresh)
+    ended=outcome(long)
+    assert ended=="complete" and not left(events),(ended,left(events))
+    events,_,long=long_job()
+    ok(host,"PUT",account,{"admin":False},token)
+    ended=outcome(long)
+    assert ended=="failed" and left(events),(ended,left(events))
     host.stop()
     host.start()
     assert result(job)["failed_redactions"]=={} and denied_event in result(bad_job)["failed_redactions"]
     tasks=ok(host,"GET","/_synapse/admin/v1/scheduled_tasks?action_name=redact_user&resource_id="+encode(operator),token=token)
     assert [t["id"] for t in tasks["scheduled_tasks"]]==[self_job]
     print("ok  Bulk redaction honors room power, operator identity, time and count filters. "
-          "The remote observes the redaction, and recorded success and per-event errors survive a restart.")
+          "The job outlives its session but not the operator's rights. The remote observes the redaction, and recorded success and per-event errors survive a restart.")
 
 
 if __name__ == "__main__":
