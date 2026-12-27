@@ -12,14 +12,15 @@ may be no proxy at all. On a throwaway server with a mock server `remote`, each 
   * for a path that is no endpoint: the path as asked, shortened, never its query;
   * no access token anywhere, also not one given in the query string;
   * the browser origin for web requests, including preflights, without the referring page;
-  * no client address by default; with `logging.request_client_address` on, `client=127.0.0.1`;
+  * no client address by default; with `logging.request_client_address` on, `client=127.0.0.1`,
+    or the one that a trusted proxy gave;
   * the answers themselves unchanged (an error's body still reaches the client whole).
 
 Needs what scripts/fedlab.py needs. Takes a few seconds.
 
 Usage: scripts/requestlogtest.py [--keep]     (--keep leaves the work directory and database)
 """
-import json, re, time, urllib.error, urllib.parse, urllib.request
+import http.client, json, re, time, urllib.error, urllib.parse, urllib.request
 
 from fedlab import SERVER_NAME, check, run_lab
 
@@ -118,6 +119,27 @@ def run(hs, peers):
     st, _ = call("/_matrix/client/v3/account/whoami", token)
     check(st == 200, f"with request_client_address on, Alice asks who she is ({st})")
     one("and the line has her address", "route=/_matrix/client/v3/account/whoami", "status=200", f"user={alice}", "client=127.0.0.1")
+
+    # Behind a proxy the address is the last one of the last X-Forwarded-For, whether the proxy adds
+    # to the client's line or writes one of its own, and whatever the client sent.
+    hs.stop()
+    hs.start(rate_limits="enabled = false\ntrust_x_forwarded_for = true")
+    for n, (what, lines) in enumerate([
+        ("in one line", [b"198.51.100.1, 203.0.113.1"]),
+        ("in a line of the proxy's own", [b"198.51.100.1", b"203.0.113.2"]),
+        ("after bytes that are no text", [b"\xff\xfe, 203.0.113.3"]),
+    ], 1):
+        conn = http.client.HTTPConnection(urllib.parse.urlsplit(hs.url).netloc, timeout=30)
+        conn.putrequest("GET", "/_matrix/client/v3/account/whoami")
+        conn.putheader("Authorization", f"Bearer {token}")
+        for line in lines:
+            conn.putheader("X-Forwarded-For", line)
+        conn.endheaders()
+        st = conn.getresponse().status
+        conn.close()
+        check(st == 200, f"Alice asks through a proxy, her address {what} ({st})")
+        one("and the line has the address that the proxy gave", "route=/_matrix/client/v3/account/whoami", f"client=203.0.113.{n}",
+            absent=("198.51.100",))
 
 
 if __name__ == "__main__":

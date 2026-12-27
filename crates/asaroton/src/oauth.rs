@@ -792,12 +792,8 @@ impl Host for AsarotonHost {
     /// rate limits do), otherwise the connection's peer.
     fn client_ip(&self, request: &http::request::Parts) -> Option<IpAddr> {
         if self.services.config.rate_limits.trust_x_forwarded_for
-            && let Some(ip) = request
-                .headers
-                .get("x-forwarded-for")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.rsplit(',').next())
-                .and_then(|last| last.trim().parse().ok())
+            && let Some(ip) = asaroton_api::ratelimit::last_forwarded(&request.headers)
+                .and_then(|last| last.parse().ok())
         {
             return Some(ip);
         }

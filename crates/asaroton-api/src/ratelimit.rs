@@ -196,14 +196,19 @@ pub(crate) fn client_address(
     peer: Option<SocketAddr>,
     trust_forwarded: bool,
 ) -> String {
-    if trust_forwarded
-        && let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-        && let Some(last) = xff.rsplit(',').next().map(str::trim)
-        && !last.is_empty()
-    {
+    if trust_forwarded && let Some(last) = last_forwarded(headers) {
         return last.to_owned();
     }
     peer.map_or_else(|| "-".to_owned(), |addr| addr.ip().to_string())
+}
+
+/// The last entry of the last `X-Forwarded-For`: a proxy adds its own to the line that is there,
+/// or in a line of its own below it. What comes before need not even be text.
+pub fn last_forwarded(headers: &HeaderMap) -> Option<&str> {
+    let line = headers.get_all("x-forwarded-for").iter().next_back()?;
+    let last = line.as_bytes().rsplit(|b| *b == b',').next()?;
+    let last = std::str::from_utf8(last).ok()?.trim();
+    (!last.is_empty()).then_some(last)
 }
 
 pub async fn middleware(
@@ -442,6 +447,13 @@ mod tests {
         assert_eq!(super::client_ip(&headers, addr, true), "203.0.113.9");
         headers.insert("x-forwarded-for", "".parse().unwrap());
         assert_eq!(super::client_ip(&headers, addr, true), "127.0.0.1");
+        // A line of the proxy's own, below what the client sent.
+        headers.insert("x-forwarded-for", "1.2.3.4".parse().unwrap());
+        headers.append("x-forwarded-for", "203.0.113.9".parse().unwrap());
+        assert_eq!(super::client_ip(&headers, addr, true), "203.0.113.9");
+        let sent = header::HeaderValue::from_bytes(b"\xff\xfe, 203.0.113.9").unwrap();
+        headers.insert("x-forwarded-for", sent);
+        assert_eq!(super::client_ip(&headers, addr, true), "203.0.113.9");
     }
 
     use super::*;
