@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use futures::{Stream, TryStreamExt};
+use futures::{Stream, StreamExt, TryStreamExt, stream::BoxStream};
 use ruma::{OwnedRoomId, OwnedUserId};
 
 use crate::{DirectoryUser, Error, Result};
@@ -22,8 +22,16 @@ pub(crate) async fn open_rooms(
             let id = OwnedRoomId::try_from(room_id);
             open.insert(id.map_err(|e| Error::Corrupt(format!("room id: {e}")))?);
         }
+        // The rows can come without a pause, and others have to do their work too.
+        tokio::task::consume_budget().await;
     }
     Ok(open.into_iter().collect())
+}
+
+/// Of an event, what says whether it opens its room. The rest is passed over.
+#[derive(serde::Deserialize)]
+struct OpeningEvent {
+    content: serde_json::Value,
 }
 
 fn opens_room(event_type: &str, json: &str) -> bool {
@@ -32,8 +40,7 @@ fn opens_room(event_type: &str, json: &str) -> bool {
         "m.room.history_visibility" => ("history_visibility", "world_readable"),
         _ => return false,
     };
-    serde_json::from_str::<serde_json::Value>(json)
-        .is_ok_and(|event| event["content"][key] == value)
+    serde_json::from_str::<OpeningEvent>(json).is_ok_and(|event| event.content[key] == value)
 }
 
 #[derive(sqlx::FromRow)]
@@ -56,6 +63,12 @@ impl TryFrom<DirectoryUserRow> for DirectoryUser {
             avatar_url: r.avatar_url,
         })
     }
+}
+
+pub(crate) fn everyone(
+    rows: BoxStream<'_, sqlx::Result<DirectoryUserRow>>,
+) -> BoxStream<'_, Result<DirectoryUser>> {
+    rows.map(|row| DirectoryUser::try_from(row?)).boxed()
 }
 
 /// The rooms and users of member events. What is not an ID names nobody.

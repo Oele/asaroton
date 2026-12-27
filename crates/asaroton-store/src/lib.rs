@@ -394,6 +394,13 @@ pub trait RoomStore: GoneRoomStore + Send + Sync {
         rooms: &[OwnedRoomId],
         term: &str,
     ) -> Result<Vec<DirectoryUser>>;
+    /// All joined members of `rooms`, in any order, as
+    /// [`directory_users`](Self::directory_users) shows them. They come one by one: the members of
+    /// one room alone can be more than one wants in memory.
+    fn everyone_in<'a>(
+        &'a self,
+        rooms: &'a [OwnedRoomId],
+    ) -> futures::stream::BoxStream<'a, Result<DirectoryUser>>;
     /// Of these users, each in the room it is with, those who are joined there, as
     /// [`directory_users`](Self::directory_users) shows them.
     async fn directory_members(

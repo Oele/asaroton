@@ -1,5 +1,6 @@
 //! Room metadata, aliases, memberships and client transaction IDs on SQLite.
 use async_trait::async_trait;
+use futures::stream::BoxStream;
 use std::collections::{BTreeSet, HashMap};
 
 use ruma::{
@@ -544,6 +545,10 @@ impl RoomStore for SqliteStore {
         term: &str,
     ) -> Result<Vec<DirectoryUser>> {
         room_directory::directory_users(self, rooms, term).await
+    }
+
+    fn everyone_in<'a>(&'a self, rooms: &'a [OwnedRoomId]) -> BoxStream<'a, Result<DirectoryUser>> {
+        room_directory::everyone_in(self, rooms)
     }
 
     async fn directory_members(

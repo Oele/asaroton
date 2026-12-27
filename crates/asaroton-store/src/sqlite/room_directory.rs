@@ -6,6 +6,7 @@ use crate::{
     room_rows::{ROOM_COLUMNS, RoomRow},
     user_directory::{self, DirectoryUserRow},
 };
+use futures::stream::BoxStream;
 use ruma::{OwnedRoomId, OwnedUserId};
 use sqlx::{Row, types::Json};
 
@@ -105,26 +106,35 @@ pub(super) async fn open_rooms(
     user_directory::open_rooms(rows).await
 }
 
+/// The joined members of the rooms in the JSON list `?1`, a local user with the name and picture of
+/// the profile.
+const EVERYONE: &str = "SELECT m.room_id, m.user_id, m.stream_ordering,
+            CASE WHEN u.user_id IS NULL THEN m.display_name ELSE u.display_name END AS display_name,
+            CASE WHEN u.user_id IS NULL THEN m.avatar_url ELSE u.avatar_url END AS avatar_url
+     FROM room_memberships m LEFT JOIN users u ON u.user_id = m.user_id
+     WHERE m.room_id IN (SELECT value FROM json_each(?1)) AND m.membership = 'join'";
+
+pub(super) fn everyone_in<'a>(
+    store: &'a SqliteStore,
+    rooms: &'a [OwnedRoomId],
+) -> BoxStream<'a, Result<DirectoryUser>> {
+    let rows = sqlx::query_as(EVERYONE).bind(Json(rooms));
+    user_directory::everyone(rows.fetch(&store.readers))
+}
+
 pub(super) async fn directory_users(
     store: &SqliteStore,
     rooms: &[OwnedRoomId],
     term: &str,
 ) -> Result<Vec<DirectoryUser>> {
     // SQLite's `lower` folds ASCII letters only.
-    let rows: Vec<DirectoryUserRow> = sqlx::query_as(
-        "SELECT room_id, user_id, display_name, avatar_url FROM (
-             SELECT m.room_id, m.user_id, m.stream_ordering,
-                    CASE WHEN u.user_id IS NULL THEN m.display_name ELSE u.display_name END
-                        AS display_name,
-                    CASE WHEN u.user_id IS NULL THEN m.avatar_url ELSE u.avatar_url END
-                        AS avatar_url
-             FROM room_memberships m LEFT JOIN users u ON u.user_id = m.user_id
-             WHERE m.room_id IN (SELECT value FROM json_each(?1)) AND m.membership = 'join')
+    let rows: Vec<DirectoryUserRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT * FROM ({EVERYONE})
          WHERE ?2 IS NULL
             OR instr(lower(user_id), ?2) > 0
             OR instr(lower(display_name), ?2) > 0
          ORDER BY stream_ordering DESC, user_id",
-    )
+    )))
     .bind(Json(rooms))
     .bind(user_directory::ascii_term(term))
     .fetch_all(&store.readers)
