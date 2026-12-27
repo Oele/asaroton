@@ -1,5 +1,6 @@
 //! What belongs to an account besides its profile, its sessions and its settings: the addresses
-//! and the accounts elsewhere that it signs in with.
+//! and the accounts elsewhere that it signs in with, the device that a client left with the server
+//! and the threads that it follows.
 
 use std::collections::BTreeMap;
 
@@ -7,7 +8,11 @@ use anyhow::Result;
 use asaroton_service::threepid::email_lookup_address;
 use lithostroton::OidcProvider;
 
-use super::Importer;
+use super::{
+    Importer,
+    administration::{number, text},
+    to_jsonb,
+};
 
 /// The issuer of each provider in the configuration, by the name that Synapse has for a provider
 /// with the same ID in its own.
@@ -84,6 +89,56 @@ impl Importer {
             }
         }
         println!("links to accounts of sign-in providers: {n}");
+        Ok(())
+    }
+
+    /// A device that a client left with the server, for the room keys that come while none of the
+    /// user's own is there. It is among the devices already: this is what makes it that one.
+    pub(super) async fn dehydrated_devices(&self) -> Result<()> {
+        let mut n = 0u64;
+        for row in self.rows_of("dehydrated_devices").await? {
+            n += sqlx::query(
+                "INSERT INTO dehydrated_devices (user_id, device_id, device_data, created_ts)
+                 SELECT user_id, device_id, $3, $4 FROM devices WHERE user_id = $1 AND device_id = $2
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(text(&row, "user_id"))
+            .bind(text(&row, "device_id"))
+            .bind(to_jsonb(text(&row, "device_data").unwrap_or_default()))
+            .bind(self.now)
+            .execute(&self.dst)
+            .await?
+            .rows_affected();
+        }
+        println!("dehydrated devices: {n}");
+        Ok(())
+    }
+
+    pub(super) async fn thread_subscriptions(&self) -> Result<()> {
+        let mut rows = self.rows_of("thread_subscriptions").await?;
+        rows.sort_by_key(|row| number(row, "stream_id"));
+        let mut n = 0u64;
+        for row in rows {
+            let flag = |column| row[column].as_bool().unwrap_or(false);
+            n += sqlx::query(
+                "INSERT INTO thread_subscriptions
+                     (user_id, room_id, thread_root, subscribed, automatic, stream_id, unsubscribed_at)
+                 SELECT $1, $2, $3, $4, $5, nextval('thread_subscriptions_seq'), $6
+                  WHERE $1 = ANY($7) AND $2 = ANY($8) ON CONFLICT DO NOTHING",
+            )
+            .bind(text(&row, "user_id"))
+            .bind(text(&row, "room_id"))
+            .bind(text(&row, "event_id"))
+            .bind(flag("subscribed"))
+            .bind(flag("automatic"))
+            .bind(number(&row, "unsubscribed_at_stream_ordering"))
+            .bind(&self.active_users)
+            .bind(&self.rooms)
+            .execute(&self.dst)
+            .await?
+            .rows_affected();
+        }
+        println!("thread subscriptions: {n}");
         Ok(())
     }
 }

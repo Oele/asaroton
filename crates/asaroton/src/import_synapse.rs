@@ -161,7 +161,9 @@ async fn import(config: &Config, args: &ImportArgs) -> anyhow::Result<()> {
     imp.administration().await?;
     imp.sessions().await?;
     imp.e2ee().await?;
+    imp.dehydrated_devices().await?;
     imp.account_data().await?;
+    imp.thread_subscriptions().await?;
     imp.push_rules().await?;
     imp.pushers().await?;
     imp.rooms().await?;
@@ -652,22 +654,23 @@ impl Importer {
     async fn pushers(&self) -> anyhow::Result<()> {
         let rows = sqlx::query(
             "SELECT p.user_name, p.kind, p.app_id, p.app_display_name, p.device_display_name, p.pushkey, p.ts, p.lang, p.data, p.profile_tag,
-                    p.last_stream_ordering, t.token
+                    p.last_stream_ordering, t.token, COALESCE(p.enabled, true) AS enabled, to_jsonb(p)->>'device_id' AS device_id
                FROM pushers p LEFT JOIN access_tokens t ON t.id = p.access_token
-              WHERE p.user_name = ANY($1) AND COALESCE(p.enabled, true)",
+              WHERE p.user_name = ANY($1)",
         )
         .bind(&self.active_users).fetch_all(&self.src).await?;
         let mut n = 0usize;
         for r in &rows {
             n += sqlx::query(
-                "INSERT INTO pushers (user_id, app_id, pushkey, kind, app_display_name, device_display_name, profile_tag, lang, data, created_ts, last_stream_ordering, access_token)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT DO NOTHING",
+                "INSERT INTO pushers (user_id, app_id, pushkey, kind, app_display_name, device_display_name, profile_tag, lang, data, created_ts, last_stream_ordering, access_token, pusher_enabled, pusher_device_id)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) ON CONFLICT DO NOTHING",
             )
             .bind(r.get::<String, _>("user_name")).bind(r.get::<String, _>("app_id")).bind(r.get::<String, _>("pushkey")).bind(r.get::<String, _>("kind"))
             .bind(r.get::<Option<String>, _>("app_display_name").unwrap_or_default()).bind(r.get::<Option<String>, _>("device_display_name").unwrap_or_default())
             .bind(r.get::<Option<String>, _>("profile_tag")).bind(r.get::<Option<String>, _>("lang").unwrap_or_else(|| "en".into()))
             .bind(to_jsonb(&r.get::<Option<String>, _>("data").unwrap_or_else(|| "{}".into()))).bind(r.get::<Option<i64>, _>("ts").unwrap_or(self.now))
             .bind(r.get::<Option<i64>, _>("last_stream_ordering").unwrap_or(0)).bind(r.get::<Option<String>, _>("token"))
+            .bind(r.get::<bool, _>("enabled")).bind(r.get::<Option<String>, _>("device_id"))
             .execute(&self.dst).await?.rows_affected() as usize;
         }
         println!("pushers: {n}");
