@@ -18,6 +18,8 @@ unless it says so:
     that there are more;
   * a new display name is found at once, the old one no longer, also of a remote user;
   * two equal searches give the same people in the same order;
+  * a room that a message makes readable to all, where branches of its history come together, shows
+    its members;
   * a room that an administrator deletes and an account that is deactivated are gone at once;
   * after any changes, one or several, it finds who is to be found, and after a restart the same.
 
@@ -28,6 +30,7 @@ Usage: scripts/userdirectorytest.py [--keep]     (--keep leaves the work directo
 import random, urllib.parse
 
 from fedlab import check, run_lab, signed_event
+from redactionordertest import Room
 from roomadminfedtest import admin
 
 API = "/_matrix/client/v3"
@@ -117,6 +120,25 @@ def scenario(hs, peers):
     first = [search("test", limit=n) for n in (1, 2, 3, 50)]
     check(all([search("test", limit=n) for n in (1, 2, 3, 50)] == first for _ in range(3)), f"equal searches, equal answers ({first})")
     check(first[3][:2] == first[1], "a smaller limit gives the first of them")
+
+    print("-- a message that changes the state")
+    # Mod makes the room readable to all and leaves. Here the leave comes first, so that the other
+    # does not count, until May writes after it: then the state of the two branches is resolved.
+    joined = Room(hs, "11", a)
+    mod, may = joined.join(remote, "mod"), joined.join(remote, "may")
+    levels = ok("GET", f"/rooms/{q(joined.id)}/state/m.room.power_levels", None, a)
+    levels["users"][mod] = levels["events"]["m.room.history_visibility"] = 50
+    state(joined.id, "m.room.power_levels", levels)
+    state(joined.id, "m.room.join_rules", {"join_rule": "invite"})
+    readable = joined.event(remote, mod, "m.room.history_visibility", {"history_visibility": "world_readable"}, state_key="")
+    leave = joined.event(remote, mod, "m.room.member", {"membership": "leave"}, state_key=mod)
+    assert joined.push(remote, leave) == {}
+    joined.push(remote, readable)
+    shown = lambda: joined.state()["m.room.history_visibility", ""] == readable
+    check(not shown() and search("@may") == [], f"by invitation, and not readable to all: not shown ({search('@may')})")
+    joined.push(remote, joined.message(remote, may, [readable], "after it"))
+    check(shown() and search("@may") == [may], f"readable since a message came: shown ({search('@may')})")
+    check(search("@mod") == [], f"but who left is not ({search('@mod')})")
 
     print("-- rooms and accounts that go")
     operator, root = admin(hs)
