@@ -103,7 +103,7 @@ fn registration_email(raw: &str) -> Option<String> {
 }
 
 /// Match the stored mailbox, preserving local-part case and folding its domain.
-pub(crate) fn email_lookup_address(address: &str) -> String {
+pub fn email_lookup_address(address: &str) -> String {
     address.trim().rsplit_once('@').map_or_else(
         || address.to_owned(),
         |(local, domain)| format!("{local}@{}", domain.to_lowercase()),

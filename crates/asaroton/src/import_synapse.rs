@@ -36,6 +36,7 @@ use sqlx::{PgPool, Row, postgres::PgPoolOptions};
 
 use crate::config::Config;
 
+mod accounts;
 #[cfg(test)]
 mod current_state_tests;
 #[cfg(test)]
@@ -154,6 +155,8 @@ async fn import(config: &Config, args: &ImportArgs) -> anyhow::Result<()> {
     imp.select().await?;
     imp.look_for_media_again().await?;
     imp.users().await?;
+    imp.email_addresses().await?;
+    imp.sign_in_links(&config.oauth.oidc_providers).await?;
     imp.sessions().await?;
     imp.e2ee().await?;
     imp.account_data().await?;
