@@ -12,6 +12,9 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
+/// A word that occurs this often in all rooms together is common.
+const COMMON: i64 = 10_000;
+
 impl MySqlStore {
     pub async fn search_events(
         &self,
@@ -37,6 +40,22 @@ impl MySqlStore {
         };
         if !without_words && groups.is_empty() && patterns.is_empty() {
             return Ok((vec![], 0));
+        }
+
+        // The index of words is the shorter way to what is rare, also in rooms with many messages.
+        // For what is common everywhere the messages of the rooms are read, which may be few.
+        let mut rare = None;
+        if patterns.is_empty()
+            && let Some(words) = search_words::needed(&groups)
+            && (1..=1000).contains(&words.len())
+        {
+            let mut sql = QueryBuilder::<MySql>::new(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM event_search_terms t WHERE t.term_hash IN (",
+            );
+            hashes(&mut sql, &words);
+            sql.push(") LIMIT ").push_bind(COMMON).push(") found");
+            let found: i64 = sql.build_query_scalar().fetch_one(&self.pool).await?;
+            rare = (found < COMMON).then_some(words);
         }
 
         // Match, count, and page from one committed statement snapshot. The
@@ -76,6 +95,13 @@ impl MySqlStore {
                  AND edited.room_pk=e.room_pk AND edited.sender=e.sender)",
         );
         filters(&mut sql, query.filter);
+        if let Some(words) = rare {
+            sql.push(
+                " AND e.id IN (SELECT t.event_pk FROM event_search_terms t WHERE t.term_hash IN (",
+            );
+            hashes(&mut sql, &words);
+            sql.push("))");
+        }
         sql.push("), ");
         if groups.is_empty() {
             sql.push("matches AS (SELECT event_pk,so,ts,0 AS relevance FROM event_scope");
@@ -189,6 +215,15 @@ fn filters(sql: &mut QueryBuilder<MySql>, f: &SearchFilter) {
     }
     if let Some(has_link) = f.contains_link {
         sql.push(" AND s.has_link=").push_bind(has_link);
+    }
+}
+
+fn hashes(sql: &mut QueryBuilder<MySql>, words: &[&str]) {
+    let mut list = sql.separated(",");
+    for word in words {
+        list.push("UNHEX(SHA2(")
+            .push_bind_unseparated(word.as_bytes().to_vec())
+            .push_unseparated(",256))");
     }
 }
 

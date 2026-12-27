@@ -257,13 +257,44 @@ async fn check_filters(events: &dyn EventStore) {
             (expected.clone(), expected.len()),
             "{filter:?}"
         );
+        let foxes: Vec<_> = expected.into_iter().filter(|ts| *ts <= 12).collect();
+        assert_eq!(
+            search(events, &rooms, &word("fox", &filter)).await,
+            (foxes.clone(), foxes.len()),
+            "fox, {filter:?}"
+        );
     }
+}
+
+/// How many rows a search reads, on the only connection of the pool.
+async fn rows_read(db: &MySqlStore, term: &str) -> i64 {
+    let read = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT CAST(SUM(variable_value) AS SIGNED) FROM performance_schema.session_status
+              WHERE variable_name LIKE 'Handler_read%'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    };
+    let before = read().await;
+    let none = read().await - before;
+    let filter = SearchFilter::default();
+    search(db, &[main_room().to_owned()], &word(term, &filter)).await;
+    read().await - before - 2 * none
 }
 
 pub(super) async fn check(db: &MySqlStore) {
     let events: &dyn EventStore = db;
     check_matches(events).await;
     check_filters(events).await;
+    // A word is looked up in the index of words. Only for what does not have a word every message
+    // of the room is read (tracker #654).
+    let (one, all) = (
+        rows_read(db, "nowhere").await,
+        rows_read(db, "-nowhere").await,
+    );
+    assert!(one * 3 < all, "{one} rows of {all}");
     let (hits, count) = events
         .search_events(
             &[main_room().to_owned()],

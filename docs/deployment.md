@@ -1081,6 +1081,8 @@ such as the homeserver and Element Web, use a reverse proxy or give them separat
 
 `/search` uses PostgreSQL full-text search by default (`search.mode = "word"`): English lexemes,
 so only whole words match and URLs, version strings and stop words are poor search terms.
+For a stop word within a quoted phrase PostgreSQL takes any word ("salt and pepper" also finds
+"salt or pepper"), where SQLite and MySQL want that word itself.
 `mode = "substring"` matches case-insensitive substrings of the plain text through a `pg_trgm`
 index, language-agnostic; `"both"` returns the union, ranked by the full-text rank with substring-
 only hits last. Terms shorter than `substring_min_length` (default 3) are ignored; double-quoted
