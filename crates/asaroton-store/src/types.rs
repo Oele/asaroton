@@ -7,6 +7,8 @@ use ruma::{
     UserId, events::StateEventType,
 };
 
+use crate::KeyNews;
+
 /// Position in the event stream. Positive for live events, negative for backfilled ones.
 pub type StreamOrdering = i64;
 
@@ -89,11 +91,13 @@ pub struct NewDeviceSession<'a> {
     pub refresh_token: Option<&'a str>,
 }
 
-/// Committed revocations from a password reset for cache eviction and device-list updates.
+/// Committed revocations from a password reset for cache eviction.
 #[derive(Debug, PartialEq, Eq)]
 pub struct EmailResetResult {
     pub revoked_access_tokens: Vec<String>,
     pub deleted_devices: Vec<OwnedDeviceId>,
+    /// The place of the news of them in the stream of device list changes.
+    pub at: Option<i64>,
 }
 
 /// Result of presenting a refresh credential.
@@ -991,6 +995,8 @@ pub struct DehydratedDeviceUpload {
     pub device_keys: serde_json::Value,
     pub one_time_keys: Vec<OneTimeKeyRow>,
     pub fallback_keys: Vec<OneTimeKeyRow>,
+    /// Told if the keys changed. Its servers hear of a device that is replaced as well.
+    pub news: KeyNews,
 }
 
 impl std::fmt::Debug for DehydratedDeviceUpload {
@@ -1001,11 +1007,12 @@ impl std::fmt::Debug for DehydratedDeviceUpload {
     }
 }
 
-/// Device-list notifications due after a successful upload.
+/// What became of a user's dehydrated device.
 #[derive(Debug, PartialEq, Eq)]
 pub struct DehydratedDeviceChange {
     pub removed: Option<OwnedDeviceId>,
-    pub keys_changed: bool,
+    /// The place of the news in the stream of device list changes. None: no key changed.
+    pub at: Option<i64>,
 }
 
 /// A to-device message waiting for a device.

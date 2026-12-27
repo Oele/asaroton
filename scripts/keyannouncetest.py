@@ -5,22 +5,27 @@ Whoever follows a user hears of new keys, signatures and deleted devices through
 stream of device list changes (syncs) and an EDU in the queue (other servers). A client that sends
 the same keys again changes nothing, so news that was lost would never come. On a throwaway server
 where writing the row or the EDU fails once, for a user's device keys, cross-signing keys, a
-signature on a device, a signature on somebody else's key, and a device that is deleted:
+signature on a device, a signature on somebody else's key, a dehydrated device that is replaced or
+deleted, a password reset by email, and a device that is deleted:
 
   * the request fails, and nothing of it is stored;
-  * the same request again succeeds, and then a member of a room with the user and another server
-    there hear of it, the server with the keys and the signature;
+  * the same request again succeeds (the reset with a new code), and then a member of a room with
+    the user and another server there hear of it, the server with the keys and the signature;
   * for a device that is deleted the next start of the server does the rest.
 
-Needs what scripts/fedlab.py needs. Takes about fifteen seconds.
+Needs what scripts/fedlab.py needs. Takes about half a minute.
 
 Usage: scripts/keyannouncetest.py [--keep]
 """
 import json, urllib.parse
+from pathlib import Path
 
-from fedlab import BACKEND, check, create_trigger, drop_trigger, failure, query, run_lab, wait_for
+from fedlab import BACKEND, base, check, create_trigger, drop_trigger, failure, query, run_lab, wait_for
+from oauthemailtest import ADDRESS, read_code, submit
+from oauthtest import Browser
 
 API = "/_matrix/client/v3"
+DEHYDRATED = "/_matrix/client/unstable/org.matrix.msc3814.v1/dehydrated_device"
 B64 = "A" * 42
 q = lambda s: urllib.parse.quote(s, safe="")
 
@@ -53,16 +58,18 @@ def run(hs, peers):
     def now(token):
         return hs.req("GET", f"{API}/sync?timeout=0", None, token)[1]["next_batch"]
 
-    def case(what, path, body, token, user, follower, told=None):
+    def case(what, path, body, token, user, follower, told=None, method="POST", before_it=None, kept=lambda: None):
         for table in ("device_list_changes",) + (("federation_outbox",) if told else ()):
+            if before_it:
+                before_it(table)
             heard = lambda: sum(told[1](content, table) for content in edus(told[0]))
-            since, before = now(follower), heard() if told else 0
+            since, before, had = now(follower), heard() if told else 0, kept()
             fail_on(table)
-            st, r = hs.req("POST", path, body(table), token)
+            st, r = hs.req(method, path, body(table), token)
             drop_trigger("lab_fail", table)
             check(st == 500, f"{what}: an error in {table} fails the request ({st})")
-            check(not changed_for(follower, since, user), f"{what}: and nobody is told")
-            st, r = hs.req("POST", path, body(table), token)
+            check(not changed_for(follower, since, user) and kept() == had, f"{what}: nothing changed, and nobody is told")
+            st, r = hs.req(method, path, body(table), token)
             check(st == 200 and not r.get("failures"), f"{what}: the same request again is taken ({st} {r})")
             check(wait_for(lambda: changed_for(follower, since, user), 5), f"{what}: a sync tells of it")
             if told:
@@ -95,7 +102,29 @@ def run(hs, peers):
     case("a signature on another user's key", f"{API}/keys/signatures/upload",
          lambda table: {bob: {B64 + "B": {"signatures": {alice: {f"ed25519:{B64}M": "T" * 86}}}}}, a, bob, a)
 
-    st, r = hs.req("POST", f"{API}/login", {"type": "m.login.password", "identifier": {"type": "m.id.user", "user": "alice"}, "password": "pwpwpwpw"})
+    def dehydrated(table):
+        name = f"WAITING_{table[0]}"
+        keys = {**device_keys(table)["device_keys"], "device_id": name, "keys": {f"ed25519:{name}": B64 + table[0]}}
+        return {"device_id": name, "device_data": {"algorithm": "x"}, "device_keys": keys}
+
+    def leave(table):
+        st, r = hs.req("PUT", DEHYDRATED, dehydrated(table), a)
+        assert st == 200, r
+
+    of_dehydrated = lambda c, table: c["device_id"] == f"WAITING_{table[0]}"
+    left = lambda: hs.req("GET", DEHYDRATED, None, a)
+    leave("first")
+    case("a dehydrated device in the place of another", DEHYDRATED, dehydrated, a, alice, b,
+         ("m.device_list_update", lambda c, table: of_dehydrated(c, table) and "keys" in c), "PUT", kept=left)
+    check(any(e["device_id"] == "WAITING_d" and e.get("deleted") for e in edus("m.device_list_update")),
+          "a dehydrated device in the place of another: the other server is told that that one is gone")
+    case("a deleted dehydrated device", DEHYDRATED, lambda table: None, a, alice, b,
+         ("m.device_list_update", lambda c, table: of_dehydrated(c, table) and c.get("deleted")), "DELETE", leave, left)
+
+    def sign_in(password):
+        return hs.req("POST", f"{API}/login", {"type": "m.login.password", "identifier": {"type": "m.id.user", "user": "alice"}, "password": password})
+
+    st, r = sign_in("pwpwpwpw")
     second, c = r["device_id"], r["access_token"]
     body = json.loads(json.dumps(device_keys("x")).replace(device, second))
     assert hs.req("POST", f"{API}/keys/upload", body, c)[0] == 200
@@ -106,9 +135,41 @@ def run(hs, peers):
     check(not gone(), f"a deleted device: when that fails nobody is told ({st})")
     since = now(b)
     hs.stop()
-    hs.start()
+    mail = Path(hs.work, "mail")
+    mail.mkdir()
+    hs.start('[oauth]\nenabled = true\n[email]\nenabled = true\nfrom = "Lab <matrix@sender.test>"\n'
+             f'transport = "directory"\ndirectory = {json.dumps(str(mail))}\n')
     check(wait_for(gone, 15), "a deleted device: the other server is told after the next start")
     check(changed_for(b, since, alice), "a deleted device: and so is a sync")
+
+    owner = ("user_pk", f"(SELECT id FROM {base('users')} WHERE user_id = '{alice}')") if BACKEND == "mysql" else ("user_id", f"'{alice}'")
+    query(f"INSERT INTO {base('user_threepids')} ({owner[0]}, medium, address, validated_at, added_at)"
+          f" VALUES ({owner[1]}, 'email', '{ADDRESS}', 0, 0)")
+    page = hs.req("GET", "/_matrix/client/v1/auth_metadata")[1]["issuer"] + "recover"
+
+    def reset(password):
+        browser, sent = Browser(), set(mail.glob("*.eml"))
+        submit(browser, browser.open(page), {"address": ADDRESS}, "request")
+        code = read_code(mail, sent, page, "")
+        return submit(browser, browser.open(page), {"code": code, "new": password, "new2": password}, "reset")[0]
+
+    password = "pwpwpwpw"
+    for table in ("device_list_changes", "federation_outbox"):
+        devices = [sign_in(password)[1] for _ in range(2)]
+        # All that she has go, also the ones from before, and any of them can be the one that is named.
+        names = {d["device_id"] for d in hs.req("GET", f"{API}/devices", None, devices[0]["access_token"])[1]["devices"]}
+        gone = lambda: sum(e.get("deleted", False) and e["device_id"] in names for e in edus("m.device_list_update"))
+        signed_in = lambda: {hs.req("GET", f"{API}/account/whoami", None, d["access_token"])[0] for d in devices}
+        since, password = now(b), f"another password for {table}"
+        fail_on(table)
+        st = reset(password)
+        drop_trigger("lab_fail", table)
+        check(st == 503, f"a password reset: an error in {table} fails it ({st})")
+        check(signed_in() == {200} and not changed_for(b, since, alice), "a password reset: nobody is signed out, and nobody is told")
+        st = reset(password)
+        check(st == 200 and signed_in() == {401} and sign_in(password)[0] == 200, f"a password reset: another code does it ({st})")
+        check(wait_for(lambda: changed_for(b, since, alice), 5), "a password reset: a sync tells that the devices are gone")
+        check(wait_for(gone, 8) and gone() == 1, f"a password reset: the other server is told once ({gone()})")
 
 
 if __name__ == "__main__":

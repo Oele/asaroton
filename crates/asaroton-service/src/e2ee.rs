@@ -6,14 +6,14 @@
 use std::collections::{BTreeMap, HashSet};
 
 use asaroton_core::canonical;
-use asaroton_store::{KeyNews, KeySignature, OneTimeKeyRow, UserKeysChange};
+use asaroton_store::{KeyNews, KeySignature, OneTimeKeyRow, SyncStream, UserKeysChange};
 use ruma::{
     CanonicalJsonValue, DeviceId, OwnedDeviceId, OwnedRoomId, OwnedServerName, OwnedUserId,
     ServerName, UserId, serde::Base64, signatures::PublicKeyMap,
 };
 use serde_json::{Value, json};
 
-use crate::{Error, Notification, Result, Services};
+use crate::{Error, Notification, Result, Services, txn::TxnTurn};
 
 /// Result of `/keys/query` for the users we know about.
 #[derive(Debug, Default)]
@@ -615,46 +615,80 @@ impl Services {
         mut change: UserKeysChange,
         changed: &[Option<&DeviceId>],
     ) -> Result<()> {
-        // What the servers are told has everything that was written before it.
-        let _turn = self.txn_turn(user_id, None, "own_keys").await;
-        let mut servers = Vec::new();
-        if !changed.is_empty() && self.is_local(user_id) {
-            servers = self.remote_servers_sharing_rooms_with(user_id).await?;
-            servers.retain(|server| self.config.allows_federation_with(server));
-        }
+        let _turn = self.own_keys_turn(user_id).await;
+        let servers = if changed.is_empty() {
+            Vec::new()
+        } else {
+            self.servers_told_of_keys(user_id).await?
+        };
         for device in changed {
-            let edu = if servers.is_empty() {
-                Value::Null
-            } else {
-                self.key_edu(user_id, *device, &change).await?
-            };
-            change.news.push(KeyNews {
-                device: device.map(ToOwned::to_owned),
-                edu,
-                servers: servers.clone(),
-            });
+            let news = self.key_news(user_id, *device, &change, &servers).await?;
+            change.news.push(news);
         }
-        let mut told = Vec::new();
+        let Some(at) = self.store.change_user_keys(user_id, &change).await? else {
+            return Ok(());
+        };
         if !changed.is_empty() {
-            told.push(Notification::DeviceLists {
-                user_id: user_id.to_owned(),
-            });
+            self.wake_for_keys(user_id, at, &servers);
         }
         if !change.others_signed(user_id).is_empty() {
-            told.push(Notification::User {
-                user_id: user_id.to_owned(),
-            });
-        }
-        if let Some(at) = self.store.change_user_keys(user_id, &change).await? {
-            self.wake_when_reportable(asaroton_store::SyncStream::DeviceLists, at, told);
-        }
-        if !servers.is_empty() {
-            let hooks = self.federation();
-            for server in &servers {
-                hooks.wake_sender(server, false);
-            }
+            let user_id = user_id.to_owned();
+            let signer = vec![Notification::User { user_id }];
+            self.wake_when_reportable(SyncStream::DeviceLists, at, signer);
         }
         Ok(())
+    }
+
+    /// To be held from reading what the news of a change is made of until it is stored: what
+    /// other servers are told has everything that was written before it.
+    pub(crate) async fn own_keys_turn(&self, user_id: &UserId) -> TxnTurn {
+        self.txn_turn(user_id, None, "own_keys").await
+    }
+
+    /// The other servers that hear of a change to the keys of a user.
+    pub(crate) async fn servers_told_of_keys(
+        &self,
+        user_id: &UserId,
+    ) -> Result<Vec<OwnedServerName>> {
+        if !self.is_local(user_id) {
+            return Ok(Vec::new());
+        }
+        let mut servers = self.remote_servers_sharing_rooms_with(user_id).await?;
+        servers.retain(|server| self.config.allows_federation_with(server));
+        Ok(servers)
+    }
+
+    /// The news about a device, or without one about the cross-signing keys, as they are after
+    /// `change`.
+    pub(crate) async fn key_news(
+        &self,
+        user_id: &UserId,
+        device_id: Option<&DeviceId>,
+        change: &UserKeysChange,
+        servers: &[OwnedServerName],
+    ) -> Result<KeyNews> {
+        let edu = if servers.is_empty() {
+            Value::Null
+        } else {
+            self.key_edu(user_id, device_id, change).await?
+        };
+        Ok(KeyNews {
+            device: device_id.map(ToOwned::to_owned),
+            edu,
+            servers: servers.to_vec(),
+        })
+    }
+
+    /// Wakes the syncs and servers that hear of a change to the keys of `user_id`. It was stored
+    /// with its news, the last at `at`.
+    pub(crate) fn wake_for_keys(&self, user_id: &UserId, at: i64, servers: &[OwnedServerName]) {
+        let user_id = user_id.to_owned();
+        let followers = vec![Notification::DeviceLists { user_id }];
+        self.wake_when_reportable(SyncStream::DeviceLists, at, followers);
+        let hooks = self.federation();
+        for server in servers {
+            hooks.wake_sender(server, false);
+        }
     }
 
     /// What other servers are told of a device of a user, or without one of the cross-signing

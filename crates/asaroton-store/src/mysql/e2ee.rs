@@ -244,6 +244,14 @@ impl E2eeStore for MySqlStore {
         Self::replace_dehydrated_device(self, upload).await
     }
 
+    async fn delete_dehydrated_device(
+        &self,
+        user_id: &UserId,
+        servers: &[OwnedServerName],
+    ) -> Result<Option<crate::DehydratedDeviceChange>> {
+        Self::delete_dehydrated_device(self, user_id, servers).await
+    }
+
     async fn set_dehydrated_device(
         &self,
         user_id: &UserId,

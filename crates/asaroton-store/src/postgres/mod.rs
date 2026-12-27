@@ -282,6 +282,22 @@ impl PostgresStore {
             + Send
             + 'static,
     {
+        self.change_with_stream(stream, |position| *position, statement)
+            .await
+    }
+
+    /// The same for a change that rows of a stream are only a part of. `position` says which
+    /// number the last of them got.
+    pub(crate) async fn change_with_stream<T, F>(
+        &self,
+        stream: crate::SyncStream,
+        position: fn(&T) -> Option<i64>,
+        change: F,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: for<'c> FnOnce(&'c mut sqlx::PgConnection) -> BoxFuture<'c, Result<T>> + Send + 'static,
+    {
         let store = self.clone();
         tokio::spawn(async move {
             // The streams before the connection: setting them up needs the pool itself. The
@@ -289,11 +305,11 @@ impl PostgresStore {
             let streams = store.streams().await?;
             let mut conn = store.pool.acquire().await?;
             let mut writing = streams.writing(stream);
-            let position = statement(&mut conn).await?;
-            if let Some(position) = position {
+            let changed = change(&mut conn).await?;
+            if let Some(position) = position(&changed) {
                 writing.wrote(position);
             }
-            Ok(position)
+            Ok(changed)
         })
         .await
         .map_err(|e| Error::Interrupted(e.to_string()))?

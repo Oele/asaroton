@@ -2,7 +2,7 @@
 
 use asaroton_store_macros::retry_deadlocks;
 use async_trait::async_trait;
-use ruma::{OwnedUserId, UserId};
+use ruma::{OwnedServerName, OwnedUserId, UserId};
 use sqlx::{MySql, Transaction};
 
 use super::{
@@ -342,6 +342,7 @@ impl AccountEmailStore for MySqlStore {
         digest: &str,
         hash: &str,
         now: Ts,
+        servers: &[OwnedServerName],
     ) -> Result<Option<EmailResetResult>> {
         let mut tx = self.pool.begin().await?;
         let Some(account) = lock_active(&mut tx, user).await? else {
@@ -352,7 +353,7 @@ impl AccountEmailStore for MySqlStore {
         else {
             return Ok(None);
         };
-        let result = recovery::change_password(&mut tx, &account, user, hash).await?;
+        let result = recovery::change_password(&mut tx, &account, user, hash, servers).await?;
         if expiry <= now_ts() {
             return Ok(None);
         }

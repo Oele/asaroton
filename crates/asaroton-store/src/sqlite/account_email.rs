@@ -2,11 +2,11 @@
 //! proof's ownership and account-version checks through its consumption.
 
 use async_trait::async_trait;
-use ruma::{OwnedDeviceId, OwnedUserId, UserId};
+use ruma::{OwnedDeviceId, OwnedServerName, OwnedUserId, UserId};
 use sqlx::SqliteConnection;
 
-use super::SqliteStore;
-use crate::{AccountEmailStore, EmailResetResult, Error, Result, Ts, now_ts};
+use super::{SqliteStore, device_streams, e2ee::delete_key_signatures};
+use crate::{AccountEmailStore, EmailResetResult, Error, KeyNews, Result, Ts, now_ts};
 
 fn stored_user(id: String) -> Result<OwnedUserId> {
     OwnedUserId::try_from(id).map_err(|e| Error::Corrupt(e.to_string()))
@@ -183,6 +183,7 @@ impl AccountEmailStore for SqliteStore {
         digest: &str,
         new_password_hash: &str,
         now: Ts,
+        servers: &[OwnedServerName],
     ) -> Result<Option<EmailResetResult>> {
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let Some((owner, expiry)) = live_reset(&mut tx, digest, true, now).await? else {
@@ -216,13 +217,20 @@ impl AccountEmailStore for SqliteStore {
                 .execute(&mut *tx)
                 .await?;
         }
+        let deleted_devices: Vec<_> = devices.into_iter().map(OwnedDeviceId::from).collect();
+        for device in &deleted_devices {
+            delete_key_signatures(&mut tx, user, device.as_str()).await?;
+        }
+        let news = KeyNews::of_deleted(user, &deleted_devices, servers);
+        let at = device_streams::record_news(&mut tx, user, &news).await?;
         if expiry <= now_ts() {
             return Ok(None);
         }
         tx.commit().await?;
         Ok(Some(EmailResetResult {
             revoked_access_tokens: revoked,
-            deleted_devices: devices.into_iter().map(OwnedDeviceId::from).collect(),
+            deleted_devices,
+            at,
         }))
     }
 }

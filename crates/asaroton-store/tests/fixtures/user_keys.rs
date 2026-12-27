@@ -121,6 +121,7 @@ async fn check_user_keys(db: &dyn asaroton_store::Store) {
     check_device_keys(db).await;
     check_queue_of_dead_server(db).await;
     check_news_of_keys(db).await;
+    check_news_of_deleted(db).await;
 }
 
 // With a change goes the news of it: a place in the stream for each, and what other servers are
@@ -164,6 +165,116 @@ async fn check_news_of_keys(db: &dyn asaroton_store::Store) {
         let queued: Vec<_> = queued.into_iter().map(|item| item.kind).collect();
         assert_eq!(queued, told.into_iter().map(OutboxKind::Edu).collect::<Vec<_>>());
     }
+}
+
+// A dehydrated device that is replaced or deleted, and the devices that go with a password reset by
+// email: their news is there with the change.
+async fn check_news_of_deleted(db: &dyn asaroton_store::Store) {
+    use asaroton_store::{DehydratedDeviceUpload, KeyNews, NewUser, OutboxKind, now_ts};
+    use ruma::{OwnedDeviceId, device_id, server_name, user_id};
+    use serde_json::json;
+
+    let (user, server) = (user_id!("@leaver:here.test"), server_name!("leaver.news.test"));
+    let servers = [server.to_owned()];
+    db.create_user(NewUser {
+        user_id: user.to_owned(),
+        password_hash: None,
+        display_name: None,
+        is_admin: false,
+        is_guest: false,
+        appservice_id: None,
+    })
+    .await
+    .unwrap();
+    // The devices that the server is told of, with whether they are deleted, and whether each
+    // message names the last change to a device before it.
+    let told = async || {
+        let mut told = Vec::new();
+        for item in db.outbox_for(server, 50, 50, &[]).await.unwrap() {
+            let OutboxKind::Edu(edu) = item.kind else { panic!("{item:?}") };
+            assert_eq!(edu["edu_type"], "m.device_list_update");
+            let content = &edu["content"];
+            assert_eq!(content["user_id"], user.as_str());
+            let at = content["stream_id"].as_i64().unwrap();
+            let before = db.previous_device_change(user, at).await.unwrap();
+            assert_eq!(content["prev_id"], json!(Vec::from_iter(before)));
+            let device = content["device_id"].as_str().unwrap().to_owned();
+            told.push((device, content["deleted"] == true));
+        }
+        told
+    };
+    let heard = |devices: &[(&str, bool)]| -> Vec<_> {
+        devices.iter().map(|(device, deleted)| ((*device).to_owned(), *deleted)).collect()
+    };
+    let upload = |device: &str| DehydratedDeviceUpload {
+        user_id: user.to_owned(),
+        device_id: device.into(),
+        display_name: None,
+        device_data: json!({}),
+        device_keys: json!({ "device_id": device }),
+        one_time_keys: Vec::new(),
+        fallback_keys: Vec::new(),
+        news: KeyNews {
+            device: Some(device.into()),
+            edu: json!({
+                "edu_type": "m.device_list_update",
+                "content": { "user_id": user, "device_id": device },
+            }),
+            servers: servers.to_vec(),
+        },
+    };
+    let last = async || Some(db.max_device_list_stream_id().await.unwrap());
+
+    assert_eq!(db.delete_dehydrated_device(user, &servers).await.unwrap(), None);
+    let first = db.replace_dehydrated_device(upload("D1")).await.unwrap().unwrap();
+    assert_eq!((first.removed, first.at), (None, last().await));
+    assert_eq!(told().await, heard(&[("D1", false)]));
+    let same = db.replace_dehydrated_device(upload("D1")).await.unwrap().unwrap();
+    assert_eq!((same.removed, same.at), (None, None));
+    let second = db.replace_dehydrated_device(upload("D2")).await.unwrap().unwrap();
+    assert_eq!((second.removed, second.at), (Some("D1".into()), last().await));
+    let mut expected = vec![("D1", false), ("D1", true), ("D2", false)];
+    assert_eq!(told().await, heard(&expected));
+    let deleted = db.delete_dehydrated_device(user, &servers).await.unwrap().unwrap();
+    assert_eq!((deleted.removed, deleted.at), (Some("D2".into()), last().await));
+    expected.push(("D2", true));
+    assert_eq!(told().await, heard(&expected));
+    assert_eq!(db.dehydrated_device(user).await.unwrap(), None);
+    assert_eq!(db.list_devices(user).await.unwrap().len(), 0);
+    assert_eq!(db.all_device_keys(user).await.unwrap().len(), 0);
+    assert_eq!(db.delete_dehydrated_device(user, &servers).await.unwrap(), None);
+
+    // Of several devices the server is told once. It sees that it missed the others.
+    let (address, now) = ("leaver@example.org", now_ts());
+    let expires = now + 300_000;
+    let reset = async || {
+        assert!(db.put_email_reset(address, "reset", expires).await.unwrap());
+        assert!(db.claim_email_reset("reset", now).await.unwrap().is_some());
+        db.finish_email_reset(user, "reset", "hash", now, &servers).await.unwrap().unwrap()
+    };
+    assert!(db.put_email_verification(user, address, "verify", expires).await.unwrap());
+    assert!(db.confirm_email_address(user, address, "verify", now).await.unwrap());
+    let none = reset().await;
+    assert_eq!((none.deleted_devices, none.at), (Vec::new(), None));
+    for device in [device_id!("ONE"), device_id!("TWO")] {
+        db.create_device(user, device, None).await.unwrap();
+        db.set_device_keys(user, device, &json!({})).await.unwrap();
+        db.add_key_signature(user, device.as_str(), user, "ed25519:X", "sig").await.unwrap();
+    }
+    let start = last().await.unwrap();
+    let both = reset().await;
+    let at = both.at.unwrap();
+    assert_eq!(Some(at), last().await);
+    let other = db.previous_device_change(user, at).await.unwrap().unwrap();
+    assert!(start < other && other < at);
+    let mut gone: Vec<OwnedDeviceId> = both.deleted_devices;
+    expected.push((gone.last().unwrap().as_str(), true));
+    assert_eq!(told().await, heard(&expected));
+    for device in &gone {
+        assert_eq!(db.key_signatures(user, device.as_str()).await.unwrap().len(), 0);
+    }
+    gone.sort();
+    assert_eq!(gone, ["ONE", "TWO"]);
 }
 
 // What stays of the keys of a device: when a key is given out, when the device goes, and when it

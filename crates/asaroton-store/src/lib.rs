@@ -1373,6 +1373,32 @@ pub struct KeyNews {
 }
 
 impl KeyNews {
+    /// For devices of `user`, of this server, that are deleted.
+    #[must_use]
+    pub fn of_deleted(
+        user: &UserId,
+        devices: &[OwnedDeviceId],
+        servers: &[OwnedServerName],
+    ) -> Vec<Self> {
+        // One message to every other server, whatever the number of devices: they see that they
+        // missed the changes before the last one, and fetch the list.
+        let last = devices.last();
+        (devices.iter())
+            .map(|device| Self {
+                device: Some(device.clone()),
+                edu: serde_json::json!({
+                    "edu_type": "m.device_list_update",
+                    "content": { "user_id": user, "device_id": device, "deleted": true },
+                }),
+                servers: if last == Some(device) {
+                    servers.to_vec()
+                } else {
+                    Vec::new()
+                },
+            })
+            .collect()
+    }
+
     /// The EDU for a change at `at`. One about a device names its place in the stream and the
     /// change to a device of this user before it.
     pub(crate) fn edu_at(&self, at: i64, before: Option<i64>) -> serde_json::Value {
@@ -1556,12 +1582,19 @@ pub trait E2eeStore: Send + Sync {
     ) -> Result<()>;
     async fn max_to_device_stream_id(&self) -> Result<i64>;
 
-    /// Store the device, encrypted data and all keys together. Retire a different old
-    /// device and its inbox in the same transaction. Refreshing the same ID keeps its
+    /// Store the device, encrypted data and all keys together, with the news of it. Retire a
+    /// different old device and its inbox in the same transaction. Refreshing the same ID keeps its
     /// inbox. Return None without changes if a regular device owns the requested ID.
     async fn replace_dehydrated_device(
         &self,
         upload: DehydratedDeviceUpload,
+    ) -> Result<Option<DehydratedDeviceChange>>;
+    /// Delete the dehydrated device with its inbox and keys, and tell `servers`. None if there
+    /// is none.
+    async fn delete_dehydrated_device(
+        &self,
+        user_id: &UserId,
+        servers: &[OwnedServerName],
     ) -> Result<Option<DehydratedDeviceChange>>;
 
     /// Makes `device_id`, which has to exist, the user's dehydrated device (MSC3814), in the
@@ -1871,14 +1904,15 @@ pub trait AccountEmailStore: Send + Sync {
     /// Delivery eligibility stays inside the host; recovery requests always get the same reply.
     async fn put_email_reset(&self, address: &str, digest: &str, expires_ts: Ts) -> Result<bool>;
     async fn claim_email_reset(&self, digest: &str, now: Ts) -> Result<Option<OwnedUserId>>;
-    /// Recheck the claim and revoke the old sessions. On success the caller evicts the old
-    /// access tokens and publishes the device-list changes.
+    /// Recheck the claim, revoke the old sessions and tell `servers` of the deleted devices. On
+    /// success the caller evicts the old access tokens and wakes those who follow the user.
     async fn finish_email_reset(
         &self,
         user: &UserId,
         digest: &str,
         new_password_hash: &str,
         now: Ts,
+        servers: &[OwnedServerName],
     ) -> Result<Option<EmailResetResult>>;
 }
 

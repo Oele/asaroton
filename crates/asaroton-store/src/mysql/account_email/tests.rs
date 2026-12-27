@@ -214,19 +214,19 @@ async fn check_reassignment(db: &MySqlStore, peer: &MySqlStore, expiry: Ts) -> R
     db.remove_email_address(alice(), MOVED).await?;
     bind(peer, bob(), MOVED, "bind-to-b", expiry).await?;
     assert_eq!(
-        db.finish_email_reset(alice(), "before-move", "unused", now_ts())
+        db.finish_email_reset(alice(), "before-move", "unused", now_ts(), &[])
             .await?,
         None
     );
     assert_eq!(
-        db.finish_email_reset(bob(), "before-move", "unused", now_ts())
+        db.finish_email_reset(bob(), "before-move", "unused", now_ts(), &[])
             .await?,
         None
     );
     peer.remove_email_address(bob(), MOVED).await?;
     bind(db, alice(), MOVED, "bind-again", expiry).await?;
     assert_eq!(
-        peer.finish_email_reset(alice(), "before-move", "unused", now_ts())
+        peer.finish_email_reset(alice(), "before-move", "unused", now_ts(), &[])
             .await?,
         None
     );
@@ -243,7 +243,7 @@ async fn check_reassignment(db: &MySqlStore, peer: &MySqlStore, expiry: Ts) -> R
     );
     db.set_password_hash(bob(), Some(BOB_HASH)).await?;
     assert_eq!(
-        peer.finish_email_reset(bob(), "before-password-change", "unused", now_ts())
+        peer.finish_email_reset(bob(), "before-password-change", "unused", now_ts(), &[])
             .await?,
         None
     );
@@ -312,12 +312,12 @@ async fn finish_reset(db: &MySqlStore, peer: &MySqlStore, expiry: Ts) -> Result<
         [alice().to_owned()]
     );
     assert_eq!(
-        db.finish_email_reset(bob(), &reset, "unused", now_ts())
+        db.finish_email_reset(bob(), &reset, "unused", now_ts(), &[])
             .await?,
         None
     );
     assert_eq!(
-        db.finish_email_reset(alice(), &reset, "unused", expiry)
+        db.finish_email_reset(alice(), &reset, "unused", expiry, &[])
             .await?,
         None
     );
@@ -329,7 +329,7 @@ async fn finish_reset(db: &MySqlStore, peer: &MySqlStore, expiry: Ts) -> Result<
     .execute(&db.pool)
     .await?;
     assert!(
-        db.finish_email_reset(alice(), &reset, REPLACED, now_ts())
+        db.finish_email_reset(alice(), &reset, REPLACED, now_ts(), &[])
             .await
             .is_err()
     );
@@ -345,8 +345,8 @@ async fn finish_reset(db: &MySqlStore, peer: &MySqlStore, expiry: Ts) -> Result<
         .execute(&db.pool)
         .await?;
     let (a, b) = tokio::try_join!(
-        db.finish_email_reset(alice(), &reset, REPLACED, now_ts()),
-        peer.finish_email_reset(alice(), &reset, REPLACED, now_ts())
+        db.finish_email_reset(alice(), &reset, REPLACED, now_ts(), &[]),
+        peer.finish_email_reset(alice(), &reset, REPLACED, now_ts(), &[])
     )?;
     assert_ne!(a.is_some(), b.is_some());
     let mut result = a.or(b).unwrap();
@@ -362,7 +362,7 @@ async fn finish_reset(db: &MySqlStore, peer: &MySqlStore, expiry: Ts) -> Result<
     );
     assert_eq!(db.claim_email_reset(&reset, now_ts()).await?, None);
     assert_eq!(
-        db.finish_email_reset(alice(), &reset, "unused", now_ts())
+        db.finish_email_reset(alice(), &reset, "unused", now_ts(), &[])
             .await?,
         None
     );

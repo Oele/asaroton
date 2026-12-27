@@ -53,13 +53,19 @@ async fn change_before(
     .await?)
 }
 
+/// Returns the place of the last one in the stream.
 pub(super) async fn record_news(
     tx: &mut Transaction<'_, Sqlite>,
     user: &UserId,
-    news: &KeyNews,
-) -> Result<i64> {
-    let at = record_change(tx, user, news.device.as_deref(), None).await?;
-    if !news.servers.is_empty() {
+    news: &[KeyNews],
+) -> Result<Option<i64>> {
+    let mut last = None;
+    for news in news {
+        let at = record_change(tx, user, news.device.as_deref(), None).await?;
+        last = Some(at);
+        if news.servers.is_empty() {
+            continue;
+        }
         let before = change_before(&mut *tx, user, at).await?;
         sqlx::query(
             "INSERT INTO federation_outbox (destination, kind, edu_json, created_ts)
@@ -71,7 +77,7 @@ pub(super) async fn record_news(
         .execute(&mut **tx)
         .await?;
     }
-    Ok(at)
+    Ok(last)
 }
 
 impl SqliteStore {

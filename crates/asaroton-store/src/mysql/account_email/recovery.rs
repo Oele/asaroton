@@ -1,8 +1,11 @@
-use ruma::{OwnedDeviceId, UserId};
+use ruma::{OwnedDeviceId, OwnedServerName, UserId};
 use sqlx::{MySql, Transaction};
 
-use super::ActiveAccount;
-use crate::{EmailResetResult, Result, Ts, now_ts};
+use super::{
+    super::{device_keys::delete_signatures, device_lists},
+    ActiveAccount,
+};
+use crate::{EmailResetResult, KeyNews, Result, Ts, now_ts};
 
 pub(super) async fn live_proof(
     tx: &mut Transaction<'_, MySql>,
@@ -33,6 +36,7 @@ pub(super) async fn change_password(
     account: &ActiveAccount,
     user: &UserId,
     hash: &str,
+    servers: &[OwnedServerName],
 ) -> Result<EmailResetResult> {
     sqlx::query(
         "UPDATE users SET password_hash=?,credential_version=credential_version+1 WHERE id=?",
@@ -64,7 +68,7 @@ pub(super) async fn change_password(
             .execute(&mut **tx)
             .await?;
     }
-    let user = user.as_str().as_bytes();
+    let name = user.as_str().as_bytes();
     for statement in [
         "DELETE FROM pushers WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=?",
         "DELETE FROM device_keys WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=?",
@@ -72,13 +76,20 @@ pub(super) async fn change_password(
         "DELETE FROM one_time_key_scopes WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=?",
     ] {
         sqlx::query(statement)
-            .bind(user)
-            .bind(user)
+            .bind(name)
+            .bind(name)
             .execute(&mut **tx)
             .await?;
     }
+    let deleted_devices: Vec<_> = devices.into_iter().map(OwnedDeviceId::from).collect();
+    for device in &deleted_devices {
+        delete_signatures(&mut *tx, user, device.as_str()).await?;
+    }
+    let news = KeyNews::of_deleted(user, &deleted_devices, servers);
+    let at = device_lists::record_news(tx, user, &news).await?;
     Ok(EmailResetResult {
         revoked_access_tokens,
-        deleted_devices: devices.into_iter().map(OwnedDeviceId::from).collect(),
+        deleted_devices,
+        at,
     })
 }
