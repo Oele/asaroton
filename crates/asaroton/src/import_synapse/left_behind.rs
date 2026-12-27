@@ -64,11 +64,6 @@ const COUNTS: &[(&str, &str, &str)] = &[
           WHERE (to_jsonb(d)->>'is_processed')::boolean IS NOT TRUE",
     ),
     (
-        "device_federation_outbox",
-        "batches of messages between devices that wait for another server",
-        "SELECT count(*) FROM device_federation_outbox",
-    ),
-    (
         "application_services_txns",
         "batches of events that an application service has not taken yet",
         "SELECT count(*) FROM application_services_txns",

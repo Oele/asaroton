@@ -53,6 +53,7 @@ mod profile_tests;
 mod push_rules;
 #[cfg(test)]
 mod state_tests;
+mod to_send;
 
 #[derive(Debug, clap::Args)]
 pub struct ImportArgs {
@@ -168,6 +169,7 @@ async fn import(config: &Config, args: &ImportArgs) -> anyhow::Result<()> {
     imp.sessions().await?;
     imp.e2ee().await?;
     imp.dehydrated_devices().await?;
+    imp.messages_to_other_servers().await?;
     imp.account_data().await?;
     imp.thread_subscriptions().await?;
     imp.push_rules().await?;

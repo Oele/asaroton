@@ -247,7 +247,8 @@ come along too, so that they can be read back, and so do open invitations and kn
 other servers. Deactivated accounts retain their
 IDs. For active users the importer copies the display name, avatar and any custom
 profile fields, including `m.tz`. It also copies sessions, keys, pushers, email addresses,
-dehydrated devices and thread subscriptions. An email address signs in when `asaroton.toml` has an
+dehydrated devices and thread subscriptions. Messages between devices that wait for another server,
+such as room keys, are sent by Asaroton in the same order. An email address signs in when `asaroton.toml` has an
 `[email]` section. Uploads come along whoever made them, since a
 picture stays in its room when the account that sent it is deactivated. Clients
 can finish a pending upload at its original MXC URI within Asaroton's 24-hour
@@ -287,9 +288,8 @@ The import counts these at the end, if there are any:
   other than `bot` and `support`;
 - the pictures of link previews and the copies of files on other servers. Both are fetched again
   when somebody needs them, so a file is lost when its server no longer has it;
-- events that a client had scheduled for later, messages between devices that wait for another
-  server, and events that an application service has not taken yet. Synapse sends these while it
-  runs: leave it running until the queues are empty, if you can.
+- events that a client had scheduled for later, and events that an application service has not taken
+  yet. Synapse sends these while it runs: leave it running until the queues are empty, if you can.
 
 Not counted: presence, typing notifications, unread counts (they are made anew from the read
 receipts), and statistics such as the daily active users. Settings in `homeserver.yaml` do not come

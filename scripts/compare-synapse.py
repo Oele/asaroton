@@ -314,6 +314,10 @@ compare("rate limits per account",
         """SELECT user_id, GREATEST(COALESCE(messages_per_second, 0), 0), GREATEST(COALESCE(burst_count, 0), 0)
            FROM ratelimit_override""",
         "SELECT user_id, messages_per_second, burst_count FROM admin_account_rates")
+compare("messages between devices for other servers",
+        "SELECT destination, count(*) FROM device_federation_outbox GROUP BY 1",
+        """SELECT destination, count(*) FROM federation_outbox
+           WHERE kind = 'edu' AND edu_json->>'edu_type' = 'm.direct_to_device' GROUP BY 1""")
 compare("blocked rooms", "SELECT room_id, user_id FROM blocked_rooms", "SELECT room_id, operator_id FROM admin_room_blocks")
 compare("registration tokens",
         "SELECT token, uses_allowed, completed, expiry_time FROM registration_tokens",

@@ -20,12 +20,14 @@ And what is easily forgotten:
   * an account that waits for approval is locked, and an administrator can let it in;
   * who is locked, suspended, shadow banned or a bot is so here; quarantined files stay away, also
     those of another server; reports, registration tokens, blocked rooms and rate limits;
+  * messages between devices that wait for a server that does not answer reach it, in their order;
   * the import says how much it left behind.
 
 Needs a binary with both backends, Docker and `openssl`. SYNAPSE_IMAGE names another Synapse.
 """
 import json
 import os
+import re
 import shutil
 import socketserver
 import subprocess
@@ -374,6 +376,25 @@ def accounts(server, there, left):
     assert status == 200, (status, answer)
 
 
+def waiting(server, there, left):
+    """What Synapse has still to send when it stops."""
+    refuse = re.compile(r"/_matrix/federation/v1/send/"), lambda handler, _m, _body: handler.answer(503, {"errcode": "M_UNKNOWN"})
+    there.put_routes.insert(0, refuse)
+    left["far"] = far = f"@far:{there.name}"
+    for n in range(3):
+        request(server, "PUT", f"/sendToDevice/m.test/{uuid.uuid4().hex}", left["a"], {"messages": {far: {"FAR": {"n": n}}}})
+    return lambda: there.put_routes.remove(refuse)
+
+
+def verify_waiting(hs, left, there, since, say):
+    def reached():
+        edus = [edu for r in there.requests(since) for edu in r["body"].get("edus", []) if edu["edu_type"] == "m.direct_to_device"]
+        return [(e["content"]["sender"], e["content"]["type"], e["content"]["messages"][left["far"]]["FAR"]["n"]) for e in edus]
+    wait_for(lambda: len(reached()) >= 3, 20, 0.2)
+    say(reached() == [(left["alice"], "m.test", n) for n in range(3)],
+        f"the messages for a device on another server reach it, in their order ({reached()})")
+
+
 def verify_outside(hs, left, resident, say):
     a, theirs, rooms = left["a"], left["theirs"], left["rooms"]
     everything = q(json.dumps({"room": {"include_leave": True}}))
@@ -558,8 +579,10 @@ def bring_over(source, data, kind, work, storages, left, key, resident):
     hs = fedlab.Homeserver(work, [resident.peer], server_name=NAME, extra_config=services)
     hs.storage_url = target.url
     try:
+        since = resident.peer.count()
         hs.start(registration="enabled = true\nrequire_token = true")
         say = lambda ok, what: check(ok, f"{kind}: {what}")
+        verify_waiting(hs, left, resident.peer, since, say)
         verify_outside(hs, left, resident, say)
         verify_accounts(hs, left, say)
         verify(hs, left, key, kind)
@@ -590,7 +613,9 @@ def main():
             outside(source, there, left)
             bans(source, left)
             accounts(source, there, left)
+            answer_again = waiting(source, there, left)
             docker("stop", source.container)
+            answer_again()
             for kind in fedlab.BACKENDS:
                 work = root / kind
                 work.mkdir()
