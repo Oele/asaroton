@@ -14,9 +14,9 @@ what it gets for Alice's pushers (one that wants all of an event, one that wants
   * an answer of her own, a message that is removed and a room that she leaves lower it too;
   * it comes after the message that it is about, also when the gateway takes its time over that;
   * an open invitation counts as well, from the push about it on, until it is accepted, declined or
-    withdrawn, or its room is deleted; from this server and from another. Not one that she would
-    not be notified of (she ignores who sent it, or her invitation settings or push rules hold it
-    back), and not a knock (#617);
+    withdrawn, she is banned, or its room is deleted; from this server and from another. Not one
+    that she would not be notified of (she ignores who sent it, or her invitation settings or push
+    rules hold it back), and not a knock (#617);
   * a pusher that was told nothing gets nothing: one that is new, or that is switched off, that of an
     account that is locked, and each of them right after a restart.
 
@@ -236,16 +236,23 @@ def scenario(hs, port, peer):
     unread, number = message(rooms[5])
     check(number == (2, 2) and pushed(ignored, timeout=0) is None, f"neither another of hers counts, nor a knock ({number})")
 
-    far = [f"!{name}:{peer.name}" for name in ("declined", "withdrawn")]
+    far = [f"!{name}:{peer.name}" for name in ("declined", "withdrawn", "banned")]
     sent, brought = [], []
     for room in far:
         sent.append(there.invite(room, "mod", alice))
         brought.append((pushed(room), pushed(room, "ids")))
-    check(brought == [(3, 3), (4, 4)], f"those from another server count ({brought})")
-    lowered("one of them is declined", 3, lambda: change("leave", far[0]))
-    lowered("one is withdrawn there", 2, lambda: there.push(far[1], "mod", alice, "leave", [sent[1]]))
+    check(brought == [(3, 3), (4, 4), (5, 5)], f"those from another server count ({brought})")
+    lowered("one of them is declined", 4, lambda: change("leave", far[0]))
+    lowered("one is withdrawn there", 3, lambda: there.push(far[1], "mod", alice, "leave", [sent[1]]))
+    since = len(got)
+    there.push(far[2], "second", alice, "leave", [sent[2]])
+    seen = after(since)
+    unread, number = message(rooms[5])
+    check(seen == ([], []) and number == (3, 3), f"one that another than its sender takes back stays, and counts ({seen}, {number})")
+    lowered("she is banned there", 2, lambda: there.push(far[2], "second", alice, "ban", [sent[2]]))
     # This server is in the room: the invitation comes over /invite, and as an event of the room.
-    shared = request(hs, "POST", API + "/createRoom", {"preset": "public_chat", "room_version": "11"}, b)["room_id"]
+    shared = request(hs, "POST", API + "/createRoom", {"preset": "public_chat", "room_version": "11",
+                                                              "power_level_content_override": {"invite": 0}}, b)["room_id"]
     mod = peer.join(hs.fed, shared, "mod")
     state = {(e["type"], e["state_key"]): e["event_id"] for e in request(hs, "GET", f"{API}/rooms/{q(shared)}/state", None, b)}
     joined = state["m.room.member", mod]
