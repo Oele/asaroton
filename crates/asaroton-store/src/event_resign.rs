@@ -97,7 +97,7 @@ impl Candidate {
     ) -> Option<Decision> {
         let version = RoomVersionId::try_from(self.version.as_str()).ok()?;
         let rules = room_version::rules(&version).ok()?;
-        let raw = canonical::from_str(body).ok()?;
+        let raw = canonical::from_stored(body).ok()?;
         let pdu = Pdu::from_canonical(raw.clone(), &rules).ok()?;
         if pdu.event_id().as_str() != self.event_id
             || pdu.room_id().as_str() != self.room_id

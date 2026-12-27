@@ -7,7 +7,7 @@ use lithostroton::{
     AccountEmail, EmailCode, EmailVerification, HostError, NewSession, Tokens, User,
 };
 
-use super::{AsarotonHost, failed, host_error, mail, parse_user};
+use super::{AsarotonHost, failed, host_error, language::refused, mail, parse_user};
 
 fn millis(time: SystemTime) -> i64 {
     let since_epoch = time.duration_since(UNIX_EPOCH).unwrap_or_default();
@@ -49,7 +49,7 @@ impl AccountEmail for AsarotonHost {
             .parse::<i64>()
             .ok()
             .filter(|v| v.to_string() == version)
-            .ok_or_else(|| HostError::Refused("Sign in again.".into()))?;
+            .ok_or_else(|| refused("Sign in again."))?;
         self.issue_session(new, Some(version)).await
     }
 

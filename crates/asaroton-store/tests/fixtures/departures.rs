@@ -188,6 +188,13 @@ async fn take_out(db: &dyn Store, room: &RoomId, together: bool) {
         db.servers_in_room(room).await.unwrap(),
         [server_name!("remote.test")]
     );
+    for (server, there) in [
+        (server_name!("remote.test"), true),
+        (server_name!("test"), false),
+        (bob.server_name(), false),
+    ] {
+        assert_eq!(db.server_in_room(room, server).await.unwrap(), there);
+    }
 
     // A new join counts as any other.
     let back = state(room, bob, "m.room.member", bob.as_str(), &join, 9);

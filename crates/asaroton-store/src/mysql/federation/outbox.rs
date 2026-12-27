@@ -1,8 +1,9 @@
 use ruma::{EventId, OwnedEventId, OwnedServerName, ServerName};
 use serde_json::Value;
-use sqlx::{MySqlConnection, types::Json};
+use sqlx::{AssertSqlSafe, MySqlConnection, types::Json};
 
 use super::{MySqlStore, lock_server};
+use crate::mysql::json_text;
 use crate::{Error, OutboxItem, OutboxKind, Result, Ts, now_ts};
 
 /// A typing update supersedes the same room and user. A single-user presence
@@ -123,7 +124,7 @@ pub(super) async fn enqueue(
 struct QueueRow {
     id: i64,
     event_id: Option<String>,
-    edu_json: Option<Json<Value>>,
+    edu_json: Option<String>,
     created_ts: i64,
 }
 
@@ -163,7 +164,10 @@ pub(super) async fn read(
                 (Some(id), None) => OutboxKind::Pdu(
                     OwnedEventId::try_from(id).map_err(|e| Error::Corrupt(e.to_string()))?,
                 ),
-                (None, Some(edu)) => OutboxKind::Edu(edu.0),
+                // Null when it cannot be read: the sender leaves it out, and goes on.
+                (None, Some(edu)) => {
+                    OutboxKind::Edu(serde_json::from_str(&edu).unwrap_or_default())
+                }
                 _ => return Err(Error::Corrupt("invalid federation outbox payload".into())),
             };
             Ok(OutboxItem {
@@ -179,19 +183,20 @@ pub(super) async fn read(
 pub(super) async fn prune(store: &MySqlStore, failing_since: Ts) -> Result<u64> {
     // The window materializes the candidate IDs before DELETE. An enqueue after
     // this selection cannot be picked up by a broader destination predicate.
-    Ok(sqlx::query(
+    let user = json_text("q.edu_json", "$.content.user_id");
+    Ok(sqlx::query(AssertSqlSafe(format!(
         "DELETE o FROM federation_outbox o JOIN (
             SELECT q.id, e.room_pk, q.edu_type IN ('m.device_list_update','m.signing_key_update') AS of_devices,
                 ROW_NUMBER() OVER (
                     PARTITION BY q.destination_pk, e.room_pk, q.edu_type,
-                        JSON_UNQUOTE(JSON_EXTRACT(q.edu_json,'$.content.user_id')) ORDER BY q.id DESC
+                        {user} ORDER BY q.id DESC
                 ) AS place
             FROM federation_outbox q JOIN federation_destinations d ON d.id=q.destination_pk
             LEFT JOIN events e ON e.event_hash=UNHEX(SHA2(q.event_id,256)) AND e.event_id=q.event_id
             WHERE d.failure_ts < ?
          ) ranked ON ranked.id=o.id
-         WHERE ranked.place>1 OR (ranked.room_pk IS NULL AND NOT COALESCE(ranked.of_devices,FALSE))",
-    )
+         WHERE ranked.place>1 OR (ranked.room_pk IS NULL AND NOT COALESCE(ranked.of_devices,FALSE))"
+    )))
     .bind(failing_since)
     .execute(&store.pool)
     .await?

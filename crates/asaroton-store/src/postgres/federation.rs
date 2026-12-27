@@ -136,7 +136,8 @@ impl FederationStore for PostgresStore {
                             .map_err(|e| Error::Corrupt(e.to_string()))?,
                     )
                 } else {
-                    OutboxKind::Edu(r.get::<serde_json::Value, _>("edu_json"))
+                    // Null when it cannot be read: the sender leaves it out, and goes on.
+                    OutboxKind::Edu(r.try_get("edu_json").unwrap_or_default())
                 };
                 Ok(OutboxItem {
                     id: r.get("id"),

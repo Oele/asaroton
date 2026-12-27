@@ -37,7 +37,7 @@ pub(super) async fn record_sticky(
         return Ok(());
     };
     let marker = match stored {
-        Some(json) => Sticky::of_canonical(&canonical::from_str(&json)?),
+        Some(json) => Sticky::of_canonical(&canonical::from_stored(&json)?),
         None => incoming,
     };
     let Some(marker) = marker else {

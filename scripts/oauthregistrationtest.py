@@ -204,6 +204,12 @@ def run(hs, peers):
     status, _, page = browser_register(browser, issuer, "webreg", SHORT)
     check(status == 400 and 'name="password2"' in page and "at least 6 characters" in page,
           "the browser asks for six characters when five multibyte scalars are submitted")
+    for language, said in ((None, "A user name is made of lowercase letters"),
+                           ("nl", "Een gebruikersnaam bestaat alleen uit kleine letters")):
+        browser.language = language
+        status, _, page = browser_register(browser, issuer, "jan de vries", PASSWORD)
+        check(status == 400 and said in page, f"a name with spaces is refused in the browser's language ({language}: {status})")
+    browser.language = None
     status, _, page = browser_register(browser, issuer, "bridge_member", PASSWORD)
     check(status == 400 and 'name="password2"' in page,
           "the browser asks for another username when the appservice owns the namespace")

@@ -1407,7 +1407,7 @@ impl Federation {
                         remove: vec![],
                         left: vec![],
                     });
-                    let participating = self.we_are_in_room_pub(room_id).await?;
+                    let participating = self.we_are_in_room(room_id).await?;
                     let at = services
                         .store
                         .persist_event(PersistEvent {
@@ -1840,7 +1840,7 @@ impl Federation {
         })?;
         let ctx = services.room_context(room_id).await?;
         let may_leave = match ctx.membership(user_id) {
-            Some(MembershipState::Join) => self.we_are_in_room_pub(room_id).await?,
+            Some(MembershipState::Join) => self.we_are_in_room(room_id).await?,
             // Also after the last of our users left: whom they invited can decline.
             Some(MembershipState::Invite | MembershipState::Knock) => true,
             _ => false,
@@ -2034,7 +2034,7 @@ impl Federation {
             left: vec![],
         });
         // Only let the invite drive current state if we are not already participating.
-        let participating = self.we_are_in_room_pub(room_id).await?;
+        let participating = self.we_are_in_room(room_id).await?;
         tracing::info!(%room_id, invitee = %invitee, participating, "federation invite received");
         let at = services
             .store
@@ -2078,16 +2078,11 @@ impl Federation {
     /// in, they have to go to another server.
     async fn room_to_enter(&self, room_id: &RoomId) -> Result<RoomInfo> {
         if let Some(room) = self.services.store.get_room(room_id).await?
-            && self.we_are_in_room_pub(room_id).await?
+            && self.we_are_in_room(room_id).await?
         {
             return Ok(room);
         }
         Err(asaroton_service::Error::not_found("This server is not in the room.").into())
-    }
-
-    pub(crate) async fn we_are_in_room_pub(&self, room_id: &RoomId) -> Result<bool> {
-        let members = self.services.store.members(room_id, Some("join")).await?;
-        Ok(members.iter().any(|m| self.services.is_local(&m.user_id)))
     }
 
     /// How `user` may join, as the resident server sees it: what `make_join` answers, and

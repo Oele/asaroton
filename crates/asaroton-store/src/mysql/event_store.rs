@@ -345,6 +345,16 @@ impl EventStore for MySqlStore {
         Self::relation_summaries(self, event_ids).await
     }
 
+    async fn annotation_keys(
+        &self,
+        room_id: &RoomId,
+        event_id: &EventId,
+        event_type: &str,
+        sender: &UserId,
+    ) -> Result<Vec<String>> {
+        Self::annotation_keys(self, room_id, event_id, event_type, sender).await
+    }
+
     async fn threads(
         &self,
         room_id: &RoomId,

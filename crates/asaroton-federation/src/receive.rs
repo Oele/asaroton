@@ -662,12 +662,7 @@ impl Federation {
         // sender's server or a server in the room.
         if pdu.sender().server_name() != origin
             && !is_join_via(&pdu, origin)
-            && !services
-                .store
-                .servers_in_room(room_id)
-                .await?
-                .iter()
-                .any(|s| s == origin)
+            && !services.store.server_in_room(room_id, origin).await?
         {
             return Err(Error::Rejected(format!(
                 "sender {} is not on origin {origin}, and {origin} is not in the room",
@@ -926,8 +921,7 @@ impl Federation {
     }
 
     pub(crate) async fn we_are_in_room(&self, room_id: &RoomId) -> Result<bool> {
-        let members = self.services.store.members(room_id, Some("join")).await?;
-        Ok(members.iter().any(|m| self.services.is_local(&m.user_id)))
+        Ok(self.services.we_are_in(room_id).await?)
     }
 
     /// The main pipeline for a verified PDU in a known room. The caller has called

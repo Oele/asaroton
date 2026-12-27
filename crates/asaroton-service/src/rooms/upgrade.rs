@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use asaroton_core::{Pdu, builder::random_room_id, room_version};
+use asaroton_core::{Pdu, builder::random_room_id, canonical, room_version};
 use ruma::room_version_rules::RoomIdFormatVersion;
 use ruma::{OwnedRoomId, OwnedUserId, RoomId, RoomVersionId, UserId, events::StateEventType};
 use serde_json::{Value, json};
@@ -288,8 +288,10 @@ impl Services {
             !key.is_empty()
                 && !key.starts_with('@')
                 && key.len() <= 255
-                && asaroton_core::canonical::from_json_value(content.clone()).is_ok_and(|c| {
-                    asaroton_core::canonical::to_string(&c).len() <= MAX_CONTENT_BYTES
+                && canonical::from_json_value(content.clone()).is_ok_and(|c| {
+                    let c = canonical::to_string(&c);
+                    c.len() <= MAX_CONTENT_BYTES
+                        && canonical::levels(c.as_bytes()) <= canonical::MAX_LEVELS
                 })
         });
         Ok(found

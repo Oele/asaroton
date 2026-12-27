@@ -39,7 +39,8 @@ class Browser:
         def set_ok(self, cookie, request):
             return True if urllib.parse.urlsplit(request.get_full_url()).hostname == "127.0.0.1" else super().set_ok(cookie, request)
 
-    def __init__(self):
+    def __init__(self, language=None):
+        self.language = language  # what it sends as Accept-Language
         self.jar = http.cookiejar.CookieJar(policy=self._LoopbackIsSecure())
         self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar), self._Stop)
         self.referrer_policy = ""
@@ -50,6 +51,8 @@ class Browser:
         A form post carries the `Origin` a real browser sends: `null` when the page that held
         the form said `Referrer-Policy: no-referrer`, the form's own origin otherwise."""
         req = urllib.request.Request(url, data=None if data is None else urllib.parse.urlencode(data).encode())
+        if self.language:
+            req.add_header("Accept-Language", self.language)
         if data is not None:
             parts = urllib.parse.urlsplit(url)
             origin = "null" if self.referrer_policy == "no-referrer" else f"{parts.scheme}://{parts.netloc}"

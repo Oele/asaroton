@@ -1126,6 +1126,7 @@ async fn set_profile_field_inner(
             "Profile field too large.",
         ));
     }
+    crate::extract::check_client_json(body)?;
     let parsed: serde_json::Value =
         serde_json::from_slice(body).map_err(|e| Error::bad_json(e.to_string()))?;
     let Some(value) = parsed.get(key).cloned() else {

@@ -181,13 +181,7 @@ async fn try_to_join(
     reason: Option<&str>,
     extra: Option<&serde_json::Map<String, Value>>,
 ) -> Result<RemoteJoin> {
-    let local = services.store.room_exists(room_id).await?
-        && services
-            .store
-            .members(room_id, Some("join"))
-            .await?
-            .iter()
-            .any(|m| services.is_local(&m.user_id));
+    let local = services.store.room_exists(room_id).await? && services.we_are_in(room_id).await?;
     let named = !via.is_empty();
     let mut via: Vec<ruma::OwnedServerName> = via.to_vec();
     if local {
@@ -314,13 +308,7 @@ pub async fn knock(
     let sender = req.sender()?;
     let mut via = req.body.via.clone();
     let room_id = named_room(&services, &req.body.room_id_or_alias, &mut via).await?;
-    let local = services.store.room_exists(&room_id).await?
-        && services
-            .store
-            .members(&room_id, Some("join"))
-            .await?
-            .iter()
-            .any(|m| services.is_local(&m.user_id));
+    let local = services.store.room_exists(&room_id).await? && services.we_are_in(&room_id).await?;
     if local {
         services
             .knock_room(&room_id, &sender.user_id, req.body.reason.as_deref())
@@ -595,12 +583,7 @@ pub async fn send_state(
             .and_then(Value::as_str)
             .unwrap_or("");
         let local = services.store.room_exists(&req.body.room_id).await?
-            && services
-                .store
-                .members(&req.body.room_id, Some("join"))
-                .await?
-                .iter()
-                .any(|m| services.is_local(&m.user_id));
+            && services.we_are_in(&req.body.room_id).await?;
         if !local && membership == "join" {
             let extra: serde_json::Map<String, Value> = content
                 .as_object()

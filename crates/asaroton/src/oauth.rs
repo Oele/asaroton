@@ -8,6 +8,7 @@
 //! browser sessions) lives in the `lithostroton_store` table through [`KvStore`].
 
 mod account_email;
+mod language;
 mod mail;
 
 use std::{
@@ -33,6 +34,7 @@ use lithostroton::{
 use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
 
 use crate::config::Config;
+use language::refused;
 
 /// Starts Lithostroton when `[oauth]` is enabled, and publishes its metadata for
 /// `/_matrix/client/v1/auth_metadata`. The router goes on the client listener under
@@ -136,12 +138,12 @@ fn host_error(e: asaroton_service::Error) -> HostError {
         } => HostError::Taken,
         asaroton_service::Error::Matrix {
             status, message, ..
-        } if status.is_client_error() => HostError::Refused(message),
+        } if status.is_client_error() => refused(&message),
         asaroton_service::Error::Auth(asaroton_auth::AuthError::AccountExpired) => {
-            HostError::Refused("The account validity period has ended.".into())
+            refused("The account validity period has ended.")
         }
         asaroton_service::Error::Auth(asaroton_auth::AuthError::Locked) => {
-            HostError::Refused("This account has been locked.".into())
+            refused("This account has been locked.")
         }
         e => failed(e),
     }
@@ -460,13 +462,11 @@ impl AdminAuthorization for AsarotonHost {
         new: NewSession,
         revision: Option<&str>,
     ) -> Result<Tokens, HostError> {
-        let user = self.local_account(&new.user_id).ok_or_else(|| {
-            HostError::Refused("Administrator access requires a local account.".into())
-        })?;
+        let user = self
+            .local_account(&new.user_id)
+            .ok_or_else(|| refused("Administrator access requires a local account."))?;
         let version = revision
-            .map(|value| {
-                credential_version(value).ok_or_else(|| HostError::Refused("Sign in again.".into()))
-            })
+            .map(|value| credential_version(value).ok_or_else(|| refused("Sign in again.")))
             .transpose()?;
         let session = self
             .services
@@ -563,13 +563,13 @@ impl Host for AsarotonHost {
                         && url::Url::parse(&expected.url).is_ok_and(|url| url == presented.url)
                 })
         {
-            return Err(HostError::Refused(INVALID_REGISTRATION_TERMS.into()));
+            return Err(refused(INVALID_REGISTRATION_TERMS));
         }
         if evidence
             .token
             .is_some_and(|token| token.is_empty() || token.len() > 1024)
         {
-            return Err(HostError::Refused(INVALID_REGISTRATION_INVITATION.into()));
+            return Err(refused(INVALID_REGISTRATION_INVITATION));
         }
         let invitation_digest = evidence.token.map(registration_invitation_digest);
         let reg = Registration {
@@ -744,8 +744,8 @@ impl Host for AsarotonHost {
             .map_err(failed)?
             .is_some_and(|u| u.is_suspended)
         {
-            return Err(HostError::Refused(
-                "You cannot change your display name while your account is suspended.".into(),
+            return Err(refused(
+                "You cannot change your display name while your account is suspended.",
             ));
         }
         self.services
@@ -784,15 +784,11 @@ impl Host for AsarotonHost {
                 asaroton_auth::AuthError::UnknownToken { .. }
                 | asaroton_auth::AuthError::Expired
                 | asaroton_auth::AuthError::Deactivated,
-            ) => Err(HostError::Refused(
-                "The access token is unknown or has expired.".into(),
-            )),
-            Err(asaroton_auth::AuthError::AccountExpired) => Err(HostError::Refused(
-                "The account validity period has ended.".into(),
-            )),
-            Err(asaroton_auth::AuthError::Locked) => {
-                Err(HostError::Refused("This account has been locked.".into()))
+            ) => Err(refused("The access token is unknown or has expired.")),
+            Err(asaroton_auth::AuthError::AccountExpired) => {
+                Err(refused("The account validity period has ended."))
             }
+            Err(asaroton_auth::AuthError::Locked) => Err(refused("This account has been locked.")),
             Err(e) => Err(failed(e)),
         }
     }

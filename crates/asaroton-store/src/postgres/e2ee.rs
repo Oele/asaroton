@@ -921,11 +921,16 @@ impl E2eeStore for PostgresStore {
     }
 
     async fn get_push_rules(&self, user_id: &UserId) -> Result<Option<(serde_json::Value, i64)>> {
-        let row = sqlx::query("SELECT ruleset, stream_id FROM push_rules WHERE user_id = $1")
-            .bind(user_id.as_str())
-            .fetch_optional(&self.pool)
-            .await?;
-        Ok(row.map(|r| (r.get::<serde_json::Value, _>(0), r.get::<i64, _>(1))))
+        let row: Option<(String, i64)> =
+            sqlx::query_as("SELECT ruleset::text, stream_id FROM push_rules WHERE user_id = $1")
+                .bind(user_id.as_str())
+                .fetch_optional(&self.pool)
+                .await?;
+        row.map(|(rules, position)| {
+            let rules = asaroton_core::canonical::value_from_stored(&rules)?;
+            Ok((rules, position))
+        })
+        .transpose()
     }
 
     async fn set_push_rules(&self, user_id: &UserId, ruleset: &serde_json::Value) -> Result<i64> {

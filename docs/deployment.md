@@ -529,9 +529,11 @@ proxy; Asaroton answers them with an error when delegation is on. Clients discov
   (600 by default). A minute with more transactions than that logs an error ("outbound
   federation is unusually busy"). A transaction that fails is retried unchanged, with the
   same ID, backing off from 2 seconds to an hour and waiting longer when the destination
-  asks; only a `400` or `403` answer discards it. Once an hour Asaroton forgets inbound
-  transactions older than a day and, for destinations that have been failing for a week,
-  drops queued EDUs and all but the newest queued event per room.
+  asks; only a `400` or `403` answer discards it. A queued event or EDU without a canonical
+  JSON form cannot be signed: it is left out, and logs an error with its row and type.
+  Once an hour Asaroton forgets inbound transactions older than a day and, for destinations
+  that have been failing for a week, drops queued EDUs and all but the newest queued event
+  per room.
 - Inbound federation: a transaction from another server that fails on a fault of this server
   (typically the database pool timing out) is answered with `500 M_UNKNOWN` and not noted as
   received, so that the other server sends it again; each such attempt logs a warning ("an
@@ -751,7 +753,8 @@ authorization grant and the rendezvous (under `/_matrix/client`) that signing in
 and account pages (sessions, password, cross-signing reset and account deactivation) at
 `oauth.path` + `/account/`. Users can confirm deactivation with their password and choose
 whether to erase their content. Deactivation signs out their devices. With erasure, people
-who join a room afterwards see the user's earlier events redacted.
+who join a room afterwards see the user's earlier events redacted. The pages, and the mails with
+codes that they send, are in English or Dutch, by the language that the browser asks for.
 
 ### Administrative sessions
 

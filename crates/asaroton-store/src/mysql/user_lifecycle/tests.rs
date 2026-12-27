@@ -225,10 +225,17 @@ async fn erasings(db: &MySqlStore) {
             .unwrap();
         assert_eq!(published.stream_ordering, position);
         db.deactivate_account(retired, true).await.unwrap();
-        let marked = db.erased_users().await.unwrap();
-        assert_eq!(marked.len(), 1);
-        assert_eq!((&*marked[0].user_id, marked[0].at), (retired, 1));
+        // Each erasure counts, and hides what came before it.
+        let expected: Vec<_> = (1..=position).map(|at| (retired.to_owned(), at)).collect();
+        assert_eq!(erased(db).await, expected);
     }
+}
+
+async fn erased(db: &MySqlStore) -> Vec<(ruma::OwnedUserId, i64)> {
+    let all = db.erased_users().await.unwrap().into_iter();
+    let mut all: Vec<_> = all.map(|e| (e.user_id, e.at)).collect();
+    all.sort();
+    all
 }
 
 async fn check(db: &MySqlStore) {
@@ -237,14 +244,10 @@ async fn check(db: &MySqlStore) {
     let lower = long_user('a');
     let retired = user_id!("@retired:test");
     let remote = user_id!("@remote:test");
-    let records = db
-        .erased_users()
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|e| (e.user_id, e.at))
-        .collect::<Vec<_>>();
-    assert_eq!(records, [(retired.to_owned(), 1)]);
+    assert_eq!(
+        erased(db).await,
+        [(retired.to_owned(), 1), (retired.to_owned(), 2)]
+    );
     assert_eq!(counts(db, retired).await, (0, 0, 0, 0, 0));
     assert_eq!(counts(db, &lower).await, (1, 1, 1, 1, 1));
     let inbox: &dyn crate::E2eeStore = db;
