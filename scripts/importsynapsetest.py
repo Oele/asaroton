@@ -9,15 +9,29 @@ redaction, search, alias, filter, account data, upload, keys, password and signi
 directory of an application service comes along when the configuration has its registration, and
 the service goes on after the events that were imported.
 
-Needs a binary with both backends and Docker. SYNAPSE_IMAGE names another Synapse.
+And what is easily forgotten:
+  * a mock server invites a user, and takes a knock: both are still open after the move, with the
+    name of the room, and can be ended; an invitation that was declined stays declined;
+  * a room that everybody here left can be read back, one that was left and forgotten not, and one
+    that was forgotten and joined again is there;
+  * the email address signs in, and the link to a sign-in provider that the configuration names is
+    there; the picture that a deactivated account put in a room is too;
+  * who is locked, suspended, shadow banned or a bot is so here; quarantined files stay away, also
+    those of another server; reports, registration tokens, blocked rooms and rate limits;
+  * the import says how much it left behind.
+
+Needs a binary with both backends, Docker and `openssl`. SYNAPSE_IMAGE names another Synapse.
 """
 import json
 import os
 import shutil
+import socketserver
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -28,7 +42,8 @@ from nacl.signing import SigningKey
 
 import fedlab
 from convertdbtest import Storage, q, raw, send
-from fedlab import check, wait_for
+from fedlab import check, signed_event, wait_for
+from pendingleavetest import Resident
 from storagesynctest import request
 
 IMAGE = os.environ.get("SYNAPSE_IMAGE", "ghcr.io/element-hq/synapse:v1.167.1")
@@ -37,7 +52,7 @@ CONFIG = """
 server_name: "import.test"
 pid_file: /tmp/synapse.pid
 listeners:
-  - {port: 8008, type: http, tls: false, bind_addresses: ["0.0.0.0"], resources: [{names: [client]}]}
+  - {port: 8008, type: http, tls: false, bind_addresses: ["0.0.0.0"], resources: [{names: [client, federation]}]}
 database:
   name: psycopg2
   args: {user: postgres, password: lab, dbname: synapse, host: 127.0.0.1, cp_min: 1, cp_max: 5}
@@ -49,6 +64,9 @@ enable_registration: true
 enable_registration_without_verification: true
 report_stats: false
 trusted_key_servers: []
+federation_verify_certificates: false
+ip_range_blacklist: []
+experimental_features: {msc3814_enabled: true, msc4306_enabled: true}
 app_service_config_files: [/data/bridge.yaml, /data/forgotten.yaml]
 rc_message: {per_second: 1000, burst_count: 1000}
 rc_registration: {per_second: 1000, burst_count: 1000}
@@ -56,6 +74,46 @@ rc_login:
   address: {per_second: 1000, burst_count: 1000}
   account: {per_second: 1000, burst_count: 1000}
 """
+# The mock server listens on this machine, and speaks no TLS. In the container of Synapse this
+# stands at its address, and passes everything on.
+RELAY = """
+import asyncio, pathlib, ssl, sys
+
+async def pump(reader, writer):
+    try:
+        while data := await reader.read(65536):
+            writer.write(data)
+            await writer.drain()
+    except OSError:
+        pass
+    finally:
+        writer.close()
+
+async def serve(reader, writer):
+    there = await asyncio.open_unix_connection("/data/there.sock")
+    await asyncio.gather(pump(reader, there[1]), pump(there[0], writer))
+
+async def main():
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain("/data/there.pem")
+    server = await asyncio.start_server(serve, "127.0.0.1", int(sys.argv[1]), ssl=context)
+    pathlib.Path("/data/relay.ready").touch()
+    await server.serve_forever()
+
+asyncio.run(main())
+"""
+ISSUER = "https://id.example.org"
+PROVIDER = f"""
+[oauth]
+enabled = true
+[[oauth.oidc_providers]]
+id = "work"
+label = "Work"
+issuer = "{ISSUER}"
+client_id = "matrix"
+"""
+LATER = "$" + "L" * 43
+DEHYDRATED = "/_matrix/client/unstable/org.matrix.msc3814.v1/dehydrated_device"
 
 
 def registration(service):
@@ -91,7 +149,25 @@ class Synapse:
 
 
 @contextmanager
-def synapse(data):
+def within_reach(there, data):
+    """`there` answers on a socket in `data` too, where the relay in the container finds it."""
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+                    "-days", "2", "-subj", "/CN=there", "-keyout", data / "there.key", "-out", data / "there.crt"],
+                   check=True, capture_output=True)
+    (data / "there.pem").write_text((data / "there.key").read_text() + (data / "there.crt").read_text())
+    (data / "relay.py").write_text(RELAY)
+    server = socketserver.ThreadingUnixStreamServer(str(data / "there.sock"), there.httpd.RequestHandlerClass)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@contextmanager
+def synapse(data, there):
     tag = f"asaroton-import-{os.getpid()}"
     postgres = docker(
         "run", "--detach", "--rm", "--name", f"{tag}-db", "--publish", "127.0.0.1::5432", "--publish", "127.0.0.1::8008",
@@ -112,11 +188,17 @@ def synapse(data):
         if not wait_for(server.up, 90, 0.5):
             print(docker("logs", "--tail", "40", container))
             raise SystemExit("Synapse did not start")
+        docker("exec", "--detach", container, "python3", "/data/relay.py", str(there.port))
+        assert wait_for((data / "relay.ready").exists, 30, 0.1), "the relay to the mock server did not start"
         yield server
     finally:
         for container in reversed(containers):
             subprocess.run(["docker", "rm", "--force", "--volumes", container], stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL)
+
+
+def sql(server, statement):
+    subprocess.run(["psql", "-qX", "-v", "ON_ERROR_STOP=1", server.database, "-c", statement], check=True)
 
 
 def live(server):
@@ -136,8 +218,10 @@ def live(server):
     own = send(server, b, room, "bob takes this back", "t5")
     by_bob = request(server, "PUT", f"/rooms/{q(room)}/redact/{q(own)}/t6", b, {})["event_id"]
     kept = send(server, a, room, "alice keeps this", "t7")
-    subprocess.run(["psql", "-qX", "-v", "ON_ERROR_STOP=1", server.database, "-c",
-                    f"UPDATE redactions SET redacts = '{kept}' WHERE event_id = '{by_bob}'"], check=True)
+    sql(server, f"UPDATE redactions SET redacts = '{kept}' WHERE event_id = '{by_bob}'")
+    # And one of an event that did not come yet.
+    early = request(server, "PUT", f"/rooms/{q(room)}/redact/{q(gone)}/t9", a, {})["event_id"]
+    sql(server, f"UPDATE redactions SET redacts = '{LATER}' WHERE event_id = '{early}'")
     request(server, "PUT", f"/user/{me}/account_data/org.example.box", a, {"label": "kitchen \U0001f95e"})
     request(server, "PUT", f"/user/{me}/rooms/{q(room)}/tags/m.favourite", a, {"order": 0.5})
     chosen = request(server, "POST", f"/user/{me}/filter", a, {"room": {"timeline": {"limit": 7}}})["filter_id"]
@@ -152,8 +236,176 @@ def live(server):
         request(server, "PUT", f"/directory/list/appservice/{network}/{q(room)}", f"as_{service}", {"visibility": "public"})
     device = request(server, "GET", "/account/whoami", b)["device_id"]
     request(server, "PUT", f"/sendToDevice/m.test/{uuid.uuid4().hex}", a, {"messages": {bob: {device: {"box": 1}}}})
-    return dict(alice=alice, a=a, b=b, room=room, first=first, reply=reply, gone=gone, kept=kept, box=box, filter=chosen,
-                media=urllib.parse.urlsplit(upload["content_uri"]))
+    return dict(alice=alice, a=a, bob=bob, b=b, room=room, first=first, reply=reply, gone=gone, kept=kept, box=box,
+                filter=chosen, media=urllib.parse.urlsplit(upload["content_uri"]))
+
+
+def outside(server, there, left):
+    """The rooms that Alice is not in, or not any more."""
+    a, b, me = left["a"], left["b"], left["alice"]
+    theirs = {name: f"!{name}:{there.name}" for name in ("invited", "declined", "knocked")}
+    inviter = f"@inviter:{there.name}"
+    for name in ("invited", "declined"):
+        room = theirs[name]
+        event_id, event = signed_event(there.name, there.key, "ed25519:k1", {
+            "type": "m.room.member", "room_id": room, "sender": inviter, "state_key": me,
+            "content": {"membership": "invite"}, "auth_events": [], "prev_events": [], "depth": 5,
+            "origin_server_ts": int(time.time() * 1000)})
+        shown = [{"type": kind, "state_key": "", "sender": inviter, "content": content} for kind, content in (
+            ("m.room.create", {"room_version": "11"}), ("m.room.name", {"name": "Their party"}))]
+        status, answer = there.fed(server.url, "PUT", f"/_matrix/federation/v2/invite/{q(room)}/{q(event_id)}",
+                                   {"room_version": "11", "event": event, "invite_room_state": shown})
+        assert status == 200, (status, answer)
+    request(server, "POST", f"/rooms/{q(theirs['declined'])}/leave", a, {})
+    request(server, "POST", f"/knock/{q(theirs['knocked'])}?server_name={q(there.name)}", a, {"reason": "please"})
+
+    rooms = {}
+    for name, token in (("alone", a), ("forgotten", a), ("behind", b), ("back", b)):
+        rooms[name] = room = request(server, "POST", "/createRoom", token, {"preset": "public_chat", "name": name})["room_id"]
+        if token == b:
+            request(server, "POST", f"/join/{q(room)}", a, {})
+        send(server, token, room, f"before in {name}", "o1")
+        request(server, "POST", f"/rooms/{q(room)}/leave", a, {})
+        if token == b:
+            send(server, b, room, f"after in {name}", "o2")
+        if name in ("forgotten", "back"):
+            request(server, "POST", f"/rooms/{q(room)}/forget", a, {})
+    request(server, "POST", f"/join/{q(rooms['back'])}", a, {})
+    left.update(theirs=theirs, rooms=rooms)
+
+
+def accounts(server, there, left):
+    """What administrators and providers have to do with the accounts, and pictures."""
+    a, b, back = left["a"], left["b"], left["rooms"]["back"]
+    root, left["root"] = server.register("root")
+    sql(server, f"UPDATE users SET admin = 1 WHERE name = '{root}'")
+
+    def admin(method, path, body=None):
+        status, answer = server.req(method, "/_synapse/admin" + path, body, left["root"])
+        assert status in (200, 201), (method, path, status, answer)
+        return answer
+
+    def upload(token, data):
+        answer = json.loads(raw(server, "POST", "/_matrix/media/v3/upload?filename=picture.png", token, data))
+        return answer["content_uri"].removeprefix("mxc://")
+
+    names = ("carol", "dora", "lena", "sven", "shady", "robot")
+    left.update({name: server.register(name) for name in names})
+    account = lambda name: q(left[name][0])
+    admin("PUT", f"/v2/users/{account('carol')}", {
+        "threepids": [{"medium": "email", "address": "carol@example.org"}, {"medium": "msisdn", "address": "31600000000"}],
+        "external_ids": [{"auth_provider": "oidc-work", "external_id": "carol-1"},
+                         {"auth_provider": "saml", "external_id": "carol-2"}]})
+    admin("PUT", f"/v2/users/{account('lena')}", {"locked": True})
+    admin("PUT", f"/v1/suspend/{account('sven')}", {"suspend": True})
+    admin("POST", f"/v1/users/{account('shady')}/shadow_ban", {})
+    admin("PUT", f"/v2/users/{account('robot')}", {"user_type": "bot"})
+    admin("POST", f"/v1/users/{account('robot')}/override_ratelimit", {"messages_per_second": 7, "burst_count": 9})
+    admin("POST", "/v1/registration_tokens/new", {"token": "open-sesame", "uses_allowed": 3})
+    admin("PUT", f"/v1/rooms/{q('!blocked:' + there.name)}/block", {"block": True})
+
+    left["pictures"] = pictures = {name: upload(token, name.encode()) for name, token in (
+        ("dora's", left["dora"][1]), ("bad", b), ("safe", a))}
+    request(server, "POST", f"/join/{q(back)}", left["dora"][1], {})
+    shown = send(server, left["dora"][1], back, "dora's", "p1", msgtype="m.image", url="mxc://" + pictures["dora's"])
+    request(server, "POST", "/account/deactivate", left["dora"][1], {
+        "auth": {"type": "m.login.password", "password": "pwpwpwpw", "identifier": {"type": "m.id.user", "user": "dora"}}})
+    there.serve_media({name: ("image/png", name.encode()) for name in ("elsewhere", "bad")})
+    for name in ("elsewhere", "bad"):
+        pictures["their " + name] = f"{there.name}/{name}"
+        assert raw(server, "GET", f"/_matrix/client/v1/media/download/{there.name}/{name}", a) == name.encode()
+    for name in ("bad", "their bad"):
+        admin("POST", f"/v1/media/quarantine/{pictures[name]}", {})
+    admin("POST", f"/v1/media/protect/{pictures['safe'].split('/')[1]}", {})
+    request(server, "POST", f"/rooms/{q(back)}/report/{q(shown)}", a, {"reason": "not nice", "score": -50})
+    request(server, "POST", f"/rooms/{q(back)}/report", a, {"reason": "a bad room"})
+    request(server, "POST", f"/users/{account('shady')}/report", a, {"reason": "a bad user"})
+
+    request(server, "POST", "/pushers/set", a, {
+        "kind": "http", "app_id": "org.example.app", "pushkey": "key", "app_display_name": "App", "lang": "en",
+        "device_display_name": "Device", "data": {"url": "https://push.invalid/_matrix/push/v1/notify"}})
+    sql(server, "UPDATE pushers SET enabled = false")
+    status, answer = server.req("PUT", f"/_matrix/client/unstable/io.element.msc4306/rooms/{q(left['room'])}/thread/"
+                                f"{q(left['first'])}/subscription", {}, a)
+    assert status == 200, (status, answer)
+    status, answer = server.req("PUT", DEHYDRATED, {
+        "device_id": "WAITING", "initial_device_display_name": "Waiting", "device_data": {"algorithm": "org.matrix.msc3814.v2", "device_pickle": "pickle", "nonce": "bm9uY2U"},
+        "device_keys": {"user_id": left["alice"], "device_id": "WAITING", "dehydrated": True, "algorithms": ["m.olm.v1.curve25519-aes-sha2"],
+                        "keys": {"curve25519:WAITING": "c", "ed25519:WAITING": "e"}, "signatures": {left["alice"]: {"ed25519:WAITING": "s"}}},
+    }, a)
+    assert status == 200, (status, answer)
+
+
+def verify_outside(hs, left, resident, say):
+    a, theirs, rooms = left["a"], left["theirs"], left["rooms"]
+    everything = q(json.dumps({"room": {"include_leave": True}}))
+    sync = lambda: request(hs, "GET", f"/sync?timeout=0&filter={everything}", a)["rooms"]
+    seen = sync()
+    shown = lambda kind, name: [e["content"].get("name") for e in seen.get(kind, {}).get(theirs[name], {}).get(
+        f"{kind}_state", {}).get("events", []) if e["type"] == "m.room.name"]
+    got = shown("invite", "invited"), shown("knock", "knocked")
+    say(got == (["Their party"], ["Theirs"]), f"the open invitation and the open knock, with the name of the room ({got})")
+    say(theirs["declined"] not in seen.get("invite", {}), "not the invitation that was declined")
+    ended = {}
+    for name in ("invited", "knocked"):
+        known = len(resident.left(theirs[name]))
+        status, _ = hs.req("POST", f"/_matrix/client/v3/rooms/{q(theirs[name])}/leave", {}, a)
+        ended[name] = status, len(resident.left(theirs[name])) - known
+    say(ended == {"invited": (200, 1), "knocked": (200, 1)}, f"both can be ended, and the other server hears it ({ended})")
+    now = sync()
+    say(theirs["invited"] not in now.get("invite", {}) and theirs["knocked"] not in now.get("knock", {}), "and are gone then")
+
+    def read(name):
+        status, answer = hs.req("GET", f"/_matrix/client/v3/rooms/{q(rooms[name])}/messages?dir=b&limit=50", None, a)
+        return [e["content"]["body"] for e in answer["chunk"] if "body" in e["content"]] if status == 200 else status
+
+    say(read("alone") == ["before in alone"], f"a room that everybody here left can be read back ({read('alone')})")
+    status, state = hs.req("GET", f"/_matrix/client/v3/rooms/{q(rooms['alone'])}/state/m.room.name", None, a)
+    say(status == 200 and state == {"name": "alone"}, f"with its state ({status} {state})")
+    say(read("behind") == ["before in behind"], f"one that others are in still, up to the leave ({read('behind')})")
+    say(read("forgotten") == 403, f"one that was forgotten not ({read('forgotten')})")
+    where = {name: [kind for kind in ("join", "leave") if room in seen.get(kind, {})] for name, room in rooms.items()}
+    say(where == {"alone": ["leave"], "forgotten": [], "behind": ["leave"], "back": ["join"]}, f"and a sync has them ({where})")
+
+
+def verify_accounts(hs, left, say):
+    a, root = left["a"], left["root"]
+    about = lambda name: hs.req("GET", f"/_synapse/admin/v2/users/{q(left[name][0])}", None, root)[1]
+    status, answer = hs.req("POST", "/_matrix/client/v3/login", {"type": "m.login.password", "password": "pwpwpwpw", "identifier": {
+        "type": "m.id.thirdparty", "medium": "email", "address": "carol@example.org"}})
+    say(status == 200 and answer["user_id"] == left["carol"][0], f"the email address logs in ({status} {answer.get('error')})")
+    links = about("carol")["external_ids"]
+    say(links == [{"auth_provider": ISSUER, "external_id": "carol-1"}], f"the link to the sign-in provider ({links})")
+    refused = {name: hs.req("POST", "/_matrix/client/v3/createRoom", {}, left[name][1])[1].get("errcode") for name in ("lena", "sven")}
+    say(refused == {"lena": "M_USER_LOCKED", "sven": "M_USER_SUSPENDED"}, f"the locked and the suspended account are so ({refused})")
+    marks = about("shady")["shadow_banned"], about("robot")["user_type"]
+    say(marks == (True, "bot"), f"the shadow ban and the type of account ({marks})")
+    say(about("dora")["deactivated"] is True, "the deactivated account is so")
+
+    def picture(name):
+        try:
+            return raw(hs, "GET", f"/_matrix/client/v1/media/download/{left['pictures'][name]}", a).decode()
+        except urllib.error.HTTPError as error:
+            return error.code
+    got = picture("dora's")
+    say(got == "dora's", f"the picture that an account put in a room before it was deactivated ({got})")
+    got = picture("bad"), picture("their bad")
+    say(got == (404, 404), f"files in quarantine stay away, also those of another server ({got})")
+    say(picture("their elsewhere") == "elsewhere", "another file of that server is fetched again")
+    got = {}
+    for of, server in (("event", "_synapse"), ("user", "_synapse"), ("room", "_asaroton")):
+        waiting = hs.req("GET", f"/{server}/admin/v1/{of}_reports", None, root)[1][f"{of}_reports"]
+        got[of] = [(r["user_id"], r["reason"], *(r[k] for k in ("score", "sender", "target_user_id") if k in r)) for r in waiting]
+    say(got == {"event": [(left["alice"], "not nice", -50, left["dora"][0])], "room": [(left["alice"], "a bad room")],
+                "user": [(left["alice"], "a bad user", left["shady"][0])]}, f"the reports that wait ({got})")
+    status, answer = hs.req("GET", "/_matrix/client/v1/register/m.login.registration_token/validity?token=open-sesame")
+    say(answer.get("valid") is True, f"the registration token ({status} {answer})")
+    status, answer = hs.req("GET", DEHYDRATED, None, a)
+    say(status == 200 and answer["device_id"] == "WAITING" and answer["device_data"]["device_pickle"] == "pickle",
+        f"the dehydrated device ({status})")
+    status, answer = hs.req("GET", f"/_matrix/client/unstable/io.element.msc4306/rooms/{q(left['room'])}/thread/"
+                            f"{q(left['first'])}/subscription", None, a)
+    say(status == 200 and answer == {"automatic": False}, f"the thread that she follows ({status} {answer})")
 
 
 def verify(hs, left, key, where):
@@ -205,11 +457,11 @@ def verify(hs, left, key, where):
     say(keys == {key[0]: {"key": key[1]}}, "Synapse's signing key")
 
 
-def bring_over(source, data, kind, work, storages, left, key):
+def bring_over(source, data, kind, work, storages, left, key, resident):
     target = Storage(kind, work, f"asaroton_fedlab_{os.getpid()}_{kind}")
     storages.append(target)
     config = Path(work) / "import.toml"
-    services = f'\n[appservices]\nregistration_files = ["{data}/bridge.yaml"]\n'
+    services = f'\n[appservices]\nregistration_files = ["{data}/bridge.yaml"]\n{PROVIDER}'
     config.write_text(
         f'server_name = "{NAME}"\ndatabase_url = {json.dumps(target.url)}\ndata_dir = "{work}/data"\n{services}')
     command = [fedlab.BINARY, "--config", str(config), "import-synapse", "--from", source.database,
@@ -228,19 +480,33 @@ def bring_over(source, data, kind, work, storages, left, key):
     check("no registration with that ID" in done.stdout and '"forgotten"' in done.stdout,
           f"{kind}: the import names the application service that is not configured")
     check("may not redact the event: 1\n" in done.stdout, f"{kind}: the import counts the redaction it left out")
+    behind = done.stdout.partition("left behind in Synapse:\n")[2]
+    says = {what: what in behind for what in ("  1 phone numbers", "  1 copies of files of other servers",
+                                             "  1 links to accounts of the sign-in provider \"saml\"")}
+    check(all(says.values()), f"{kind}: the import says what it left behind ({says})")
     script = Path(__file__).with_name("compare-synapse.py")
     done = subprocess.run([sys.executable, str(script), source.database, compared.url], stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, text=True, timeout=60)
     check(done.returncode == 0 and "OK" in done.stdout, f"{kind}: compare-synapse.py finds no differences")
     if done.returncode:
         print(done.stdout[-3000:])
+    rows = subprocess.check_output(["psql", "-qXAt", compared.url, "-c", "SELECT redacts, reach FROM waiting_redactions"], text=True)
+    check(rows == f"{LATER}|room\n", f"{kind}: the redaction that came before its event waits for it ({rows!r})")
     rows = subprocess.check_output(["psql", "-qXAt", compared.url, "-c", '''SELECT appservice_id, stream_ordering =
         (SELECT max(stream_ordering) FROM events) FROM appservice_positions'''], text=True).split()
     check(rows == ["bridge|t"], f"{kind}: the application service goes on after the events that came along ({rows})")
-    hs = fedlab.Homeserver(work, [fedlab.Peer("unused")], server_name=NAME, extra_config=services)
+    # An email address signs in on a server that sends mail, and a registration token is good on one
+    # that asks for it.
+    mail = Path(work) / "mail"
+    mail.mkdir()
+    services += f'\n[email]\nenabled = true\nfrom = "Lab <lab@import.test>"\ntransport = "directory"\ndirectory = "{mail}"\n'
+    hs = fedlab.Homeserver(work, [resident.peer], server_name=NAME, extra_config=services)
     hs.storage_url = target.url
     try:
-        hs.start()
+        hs.start(registration="enabled = true\nrequire_token = true")
+        say = lambda ok, what: check(ok, f"{kind}: {what}")
+        verify_outside(hs, left, resident, say)
+        verify_accounts(hs, left, say)
         verify(hs, left, key, kind)
     finally:
         hs.stop()
@@ -258,16 +524,21 @@ def main():
     seed = SigningKey.generate()
     key = ("ed25519:a_lab", fedlab.b64(seed.verify_key.encode()))
     (data / "signing.key").write_text(f"ed25519 a_lab {fedlab.b64(seed.encode())}\n")
+    there = fedlab.Peer("there")
+    there.destination = NAME
+    resident = Resident(None, there)
     storages = []
     done = False
     try:
-        with synapse(data) as source:
+        with within_reach(there, data), synapse(data, there) as source:
             left = live(source)
+            outside(source, there, left)
+            accounts(source, there, left)
             docker("stop", source.container)
             for kind in fedlab.BACKENDS:
                 work = root / kind
                 work.mkdir()
-                bring_over(source, data, kind, str(work), storages, left, key)
+                bring_over(source, data, kind, str(work), storages, left, key, resident)
         done = True
     finally:
         if not done or fedlab.failures or fedlab.KEEP:

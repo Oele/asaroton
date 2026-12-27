@@ -47,6 +47,9 @@ arr = selection_array(syn, """
       AND room_id NOT IN (SELECT room_id FROM partial_state_rooms)
     ORDER BY 1
 """)
+local = "(SELECT substr(user_id, strpos(user_id, ':') + 1) FROM users LIMIT 1)"
+# Synapse has current state only of the rooms that somebody of this server is in.
+inside = selection_array(syn, f"SELECT DISTINCT room_id FROM current_state_events WHERE room_id = ANY({arr}) ORDER BY 1")
 problems = 0
 
 def compare(label, syn_sql, tes_sql):
@@ -186,8 +189,8 @@ def compare_current_state():
     sql = '''SELECT room_id, {event_type}, state_key, event_id, membership IS NULL, membership
              FROM current_state_events WHERE room_id = ANY({rooms})
              ORDER BY room_id COLLATE "C", {event_type} COLLATE "C", state_key COLLATE "C"'''
-    source_sql = sql.format(event_type="type", rooms=arr)
-    target_sql = sql.format(event_type="event_type", rooms=arr)
+    source_sql = sql.format(event_type="type", rooms=inside)
+    target_sql = sql.format(event_type="event_type", rooms=inside)
     source_rooms = target_rooms = differences = 0
     examples = []
     with closing(compared_rows(source_sql, target_sql, current_state)) as records:
@@ -217,8 +220,19 @@ compare("events per room",
         f"SELECT room_id, count(*) FROM events WHERE room_id = ANY({arr}) GROUP BY 1")
 problems += compare_current_state()
 compare("joined members per room",
-        f"SELECT room_id, count(*) FROM current_state_events WHERE room_id = ANY({arr}) AND type = 'm.room.member' AND membership = 'join' GROUP BY 1",
-        f"SELECT room_id, count(*) FROM current_state_events WHERE room_id = ANY({arr}) AND event_type = 'm.room.member' AND membership = 'join' GROUP BY 1")
+        f"SELECT room_id, count(*) FROM current_state_events WHERE room_id = ANY({inside}) AND type = 'm.room.member' AND membership = 'join' GROUP BY 1",
+        f"SELECT room_id, count(*) FROM current_state_events WHERE room_id = ANY({inside}) AND event_type = 'm.room.member' AND membership = 'join' GROUP BY 1")
+# The importer leaves out the events that it cannot read, and names them.
+compare("own memberships and forgotten rooms",
+        f"""SELECT l.user_id || ' in ' || l.room_id, l.event_id, l.membership, COALESCE(m.forgotten, 0) = 1
+            FROM local_current_membership l LEFT JOIN room_memberships m ON m.event_id = l.event_id
+            WHERE l.room_id = ANY({arr}) AND l.user_id = ANY({users_arr})""",
+        f"""SELECT user_id || ' in ' || room_id, event_id, membership, forgotten
+            FROM room_memberships WHERE room_id = ANY({arr}) AND user_id = ANY({users_arr})""")
+compare("open invitations and knocks of rooms elsewhere",
+        f"""SELECT user_id || ' in ' || room_id FROM local_current_membership WHERE membership IN ('invite', 'knock')
+            AND room_id = ANY({arr}) AND room_id <> ALL({inside}) AND user_id = ANY({users_arr})""",
+        f"SELECT user_id || ' in ' || room_id FROM invite_state WHERE room_id = ANY({arr}) AND user_id = ANY({users_arr})")
 compare("forward extremities per room",
         f"SELECT room_id, string_agg(event_id, ',' ORDER BY event_id COLLATE \"C\") FROM event_forward_extremities WHERE room_id = ANY({arr}) GROUP BY 1",
         f"SELECT room_id, string_agg(event_id, ',' ORDER BY event_id COLLATE \"C\") FROM forward_extremities WHERE room_id = ANY({arr}) GROUP BY 1")
@@ -246,24 +260,61 @@ compare("global account data per active user",
         f"SELECT user_id, count(*) FROM account_data WHERE user_id = ANY({users_arr}) AND room_id = '' GROUP BY 1")
 problems += compare_saved_filters()
 problems += compare_profiles()
-compare("pending and completed media per active user",
-        f"""SELECT user_id, count(*) FILTER (WHERE media_length IS NULL), count(media_length)
-            FROM local_media_repository WHERE user_id = ANY({users_arr}) GROUP BY user_id""",
-        f"""SELECT user_id, count(*) FILTER (WHERE uploaded_ts IS NULL), count(uploaded_ts)
-            FROM media WHERE user_id = ANY({users_arr}) GROUP BY user_id""")
+compare("pending, completed, quarantined and protected media per user",
+        """SELECT COALESCE(user_id, ''), count(*) FILTER (WHERE media_length IS NULL), count(media_length), count(quarantined_by),
+                  count(*) FILTER (WHERE safe_from_quarantine)
+           FROM local_media_repository m WHERE to_jsonb(m)->>'url_cache' IS NULL GROUP BY 1""",
+        f"""SELECT COALESCE(user_id, ''), count(*) FILTER (WHERE uploaded_ts IS NULL), count(uploaded_ts),
+                   count(*) FILTER (WHERE quarantined), count(*) FILTER (WHERE protected_media)
+            FROM media WHERE server_name = {local} GROUP BY 1""")
+compare("quarantined media of other servers",
+        "SELECT media_origin || '/' || media_id, quarantined_by FROM remote_media_cache WHERE quarantined_by IS NOT NULL",
+        f"SELECT server_name || '/' || media_id, quarantine_actor FROM media WHERE server_name <> {local} AND quarantined")
 compare("pushers per active user",
-        f"SELECT user_name, count(*) FROM pushers WHERE user_name = ANY({users_arr}) AND COALESCE(enabled, true) GROUP BY 1",
-        f"SELECT user_id, count(*) FROM pushers WHERE user_id = ANY({users_arr}) GROUP BY 1")
-compare("deactivation, admin and guest status per account",
+        f"""SELECT user_name, count(*), count(*) FILTER (WHERE COALESCE(enabled, true))
+            FROM pushers WHERE user_name = ANY({users_arr}) GROUP BY 1""",
+        f"""SELECT user_id, count(*), count(*) FILTER (WHERE pusher_enabled)
+            FROM pushers WHERE user_id = ANY({users_arr}) GROUP BY 1""")
+# A sign-in matches the domain in lower case.
+compare("email addresses of active users",
+        f"""SELECT split_part(address, '@', 1) || '@' || lower(split_part(address, '@', 2)), user_id
+            FROM user_threepids WHERE medium = 'email' AND user_id = ANY({users_arr})""",
+        "SELECT address, user_id FROM user_threepids WHERE medium = 'email'")
+# Those of a provider that asaroton.toml does not name stay behind: the import counts them.
+links = sum(1 for _ in q(syn, f"SELECT 1 FROM user_external_ids WHERE user_id = ANY({users_arr})"))
+own = {tuple(r) for r in q(syn, "SELECT external_id, user_id FROM user_external_ids")}
+taken = [tuple(r) for r in q(tes, "SELECT subject, user_id FROM external_oidc_identities")]
+strange = [link for link in taken if link not in own]
+print(f"links to sign-in providers of active users: {links} synapse, {len(taken)} asaroton, {len(strange)} unknown to synapse")
+problems += len(strange)
+compare("deactivation, admin, guest, lock and suspension per account",
         """SELECT name,
                   CASE deactivated WHEN 0 THEN 'active' WHEN 1 THEN 'deactivated' ELSE 'unknown' END,
                   CASE WHEN admin <> 0 THEN 'admin' ELSE 'non-admin' END,
-                  CASE WHEN is_guest <> 0 THEN 'guest' ELSE 'non-guest' END
-           FROM users""",
+                  CASE WHEN is_guest <> 0 THEN 'guest' ELSE 'non-guest' END,
+                  CASE WHEN (to_jsonb(u)->>'locked')::boolean THEN 'locked' ELSE 'open' END,
+                  CASE WHEN (to_jsonb(u)->>'suspended')::boolean THEN 'suspended' ELSE 'free' END
+           FROM users u""",
         """SELECT user_id,
                   CASE WHEN is_deactivated THEN 'deactivated' ELSE 'active' END,
                   CASE WHEN is_admin THEN 'admin' ELSE 'non-admin' END,
-                  CASE WHEN is_guest THEN 'guest' ELSE 'non-guest' END
+                  CASE WHEN is_guest THEN 'guest' ELSE 'non-guest' END,
+                  CASE WHEN is_locked THEN 'locked' ELSE 'open' END,
+                  CASE WHEN is_suspended THEN 'suspended' ELSE 'free' END
            FROM users""")
+compare("shadow bans and account types",
+        """SELECT name, COALESCE((to_jsonb(u)->>'shadow_banned')::boolean, false),
+                  CASE WHEN user_type IN ('support', 'bot') THEN user_type END
+           FROM users u WHERE (to_jsonb(u)->>'shadow_banned')::boolean OR user_type IN ('support', 'bot')""",
+        """SELECT user_id, b.user_id IS NOT NULL, kind
+           FROM admin_shadow_bans b FULL JOIN admin_account_types t USING (user_id)""")
+compare("rate limits per account",
+        """SELECT user_id, GREATEST(COALESCE(messages_per_second, 0), 0), GREATEST(COALESCE(burst_count, 0), 0)
+           FROM ratelimit_override""",
+        "SELECT user_id, messages_per_second, burst_count FROM admin_account_rates")
+compare("blocked rooms", "SELECT room_id, user_id FROM blocked_rooms", "SELECT room_id, operator_id FROM admin_room_blocks")
+compare("registration tokens",
+        "SELECT token, uses_allowed, completed, expiry_time FROM registration_tokens",
+        "SELECT token, uses_allowed, completed, expiry_time FROM admin_registration_tokens")
 print("OK" if problems == 0 else f"{problems} differences")
 sys.exit(1 if problems else 0)

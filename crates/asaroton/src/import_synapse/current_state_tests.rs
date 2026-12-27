@@ -10,7 +10,9 @@ async fn import_current_state_and_room_pairs_across_batches(pool: PgPool) -> any
         r#"CREATE SCHEMA synapse;
            CREATE TABLE synapse.current_state_events
                (room_id text, type text, state_key text, event_id text, membership text);
-           CREATE TABLE synapse.room_memberships (room_id text, user_id text, forgotten integer);
+           CREATE TABLE synapse.room_memberships (room_id text, user_id text, event_id text, forgotten integer);
+           CREATE TABLE synapse.local_current_membership
+               (room_id text, user_id text, event_id text, membership text);
            CREATE TABLE synapse.event_forward_extremities (room_id text, event_id text);
 
            INSERT INTO synapse.current_state_events
@@ -23,8 +25,15 @@ async fn import_current_state_and_room_pairs_across_batches(pool: PgPool) -> any
                ('!a:test', 'm.room.name', '', '$name', NULL),
                ('!excluded:test', 'm.room.member', '@u1:test', '$excluded', 'leave');
            INSERT INTO synapse.room_memberships
-               SELECT room_id, state_key, 1 FROM synapse.current_state_events WHERE membership IS NOT NULL;
-           INSERT INTO synapse.room_memberships VALUES ('!a:test', '@u1:test', 1), ('!b:test', '@u1:test', 0);
+               SELECT room_id, state_key, event_id, 1 FROM synapse.current_state_events WHERE membership IS NOT NULL;
+           INSERT INTO synapse.room_memberships VALUES
+               ('!a:test', '@u1:test', '$e1', 1), ('!b:test', '@u1:test', '$cross1', 0);
+           INSERT INTO synapse.local_current_membership
+               SELECT room_id, state_key, event_id, membership FROM synapse.current_state_events
+               WHERE membership IS NOT NULL;
+           -- One came back after forgetting the room.
+           UPDATE synapse.room_memberships SET forgotten = 0 WHERE event_id = '$e3';
+           INSERT INTO synapse.room_memberships VALUES ('!a:test', '@u3:test', '$before3', 1);
            INSERT INTO synapse.event_forward_extremities SELECT room_id, event_id FROM synapse.current_state_events;
            INSERT INTO synapse.event_forward_extremities VALUES ('!a:test', '$e1');
 
@@ -77,7 +86,8 @@ async fn import_current_state_and_room_pairs_across_batches(pool: PgPool) -> any
 
         let forgotten_differences: i64 = sqlx::query_scalar(
             "WITH expected AS (SELECT DISTINCT room_id, user_id FROM synapse.room_memberships
-                               WHERE forgotten = 1 AND room_id <> '!excluded:test' AND user_id <> '@inactive:test'),
+                               WHERE forgotten = 1 AND room_id <> '!excluded:test'
+                                 AND user_id NOT IN ('@inactive:test', '@u3:test')),
                   actual AS (SELECT room_id, user_id FROM room_memberships WHERE forgotten)
              SELECT count(*) FROM expected s FULL JOIN actual d USING (room_id, user_id)
              WHERE s.user_id IS NULL OR d.user_id IS NULL",

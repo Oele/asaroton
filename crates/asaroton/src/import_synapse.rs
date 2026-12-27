@@ -2,9 +2,11 @@
 //!
 //! What is taken along: every user row (deactivated accounts as
 //! names only), the rooms a non-deactivated local account is or was a member of, every event of
-//! those rooms, and the sessions, keys, account data, pushers and media of the active accounts.
+//! those rooms, and the sessions, keys, account data, pushers, email addresses and sign-in links
+//! of the active accounts. All uploads, since the rooms that show them go on without whoever put
+//! them there. What administrators set and the reports that wait for them.
 //! The room directories of application services come along for the services that the
-//! configuration has a registration of.
+//! configuration has a registration of. The import ends with a count of what stays behind.
 //! Stream orderings and state group ids are kept, so the imported history keeps its order and
 //! the sequences continue past the Synapse maxima.
 
@@ -29,6 +31,7 @@ use asaroton_service::{
     directory::APPSERVICE_DIRECTORIES,
     rooms::{pipeline::redaction_rule, power::StatePdus},
 };
+use asaroton_store::RedactionRule;
 use futures::StreamExt;
 use ruma::{OwnedEventId, OwnedRoomId, RoomVersionId};
 use serde_json::{Value, json};
@@ -36,10 +39,14 @@ use sqlx::{PgPool, Row, postgres::PgPoolOptions};
 
 use crate::config::Config;
 
+mod accounts;
+mod administration;
 #[cfg(test)]
 mod current_state_tests;
+mod left_behind;
 #[cfg(test)]
 mod media_tests;
+mod outside;
 #[cfg(test)]
 mod profile_tests;
 mod push_rules;
@@ -153,25 +160,33 @@ async fn import(config: &Config, args: &ImportArgs) -> anyhow::Result<()> {
     imp.select().await?;
     imp.look_for_media_again().await?;
     imp.users().await?;
+    imp.email_addresses().await?;
+    imp.sign_in_links(&config.oauth.oidc_providers).await?;
+    imp.administration().await?;
     imp.sessions().await?;
     imp.e2ee().await?;
+    imp.dehydrated_devices().await?;
     imp.account_data().await?;
+    imp.thread_subscriptions().await?;
     imp.push_rules().await?;
     imp.pushers().await?;
     imp.rooms().await?;
     imp.appservice_directories(&appservices).await?;
     imp.events().await?;
+    imp.waiting_redactions().await?;
     imp.state().await?;
     imp.memberships_and_extremities().await?;
     imp.receipts().await?;
     imp.erased_users().await?;
     imp.media(args.media_src.as_deref()).await?;
+    imp.quarantined_elsewhere().await?;
     imp.server_keys().await?;
     if let Some(path) = &args.signing_key {
         imp.signing_key(path).await?;
     }
     imp.appservice_positions(&appservices).await?;
     imp.sequences().await?;
+    imp.left_behind(&config.oauth.oidc_providers).await?;
     println!("import finished");
     imp.src.close().await;
     imp.dst.close().await;
@@ -210,6 +225,22 @@ fn strip_nul(s: &str) -> String {
 }
 
 impl Importer {
+    /// A small table of Synapse, each row as JSON: also of a version that lacks some of its
+    /// columns, or all of it.
+    async fn rows_of(&self, table: &'static str) -> anyhow::Result<Vec<Value>> {
+        let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(table)
+            .fetch_one(&self.src)
+            .await?;
+        if !exists {
+            return Ok(Vec::new());
+        }
+        let rows = format!("SELECT to_jsonb(t) FROM {table} t");
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(rows))
+            .fetch_all(&self.src)
+            .await?)
+    }
+
     async fn select(&mut self) -> anyhow::Result<()> {
         let rows = sqlx::query("SELECT name FROM users WHERE deactivated = 0")
             .fetch_all(&self.src)
@@ -238,6 +269,8 @@ impl Importer {
         let mut chunks = sqlx::query(
             "SELECT u.name, u.password_hash, u.creation_ts, u.admin, u.is_guest, u.appservice_id,
                     u.deactivated, p.displayname, p.avatar_url,
+                    COALESCE((to_jsonb(u)->>'locked')::boolean, false) AS locked,
+                    COALESCE((to_jsonb(u)->>'suspended')::boolean, false) AS suspended,
                     CASE WHEN u.deactivated = 0 AND jsonb_typeof(to_jsonb(p)->'fields') = 'object'
                          THEN (to_jsonb(p)->'fields')::text ELSE '{}' END AS profile_fields
                FROM users u LEFT JOIN profiles p ON p.full_user_id = u.name",
@@ -257,7 +290,11 @@ impl Importer {
                 mut names,
                 mut avatars,
                 mut profile_fields,
+                mut locked,
+                mut suspended,
             ) = (
+                Vec::new(),
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
@@ -295,20 +332,23 @@ impl Importer {
                     r.get::<Option<String>, _>("avatar_url")
                 });
                 profile_fields.push(r.get::<String, _>("profile_fields"));
+                locked.push(r.get::<bool, _>("locked"));
+                suspended.push(r.get::<bool, _>("suspended"));
             }
             // Only the users written by this batch can release destination addresses.
             // Count imported users independently of how many addresses were removed.
             n += sqlx::query_scalar::<_, i64>(
                 "WITH imported AS (
-                 INSERT INTO users (user_id, password_hash, display_name, avatar_url, is_admin, is_guest, is_deactivated, appservice_id, created_ts, profile_fields)
-                 SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::bool[], $6::bool[], $7::bool[], $8::text[], $9::bigint[], $10::text[]::jsonb[])
+                 INSERT INTO users (user_id, password_hash, display_name, avatar_url, is_admin, is_guest, is_deactivated, appservice_id, created_ts, profile_fields, is_locked, is_suspended)
+                 SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::bool[], $6::bool[], $7::bool[], $8::text[], $9::bigint[], $10::text[]::jsonb[], $11::bool[], $12::bool[])
                  ON CONFLICT (user_id) DO UPDATE SET
                     credential_version = users.credential_version + CASE
                         WHEN users.password_hash IS DISTINCT FROM EXCLUDED.password_hash
                           OR users.is_deactivated <> EXCLUDED.is_deactivated THEN 1 ELSE 0 END,
                     password_hash = EXCLUDED.password_hash, display_name = EXCLUDED.display_name,
                     avatar_url = EXCLUDED.avatar_url, is_admin = EXCLUDED.is_admin, is_deactivated = EXCLUDED.is_deactivated,
-                    profile_fields = EXCLUDED.profile_fields
+                    profile_fields = EXCLUDED.profile_fields,
+                    is_locked = EXCLUDED.is_locked, is_suspended = EXCLUDED.is_suspended
                  RETURNING user_id, is_deactivated
                  ), released AS (
                      DELETE FROM user_threepids t USING imported i
@@ -316,7 +356,7 @@ impl Importer {
                  )
                  SELECT count(*) FROM imported",
             )
-            .bind(&ids).bind(&hashes).bind(&names).bind(&avatars).bind(&admins).bind(&guests).bind(&deact).bind(&appservices).bind(&created).bind(&profile_fields)
+            .bind(&ids).bind(&hashes).bind(&names).bind(&avatars).bind(&admins).bind(&guests).bind(&deact).bind(&appservices).bind(&created).bind(&profile_fields).bind(&locked).bind(&suspended)
             .fetch_one(&self.dst)
             .await?;
         }
@@ -621,22 +661,23 @@ impl Importer {
     async fn pushers(&self) -> anyhow::Result<()> {
         let rows = sqlx::query(
             "SELECT p.user_name, p.kind, p.app_id, p.app_display_name, p.device_display_name, p.pushkey, p.ts, p.lang, p.data, p.profile_tag,
-                    p.last_stream_ordering, t.token
+                    p.last_stream_ordering, t.token, COALESCE(p.enabled, true) AS enabled, to_jsonb(p)->>'device_id' AS device_id
                FROM pushers p LEFT JOIN access_tokens t ON t.id = p.access_token
-              WHERE p.user_name = ANY($1) AND COALESCE(p.enabled, true)",
+              WHERE p.user_name = ANY($1)",
         )
         .bind(&self.active_users).fetch_all(&self.src).await?;
         let mut n = 0usize;
         for r in &rows {
             n += sqlx::query(
-                "INSERT INTO pushers (user_id, app_id, pushkey, kind, app_display_name, device_display_name, profile_tag, lang, data, created_ts, last_stream_ordering, access_token)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT DO NOTHING",
+                "INSERT INTO pushers (user_id, app_id, pushkey, kind, app_display_name, device_display_name, profile_tag, lang, data, created_ts, last_stream_ordering, access_token, pusher_enabled, pusher_device_id)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) ON CONFLICT DO NOTHING",
             )
             .bind(r.get::<String, _>("user_name")).bind(r.get::<String, _>("app_id")).bind(r.get::<String, _>("pushkey")).bind(r.get::<String, _>("kind"))
             .bind(r.get::<Option<String>, _>("app_display_name").unwrap_or_default()).bind(r.get::<Option<String>, _>("device_display_name").unwrap_or_default())
             .bind(r.get::<Option<String>, _>("profile_tag")).bind(r.get::<Option<String>, _>("lang").unwrap_or_else(|| "en".into()))
             .bind(to_jsonb(&r.get::<Option<String>, _>("data").unwrap_or_else(|| "{}".into()))).bind(r.get::<Option<i64>, _>("ts").unwrap_or(self.now))
             .bind(r.get::<Option<i64>, _>("last_stream_ordering").unwrap_or(0)).bind(r.get::<Option<String>, _>("token"))
+            .bind(r.get::<bool, _>("enabled")).bind(r.get::<Option<String>, _>("device_id"))
             .execute(&self.dst).await?.rows_affected() as usize;
         }
         println!("pushers: {n}");
@@ -1027,6 +1068,15 @@ impl Importer {
         target: &Pdu,
         rules: &ruma::room_version_rules::RoomVersionRules,
     ) -> anyhow::Result<bool> {
+        let rule = self.rule_for(redaction, rules).await?;
+        Ok(rule.reach.covers(redaction, target))
+    }
+
+    async fn rule_for(
+        &self,
+        redaction: &Pdu,
+        rules: &ruma::room_version_rules::RoomVersionRules,
+    ) -> anyhow::Result<RedactionRule> {
         // Rooms of version 12 do not name the create event among those that authorize.
         let create: Option<String> = sqlx::query_scalar(
             "SELECT event_id FROM current_state_events WHERE room_id = $1 AND type = 'm.room.create'",
@@ -1044,8 +1094,43 @@ impl Importer {
             }
         }
         let server = <&ruma::ServerName>::try_from(self.server_name.as_str())?;
-        let rule = redaction_rule(redaction, server, rules, &state);
-        Ok(rule.reach.covers(redaction, target))
+        Ok(redaction_rule(redaction, server, rules, &state))
+    }
+
+    /// Redactions of events that Synapse does not have. When such an event comes later, from
+    /// another server, it is redacted as it is stored.
+    async fn waiting_redactions(&self) -> anyhow::Result<()> {
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT r.event_id, r.redacts, e.room_id FROM redactions r JOIN events e ON e.event_id = r.event_id
+              WHERE e.room_id = ANY($1) AND NOT e.outlier AND r.redacts IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM events t WHERE t.event_id = r.redacts)
+                AND NOT EXISTS (SELECT 1 FROM rejections x WHERE x.event_id = r.event_id)",
+        )
+        .bind(&self.rooms)
+        .fetch_all(&self.src)
+        .await?;
+        let mut n = 0u64;
+        for (event_id, redacts, room) in &rows {
+            let Some(rules) = self.rules.get(room) else {
+                continue;
+            };
+            let Some(redaction) = self.load_pdu(event_id, rules).await else {
+                continue;
+            };
+            let rule = self.rule_for(&redaction, rules).await?;
+            n += sqlx::query(
+                "INSERT INTO waiting_redactions (event_id, redacts, reach)
+                 SELECT event_id, $2, $3 FROM events WHERE event_id = $1 ON CONFLICT DO NOTHING",
+            )
+            .bind(event_id)
+            .bind(redacts)
+            .bind(rule.reach.as_str())
+            .execute(&self.dst)
+            .await?
+            .rows_affected();
+        }
+        println!("redactions that wait for their event: {n}");
+        Ok(())
     }
 
     async fn load_pdu(
@@ -1148,7 +1233,7 @@ impl Importer {
                 .bind(&rooms).bind(&types).bind(&keys).bind(&events).bind(&memberships)
                 .execute(&self.dst).await?.rows_affected() as usize;
         }
-        // Membership rows from the current member events, with Synapse's forgotten flag.
+        // Membership rows from the current member events.
         let nm = sqlx::query(
             "INSERT INTO room_memberships (room_id, user_id, membership, event_id, sender, display_name, avatar_url, stream_ordering, forgotten)
              SELECT c.room_id, c.state_key, c.membership, c.event_id, e.sender,
@@ -1160,9 +1245,14 @@ impl Importer {
              ON CONFLICT (room_id, user_id) DO NOTHING",
         )
         .execute(&self.dst).await?.rows_affected();
+        self.rooms_outside().await?;
+        // Synapse has a row for each membership that there was. Who forgot the room and came back
+        // later has not forgotten it.
         let mut chunks = sqlx::query_as::<_, (String, String)>(
-            "SELECT DISTINCT room_id, user_id FROM room_memberships
-             WHERE forgotten = 1 AND user_id = ANY($1) AND room_id = ANY($2)",
+            "SELECT DISTINCT m.room_id, m.user_id FROM room_memberships m
+             JOIN local_current_membership l
+               ON l.room_id = m.room_id AND l.user_id = m.user_id AND l.event_id = m.event_id
+             WHERE m.forgotten = 1 AND m.user_id = ANY($1) AND m.room_id = ANY($2)",
         )
         .bind(&self.active_users)
         .bind(&self.rooms)
@@ -1284,12 +1374,16 @@ impl Importer {
         Ok(())
     }
 
+    /// All that was uploaded, whoever did it: the pictures that somebody put in a room stay there
+    /// when the account is deactivated. Not the pictures of link previews, which are fetched anew.
     async fn media(&self, src: Option<&Path>) -> anyhow::Result<()> {
         let rows = sqlx::query(
-            "SELECT media_id, media_type, media_length, created_ts, upload_name, user_id, quarantined_by, sha256
-               FROM local_media_repository WHERE user_id = ANY($1)",
+            "SELECT media_id, media_type, media_length, created_ts, upload_name, user_id, quarantined_by, sha256,
+                    COALESCE((to_jsonb(m)->>'safe_from_quarantine')::boolean, false) AS protected,
+                    (to_jsonb(m)->>'last_access_ts')::bigint AS last_access_ts
+               FROM local_media_repository m WHERE to_jsonb(m)->>'url_cache' IS NULL",
         )
-        .bind(&self.active_users).fetch_all(&self.src).await?;
+        .fetch_all(&self.src).await?;
         let (mut n, mut linked, mut missing) = (0usize, 0usize, 0usize);
         let dst_dir = self.media_dir.join(safe_component(&self.server_name));
         if src.is_some() {
@@ -1306,15 +1400,16 @@ impl Importer {
             // A rehearsal rerun can repair reservations an older importer stamped as uploaded.
             // An upload completed since that import has a size (including zero).
             n += sqlx::query(
-                "INSERT INTO media (server_name, media_id, user_id, content_type, size, upload_name, sha256, created_ts, uploaded_ts, quarantined)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                "INSERT INTO media (server_name, media_id, user_id, content_type, size, upload_name, sha256, created_ts, uploaded_ts, quarantined, quarantine_actor, protected_media, last_access_ts)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10 IS NOT NULL, $10, $11, $12)
                  ON CONFLICT (server_name, media_id) DO UPDATE SET uploaded_ts = NULL, created_ts = EXCLUDED.created_ts
                  WHERE EXCLUDED.size IS NULL AND media.size IS NULL AND media.user_id = EXCLUDED.user_id
                    AND media.uploaded_ts = media.created_ts",
             )
             .bind(&self.server_name).bind(&media_id).bind(r.get::<Option<String>, _>("user_id")).bind(r.get::<Option<String>, _>("media_type"))
             .bind(size).bind(r.get::<Option<String>, _>("upload_name")).bind(r.get::<Option<String>, _>("sha256"))
-            .bind(created_ts).bind(uploaded_ts).bind(r.get::<Option<String>, _>("quarantined_by").is_some())
+            .bind(created_ts).bind(uploaded_ts).bind(r.get::<Option<String>, _>("quarantined_by"))
+            .bind(r.get::<bool, _>("protected")).bind(r.get::<Option<i64>, _>("last_access_ts"))
             .execute(&self.dst).await?.rows_affected() as usize;
             if let Some(src) = src
                 && uploaded_ts.is_some()
@@ -1340,6 +1435,33 @@ impl Importer {
             }
         }
         println!("media: {n} rows, {linked} files linked, {missing} files missing");
+        Ok(())
+    }
+
+    /// Files of other servers are fetched anew when somebody asks for them, except those that an
+    /// administrator put in quarantine: the record keeps them out.
+    async fn quarantined_elsewhere(&self) -> anyhow::Result<()> {
+        let rows: Vec<(String, String, String, Option<i64>)> = sqlx::query_as(
+            "SELECT media_origin, media_id, quarantined_by, created_ts FROM remote_media_cache
+              WHERE quarantined_by IS NOT NULL",
+        )
+        .fetch_all(&self.src)
+        .await?;
+        let mut n = 0u64;
+        for (server, media_id, actor, created) in &rows {
+            n += sqlx::query(
+                "INSERT INTO media (server_name, media_id, created_ts, uploaded_ts, quarantined, quarantine_actor)
+                 VALUES ($1, $2, $3, $3, TRUE, $4) ON CONFLICT DO NOTHING",
+            )
+            .bind(server)
+            .bind(media_id)
+            .bind(created.unwrap_or(self.now))
+            .bind(actor)
+            .execute(&self.dst)
+            .await?
+            .rows_affected();
+        }
+        println!("quarantined media of other servers: {n}");
         Ok(())
     }
 
