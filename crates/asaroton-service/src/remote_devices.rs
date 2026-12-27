@@ -102,8 +102,9 @@ impl Services {
         Ok(match stays.ours.entry(m.room_id.clone()) {
             Entry::Occupied(known) => known.into_mut(),
             Entry::Vacant(slot) => {
-                let mut members = self.store.members(&m.room_id, Some("join")).await?;
-                members.retain(|m| self.is_local(&m.user_id));
+                let members = (self.store)
+                    .members_of_server(&m.room_id, &self.config.server_name, i64::MAX)
+                    .await?;
                 slot.insert(members)
             }
         })

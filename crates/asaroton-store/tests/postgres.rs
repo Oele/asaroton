@@ -6136,6 +6136,14 @@ async fn who_is_put_out_of_a_room_has_left_it(pool: PgPool) {
     departures::check(&PostgresStore::from_pool(pool)).await;
 }
 
+#[path = "fixtures/members_by_server.rs"]
+mod members_by_server;
+
+#[sqlx::test(migrations = "./migrations")]
+async fn the_servers_of_a_room_are_those_of_its_members(pool: PgPool) {
+    members_by_server::check(&PostgresStore::from_pool(pool)).await;
+}
+
 #[path = "fixtures/awaiting.rs"]
 mod awaiting;
 

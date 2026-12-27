@@ -5,7 +5,6 @@
 //! federation disabled the [`NoFederation`] stand-in is used.
 
 use std::{
-    collections::HashMap,
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -392,18 +391,11 @@ impl Services {
         room_id: &RoomId,
         most: usize,
     ) -> Result<Vec<OwnedServerName>> {
-        let mut users: HashMap<OwnedServerName, usize> = HashMap::new();
-        for member in self.store.members(room_id, Some("join")).await? {
-            if !self.is_local(&member.user_id) {
-                *users
-                    .entry(member.user_id.server_name().to_owned())
-                    .or_default() += 1;
-            }
-        }
-        let mut servers: Vec<_> = users.into_iter().collect();
-        servers.sort_by(|(a, m), (b, n)| n.cmp(m).then_with(|| a.cmp(b)));
-        servers.truncate(most);
-        Ok(servers.into_iter().map(|(server, _)| server).collect())
+        let most = i64::try_from(most).unwrap_or(i64::MAX);
+        Ok(self
+            .store
+            .largest_servers_in_room(room_id, &self.config.server_name, most)
+            .await?)
     }
 
     /// Remote servers that share at least one room with the user.

@@ -387,11 +387,12 @@ impl Services {
     /// A joined local user with enough power to invite, to put in
     /// `join_authorised_via_users_server`.
     pub async fn find_join_authoriser(&self, ctx: &RoomContext) -> Result<Option<OwnedUserId>> {
-        let members = self.store.members(&ctx.room_id, Some("join")).await?;
-        Ok(members
+        let ours = (self.store)
+            .members_of_server(&ctx.room_id, &self.config.server_name, i64::MAX)
+            .await?;
+        Ok(ours
             .into_iter()
             .map(|m| m.user_id)
-            .filter(|u| self.is_local(u))
             .find(|u| self.can_authorise_joins(ctx, u)))
     }
 
@@ -441,13 +442,13 @@ impl Services {
         {
             return Ok(vec![]);
         }
-        let joined = self.store.members(room_id, Some("join")).await?;
-        if joined.iter().any(|m| self.is_local(&m.user_id)) {
+        if self.we_are_in(room_id).await? {
             return Ok(vec![]);
         }
         if !knocks {
             return Ok(vec![member.sender.server_name().to_owned()]);
         }
+        let joined = self.store.members(room_id, Some("join")).await?;
         // The one that took the knock. It may be gone or have left the room: then whoever else
         // is known to have been in it.
         let mut via = Vec::from_iter(self.store.knocked_via(room_id, user).await?);

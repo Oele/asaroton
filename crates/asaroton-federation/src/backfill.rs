@@ -172,15 +172,9 @@ impl Federation {
         // were asked in the order of their names, and the first that answered with anything
         // new ended the search: a server whose name sorted first could end everyone's history
         // (tracker #150).
-        let mut members_per_server: HashMap<OwnedServerName, usize> = HashMap::new();
-        for m in services.store.members(room_id, Some("join")).await? {
-            *members_per_server
-                .entry(m.user_id.server_name().to_owned())
-                .or_default() += 1;
-        }
-        let mut servers = services.remote_servers_in_room(room_id).await?;
-        servers.sort_by_key(|s| std::cmp::Reverse(members_per_server.get(s).copied().unwrap_or(0)));
-        servers.truncate(MOST_SERVERS_ASKED);
+        let servers = services
+            .largest_servers_in_room(room_id, MOST_SERVERS_ASKED)
+            .await?;
         let room = services.store.get_room(room_id).await?.ok_or_else(|| {
             crate::Error::Protocol("This room is not known to this server.".into())
         })?;

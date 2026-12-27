@@ -1,7 +1,7 @@
 //! Room metadata, aliases, memberships and client transaction IDs on SQLite.
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 use ruma::{
     DeviceId, EventId, OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId,
@@ -15,6 +15,10 @@ use crate::{
     DirectoryRoom, DirectoryUser, Error, Membership, OldHistory, PublicRoomText, Receipt, Result,
     RoomAlias, RoomInfo, RoomStore, StreamOrdering, now_ts, parse_ids,
 };
+
+/// The server of a user, written as in the index `room_memberships_server_idx`. The first `:` ends
+/// the localpart; a server name can hold more of them.
+const SERVER: &str = "substr(user_id, instr(user_id, ':') + 1)";
 
 /// Note which event answers a client's transaction ID, and the ID to echo with that event.
 pub(super) async fn record_txn(
@@ -388,32 +392,63 @@ impl RoomStore for SqliteStore {
     }
 
     async fn servers_in_room(&self, room_id: &RoomId) -> Result<Vec<OwnedServerName>> {
-        // Server names may contain ':' (ports), so derive them from parsed user IDs.
-        let mut out = BTreeSet::new();
-        let rows = sqlx::query(
-            "SELECT user_id FROM room_memberships WHERE room_id = ?1 AND membership = 'join'",
-        )
+        let servers = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT DISTINCT {SERVER} FROM room_memberships
+              WHERE room_id = ?1 AND membership = 'join' ORDER BY 1"
+        )))
         .bind(room_id.as_str())
         .fetch_all(&self.readers)
         .await?;
-        for r in rows {
-            if let Ok(uid) = OwnedUserId::try_from(r.get::<String, _>(0)) {
-                out.insert(uid.server_name().to_owned());
-            }
-        }
-        Ok(out.into_iter().collect())
+        Ok(crate::parse_ids(servers))
+    }
+
+    async fn largest_servers_in_room(
+        &self,
+        room_id: &RoomId,
+        except: &ServerName,
+        limit: i64,
+    ) -> Result<Vec<OwnedServerName>> {
+        let servers = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT server FROM (SELECT {SERVER} AS server FROM room_memberships
+                                  WHERE room_id = ?1 AND membership = 'join') joined
+              WHERE server <> ?2 GROUP BY server ORDER BY count(*) DESC, server LIMIT ?3"
+        )))
+        .bind(room_id.as_str())
+        .bind(except.as_str())
+        .bind(limit)
+        .fetch_all(&self.readers)
+        .await?;
+        Ok(crate::parse_ids(servers))
     }
 
     async fn server_in_room(&self, room_id: &RoomId, server: &ServerName) -> Result<bool> {
-        Ok(sqlx::query_scalar(
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT EXISTS (SELECT 1 FROM room_memberships
-                             WHERE room_id = ?1 AND membership = 'join'
-                               AND substr(user_id, instr(user_id, ':') + 1) = ?2)",
-        )
+                             WHERE room_id = ?1 AND membership = 'join' AND {SERVER} = ?2)"
+        )))
         .bind(room_id.as_str())
         .bind(server.as_str())
         .fetch_one(&self.readers)
         .await?)
+    }
+
+    async fn members_of_server(
+        &self,
+        room_id: &RoomId,
+        server: &ServerName,
+        limit: i64,
+    ) -> Result<Vec<Membership>> {
+        let rows: Vec<MembershipRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships
+              WHERE room_id = ?1 AND membership = 'join' AND {SERVER} = ?2
+              ORDER BY stream_ordering, user_id LIMIT ?3"
+        )))
+        .bind(room_id.as_str())
+        .bind(server.as_str())
+        .bind(limit)
+        .fetch_all(&self.readers)
+        .await?;
+        rows.into_iter().map(Membership::try_from).collect()
     }
 
     async fn memberships_for_user(&self, user_id: &UserId) -> Result<Vec<Membership>> {
@@ -677,5 +712,17 @@ impl RoomStore for SqliteStore {
 
     async fn max_receipt_stream_id(&self) -> Result<i64> {
         SqliteStore::max_receipt_stream_id(self).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_index_is_on_what_the_queries_ask_for() {
+        let mut migrations = crate::sqlite::MIGRATOR.iter();
+        assert!(migrations.any(|m| {
+            let sql = m.sql.as_str();
+            sql.contains("room_memberships_server_idx") && sql.contains(super::SERVER)
+        }));
     }
 }

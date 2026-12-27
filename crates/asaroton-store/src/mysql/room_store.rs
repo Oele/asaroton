@@ -236,6 +236,24 @@ impl RoomStore for MySqlStore {
         Self::server_in_room(self, room_id, server).await
     }
 
+    async fn largest_servers_in_room(
+        &self,
+        room_id: &RoomId,
+        except: &ruma::ServerName,
+        limit: i64,
+    ) -> Result<Vec<ruma::OwnedServerName>> {
+        Self::largest_servers_in_room(self, room_id, except, limit).await
+    }
+
+    async fn members_of_server(
+        &self,
+        room_id: &RoomId,
+        server: &ruma::ServerName,
+        limit: i64,
+    ) -> Result<Vec<Membership>> {
+        Self::members_of_server(self, room_id, server, limit).await
+    }
+
     async fn joined_member_count(&self, room_id: &RoomId) -> Result<i64> {
         Self::joined_member_count(self, room_id).await
     }

@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use futures::{TryStreamExt, stream::BoxStream};
 use ruma::{
     OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId, RoomVersionId,
-    UserId,
+    ServerName, UserId,
 };
 use serde_json::Value;
 use sqlx::{PgConnection, Row};
@@ -23,6 +23,10 @@ use crate::user_directory::{self, DirectoryUserRow};
 /// 67); `�` takes its place.
 const MEMBER_OR_INVITED: &str = "NOT e.rejected AND NOT e.soft_failed
     AND (replace(e.json, '\\u0000', '\\ufffd')::jsonb -> 'content' ->> 'membership') IN ('join', 'invite')";
+
+/// The server of a user, written as in the index `room_memberships_server_idx`. The first `:` ends
+/// the localpart; a server name can hold more of them.
+const SERVER: &str = "(substr(user_id, strpos(user_id, ':') + 1) COLLATE \"C\")";
 
 /// Note which event answers a client's transaction ID, and the ID to echo with that event.
 pub(super) async fn record_txn(
@@ -827,32 +831,73 @@ impl RoomStore for PostgresStore {
     }
 
     async fn servers_in_room(&self, room_id: &RoomId) -> Result<Vec<OwnedServerName>> {
-        // Server names may contain ':' (ports), so derive them from parsed user IDs.
-        let mut out = std::collections::BTreeSet::new();
-        let rows = sqlx::query(
-            "SELECT user_id FROM room_memberships WHERE room_id = $1 AND membership = 'join'",
-        )
+        // From one server's first entry in the index to the next one's: a room can have a hundred
+        // members of every server in it.
+        let servers = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "WITH RECURSIVE hop(server) AS (
+                 SELECT (SELECT {SERVER} FROM room_memberships
+                          WHERE room_id = $1 AND membership = 'join' ORDER BY 1 LIMIT 1)
+                 UNION ALL
+                 SELECT (SELECT {SERVER} FROM room_memberships
+                          WHERE room_id = $1 AND membership = 'join' AND {SERVER} > hop.server
+                          ORDER BY 1 LIMIT 1)
+                   FROM hop WHERE hop.server IS NOT NULL
+             )
+             SELECT server FROM hop WHERE server IS NOT NULL"
+        )))
         .bind(room_id.as_str())
         .fetch_all(&self.pool)
         .await?;
-        for r in rows {
-            if let Ok(uid) = OwnedUserId::try_from(r.get::<String, _>(0)) {
-                out.insert(uid.server_name().to_owned());
-            }
-        }
-        Ok(out.into_iter().collect())
+        Ok(crate::parse_ids(servers))
     }
 
-    async fn server_in_room(&self, room_id: &RoomId, server: &ruma::ServerName) -> Result<bool> {
-        Ok(sqlx::query_scalar(
+    async fn largest_servers_in_room(
+        &self,
+        room_id: &RoomId,
+        except: &ServerName,
+        limit: i64,
+    ) -> Result<Vec<OwnedServerName>> {
+        let servers = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT server FROM (SELECT {SERVER} AS server FROM room_memberships
+                                  WHERE room_id = $1 AND membership = 'join') joined
+              WHERE server <> $2 GROUP BY server ORDER BY count(*) DESC, server LIMIT $3"
+        )))
+        .bind(room_id.as_str())
+        .bind(except.as_str())
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(crate::parse_ids(servers))
+    }
+
+    async fn server_in_room(&self, room_id: &RoomId, server: &ServerName) -> Result<bool> {
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT EXISTS (SELECT 1 FROM room_memberships
-                             WHERE room_id = $1 AND membership = 'join'
-                               AND substr(user_id, strpos(user_id, ':') + 1) = $2)",
-        )
+                             WHERE room_id = $1 AND membership = 'join' AND {SERVER} = $2)"
+        )))
         .bind(room_id.as_str())
         .bind(server.as_str())
         .fetch_one(&self.pool)
         .await?)
+    }
+
+    async fn members_of_server(
+        &self,
+        room_id: &RoomId,
+        server: &ServerName,
+        limit: i64,
+    ) -> Result<Vec<Membership>> {
+        let rows: Vec<MembershipRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships
+              WHERE room_id = $1 AND membership = 'join' AND {SERVER} = $2
+              ORDER BY stream_ordering, user_id LIMIT $3"
+        )))
+        .bind(room_id.as_str())
+        .bind(server.as_str())
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(Membership::try_from).collect()
     }
 
     async fn memberships_for_user(&self, user_id: &UserId) -> Result<Vec<Membership>> {
@@ -1267,4 +1312,16 @@ fn receipt_from_row(r: &sqlx::postgres::PgRow) -> Result<crate::Receipt> {
         data: r.get("data"),
         stream_id: r.get("stream_id"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_index_is_on_what_the_queries_ask_for() {
+        let mut migrations = crate::postgres::MIGRATOR.iter();
+        assert!(migrations.any(|m| {
+            let sql = m.sql.as_str();
+            sql.contains("room_memberships_server_idx") && sql.contains(super::SERVER)
+        }));
+    }
 }

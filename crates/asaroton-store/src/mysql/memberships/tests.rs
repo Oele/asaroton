@@ -295,6 +295,8 @@ async fn memberships_and_changes_survive_reopen() {
 
 #[path = "../../../tests/fixtures/departures.rs"]
 mod departures;
+#[path = "../../../tests/fixtures/members_by_server.rs"]
+mod members_by_server;
 
 #[tokio::test]
 #[ignore = "requires an empty, private MySQL 8.4 database named asaroton_departures_test"]
@@ -302,5 +304,6 @@ async fn who_is_put_out_of_a_room_has_left_it() {
     let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
     let db = MySqlStore::connect(&url, 4).await.unwrap();
     departures::check(&db).await;
+    members_by_server::check(&db).await;
     db.close().await;
 }

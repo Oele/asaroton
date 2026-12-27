@@ -490,11 +490,27 @@ pub trait RoomStore: GoneRoomStore + Send + Sync {
         user_id: &UserId,
     ) -> Result<Option<Membership>>;
     async fn members(&self, room_id: &RoomId, membership: Option<&str>) -> Result<Vec<Membership>>;
-    /// Servers with at least one joined user in the room.
+    /// Servers with at least one joined user in the room, by name.
     async fn servers_in_room(&self, room_id: &RoomId) -> Result<Vec<ruma::OwnedServerName>>;
+    /// The servers with the most joined users in the room, the largest first and without
+    /// `except`.
+    async fn largest_servers_in_room(
+        &self,
+        room_id: &RoomId,
+        except: &ServerName,
+        limit: i64,
+    ) -> Result<Vec<ruma::OwnedServerName>>;
     /// Whether anybody of `server` is joined to the room, by the user IDs: a user of ours can be
     /// in a room without an account here, from before this server was set up anew.
     async fn server_in_room(&self, room_id: &RoomId, server: &ServerName) -> Result<bool>;
+    /// Who of `server` is joined to the room, in the order of [`members`](Self::members): without
+    /// reading the members of the other servers.
+    async fn members_of_server(
+        &self,
+        room_id: &RoomId,
+        server: &ServerName,
+        limit: i64,
+    ) -> Result<Vec<Membership>>;
     async fn joined_member_count(&self, room_id: &RoomId) -> Result<i64>;
     /// How many are joined to the room, and how many are invited to it.
     async fn member_counts(&self, room_id: &RoomId) -> Result<(i64, i64)>;

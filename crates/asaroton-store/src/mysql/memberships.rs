@@ -47,24 +47,81 @@ fn joined_or_invited(json: &str) -> Result<bool> {
 impl MySqlStore {
     pub async fn servers_in_room(&self, room: &RoomId) -> Result<Vec<OwnedServerName>> {
         let room = room.as_str().as_bytes();
-        let users: Vec<String> = sqlx::query_scalar(
-            "SELECT CONVERT(m.user_id USING utf8mb4) FROM rooms r JOIN room_memberships m ON m.room_pk=r.id
-             WHERE r.room_hash=UNHEX(SHA2(?,256)) AND r.room_id=? AND CAST(m.membership AS BINARY)=_binary'join'"
-        ).bind(room).bind(room).fetch_all(&self.pool).await?;
-        let servers: BTreeSet<_> = crate::parse_ids::<OwnedUserId>(users)
-            .into_iter()
-            .map(|user| user.server_name().to_owned())
-            .collect();
-        Ok(servers.into_iter().collect())
+        let mut servers = sqlx::query_scalar::<_, String>(
+            "SELECT DISTINCT CONVERT(m.joined_server USING utf8mb4)
+             FROM rooms r JOIN room_memberships m ON m.room_pk=r.id
+             WHERE r.room_hash=UNHEX(SHA2(?,256)) AND r.room_id=? AND m.joined_server IS NOT NULL",
+        )
+        .bind(room)
+        .bind(room)
+        .fetch_all(&self.pool)
+        .await?;
+        servers.sort_unstable();
+        Ok(crate::parse_ids(servers))
+    }
+
+    pub async fn largest_servers_in_room(
+        &self,
+        room: &RoomId,
+        except: &ServerName,
+        limit: i64,
+    ) -> Result<Vec<OwnedServerName>> {
+        let room = room.as_str().as_bytes();
+        let servers = sqlx::query_scalar::<_, String>(
+            "SELECT CONVERT(m.joined_server USING utf8mb4)
+             FROM rooms r JOIN room_memberships m ON m.room_pk=r.id
+             WHERE r.room_hash=UNHEX(SHA2(?,256)) AND r.room_id=? AND m.joined_server<>?
+             GROUP BY m.joined_server ORDER BY COUNT(*) DESC, m.joined_server LIMIT ?",
+        )
+        .bind(room)
+        .bind(room)
+        .bind(except.as_str().as_bytes())
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(crate::parse_ids(servers))
     }
 
     pub async fn server_in_room(&self, room: &RoomId, server: &ServerName) -> Result<bool> {
         let room = room.as_str().as_bytes();
+        let server = server.as_str().as_bytes();
+        // The column holds the first 512 bytes of the name, which finds the rows by the index.
         Ok(sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM rooms r JOIN room_memberships m ON m.room_pk=r.id
-             WHERE r.room_hash=UNHEX(SHA2(?,256)) AND r.room_id=? AND CAST(m.membership AS BINARY)=_binary'join'
-               AND SUBSTRING(m.user_id, LOCATE(':', m.user_id)+1)=?)"
-        ).bind(room).bind(room).bind(server.as_str().as_bytes()).fetch_one(&self.pool).await?)
+             WHERE r.room_hash=UNHEX(SHA2(?,256)) AND r.room_id=? AND m.joined_server=LEFT(?,512)
+               AND SUBSTRING(m.user_id, LOCATE(':', m.user_id)+1)=?)",
+        )
+        .bind(room)
+        .bind(room)
+        .bind(server)
+        .bind(server)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    pub async fn members_of_server(
+        &self,
+        room: &RoomId,
+        server: &ServerName,
+        limit: i64,
+    ) -> Result<Vec<Membership>> {
+        let room = room.as_str().as_bytes();
+        let server = server.as_str().as_bytes();
+        sqlx::query_as::<_, MembershipRow>(sqlx::AssertSqlSafe(format!(
+            "{MEMBERSHIPS} WHERE r.room_hash=UNHEX(SHA2(?,256)) AND r.room_id=?
+               AND m.joined_server=LEFT(?,512) AND SUBSTRING(m.user_id, LOCATE(':', m.user_id)+1)=?
+             ORDER BY m.stream_ordering, m.user_id LIMIT ?"
+        )))
+        .bind(room)
+        .bind(room)
+        .bind(server)
+        .bind(server)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(Membership::try_from)
+        .collect()
     }
 
     pub async fn joined_member_count(&self, room: &RoomId) -> Result<i64> {

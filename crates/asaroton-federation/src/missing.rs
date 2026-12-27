@@ -702,12 +702,9 @@ impl Federation {
     /// it longest. A member event cites the one before it, which leads from the last change of
     /// a profile back to the join.
     async fn our_join(&self, room_id: &RoomId) -> Result<Option<Pdu>> {
-        let members = self.services.store.members(room_id, Some("join")).await?;
-        let Some(longest) = members
-            .into_iter()
-            .filter(|m| self.services.is_local(&m.user_id))
-            .min_by_key(|m| m.stream_ordering)
-        else {
+        let store = &self.services.store;
+        let ours = store.members_of_server(room_id, self.server_name(), 1);
+        let Some(longest) = ours.await?.into_iter().next() else {
             return Ok(None);
         };
         let mut join = self
