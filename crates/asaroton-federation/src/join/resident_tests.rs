@@ -17,14 +17,14 @@ use asaroton_service::{
     rooms::{LocalEvent, create::CreateRoomRequest, membership::OtherMembership},
 };
 use asaroton_store::{
-    CurrentStateDelta, EventState, OutboxKind, PersistEvent, PostgresStore, RemoteVerifyKey,
-    RoomInfo, now_ts,
+    CurrentStateDelta, DynStore, EventState, OutboxKind, PersistEvent, PostgresStore,
+    RemoteVerifyKey, RoomInfo, now_ts,
 };
 use ruma::{
     CanonicalJsonObject, OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomId,
     RoomVersionId, ServerName, UInt, UserId,
     api::client::room::create_room::v3::RoomPreset,
-    events::{TimelineEventType, room::member::MembershipState},
+    events::{StateEventType, TimelineEventType, room::member::MembershipState},
     owned_server_name, user_id,
 };
 use serde_json::{Value, json};
@@ -514,4 +514,160 @@ async fn an_invitation_does_not_settle_the_version_during_a_join(pool: sqlx::PgP
     assert_eq!(version().await, Some(real));
     let membership = services.store.get_membership(room_id, &bob).await.unwrap();
     assert!(membership.is_none());
+}
+
+/// A room's context is read without the room's lock too. When the room changes meanwhile,
+/// whichever of its tables was read by then, who asks next gets the room as it is.
+#[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+async fn a_context_read_while_the_room_changes_is_not_kept(pool: sqlx::PgPool) {
+    const PLACE: &str = "WITH rules AS (
+            UPDATE current_state_events SET event_id = $2
+            WHERE room_id = $1 AND event_type = 'm.room.join_rules')
+        UPDATE forward_extremities SET event_id = $3 WHERE room_id = $1";
+    const WAITING: &str = "SELECT EXISTS (SELECT 1 FROM pg_locks
+        WHERE NOT granted AND relation = $1::text::regclass
+          AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))";
+    let store: DynStore = Arc::new(PostgresStore::from_pool(pool.clone()));
+    let services = Services::new(config(), Arc::clone(&store)).await.unwrap();
+    let alice = register(&services, "alice").await;
+    let room_id = create_room(&services, &alice, VERSION, RoomPreset::PublicChat).await;
+    let join_rules = (StateEventType::RoomJoinRules, String::new());
+    let rules_and_tip = async || {
+        let rules = store.current_state_pdus_for(&room_id, std::slice::from_ref(&join_rules));
+        let rules = rules.await.unwrap()[0].event_id().to_owned();
+        let tips = store.forward_extremities(&room_id).await.unwrap();
+        assert_eq!(tips.len(), 1);
+        (rules, tips[0].clone())
+    };
+    let place = |(rules, tip): &(OwnedEventId, OwnedEventId)| {
+        sqlx::query(PLACE)
+            .bind(room_id.to_string())
+            .bind(rules.to_string())
+            .bind(tip.to_string())
+    };
+    let open = rules_and_tip().await;
+    let close = LocalEvent::new(room_id.clone(), alice, TimelineEventType::RoomJoinRules)
+        .state_key("")
+        .content(&json!({ "join_rule": "invite" }))
+        .unwrap();
+    services.send_local_event(close).await.unwrap();
+    let closed = rules_and_tip().await;
+
+    // The same change by hand, so that it is stored while a reader waits.
+    for (table, lock) in [
+        ("forward_extremities", "LOCK TABLE forward_extremities"),
+        ("current_state_events", "LOCK TABLE current_state_events"),
+    ] {
+        place(&open).execute(&pool).await.unwrap();
+        // One that has no context of the room yet.
+        let services = Services::new(config(), Arc::clone(&store)).await.unwrap();
+        let mut change = pool.begin().await.unwrap();
+        sqlx::query(lock).execute(&mut *change).await.unwrap();
+        place(&closed).execute(&mut *change).await.unwrap();
+        let reader = tokio::spawn({
+            let (services, room_id) = (Arc::clone(&services), room_id.clone());
+            async move { services.room_context(&room_id).await.map(drop) }
+        });
+        let waits = async {
+            while !sqlx::query_scalar::<_, bool>(WAITING)
+                .bind(table)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), waits)
+            .await
+            .unwrap();
+        change.commit().await.unwrap();
+        reader.await.unwrap().unwrap();
+
+        let now = services.room_context(&room_id).await.unwrap();
+        let rules = now.get(StateEventType::RoomJoinRules, "").unwrap();
+        assert_eq!(
+            rules.event_id(),
+            &*closed.0,
+            "read while {table} was locked"
+        );
+    }
+}
+
+/// An invitation to a room that this server was in before, and its end, are no part of the
+/// room's history here: the room keeps its tips. Its context has them all the same.
+#[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+async fn the_context_has_a_membership_that_leaves_the_tips_alone(pool: sqlx::PgPool) {
+    let version = RoomVersionId::V11;
+    let services = Services::new(config(), Arc::new(PostgresStore::from_pool(pool)))
+        .await
+        .unwrap();
+    let fed = Federation::new(Arc::clone(&services), FederationConfig::default()).unwrap();
+    let remote = Remote::new(&services, "remote.test").await;
+    let alice = register(&services, "alice").await;
+    let eve = user_id!("@eve:remote.test");
+    let preset = RoomPreset::PublicChat;
+    let room_id = create_room(&services, &alice, version.clone(), preset).await;
+    let event = |sender: &UserId, membership: &str, reason: &str| {
+        let (key, server) = if sender == eve {
+            (&remote.key, &remote.name)
+        } else {
+            (&*services.signing_key, &services.config.server_name)
+        };
+        PduBuilder::new(sender.to_owned(), TimelineEventType::RoomMember)
+            .room_id(room_id.clone())
+            .state_key(alice.as_str())
+            .content(&json!({ "membership": membership, "reason": reason }))
+            .unwrap()
+            .build(&room_version::rules(&version).unwrap(), key, server)
+            .unwrap()
+    };
+    let invited = async |reason: &str| {
+        let invite = event(eve, "invite", reason).to_federation_json();
+        fed.receive_invite(&remote.name, &room_id, &version, invite, None)
+            .await
+            .unwrap();
+    };
+    let in_context = async || {
+        let ctx = services.room_context(&room_id).await.unwrap();
+        ctx.membership(&alice).unwrap()
+    };
+
+    services.leave_room(&room_id, &alice, None).await.unwrap();
+    assert_eq!(in_context().await, MembershipState::Leave);
+    invited("once").await;
+    assert_eq!(in_context().await, MembershipState::Invite);
+    let member = services.store.get_membership(&room_id, &alice).await;
+    let withdrawn = event(eve, "leave", "withdrawn");
+    assert!(
+        fed.end_pending(&member.unwrap().unwrap(), &withdrawn)
+            .await
+            .unwrap()
+    );
+    assert_eq!(in_context().await, MembershipState::Leave);
+    invited("again").await;
+    assert_eq!(in_context().await, MembershipState::Invite);
+    let refused = event(&alice, "leave", "refused");
+    fed.record_remote_leave(&alice, &refused).await.unwrap();
+    assert_eq!(in_context().await, MembershipState::Leave);
+}
+
+/// What was written of a new room is kept for the next event in it, also of a room that gets its ID
+/// only with its first event.
+#[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+async fn the_context_of_a_new_room_is_kept(pool: sqlx::PgPool) {
+    let services = Services::new(config(), Arc::new(PostgresStore::from_pool(pool.clone())))
+        .await
+        .unwrap();
+    let alice = register(&services, "alice").await;
+    // The ID that the context has before that.
+    services.forget_room_context(&OwnedRoomId::try_from("!pending").unwrap());
+    let room_id = create_room(&services, &alice, VERSION, RoomPreset::PublicChat).await;
+    // Whoever reads the room anew does not find them.
+    sqlx::query("DELETE FROM current_state_events WHERE event_type = 'm.room.join_rules'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ctx = services.room_context(&room_id).await.unwrap();
+    assert!(ctx.get(StateEventType::RoomJoinRules, "").is_some());
 }

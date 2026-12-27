@@ -170,6 +170,8 @@ async fn trim_extremities(
             s.store
                 .set_forward_extremities(&room, &[tip.pdu.event_id().to_owned()])
                 .await?;
+            // One from when the room had only that tip has an older state.
+            s.forget_room_context(&room);
             Ok((StatusCode::OK, json!({"deleted":ids.len()-1})))
         }
         .await,

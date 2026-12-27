@@ -99,6 +99,8 @@ pub struct RoomContext {
     /// What `state` has that the room has not yet: it gets that with the next event (see
     /// `bring_in_state`).
     pub brought_in: StateDelta,
+    /// What `RoomContexts::times_forgotten` gave before this one was read.
+    pub(crate) forgotten_before: u64,
 }
 
 /// The largest content of an event of ours.
@@ -212,14 +214,11 @@ impl Services {
     /// Load the room's version, rules and current state as PDUs.
     ///
     /// Hot rooms: the context left behind by the last local write is reused as long as the
-    /// room's forward extremities have not moved since, which every write (local or over
-    /// federation) does.
+    /// room's forward extremities have not moved since. Every event that is taken into the room
+    /// moves them, local or over federation; what else changes the room calls
+    /// [`forget_room_context`](Self::forget_room_context).
     pub async fn room_context(&self, room_id: &RoomId) -> Result<RoomContext> {
-        let cached = self
-            .room_ctx_cache
-            .lock()
-            .ok()
-            .and_then(|mut c| c.get(room_id).cloned());
+        let cached = self.room_contexts.get(room_id);
         // A context that left extremities unreferenced is not reused: the next event has to
         // pick up some of those, which takes loading them.
         if let Some(c) = cached
@@ -231,42 +230,29 @@ impl Services {
             }
         }
         let ctx = self.load_room_context(room_id).await?;
-        self.cache_room_context(&ctx);
+        self.room_contexts.keep(&ctx);
         Ok(ctx)
     }
 
-    /// Keeps the context for later sends. The cache is bounded by the total number of state
-    /// events held, so a few very large rooms cannot pin hundreds of megabytes.
-    pub(crate) fn cache_room_context(&self, ctx: &RoomContext) {
-        const MAX_STATE_ENTRIES: usize = 200_000;
-        if ctx.state.len() > MAX_STATE_ENTRIES / 2 {
-            return;
-        }
-        if let Ok(mut c) = self.room_ctx_cache.lock() {
-            c.put(ctx.room_id.clone(), Arc::new(ctx.clone()));
-            let mut total: usize = c.iter().map(|(_, v)| v.state.len()).sum();
-            while total > MAX_STATE_ENTRIES {
-                match c.pop_lru() {
-                    Some((_, v)) => total = total.saturating_sub(v.state.len()),
-                    None => break,
-                }
-            }
-        }
+    /// Has the next local event read the room anew. To be called once something is stored that
+    /// changes the room's state, an event in it or its version, and may leave its forward
+    /// extremities as they were.
+    pub fn forget_room_context(&self, room_id: &RoomId) {
+        self.room_contexts.forget(room_id);
     }
 
-    pub(crate) fn forget_room_context(&self, room_id: &RoomId) {
-        if let Ok(mut c) = self.room_ctx_cache.lock() {
-            c.pop(room_id);
-        }
-    }
-
+    /// The room may change while this reads it, for whoever does not hold its lock. So the
+    /// extremities are read before the state: a context that has both from different moments
+    /// has extremities that the room no longer has, and is not used again.
     async fn load_room_context(&self, room_id: &RoomId) -> Result<RoomContext> {
+        let forgotten_before = self.room_contexts.times_forgotten(room_id);
         let info = self
             .store
             .get_room(room_id)
             .await?
             .ok_or_else(|| Error::not_found("This room is not known to this server."))?;
         let rules = room_version::rules(&info.room_version)?;
+        let extremities = self.store.forward_extremities(room_id).await?;
         let pdus = self.store.current_state_pdus(room_id).await?;
         let mut state: StatePdus = HashMap::new();
         for se in pdus {
@@ -274,7 +260,6 @@ impl Services {
                 state.insert((ty, key.to_owned()), se.pdu.clone());
             }
         }
-        let extremities = self.store.forward_extremities(room_id).await?;
         let mut prev_pdus = self.store.get_events(&extremities).await?;
         prev_pdus.sort_by_key(|e| std::cmp::Reverse(u64::from(e.pdu.depth())));
         let state_group = self.group_of_state(&prev_pdus, &state).await?;
@@ -304,6 +289,7 @@ impl Services {
             next_depth,
             unreferenced,
             brought_in: StateDelta::new(),
+            forgotten_before,
         })
     }
 
@@ -546,7 +532,7 @@ impl Services {
             // The state in the context may still have the event as it was before.
             self.forget_room_context(&ctx.room_id);
         } else {
-            self.cache_room_context(ctx);
+            self.room_contexts.keep(ctx);
         }
         let unseen = hidden || persisted.held_back;
         if !unseen {

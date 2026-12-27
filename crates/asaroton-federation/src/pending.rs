@@ -16,7 +16,7 @@ use asaroton_service::Notification;
 use asaroton_store::{CurrentStateDelta, EventState, Membership, PersistEvent, SyncStream};
 use ruma::{
     OwnedRoomId, OwnedServerName, OwnedUserId, RoomId, UserId,
-    events::{StateEventType, room::member::MembershipState},
+    events::room::member::MembershipState,
 };
 
 use crate::{Error, Federation, Result};
@@ -118,30 +118,39 @@ impl Federation {
         if !self.still_pending(room_id, member).await? {
             return Ok(false);
         }
-        let key = (StateEventType::RoomMember, user_id.to_string());
-        let stored = services
-            .store
-            .persist_event(PersistEvent {
-                pdu: pdu.clone(),
-                state: EventState::Outlier,
-                soft_failed: false,
-                backfilled: false,
-                stream_ordering: None,
-                current_state_delta: Some(CurrentStateDelta {
-                    upsert: vec![(key, pdu.event_id().to_owned())],
-                    remove: vec![],
-                    left: vec![],
-                }),
-                forward_extremities: None,
-            })
-            .await?;
+        let at = self.store_membership_alone(pdu, true).await?;
         let _ = services.store.delete_invite_state(room_id, user_id).await;
         services.unread_may_be_lower(user_id);
         let wake = vec![Notification::User {
             user_id: user_id.to_owned(),
         }];
-        services.wake_when_reportable(SyncStream::Events, stored.stream_ordering, wake);
+        services.wake_when_reportable(SyncStream::Events, at, wake);
         tracing::debug!(event_id = %pdu.event_id(), "stored membership change for invited user");
         Ok(true)
+    }
+
+    /// Stores the membership event `pdu` as an outlier: this server is not in the room, or the
+    /// event has yet to come with the room's history. With `counts` it is the user's membership
+    /// from here on. Returns its position in the event stream.
+    pub(crate) async fn store_membership_alone(&self, pdu: &Pdu, counts: bool) -> Result<i64> {
+        let key = pdu.state_tuple().filter(|_| counts);
+        let stored = self.services.store.persist_event(PersistEvent {
+            pdu: pdu.clone(),
+            state: EventState::Outlier,
+            soft_failed: false,
+            backfilled: false,
+            stream_ordering: None,
+            current_state_delta: key.map(|(ty, key)| CurrentStateDelta {
+                upsert: vec![((ty, key.to_owned()), pdu.event_id().to_owned())],
+                ..CurrentStateDelta::default()
+            }),
+            forward_extremities: None,
+        });
+        let stored = stored.await;
+        if counts {
+            // The room's state is another, and its tips are the same.
+            self.services.forget_room_context(pdu.room_id());
+        }
+        Ok(stored?.stream_ordering)
     }
 }

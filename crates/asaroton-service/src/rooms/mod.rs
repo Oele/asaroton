@@ -1,6 +1,7 @@
 //! Rooms: the local event pipeline, room creation, membership and timeline access.
 
 pub mod arriving_history;
+pub(crate) mod contexts;
 pub mod create;
 pub mod gone;
 pub mod guests;
