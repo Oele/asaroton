@@ -6,7 +6,7 @@ use serde_json::json;
 use sqlx::{Connection, MySqlConnection};
 
 use crate::mysql::{MySqlStore, tests::read_only_store};
-use crate::{DelayedEvent, DelayedEventFinalised, DelayedEventStore, Result};
+use crate::{DelayedEvent, DelayedEventFinalised, DelayedEventStore, DueDelayedEvent, Result};
 
 fn alice() -> &'static UserId {
     user_id!("@alice:test")
@@ -296,17 +296,22 @@ fn ids(events: &[DelayedEvent]) -> Vec<&str> {
     events.iter().map(|e| e.delay_id.as_str()).collect()
 }
 
+fn due_ids(events: &[DueDelayedEvent]) -> Vec<&str> {
+    events.iter().map(|e| e.delay_id.as_str()).collect()
+}
+
 async fn schedule_state(store: &dyn DelayedEventStore) -> Result<()> {
-    assert_eq!(store.next_delayed_event_due().await?, None);
+    assert_eq!(store.next_delayed_event_due(0).await?, None);
     for event in schedules() {
         store.add_delayed_event(&event).await?;
     }
-    assert_eq!(store.next_delayed_event_due().await?, Some(110));
+    assert_eq!(store.next_delayed_event_due(109).await?, Some(110));
+    assert_eq!(store.next_delayed_event_due(110).await?, Some(120));
     assert_eq!(store.due_delayed_events(109).await?, []);
-    assert_eq!(ids(&store.due_delayed_events(110).await?), ["timeline"]);
+    assert_eq!(due_ids(&store.due_delayed_events(110).await?), ["timeline"]);
     assert!(store.restart_delayed_event("timeline", 150).await?);
     assert!(store.restart_delayed_event("timeline", 150).await?);
-    assert_eq!(store.next_delayed_event_due().await?, Some(120));
+    assert_eq!(store.next_delayed_event_due(0).await?, Some(120));
     assert_eq!(store.count_delayed_state_events().await?, 5);
     let room = room_id!("!delayed:test");
     assert_eq!(
@@ -326,13 +331,13 @@ async fn schedule_state(store: &dyn DelayedEventStore) -> Result<()> {
 
 async fn verify_schedules(store: &dyn DelayedEventStore) -> Result<()> {
     assert_eq!(store.count_delayed_state_events().await?, 3);
-    assert_eq!(store.next_delayed_event_due().await?, Some(130));
+    assert_eq!(store.next_delayed_event_due(0).await?, Some(130));
     assert_eq!(
-        ids(&store.due_delayed_events(159).await?),
+        due_ids(&store.due_delayed_events(159).await?),
         ["other-key", "other-type", "other-room"]
     );
     assert_eq!(
-        ids(&store.due_delayed_events(160).await?),
+        due_ids(&store.due_delayed_events(160).await?),
         ["other-key", "other-type", "other-room", "timeline"]
     );
     for mut event in schedules() {

@@ -798,6 +798,25 @@ pub struct DelayedEvent {
     pub sticky: Option<asaroton_core::sticky::Sticky>,
 }
 
+/// A pending delayed event whose timeout has passed: which it is, and whose turn it is in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DueDelayedEvent {
+    pub delay_id: String,
+    pub room_id: OwnedRoomId,
+    pub user_id: OwnedUserId,
+}
+
+impl DueDelayedEvent {
+    pub(crate) fn read(delay_id: String, room_id: String, user_id: String) -> crate::Result<Self> {
+        let corrupt = |e: ruma::IdParseError| crate::Error::Corrupt(e.to_string());
+        Ok(Self {
+            delay_id,
+            room_id: OwnedRoomId::try_from(room_id).map_err(corrupt)?,
+            user_id: OwnedUserId::try_from(user_id).map_err(corrupt)?,
+        })
+    }
+}
+
 /// How a delayed event ended (kept for a while after it was sent or cancelled).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DelayedEventFinalised {

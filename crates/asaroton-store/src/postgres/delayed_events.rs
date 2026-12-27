@@ -4,7 +4,9 @@ use ruma::{DeviceId, RoomId, UserId};
 use sqlx::Row;
 
 use super::PostgresStore;
-use crate::{DelayedEvent, DelayedEventFinalised, DelayedEventStore, Error, Result, now_ts};
+use crate::{
+    DelayedEvent, DelayedEventFinalised, DelayedEventStore, DueDelayedEvent, Error, Result, now_ts,
+};
 
 const COLUMNS: &str = "delay_id, user_id, device_id, room_id, event_type, state_key, content, delay_ms, running_since, txn_id, finalised_ts, finalised_event_id, finalised_error, sticky_marker, sticky_duration_ms";
 
@@ -264,22 +266,26 @@ impl DelayedEventStore for PostgresStore {
         Ok(n > 0)
     }
 
-    async fn due_delayed_events(&self, now: i64) -> Result<Vec<DelayedEvent>> {
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {COLUMNS} FROM delayed_events
+    async fn due_delayed_events(&self, now: i64) -> Result<Vec<DueDelayedEvent>> {
+        let rows = sqlx::query(
+            "SELECT delay_id, room_id, user_id FROM delayed_events
              WHERE finalised_ts IS NULL AND running_since + delay_ms <= $1
-             ORDER BY running_since + delay_ms, created_ts"
-        )))
+             ORDER BY running_since + delay_ms, created_ts",
+        )
         .bind(now)
         .fetch_all(&self.pool)
         .await?;
-        rows.iter().map(from_row).collect()
+        rows.iter()
+            .map(|r| DueDelayedEvent::read(r.get("delay_id"), r.get("room_id"), r.get("user_id")))
+            .collect()
     }
 
-    async fn next_delayed_event_due(&self) -> Result<Option<i64>> {
+    async fn next_delayed_event_due(&self, now: i64) -> Result<Option<i64>> {
         let row = sqlx::query(
-            "SELECT MIN(running_since + delay_ms) FROM delayed_events WHERE finalised_ts IS NULL",
+            "SELECT MIN(running_since + delay_ms) FROM delayed_events
+             WHERE finalised_ts IS NULL AND running_since + delay_ms > $1",
         )
+        .bind(now)
         .fetch_one(&self.pool)
         .await?;
         Ok(row.get::<Option<i64>, _>(0))

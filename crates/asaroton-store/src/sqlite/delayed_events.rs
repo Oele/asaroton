@@ -11,7 +11,10 @@ use serde_json::Value;
 use sqlx::{Row, sqlite::SqliteRow, types::Json};
 
 use super::SqliteStore;
-use crate::{DelayedEvent, DelayedEventFinalised, DelayedEventStore, Error, Result, Ts, now_ts};
+use crate::{
+    DelayedEvent, DelayedEventFinalised, DelayedEventStore, DueDelayedEvent, Error, Result, Ts,
+    now_ts,
+};
 
 fn from_row(row: &SqliteRow) -> Result<DelayedEvent> {
     let corrupt = |e: ruma::IdParseError| Error::Corrupt(e.to_string());
@@ -247,21 +250,32 @@ impl DelayedEventStore for SqliteStore {
         Ok(updated.rows_affected() != 0)
     }
 
-    async fn due_delayed_events(&self, now: Ts) -> Result<Vec<DelayedEvent>> {
+    async fn due_delayed_events(&self, now: Ts) -> Result<Vec<DueDelayedEvent>> {
         let rows = sqlx::query(
-            "SELECT * FROM delayed_events WHERE finalised_ts IS NULL AND running_since + delay_ms <= ?
+            "SELECT delay_id, room_id, user_id FROM delayed_events
+             WHERE finalised_ts IS NULL AND running_since + delay_ms <= ?
              ORDER BY running_since + delay_ms, created_ts, delay_id",
         )
         .bind(now)
         .fetch_all(&self.readers)
         .await?;
-        rows.iter().map(from_row).collect()
+        rows.iter()
+            .map(|row| {
+                DueDelayedEvent::read(
+                    row.try_get("delay_id")?,
+                    row.try_get("room_id")?,
+                    row.try_get("user_id")?,
+                )
+            })
+            .collect()
     }
 
-    async fn next_delayed_event_due(&self) -> Result<Option<Ts>> {
+    async fn next_delayed_event_due(&self, now: Ts) -> Result<Option<Ts>> {
         Ok(sqlx::query_scalar(
-            "SELECT MIN(running_since + delay_ms) FROM delayed_events WHERE finalised_ts IS NULL",
+            "SELECT MIN(running_since + delay_ms) FROM delayed_events
+             WHERE finalised_ts IS NULL AND running_since + delay_ms > ?",
         )
+        .bind(now)
         .fetch_one(&self.readers)
         .await?)
     }

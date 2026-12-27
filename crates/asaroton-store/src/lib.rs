@@ -1123,9 +1123,9 @@ pub trait DelayedEventStore: Send + Sync {
     /// Starts the timeout of a pending event over from `now`; `false` if it is not pending.
     async fn restart_delayed_event(&self, delay_id: &str, now: i64) -> Result<bool>;
     /// Pending events whose timeout has passed at `now`, oldest first.
-    async fn due_delayed_events(&self, now: i64) -> Result<Vec<DelayedEvent>>;
-    /// When the next pending event is due (ms), if any.
-    async fn next_delayed_event_due(&self) -> Result<Option<i64>>;
+    async fn due_delayed_events(&self, now: i64) -> Result<Vec<DueDelayedEvent>>;
+    /// When the next pending event that is not due at `now` is due (ms), if any.
+    async fn next_delayed_event_due(&self, now: i64) -> Result<Option<i64>>;
     /// Cancels pending delayed state events for a state tuple; returns how many.
     async fn remove_delayed_state_events(
         &self,
