@@ -244,6 +244,19 @@ impl RtcStore for MySqlStore {
         Ok(())
     }
 
+    async fn rtc_slots_since(&self, room_id: &RoomId, since: i64) -> Result<Vec<(String, i64)>> {
+        let room_id = room_id.as_str().as_bytes();
+        Ok(sqlx::query_as(
+            "SELECT CONVERT(MIN(lk_room) USING utf8mb4), MAX(issued_ts) FROM rtc_participants
+             WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=? AND issued_ts>=? GROUP BY lk_room_hash",
+        )
+        .bind(room_id)
+        .bind(room_id)
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     async fn rtc_participants_before(&self, issued_before: i64) -> Result<Vec<RtcParticipant>> {
         let rows = sqlx::query(AssertSqlSafe(format!("{PARTICIPANTS} WHERE issued_ts<?")))
             .bind(issued_before)

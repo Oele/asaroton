@@ -22,11 +22,12 @@
 //! wait until they are back (see `SfuRooms::started_at`). After a crash the clients find their
 //! session gone when they try to resume it, and are sent to join again all the same.
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{collections::VecDeque, path::Path, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use asaroton_service::{
     Services,
+    lanes::Lanes,
     rtc::{
         SfuEvent,
         livekit::{ApiError, Participant, SfuRooms},
@@ -37,6 +38,13 @@ use musivum_server::embed::{EmbedOptions, Embedded, twirp_code};
 use tokio::sync::{RwLock, broadcast};
 
 use crate::config::Config;
+
+/// Of how many calls the events are handled at the same time: a leave that they send may wait for
+/// the policy server of its room.
+const CALLS_AT_ONCE: usize = 8;
+/// How many events wait for their turn here. After that they wait in the SFU's channel, which
+/// loses the oldest when it is full.
+const MAX_WAITING: usize = 4096;
 
 /// The SFU in the process. Its calls fail once it has been shut down.
 pub struct InProcessSfu {
@@ -114,37 +122,61 @@ impl InProcessSfu {
     }
 }
 
-/// Hands the SFU's events to the homeserver until the SFU stops.
-pub fn forward_events(
+/// Hands the SFU's events to the homeserver until the SFU stops: in order for each call, for
+/// several calls at the same time.
+pub fn forward_events(events: broadcast::Receiver<livekit::WebhookEvent>, services: Arc<Services>) {
+    tokio::spawn(per_call(events, move |event| {
+        let services = Arc::clone(&services);
+        async move { handle(&event, &services).await }
+    }));
+}
+
+async fn handle(event: &livekit::WebhookEvent, services: &Arc<Services>) {
+    let participant = event.participant.as_ref();
+    let event = SfuEvent {
+        kind: &event.event,
+        lk_room: event.room.as_ref().map_or("", |r| r.name.as_str()),
+        identity: participant.map_or("", |p| p.identity.as_str()),
+        disconnect_reason: participant.map_or("", |p| p.disconnect_reason().as_str_name()),
+        room_end_reason: event.room_end_reason().as_str_name(),
+    };
+    tracing::debug!(?event, "SFU event");
+    if let Err(e) = services.rtc_sfu_event(event).await {
+        tracing::warn!(error = %e, kind = event.kind, "handling an SFU event failed");
+    }
+}
+
+async fn per_call<F: Future<Output = ()> + Send + 'static>(
     mut events: broadcast::Receiver<livekit::WebhookEvent>,
-    services: Arc<Services>,
+    handle: impl Fn(livekit::WebhookEvent) -> F,
 ) {
-    tokio::spawn(async move {
-        loop {
-            match events.recv().await {
-                Ok(event) => {
-                    let participant = event.participant.as_ref();
-                    let event = SfuEvent {
-                        kind: &event.event,
-                        lk_room: event.room.as_ref().map_or("", |r| r.name.as_str()),
-                        identity: participant.map_or("", |p| p.identity.as_str()),
-                        disconnect_reason: participant
-                            .map_or("", |p| p.disconnect_reason().as_str_name()),
-                        room_end_reason: event.room_end_reason().as_str_name(),
-                    };
-                    tracing::debug!(?event, "SFU event");
-                    if let Err(e) = services.rtc_sfu_event(event).await {
-                        tracing::warn!(error = %e, kind = event.kind, "handling an SFU event failed");
-                    }
-                }
+    let call_of = |event: &livekit::WebhookEvent| {
+        (event.room.as_ref()).map_or_else(String::new, |r| r.name.clone())
+    };
+    let mut waiting: VecDeque<(String, livekit::WebhookEvent)> = VecDeque::new();
+    let mut calls: Lanes<String, ()> = Lanes::default();
+    let mut open = true;
+    while open || !waiting.is_empty() || !calls.is_empty() {
+        while calls.len() < CALLS_AT_ONCE
+            && let Some(next) = waiting
+                .iter()
+                .position(|(call, _)| !calls.keys().any(|busy| busy == call))
+            && let Some((call, event)) = waiting.remove(next)
+        {
+            calls.start(call, handle(event));
+        }
+        tokio::select! {
+            _ = calls.next_done() => {}
+            event = events.recv(), if open && waiting.len() < MAX_WAITING => match event {
+                Ok(event) => waiting.push_back((call_of(&event), event)),
                 // The delegation worker's poll catches what was lost.
                 Err(broadcast::error::RecvError::Lagged(lost)) => {
                     tracing::warn!(lost, "SFU events were lost: handling them fell behind");
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
+                Err(broadcast::error::RecvError::Closed) => open = false,
             }
         }
-    });
+    }
 }
 
 fn stopped() -> ApiError {
@@ -228,5 +260,74 @@ impl SfuRooms for InProcessSfu {
 
     fn started_at(&self) -> Option<i64> {
         Some(self.started_at)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Arc, time::Duration};
+
+    use musivum::protocol::livekit;
+    use tokio::{sync::broadcast, time::Instant};
+
+    use super::{CALLS_AT_ONCE, per_call};
+
+    fn event(call: &str, kind: &str) -> livekit::WebhookEvent {
+        livekit::WebhookEvent {
+            event: kind.to_owned(),
+            room: Some(livekit::Room {
+                name: call.to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// Hands over the events, each of which takes a second in a call named "slow…"; gives in
+    /// which order they were done, and after how many seconds.
+    async fn handled(events: &[(&str, &str)]) -> Vec<(String, u64)> {
+        let (tx, rx) = broadcast::channel(events.len());
+        for (call, kind) in events {
+            tx.send(event(call, kind)).unwrap();
+        }
+        drop(tx);
+        let started = Instant::now();
+        let done = Arc::new(std::sync::Mutex::new(Vec::new()));
+        per_call(rx, |event| {
+            let done = Arc::clone(&done);
+            async move {
+                if event.room.unwrap().name.starts_with("slow") {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                done.lock()
+                    .unwrap()
+                    .push((event.event, started.elapsed().as_secs()));
+            }
+        })
+        .await;
+        std::mem::take(&mut *done.lock().unwrap())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_events_of_a_call_stay_in_order_and_hold_up_no_other_call() {
+        let done = handled(&[
+            ("slow", "a1"),
+            ("slow", "a2"),
+            ("fast", "b1"),
+            ("slow", "a3"),
+            ("fast", "b2"),
+        ])
+        .await;
+        let expected = [("b1", 0), ("b2", 0), ("a1", 1), ("a2", 2), ("a3", 3)];
+        assert_eq!(done, expected.map(|(kind, at)| (kind.to_owned(), at)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_some_calls_are_handled_at_once() {
+        let calls: Vec<_> = (0..=CALLS_AT_ONCE).map(|n| format!("slow{n}")).collect();
+        let events: Vec<_> = calls.iter().map(|call| (call.as_str(), "x")).collect();
+        let done = handled(&events).await;
+        assert_eq!(done.len(), CALLS_AT_ONCE + 1);
+        assert_eq!(done.last(), Some(&("x".to_owned(), 2)));
     }
 }

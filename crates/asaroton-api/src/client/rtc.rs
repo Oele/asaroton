@@ -5,24 +5,29 @@
 //! the homeserver-authenticated body or the legacy one carrying an `OpenID` token, and
 //! `sfu/get` is the oldest form.
 
+use std::net::SocketAddr;
+
 use asaroton_service::{
     openid::OPENID_TOKEN_LIFETIME,
     rtc::{
         DelegateRequest, FederationGetTokenRequest, GetTokenRequest, LegacyDelegateRequest,
-        LegacyGetTokenRequest, LegacySfuRequest,
+        LegacyGetTokenRequest, LegacySfuRequest, OpenIdToken,
     },
 };
 use axum::{
     body::Bytes,
-    extract::{Request, State},
+    extract::{ConnectInfo, Request, State},
     http::HeaderMap,
     response::{IntoResponse, Response},
 };
-use ruma::api::client::account::request_openid_token;
+use ruma::{OwnedUserId, api::client::account::request_openid_token};
 use serde_json::{Value, json};
 
 use crate::{
-    AppState, Error, Result, Ruma, client::account::authenticate_headers, extract::add_cors,
+    AppState, Error, Result, Ruma,
+    client::account::authenticate_headers,
+    extract::add_cors,
+    ratelimit::{count_call, count_call_from, count_call_of},
 };
 
 /// The client-side prefix the `LiveKit` endpoints live under.
@@ -42,6 +47,19 @@ fn parse<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T> {
 
 fn is_legacy(body: &[u8]) -> bool {
     serde_json::from_slice::<Value>(body).is_ok_and(|v| v.get("openid_token").is_some())
+}
+
+/// Whose request it is that shows an `OpenID` token, counted before and after that is known.
+async fn openid_user(
+    app: &AppState,
+    headers: &HeaderMap,
+    addr: SocketAddr,
+    token: &OpenIdToken,
+) -> Result<OwnedUserId> {
+    count_call_from(app, headers, addr)?;
+    let user = app.rtc_openid_user(token).await?;
+    count_call_of(app, &user).await?;
+    Ok(user)
 }
 
 /// `GET /_matrix/client/{v1,unstable/org.matrix.msc4143}/rtc/transports`
@@ -64,13 +82,15 @@ pub async fn transports(State(services): State<AppState>, headers: HeaderMap) ->
 /// `POST {PREFIX}/get_token`, homeserver-authenticated or legacy.
 pub async fn get_token(
     State(services): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let result = async {
         if is_legacy(&body) {
             let req: LegacyGetTokenRequest = parse(&body)?;
-            let token = services.rtc_legacy_get_token(req).await?;
+            let user = openid_user(&services, &headers, addr, &req.openid_token).await?;
+            let token = services.rtc_legacy_get_token(&user, req).await?;
             return Ok(json!({ "url": token.url, "jwt": token.jwt }));
         }
         let sender = authenticate_headers(&services, &headers).await?;
@@ -78,6 +98,7 @@ pub async fn get_token(
         if sender.suspended {
             return Err(Error::suspended());
         }
+        count_call(&services, &sender).await?;
         let req: GetTokenRequest = parse(&body)?;
         let jwt = services.rtc_get_token(&sender.user_id, req).await?;
         Ok::<_, Error>(json!({ "jwt": jwt }))
@@ -90,10 +111,16 @@ pub async fn get_token(
 }
 
 /// `POST {PREFIX}/sfu/get`, the oldest legacy form.
-pub async fn sfu_get(State(services): State<AppState>, body: Bytes) -> Response {
+pub async fn sfu_get(
+    State(services): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let result = async {
         let req: LegacySfuRequest = parse(&body)?;
-        let token = services.rtc_legacy_sfu_get(req).await?;
+        let user = openid_user(&services, &headers, addr, &req.openid_token).await?;
+        let token = services.rtc_legacy_sfu_get(&user, req).await?;
         Ok::<_, Error>(json!({ "url": token.url, "jwt": token.jwt }))
     }
     .await;
@@ -106,16 +133,19 @@ pub async fn sfu_get(State(services): State<AppState>, body: Bytes) -> Response 
 /// `POST {PREFIX}/delegate_delayed_leave`, homeserver-authenticated or legacy.
 pub async fn delegate_delayed_leave(
     State(services): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let result = async {
         if is_legacy(&body) {
             let req: LegacyDelegateRequest = parse(&body)?;
-            services.rtc_legacy_delegate(req).await?;
+            let user = openid_user(&services, &headers, addr, &req.openid_token).await?;
+            services.rtc_legacy_delegate(&user, req).await?;
             return Ok(json!({}));
         }
         let sender = authenticate_headers(&services, &headers).await?;
+        count_call(&services, &sender).await?;
         let req: DelegateRequest = parse(&body)?;
         services
             .rtc_delegate_delayed_leave(&sender.user_id, req)
@@ -201,6 +231,8 @@ pub async fn federation_get_token(State(app): State<AppState>, request: Request)
             .map_err(Error::federation_auth)?;
         let req: FederationGetTokenRequest = parse(&body.bytes)?;
         drop(body);
+        app.rtc_check_origin(&origin, &req)?;
+        count_call_of(&app, &req.user_id).await?;
         let jwt = app.rtc_federation_get_token(&origin, req).await?;
         Ok::<_, Error>(json!({ "jwt": jwt }))
     }

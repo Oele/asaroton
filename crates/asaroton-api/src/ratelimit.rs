@@ -15,10 +15,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use dashmap::DashMap;
-use ruma::{
-    OwnedUserId,
-    api::error::{ErrorKind, LimitExceededErrorData, RetryAfter},
-};
+use ruma::{OwnedUserId, UserId};
 
 use crate::{
     AppState,
@@ -37,6 +34,11 @@ pub enum Class {
     Signature,
     /// Making the preview of a link, which the handler counts ([`preview_counter`]).
     Preview,
+    /// A token for a call, or handing over a leave, by one user. The handler counts it, as it
+    /// knows whose it is ([`count_call`], [`count_call_of`]).
+    Call,
+    /// The same by where it comes from: another server, or an address.
+    CallOrigin,
 }
 
 #[derive(Debug)]
@@ -226,7 +228,7 @@ pub async fn middleware(
     }
     let (mut rate, mut key) = match class {
         // Not told by the path: a preview made before costs nothing.
-        Class::Preview => return next.run(req).await,
+        Class::Preview | Class::Call | Class::CallOrigin => return next.run(req).await,
         Class::Login => (
             limits.logins,
             format!(
@@ -320,16 +322,64 @@ pub(crate) async fn preview_counter<'a>(
         }
         app.limiter
             .check(Class::Preview, &key, limits.previews)
-            .map_err(|retry_after_ms| {
-                let mut limit = LimitExceededErrorData::new();
-                limit.retry_after = Some(RetryAfter::Delay(Duration::from_millis(retry_after_ms)));
-                asaroton_service::Error::matrix(
-                    ErrorKind::LimitExceeded(limit),
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "The request rate exceeds the current limit.",
-                )
-            })
+            .map_err(limited)
     }
+}
+
+fn limited(retry_after_ms: u64) -> asaroton_service::Error {
+    asaroton_service::Error::limit_exceeded(
+        Duration::from_millis(retry_after_ms),
+        "The request rate exceeds the current limit.",
+    )
+}
+
+fn count(app: &AppState, class: Class, key: &str, rate: Rate) -> crate::Result<()> {
+    if app.config.rate_limits.enabled {
+        app.limiter.check(class, key, rate).map_err(limited)?;
+    }
+    Ok(())
+}
+
+/// Counts what `sender` asks for a call, or refuses it: per user, like the previews.
+pub(crate) async fn count_call(
+    app: &AppState,
+    sender: &asaroton_auth::Sender,
+) -> crate::Result<()> {
+    if is_exempt(app, sender).await {
+        return Ok(());
+    }
+    let key = format!("user:{}", sender.user_id);
+    count(app, Class::Call, &key, app.config.rate_limits.calls)
+}
+
+/// The same for a user that has no access token here: a server asks for it, or an `OpenID` token
+/// says who it is. One of another server also counts for that server.
+pub(crate) async fn count_call_of(app: &AppState, user_id: &UserId) -> crate::Result<()> {
+    let limits = &app.config.rate_limits;
+    if matches!(app.account_rate(user_id).await, Some((0, _))) {
+        return Ok(());
+    }
+    let key = format!("user:{user_id}");
+    count(app, Class::Call, &key, limits.calls)?;
+    let server = user_id.server_name();
+    if server == app.config.server_name {
+        return Ok(());
+    }
+    let key = format!("server:{server}");
+    count(app, Class::CallOrigin, &key, limits.calls_per_origin)
+}
+
+/// Counts a request with an `OpenID` token by its address, before this server asks another one
+/// whose token it is.
+pub(crate) fn count_call_from(
+    app: &AppState,
+    headers: &HeaderMap,
+    addr: SocketAddr,
+) -> crate::Result<()> {
+    let limits = &app.config.rate_limits;
+    let address = client_ip(headers, addr, limits.trust_x_forwarded_for);
+    let key = format!("ip:{address}");
+    count(app, Class::CallOrigin, &key, limits.calls_per_origin)
 }
 
 /// Tokens are secrets: bucket keys hold a hash of them, not the token.

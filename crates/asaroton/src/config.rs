@@ -328,6 +328,13 @@ pub struct RateLimitingConfig {
     /// Per user: previews of links that this server has to fetch.
     #[serde(default = "default_rate_previews")]
     pub previews: RateConfig,
+    /// Per user: tokens for calls, and delayed leaves handed to this server.
+    #[serde(default = "default_rate_calls")]
+    pub calls: RateConfig,
+    /// The same per other homeserver, for its users in calls on this server; and per client
+    /// address for the older clients that show an `OpenID` token.
+    #[serde(default = "default_rate_calls_per_origin")]
+    pub calls_per_origin: RateConfig,
 }
 
 /// A token bucket: `burst` requests at once, then `per_second`.
@@ -369,6 +376,20 @@ fn default_rate_previews() -> RateConfig {
         burst: 100,
     }
 }
+/// A client may ask every server with somebody in the call for a token when it joins.
+fn default_rate_calls() -> RateConfig {
+    RateConfig {
+        per_second: 0.5,
+        burst: 200,
+    }
+}
+/// All of a call's participants may be of one server, or at one address.
+fn default_rate_calls_per_origin() -> RateConfig {
+    RateConfig {
+        per_second: 2.0,
+        burst: 300,
+    }
+}
 fn default_rate_invites() -> RateConfig {
     RateConfig {
         per_second: 0.3,
@@ -387,6 +408,8 @@ impl Default for RateLimitingConfig {
             joins: default_rate_joins(),
             invites: default_rate_invites(),
             previews: default_rate_previews(),
+            calls: default_rate_calls(),
+            calls_per_origin: default_rate_calls_per_origin(),
         }
     }
 }

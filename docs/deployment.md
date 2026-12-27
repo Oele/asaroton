@@ -443,6 +443,12 @@ proxy; Asaroton answers them with an error when delegation is on. Clients discov
   `M_LIMIT_EXCEEDED` with `retry_after_ms`. An application service that acts as one of its
   users is counted per user, unless its registration has `rate_limited: false`; what it does
   as itself is not counted.
+  For calls there are two: `calls`, per user, for the tokens to join one and the delayed
+  leaves handed to the server (200 at once, then one every two seconds: a client may need a
+  token of each server that has somebody in the call); and `calls_per_origin` (300 at once,
+  then two a second) for all users of another homeserver together, and for each client address
+  from which older clients show OpenID tokens. Behind a reverse proxy that needs
+  `trust_x_forwarded_for`, or all of these are one address.
 - `retention`: a periodic job purges non-state events older than a room's
   `m.room.retention` `max_lifetime` (or the configured default), by their own time and by when
   they came here. A room's own lifetime is

@@ -27,6 +27,7 @@ mod error;
 pub mod fan_out;
 pub mod federation_hooks;
 pub mod invite_filter;
+pub mod lanes;
 pub mod media;
 mod nonces;
 pub mod notices;

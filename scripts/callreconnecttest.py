@@ -26,96 +26,11 @@ Needs what scripts/fedlab.py needs. Takes about four minutes.
 
 Usage: scripts/callreconnecttest.py [--keep]     (--keep leaves the work directory and database)
 """
-import time, urllib.parse
+import time
 
 import sfulab
 from fedlab import base, changed, check, query, run_lab, wait_for
-from sfulab import CALL_SLOT, PREFIX, Sfu, hashed, lk_room, signal, webhook
-
-TYPE = "org.matrix.msc3401.call.member"
-HOUR = 3_600_000
-# In which a leave that the SFU's event sends has long gone out.
-AT_ONCE = 2
-
-
-def q(text):
-    return urllib.parse.quote(text, safe="")
-
-
-class Call:
-    """A room, somebody who may send its state events, and an SFU."""
-
-    def __init__(self, hs, user, token, sfu=None):
-        self.hs, self.user, self.token, self.sfu = hs, user, token, sfu
-        self.room = self.request("POST", "v3/createRoom", {"preset": "public_chat", "room_version": "11"})["room_id"]
-        self.lk_room = lk_room(self.room)
-        transports = self.request("GET", "v1/rtc/transports")["rtc_transports"]
-        self.url = next(t["url"] for t in transports if t["url"].startswith("ws"))
-        self.txn = 0
-
-    def request(self, method, path, body=None):
-        status, answer = self.hs.req(method, "/_matrix/client/" + path, body, self.token)
-        assert status == 200, (method, path, status, answer)
-        return answer
-
-    def rtc(self, endpoint, name, **more):
-        st, r = self.hs.req("POST", f"{PREFIX}/{endpoint}", {"url": self.url, "room_id": self.room, "slot_id": CALL_SLOT, "member_id": name, **more}, self.token)
-        assert st == 200, (endpoint, st, r)
-        return r
-
-    def scheduled(self):
-        return {e["delay_id"] for e in self.request("GET", "unstable/org.matrix.msc4140/delayed_events")["delayed_events"]}
-
-    def member(self, name, **more):
-        return Member(self, name, **more)
-
-
-class Member:
-    """One member of the call: its event in the room, and its sessions in the SFU."""
-
-    def __init__(self, call, name, delay=HOUR):
-        self.call, self.name = call, name
-        self.key = f"_{call.user}_{name}"
-        self.identity = hashed([call.user, name])
-        self.leaves = []
-        self.token()
-        call.request("PUT", f"v3/rooms/{q(call.room)}/state/{TYPE}/{q(self.key)}", {"application": "m.call"})
-        self.delegate(delay)
-
-    def token(self):
-        return self.call.rtc("get_token", self.name)["jwt"]
-
-    def delegate(self, delay=HOUR):
-        """Schedules a leave and hands it to the server."""
-        call = self.call
-        call.txn += 1
-        delay_id = call.request("PUT", f"unstable/org.matrix.msc4140/rooms/{q(call.room)}/delayed_event/{TYPE}/t{call.txn}",
-                                {"delay_ms": delay, "state_key": self.key, "content": {}})["delay_id"]
-        call.rtc("delegate_delayed_leave", self.name, delay_id=delay_id)
-        self.leaves.append(delay_id)
-
-    def joins(self):
-        self.call.sfu.put(self.call.lk_room, self.identity)
-        assert webhook(self.call.hs, "participant_joined", self.call.lk_room, self.identity) == 200
-
-    def session_ends(self, reason, kind="participant_left", *, stands=False):
-        """A session is over; `stands`: another one of the same participant is in the SFU."""
-        if not stands:
-            self.call.sfu.take(self.call.lk_room, self.identity)
-        assert webhook(self.call.hs, kind, self.call.lk_room, self.identity, reason=reason) == 200
-
-    def listed(self):
-        """Whether the call's member list still has it."""
-        return self.call.request("GET", f"v3/rooms/{q(self.call.room)}/state/{TYPE}/{q(self.key)}") != {}
-
-    def leaves_within(self, seconds, what):
-        started = time.time()
-        gone = wait_for(lambda: not self.listed(), seconds)
-        check(gone, f"{what} ({time.time() - started:.1f} s)")
-
-    def stays(self, what, seconds=AT_ONCE):
-        check(not wait_for(lambda: not self.listed(), seconds, 0.25), what)
-
+from sfulab import AT_ONCE, CALL_SLOT, HOUR, PREFIX, Call, Sfu, hashed, q, signal, webhook
 
 def replaced(call):
     alone = call.member("alone")

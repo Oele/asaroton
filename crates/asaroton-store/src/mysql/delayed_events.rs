@@ -11,7 +11,10 @@ use serde_json::Value;
 use sqlx::{AssertSqlSafe, Row, mysql::MySqlRow, types::Json};
 
 use super::MySqlStore;
-use crate::{DelayedEvent, DelayedEventFinalised, DelayedEventStore, Error, Result, Ts, now_ts};
+use crate::{
+    DelayedEvent, DelayedEventFinalised, DelayedEventStore, DueDelayedEvent, Error, Result, Ts,
+    now_ts,
+};
 
 mod retention;
 #[cfg(test)]
@@ -75,20 +78,15 @@ fn decode(row: &MySqlRow) -> Result<DelayedEvent> {
     })
 }
 
-fn ordered(rows: Vec<MySqlRow>, by_deadline: bool) -> Result<Vec<DelayedEvent>> {
+fn ordered(rows: Vec<MySqlRow>) -> Result<Vec<DelayedEvent>> {
     let mut events = Vec::with_capacity(rows.len());
     for row in rows {
-        let deadline: Ts = if by_deadline {
-            row.try_get("due_ts")?
-        } else {
-            0
-        };
         let created: Ts = row.try_get("created_ts")?;
-        events.push((deadline, created, decode(&row)?));
+        events.push((created, decode(&row)?));
     }
     // A MySQL filesort on a BLOB compares only max_sort_length bytes of each ID.
-    events.sort_unstable_by(|a, b| (a.0, a.1, &a.2.delay_id).cmp(&(b.0, b.1, &b.2.delay_id)));
-    Ok(events.into_iter().map(|(_, _, event)| event).collect())
+    events.sort_unstable_by(|a, b| (a.0, &a.1.delay_id).cmp(&(b.0, &b.1.delay_id)));
+    Ok(events.into_iter().map(|(_, event)| event).collect())
 }
 
 /// Mark a pending event as sent; `false` if it is not pending, or not `due` when it has to be.
@@ -256,7 +254,7 @@ impl DelayedEventStore for MySqlStore {
         .bind(user)
         .fetch_all(&self.pool)
         .await?;
-        ordered(rows, false)
+        ordered(rows)
     }
 
     async fn finalise_delayed_event(&self, delay_id: &str, now: Ts) -> Result<bool> {
@@ -344,18 +342,34 @@ impl DelayedEventStore for MySqlStore {
         Ok(result.rows_affected() != 0)
     }
 
-    async fn due_delayed_events(&self, now: Ts) -> Result<Vec<DelayedEvent>> {
-        let rows = sqlx::query(select("due_ts<=?"))
-            .bind(now)
-            .fetch_all(&self.pool)
-            .await?;
-        ordered(rows, true)
+    async fn due_delayed_events(&self, now: Ts) -> Result<Vec<DueDelayedEvent>> {
+        let rows = sqlx::query(
+            "SELECT CONVERT(delay_id USING utf8mb4) AS delay_id,
+                CONVERT(room_id USING utf8mb4) AS room_id,
+                CONVERT(user_id USING utf8mb4) AS user_id
+             FROM delayed_events WHERE due_ts<=? ORDER BY due_ts,created_ts,id",
+        )
+        .bind(now)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                DueDelayedEvent::read(
+                    row.try_get("delay_id")?,
+                    row.try_get("room_id")?,
+                    row.try_get("user_id")?,
+                )
+            })
+            .collect()
     }
 
-    async fn next_delayed_event_due(&self) -> Result<Option<Ts>> {
-        Ok(sqlx::query_scalar("SELECT MIN(due_ts) FROM delayed_events")
-            .fetch_one(&self.pool)
-            .await?)
+    async fn next_delayed_event_due(&self, now: Ts) -> Result<Option<Ts>> {
+        Ok(
+            sqlx::query_scalar("SELECT MIN(due_ts) FROM delayed_events WHERE due_ts>?")
+                .bind(now)
+                .fetch_one(&self.pool)
+                .await?,
+        )
     }
 
     async fn remove_delayed_state_events(

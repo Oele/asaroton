@@ -6,7 +6,9 @@
 use std::collections::HashMap;
 
 use asaroton_core::sticky::{Sticky, StickyMarker};
-use asaroton_store::{DelayedEvent, DelayedEventFinalised, DelayedEventStore, sqlite::SqliteStore};
+use asaroton_store::{
+    DelayedEvent, DelayedEventFinalised, DelayedEventStore, DueDelayedEvent, sqlite::SqliteStore,
+};
 use ruma::{device_id, event_id, room_id, user_id};
 use serde_json::json;
 
@@ -35,6 +37,10 @@ fn pending(id: &str) -> DelayedEvent {
 }
 
 fn ids(events: &[DelayedEvent]) -> Vec<&str> {
+    events.iter().map(|event| event.delay_id.as_str()).collect()
+}
+
+fn due_ids(events: &[DueDelayedEvent]) -> Vec<&str> {
     events.iter().map(|event| event.delay_id.as_str()).collect()
 }
 
@@ -206,7 +212,7 @@ async fn scheduling_restart_and_state_replacement_respect_due_time_and_state_tup
 -> asaroton_store::Result<()> {
     let (_dir, url, db) = database().await;
     let room = room_id!("!room:example.org");
-    assert_eq!(db.next_delayed_event_due().await?, None);
+    assert_eq!(db.next_delayed_event_due(0).await?, None);
     let status = DelayedEvent {
         state_key: Some("slot".into()),
         event_type: "example.status".into(),
@@ -251,17 +257,16 @@ async fn scheduling_restart_and_state_replacement_respect_due_time_and_state_tup
         Some(&timeline)
     );
     assert_eq!(db.count_delayed_state_events().await?, 3);
-    assert_eq!(db.next_delayed_event_due().await?, Some(110));
+    assert_eq!(db.next_delayed_event_due(0).await?, Some(110));
+    assert_eq!(db.next_delayed_event_due(109).await?, Some(110));
+    assert_eq!(db.next_delayed_event_due(110).await?, Some(120));
+    assert_eq!(db.due_delayed_events(109).await?, []);
     assert_eq!(
-        db.due_delayed_events(109).await?,
-        Vec::<DelayedEvent>::new()
-    );
-    assert_eq!(
-        ids(&db.due_delayed_events(120).await?),
+        due_ids(&db.due_delayed_events(120).await?),
         ["timeline", "status"]
     );
     assert!(db.restart_delayed_event("timeline", 150).await?);
-    assert_eq!(db.next_delayed_event_due().await?, Some(120));
+    assert_eq!(db.next_delayed_event_due(0).await?, Some(120));
     assert_eq!(
         db.remove_delayed_state_events(room, "example.status", "slot")
             .await?,
@@ -274,7 +279,10 @@ async fn scheduling_restart_and_state_replacement_respect_due_time_and_state_tup
     );
     assert_eq!(db.count_delayed_state_events().await?, 2);
     let due = db.due_delayed_events(160).await?;
-    assert_eq!(ids(&due), ["other-key", "other-room", "timeline"]);
-    assert_eq!(due[2].running_since, 150);
+    assert_eq!(due_ids(&due), ["other-key", "other-room", "timeline"]);
+    assert_eq!(
+        (&due[1].room_id, &due[1].user_id),
+        (&other_room.room_id, &other_room.user_id)
+    );
     Ok(())
 }

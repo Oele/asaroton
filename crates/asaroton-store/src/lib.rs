@@ -1123,9 +1123,9 @@ pub trait DelayedEventStore: Send + Sync {
     /// Starts the timeout of a pending event over from `now`; `false` if it is not pending.
     async fn restart_delayed_event(&self, delay_id: &str, now: i64) -> Result<bool>;
     /// Pending events whose timeout has passed at `now`, oldest first.
-    async fn due_delayed_events(&self, now: i64) -> Result<Vec<DelayedEvent>>;
-    /// When the next pending event is due (ms), if any.
-    async fn next_delayed_event_due(&self) -> Result<Option<i64>>;
+    async fn due_delayed_events(&self, now: i64) -> Result<Vec<DueDelayedEvent>>;
+    /// When the next pending event that is not due at `now` is due (ms), if any.
+    async fn next_delayed_event_due(&self, now: i64) -> Result<Option<i64>>;
     /// Cancels pending delayed state events for a state tuple; returns how many.
     async fn remove_delayed_state_events(
         &self,
@@ -1166,6 +1166,9 @@ pub trait RtcStore: Send + Sync {
         user_id: &UserId,
     ) -> Result<Vec<RtcParticipant>>;
     async fn remove_rtc_participant(&self, lk_room: &str, lk_identity: &str) -> Result<()>;
+    /// The `LiveKit` rooms of a Matrix room for which a token was issued since `since`, and when
+    /// the last one was.
+    async fn rtc_slots_since(&self, room_id: &RoomId, since: i64) -> Result<Vec<(String, i64)>>;
     /// Those whose token was issued before this time.
     async fn rtc_participants_before(&self, issued_before: i64) -> Result<Vec<RtcParticipant>>;
     async fn purge_rtc_participants_before(&self, issued_before: i64) -> Result<u64>;

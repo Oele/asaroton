@@ -260,7 +260,24 @@ impl FederationHooks for Hooks {
                 Some(&body),
             )
             .await
-            .map_err(asaroton_service::Error::from)
+            .map_err(|e| match e {
+                // The client is told how long to wait.
+                Error::RemoteError {
+                    status: http::StatusCode::TOO_MANY_REQUESTS,
+                    body,
+                    ..
+                } => {
+                    let ms = serde_json::from_str::<Value>(&body)
+                        .ok()
+                        .and_then(|body| body.get("retry_after_ms")?.as_u64())
+                        .unwrap_or(1000);
+                    asaroton_service::Error::limit_exceeded(
+                        Duration::from_millis(ms.min(3_600_000)),
+                        "The other server gives no more tokens now.",
+                    )
+                }
+                e => e.into(),
+            })
     }
 
     async fn remote_openid_userinfo(
