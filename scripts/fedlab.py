@@ -651,7 +651,7 @@ def mysql_server():
         if _mysql is None:
             with ExitStack() as stack:
                 work = stack.enter_context(tempfile.TemporaryDirectory(prefix="fedlab-mysql-"))
-                _mysql = stack.enter_context(mysql_lab.disposable_mysql(Path(work), *mysql_lab.FAST))
+                _mysql = stack.enter_context(mysql_lab.disposable_mysql(Path(work)))
                 atexit.register(stack.pop_all().close)
     return _mysql
 
