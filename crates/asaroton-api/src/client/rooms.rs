@@ -1712,7 +1712,7 @@ async fn persist_report(
 
 pub fn search_request(
     req: &Ruma<search::search_events::v3::Request>,
-) -> Result<Option<(asaroton_service::rooms::search::SearchRequest, bool)>> {
+) -> Result<Option<asaroton_service::rooms::search::SearchRequest>> {
     use asaroton_service::rooms::search::{SearchContext, SearchRequest};
     use search::search_events::v3::OrderBy;
     let Some(c) = &req.body.search_categories.room_events else {
@@ -1755,6 +1755,8 @@ pub fn search_request(
             "A search without words needs a filter (senders, types, contains_url or net.oele.*).",
         ));
     }
+    filter.types = filter.types.as_deref().map(searched_types);
+    filter.not_types = searched_types(&filter.not_types);
     // ruma fills in its default (five before, five after) when `event_context` is missing;
     // the spec makes context something the client asks for, so look at the raw body.
     let context = raw
@@ -1764,22 +1766,28 @@ pub fn search_request(
             after_limit: usize::try_from(u64::from(c.event_context.after_limit)).unwrap_or(5),
             include_profile: c.event_context.include_profile,
         });
-    Ok(Some((
-        SearchRequest {
-            term: c.search_term.clone(),
-            rooms: c.filter.rooms.clone(),
-            not_rooms: c.filter.not_rooms.clone(),
-            filter,
-            order_recent: matches!(c.order_by, Some(OrderBy::Recent)),
-            context,
-            offset,
-            limit: c
-                .filter
-                .limit
-                .map_or(10, |l| usize::try_from(u64::from(l)).unwrap_or(10)),
-        },
-        c.include_state.unwrap_or(false),
-    )))
+    Ok(Some(SearchRequest {
+        term: c.search_term.clone(),
+        rooms: c.filter.rooms.clone(),
+        not_rooms: c.filter.not_rooms.clone(),
+        filter,
+        order_recent: matches!(c.order_by, Some(OrderBy::Recent)),
+        context,
+        offset,
+        limit: c
+            .filter
+            .limit
+            .map_or(10, |l| usize::try_from(u64::from(l)).unwrap_or(10)),
+    }))
+}
+
+/// The types that a search looks at, of those that these patterns stand for (`*`: anything).
+fn searched_types(patterns: &[String]) -> Vec<String> {
+    asaroton_store::SEARCHED_TYPES
+        .into_iter()
+        .filter(|ty| patterns.iter().any(|p| asaroton_service::glob_match(p, ty)))
+        .map(str::to_owned)
+        .collect()
 }
 
 fn strings_of<T: std::fmt::Display>(v: &[T]) -> Vec<String> {
@@ -1835,7 +1843,7 @@ pub async fn search(
 ) -> Result<axum::response::Response> {
     use axum::response::IntoResponse;
     let sender = req.sender()?;
-    let Some((request, _include_state)) = search_request(&req)? else {
+    let Some(request) = search_request(&req)? else {
         return Ok(axum::Json(json!({ "search_categories": {} })).into_response());
     };
     let has_context = request.context.is_some();
@@ -1875,7 +1883,7 @@ pub async fn search(
     let mut room_events = json!({
         "count": page.count,
         "results": results,
-        "highlights": [],
+        "highlights": page.highlights,
     });
     if let Some(o) = page.next_offset {
         room_events["next_batch"] = json!(o.to_string());

@@ -36,8 +36,10 @@ pub mod convert;
 mod deadlock;
 mod error;
 mod experimental;
+mod highlights;
 mod history;
 pub use experimental::ExperimentalStore;
+pub use highlights::search_highlights;
 mod renewal;
 pub use renewal::{RenewalMail, RenewalStore};
 mod support;
@@ -66,7 +68,7 @@ use ruma::{
 };
 
 pub use error::{Error, Result};
-pub use postgres::PostgresStore;
+pub use postgres::{PostgresStore, search_text_of};
 pub use types::*;
 
 /// The name in `server_settings` that marks the target of a conversion ([`convert`]) until all

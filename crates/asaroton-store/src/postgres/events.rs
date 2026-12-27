@@ -13,8 +13,9 @@ use crate::redactions::{
 };
 use crate::{
     AuthCiter, AwaitingAuth, Direction, ErasedSender, Error, EventState, EventStore, PersistEvent,
-    PersistedEvent, RedactionRule, RelationRow, Result, SearchHit, SearchMode, SearchQuery, SentAs,
-    StoredEvent, StreamOrdering, ThreadSummary, now_ts, parse_ids, uint_to_i64,
+    PersistedEvent, RedactionRule, RelationRow, Result, RoomPart, SearchHit, SearchMode,
+    SearchQuery, SentAs, StoredEvent, StreamOrdering, ThreadSummary, now_ts, parse_ids,
+    uint_to_i64,
 };
 use crate::{SyncStream as Stream, types::substring_terms};
 
@@ -705,7 +706,7 @@ fn relation_in(content: &serde_json::Value) -> Option<(String, String)> {
 }
 
 /// The text the search index gets for this event, if any.
-fn search_text_of(pdu: &Pdu) -> Option<String> {
+pub fn search_text_of(pdu: &Pdu) -> Option<String> {
     let content: serde_json::Value = serde_json::from_str(pdu.content().get()).ok()?;
     search_text_for(&pdu.event_type().to_string(), &content)
 }
@@ -1722,6 +1723,18 @@ impl EventStore for PostgresStore {
                 args.texts(texts(|x| x.at.to_string())),
                 args.texts(texts(|x| x.ts.to_string())),
                 SENT_BEFORE_ERASURE
+            ));
+        }
+        if !filter.parts.is_empty() {
+            let texts = |of: fn(&RoomPart) -> String| filter.parts.iter().map(of).collect();
+            conds.push(format!(
+                "NOT EXISTS (SELECT 1 FROM unnest({}::text[], {}::text[]::bigint[],
+                        {}::text[]::bigint[]) AS x(room, since, until)
+                     WHERE x.room = e.room_id
+                       AND e.stream_ordering NOT BETWEEN x.since AND x.until)",
+                args.texts(texts(|x| x.room.clone())),
+                args.texts(texts(|x| x.first.to_string())),
+                args.texts(texts(|x| x.last.to_string())),
             ));
         }
         if let Some(types) = &filter.types {

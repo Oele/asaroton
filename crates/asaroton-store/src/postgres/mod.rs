@@ -91,6 +91,7 @@ mod thread_subscriptions;
 mod threepids;
 mod users;
 
+pub use events::search_text_of;
 #[cfg(any(feature = "sqlite", feature = "mysql"))]
 pub(crate) use events::{MAX_STICKY_PER_SENDER, relation_of_json, search_text_of_json};
 

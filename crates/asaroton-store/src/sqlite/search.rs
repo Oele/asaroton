@@ -245,6 +245,14 @@ impl SqliteStore {
             .push(SENT_BEFORE_ERASURE)
             .push(")");
         }
+        if !f.parts.is_empty() {
+            sql.push(" AND NOT EXISTS (SELECT 1 FROM json_each(")
+                .push_bind(Json(&f.parts))
+                .push(
+                    ") x WHERE x.value->>'room' = e.room_id AND e.stream_ordering
+                        NOT BETWEEN x.value->>'first' AND x.value->>'last')",
+                );
+        }
         if let Some(after) = f.after {
             sql.push(" AND s.origin_server_ts >= ").push_bind(after);
         }

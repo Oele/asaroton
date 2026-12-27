@@ -1196,7 +1196,6 @@ pub(crate) const SEARCH_LINK_PATTERN: &str = concat!(
 );
 
 // Unquoted Matrix full-text queries ignore common English words.
-#[cfg(any(feature = "sqlite", feature = "mysql"))]
 pub(crate) const SEARCH_STOP_WORDS: &str = concat!(
     "a about above after again against all am an and any are as at be because been before being below ",
     "between both but by can did do does doing don down during each few for from further had has have ",
@@ -1237,6 +1236,17 @@ pub(crate) fn substring_terms(query: &str, min_length: usize) -> Vec<String> {
         .collect()
 }
 
+/// The types of the events that have a text to search.
+pub const SEARCHED_TYPES: [&str; 3] = ["m.room.message", "m.room.name", "m.room.topic"];
+
+/// A room that is searched from one stream position up to another, both included.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct RoomPart {
+    pub room: String,
+    pub first: StreamOrdering,
+    pub last: StreamOrdering,
+}
+
 /// What `/search` results must also satisfy: the spec's `RoomEventFilter` fields and the
 /// `net.oele.search_filters` extension. `None` and empty `not_` lists leave a field out.
 #[derive(Clone, Debug, Default)]
@@ -1250,6 +1260,8 @@ pub struct SearchFilter {
     /// What these senders sent in these rooms before they were erased is left out: the searcher
     /// joined the room later.
     pub erased: Vec<ErasedSender>,
+    /// The rooms of which only a part is searched: those that the searcher left.
+    pub parts: Vec<RoomPart>,
     /// `contains_url`: `true` only events whose content has a `url`, `false` only those without.
     pub contains_url: Option<bool>,
     /// Only events with `origin_server_ts >= after` (milliseconds).

@@ -3,8 +3,8 @@
 
 use asaroton_core::{SigningKey, builder::PduBuilder, room_version};
 use asaroton_store::{
-    ErasedSender, EventState, PersistEvent, RoomInfo, SearchFilter, SearchHit, SearchMode,
-    SearchQuery, sqlite::SqliteStore,
+    ErasedSender, EventState, PersistEvent, RoomInfo, RoomPart, SearchFilter, SearchHit,
+    SearchMode, SearchQuery, sqlite::SqliteStore,
 };
 use ruma::{
     MilliSecondsSinceUnixEpoch, RoomId, RoomVersionId, UserId, events::TimelineEventType, room_id,
@@ -251,6 +251,11 @@ async fn room_sender_content_and_closed_time_filters_precede_count_and_limit() {
         at,
         ts: at,
     };
+    let part = |room: &RoomId, first, last| RoomPart {
+        room: room.to_string(),
+        first,
+        last,
+    };
     let filter = SearchFilter::default();
     let base = SearchQuery {
         term: "",
@@ -293,6 +298,14 @@ async fn room_sender_content_and_closed_time_filters_precede_count_and_limit() {
                 ..Default::default()
             },
             vec![14, 13, 12, 10],
+        ),
+        // Of this room only a part, of another none of this one's business.
+        (
+            SearchFilter {
+                parts: vec![part(room, 2, 4), part(room_id!("!elsewhere:test"), 0, 0)],
+                ..Default::default()
+            },
+            vec![13, 12, 11],
         ),
         (
             SearchFilter {
