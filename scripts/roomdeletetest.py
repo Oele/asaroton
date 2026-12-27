@@ -17,8 +17,10 @@ and Zoe on a second Asaroton.
      three are no members any more, and the room goes on there.
   3. A room is deleted while the database refuses to write to the queues for a few seconds: the
      deletion waits for that, and the leave goes out. (PostgreSQL and MySQL.)
+  4. A room with a long history of state changes is deleted in a moment, not in minutes in
+     which, on SQLite, nothing else is written (tracker #643).
 
-Needs what scripts/fedlab.py needs. Takes about half a minute.
+Needs what scripts/fedlab.py needs. Takes about a minute.
 
 Usage: scripts/roomdeletetest.py [--keep]
 """
@@ -27,11 +29,26 @@ from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
 
 from fanoutcrashtest import Inbox, refuse_queueing
-from fedlab import BACKEND, Peer, check, drop_trigger, run_pair, wait_for
+from fedlab import BACKEND, Peer, base, check, drop_trigger, run_pair, wait_for
 from roomadminfedtest import API, admin, ok, room_path
 
 LEAVES = ["leave @alice", "leave @bob", "leave @carol"]
 answers, silent = Peer("answers"), Peer("silent")
+GROUPS = 20_000
+
+
+def many_state_groups(hs, room):
+    """Gives the room GROUPS state groups, each based on the one before it, as if it had known as
+    many changes of its state."""
+    table = base("state_groups", hs)
+    last = int(hs.query(f"SELECT max(id) FROM {table}")[0][0]) + 1
+    key, value = ("room_pk", f"(SELECT id FROM {base('rooms', hs)} WHERE room_id = '{room}')") if BACKEND == "mysql" else ("room_id", f"'{room}'")
+    deep = "SET SESSION cte_max_recursion_depth = 100000; " if BACKEND == "mysql" else ""
+    hs.query(f"""{deep}INSERT INTO {table} (id, {key}, prev_group)
+        WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {GROUPS})
+        SELECT {last} + i, {value}, CASE WHEN i > 1 THEN {last} + i - 1 END FROM n ORDER BY i""")
+    if BACKEND == "postgres":
+        hs.query(f"SELECT setval('state_groups_id_seq', {last + GROUPS})")
 
 
 def run(hs, second):
@@ -116,6 +133,13 @@ def run(hs, second):
         wait_for(lambda: len(quick.names()) > had, 10)
         check(waits and quick.names()[had:] == ["leave @alice"], f"the deletion waits for it, {took:.1f} s, and it goes out ({quick.names()[had:]})")
         check(left_of(room) == [], "and nothing of the room is left")
+
+    print("-- a room that has known many states")
+    room = create()
+    many_state_groups(hs, room)
+    took, _ = delete(room)
+    groups = hs.query(f"SELECT count(*) FROM state_groups WHERE room_id = '{room}'")[0][0]
+    check(took < 10 and left_of(room) == [] and groups == "0", f"it is gone in {took:.1f} s, with its {GROUPS} state groups ({groups} left)")
 
 
 if __name__ == "__main__":
