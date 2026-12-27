@@ -73,6 +73,9 @@ def run(hs, peers):
     def members(room):
         return set(client("GET", room, "joined_members")["joined"])
 
+    def setting(room, kind):
+        return hs.req("GET", f"/_matrix/client/v3/rooms/{quote(room.id)}/state/m.room.{kind}", None, a)[1]
+
     def said(room):
         return [event["content"].get("body") for event in client("GET", room, "messages?dir=b&limit=100")["chunk"] if event["type"] == "m.room.message"]
 
@@ -84,12 +87,16 @@ def run(hs, peers):
         assert status == 200, (status, answer)
         return answer
 
-    def made(name, server, **power):
+    def levels(room, content, server, sender):
+        create, _, rules = room.auth
+        room.auth = [create, room.add("m.room.power_levels", content, room.auth_of(sender), server=server, sender=sender), rules]
+
+    def made(name, server):
         """A room with a member on `one` and two on `server`, the first of whom let in another
         user of `one` and set the topic."""
         room = rooms[f"!{name}:{resident.name}"] = Room(resident, name, [one])
         room.lou, room.quiet, room.guest = f"@lou:{server.name}", f"@quiet:{server.name}", f"@guest:{one.name}"
-        room.auth[1] = room.add("m.room.power_levels", {"users": {room.owner: 100, room.lou: 50}, **power}, room.auth_of(room.owner))
+        levels(room, {"users": {room.owner: 100, room.lou: 50}}, resident, room.owner)
         for user in (room.lou, room.quiet):
             room.add("m.room.member", {"membership": "join"}, room.auth, user, server=server, sender=user)
         invite = room.add("m.room.member", {"membership": "invite"}, room.auth_of(room.lou), room.guest, server=server, sender=room.lou)
@@ -159,8 +166,8 @@ def run(hs, peers):
     room.all.remove(room.quiet)
     came = wait_for(lambda: members(room) == room.all, 20)
     check(came, f"its member is in the room after all, and who was let in by them ({members(room) ^ room.all})")
-    check(client("GET", room, "state/m.room.topic") == {"topic": "set by Lou"}, "the topic they set is there")
-    check(client("GET", room, f"state/m.room.member/{quote(room.quiet)}")["membership"] == "ban", "who was banned meanwhile stays out")
+    check(setting(room, "topic") == {"topic": "set by Lou"}, "the topic they set is there")
+    check(setting(room, f"member/{quote(room.quiet)}").get("membership") == "ban", "who was banned meanwhile stays out")
     news = sync(token)
     changed = news["rooms"]["join"].get(room.id, {})
     told = {event["state_key"] for event in changed.get("state", {}).get("events", []) if event["type"] == "m.room.member"}
@@ -194,15 +201,15 @@ def run(hs, peers):
     strict = peers["strict"]
     strict.keys_answer = SILENT
     room = made("strict", strict)
-    levels = {"users": {room.owner: 100, room.lou: 50}, "events_default": 50}
-    room.auth[1] = room.add("m.room.power_levels", levels, room.auth_of(room.lou), server=strict, sender=room.lou)
+    strictly = {"users": {room.owner: 100, room.lou: 50}, "events_default": 50}
+    levels(room, strictly, strict, room.lou)
     # What rests on that is left out as well, whoever sent it.
     room.add("m.room.member", {"membership": "join"}, room.auth, f"@after:{one.name}", server=one, sender=f"@after:{one.name}")
     join(room)
     strict.keys_answer = None
     room.all.add(f"@after:{one.name}")
     check(wait_for(lambda: members(room) == room.all, 20), f"everyone is in the room ({members(room) ^ room.all})")
-    check(client("GET", room, "state/m.room.power_levels") == levels, "with the settings")
+    check(setting(room, "power_levels") == strictly, "with the settings")
     status, answer = hs.req("PUT", f"/_matrix/client/v3/rooms/{quote(room.id)}/send/m.room.message/1", {"msgtype": "m.text", "body": "no"}, a)
     check(status == 403, f"which hold for Alice ({status} {answer})")
 
