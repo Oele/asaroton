@@ -256,6 +256,7 @@ impl Federation {
                     .search_pauses
                     .retain(|_, pause| pause.until > std::time::Instant::now());
                 cache_owner.visitors.prune();
+                cache_owner.discovery.prune();
                 cache_owner.notary.prune();
                 cache_owner
                     .policy_down

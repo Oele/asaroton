@@ -247,6 +247,14 @@ impl Discovery {
         }
     }
 
+    /// Forgets the servers that nobody has asked for since their time ran out an hour ago. The
+    /// database keeps their last address for a while longer.
+    pub(crate) fn prune(&self) {
+        let now = now_ts();
+        self.cache
+            .retain(|_, kept| kept.expires + millis(FAILURE_TTL) > now);
+    }
+
     /// Nothing answers at the address of a server: it is looked up again, unless that was done
     /// just now. The address stays known for when it cannot be looked up either.
     pub async fn invalidate(&self, server_name: &ServerName) {
@@ -784,8 +792,14 @@ mod tests {
             let left = kept.expires - now_ts();
             let wait = millis(Duration::from_mins(wait));
             assert!((wait - 10_000..=wait).contains(&left), "{wait} {left}");
-            kept.expires = 0;
+            // How long the next one waits is known for an hour.
+            kept.expires = now_ts() - millis(Duration::from_mins(59));
+            drop(kept);
+            discovery.prune();
         }
+        discovery.cache.get_mut(far).unwrap().expires = now_ts() - millis(FAILURE_TTL);
+        discovery.prune();
+        assert!(discovery.cache.is_empty());
         there.delegates_to("here.test:4443");
         assert_eq!(discovery.finds().await, "here.test:4443");
         assert!(discovery.stored().await > Some(now_ts()));
