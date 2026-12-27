@@ -125,9 +125,9 @@ impl Services {
             .await
     }
 
-    /// Waits for the turn to have the password of an account checked.
-    pub(crate) async fn password_turn(&self, user_id: &UserId) -> TxnTurn {
-        self.txn_turns.take(format!("\npassword\n{user_id}")).await
+    /// Waits for the turn to have a password checked, among those that are counted with it.
+    pub(crate) async fn password_turn(&self, tries: &crate::account::PasswordTries) -> TxnTurn {
+        self.txn_turns.take(format!("\npassword\n{tries:?}")).await
     }
 
     /// Waits for the turn to ask other servers for the older history of a room.

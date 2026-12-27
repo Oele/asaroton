@@ -33,21 +33,22 @@ const ACCESS_SELECT: &str =
      FROM access_tokens a JOIN users u ON u.id = a.user_pk";
 
 impl MySqlStore {
-    /// Issue classic credentials and create or update the device in the same transaction.
-    pub async fn create_device_session(&self, session: NewDeviceSession<'_>) -> Result<()> {
-        self.issue_session(session, None, None, None)
-            .await
-            .map(|_| ())
+    /// Issue classic credentials and create or update the device in the same transaction, which
+    /// revokes those that it had before.
+    pub async fn create_device_session(
+        &self,
+        session: NewDeviceSession<'_>,
+    ) -> Result<Vec<String>> {
+        self.issue_session(session, None, None, None).await
     }
 
     pub async fn create_device_session_for_password(
         &self,
         session: NewDeviceSession<'_>,
         credential_version: i64,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         self.issue_session(session, Some(credential_version), None, None)
             .await
-            .map(|_| ())
     }
 
     pub async fn create_device_session_for_email(
@@ -55,10 +56,9 @@ impl MySqlStore {
         session: NewDeviceSession<'_>,
         address: &str,
         credential_version: i64,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         self.issue_session(session, Some(credential_version), Some(address), None)
             .await
-            .map(|_| ())
     }
 
     async fn issue_session(
@@ -78,21 +78,16 @@ impl MySqlStore {
             super::registration::check_email_binding(&mut tx, owner, address).await?;
         }
         let device = session.device_id.as_str().as_bytes();
-        let revoked = if grant.is_some() {
-            let tokens = sqlx::query_scalar(
-                "SELECT CONVERT(token USING utf8mb4) FROM access_tokens
-                 WHERE user_pk=? AND device_hash=UNHEX(SHA2(?,256)) AND device_id=? FOR UPDATE",
-            )
-            .bind(owner)
-            .bind(device)
-            .bind(device)
-            .fetch_all(&mut *tx)
-            .await?;
-            revoke_device_tokens(&mut tx, owner, session.device_id).await?;
-            tokens
-        } else {
-            Vec::new()
-        };
+        let revoked = sqlx::query_scalar(
+            "SELECT CONVERT(token USING utf8mb4) FROM access_tokens
+             WHERE user_pk=? AND device_hash=UNHEX(SHA2(?,256)) AND device_id=? FOR UPDATE",
+        )
+        .bind(owner)
+        .bind(device)
+        .bind(device)
+        .fetch_all(&mut *tx)
+        .await?;
+        revoke_device_tokens(&mut tx, owner, session.device_id).await?;
 
         let now = now_ts();
         devices::upsert(

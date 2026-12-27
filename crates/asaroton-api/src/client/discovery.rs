@@ -144,12 +144,13 @@ pub fn capabilities(
 pub async fn federation_whitelist(
     State(app): State<AppState>,
     headers: axum::http::HeaderMap,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
 ) -> Result<Json<serde_json::Value>> {
     let config = &app.config;
     if !config.federation_whitelist_endpoint_enabled {
         return Err(crate::Error::unrecognized("Unknown endpoint."));
     }
-    let sender = super::account::authenticate_headers(&app, &headers).await?;
+    let sender = crate::extract::authenticate_headers(&app, &headers, query.as_deref()).await?;
     if sender.is_guest {
         return Err(crate::Error::forbidden(
             "Guests cannot read the federation list.",

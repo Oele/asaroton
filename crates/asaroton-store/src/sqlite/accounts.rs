@@ -88,20 +88,20 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub async fn create_device_session(&self, session: NewDeviceSession<'_>) -> Result<()> {
-        self.issue_session(session, None, None, None)
-            .await
-            .map(|_| ())
+    pub async fn create_device_session(
+        &self,
+        session: NewDeviceSession<'_>,
+    ) -> Result<Vec<String>> {
+        self.issue_session(session, None, None, None).await
     }
 
     pub async fn create_device_session_for_password(
         &self,
         session: NewDeviceSession<'_>,
         credential_version: i64,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         self.issue_session(session, Some(credential_version), None, None)
             .await
-            .map(|_| ())
     }
 
     pub async fn create_device_session_for_email(
@@ -109,10 +109,9 @@ impl SqliteStore {
         session: NewDeviceSession<'_>,
         address: &str,
         credential_version: i64,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         self.issue_session(session, Some(credential_version), Some(address), None)
             .await
-            .map(|_| ())
     }
 
     pub(super) async fn issue_session(
@@ -158,11 +157,7 @@ impl SqliteStore {
         if account.is_locked && (checked.is_some() || oauth.is_some()) {
             return Err(Error::AccountLocked);
         }
-        let revoked = if oauth.is_some() {
-            revoke_device_tokens(&mut tx, session.user_id, session.device_id).await?
-        } else {
-            Vec::new()
-        };
+        let revoked = revoke_device_tokens(&mut tx, session.user_id, session.device_id).await?;
 
         let created_ts = now_ts();
         sqlx::query(

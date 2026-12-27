@@ -104,12 +104,19 @@ async fn classic_session_and_device_survive_reopen_and_revoke_together() {
     assert!(details.last_seen_ts.is_some());
     assert_eq!(db.list_devices(id).await.unwrap(), vec![details]);
 
+    // Signing in to the device again takes the place of the first time.
+    let again = session(id, device, "again", Some("again-ref"));
+    assert_eq!(db.create_device_session(again).await.unwrap(), ["access"]);
+    assert!(db.get_access_token("access").await.unwrap().is_none());
+    assert!(db.get_refresh_token("refresh").await.unwrap().is_none());
+    assert!(db.get_access_token("again").await.unwrap().is_some());
+
     db.create_device_session(session(id, device_id!("B"), "other", None))
         .await
         .unwrap();
     db.delete_device(id, device).await.unwrap();
-    assert!(db.get_access_token("access").await.unwrap().is_none());
-    assert!(db.get_refresh_token("refresh").await.unwrap().is_none());
+    assert!(db.get_access_token("again").await.unwrap().is_none());
+    assert!(db.get_refresh_token("again-ref").await.unwrap().is_none());
     assert!(db.get_device(id, device).await.unwrap().is_none());
     assert!(db.get_access_token("other").await.unwrap().is_some());
 }
@@ -205,16 +212,24 @@ async fn acknowledging_a_refresh_retires_only_the_matching_predecessor_and_its_a
     let id = user_id!("@alice:example.org");
     db.create_user(user(id)).await.unwrap();
     for (device, access, refresh) in [
-        (device_id!("A"), "a0", "r0"),
+        (device_id!("A0"), "a0", "r0"),
         (device_id!("A"), "a1", "r1"),
         (device_id!("B"), "b0", "s0"),
-        (device_id!("A"), "oauth", "oauth-ref"),
+        (device_id!("A1"), "oauth", "oauth-ref"),
     ] {
         db.create_device_session(session(id, device, access, Some(refresh)))
             .await
             .unwrap();
     }
     let mut seed = SqliteConnection::connect(&url).await.unwrap();
+    // Three pairs of one device, which signing in to it again would not leave.
+    sqlx::raw_sql(
+        "UPDATE access_tokens SET device_id = 'A' WHERE device_id IN ('A0', 'A1');
+         UPDATE refresh_tokens SET device_id = 'A' WHERE device_id IN ('A0', 'A1');",
+    )
+    .execute(&mut seed)
+    .await
+    .unwrap();
     sqlx::query(
         "UPDATE refresh_tokens SET next_token = 'r1' WHERE token IN ('r0','s0','oauth-ref')",
     )

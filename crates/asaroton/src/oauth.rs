@@ -72,6 +72,9 @@ pub async fn start(services: &Arc<Services>, config: &Config) -> anyhow::Result<
         oauth.rate_limits = lithostroton::RateLimits::unlimited();
         tracing::warn!("rate limiting is off: the OAuth 2.0 sign-in has no rate limits either");
     }
+    // The wrong passwords for an account are counted here (`account::PasswordTries`), apart for the
+    // addresses that it signed in from before. The limits per address stay Lithostroton's.
+    oauth.rate_limits.password_per_user = lithostroton::RateLimit::unlimited();
     let embedded = Embedded::start(
         oauth,
         Arc::new(AsarotonHost {
@@ -213,22 +216,25 @@ impl AsarotonHost {
             verify_against_dummy(password).await;
             return Ok(None);
         }
+        let client = asaroton_api::ratelimit::page_client();
         let checked = self
             .services
-            .check_sign_in(&user_id, password)
+            .check_sign_in(client.as_deref(), &user_id, password)
             .await
-            .map_err(host_error)?;
-        Ok(checked
-            .filter(|(u, _)| !u.is_deactivated && !u.is_locked)
-            .map(|(u, version)| {
-                (
-                    User {
-                        user_id: u.user_id.to_string(),
-                        display_name: u.display_name,
-                    },
-                    version,
-                )
-            }))
+            .map_err(host_error)?
+            .filter(|(u, _)| !u.is_deactivated && !u.is_locked);
+        if let (Some((user, _)), Some(client)) = (&checked, &client) {
+            self.services.signed_in_from(&user.user_id, client);
+        }
+        Ok(checked.map(|(u, version)| {
+            (
+                User {
+                    user_id: u.user_id.to_string(),
+                    display_name: u.display_name,
+                },
+                version,
+            )
+        }))
     }
 
     async fn issue_session(
@@ -583,6 +589,9 @@ impl Host for AsarotonHost {
             )
             .await
             .map_err(host_error)?;
+        if let Some(client) = asaroton_api::ratelimit::page_client() {
+            self.services.signed_in_from(&user.user_id, &client);
+        }
         Ok(User {
             user_id: user.user_id.to_string(),
             display_name: user.display_name,
@@ -788,12 +797,8 @@ impl Host for AsarotonHost {
     /// rate limits do), otherwise the connection's peer.
     fn client_ip(&self, request: &http::request::Parts) -> Option<IpAddr> {
         if self.services.config.rate_limits.trust_x_forwarded_for
-            && let Some(ip) = request
-                .headers
-                .get("x-forwarded-for")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.rsplit(',').next())
-                .and_then(|last| last.trim().parse().ok())
+            && let Some(ip) = asaroton_api::ratelimit::last_forwarded(&request.headers)
+                .and_then(|last| last.parse().ok())
         {
             return Some(ip);
         }

@@ -65,6 +65,7 @@ async fn session(
         refresh_token: Some(refresh),
     })
     .await
+    .map(drop)
 }
 
 async fn seed(db: &MySqlStore) -> Result<()> {

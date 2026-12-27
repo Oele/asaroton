@@ -43,12 +43,14 @@ pub async fn login(
 ) -> Result<login::v3::Response> {
     reject_if_delegated(&services)?;
     let body = req.body;
+    super::account::check_device_id(body.device_id.as_deref())?;
     let session = match &body.login_info {
         LoginInfo::Password(p) => match &p.identifier {
             Some(UserIdentifier::Matrix(m)) => {
                 let user_id = services.resolve_user_identifier(&m.user)?;
                 services
                     .login_with_password(
+                        &req.client,
                         &user_id,
                         &p.password,
                         body.device_id,
@@ -60,6 +62,7 @@ pub async fn login(
             Some(UserIdentifier::Email(email)) => {
                 services
                     .login_with_email(
+                        &req.client,
                         &email.address,
                         &p.password,
                         body.device_id,

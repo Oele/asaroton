@@ -9,7 +9,7 @@ use std::{
 
 use async_trait::async_trait;
 use ruma::{OwnedUserId, UserId};
-use sqlx::{Row, sqlite::SqliteRow};
+use sqlx::{Row, SqlitePool, sqlite::SqliteRow};
 
 use super::SqliteStore;
 use crate::{
@@ -22,10 +22,39 @@ use crate::{
 static FINGERPRINT: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 static DELIVERIES: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
-// The transaction serializes writes across processes. This guard lets callers in this
-// process distinguish a pending send for their proof from ordinary writer contention.
+/// A code whose mail is on its way. It is written once the mail is delivered: there is one
+/// writer, which everything else that is stored needs too.
 #[derive(Debug)]
-pub(crate) struct Reservation(u64);
+pub(crate) struct Delivery {
+    writer: SqlitePool,
+    session: ThreepidSession,
+    _reservation: Reservation,
+}
+
+impl Delivery {
+    pub(crate) async fn commit(self) -> Result<()> {
+        let session = self.session;
+        // An earlier code of the session may have been given back meanwhile: that stands.
+        sqlx::query("INSERT INTO threepid_sessions (sid, client_secret, medium, address, token_hash,
+            send_attempt, next_link, created_ts, last_sent_ts, expires_ts, validated_at, failures, purpose)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (client_secret, medium, address, purpose) DO UPDATE SET
+                sid = excluded.sid, token_hash = excluded.token_hash, send_attempt = excluded.send_attempt,
+                next_link = excluded.next_link, created_ts = excluded.created_ts, last_sent_ts = excluded.last_sent_ts,
+                expires_ts = excluded.expires_ts, validated_at = excluded.validated_at, failures = excluded.failures
+            WHERE threepid_sessions.validated_at IS NULL
+               OR threepid_sessions.expires_ts <= round(unixepoch('subsec') * 1000)")
+            .bind(session.sid).bind(session.client_secret).bind(session.medium).bind(session.address).bind(session.token_hash)
+            .bind(session.send_attempt).bind(session.next_link).bind(session.created_ts).bind(session.last_sent_ts)
+            .bind(session.expires_ts).bind(session.validated_at).bind(session.failures).bind(session.purpose.as_str())
+            .execute(&self.writer).await?;
+        Ok(())
+    }
+}
+
+// Lets one request at a time send a mail for a proof. A database has one process.
+#[derive(Debug)]
+struct Reservation(u64);
 
 impl Reservation {
     fn acquire(database: &str, session: &ThreepidSession) -> Option<Self> {
@@ -249,7 +278,7 @@ impl ThreepidStore for SqliteStore {
         let Some(reservation) = Reservation::acquire(&database, &session) else {
             return Ok(ThreepidIssue::InFlight);
         };
-        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
+        // Only read here: the one writer is not kept while the mail is on its way.
         let current = sqlx::query(
             "SELECT sid, expires_ts, validated_at, send_attempt, last_sent_ts, created_ts,
              CAST(round(unixepoch('subsec') * 1000) AS INTEGER) AS now_ms FROM threepid_sessions
@@ -259,7 +288,7 @@ impl ThreepidStore for SqliteStore {
         .bind(&session.medium)
         .bind(&session.address)
         .bind(session.purpose.as_str())
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&self.readers)
         .await?;
         if let Some(row) = current {
             let now: Ts = row.try_get("now_ms")?;
@@ -268,14 +297,12 @@ impl ThreepidStore for SqliteStore {
                 if row.try_get::<Option<Ts>, _>("validated_at")?.is_some()
                     || session.send_attempt <= row.try_get::<i64, _>("send_attempt")?
                 {
-                    tx.commit().await?;
                     return Ok(ThreepidIssue::Reuse(sid));
                 }
                 let next_send = row
                     .try_get::<Ts, _>("last_sent_ts")?
                     .saturating_add(min_resend_ms);
                 if next_send > now {
-                    tx.commit().await?;
                     return Ok(ThreepidIssue::RetryAfter(Duration::from_millis(
                         next_send.abs_diff(now),
                     )));
@@ -284,20 +311,13 @@ impl ThreepidStore for SqliteStore {
                 session.created_ts = row.try_get("created_ts")?;
             }
         }
-        sqlx::query("INSERT INTO threepid_sessions (sid, client_secret, medium, address, token_hash,
-            send_attempt, next_link, created_ts, last_sent_ts, expires_ts, validated_at, failures, purpose)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (client_secret, medium, address, purpose) DO UPDATE SET
-                sid = excluded.sid, token_hash = excluded.token_hash, send_attempt = excluded.send_attempt,
-                next_link = excluded.next_link, created_ts = excluded.created_ts, last_sent_ts = excluded.last_sent_ts,
-                expires_ts = excluded.expires_ts, validated_at = excluded.validated_at, failures = excluded.failures")
-            .bind(&session.sid).bind(session.client_secret).bind(session.medium).bind(session.address).bind(session.token_hash)
-            .bind(session.send_attempt).bind(session.next_link).bind(session.created_ts).bind(session.last_sent_ts)
-            .bind(session.expires_ts).bind(session.validated_at).bind(session.failures).bind(session.purpose.as_str())
-            .execute(&mut *tx).await?;
         Ok(ThreepidIssue::Send(ThreepidDelivery {
-            sid: session.sid,
-            transaction: ThreepidTransaction::Sqlite(tx, reservation),
+            sid: session.sid.clone(),
+            transaction: ThreepidTransaction::Sqlite(Box::new(Delivery {
+                writer: self.writer.clone(),
+                session,
+                _reservation: reservation,
+            })),
         }))
     }
 

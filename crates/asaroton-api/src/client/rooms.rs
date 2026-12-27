@@ -102,6 +102,7 @@ pub async fn create(
             acting_appservice(&services, sender).as_deref(),
         )?;
     }
+    crate::ratelimit::count_invites(&services, sender, &b.invite).await?;
     let request = CreateRoomRequest {
         creator: sender.user_id.clone(),
         room_version: parse_room_version(b.room_version.as_ref())?,

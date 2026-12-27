@@ -881,18 +881,17 @@ impl UserStore for PostgresStore {
         Ok(())
     }
 
-    async fn create_device_session(&self, session: NewDeviceSession<'_>) -> Result<()> {
-        let mut conn = self.pool.acquire().await?;
-        issue_device_session(&mut conn, session, None, None).await
+    async fn create_device_session(&self, session: NewDeviceSession<'_>) -> Result<Vec<String>> {
+        self.replace_device_session(session, None, None).await
     }
 
     async fn create_device_session_for_password(
         &self,
         session: NewDeviceSession<'_>,
         credential_version: i64,
-    ) -> Result<()> {
-        let mut conn = self.pool.acquire().await?;
-        issue_device_session(&mut conn, session, Some(credential_version), None).await
+    ) -> Result<Vec<String>> {
+        self.replace_device_session(session, None, Some(credential_version))
+            .await
     }
 
     async fn create_device_session_for_email(
@@ -900,14 +899,15 @@ impl UserStore for PostgresStore {
         session: NewDeviceSession<'_>,
         address: &str,
         credential_version: i64,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         let mut tx = self.begin().await?;
         // Address removal, password changes and deactivation lock the account first.
-        let deactivated: Option<bool> =
-            sqlx::query_scalar("SELECT is_deactivated FROM users WHERE user_id = $1 FOR SHARE")
-                .bind(session.user_id.as_str())
-                .fetch_optional(&mut *tx)
-                .await?;
+        let deactivated: Option<bool> = sqlx::query_scalar(
+            "SELECT is_deactivated FROM users WHERE user_id = $1 FOR NO KEY UPDATE",
+        )
+        .bind(session.user_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
         match deactivated {
             None => return Err(Error::StalePasswordCredential),
             Some(true) => return Err(Error::AccountDeactivated),
@@ -924,9 +924,10 @@ impl UserStore for PostgresStore {
         if owned.is_none() {
             return Err(Error::StalePasswordCredential);
         }
+        let revoked = delete_device_tokens(&mut tx, session.user_id, session.device_id).await?;
         issue_device_session(&mut tx, session, Some(credential_version), None).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(revoked.unwrap_or_default())
     }
 
     async fn create_oauth_device_session(
@@ -939,7 +940,7 @@ impl UserStore for PostgresStore {
         if has_oauth_admin_scope(scope) {
             return Err(Error::AdminGrantDenied);
         }
-        self.replace_oauth_device_session(session, client_id, scope, credential_version)
+        self.replace_device_session(session, Some((client_id, scope)), credential_version)
             .await
     }
 
@@ -975,7 +976,7 @@ impl UserStore for PostgresStore {
         {
             return Err(Error::AdminGrantDenied);
         }
-        self.replace_oauth_device_session(session, client_id, scope, credential_version)
+        self.replace_device_session(session, Some((client_id, scope)), credential_version)
             .await
     }
 
@@ -1292,11 +1293,10 @@ fn refresh_token(r: &sqlx::postgres::PgRow) -> Result<RefreshToken> {
 }
 
 impl PostgresStore {
-    async fn replace_oauth_device_session(
+    async fn replace_device_session(
         &self,
         session: NewDeviceSession<'_>,
-        client_id: &str,
-        scope: &str,
+        oauth: Option<(&str, &str)>,
         credential_version: Option<i64>,
     ) -> Result<Vec<String>> {
         let mut tx = self.begin().await?;
@@ -1311,13 +1311,7 @@ impl PostgresStore {
                 Error::AccountDeactivated
             });
         };
-        issue_device_session(
-            &mut tx,
-            session,
-            credential_version,
-            Some((client_id, scope)),
-        )
-        .await?;
+        issue_device_session(&mut tx, session, credential_version, oauth).await?;
         tx.commit().await?;
         Ok(revoked)
     }

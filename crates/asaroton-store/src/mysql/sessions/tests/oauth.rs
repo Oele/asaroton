@@ -123,9 +123,10 @@ pub(super) async fn issue(db: &dyn UserStore) {
     let stored = db.get_device(user, device).await.unwrap().unwrap();
     assert_eq!(stored.created_ts, original.created_ts);
     assert_eq!(stored.last_seen_user_agent.as_deref(), Some("test"));
-    // An ordinary login retains the OAuth credentials. A duplicate new token
+    // A login on another device leaves the OAuth credentials. A duplicate new token
     // rolls the entire subsequent OAuth replacement back.
-    db.create_device_session(session(user, device, None, "classic-a", Some("classic-r")))
+    let classic = device_id!("Classic");
+    db.create_device_session(session(user, classic, None, "classic-a", Some("classic-r")))
         .await
         .unwrap();
     db.create_device_session(session(user, device_id!("Other"), None, "occupied", None))

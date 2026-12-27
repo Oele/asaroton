@@ -8,6 +8,10 @@ password (`/account/3pid/add`), shows in `/account/3pid` and comes off again
 by `send_attempt`; wrong codes run out; a deactivated account frees its addresses; a
 `next_link` over 2048 bytes is refused (tracker #146).
 
+A mailbox gets one mail a minute, whoever asks for it, and takes twenty wrong codes over all
+sessions together; after that a session takes one, so that the right code still works at once.
+Codes that are given back count apart from logins and registrations (tracker #630).
+
 The lab sends its mail into a directory (`transport = "directory"`); the test reads the codes
 from there.
 
@@ -17,7 +21,7 @@ Usage: scripts/emailtest.py [--keep]
 """
 import email, glob, json, os, re, tempfile, urllib.error, urllib.parse, urllib.request
 
-from fedlab import check, run_lab
+from fedlab import changed, check, run_lab
 
 MAILDIR = tempfile.mkdtemp(prefix="emailtest-mail-")
 SUBMIT = "/_matrix/client/unstable/add_threepid/email/submit_token"
@@ -103,6 +107,17 @@ def run(hs, peers):
     })
     check(st == 200 and signed_in.get("user_id") == alice, "classic email sign-in works with only mail configured")
 
+    # One mail a minute to a mailbox. The server keeps that in memory: a new one has not counted yet.
+    def restart(**config):
+        hs.stop()
+        hs.start(**config)
+
+    before = len(mails())
+    st, r = request(b_token, "ANN@example.org", "secret-b1", 1)
+    check(st == 429 and 0 < r.get("retry_after_ms", 0) <= 60_000 and len(mails()) == before,
+          f"somebody else who asks for the same address waits for the minute as well ({st}, {r})")
+    restart()
+
     # One account per address.
     st, r = request(b_token, "ANN@example.org", "secret-b1", 1)
     st2, r2 = request(b_token, "nobody@example.org", "secret-b0", 1)
@@ -134,6 +149,25 @@ def run(hs, peers):
     st, r = submit(sid3, "secret-b3", code3)
     check(st == 400, f"after five wrong codes even the right one is refused ({st})")
 
+    # Also over all sessions of an address: more of them, which would take minutes to ask for.
+    columns = "medium, address, token_hash, send_attempt, next_link, created_ts, last_sent_ts, expires_ts, validated_at, purpose"
+    for n in range(4, 9):
+        assert changed(f"INSERT INTO threepid_sessions (sid, client_secret, failures, {columns}) "
+                       f"SELECT 'spare-{n}', 'secret-b{n}0', 0, {columns} FROM threepid_sessions WHERE sid = '{sid3}'") == 1
+    st, r = submit("spare-4", "secret-b40", code3)
+    check(st == 200, f"another session for that address takes the right one ({st})")
+    for n in range(5, 8):
+        got = [submit(f"spare-{n}", f"secret-b{n}0", bad)[0] for _ in range(4 if n == 7 else 5)]
+    st, r = submit("spare-7", "secret-b70", code3)
+    check(got == [400] * 4 and st == 200, f"nineteen wrong ones for an address are as good as none ({st}, {r})")
+    submit("spare-8", "secret-b80", bad)
+    st, r = submit("spare-8", "secret-b80", code3)
+    check(st == 400 and "Too many" in r.get("error", ""), f"but after twenty a session takes one ({st}, {r})")
+    assert changed("UPDATE threepid_sessions SET failures = 0 WHERE sid = 'spare-8'") == 1
+    st, r = submit("spare-8", "secret-b80", code3)
+    check(st == 200, f"so the right one still works at the first try ({st}, {r})")
+    restart()
+
     # Off again, and freed by deactivation.
     st, r = hs.req("POST", "/_matrix/client/v3/account/3pid/delete", {"medium": "email", "address": "Ann@Example.org"}, a_token)
     check(st == 200 and r.get("id_server_unbind_result") == "no-support", f"Alice takes her address off ({st}, {r})")
@@ -161,6 +195,18 @@ def run(hs, peers):
           f"a next_link of 2049 bytes is refused, without a mail ({st}, {r.get('errcode')})")
     st, r = with_link("secret-n2", long_link[:2048])
     check(st == 200 and len(mails()) == before + 1, f"one of 2048 bytes is taken ({st}, {r.get('errcode')})")
+
+    restart(rate_limits="enabled = true\n[rate_limiting.logins]\nper_second = 0.01\nburst = 3\n"
+                        "[rate_limiting.registrations]\nper_second = 0.01\nburst = 2")
+    st, r = request(a_token, "last@example.org", "secret-a3", 1)
+    code = mails()[-1]["code"]
+    tries = [submit(r["sid"], "secret-a3", "none")[0] for _ in range(2)] + [submit(r["sid"], "secret-a3", code)[0]]
+    check(tries == [400, 400, 200], f"codes are given back ({tries})")
+    st, r = submit(r["sid"], "secret-a3", code)
+    check(st == 429 and r.get("errcode") == "M_LIMIT_EXCEEDED", f"as often as one can log in ({st}, {r.get('errcode')})")
+    st, _ = request(a_token, "later@example.org", "secret-a4", 1)
+    st2, _ = hs.req("POST", "/_matrix/client/v3/login", {"type": "m.login.password", "password": "pwpwpwpw", "identifier": {"type": "m.id.user", "user": alice}})
+    check(st == st2 == 200, f"which leaves the logins and the requests for a mail as they were ({st}, {st2})")
 
 
 if __name__ == "__main__":

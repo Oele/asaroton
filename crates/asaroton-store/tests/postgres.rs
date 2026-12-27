@@ -4306,14 +4306,14 @@ async fn assert_token_pair_grant(
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn oauth_and_classic_grants_follow_their_own_tokens_on_a_shared_device(pool: PgPool) {
+async fn oauth_and_classic_grants_follow_their_own_tokens(pool: PgPool) {
     use asaroton_store::{NewDeviceSession, RefreshRotation, TokenGrant};
 
     let store = PostgresStore::from_pool(pool.clone());
     create_refreshable_session(&store).await;
-    let session = |access_token, refresh_token| NewDeviceSession {
+    let session = |device_id, access_token, refresh_token| NewDeviceSession {
         user_id: user_id!("@alice:example.org"),
-        device_id: device_id!("TABLET"),
+        device_id,
         display_name: None,
         access_token,
         access_expires_ts: Some(now_ts() + 60_000),
@@ -4326,7 +4326,7 @@ async fn oauth_and_classic_grants_follow_their_own_tokens_on_a_shared_device(poo
     };
     store
         .create_oauth_device_session(
-            session("oauth-access", "oauth-refresh"),
+            session(device_id!("TABLET"), "oauth-access", "oauth-refresh"),
             "reader",
             scope,
             None,
@@ -4334,8 +4334,13 @@ async fn oauth_and_classic_grants_follow_their_own_tokens_on_a_shared_device(poo
         .await
         .unwrap();
     store
-        .create_device_session(session("classic-access", "classic-refresh"))
+        .create_device_session(session(
+            device_id!("PHONE"),
+            "classic-access",
+            "classic-refresh",
+        ))
         .await
+        .map(|revoked| assert_eq!(revoked, ["access0"], "signed in to it before"))
         .unwrap();
 
     for (access, refresh, next_access, next_refresh, expected) in [

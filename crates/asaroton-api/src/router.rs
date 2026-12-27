@@ -127,10 +127,15 @@ pub fn build_router(state: AppState) -> Router {
 /// requests in the homeserver journal under the configured mount path.
 pub fn build_router_with_oauth(state: AppState, path: &str, oauth: Router) -> Router {
     let app = build_router(state.clone());
-    let logged = oauth.layer(axum::middleware::from_fn_with_state(
-        (state, std::sync::Arc::<str>::from(path)),
-        crate::request_log::oauth_middleware,
-    ));
+    let logged = oauth
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::ratelimit::with_page_client,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            (state, std::sync::Arc::<str>::from(path)),
+            crate::request_log::oauth_middleware,
+        ));
     app.nest(path, logged)
 }
 

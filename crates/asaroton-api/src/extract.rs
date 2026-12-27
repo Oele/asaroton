@@ -215,13 +215,10 @@ async fn body_text(
     let mut chunks = body.into_data_stream();
     let mut bytes = BytesMut::new();
     let mut place = None;
-    let mut until = None;
+    let mut until = tokio::time::Instant::now() + among.time;
     loop {
-        let chunk = match until {
-            None => chunks.next().await,
-            Some(until) => (tokio::time::timeout_at(until, chunks.next()).await)
-                .map_err(|_| not_now("The request body took too long to arrive."))?,
-        };
+        let chunk = (tokio::time::timeout_at(until, chunks.next()).await)
+            .map_err(|_| not_now("The request body took too long to arrive."))?;
         let Some(chunk) = chunk else { break };
         let chunk = chunk.map_err(|e| Error::unknown(e.to_string()))?;
         let length = bytes.len() + chunk.len();
@@ -232,13 +229,15 @@ async fn body_text(
         if length > SMALL_BODY {
             let first = place.is_none();
             place = Place::take(place, among, length).await?;
-            if first
-                && let Some(place) = &mut place
-                && let Some(sender) = sender
-            {
-                place.is_of(sender)?;
+            if first {
+                if let Some(place) = &mut place
+                    && let Some(sender) = sender
+                {
+                    place.is_of(sender)?;
+                }
+                // The wait for its place does not count.
+                until = tokio::time::Instant::now() + among.time;
             }
-            until.get_or_insert_with(|| tokio::time::Instant::now() + among.time);
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -270,6 +269,8 @@ pub struct Ruma<T> {
     /// The authenticated remote server, for federation endpoints (filled in by the federation
     /// layer in a later phase).
     pub origin: Option<OwnedServerName>,
+    /// The address that the client is counted by.
+    pub client: String,
     /// The body, when it is small enough to be had as a JSON value ([`Ruma::json`]).
     raw: Option<Bytes>,
     /// The body's length.
@@ -499,6 +500,83 @@ pub(crate) fn acting_as(query: Option<&str>) -> Option<String> {
     query?.split('&').find_map(user)
 }
 
+/// The sender of a request that shows this session's token: an application service may act as any
+/// user in its namespaces (`?user_id=`), and as one of that user's devices (`?device_id=`, v1.17).
+/// Refused for an account that is locked, unless `even_locked`.
+async fn acting_sender(
+    services: &AppState,
+    mut sender: Sender,
+    query: Option<&str>,
+    even_locked: bool,
+) -> Result<Sender, Error> {
+    if let Some(as_id) = sender.appservice_id.clone()
+        && let Some(raw_user) = acting_as(query)
+    {
+        let user = ruma::OwnedUserId::try_from(raw_user.as_str())
+            .map_err(|_| Error::invalid_param("Invalid user_id."))?;
+        let Some(appservice) = services.appservices.by_id(&as_id) else {
+            return Err(Error::forbidden("Unknown appservice."));
+        };
+        let account = services.ensure_appservice_user(&appservice, &user).await?;
+        // A deactivated account acts no more, through an appservice neither (tracker #153).
+        if account.is_deactivated {
+            return Err(AuthError::Deactivated.into());
+        }
+        // The account acted as may be locked or suspended itself.
+        sender.locked = account.is_locked;
+        sender.suspended = account.is_suspended;
+        sender.shadow_banned |= services.store.is_shadow_banned(&user).await?;
+        sender.user_id = user;
+    }
+    if sender.locked && !even_locked {
+        return Err(AuthError::Locked.into());
+    }
+    // It makes the devices itself, with `PUT /devices/{deviceId}` or by logging in.
+    if sender.appservice_id.is_some()
+        && let Some(raw_device) = query
+            .into_iter()
+            .flat_map(|query| query.split('&'))
+            .find_map(|kv| {
+                kv.strip_prefix("device_id=")
+                    .or_else(|| kv.strip_prefix("org.matrix.msc3202.device_id="))
+            })
+            .and_then(percent_decode)
+        && !raw_device.is_empty()
+    {
+        let device_id = ruma::OwnedDeviceId::from(raw_device);
+        let known = services
+            .store
+            .get_device(&sender.user_id, &device_id)
+            .await?;
+        if known.is_none() {
+            return Err(Error::matrix(
+                ErrorKind::UnknownDevice,
+                StatusCode::BAD_REQUEST,
+                "The user has no such device.",
+            ));
+        }
+        sender.device_id = Some(device_id);
+    }
+    Ok(sender)
+}
+
+/// The sender of a request to a handler that does not use [`Ruma`], as that finds it.
+pub(crate) async fn authenticate_headers(
+    services: &AppState,
+    headers: &http::HeaderMap,
+    query: Option<&str>,
+) -> Result<Sender, Error> {
+    let token = token_from(headers, query).ok_or_else(Error::missing_token)?;
+    let sender = match services.auth.authenticate_allowing_locked(&token).await {
+        Ok(sender) => sender,
+        Err(AuthError::UnknownToken { soft_logout }) => {
+            return Err(Error::unknown_token(soft_logout));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    acting_sender(services, sender, query, false).await
+}
+
 /// The signed-in user of a request to an endpoint that ruma declares without authentication,
 /// for the few where a token still matters when there is one (client `GET /publicRooms` that
 /// names another server). `None` without a token; an unknown token is an error, as elsewhere.
@@ -572,6 +650,8 @@ where
         // --- authentication -------------------------------------------------------------
         let auth = auth_kind::<T>();
         let token = extract_token(&req);
+        let forwarded = services.config.rate_limits.trust_x_forwarded_for;
+        let client = crate::ratelimit::client_of(req.headers(), req.extensions(), forwarded);
         let req = if auth != Auth::Server && token.is_some() {
             req.map(ReadAway::unless_empty)
         } else {
@@ -627,58 +707,15 @@ where
             ));
         }
         note(sender.as_ref());
-        // Appservices act as any user in their namespaces via `?user_id=`.
-        let mut sender = sender;
-        if let Some(s) = sender.as_mut()
-            && let Some(as_id) = s.appservice_id.clone()
-            && let Some(raw_user) = acting_as(req.uri().query())
-        {
-            let user = ruma::OwnedUserId::try_from(raw_user.as_str())
-                .map_err(|_| Error::invalid_param("Invalid user_id."))?;
-            let Some(appservice) = services.appservices.by_id(&as_id) else {
-                return Err(Error::forbidden("Unknown appservice."));
-            };
-            let account = services.ensure_appservice_user(&appservice, &user).await?;
-            // A deactivated account acts no more, through an appservice neither (tracker #153).
-            if account.is_deactivated {
-                return Err(AuthError::Deactivated.into());
-            }
-            // The account acted as may be locked or suspended itself.
-            s.locked = account.is_locked;
-            s.suspended = account.is_suspended;
-            s.shadow_banned |= services.store.is_shadow_banned(&user).await?;
-            s.user_id = user;
-        }
         // A locked account may only log out; everything else is a soft logout with
         // `M_USER_LOCKED` (Matrix v1.12). Checked here, for every endpoint at once.
-        if sender.as_ref().is_some_and(|s| s.locked) && !allowed_when_locked::<T>() {
-            return Err(AuthError::Locked.into());
-        }
-        // ... and as a specific device of that user via `?device_id=` (v1.17). They make the
-        // devices themselves, with `PUT /devices/{deviceId}` or by logging in.
-        if let Some(s) = sender.as_mut()
-            && s.appservice_id.is_some()
-            && let Some(query) = req.uri().query()
-            && let Some(raw_device) = query
-                .split('&')
-                .find_map(|kv| {
-                    kv.strip_prefix("device_id=")
-                        .or_else(|| kv.strip_prefix("org.matrix.msc3202.device_id="))
-                })
-                .and_then(percent_decode)
-            && !raw_device.is_empty()
-        {
-            let device_id = ruma::OwnedDeviceId::from(raw_device);
-            let known = services.store.get_device(&s.user_id, &device_id).await?;
-            if known.is_none() {
-                return Err(Error::matrix(
-                    ruma::api::error::ErrorKind::UnknownDevice,
-                    http::StatusCode::BAD_REQUEST,
-                    "The user has no such device.",
-                ));
+        let sender = match sender {
+            Some(s) => {
+                let query = req.uri().query();
+                Some(acting_sender(services, s, query, allowed_when_locked::<T>()).await?)
             }
-            s.device_id = Some(device_id);
-        }
+            None => None,
+        };
 
         // --- path args ------------------------------------------------------------------
         let (mut parts, body) = req.into_parts();
@@ -805,6 +842,7 @@ where
             body,
             sender,
             origin,
+            client,
             raw,
             raw_len,
             query,
@@ -1028,6 +1066,18 @@ mod tests {
         let place = place.shrink(2 * MEMORY_UNIT + 1).unwrap();
         assert_eq!(place.slots.num_permits(), 3);
         assert!(place.shrink(1000).is_none());
+    }
+
+    /// Also of a body that stays small.
+    #[tokio::test(start_paused = true)]
+    async fn a_body_has_to_arrive_in_time() {
+        use super::{Body, Bytes, OF_USERS, body_text};
+        use futures::{StreamExt as _, stream};
+        let begun = tokio::time::Instant::now();
+        let start = stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"{"))]);
+        let body = Body::from_stream(start.chain(stream::pending()));
+        assert!(body_text(body, 1000, &OF_USERS, None).await.is_err());
+        assert!(begun.elapsed() >= OF_USERS.time);
     }
 
     /// The endpoints the spec lists as ones the server ACL MUST protect are protected by the

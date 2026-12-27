@@ -8,7 +8,8 @@ User-Interactive Authentication (it has no password to give). A device that the 
 have gives 400 M_UNKNOWN_DEVICE and is not made (tracker #479). A normal user still needs UIA
 to delete a device, and the access token of a user the bridge registered gives no appservice
 powers (before 2026-11-28 it could act as any user in the namespace). The bridge cannot act as a
-user of its namespace that was deactivated (tracker #153).
+user of its namespace that was deactivated (tracker #153), locked or suspended. It acts as a user on
+delayed events, profile fields, account data and media too (tracker #633).
 
     ASAROTON_BIN=target/debug/asaroton python3 scripts/appservicedevicetest.py
 """
@@ -110,6 +111,47 @@ def run(hs, peers):
     check(st == 401 and r.get("flows"), f"and deleting a device asks for UIA ({st}, {sorted(r)})")
     st, r = hs.req("POST", "/_matrix/client/v3/register", {"type": "m.login.application_service", "username": "bridge_carl"}, alice_token)
     check(st != 200, f"and it cannot register users as the appservice ({st}, {r.get('errcode')})")
+
+    print("-- the bridge acts as its user on every endpoint")
+    v3 = "/_matrix/client/v3"
+    _, r = hs.req("POST", f"{v3}/createRoom?{as_user}", {}, AS_TOKEN)
+    room = q(r["room_id"])
+    st, r = hs.req("PUT", f"{v3}/rooms/{room}/delayed_event/m.room.message/t1?{as_user}",
+                   {"delay_ms": 60000, "content": {"msgtype": "m.text", "body": "later"}}, AS_TOKEN)
+    delay = r.get("delay_id")
+    check(st == 200 and delay, f"it schedules a delayed event in the user's room, which its own user is not in ({st}, {r})")
+    delayed = f"/_matrix/client/v1/delayed_events/{delay}"
+    st, r = hs.req("GET", f"{delayed}?{as_user}", None, AS_TOKEN)
+    st2, _ = hs.req("GET", delayed, None, AS_TOKEN)
+    check(st == 200 and st2 == 404, f"which is the user's, not its own ({st}, {st2})")
+    st, _ = hs.req("POST", f"{delayed}/send?{as_user}", {}, AS_TOKEN)
+    _, r = hs.req("GET", f"{v3}/rooms/{room}/messages?dir=b&limit=1&{as_user}", None, AS_TOKEN)
+    last = (r.get("chunk") or [{}])[0]
+    check(st == 200 and last.get("sender") == user and last.get("content", {}).get("body") == "later",
+          f"and is sent by the user ({st}, {last.get('sender')})")
+    field = f"{v3}/profile/{q(user)}/org.example.shoe_size"
+    st, r = hs.req("PUT", f"{field}?{as_user}", {"org.example.shoe_size": 42}, AS_TOKEN)
+    _, r2 = hs.req("GET", field, None, AS_TOKEN)
+    check(st == 200 and r2.get("org.example.shoe_size") == 42, f"it sets a field of the user's profile ({st}, {r}, {r2})")
+    data = f"user/{q(user)}/account_data/org.example.note"
+    hs.req("PUT", f"{v3}/{data}?{as_user}", {"a": 1}, AS_TOKEN)
+    st, r = hs.req("DELETE", f"/_matrix/client/unstable/org.matrix.msc3391/{data}?{as_user}", None, AS_TOKEN)
+    check(st == 200, f"it removes account data of the user ({st}, {r})")
+    _, r = hs.req("POST", f"/_matrix/media/v3/upload?{as_user}", {"some": "file"}, AS_TOKEN)
+    media = r["content_uri"].removeprefix("mxc://")
+    st, r = hs.req("DELETE", f"/_matrix/client/unstable/org.matrix.msc2278/media/{media}?{as_user}", None, AS_TOKEN)
+    st2, _ = hs.req("GET", f"/_matrix/client/v1/media/download/{media}", None, AS_TOKEN)
+    check(st == 200 and st2 == 404, f"it deletes a file that the user uploaded ({st}, {r}, {st2})")
+    st, r = hs.req("GET", f"/_matrix/client/v1/mutual_rooms?{as_user}", None, AS_TOKEN)
+    check(st == 200 and r == {"joined": []}, f"where user_id is whom the request is about, it asks for itself ({st}, {r})")
+    users, put = base("users"), lambda: hs.req("PUT", f"{field}?{as_user}", {"org.example.shoe_size": 43}, AS_TOKEN)
+    for column, code in ("is_suspended", "M_USER_SUSPENDED"), ("is_locked", "M_USER_LOCKED"):
+        query(f"UPDATE {users} SET {column} = true WHERE user_id = '{user}'")
+        st, r = put()
+        query(f"UPDATE {users} SET {column} = false WHERE user_id = '{user}'")
+        check(r.get("errcode") == code, f"but not as one that may not act itself ({st}, {r.get('errcode')})")
+    st, r = put()
+    check(st == 200, f"until it may again ({st}, {r})")
 
     print("-- a deactivated user is not acted as")
     bob = f"@bridge_bob:{SERVER_NAME}"

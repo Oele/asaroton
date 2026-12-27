@@ -13,7 +13,7 @@ use asaroton_service::{
 use asaroton_store::{RegistrationEmail, ThreepidPurpose};
 use ruma::api::error::ErrorKind;
 use ruma::{
-    MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, UInt,
+    DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, UInt,
     api::client::{
         account::{
             add_3pid, change_password, check_registration_token_validity, deactivate, delete_3pid,
@@ -76,6 +76,18 @@ async fn uia_unless_appservice(
         return Ok(());
     }
     uia_for_sender(services, sender, operation, auth).await?;
+    Ok(())
+}
+
+/// The longest device ID that a client may choose, the same as with OAuth.
+const MAX_DEVICE_ID_BYTES: usize = 255;
+
+pub(super) fn check_device_id(device_id: Option<&DeviceId>) -> Result<()> {
+    if device_id.is_some_and(|id| id.as_str().len() > MAX_DEVICE_ID_BYTES) {
+        return Err(Error::invalid_param(format!(
+            "A device ID may take at most {MAX_DEVICE_ID_BYTES} bytes."
+        )));
+    }
     Ok(())
 }
 
@@ -151,6 +163,7 @@ async fn register_account(
     req: Ruma<register::v3::Request>,
 ) -> Result<register::v3::Response> {
     let body = req.body;
+    check_device_id(body.device_id.as_deref())?;
 
     // With delegated authentication only appservices register users here.
     if services.mas.is_some() && body.login_type != Some(register::LoginType::ApplicationService) {
@@ -253,6 +266,11 @@ async fn register_account(
         ));
     }
 
+    // And that the password will not do, before the stages: they are gone through once.
+    if let Some(password) = &body.password {
+        services.validate_registration_password(password)?;
+    }
+
     let terms = services.config.registration_terms.as_ref();
     let mut stages = Vec::new();
     if terms.is_some() {
@@ -346,31 +364,45 @@ async fn register_account(
         }
     };
 
-    let Some(password) = body.password.clone() else {
-        return Err(Error::missing_param("Missing password."));
+    let invitation = evidence
+        .get(&AuthType::RegistrationToken)
+        .map(String::as_str);
+    let registered = match body.password.clone() {
+        Some(password) => {
+            let registration = Registration {
+                localpart: body.username.clone(),
+                password: Some(password),
+                upgrades_guest,
+                ..Registration::default()
+            };
+            services
+                .register_public(
+                    registration,
+                    invitation,
+                    evidence.get(&AuthType::Terms).map(String::as_str),
+                    email
+                        .as_ref()
+                        .map(|proof| RegistrationEmail::ClassicSession {
+                            sid: &proof.sid,
+                            client_secret: &proof.client_secret,
+                        }),
+                )
+                .await
+                .map_err(Error::from)
+        }
+        None => Err(Error::missing_param("Missing password.")),
     };
-    let registration = Registration {
-        localpart: body.username.clone(),
-        password: Some(password),
-        upgrades_guest,
-        ..Registration::default()
+    let user = match registered {
+        Ok(user) => user,
+        Err(e) => {
+            release_claim(&services, invitation).await;
+            return Err(e);
+        }
     };
-    let user = services
-        .register_public(
-            registration,
-            evidence
-                .get(&AuthType::RegistrationToken)
-                .map(String::as_str),
-            evidence.get(&AuthType::Terms).map(String::as_str),
-            email
-                .as_ref()
-                .map(|proof| RegistrationEmail::ClassicSession {
-                    sid: &proof.sid,
-                    client_secret: &proof.client_secret,
-                }),
-        )
-        .await?;
     let answer = finish_registration(&services, user.user_id, &body).await?;
+    if answer.access_token.is_some() {
+        services.signed_in_from(&answer.user_id, &req.client);
+    }
     // Kept under the ID this server gave out, so not found under one that a client made up:
     // two clients may make up the same.
     if let Some(request) = request {
@@ -477,6 +509,18 @@ async fn registration_claim(
     }
 }
 
+/// The place that [`registration_claim`] reserved is free again when no account came of it: the
+/// next attempt is another session.
+async fn release_claim(services: &Services, invitation: Option<&str>) {
+    if let Some((digest, session)) = invitation.and_then(|claim| claim.split_once(':'))
+        && let Err(error) = (services.store)
+            .release_registration_token(digest, session)
+            .await
+    {
+        tracing::warn!(%error, "a place of a registration token stays reserved until its time is up");
+    }
+}
+
 /// A point-in-time check. Account creation rechecks and consumes the invitation in one transaction.
 async fn valid_invitation_digest(services: &Services, token: &str) -> Result<Option<String>> {
     if token.is_empty() || token.len() > 64 {
@@ -571,6 +615,7 @@ pub async fn request_registration_email_token(
     let b = &req.body;
     let done = services
         .request_email_token(
+            &req.client,
             ThreepidPurpose::Registration,
             b.client_secret.as_str(),
             &b.email,
@@ -594,6 +639,7 @@ pub async fn request_3pid_email_token(
     let b = &req.body;
     let done = services
         .request_email_token(
+            &req.client,
             ThreepidPurpose::Add,
             b.client_secret.as_str(),
             &b.email,
@@ -876,6 +922,7 @@ pub async fn update_device(
             let Some(service) = super::rooms::acting_appservice(&services, req.sender()?) else {
                 return Err(Error::not_found("Device not found."));
             };
+            check_device_id(Some(&req.body.device_id))?;
             // The service's own user has no account before its first use.
             services.ensure_appservice_user(&service, user_id).await?;
             services
@@ -1027,11 +1074,20 @@ pub async fn get_profile_field(
 pub async fn set_profile_field(
     axum::extract::State(services): axum::extract::State<AppState>,
     headers: axum::http::HeaderMap,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     axum::extract::Path((user_id, key)): axum::extract::Path<(String, String)>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    match set_profile_field_inner(&services, &headers, &user_id, &key, &body).await {
+    match set_profile_field_inner(
+        &services,
+        (&headers, query.as_deref()),
+        &user_id,
+        &key,
+        &body,
+    )
+    .await
+    {
         Ok(()) => {
             let mut resp = axum::Json(serde_json::json!({})).into_response();
             crate::extract::add_cors(resp.headers_mut());
@@ -1043,12 +1099,12 @@ pub async fn set_profile_field(
 
 async fn set_profile_field_inner(
     services: &AppState,
-    headers: &axum::http::HeaderMap,
+    (headers, query): (&axum::http::HeaderMap, Option<&str>),
     user_id: &str,
     key: &str,
     body: &[u8],
 ) -> Result<()> {
-    let sender = authenticate_headers(services, headers).await?;
+    let sender = crate::extract::authenticate_headers(services, headers, query).await?;
     if sender.shadow_banned {
         return Ok(());
     }
@@ -1173,20 +1229,6 @@ pub async fn delete_profile_field(
     let mut resp = axum::Json(serde_json::json!({})).into_response();
     crate::extract::add_cors(resp.headers_mut());
     Ok(resp)
-}
-
-/// Bearer authentication for raw handlers.
-pub(crate) async fn authenticate_headers(
-    services: &AppState,
-    headers: &axum::http::HeaderMap,
-) -> Result<asaroton_auth::Sender> {
-    let token = headers
-        .get(http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .map(str::trim)
-        .ok_or_else(Error::missing_token)?;
-    Ok(services.auth.authenticate(token).await?)
 }
 
 pub async fn get_display_name(

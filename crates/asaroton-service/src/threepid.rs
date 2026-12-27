@@ -3,7 +3,10 @@
 //! code back (or opens the link in the mail), and the client adds the validated address to the
 //! account with the user's password. An address belongs to at most one account.
 
-use std::{fmt::Write as _, time::Duration};
+use std::{
+    fmt::Write as _,
+    time::{Duration, Instant},
+};
 
 use asaroton_store::{
     ThreepidBinding, ThreepidConfirmation, ThreepidIssue, ThreepidPurpose, ThreepidSession,
@@ -12,17 +15,70 @@ use asaroton_store::{
 use ruma::{OwnedUserId, UserId, api::error::ErrorKind};
 use sha2::{Digest, Sha256};
 
-use crate::{Error, Result, Services};
+use crate::{
+    Error, Result, Services,
+    allowances::{Allowance, Allowances},
+};
 
 /// How long a code works.
 const SESSION_LIFETIME_MS: i64 = 60 * 60 * 1000;
-/// The least time between two mails to one address.
+/// The least time between two mails for one session, also after a restart.
 const RESEND_AFTER_MS: i64 = 60 * 1000;
-/// A delivery keeps its proof transaction open until the mail transport acknowledges it.
+/// A delivery keeps its session to itself, and on PostgreSQL and MySQL a connection to the
+/// database, until the mail transport acknowledges it.
 static DELIVERY_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Wrong codes a session takes before it is spent.
 const MAX_FAILURES: i32 = 5;
+
+/// What is counted for a mailbox over all sessions, whoever asks for them and for what. Kept for
+/// as long as it takes to refill, so there are no more of these than mails that went out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Counted {
+    /// The mails to it.
+    Mail,
+    /// Those that one client asked for, which leaves most of the minutes to others.
+    MailForClient,
+    /// Wrong codes. After too many each session takes one, instead of [`MAX_FAILURES`].
+    WrongCode,
+}
+
+impl Counted {
+    const fn allowance(self) -> Allowance {
+        let (at_once, every) = match self {
+            Self::Mail => (1, Duration::from_mins(1)),
+            Self::MailForClient => (5, Duration::from_mins(12)),
+            Self::WrongCode => (20, Duration::from_mins(72)),
+        };
+        Allowance { at_once, every }
+    }
+}
+
+pub(crate) type MailCounts = Allowances<(Counted, String)>;
+
+/// A mailbox as it is counted. Signup keeps the case, but hardly any mail server tells two
+/// mailboxes apart by it.
+fn counted_mailbox(address: &str) -> String {
+    address.to_lowercase()
+}
+
+/// Counts a mail that `client` asks for, or says how long until it may go out.
+fn count_mail(
+    counts: &MailCounts,
+    mailbox: String,
+    client: &str,
+    now: Instant,
+) -> std::result::Result<[(Counted, String); 2], Duration> {
+    let of_client = (Counted::MailForClient, format!("{mailbox} {client}"));
+    let of_all = (Counted::Mail, mailbox);
+    counts.take_at(of_client.clone(), of_client.0.allowance(), now)?;
+    if let Err(wait) = counts.take_at(of_all.clone(), of_all.0.allowance(), now) {
+        counts.give_back(&of_client);
+        return Err(wait);
+    }
+    Ok([of_client, of_all])
+}
+const UNKNOWN_CODE: &str = "Unknown or expired verification. Ask for a new code.";
 pub const MEDIUM_EMAIL: &str = "email";
 /// Where clients send the code back (`submit_url`), below the public base URL.
 pub const SUBMIT_PATH: &str = "/_matrix/client/unstable/add_threepid/email/submit_token";
@@ -113,8 +169,10 @@ pub fn email_lookup_address(address: &str) -> String {
 impl Services {
     /// Mails a code for adding an email address or creating an account. Retries with the
     /// same purpose, client secret, address and send attempt return the existing session.
+    /// `client` is the address that the request is counted by.
     pub async fn request_email_token(
         &self,
+        client: &str,
         purpose: ThreepidPurpose,
         client_secret: &str,
         raw_email: &str,
@@ -185,6 +243,14 @@ impl Services {
             ThreepidIssue::RetryAfter(delay) => return Err(retry_delivery(delay)),
             ThreepidIssue::Send(delivery) => delivery,
         };
+        let mailbox = counted_mailbox(&email);
+        let counted = match count_mail(&self.mail_counts, mailbox, client, Instant::now()) {
+            Ok(counted) => counted,
+            Err(wait) => {
+                delivery.rollback().await?;
+                return Err(retry_delivery(wait));
+            }
+        };
         let sid = &delivery.sid;
         let link = format!(
             "{submit_url}?sid={}&client_secret={}&token={token}",
@@ -224,10 +290,12 @@ impl Services {
         {
             Ok(Ok(())) => {}
             Err(_) => {
+                self.no_mail(&counted);
                 delivery.rollback().await?;
                 return Err(Error::internal("Verification mail delivery timed out."));
             }
             Ok(Err(err)) => {
+                self.no_mail(&counted);
                 delivery.rollback().await?;
                 return Err(err);
             }
@@ -238,6 +306,13 @@ impl Services {
         Ok(TokenRequested { sid, submit_url })
     }
 
+    /// The mail did not go out: the next one need not wait for it.
+    fn no_mail(&self, counted: &[(Counted, String)]) {
+        for key in counted {
+            self.mail_counts.give_back(key);
+        }
+    }
+
     /// Checks a mailed code. Returns the session's `next_link` once validated.
     pub async fn submit_email_token(
         &self,
@@ -245,15 +320,24 @@ impl Services {
         client_secret: &str,
         token: &str,
     ) -> Result<Option<String>> {
-        let message = match self
+        let session = self.store.threepid_session(sid).await?;
+        let Some(session) = session.filter(|s| s.client_secret == client_secret) else {
+            return Err(threepid_error(ErrorKind::ThreepidAuthFailed, UNKNOWN_CODE));
+        };
+        // Counted as a wrong one until it turns out right: many may come at the same time.
+        let key = (Counted::WrongCode, counted_mailbox(&session.address));
+        let counted = (self.mail_counts.take(key.clone(), key.0.allowance())).is_ok();
+        let max_failures = if counted { MAX_FAILURES } else { 1 };
+        let confirmation = self
             .store
-            .confirm_threepid_session(sid, client_secret, &digest(token.trim()), MAX_FAILURES)
-            .await?
-        {
+            .confirm_threepid_session(sid, client_secret, &digest(token.trim()), max_failures)
+            .await?;
+        if counted && confirmation != ThreepidConfirmation::WrongCode {
+            self.mail_counts.give_back(&key);
+        }
+        let message = match confirmation {
             ThreepidConfirmation::Confirmed(next) => return Ok(next),
-            ThreepidConfirmation::UnknownOrExpired => {
-                "Unknown or expired verification. Ask for a new code."
-            }
+            ThreepidConfirmation::UnknownOrExpired => UNKNOWN_CODE,
             ThreepidConfirmation::TooManyFailures => "Too many wrong codes. Ask for a new one.",
             ThreepidConfirmation::WrongCode => "That code is not right.",
         };
@@ -284,10 +368,9 @@ impl Services {
             .await
         {
             Ok(ThreepidBinding::Bound) => Ok(()),
-            Ok(ThreepidBinding::UnknownOrExpired) => Err(threepid_error(
-                ErrorKind::ThreepidAuthFailed,
-                "Unknown or expired verification. Ask for a new code.",
-            )),
+            Ok(ThreepidBinding::UnknownOrExpired) => {
+                Err(threepid_error(ErrorKind::ThreepidAuthFailed, UNKNOWN_CODE))
+            }
             Ok(ThreepidBinding::Unconfirmed) => Err(threepid_error(
                 ErrorKind::ThreepidAuthFailed,
                 "The address has not been confirmed yet: give the code from the mail first.",
@@ -354,7 +437,31 @@ fn percent(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalise_email, registration_email};
+    use super::*;
+
+    #[test]
+    fn a_mailbox_gets_a_mail_a_minute_and_no_client_takes_them_all() {
+        let counts = MailCounts::default();
+        let start = Instant::now();
+        let ask = |client, second| {
+            let now = start + Duration::from_secs(second);
+            count_mail(&counts, counted_mailbox("Ann@example.org"), client, now).map(drop)
+        };
+        assert_eq!(ask("192.0.2.1", 0), Ok(()));
+        assert_eq!(ask("192.0.2.2", 20), Err(Duration::from_secs(40)));
+        // One that did not go out is not waited for.
+        let bob = || count_mail(&counts, "bob@example.org".into(), "192.0.2.1", start);
+        for key in bob().unwrap() {
+            counts.give_back(&key);
+        }
+        assert!(bob().is_ok());
+
+        let sent = (1..60)
+            .filter(|minute| ask("192.0.2.1", minute * 60).is_ok())
+            .count();
+        assert_eq!(sent, 8, "four more at once, and one every twelve minutes");
+        assert_eq!(ask("192.0.2.2", 60 * 60), Ok(()));
+    }
 
     #[test]
     fn signup_preserves_the_smtp_localpart() {
