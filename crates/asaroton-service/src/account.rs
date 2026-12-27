@@ -10,15 +10,14 @@ use asaroton_store::{
 use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
 use sha2::{Digest, Sha256};
 
-use crate::{Error, Result, Services};
+use crate::{Error, Result, Services, allowances::Allowance};
 
-/// Access tokens from refreshable sessions live this long before a refresh is needed.
-/// Wrong passwords an account takes before it must wait: then one more each
-/// [`PASSWORD_FAILURE_EVERY`], until a right one clears the count. Per account, whatever the
-/// address or the API (login, OAuth sign-in, interactive auth): each check is an argon2
-/// verification, and nothing else stopped guessing, nor the work it costs (tracker #153).
-pub const PASSWORD_FAILURES_ALLOWED: f64 = 10.0;
-pub const PASSWORD_FAILURE_EVERY: std::time::Duration = std::time::Duration::from_secs(6);
+/// Wrong passwords an account takes before it must wait, and how long until it takes one more. A
+/// right one clears the count. See [`PasswordTries`] for what is counted together.
+const WRONG_PASSWORDS: Allowance = Allowance {
+    at_once: 10,
+    every: std::time::Duration::from_secs(6),
+};
 /// Passwords hashed or checked at the same time: each keeps a processor core busy and takes
 /// 19 MiB.
 const PASSWORDS_AT_ONCE: usize = 8;
@@ -62,6 +61,7 @@ fn invalid_registration_email_proof() -> Error {
 }
 
 const MAX_NUMERIC_USER_ID_ATTEMPTS: usize = 100;
+/// Access tokens from refreshable sessions live this long before a refresh is needed.
 const REFRESHABLE_TOKEN_LIFETIME_MS: i64 = 60 * 60 * 1000;
 
 /// A freshly minted session.
@@ -339,12 +339,12 @@ impl Services {
         ))
     }
 
-    /// Check a password for a user. Returns the user if it matches. A user ID whose localpart
-    /// contains upper-case letters falls back to the lower-cased form, like Synapse.
+    /// Check the password of a user who is signed in already, for interactive auth. Returns the
+    /// user if it matches. A user ID whose localpart contains upper-case letters falls back to the
+    /// lower-cased form, like Synapse.
     pub async fn check_password(&self, user_id: &UserId, password: &str) -> Result<Option<User>> {
-        let asked = Asked::ByName;
         let checked = self
-            .verify_password_credential(user_id, password, asked)
+            .verify_password_credential(user_id, password, Asked::SignedIn, None)
             .await?;
         let owner = self.owner_of_password(checked).await?;
         Ok(owner.map(|(user, _)| user))
@@ -353,15 +353,15 @@ impl Services {
     /// As [`Self::check_password`], with the version of the password, for a sign-in with a name
     /// that may be an email address. Whoever tries may not learn from it whose address it is, or
     /// if it is anybody's: see [`Asked::ByAddress`]. `None` also when too many wrong passwords were
-    /// tried. The caller says no with [`refuse_sign_in`].
+    /// tried. The caller says no with [`refuse_sign_in`], and yes with [`Self::signed_in_from`].
     pub async fn check_sign_in(
         &self,
+        client: Option<&str>,
         user_id: &UserId,
         password: &str,
     ) -> Result<Option<(User, i64)>> {
-        let asked = Asked::ByAddress;
         let checked = self
-            .verify_password_credential(user_id, password, asked)
+            .verify_password_credential(user_id, password, Asked::ByAddress, client)
             .await;
         self.owner_of_password(limited_as_wrong(user_id, checked)?)
             .await
@@ -388,6 +388,7 @@ impl Services {
         user_id: &UserId,
         password: &str,
         asked: Asked,
+        client: Option<&str>,
     ) -> Result<Option<(OwnedUserId, i64)>> {
         let mut candidate = user_id.to_owned();
         let mut credential = self.store.get_password_credential(&candidate).await?;
@@ -402,30 +403,40 @@ impl Services {
             candidate = folded;
             credential = self.store.get_password_credential(&candidate).await?;
         }
-        let Some((hash, version)) = credential else {
-            return Ok(None);
-        };
-        let valid = self
-            .check_stored_password(&candidate, password, hash, version, asked)
+        let version = self
+            .check_stored_password(&candidate, password, credential, asked, client)
             .await?;
-        Ok(valid.then_some((candidate, version)))
+        Ok(version.map(|version| (candidate, version)))
     }
 
+    /// The version of the password if it is the right one. An account that has none, or that is
+    /// not there (no `credential`), is answered like one whose password is another.
     async fn check_stored_password(
         &self,
         user_id: &UserId,
         password: &str,
-        hash: String,
-        version: i64,
+        credential: Option<(String, i64)>,
         asked: Asked,
-    ) -> Result<bool> {
+        client: Option<&str>,
+    ) -> Result<Option<i64>> {
+        let user = user_id.as_str().to_lowercase();
+        let known_client = client
+            .filter(|client| self.known_clients.is_known(&user, client))
+            .map(str::to_owned);
+        let tries = PasswordTries {
+            user,
+            asked,
+            known_client,
+        };
         // Counted only after the wait: of the requests that wait together, those that may no
         // longer try are told so.
         let _turn = match asked {
-            Asked::ByName => Some(self.password_turn(user_id).await),
+            Asked::ByName | Asked::SignedIn => Some(self.password_turn(&tries).await),
             Asked::ByAddress => None,
         };
-        if let Err(wait) = self.take_password_try(user_id, asked) {
+        // Counted as a wrong one until it turns out right, since requests that come together would
+        // otherwise all be let through before the first of them is found wrong.
+        if let Err(wait) = (self.password_failures).take(tries.clone(), WRONG_PASSWORDS) {
             if matches!(asked, Asked::ByAddress) {
                 // The same work as for every other try.
                 drop(hash_password_async(password).await?);
@@ -438,6 +449,11 @@ impl Services {
                 "Too many wrong passwords for this account: try again later.",
             ));
         }
+        let Some((hash, version)) = credential else {
+            // The same work as for one that is there.
+            drop(hash_password_async(password).await?);
+            return Ok(None);
+        };
         let place = password_place().await?;
         let password = password.to_owned();
         let legacy = asaroton_auth::is_bcrypt(&hash);
@@ -454,43 +470,20 @@ impl Services {
         .await
         .map_err(|e| Error::internal(e.to_string()))?;
         if !ok {
-            return Ok(false);
+            return Ok(None);
         }
-        self.password_failures.remove(&(user_id.to_owned(), asked));
+        self.password_failures.clear(&tries);
         if let Some((old_hash, new_hash)) = rehashed {
             self.store
                 .upgrade_password_hash(user_id, &old_hash, &new_hash, version)
                 .await?;
         }
-        Ok(true)
+        Ok(Some(version))
     }
 
-    /// Counts a check of the account's password as a wrong one, until it turns out right. If it
-    /// may not be checked now: how long until it may.
-    ///
-    /// Counted beforehand, since requests that come together would otherwise all be let through
-    /// before the first of them is found wrong.
-    fn take_password_try(
-        &self,
-        user_id: &UserId,
-        asked: Asked,
-    ) -> std::result::Result<(), std::time::Duration> {
-        let now = std::time::Instant::now();
-        if self.password_sweep.is_due() {
-            self.password_failures.retain(|_, (_, at)| {
-                now.duration_since(*at) < PASSWORD_FAILURE_EVERY.mul_f64(PASSWORD_FAILURES_ALLOWED)
-            });
-        }
-        let mut tries = self
-            .password_failures
-            .entry((user_id.to_owned(), asked))
-            .or_insert((PASSWORD_FAILURES_ALLOWED, now));
-        let left = password_tries_left(*tries, now);
-        if left < 1.0 {
-            return Err(PASSWORD_FAILURE_EVERY.mul_f64(1.0 - left));
-        }
-        *tries = (left - 1.0, now);
-        Ok(())
+    /// The account was signed in to from `client`, with its password or as a new one.
+    pub fn signed_in_from(&self, user_id: &UserId, client: &str) {
+        (self.known_clients).add(&user_id.as_str().to_lowercase(), client);
     }
 
     /// Resolve a login identifier (`@user:server` or bare localpart) to a local user ID.
@@ -523,36 +516,44 @@ impl Services {
             .await
     }
 
-    /// Sign in with a password that is still current when the session is issued.
+    /// Sign in with a password that is still current when the session is issued. `client` is the
+    /// address that the request is counted by.
     pub async fn login_with_password(
         &self,
+        client: &str,
         user_id: &UserId,
         password: &str,
         device_id: Option<OwnedDeviceId>,
         initial_display_name: Option<&str>,
         refreshable: bool,
     ) -> Result<Session> {
-        let asked = Asked::ByName;
-        let checked = self.verify_password_credential(user_id, password, asked);
+        let begun = tokio::time::Instant::now();
+        let checked =
+            self.verify_password_credential(user_id, password, Asked::ByName, Some(client));
         let Some((user_id, version)) = checked.await? else {
+            refuse_sign_in(begun).await;
             return Err(Error::forbidden(
                 "Sign-in failed. Check the account name and password.",
             ));
         };
-        self.issue_session(
-            &user_id,
-            Some(version),
-            device_id,
-            initial_display_name,
-            refreshable,
-        )
-        .await
+        let session = self
+            .issue_session(
+                &user_id,
+                Some(version),
+                device_id,
+                initial_display_name,
+                refreshable,
+            )
+            .await?;
+        self.signed_in_from(&user_id, client);
+        Ok(session)
     }
 
     /// Sign in as the active owner of an exact verified mailbox. Ownership and the
     /// checked credential version must both still match when the session is written.
     pub async fn login_with_email(
         &self,
+        client: &str,
         address: &str,
         password: &str,
         device_id: Option<OwnedDeviceId>,
@@ -564,7 +565,7 @@ impl Services {
         }
         let address = crate::threepid::email_lookup_address(address);
         let begun = tokio::time::Instant::now();
-        let Some((user, version)) = self.owner_of_address(&address, password).await? else {
+        let Some((user, version)) = self.owner_of_address(client, &address, password).await? else {
             refuse_sign_in(begun).await;
             return Err(Error::forbidden(
                 "Sign-in failed. Check the account name and password.",
@@ -584,12 +585,15 @@ impl Services {
                 version,
             )
             .await;
-        self.finish_session(session, revoked)
+        let session = self.finish_session(session, revoked)?;
+        self.signed_in_from(&user, client);
+        Ok(session)
     }
 
     /// Whose verified address it is, if the password is theirs.
     async fn owner_of_address(
         &self,
+        client: &str,
         address: &str,
         password: &str,
     ) -> Result<Option<(OwnedUserId, i64)>> {
@@ -599,10 +603,11 @@ impl Services {
             drop(hash_password_async(password).await?);
             return Ok(None);
         };
+        let credential = Some((hash, version));
         let checked = self
-            .check_stored_password(&user, password, hash, version, Asked::ByAddress)
+            .check_stored_password(&user, password, credential, Asked::ByAddress, Some(client))
             .await
-            .map(|valid| valid.then(|| (user.clone(), version)));
+            .map(|version| version.map(|version| (user.clone(), version)));
         limited_as_wrong(&user, checked)
     }
 
@@ -961,19 +966,24 @@ fn session_write_error(error: asaroton_store::Error) -> Error {
     }
 }
 
-/// What is left at `now` of the wrong passwords that an account may take, given what was left at
-/// an earlier moment.
-fn password_tries_left((left, at): (f64, std::time::Instant), now: std::time::Instant) -> f64 {
-    (left + now.duration_since(at).as_secs_f64() / PASSWORD_FAILURE_EVERY.as_secs_f64())
-        .min(PASSWORD_FAILURES_ALLOWED)
+/// The wrong passwords that are counted together: for an account, by how it is asked. Those from
+/// an address that it signed in from before are apart, so that others do not keep its owner out.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PasswordTries {
+    /// In lower case, as a name may be given in either.
+    user: String,
+    asked: Asked,
+    known_client: Option<String>,
 }
 
 /// How whoever tries a password names the account. Wrong ones are counted apart: if one way showed
 /// what was tried the other way, it would tell whose address it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Asked {
-    /// With its name, which is no secret. The checks for an account wait for each other, and too
-    /// many wrong ones are told of.
+    /// By somebody who is signed in to it.
+    SignedIn,
+    /// With its name. The checks for an account wait for each other, and too many wrong ones are
+    /// told of, also of one that is not there.
     ByName,
     /// With something that may be an email address. Neither the answer nor its time tells if
     /// there is such an account.

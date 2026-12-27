@@ -28,6 +28,7 @@ mod error;
 pub mod fan_out;
 pub mod federation_hooks;
 pub mod invite_filter;
+mod known_clients;
 pub mod lanes;
 pub mod media;
 mod nonces;
@@ -138,11 +139,10 @@ pub struct Services {
     /// Users the authentication service allowed to replace their cross-signing keys without
     /// further interactive auth, and when.
     pub(crate) cross_signing_reset_allowed: cross_signing_reset::ResetApprovals,
-    /// Failed password checks per account: what is left of the allowance, and when it was last
-    /// counted (`account::check_password`).
-    pub password_failures:
-        dashmap::DashMap<(ruma::OwnedUserId, account::Asked), (f64, std::time::Instant)>,
-    password_sweep: asaroton_auth::Sweep,
+    /// Wrong passwords, per account and how it is tried ([`account::PasswordTries`]).
+    password_failures: allowances::Allowances<account::PasswordTries>,
+    /// Where the accounts signed in from.
+    known_clients: known_clients::KnownClients,
     /// Verification mails and wrong codes, by mailbox.
     mail_counts: threepid::MailCounts,
     /// How many report alerts each reporter has had this hour ([`report_alerts`]).
@@ -262,8 +262,8 @@ impl Services {
             mas,
             oauth_metadata: std::sync::OnceLock::new(),
             cross_signing_reset_allowed: cross_signing_reset::ResetApprovals::default(),
-            password_failures: dashmap::DashMap::new(),
-            password_sweep: asaroton_auth::Sweep::default(),
+            password_failures: allowances::Allowances::default(),
+            known_clients: known_clients::KnownClients::default(),
             mail_counts: threepid::MailCounts::default(),
             report_alerts: report_alerts::AlertLimiter::default(),
             remote_media_permits: tokio::sync::Semaphore::new(media::REMOTE_FETCHES_AT_ONCE),

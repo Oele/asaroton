@@ -79,6 +79,11 @@ impl<K: Eq + Hash> Allowances<K> {
             left.tries += 1.0;
         }
     }
+
+    /// The whole allowance again.
+    pub fn clear(&self, key: &K) {
+        self.left.remove(key);
+    }
 }
 
 #[cfg(test)]

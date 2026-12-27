@@ -49,6 +49,7 @@ pub async fn login(
                 let user_id = services.resolve_user_identifier(&m.user)?;
                 services
                     .login_with_password(
+                        &req.client,
                         &user_id,
                         &p.password,
                         body.device_id,
@@ -60,6 +61,7 @@ pub async fn login(
             Some(UserIdentifier::Email(email)) => {
                 services
                     .login_with_email(
+                        &req.client,
                         &email.address,
                         &p.password,
                         body.device_id,

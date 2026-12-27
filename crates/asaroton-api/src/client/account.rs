@@ -387,6 +387,9 @@ async fn register_account(
         }
     };
     let answer = finish_registration(&services, user.user_id, &body).await?;
+    if answer.access_token.is_some() {
+        services.signed_in_from(&answer.user_id, &req.client);
+    }
     // Kept under the ID this server gave out, so not found under one that a client made up:
     // two clients may make up the same.
     if let Some(request) = request {

@@ -197,6 +197,27 @@ pub(crate) fn client_of(
     one_client(client_address(headers, peer, trust_forwarded))
 }
 
+tokio::task_local! {
+    static PAGE_CLIENT: String;
+}
+
+/// Keeps at hand by which address the client of an OAuth page is counted. What the pages ask the
+/// homeserver about an account does not say for whom they ask.
+pub(crate) async fn with_page_client(
+    State(app): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let forwarded = app.config.rate_limits.trust_x_forwarded_for;
+    let client = client_of(req.headers(), req.extensions(), forwarded);
+    PAGE_CLIENT.scope(client, next.run(req)).await
+}
+
+/// The address by which the client is counted for whom an OAuth page is being worked on.
+pub fn page_client() -> Option<String> {
+    PAGE_CLIENT.try_with(Clone::clone).ok()
+}
+
 /// The address that a client is counted by: of IPv6 the first 64 bits, since the rest is the
 /// client's own to choose.
 fn one_client(address: String) -> String {
