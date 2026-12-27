@@ -1067,12 +1067,12 @@ creates the LiveKit rooms, serves the federation endpoint through which users of
 homeservers join calls hosted here (and asks the remote server for tokens when a local user
 joins a call on another server's SFU), keeps the delayed leave event alive while a participant
 is connected and sends it the moment the SFU reports the disconnection (webhook, with a poll
-every fifteen seconds as the fallback), and removes participants who leave or are kicked from
-the Matrix room. Older clients that still expect a separate LiveKit JWT service find one at the
-same URL prefix, including the OpenID token exchange it relies on; no `lk-jwt-service` is needed.
-A website that serves `.well-known/matrix/client` in Asaroton's place has to name the same
-`livekit_service_url` as Asaroton does there: an OpenID token that a client asked for another
-address (`net.oele.openid_audience`) is refused.
+every fifteen seconds as the fallback, also for a leave that could not be sent), and removes
+participants who leave or are kicked from the Matrix room. Older clients that still expect a
+separate LiveKit JWT service find one at the same URL prefix, including the OpenID token exchange
+it relies on; no `lk-jwt-service` is needed. A website that serves `.well-known/matrix/client` in
+Asaroton's place has to name the same `livekit_service_url` as Asaroton does there: an OpenID
+token that a client asked for another address (`net.oele.openid_audience`) is refused.
 
 ### Clients without UDP (VPNs, strict firewalls)
 

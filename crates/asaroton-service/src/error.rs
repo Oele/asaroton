@@ -62,6 +62,18 @@ impl Error {
             _ => serde_json::json!({ "errcode": "M_UNKNOWN", "error": "Internal server error" }),
         }
     }
+    /// Whether this is an answer to what was asked, that asking again does not change: not a
+    /// failure of this server or of another one that it needed, nor a limit that passes.
+    pub fn is_refusal(&self) -> bool {
+        match self {
+            Error::Matrix { status, .. }
+            | Error::Custom { status, .. }
+            | Error::Relayed { status, .. } => {
+                status.is_client_error() && *status != http::StatusCode::TOO_MANY_REQUESTS
+            }
+            _ => false,
+        }
+    }
     pub fn matrix(kind: ErrorKind, status: http::StatusCode, message: impl Into<String>) -> Self {
         Self::Matrix {
             kind,

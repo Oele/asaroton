@@ -5,8 +5,9 @@
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use asaroton_store::now_ts;
+use asaroton_store::{RtcParticipant, now_ts};
 
+use super::Place;
 use crate::Services;
 
 /// How often the SFU is asked who is connected.
@@ -19,8 +20,19 @@ const CONNECT_WAIT_MS: i64 = 60 * 60 * 1000;
 /// Expired `OpenID` tokens and stale participant records are purged this often.
 const CLEANUP_INTERVAL: Duration = Duration::from_mins(10);
 
+/// The first time is this long after the start: whoever was in a call has found an SFU that
+/// started with the server by then ([`RECONNECT_GRACE_MS`]).
+const FIRST_CLEANUP: Duration = Duration::from_secs(75);
+
 /// Participant records older than this are dropped.
 const PARTICIPANT_MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// Those of participants who are in a call are renewed from this age on. After the call a record
+/// is then still there for a day, longer than the last token that the SFU gave is valid.
+const PARTICIPANT_RENEW_AGE_MS: i64 = 6 * 24 * 60 * 60 * 1000;
+
+/// How long they are kept when the SFU cannot be asked who is in a call.
+const PARTICIPANT_MAX_AGE_UNASKED_MS: i64 = 2 * PARTICIPANT_MAX_AGE_MS;
 
 /// How long participants who were connected before an SFU in the process started (that is,
 /// before the server restarted) are given to connect again before their leave is sent. The
@@ -28,14 +40,21 @@ const PARTICIPANT_MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// about 45 s.
 const RECONNECT_GRACE_MS: i64 = 60 * 1000;
 
-/// Starts the worker; does nothing when no SFU is configured.
+/// Starts the worker; does nothing when no SFU is configured. The cleanup goes on beside it: an
+/// SFU that is slow to answer about old calls holds up no leave.
 pub fn start_worker(services: Arc<Services>) {
+    let cleaning = Arc::clone(&services);
     tokio::spawn(async move {
-        let mut last_cleanup = std::time::Instant::now();
+        tokio::time::sleep(FIRST_CLEANUP).await;
         loop {
-            if let Err(e) = cleanup(&services, &mut last_cleanup).await {
+            if let Err(e) = cleanup(&cleaning).await {
                 tracing::warn!(error = %e, "RTC cleanup failed");
             }
+            tokio::time::sleep(CLEANUP_INTERVAL).await;
+        }
+    });
+    tokio::spawn(async move {
+        loop {
             if services.rtc.rooms().is_some()
                 && let Err(e) = poll(&services).await
             {
@@ -49,18 +68,65 @@ pub fn start_worker(services: Arc<Services>) {
     });
 }
 
-async fn cleanup(services: &Services, last: &mut std::time::Instant) -> crate::Result<()> {
-    if last.elapsed() < CLEANUP_INTERVAL {
-        return Ok(());
-    }
-    *last = std::time::Instant::now();
+async fn cleanup(services: &Services) -> crate::Result<()> {
     let now = now_ts();
     services.store.purge_expired_openid_tokens(now).await?;
+    let all_asked = match services.rtc.rooms() {
+        Some(rooms) => renew_participants(&*services.store, &**rooms, now).await?,
+        None => true,
+    };
+    let max_age = if all_asked {
+        PARTICIPANT_MAX_AGE_MS
+    } else {
+        PARTICIPANT_MAX_AGE_UNASKED_MS
+    };
     services
         .store
-        .purge_rtc_participants_before(now - PARTICIPANT_MAX_AGE_MS)
+        .purge_rtc_participants_before(now - max_age)
         .await?;
     Ok(())
+}
+
+/// Keeps the records of the participants that are still in a call: they say whom to take out of it
+/// when somebody has to leave the room. Whether the SFU told of every call who is in it; a call
+/// that it does not know any more has nobody.
+async fn renew_participants(
+    store: &dyn asaroton_store::Store,
+    rooms: &dyn super::livekit::SfuRooms,
+    now: i64,
+) -> crate::Result<bool> {
+    let mut all_asked = true;
+    let mut by_room: HashMap<String, Vec<RtcParticipant>> = HashMap::new();
+    for p in store
+        .rtc_participants_before(now - PARTICIPANT_RENEW_AGE_MS)
+        .await?
+    {
+        by_room.entry(p.lk_room.clone()).or_default().push(p);
+    }
+    for (lk_room, records) in by_room {
+        let participants = match rooms.list_participants(&lk_room).await {
+            Ok(list) => list,
+            Err(e) => {
+                tracing::warn!(lk_room, error = %e, "listing the participants of an old call failed");
+                all_asked = false;
+                continue;
+            }
+        };
+        for record in records {
+            if participants
+                .iter()
+                .any(|p| p.is_connected() && p.identity == record.lk_identity)
+            {
+                store
+                    .add_rtc_participant(&RtcParticipant {
+                        issued_ts: now,
+                        ..record
+                    })
+                    .await?;
+            }
+        }
+    }
+    Ok(all_asked)
 }
 
 async fn poll(services: &Services) -> crate::Result<()> {
@@ -76,15 +142,9 @@ async fn poll(services: &Services) -> crate::Result<()> {
         by_room.entry(&leave.lk_room).or_default().push(leave);
     }
     let now = now_ts();
-    let sfu_started = rooms.started_at();
-    let reconnecting = |connected_ts: i64| may_be_reconnecting(connected_ts, sfu_started, now);
     for (lk_room, leaves) in by_room {
-        let connected: Vec<String> = match rooms.list_participants(lk_room).await {
-            Ok(list) => list
-                .into_iter()
-                .filter(super::livekit::Participant::is_connected)
-                .map(|p| p.identity)
-                .collect(),
+        let participants = match rooms.list_participants(lk_room).await {
+            Ok(list) => list,
             Err(e) => {
                 tracing::warn!(lk_room, error = %e, "listing SFU participants failed");
                 continue;
@@ -99,29 +159,35 @@ async fn poll(services: &Services) -> crate::Result<()> {
                     .await?;
                 continue;
             };
-            if connected.iter().any(|id| id == &leave.lk_identity) {
-                services
-                    .store
-                    .mark_delegated_leave_connected(&leave.delay_id, now)
-                    .await?;
-                // Restart with headroom: the event never gets closer than half its delay.
-                if now - ev.running_since > ev.delay_ms / 2 {
+            match services.place_in_call(leave, &participants) {
+                Place::There { active } => {
+                    if active {
+                        services
+                            .store
+                            .mark_delegated_leave_connected(&leave.delay_id, now)
+                            .await?;
+                    }
+                    // Restart with headroom: the event never gets closer than half its delay.
+                    if now - ev.running_since > ev.delay_ms / 2 {
+                        services
+                            .store
+                            .restart_delayed_event(&leave.delay_id, now)
+                            .await?;
+                        services.delayed.wake.notify_one();
+                    }
+                }
+                Place::Expected => {}
+                Place::Gone if leave.connected_ts.is_some() => {
+                    services.send_delegated_leave(leave).await;
+                }
+                Place::Gone if now - leave.created_ts > CONNECT_WAIT_MS.min(ev.delay_ms) => {
+                    tracing::info!(delay_id = %leave.delay_id, "participant never connected: dropping delegation");
                     services
                         .store
-                        .restart_delayed_event(&leave.delay_id, now)
+                        .remove_delegated_leave(&leave.delay_id)
                         .await?;
-                    services.delayed.wake.notify_one();
                 }
-            } else if leave.connected_ts.is_some_and(reconnecting) {
-                // Not gone: the server restarted under it.
-            } else if leave.connected_ts.is_some() {
-                services.send_delegated_leave(leave).await;
-            } else if now - leave.created_ts > CONNECT_WAIT_MS.min(ev.delay_ms) {
-                tracing::info!(delay_id = %leave.delay_id, "participant never connected: dropping delegation");
-                services
-                    .store
-                    .remove_delegated_leave(&leave.delay_id)
-                    .await?;
+                Place::Gone => {}
             }
         }
     }
@@ -131,7 +197,7 @@ async fn poll(services: &Services) -> crate::Result<()> {
 /// Whether a participant that connected at `connected_ts` and is not in the SFU now may still
 /// come back to it: the SFU started (with this server) after the participant connected, and
 /// not long ago.
-fn may_be_reconnecting(connected_ts: i64, sfu_started: Option<i64>, now: i64) -> bool {
+pub(super) fn may_be_reconnecting(connected_ts: i64, sfu_started: Option<i64>, now: i64) -> bool {
     sfu_started.is_some_and(|started| connected_ts < started && now - started < RECONNECT_GRACE_MS)
 }
 

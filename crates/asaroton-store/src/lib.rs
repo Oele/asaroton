@@ -1166,6 +1166,8 @@ pub trait RtcStore: Send + Sync {
         user_id: &UserId,
     ) -> Result<Vec<RtcParticipant>>;
     async fn remove_rtc_participant(&self, lk_room: &str, lk_identity: &str) -> Result<()>;
+    /// Those whose token was issued before this time.
+    async fn rtc_participants_before(&self, issued_before: i64) -> Result<Vec<RtcParticipant>>;
     async fn purge_rtc_participants_before(&self, issued_before: i64) -> Result<u64>;
 
     /// Registers a delegated leave, replacing an earlier one for the same participant.

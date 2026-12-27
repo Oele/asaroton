@@ -27,7 +27,10 @@ use std::{path::Path, sync::Arc, time::Duration};
 use anyhow::Context;
 use asaroton_service::{
     Services,
-    rtc::livekit::{ApiError, Participant, SfuRooms},
+    rtc::{
+        SfuEvent,
+        livekit::{ApiError, Participant, SfuRooms},
+    },
 };
 use musivum::protocol::livekit;
 use musivum_server::embed::{EmbedOptions, Embedded, twirp_code};
@@ -111,16 +114,6 @@ impl InProcessSfu {
     }
 }
 
-/// Whether an event comes from a shutdown for a restart, whose participants come back: such a
-/// leave or end of a room ends no call membership.
-fn is_restart(event: &livekit::WebhookEvent) -> bool {
-    event
-        .participant
-        .as_ref()
-        .is_some_and(|p| p.disconnect_reason == livekit::DisconnectReason::Migration as i32)
-        || event.room_end_reason == livekit::RoomEndReason::RoomEndSuperseded as i32
-}
-
 /// Hands the SFU's events to the homeserver until the SFU stops.
 pub fn forward_events(
     mut events: broadcast::Receiver<livekit::WebhookEvent>,
@@ -130,17 +123,18 @@ pub fn forward_events(
         loop {
             match events.recv().await {
                 Ok(event) => {
-                    let room = event.room.as_ref().map_or("", |r| r.name.as_str());
-                    let identity = event
-                        .participant
-                        .as_ref()
-                        .map_or("", |p| p.identity.as_str());
-                    tracing::debug!(kind = %event.event, lk_room = room, identity, "SFU event");
-                    if is_restart(&event) {
-                        continue;
-                    }
-                    if let Err(e) = services.rtc_sfu_event(&event.event, room, identity).await {
-                        tracing::warn!(error = %e, kind = %event.event, "handling an SFU event failed");
+                    let participant = event.participant.as_ref();
+                    let event = SfuEvent {
+                        kind: &event.event,
+                        lk_room: event.room.as_ref().map_or("", |r| r.name.as_str()),
+                        identity: participant.map_or("", |p| p.identity.as_str()),
+                        disconnect_reason: participant
+                            .map_or("", |p| p.disconnect_reason().as_str_name()),
+                        room_end_reason: event.room_end_reason().as_str_name(),
+                    };
+                    tracing::debug!(?event, "SFU event");
+                    if let Err(e) = services.rtc_sfu_event(event).await {
+                        tracing::warn!(error = %e, kind = event.kind, "handling an SFU event failed");
                     }
                 }
                 // The delegation worker's poll catches what was lost.
