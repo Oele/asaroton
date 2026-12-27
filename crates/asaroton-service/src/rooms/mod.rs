@@ -2,6 +2,7 @@
 
 pub mod arriving_history;
 pub mod create;
+pub mod gone;
 pub mod guests;
 pub mod making;
 pub mod membership;

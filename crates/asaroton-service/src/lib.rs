@@ -35,6 +35,7 @@ mod notified;
 pub mod notifier;
 pub mod openid;
 mod pending_uploads;
+pub mod people;
 pub mod places;
 pub mod presence;
 pub mod profile;
@@ -191,6 +192,8 @@ pub struct Services {
         std::sync::OnceLock<std::collections::BTreeMap<String, ruma::OwnedRoomId>>,
     /// What a room directory search matches on, kept up to date (see [`directory`]).
     pub(crate) directory_text: directory::DirectoryText,
+    /// The members of the open rooms, for the user directory (see [`people`]).
+    pub(crate) people: people::People,
     /// The erased accounts (see [`erasure`]).
     pub(crate) erased: erasure::ErasedCache,
     /// Profiles of other servers' users, for a few minutes (see [`remote_profiles`]).
@@ -299,6 +302,7 @@ impl Services {
             txn_turns: txn::Turns::default(),
             announcements: std::sync::OnceLock::new(),
             directory_text: directory::DirectoryText::default(),
+            people: people::People::default(),
             erased: erasure::ErasedCache::default(),
             remote_profiles: remote_profiles::RemoteProfiles::default(),
             profiles_told: sync::ProfilesTold::default(),

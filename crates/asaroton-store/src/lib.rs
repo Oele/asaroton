@@ -16,6 +16,8 @@ mod event_resign;
 pub use event_resign::{EventResignStore, ResignSelection};
 mod forget_redacted;
 pub use forget_redacted::ForgetRedactedStore;
+mod gone_rooms;
+pub use gone_rooms::GoneRoomStore;
 mod background;
 pub use background::{BackgroundJob, BackgroundStore};
 mod admin_maintenance;
@@ -360,7 +362,7 @@ pub trait UserStore:
 
 /// Rooms, aliases, and the event graph.
 #[async_trait]
-pub trait RoomStore: Send + Sync {
+pub trait RoomStore: GoneRoomStore + Send + Sync {
     /// Registers a room. Returns whether it is new: a room that is known already is left as
     /// it is.
     async fn create_room(&self, room: RoomInfo) -> Result<bool>;
@@ -392,6 +394,19 @@ pub trait RoomStore: Send + Sync {
         rooms: &[OwnedRoomId],
         term: &str,
     ) -> Result<Vec<DirectoryUser>>;
+    /// Of these users, each in the room it is with, those who are joined there, as
+    /// [`directory_users`](Self::directory_users) shows them.
+    async fn directory_members(
+        &self,
+        members: &[(OwnedRoomId, OwnedUserId)],
+    ) -> Result<Vec<DirectoryUser>>;
+    /// The users with a member event at a stream position after `since` and up to `upto`, each
+    /// with the room.
+    async fn member_changes(
+        &self,
+        since: StreamOrdering,
+        upto: StreamOrdering,
+    ) -> Result<Vec<(OwnedRoomId, OwnedUserId)>>;
     /// A page of all rooms (admin listing, optionally filtered by ID/alias/name substring
     /// via `search`), newest first, and the total count.
     async fn list_rooms(
@@ -423,7 +438,8 @@ pub trait RoomStore: Send + Sync {
     async fn rooms_with_state_type(&self, event_type: &str) -> Result<Vec<OwnedRoomId>>;
     /// Remove every trace of a room: events, state, memberships, aliases, receipts...
     /// The room's events that are still queued for other servers are kept there
-    /// ([`KEPT_PDU`]): its last ones say that our users left.
+    /// ([`KEPT_PDU`]): its last ones say that our users left. For our own users the event that
+    /// ended their membership is kept ([`GoneRoomStore`]), except for who forgot the room.
     async fn purge_room(&self, room_id: &RoomId) -> Result<()>;
     /// Delete non-state events of a room with a stream position below `before` (keeping
     /// forward extremities); returns how many were deleted. Redactions of them that stay are

@@ -772,6 +772,7 @@ impl UserStore for PostgresStore {
             "DELETE FROM one_time_keys WHERE user_id = $1",
             "DELETE FROM fallback_keys WHERE user_id = $1",
             "DELETE FROM pushers WHERE user_id = $1",
+            "DELETE FROM gone_rooms WHERE user_id = $1",
         ] {
             sqlx::query(statement)
                 .bind(user_id.as_str())

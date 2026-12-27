@@ -643,6 +643,16 @@ async fn federation_history_is_breadth_first_and_stops_at_known_history() {
     );
 }
 
+#[path = "fixtures/gone_rooms.rs"]
+mod gone_rooms;
+
+#[tokio::test]
+async fn a_deleted_room_leaves_its_users_the_event_they_left_with() {
+    let dir = tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("gone.db").display());
+    gone_rooms::check(&SqliteStore::connect(&url).await.unwrap()).await;
+}
+
 #[path = "fixtures/own_events.rs"]
 mod own_events;
 

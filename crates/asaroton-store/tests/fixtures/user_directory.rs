@@ -114,15 +114,16 @@ async fn check_user_directory(db: &dyn asaroton_store::Store) {
     assert_eq!(db.rooms_once_closed(&known[..2]).await.unwrap(), ids(&[]));
     assert_eq!(db.rooms_once_closed(&[]).await.unwrap(), ids(&[]));
 
-    let user = |id: &ruma::UserId, name: Option<&str>| DirectoryUser {
+    let user = |room: &str, id: &ruma::UserId, name: Option<&str>| DirectoryUser {
+        room_id: ids(&[room]).remove(0),
         user_id: id.to_owned(),
         display_name: name.map(str::to_owned),
         avatar_url: None,
     };
     let everyone = [
-        user(ben, None),
-        user(far, Some("Far Élan")),
-        user(ann, Some("Ann Profile")),
+        user("!read:here.test", ben, None),
+        user("!open:here.test", far, Some("Far Élan")),
+        user("!open:here.test", ann, Some("Ann Profile")),
     ];
     for (term, found) in [
         ("", &everyone[..]),
@@ -143,9 +144,56 @@ async fn check_user_directory(db: &dyn asaroton_store::Store) {
     let both = ids(&["!open:here.test", "!shut:here.test"]);
     assert_eq!(
         db.directory_users(&both, "far").await.unwrap(),
-        [user(far, Some("Far, later")), user(far, Some("Far Élan"))]
+        [
+            user("!shut:here.test", far, Some("Far, later")),
+            user("!open:here.test", far, Some("Far Élan")),
+        ]
     );
     assert_eq!(db.directory_users(&[], "").await.unwrap(), []);
+
+    // Members one by one, each in the room that is asked for: who left, or is only elsewhere, is
+    // not among them.
+    let of = |room: &str, user: &ruma::UserId| (ids(&[room]).remove(0), user.to_owned());
+    let mut members = db
+        .directory_members(&[
+            of("!open:here.test", far),
+            of("!open:here.test", ben),
+            of("!read:here.test", ben),
+            of("!left:there.test", ben),
+            of("!shut:here.test", ann),
+            of("!unknown:x", ann),
+            of("!shut:here.test", user_id!("@no:x")),
+        ])
+        .await
+        .unwrap();
+    members.sort_by(|a, b| a.user_id.cmp(&b.user_id));
+    assert_eq!(
+        members,
+        [
+            user("!read:here.test", ben, None),
+            user("!shut:here.test", ann, Some("Ann Profile")),
+            user("!open:here.test", far, Some("Far Élan")),
+        ]
+    );
+    assert_eq!(db.directory_members(&[]).await.unwrap(), []);
+    let upto = db.stream_positions().await.unwrap().events;
+    let mut changes = db.member_changes(0, upto).await.unwrap();
+    changes.sort();
+    assert_eq!(
+        changes,
+        [
+            of("!left:there.test", ben),
+            of("!left:there.test", far),
+            of("!open:here.test", ann),
+            of("!open:here.test", far),
+            of("!read:here.test", ben),
+            of("!shut:here.test", ann),
+            of("!shut:here.test", far),
+        ]
+    );
+    let last = db.member_changes(upto - 1, upto).await.unwrap();
+    assert_eq!(last, [of("!left:there.test", ben)]);
+    assert_eq!(db.member_changes(upto, upto).await.unwrap(), []);
 
     // The rooms of several users at once: those they are in, not those they left.
     let mut joined: Vec<_> = db

@@ -348,6 +348,7 @@ impl Services {
         if request.purge && (out.failed_to_kick_users.is_empty() || request.force_purge) {
             self.store.purge_room(room_id).await?;
             self.forget_room_context(room_id);
+            self.people.read_again(room_id);
         }
         Ok(out)
     }

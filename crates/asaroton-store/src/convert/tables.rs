@@ -467,6 +467,19 @@ pub(super) static TABLES: &[Table] = &[
         &[text("user_id"), flag("erase"), int("since_ts")],
     ),
     plain(
+        "gone_rooms",
+        &[
+            text("user_id"),
+            text("room_id"),
+            text("room_version"),
+            text("event_id"),
+            // Signed: byte for byte.
+            text("json"),
+            int("stream_ordering"),
+            int("deleted_ts"),
+        ],
+    ),
+    plain(
         "openid_tokens",
         &[
             text("token"),
