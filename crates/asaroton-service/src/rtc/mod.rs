@@ -850,6 +850,23 @@ impl Services {
         }
     }
 
+    /// Whether a delayed event that is due is a leave that was delegated to this server, of a
+    /// participant that is in its call or is expected there.
+    pub(crate) async fn rtc_holds_leave(&self, delay_id: &str) -> Result<bool> {
+        let leaves = self.store.delegated_leaves().await?;
+        let (Some(leave), Some(rooms)) = (
+            leaves.iter().find(|leave| leave.delay_id == delay_id),
+            self.rtc.rooms(),
+        ) else {
+            return Ok(false);
+        };
+        let participants = rooms
+            .list_participants(&leave.lk_room)
+            .await
+            .map_err(|e| api_error(&e))?;
+        Ok(self.place_in_call(leave, &participants) != Place::Gone)
+    }
+
     /// Where the participant of a delegated leave is, given who is in its room of the SFU.
     fn place_in_call(
         &self,

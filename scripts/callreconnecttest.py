@@ -15,11 +15,12 @@ order of the events:
     to join again: the member stays, and when nobody comes the leave goes out within a minute;
   * a client that never got in keeps its leave, also when the room of the SFU closes;
   * the room's policy server or the SFU is away when a session ends: the leave is sent when it is
-    back, without the client, also by the next server.
+    back, without the client, also by the next server;
+  * a leave with a short delay waits for as long as its participant is in the call.
 
 Then the same with the SFU in the server's process and two real signalling connections.
 
-Needs what scripts/fedlab.py needs. Takes about two minutes.
+Needs what scripts/fedlab.py needs. Takes about three minutes.
 
 Usage: scripts/callreconnecttest.py [--keep]     (--keep leaves the work directory and database)
 """
@@ -63,31 +64,31 @@ class Call:
     def scheduled(self):
         return {e["delay_id"] for e in self.request("GET", "unstable/org.matrix.msc4140/delayed_events")["delayed_events"]}
 
-    def member(self, name):
-        return Member(self, name)
+    def member(self, name, **more):
+        return Member(self, name, **more)
 
 
 class Member:
     """One member of the call: its event in the room, and its sessions in the SFU."""
 
-    def __init__(self, call, name):
+    def __init__(self, call, name, delay=HOUR):
         self.call, self.name = call, name
         self.key = f"_{call.user}_{name}"
         self.identity = hashed([call.user, name])
         self.leaves = []
         self.token()
         call.request("PUT", f"v3/rooms/{q(call.room)}/state/{TYPE}/{q(self.key)}", {"application": "m.call"})
-        self.delegate()
+        self.delegate(delay)
 
     def token(self):
         return self.call.rtc("get_token", self.name)["jwt"]
 
-    def delegate(self):
+    def delegate(self, delay=HOUR):
         """Schedules a leave and hands it to the server."""
         call = self.call
         call.txn += 1
         delay_id = call.request("PUT", f"unstable/org.matrix.msc4140/rooms/{q(call.room)}/delayed_event/{TYPE}/t{call.txn}",
-                                {"delay_ms": HOUR, "state_key": self.key, "content": {}})["delay_id"]
+                                {"delay_ms": delay, "state_key": self.key, "content": {}})["delay_id"]
         call.rtc("delegate_delayed_leave", self.name, delay_id=delay_id)
         self.leaves.append(delay_id)
 
@@ -215,6 +216,21 @@ def never_connected(call):
     return [trying]
 
 
+def short_delay(call):
+    """A leave whose delay is shorter than the time between two looks at the SFU."""
+    short = call.member("short", delay=4000)
+    short.joins()
+    unseen = call.member("unseen", delay=4000)
+    unseen.joins()
+    nobody = call.member("nobody", delay=4000)
+    call.sfu.take(call.lk_room, unseen.identity)
+    unseen.leaves_within(12, "a leave of 4 s whose participant is gone goes out, also when the SFU did not say so")
+    short.stays("one whose participant is in the call waits", 12)
+    short.session_ends("CLIENT_INITIATED")
+    short.leaves_within(AT_ONCE, "and goes out when that is over")
+    nobody.leaves_within(45, "and that of who never came after its delay")
+
+
 def away(call, policy):
     """What a leave needs is away when the session ends."""
     policy.join(call.hs.fed, call.room, "carol")
@@ -254,6 +270,7 @@ def beside(hs, peers, sfu):
     more, lost = on_the_way(call)
     stay += more
     stay += never_connected(call)
+    short_delay(call)
     for member, since in lost:
         member.leaves_within(max(0, since + 60 - time.time()), f"{member.name}: whom nobody sees again leaves within a minute")
     away(Call(hs, alice, token, sfu), peers["policy"])

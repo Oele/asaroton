@@ -26,6 +26,8 @@ const PRUNE_EVERY: Duration = Duration::from_hours(1);
 const RESTART_RECHECK: Duration = Duration::from_millis(250);
 /// How soon the worker tries again after a failure that may pass.
 const RETRY_AFTER: Duration = Duration::from_secs(1);
+/// How soon the worker looks again at a due leave whose participant is in its call.
+const IN_CALL_RECHECK: Duration = Duration::from_secs(5);
 /// How late a delayed event may be sent: the specification allows 30 seconds.
 const MAY_BE_LATE_MS: i64 = 30 * 1000;
 
@@ -348,8 +350,8 @@ impl Services {
     }
 
     /// Sends a due event (the worker), or cancels it with the error that kept it from being
-    /// sent, as the spec requires.
-    async fn send_due(&self, ev: DelayedEvent) -> Result<()> {
+    /// sent, as the spec requires. `false` when its time starts again instead.
+    async fn send_due(&self, ev: DelayedEvent) -> Result<bool> {
         let delay_id = ev.delay_id.clone();
         let _turn = self.delayed_turn(&ev.user_id, &delay_id).await;
         // It may have been sent, cancelled or restarted since the worker read it.
@@ -358,9 +360,22 @@ impl Services {
         let Some(ev) =
             (self.store.get_delayed_event(&delay_id).await?).filter(|ev| due_at(ev) <= now)
         else {
-            return Ok(());
+            return Ok(true);
         };
         let last_try = due_at(&ev).saturating_add(MAY_BE_LATE_MS) <= now;
+        // A leave that this server keeps for somebody in a call may be due before the worker
+        // that restarts those looks at it.
+        match self.rtc_holds_leave(&delay_id).await {
+            Ok(false) => {}
+            Ok(true) => {
+                self.store.restart_delayed_event(&delay_id, now).await?;
+                return Ok(false);
+            }
+            Err(e) if !last_try => return Err(e),
+            Err(e) => {
+                tracing::warn!(delay_id, error = %e, "sending a delegated leave without knowing whether its participant is gone");
+            }
+        }
         match self.fire_delayed(ev, true).await {
             Ok(()) | Err(Error::Store(asaroton_store::Error::NotPending)) => {}
             // A database that is busy or away says nothing about the event: it stays due.
@@ -381,7 +396,7 @@ impl Services {
                     .await?;
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Sends a delayed event, only while it is pending and, for the worker, `due`. The event
@@ -466,16 +481,16 @@ fn ends_something(ev: &DelayedEvent) -> bool {
 pub fn start_worker(services: Arc<Services>) {
     tokio::spawn(async move {
         let mut last_prune: Option<tokio::time::Instant> = None;
-        // The events that could not be sent just now, and when each is tried again.
-        let mut failed: HashMap<String, tokio::time::Instant> = HashMap::new();
+        // The events that could not or need not be sent just now, and when each is looked at again.
+        let mut later: HashMap<String, tokio::time::Instant> = HashMap::new();
         loop {
             let (mut left_for_later, mut known) = (false, true);
-            failed.retain(|_, again| *again > tokio::time::Instant::now());
+            later.retain(|_, again| *again > tokio::time::Instant::now());
             match services.store.due_delayed_events(now_ts()).await {
                 Ok(due) => {
                     for ev in due {
                         if services.delayed.restart_in_flight(&ev.delay_id)
-                            || failed.contains_key(&ev.delay_id)
+                            || later.contains_key(&ev.delay_id)
                         {
                             left_for_later = true;
                             continue;
@@ -486,11 +501,16 @@ pub fn start_worker(services: Arc<Services>) {
                             return;
                         };
                         let delay_id = ev.delay_id.clone();
-                        if let Err(e) = services.send_due(ev).await {
-                            tracing::warn!(delay_id, error = %e, "sending a due delayed event failed");
-                            failed.insert(delay_id, tokio::time::Instant::now() + RETRY_AFTER);
-                            left_for_later = true;
-                        }
+                        let again = match services.send_due(ev).await {
+                            Ok(true) => continue,
+                            Ok(false) => IN_CALL_RECHECK,
+                            Err(e) => {
+                                tracing::warn!(delay_id, error = %e, "sending a due delayed event failed");
+                                RETRY_AFTER
+                            }
+                        };
+                        later.insert(delay_id, tokio::time::Instant::now() + again);
+                        left_for_later = true;
                     }
                 }
                 Err(e) => {
