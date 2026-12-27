@@ -253,6 +253,11 @@ async fn register_account(
         ));
     }
 
+    // And that the password will not do, before the stages: they are gone through once.
+    if let Some(password) = &body.password {
+        services.validate_registration_password(password)?;
+    }
+
     let terms = services.config.registration_terms.as_ref();
     let mut stages = Vec::new();
     if terms.is_some() {
@@ -346,30 +351,41 @@ async fn register_account(
         }
     };
 
-    let Some(password) = body.password.clone() else {
-        return Err(Error::missing_param("Missing password."));
+    let invitation = evidence
+        .get(&AuthType::RegistrationToken)
+        .map(String::as_str);
+    let registered = match body.password.clone() {
+        Some(password) => {
+            let registration = Registration {
+                localpart: body.username.clone(),
+                password: Some(password),
+                upgrades_guest,
+                ..Registration::default()
+            };
+            services
+                .register_public(
+                    registration,
+                    invitation,
+                    evidence.get(&AuthType::Terms).map(String::as_str),
+                    email
+                        .as_ref()
+                        .map(|proof| RegistrationEmail::ClassicSession {
+                            sid: &proof.sid,
+                            client_secret: &proof.client_secret,
+                        }),
+                )
+                .await
+                .map_err(Error::from)
+        }
+        None => Err(Error::missing_param("Missing password.")),
     };
-    let registration = Registration {
-        localpart: body.username.clone(),
-        password: Some(password),
-        upgrades_guest,
-        ..Registration::default()
+    let user = match registered {
+        Ok(user) => user,
+        Err(e) => {
+            release_claim(&services, invitation).await;
+            return Err(e);
+        }
     };
-    let user = services
-        .register_public(
-            registration,
-            evidence
-                .get(&AuthType::RegistrationToken)
-                .map(String::as_str),
-            evidence.get(&AuthType::Terms).map(String::as_str),
-            email
-                .as_ref()
-                .map(|proof| RegistrationEmail::ClassicSession {
-                    sid: &proof.sid,
-                    client_secret: &proof.client_secret,
-                }),
-        )
-        .await?;
     let answer = finish_registration(&services, user.user_id, &body).await?;
     // Kept under the ID this server gave out, so not found under one that a client made up:
     // two clients may make up the same.
@@ -474,6 +490,18 @@ async fn registration_claim(
             .registration_invitation_valid(&digest)
             .await?
             .then_some(digest)),
+    }
+}
+
+/// The place that [`registration_claim`] reserved is free again when no account came of it: the
+/// next attempt is another session.
+async fn release_claim(services: &Services, invitation: Option<&str>) {
+    if let Some((digest, session)) = invitation.and_then(|claim| claim.split_once(':'))
+        && let Err(error) = (services.store)
+            .release_registration_token(digest, session)
+            .await
+    {
+        tracing::warn!(%error, "a place of a registration token stays reserved until its time is up");
     }
 }
 

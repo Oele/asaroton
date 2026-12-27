@@ -109,10 +109,28 @@ def exercise(hs):
     assert stage("orchard",sid,TOKEN_STAGE,legacy)[0] == 401
     assert stage("orchard",sid,TERMS_STAGE)[0] == 200
     assert not valid(hs,legacy)
+
+    # A registration that comes to nothing leaves the token as it was.
+    hs.stop()
+    hs.start(registration='enabled = true\nrequire_token = true\nminimum_password_length = 10')
+    once = request("POST",TOKENS+"/new",{"uses_allowed":1})["token"]
+    short = {"username":"quince", "password":"tooshort"}
+    refused = request("POST", API + "/register", short, None, 400)
+    assert refused["errcode"] == "M_WEAK_PASSWORD", refused
+    nameless = {"username":"quince"}
+    session = request("POST", API + "/register", nameless, None, 401)["session"]
+    refused = request("POST", API + "/register", nameless | {"auth":{"type":TOKEN_STAGE,"session":session,"token":once}}, None, 400)
+    assert refused["errcode"] == "M_MISSING_PARAM", refused
+    state = request("GET",TOKENS + "/" + quote(once,safe=""))
+    assert (state["pending"],state["completed"]) == (0,0) and valid(hs,once), state
+    whole = {"username":"quince", "password":"long enough now"}
+    session = request("POST", API + "/register", whole, None, 401)["session"]
+    account = request("POST", API + "/register", whole | {"auth":{"type":TOKEN_STAGE,"session":session,"token":once}}, None)
+    assert account["user_id"] == f"@quince:{hs.name}" and not valid(hs,once)
     hs.stop()
     log = Path(hs.log).read_text(errors="replace")
-    assert generated["token"] not in log and legacy not in log
-    print("ok  invitation CRUD, quotas, live validity, simultaneous reservations, retries, revocation and legacy tokens")
+    assert generated["token"] not in log and legacy not in log and once not in log
+    print("ok  invitation CRUD, quotas, live validity, simultaneous reservations, retries, revocation, failed registrations and legacy tokens")
 
 
 if __name__ == "__main__":

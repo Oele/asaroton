@@ -50,6 +50,8 @@ pub trait AdminRegistrationStore: Send + Sync {
         session_hash: &str,
         deadline: i64,
     ) -> Result<Option<bool>>;
+    /// Gives back a place that was reserved, when the registration came to nothing.
+    async fn release_registration_token(&self, digest: &str, session_hash: &str) -> Result<()>;
 }
 
 const PENDING: &str = "(SELECT COUNT(*) FROM admin_registration_claims c WHERE c.digest=t.digest AND c.expires_ts>:now)";
@@ -235,6 +237,20 @@ macro_rules! backend {
                     .await?;
                     tx.commit().await?;
                     Ok(Some(reservation.rows_affected() == 1))
+                }
+                async fn release_registration_token(
+                    &self,
+                    digest: &str,
+                    session: &str,
+                ) -> Result<()> {
+                    sqlx::query(sql(
+                        "DELETE FROM admin_registration_claims WHERE digest=? AND session_hash=?",
+                    ))
+                    .bind(digest)
+                    .bind(session)
+                    .execute(&self.$pool)
+                    .await?;
+                    Ok(())
                 }
             }
         }
