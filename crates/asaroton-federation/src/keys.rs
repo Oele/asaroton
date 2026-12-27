@@ -44,9 +44,10 @@ pub(crate) enum KeySource<'a> {
     Gathered(&'a GatheredKeys),
 }
 
-/// The keys that a set of events was signed with, as far as they could be had.
+/// The keys that a set of events was signed with, as far as they could be had, and why not for
+/// a server that could not be asked for them now.
 #[derive(Default)]
-pub(crate) struct GatheredKeys(HashMap<OwnedServerName, Vec<RemoteVerifyKey>>);
+pub(crate) struct GatheredKeys(HashMap<OwnedServerName, (Vec<RemoteVerifyKey>, Option<String>)>);
 
 impl GatheredKeys {
     /// As [`Federation::public_keys_for`] answers for these keys, without asking anyone.
@@ -56,15 +57,15 @@ impl GatheredKeys {
         key_ids: &[OwnedServerSigningKeyId],
         at: i64,
     ) -> Result<PublicKeySet> {
-        let named = self
-            .0
-            .get(server)
-            .into_iter()
-            .flatten()
+        let found = self.0.get(server);
+        let named = (found.into_iter().flat_map(|(keys, _)| keys))
             .filter(|key| key_ids.contains(&key.key_id))
             .cloned()
             .collect();
-        vouching_keys(server, named, at)
+        vouching_keys(server, named, at).map_err(|e| match found {
+            Some((_, Some(why))) => Error::Transport(server.to_owned(), why.clone()),
+            _ => e,
+        })
     }
 }
 
@@ -235,6 +236,7 @@ impl Federation {
         } else {
             !need.is_empty() && !self.gave_up_recently(server_name, &need)
         };
+        let mut unasked = None;
         if fetch {
             let fetched = self
                 .fetch_server_keys(server_name, &wanted, min_valid_until)
@@ -252,11 +254,13 @@ impl Federation {
                     self.key_misses.insert(key, std::time::Instant::now());
                 }
             }
-            if cached.is_empty() {
-                fetched?;
+            if let Err(e) = fetched
+                && (cached.is_empty() || e.may_pass())
+            {
+                unasked = Some(e);
             }
         }
-        vouching_keys(server_name, cached, min_valid_until)
+        vouching_keys(server_name, cached, min_valid_until).map_err(|e| unasked.unwrap_or(e))
     }
 
     /// The keys for checking `events`, which can be the thousands that make up a room: every
@@ -308,21 +312,23 @@ impl Federation {
                     Some(until) => tokio::time::timeout_at(until.into(), asked).await.ok(),
                     None => Some(asked.await),
                 };
-                match asked {
+                let unasked = match asked {
                     Some(Err(e)) if e.is_local() => return Err(e),
+                    Some(Err(e)) if e.may_pass() => Some(e.to_string()),
+                    None => Some("no time left to ask for its keys".to_owned()),
                     // None that reaches to the latest event may still be enough for others.
-                    _ => {}
-                }
+                    _ => None,
+                };
                 let ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
                 let keys = self.cached_keys(&server, &ids).await?;
-                Ok((server, keys))
+                Ok((server, (keys, unasked)))
             })
             .buffer_unordered(GATHER_PARALLEL)
             .try_collect()
             .await?;
         tracing::info!(
             servers = asked,
-            without_keys = found.values().filter(|keys| keys.is_empty()).count(),
+            without_keys = found.values().filter(|(keys, _)| keys.is_empty()).count(),
             ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             "gathered the signing keys for a room"
         );
@@ -398,6 +404,8 @@ impl Federation {
         // A denied subject must not be looked up through an allowed notary either.
         crate::check_server(&self.services, server_name)?;
         let mut found_any = false;
+        // Whether a notary said that it has none. Otherwise an error that may pass counts.
+        let mut nobody_has_them = false;
         let mut last_err = Error::NoKeys(server_name.to_owned());
         match self.fetch_keys_direct(server_name).await {
             Ok(keys) => {
@@ -411,6 +419,9 @@ impl Federation {
             }
             Err(e) => {
                 tracing::debug!(server = %server_name, error = %e, "direct key fetch failed, trying notaries");
+                if e.may_pass() {
+                    last_err = Error::Transport(server_name.to_owned(), e.to_string());
+                }
             }
         }
         for notary in &self.services.config.trusted_key_servers {
@@ -428,7 +439,9 @@ impl Federation {
                         Ok(keys) => keys,
                         Err(e) => {
                             tracing::warn!(%notary, error = %e, "cannot check this notary's answers: its own keys are unavailable");
-                            last_err = e;
+                            if !last_err.may_pass() {
+                                last_err = e;
+                            }
                             continue;
                         }
                     };
@@ -449,11 +462,21 @@ impl Federation {
                     if found_any && self.has_keys(server_name, wanted, min_valid_until).await? {
                         return Ok(());
                     }
+                    nobody_has_them = true;
+                }
+                Err(e) if last_err.may_pass() => {
+                    tracing::debug!(server = %server_name, %notary, error = %e, "a notary could not be asked");
                 }
                 Err(e) => last_err = e,
             }
         }
-        if found_any { Ok(()) } else { Err(last_err) }
+        if found_any {
+            Ok(())
+        } else if nobody_has_them {
+            Err(Error::NoKeys(server_name.to_owned()))
+        } else {
+            Err(last_err)
+        }
     }
 
     /// Whether every key in `wanted` is cached in a copy that vouches for a signature made at

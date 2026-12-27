@@ -410,7 +410,8 @@ impl RedactedThread {
 /// recommends.
 pub const MOST_HOPS: usize = 3;
 
-/// An event waiting for auth events that could not be obtained when it arrived.
+/// An event waiting for auth events, or for what it builds on, that could not be obtained when it
+/// arrived. In the latter case it is not stored.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AwaitingAuth {
     pub event_id: OwnedEventId,

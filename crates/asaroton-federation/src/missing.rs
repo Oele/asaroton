@@ -32,7 +32,9 @@ use serde_json::{Value, value::RawValue};
 use crate::{
     Error, Federation, Result,
     client::{MAX_SMALL_LONG_RESPONSE_BYTES, REQUEST_TIMEOUT},
-    receive::{AUTH_MISS_TTL, Arrival, LeftOut, auth_event_ids, event_object, is_join_via},
+    receive::{
+        AUTH_MISS_TTL, Arrival, Lacking, LeftOut, auth_event_ids, event_object, is_join_via,
+    },
 };
 
 /// What the events that are missing in a room may take in memory together. An ordinary event
@@ -134,6 +136,8 @@ impl Allowance {
 pub(crate) struct Prepared {
     /// The state after those of its prev events that are here without.
     pub(crate) states: StatesAfter,
+    /// Why some of what it builds on is not here, when that may be had later.
+    pub(crate) waits: Option<String>,
     /// Whether anything was asked for, which takes time: the event itself may be here by now.
     pub(crate) asked: bool,
     /// Held until the event is stored, so that the next to miss it finds it here.
@@ -179,7 +183,7 @@ impl Federation {
         // fetching the same events twice does no harm.
         let turn = self.services.missing_events_turn(room_id);
         let turn = tokio::time::timeout(REQUEST_TIMEOUT, turn).await.ok();
-        let missed = self.missed_events(origin, pdu, rules, allowance).await?;
+        let (missed, mut waits) = self.missed_events(origin, pdu, rules, allowance).await?;
         let quiet = missed.len().saturating_sub(MOST_NOTIFYING);
         let total = missed.len();
         let mut failed = 0usize;
@@ -200,6 +204,9 @@ impl Federation {
                         tracing::warn!(event_id = %p.event_id(), %room_id, error = %e, "processing fetched event failed");
                     }
                     failed += 1;
+                    if e.may_pass() {
+                        waits.get_or_insert_with(|| e.to_string());
+                    }
                 }
             }
         }
@@ -212,16 +219,19 @@ impl Federation {
                 .await
                 .or_else(|e| {
                     if e.is_local() {
-                        Err(e)
-                    } else {
-                        Ok(StatesAfter::new())
+                        return Err(e);
                     }
+                    if e.may_pass() {
+                        waits.get_or_insert_with(|| e.to_string());
+                    }
+                    Ok(StatesAfter::new())
                 })?
         } else {
             StatesAfter::new()
         };
         Ok(Prepared {
             states,
+            waits,
             asked: true,
             _turn: turn,
         })
@@ -353,19 +363,21 @@ impl Federation {
     }
 
     /// The events between what we have of the room and `pdu`, oldest first, as far as
-    /// `origin` hands them over and the allowance goes.
+    /// `origin` hands them over and the allowance goes. And why it did not answer, if that may
+    /// pass.
     async fn missed_events(
         &self,
         origin: &ServerName,
         pdu: &Pdu,
         rules: &RoomVersionRules,
         allowance: &mut Allowance,
-    ) -> Result<Vec<Pdu>> {
+    ) -> Result<(Vec<Pdu>, Option<String>)> {
         let room_id = pdu.room_id();
+        let mut unanswered = None;
         let mut found: HashMap<OwnedEventId, Pdu> = HashMap::new();
         let mut missing = self.not_stored(pdu.prev_events()).await?;
         if missing.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         let earliest = self.services.store.forward_extremities(room_id).await?;
         let our_join = self.our_join(room_id).await?;
@@ -397,6 +409,7 @@ impl Federation {
                 Err(e) if e.is_local() => return Err(e),
                 Err(e) => {
                     tracing::warn!(%origin, %room_id, found = found.len(), error = %e, "get_missing_events failed");
+                    unanswered = e.may_pass().then(|| e.to_string());
                     break;
                 }
             };
@@ -445,7 +458,7 @@ impl Federation {
                 .map(|p| p.event_id().to_owned())
                 .collect();
         }
-        let mut events = oldest_first(found);
+        let mut events = oldest_first(found.into_values());
         if !missing.is_empty() {
             leave_out_older_state(&mut events, pdu.prev_events());
         }
@@ -454,7 +467,7 @@ impl Federation {
         } else {
             tracing::info!(%origin, %room_id, event_id = %pdu.event_id(), fetched = events.len(), still_missing = missing.len(), events_left = allowance.events, "a gap stays before a pushed event: not all it builds on could be fetched");
         }
-        Ok(events)
+        Ok((events, unanswered))
     }
 
     /// One `/get_missing_events` request: the events of the answer that are in order, and how
@@ -602,13 +615,20 @@ impl Federation {
         allowance: &mut Allowance,
     ) -> Result<StateMap<OwnedEventId>> {
         if !allowance.lookup() {
-            return Err(Error::Rejected(format!(
-                "the state at {event_id} is missing, and {origin} is not asked for more"
-            )));
+            let why =
+                format!("it is not asked for more now, and the state at {event_id} is missing");
+            return Err(Error::Transport(origin.to_owned(), why));
         }
         let started = Instant::now();
         let state = self
-            .fetch_state_after(origin, room_id, event_id, rules, allowance.states)
+            .fetch_state_after(
+                origin,
+                room_id,
+                event_id,
+                rules,
+                allowance.states,
+                Lacking::Waits,
+            )
             .await;
         allowance.states = allowance.states.saturating_sub(started.elapsed());
         match state {
@@ -713,7 +733,9 @@ impl Federation {
 /// The events in the order in which they build on one another. Where that leaves a choice,
 /// between branches, the depth and the time that their servers gave them decide. Events that
 /// build on themselves are left out (event IDs of the first room versions do not rule it out).
-fn oldest_first(mut events: HashMap<OwnedEventId, Pdu>) -> Vec<Pdu> {
+pub(crate) fn oldest_first(events: impl IntoIterator<Item = Pdu>) -> Vec<Pdu> {
+    let events = events.into_iter().map(|p| (p.event_id().to_owned(), p));
+    let mut events: HashMap<OwnedEventId, Pdu> = events.collect();
     type Place = (UInt, MilliSecondsSinceUnixEpoch, OwnedEventId);
     let place = |p: &Pdu| -> Place { (p.depth(), p.origin_server_ts(), p.event_id().to_owned()) };
     let mut waits_for: HashMap<OwnedEventId, usize> = HashMap::new();
@@ -790,7 +812,7 @@ mod tests {
     }
 
     fn order(events: impl IntoIterator<Item = (OwnedEventId, Pdu)>) -> Vec<String> {
-        let sorted = oldest_first(events.into_iter().collect());
+        let sorted = oldest_first(events.into_iter().map(|(_, p)| p));
         sorted.iter().map(|p| p.event_id().to_string()).collect()
     }
 

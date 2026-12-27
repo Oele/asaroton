@@ -727,15 +727,8 @@ impl Federation {
 
         // Everything in dependency order: after the auth events it cites, not by the wire
         // depth, which the sending server chose (tracker #99).
-        let ordered: Vec<Pdu> = auth_order(
-            to_check
-                .iter()
-                .filter_map(|id| all.get(id).cloned())
-                .collect(),
-            |p| p.event_id().to_string(),
-            |p| p.auth_events().iter().map(ToString::to_string).collect(),
-            |p| u64::from(p.depth()),
-        );
+        let ordered = to_check.iter().filter_map(|id| all.get(id).cloned());
+        let ordered = auth_events_first(ordered.collect());
 
         let mut rejected: HashSet<OwnedEventId> = HashSet::new();
         let mut unchecked: HashSet<OwnedEventId> = HashSet::new();
@@ -2154,6 +2147,16 @@ impl PduFederationJson for Pdu {
         }
         obj
     }
+}
+
+/// [`auth_order`] for events.
+pub(crate) fn auth_events_first(events: Vec<Pdu>) -> Vec<Pdu> {
+    auth_order(
+        events,
+        |p| p.event_id().to_string(),
+        |p| p.auth_events().iter().map(ToString::to_string).collect(),
+        |p| u64::from(p.depth()),
+    )
 }
 
 /// Orders events so that each comes after the auth events it cites among them (Kahn's

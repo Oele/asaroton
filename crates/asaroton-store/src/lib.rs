@@ -685,8 +685,8 @@ pub trait EventStore: Send + Sync {
         received_since: Ts,
     ) -> Result<Vec<StoredEvent>>;
     /// Note that an event was stored as rejected only because an auth event it cites could
-    /// not be obtained, so that the check is tried again from `next_try_ts` on. An event
-    /// that is listed already keeps its entry.
+    /// not be obtained, or was not stored because what it builds on could not, so that the check
+    /// is tried again from `next_try_ts` on. An event that is listed already keeps its entry.
     async fn await_auth(
         &self,
         event_id: &EventId,
@@ -695,11 +695,20 @@ pub trait EventStore: Send + Sync {
         now: Ts,
         next_try_ts: Ts,
     ) -> Result<()>;
-    /// The listed events whose next try is due, the longest waiting first.
+    /// Keep `most` of the listed events that `origin` delivered to a room and that are not stored:
+    /// the ones that were listed first are taken off.
+    async fn limit_awaiting_auth(
+        &self,
+        room_id: &RoomId,
+        origin: &ServerName,
+        most: i64,
+    ) -> Result<()>;
+    /// The listed events whose next try is due: the longest waiting of each room, then the
+    /// second of each, so that one room does not hold up the others.
     async fn events_awaiting_auth_due(&self, now: Ts, limit: i64) -> Result<Vec<AwaitingAuth>>;
     /// Count a failed try and set the time of the next one.
     async fn reschedule_awaiting_auth(&self, event_id: &EventId, next_try_ts: Ts) -> Result<()>;
-    /// The listed events of a room, oldest first.
+    /// The listed events of a room that are stored, oldest first.
     async fn events_set_aside(&self, room_id: &RoomId) -> Result<Vec<StoredEvent>>;
     /// Make the listed events of a room due now: something happened that may let them pass
     /// (the room was joined again, which brings in its state afresh).

@@ -181,6 +181,8 @@ class Peer:
         self.script = collections.deque()
         self.received = []
         self.lock = threading.Lock()
+        # What is answered instead of its keys: (status, body).
+        self.keys_answer = None
         # Extra GET routes: (compiled regex on the path, function(handler, match)).
         self.routes = []
         # Extra PUT/POST routes: (compiled regex on the path, function(handler, match, body)).
@@ -214,7 +216,7 @@ class Peer:
 
             def do_GET(self):
                 if self.path.startswith("/_matrix/key/v2/server"):
-                    return self.answer(200, peer.server_keys())
+                    return self.answer(*(peer.keys_answer or (200, peer.server_keys())))
                 for pattern, serve in peer.routes:
                     m = pattern.match(self.path)
                     if m:

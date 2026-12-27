@@ -1337,10 +1337,34 @@ impl EventStore for PostgresStore {
         Ok(())
     }
 
+    async fn limit_awaiting_auth(
+        &self,
+        room_id: &RoomId,
+        origin: &ServerName,
+        most: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            "DELETE FROM events_awaiting_auth WHERE event_id IN (
+                SELECT a.event_id FROM events_awaiting_auth a
+                WHERE a.room_id = $1 AND a.origin = $2
+                  AND NOT EXISTS (SELECT 1 FROM events e WHERE e.event_id = a.event_id)
+                ORDER BY a.first_ts DESC, a.event_id DESC OFFSET $3)",
+        )
+        .bind(room_id.as_str())
+        .bind(origin.as_str())
+        .bind(most)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     async fn events_awaiting_auth_due(&self, now: i64, limit: i64) -> Result<Vec<AwaitingAuth>> {
         let rows = sqlx::query(
             "SELECT event_id, room_id, origin, first_ts, tries FROM events_awaiting_auth
-             WHERE next_try_ts <= $1 ORDER BY first_ts LIMIT $2",
+             WHERE next_try_ts <= $1
+             ORDER BY ROW_NUMBER() OVER (PARTITION BY room_id ORDER BY first_ts, event_id),
+                first_ts, event_id
+             LIMIT $2",
         )
         .bind(now)
         .bind(limit)

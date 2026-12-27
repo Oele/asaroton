@@ -18,6 +18,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use crate::{
     Federation, Result,
     keys::KeySource,
+    missing::oldest_first,
     receive::{Arrival, event_object, of_room},
     sender::servers_except_self,
 };
@@ -242,9 +243,9 @@ impl Federation {
                 tracing::debug!(%server, %room_id, "backfill answer does not reach back from where we asked");
                 continue;
             }
-            // Oldest first for processing; the reserved orderings run the other way so the
-            // oldest event ends up earliest in the stream.
-            new.sort_by_key(|p| u64::from(p.depth()));
+            // Oldest first for processing, whatever depth their servers wrote; the reserved
+            // orderings run the other way so the oldest event ends up earliest in the stream.
+            let new = oldest_first(new);
             let mut orderings = services.store.reserve_backfill_orderings(new.len()).await?;
             orderings.reverse();
             let newest = orderings.iter().copied().max().unwrap_or(i64::MIN);
