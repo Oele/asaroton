@@ -97,6 +97,23 @@ loaded in 59 ms with an empty cache and 13 in 16 ms with the state cached. The f
 implementation took 612 ms and 227 ms respectively. With `BIG_ROOM_VERSION=12` the counts
 stayed the same and the timings were 73 ms and 14 ms.
 
+## User directory (2026-12-27)
+
+A search finds the members of the searcher's own rooms and those of every open room. The members
+of the open rooms are kept in memory, one line of text each. The text follows the changes member
+by member; what is found in it is looked up in the database before it goes out.
+
+Measured with a `dev` build and PostgreSQL, on a machine that was busy with other work (load
+average 25-55 on 16 cores). With 36,101 open rooms, 60,001 memberships in them and 10,002 accounts,
+a search takes 32-189 ms (medians of seven, over seven terms and two users), and 144-243 ms right
+after somebody joined a room of 5,000. The whole text is gone through each time, so that grows with
+the number of members.
+
+The process grew by 9 MB with 7,221 open rooms and by 31 MB with 72,201 (120,001 memberships). That
+is about 150 MB for 361,000 rooms. The first read holds no more than what stays afterwards. It takes
+one query for every 20 rooms: 0.6 to 2 s for 7,221 rooms and 16 s for 72,201. A search that comes
+before it is done waits for it.
+
 ## Follow-up ideas from the benchmark runs
 
 1. The incremental sync with new events still spends most of its statements per room (timeline,
@@ -107,3 +124,5 @@ stayed the same and the timings were 73 ms and 14 ms.
 3. Profile federation fan-out separately; the sender batches per destination already.
 4. Connections to PostgreSQL over TCP without `TCP_NODELAY` (see above): a unix socket, or a
    sqlx that sets it.
+5. The first read of the open rooms for the user directory asks for 20 rooms at a time, whatever
+   their size. Batches with a bound on the members would need fewer round trips.

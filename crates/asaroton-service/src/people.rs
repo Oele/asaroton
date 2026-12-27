@@ -1,10 +1,10 @@
 //! The user directory. A search looks through the members of the searcher's own rooms and those of
 //! every open room: one that anyone may join or read.
 //!
-//! The members of the open rooms are kept in memory, as the text that is searched: about 150
-//! bytes for a room and 60 for each member. Each search first brings that up to date from what
-//! changed since the previous one, member by member. So it costs what changed and what is found,
-//! and reads no room as a whole, but the searcher's own that are not open.
+//! The members of the open rooms are kept in memory, as the text that is searched: about 30 MB for
+//! 72,000 rooms with 120,000 members (docs/performance.md). Each search first brings that up to
+//! date from what changed since the previous one, member by member. So it costs what changed and
+//! what is found, and reads no room as a whole, but the searcher's own that are not open.
 //!
 //! What is found in the text is looked up in the database before it is given out. An entry that is
 //! no longer right is passed over then, and read again.
