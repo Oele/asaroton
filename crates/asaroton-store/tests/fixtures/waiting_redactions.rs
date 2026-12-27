@@ -854,6 +854,13 @@ async fn purged(db: &dyn Store) {
     room.put(&first).await;
     room.redact(&second, LATER).await;
     assert_eq!(room.redacted_by(&early).await, Some(id(&early_redaction)));
+    // Who follows a thread does so until its first message goes.
+    let reader = user_id!("@reads:here.test");
+    for root in [&redacted[0], &plain] {
+        db.subscribe_thread(reader, &room.id, root.pdu.event_id(), false)
+            .await
+            .unwrap();
+    }
 
     // A part of one event at a time: the end is that of one purge.
     let mut old = OldHistory::before(between);
@@ -878,6 +885,10 @@ async fn purged(db: &dyn Store) {
     for message in redacted.iter().chain([&early, &early_redaction]) {
         assert!((db.get_event(message.pdu.event_id()).await.unwrap()).is_none());
     }
+    let threads = db.thread_subscription_changes(reader, None, None, 10, false);
+    let threads = threads.await.unwrap();
+    assert_eq!(threads.len(), 1);
+    assert_eq!(threads[0].thread_root, id(&plain));
     let position = room.position().await;
     for (message, redaction) in redacted.iter_mut().zip(&redactions) {
         assert!(room.shown(redaction).await);
