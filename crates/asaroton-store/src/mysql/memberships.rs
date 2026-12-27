@@ -58,6 +58,15 @@ impl MySqlStore {
         Ok(servers.into_iter().collect())
     }
 
+    pub async fn server_in_room(&self, room: &RoomId, server: &ServerName) -> Result<bool> {
+        let room = room.as_str().as_bytes();
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM rooms r JOIN room_memberships m ON m.room_pk=r.id
+             WHERE r.room_hash=UNHEX(SHA2(?,256)) AND r.room_id=? AND CAST(m.membership AS BINARY)=_binary'join'
+               AND SUBSTRING(m.user_id, LOCATE(':', m.user_id)+1)=?)"
+        ).bind(room).bind(room).bind(server.as_str().as_bytes()).fetch_one(&self.pool).await?)
+    }
+
     pub async fn joined_member_count(&self, room: &RoomId) -> Result<i64> {
         let room = room.as_str().as_bytes();
         Ok(sqlx::query_scalar(

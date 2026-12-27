@@ -1,5 +1,6 @@
 //! Account data, push rules and per-user sync filters.
 
+use asaroton_core::canonical::value_from_stored;
 use async_trait::async_trait;
 use ruma::{OwnedRoomId, RoomId, UserId};
 use serde_json::Value;
@@ -203,13 +204,14 @@ impl AccountDataStore for SqliteStore {
 impl SqliteStore {
     /// The user's saved push rules and the position that published them.
     pub async fn get_push_rules(&self, user_id: &UserId) -> Result<Option<(Value, i64)>> {
-        Ok(sqlx::query_as::<_, (Json<Value>, i64)>(
+        sqlx::query_as::<_, (String, i64)>(
             "SELECT ruleset, stream_id FROM push_rules WHERE user_id = ?",
         )
         .bind(user_id.as_str())
         .fetch_optional(&self.readers)
         .await?
-        .map(|(value, id)| (value.0, id)))
+        .map(|(rules, id)| Ok((value_from_stored(&rules)?, id)))
+        .transpose()
     }
 
     /// Store the user's push rules in the same stream as other account data.

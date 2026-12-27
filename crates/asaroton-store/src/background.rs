@@ -59,7 +59,7 @@ impl DirectoryProfile {
     /// Apply the membership writer's exact text normalization to the effective PDU.
     /// Redaction changes the effective JSON, so the saved original is never used here.
     pub(crate) fn from_member(raw: &str, user: &str) -> Option<Self> {
-        let pdu: serde_json::Value = serde_json::from_str(raw).ok()?;
+        let pdu: serde_json::Value = asaroton_core::canonical::value_from_stored(raw).ok()?;
         if pdu["state_key"].as_str() != Some(user)
             || pdu["type"] != "m.room.member"
             || pdu["content"]["membership"] != "join"

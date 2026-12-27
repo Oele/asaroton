@@ -491,6 +491,9 @@ pub trait RoomStore: GoneRoomStore + Send + Sync {
     async fn members(&self, room_id: &RoomId, membership: Option<&str>) -> Result<Vec<Membership>>;
     /// Servers with at least one joined user in the room.
     async fn servers_in_room(&self, room_id: &RoomId) -> Result<Vec<ruma::OwnedServerName>>;
+    /// Whether anybody of `server` is joined to the room, by the user IDs: a user of ours can be
+    /// in a room without an account here, from before this server was set up anew.
+    async fn server_in_room(&self, room_id: &RoomId, server: &ServerName) -> Result<bool>;
     async fn joined_member_count(&self, room_id: &RoomId) -> Result<i64>;
     /// How many are joined to the room, and how many are invited to it.
     async fn member_counts(&self, room_id: &RoomId) -> Result<(i64, i64)>;
@@ -885,6 +888,15 @@ pub trait EventStore: Send + Sync {
         &self,
         event_ids: &[OwnedEventId],
     ) -> Result<std::collections::HashMap<OwnedEventId, Vec<RelationRow>>>;
+    /// The keys with which `sender` annotated `event_id` in events of this type, apart from
+    /// those that were redacted, rejected or soft-failed: of the newest hundred.
+    async fn annotation_keys(
+        &self,
+        room_id: &RoomId,
+        event_id: &EventId,
+        event_type: &str,
+        sender: &UserId,
+    ) -> Result<Vec<String>>;
     /// Thread roots in a room ordered by latest activity (newest first), paged by the latest
     /// reply's stream ordering.
     async fn threads(

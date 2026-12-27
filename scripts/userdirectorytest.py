@@ -21,15 +21,17 @@ unless it says so:
   * a room that a message makes readable to all, where branches of its history come together, shows
     its members;
   * a room that an administrator deletes and an account that is deactivated are gone at once;
-  * after any changes, one or several, it finds who is to be found, and after a restart the same.
+  * after any changes, one or several, it finds who is to be found, and after a restart the same;
+  * while a large room closes and opens again and again, others do not wait for it, and find who
+    shares a room with them, also one that closed a moment ago. Its members are found in the end.
 
-Needs what scripts/fedlab.py needs. Takes about half a minute.
+Needs what scripts/fedlab.py needs. Takes about a minute.
 
 Usage: scripts/userdirectorytest.py [--keep]     (--keep leaves the work directory and database)
 """
-import random, urllib.parse
+import random, statistics, threading, time, urllib.parse
 
-from fedlab import check, run_lab, signed_event
+from fedlab import BACKEND, base, changed, check, query, run_lab, signed_event, wait_for
 from redactionordertest import Room
 from roomadminfedtest import admin
 
@@ -52,10 +54,21 @@ def scenario(hs, peers):
     def name(user, token, new):
         ok("PUT", f"/profile/{q(user)}/displayname", {"displayname": new}, token)
 
-    def search(term, token=z, **more):
+    def search_once(term, token=z, **more):
+        began = time.monotonic()
         r = ok("POST", "/user_directory/search", {"search_term": term, **more}, token)
+        search_once.took = time.monotonic() - began
         search.limited = r["limited"]
         return [u["user_id"] for u in r["results"]]
+
+    def search(term, token=z, **more):
+        # The server lets a search wait a tenth of a second at most for the last changes. On a busy
+        # machine one can go on without them: only what comes sooner has them for sure.
+        for _ in range(20):
+            found = search_once(term, token, **more)
+            if search_once.took < 0.1:
+                break
+        return found
 
     def state(room, kind, content, token=a):
         ok("PUT", f"/rooms/{q(room)}/state/{kind}/", content, token)
@@ -197,6 +210,57 @@ def scenario(hs, peers):
     found = search("test", limit=50)
     check(found == before, f"the same people ({found}, before {before})")
     check(search("before the") == [ben], f"with the names of now ({search('before the')})")
+
+    print("-- a large room that closes and opens again and again")
+    small, large = (ok("POST", "/createRoom", {"preset": "public_chat"}, o)["room_id"] for _ in range(2))
+    (kim, k), (lee, l) = hs.register("kim"), hs.register("lee")
+    for token in (k, l):
+        ok("POST", f"/join/{q(small)}", {}, token)
+    # The members come from another server. They are written to the table, twice as many each time:
+    # half of it on SQLite, where each event in the room has one of four connections read them all.
+    crowd, table = f"@crowd:{remote.name}", base("room_memberships")
+    off, key, event, step = ("SET foreign_key_checks = 0; ", "room_pk", "event_pk", 10**6) if BACKEND == "mysql" else ("", "room_id", "event_id", None)
+    number = query(f"SELECT {event} FROM {table} WHERE user_id = '{owner}' ORDER BY stream_ordering DESC LIMIT 1")[0][0]
+    for n in range(17 if BACKEND == "sqlite" else 18):
+        user, source = (f"REPLACE(user_id, '@crowd', '@crowd{n}.')", "user_id LIKE '@crowd%'") if n else (f"'{crowd}'", f"{event} = '{number}'")
+        changed(f"{off}INSERT INTO {table} ({key}, user_id, membership, {event}, sender, display_name, stream_ordering) SELECT {key}, {user},"
+                f" membership, {f'{event} + {step * 2**n}' if step else event}, sender, 'One of many', stream_ordering FROM {table} WHERE {source}")
+    done, rounds, failed = threading.Event(), [], []
+
+    def close_and_open():
+        try:
+            while not done.is_set():
+                for rule in ("invite", "public"):
+                    state(large, "m.room.join_rules", {"join_rule": rule}, o)
+                    ok("POST", "/user_directory/search", {"search_term": "nobody"}, o)
+                rounds.append(time.monotonic())
+                done.wait(2)
+        except Exception as error:  # reported below
+            failed.append(error)
+
+    loop = threading.Thread(target=close_and_open)
+    loop.start()
+    longest, wrong = [], []
+    while len(longest) < 8 and not failed:
+        now, took = len(rounds), []
+        while len(rounds) == now and not failed:
+            for rule in ("invite", "public"):
+                state(small, "m.room.join_rules", {"join_rule": rule}, o)
+                for who, term, token, want in (("zoe", "before the", z, [ben]), ("kim", "@lee", k, [lee])):
+                    found = search_once(term, token)
+                    took.append(search_once.took)
+                    if found != want:
+                        wrong.append((now, rule, who, found))
+        longest.append(max(took))
+    done.set()
+    loop.join()
+    check(not failed, f"it goes on all the while ({failed})")
+    check(not wrong, f"the others find who they look for ({len(wrong)} times not: {wrong[:3]})")
+    usual = statistics.median(longest)
+    check(usual < 1, f"and do not wait for it (the longest search of a round {usual * 1000:.0f} ms, of all {max(longest) * 1000:.0f} ms)")
+    began = time.monotonic()
+    there = wait_for(lambda: search(crowd) == [crowd], 60)
+    check(there, f"in the end its members are found ({time.monotonic() - began:.1f} s after the last change)")
 
 
 if __name__ == "__main__":

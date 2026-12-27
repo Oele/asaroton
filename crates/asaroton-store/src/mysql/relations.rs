@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap};
 use super::{MySqlStore, events::EVENT_COLUMNS};
 use crate::{
     Direction, Error, RelationRow, Result, StoredEvent, StreamOrdering, ThreadSummary,
-    postgres::EventRow,
+    postgres::{ANNOTATIONS_READ, EventRow, annotation_keys_in},
 };
 
 mod index;
@@ -128,6 +128,35 @@ impl MySqlStore {
             });
         }
         Ok(out)
+    }
+
+    pub async fn annotation_keys(
+        &self,
+        room: &RoomId,
+        target: &EventId,
+        event_type: &str,
+        sender: &UserId,
+    ) -> Result<Vec<String>> {
+        let room = room.as_str().as_bytes();
+        let target = target.as_str().as_bytes();
+        let events: Vec<String> = sqlx::query_scalar(
+            "SELECT e.json FROM event_relations rel JOIN events e ON e.id=rel.event_pk
+             JOIN rooms r ON r.id=e.room_pk
+             WHERE rel.target_hash=UNHEX(SHA2(?,256)) AND rel.target_id=? AND rel.relation_type='m.annotation'
+               AND r.room_hash=UNHEX(SHA2(?,256)) AND r.room_id=? AND e.event_type=? AND e.sender=?
+               AND e.original_json IS NULL AND NOT e.rejected AND NOT e.soft_failed
+             ORDER BY rel.event_pk DESC LIMIT ?",
+        )
+        .bind(target)
+        .bind(target)
+        .bind(room)
+        .bind(room)
+        .bind(event_type.as_bytes())
+        .bind(sender.as_str().as_bytes())
+        .bind(ANNOTATIONS_READ)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(annotation_keys_in(&events))
     }
 
     pub async fn threads(

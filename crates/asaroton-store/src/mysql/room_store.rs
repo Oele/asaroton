@@ -232,6 +232,10 @@ impl RoomStore for MySqlStore {
         Self::servers_in_room(self, room_id).await
     }
 
+    async fn server_in_room(&self, room_id: &RoomId, server: &ruma::ServerName) -> Result<bool> {
+        Self::server_in_room(self, room_id, server).await
+    }
+
     async fn joined_member_count(&self, room_id: &RoomId) -> Result<i64> {
         Self::joined_member_count(self, room_id).await
     }

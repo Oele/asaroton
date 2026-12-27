@@ -709,7 +709,7 @@ fn relation_of(pdu: &Pdu) -> Option<(String, String)> {
 /// Same, from an event's stored JSON.
 #[cfg(any(feature = "sqlite", feature = "mysql"))]
 pub(crate) fn relation_of_json(json: &str) -> Option<(String, String)> {
-    let event: serde_json::Value = serde_json::from_str(json).ok()?;
+    let event: serde_json::Value = asaroton_core::canonical::value_from_stored(json).ok()?;
     relation_in(event.get("content")?)
 }
 
@@ -727,6 +727,20 @@ fn relation_in(content: &serde_json::Value) -> Option<(String, String)> {
     Some((target.to_owned(), rel_type.to_owned()))
 }
 
+/// How many annotations of one user for one event `annotation_keys` reads, the newest: each is a
+/// whole event, and the room waits meanwhile.
+pub(crate) const ANNOTATIONS_READ: i64 = 100;
+
+/// The keys of annotations, from the events' stored JSON.
+pub(crate) fn annotation_keys_in(events: &[String]) -> Vec<String> {
+    let key = |json: &String| {
+        let event: serde_json::Value = serde_json::from_str(json).ok()?;
+        let relation = event.get("content")?.get("m.relates_to")?;
+        Some(relation.get("key")?.as_str()?.to_owned())
+    };
+    events.iter().filter_map(key).collect()
+}
+
 /// The text the search index gets for this event, if any.
 pub fn search_text_of(pdu: &Pdu) -> Option<String> {
     let content: serde_json::Value = serde_json::from_str(pdu.content().get()).ok()?;
@@ -735,7 +749,7 @@ pub fn search_text_of(pdu: &Pdu) -> Option<String> {
 
 /// Same, from an event's stored JSON.
 pub(crate) fn search_text_of_json(json: &str) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let v: serde_json::Value = asaroton_core::canonical::value_from_stored(json).ok()?;
     let ty = v.get("type")?.as_str()?.to_owned();
     search_text_for(&ty, v.get("content")?)
 }
@@ -1635,6 +1649,31 @@ impl EventStore for PostgresStore {
                 })
             })
             .collect()
+    }
+
+    async fn annotation_keys(
+        &self,
+        room_id: &RoomId,
+        event_id: &EventId,
+        event_type: &str,
+        sender: &UserId,
+    ) -> Result<Vec<String>> {
+        // The row of a redacted event is gone.
+        let events: Vec<String> = sqlx::query_scalar(
+            "SELECT e.json FROM event_relations r JOIN events e ON e.event_id = r.event_id
+              WHERE r.relates_to = $1 AND r.rel_type = 'm.annotation'
+                AND r.room_id = $2 AND r.event_type = $3 AND r.sender = $4
+                AND NOT e.rejected AND NOT e.soft_failed
+              ORDER BY r.stream_ordering DESC LIMIT $5",
+        )
+        .bind(event_id.as_str())
+        .bind(room_id.as_str())
+        .bind(event_type)
+        .bind(sender.as_str())
+        .bind(ANNOTATIONS_READ)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(annotation_keys_in(&events))
     }
 
     async fn threads(

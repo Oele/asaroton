@@ -110,9 +110,42 @@ after somebody joined a room of 5,000. The whole text is gone through each time,
 the number of members.
 
 The process grew by 9 MB with 7,221 open rooms and by 31 MB with 72,201 (120,001 memberships). That
-is about 150 MB for 361,000 rooms. The first read holds no more than what stays afterwards. It takes
-one query for every 20 rooms: 0.6 to 2 s for 7,221 rooms and 16 s for 72,201. A search that comes
-before it is done waits for it.
+is about 150 MB for 361,000 rooms. That was measured while the first read still asked for 20 rooms at
+a time. It now asks for up to 10,000, and right after it the process is about 25 MB larger than it was
+then, with 72,201 rooms.
+
+The two builds in turns, each time on a new database, load average 59-77:
+
+| First read, `dev` build, median (range) | Starts | 20 rooms at a time | now |
+|---|---|---|---|
+| 7,221 rooms | 8 | 2.4 s (2.0-3.0) | 0.9 s (0.8-1.6) |
+| 72,201 rooms | 6 | 25.4 s (17.3-32.9) | 14.3 s (11.2-18.4) |
+
+With 72,201 rooms PostgreSQL took 2.7 s of that to find the open rooms, for which it looks up 184,404
+events, and 0.17 s for the members of 10,000 rooms. A search that comes before the first read is done
+waits for it.
+
+After that, only a room that opens is read as a whole. A search waits for that for a tenth of a second
+at most. While a room of 130,000 members was being read in, beside 7,221 others, a search by somebody
+who is not in it took 138-141 ms, and nine in ten took no more than 243 ms (medians of three runs of
+40 seconds, load average 63-67). Without that it took 54-71 ms.
+
+## Public room list (2026-12-27)
+
+A page of the list takes two queries: one for the state events that its entries show, one that counts
+the members of its rooms. The rest of the state is not read, so what grows with the size of a room is
+the count.
+
+Measured with a `dev` build, on a machine that was busy with other work (load average 37-47 on 16
+cores). A page with five rooms of 20,001 members each, medians of 5 first and 80 later requests over
+ten starts of the server:
+
+| | SQLite | PostgreSQL |
+|---|---|---|
+| First request after a start | 36 ms (23-83) | 75 ms (64-83) |
+| Later requests | 32 ms | 60 ms |
+
+A page with one of those rooms takes 8 ms on SQLite and 13 ms on PostgreSQL (medians of 40).
 
 ## Follow-up ideas from the benchmark runs
 
@@ -124,5 +157,3 @@ before it is done waits for it.
 3. Profile federation fan-out separately; the sender batches per destination already.
 4. Connections to PostgreSQL over TCP without `TCP_NODELAY` (see above): a unix socket, or a
    sqlx that sets it.
-5. The first read of the open rooms for the user directory asks for 20 rooms at a time, whatever
-   their size. Batches with a bound on the members would need fewer round trips.

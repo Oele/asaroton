@@ -404,6 +404,18 @@ impl RoomStore for SqliteStore {
         Ok(out.into_iter().collect())
     }
 
+    async fn server_in_room(&self, room_id: &RoomId, server: &ServerName) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM room_memberships
+                             WHERE room_id = ?1 AND membership = 'join'
+                               AND substr(user_id, instr(user_id, ':') + 1) = ?2)",
+        )
+        .bind(room_id.as_str())
+        .bind(server.as_str())
+        .fetch_one(&self.readers)
+        .await?)
+    }
+
     async fn memberships_for_user(&self, user_id: &UserId) -> Result<Vec<Membership>> {
         let rows: Vec<MembershipRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships WHERE user_id = ?1 ORDER BY stream_ordering"

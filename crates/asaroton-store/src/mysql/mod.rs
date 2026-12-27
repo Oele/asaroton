@@ -136,6 +136,16 @@ pub(crate) use search_index::search_document;
 /// How long a connection may take to be ready again after its query was dropped.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// SQL for the text at `path` in the JSON of `column`. MySQL's functions fail on more than 100
+/// levels of JSON, and with them the whole statement: with more brackets than that it is NULL, as
+/// for what is no JSON.
+pub(crate) fn json_text(column: &str, path: &str) -> String {
+    format!(
+        "CASE WHEN CHAR_LENGTH({column})-CHAR_LENGTH(REPLACE(REPLACE({column},'{{',''),'[',''))<=100
+              THEN IF(JSON_VALID({column}),JSON_UNQUOTE(JSON_EXTRACT({column},'{path}')),NULL) END"
+    )
+}
+
 /// Connection pool for the MySQL store.
 #[derive(Clone, Debug)]
 pub struct MySqlStore {

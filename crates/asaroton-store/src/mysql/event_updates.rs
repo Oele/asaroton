@@ -45,7 +45,7 @@ pub(super) async fn write_redacted(
     // The caller's copy may predate a concurrent countersignature.
     // Keep the durable signature container on the new visible form.
     let mut visible = redacted.raw().clone();
-    if let Some(signatures) = canonical::from_str(&current)?.remove("signatures") {
+    if let Some(signatures) = canonical::from_stored(&current)?.remove("signatures") {
         visible.insert("signatures".to_owned(), signatures);
     }
     sqlx::query("UPDATE events SET original_json=COALESCE(original_json,?), json=? WHERE id=?")

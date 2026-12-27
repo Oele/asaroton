@@ -74,7 +74,13 @@ def run(hs, peers):
         ok("POST", f"/join/{quote(room)}?server_name={quote(far.name)}", {}, a)
 
     def search(term=""):
-        return {user["user_id"] for user in ok("POST", "/user_directory/search", {"search_term": term, "limit": 50}, z)["results"]}
+        # One that takes a tenth of a second can be without the last changes (scripts/userdirectorytest.py).
+        for _ in range(20):
+            began = time.monotonic()
+            found = {user["user_id"] for user in ok("POST", "/user_directory/search", {"search_term": term, "limit": 50}, z)["results"]}
+            if time.monotonic() - began < 0.1:
+                break
+        return found
 
     join()
     check(search() == {ann, owner, dave, ole}, f"Ann is in the room: Zoe finds its members ({search()})")

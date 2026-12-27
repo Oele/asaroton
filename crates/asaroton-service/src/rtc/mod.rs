@@ -430,8 +430,7 @@ impl Services {
     }
 
     async fn require_server_in_room(&self, room_id: &RoomId, server: &ServerName) -> Result<()> {
-        let servers = self.store.servers_in_room(room_id).await?;
-        if servers.iter().any(|s| s == server) {
+        if self.store.server_in_room(room_id, server).await? {
             Ok(())
         } else if server == self.config.server_name {
             Err(Error::forbidden("This server is not joined to the room."))

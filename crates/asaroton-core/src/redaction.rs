@@ -4,7 +4,17 @@ use ruma::{
     CanonicalJsonObject, canonical_json::RedactedBecause, room_version_rules::RoomVersionRules,
 };
 
-use crate::{Pdu, Result};
+use crate::{Pdu, Result, canonical};
+
+/// The client-format JSON of a redaction, for the event that it redacted. When that was redacted in
+/// its turn it holds the next one, and so on: not further than an event can be read back.
+pub fn shown_in_target(redaction: &Pdu) -> Result<CanonicalJsonObject> {
+    let mut shown = canonical::from_json_value(redaction.to_client_json())?;
+    if canonical::levels(canonical::to_string(&shown).as_bytes()) > canonical::MAX_LEVELS {
+        shown.remove("unsigned");
+    }
+    Ok(shown)
+}
 
 /// Redact an event object in place according to the room version's redaction rules.
 ///
@@ -14,12 +24,8 @@ pub fn redact_in_place(
     rules: &RoomVersionRules,
     because: Option<&Pdu>,
 ) -> Result<()> {
-    let because = match because {
-        Some(pdu) => Some(RedactedBecause::from_json(
-            crate::canonical::from_json_value(pdu.to_client_json())?,
-        )),
-        None => None,
-    };
+    let because = because.map(shown_in_target).transpose()?;
+    let because = because.map(RedactedBecause::from_json);
     ruma::canonical_json::redact_in_place(event, &rules.redaction, because)?;
     Ok(())
 }
@@ -27,10 +33,7 @@ pub fn redact_in_place(
 /// Redacted copy of a PDU. The event ID is unchanged (reference hashes are computed over the
 /// redacted form), so this is safe to store in place of the original.
 pub fn redact_pdu(pdu: &Pdu, rules: &RoomVersionRules, because: Option<&Pdu>) -> Result<Pdu> {
-    let because = match because {
-        Some(b) => Some(crate::canonical::from_json_value(b.to_client_json())?),
-        None => None,
-    };
+    let because = because.map(shown_in_target).transpose()?;
     redact_pdu_because(pdu, rules, because)
 }
 

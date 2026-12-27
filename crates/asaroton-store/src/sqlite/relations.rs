@@ -6,7 +6,7 @@ use ruma::{EventId, OwnedEventId, OwnedUserId, RoomId, UserId};
 use sqlx::{AssertSqlSafe, FromRow, Row, types::Json};
 
 use super::SqliteStore;
-use crate::postgres::{EVENT_COLUMNS, EventRow};
+use crate::postgres::{ANNOTATIONS_READ, EVENT_COLUMNS, EventRow, annotation_keys_in};
 use crate::{Direction, Error, RelationRow, Result, StoredEvent, StreamOrdering, ThreadSummary};
 
 const VISIBLE_RELATION: &str = "e.relation_type IS NOT NULL AND e.original_json IS NULL AND NOT e.rejected AND NOT e.soft_failed";
@@ -66,6 +66,29 @@ impl SqliteStore {
         .fetch_all(&self.readers)
         .await?;
         rows.into_iter().map(StoredEvent::try_from).collect()
+    }
+
+    pub async fn annotation_keys(
+        &self,
+        room_id: &RoomId,
+        event_id: &EventId,
+        event_type: &str,
+        sender: &UserId,
+    ) -> Result<Vec<String>> {
+        // By itself SQLite would rather go through all events of the sender, for the order.
+        let events: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT e.json FROM events e INDEXED BY event_relations_target_idx
+             WHERE e.relation_target = ? AND e.room_id = ? AND e.event_type = ? AND e.sender = ?
+               AND {VISIBLE_RELATION} AND e.relation_type = 'm.annotation'
+             ORDER BY e.stream_ordering DESC LIMIT {ANNOTATIONS_READ}"
+        )))
+        .bind(event_id.as_str())
+        .bind(room_id.as_str())
+        .bind(event_type)
+        .bind(sender.as_str())
+        .fetch_all(&self.readers)
+        .await?;
+        Ok(annotation_keys_in(&events))
     }
 
     pub async fn threads(

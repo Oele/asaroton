@@ -133,7 +133,8 @@ fn service_status(e: &asaroton_service::Error) -> StatusCode {
         S::Core(
             asaroton_core::Error::UnsupportedRoomVersion(_)
             | asaroton_core::Error::CanonicalJson(_)
-            | asaroton_core::Error::CanonicalJsonField(_),
+            | asaroton_core::Error::CanonicalJsonField(_)
+            | asaroton_core::Error::NoCanonicalForm(_),
         ) => StatusCode::BAD_REQUEST,
         S::Json(_) => StatusCode::BAD_REQUEST,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
@@ -242,7 +243,8 @@ impl Error {
             }
             Self::Service(S::Core(
                 e @ (asaroton_core::Error::CanonicalJson(_)
-                | asaroton_core::Error::CanonicalJsonField(_)),
+                | asaroton_core::Error::CanonicalJsonField(_)
+                | asaroton_core::Error::NoCanonicalForm(_)),
             )) => (ErrorKind::BadJson, e.to_string(), StatusCode::BAD_REQUEST),
             Self::Service(e) => {
                 tracing::error!(error = %e, "internal error");

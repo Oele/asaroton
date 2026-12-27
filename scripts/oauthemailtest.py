@@ -32,7 +32,7 @@ def require(ok, message):
         raise AssertionError(message)
 
 
-def read_code(maildir, already_sent, form_url):
+def read_code(maildir, already_sent, form_url, subject):
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         for path in set(maildir.glob("*.eml")) - already_sent:
@@ -47,6 +47,7 @@ def read_code(maildir, already_sent, form_url):
                 continue  # the writer may still be finishing the file
             require(len(msg["To"].addresses) == 1 and msg["To"].addresses[0].addr_spec == ADDRESS,
                     "the mail recipient preserves the local part and folds the domain")
+            check(msg["Subject"].startswith(subject), f"its subject is in the language of the page ({msg['Subject']})")
             require(len(codes) == 1 and links == [form_url],
                     "the message contains a separate code and the local form's plain URL")
             return codes[0]
@@ -145,7 +146,7 @@ def run(hs, maildir):
     fields = {"address": TYPED_ADDRESS, "current": INITIAL_PASSWORD}
     sent = submit(manager, signed_in, fields, "send")
     require(sent[0] == 200, "the account page accepts the verification request")
-    code = read_code(maildir, before, email_page)
+    code = read_code(maildir, before, email_page, "Verify your email address on ")
     listed = submit(manager, manager.open(email_page), {**fields, "code": code}, "verify")
     require(listed[0] == 200 and f"<option>{ADDRESS}</option>" in listed[2],
             "the account page lists the verified address with its original local-part case")
@@ -155,13 +156,15 @@ def run(hs, maildir):
     listed_address = data["threepids"][0]["address"]
     old_browser, old_tokens = authorization_code_sign_in(hs, meta, client_id, user, INITIAL_PASSWORD, "MAILBEFORE")
 
-    requester = Browser()
+    requester = Browser("nl-NL,nl;q=0.9,en;q=0.5")
     before = set(maildir.glob("*.eml"))
     requested = submit(requester, requester.open(recovery), {"address": TYPED_ADDRESS}, "request")
     require(requested[0] == 200, "the public recovery form accepts the request")
-    code = read_code(maildir, before, recovery)
+    code = read_code(maildir, before, recovery, "Nieuw wachtwoord voor ")
     rejected = submit(requester, requester.open(recovery), {"code": code, "new": "界日", "new2": "界日"}, "reset")
-    require(rejected[0] == 400 and "at least 8 characters" in rejected[2], "recovery explains the password minimum")
+    require(rejected[0] == 400 and "Kies een wachtwoord van minstens 8 tekens." in rejected[2],
+            "recovery explains the password minimum, in Dutch to a browser that asks for it")
+    requester.language = None
     result = submit(requester, requester.open(recovery),
                     {"code": code, "new": NEW_PASSWORD, "new2": NEW_PASSWORD}, "reset")
     require(result[0] == 200 and "Your password has changed" in result[2],

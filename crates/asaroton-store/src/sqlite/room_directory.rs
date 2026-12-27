@@ -45,7 +45,7 @@ pub(super) fn search_pattern(term: &str) -> String {
 }
 
 fn directory_field(json: Option<&str>, key: &str) -> Option<String> {
-    let event: serde_json::Value = serde_json::from_str(json?).ok()?;
+    let event: serde_json::Value = asaroton_core::canonical::value_from_stored(json?).ok()?;
     event.get("content")?.get(key)?.as_str().map(str::to_owned)
 }
 
