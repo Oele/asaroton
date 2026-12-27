@@ -84,7 +84,7 @@ The API tables below also cover operations for which Ketesa has no control, incl
 | PUT | `server_announcements/{configId}/send/{txnId}` | Supplies a transaction ID for replay protection. |
 | POST | `user/{user}/redact` | Starts a durable job under the signed-in operator’s room permissions, with inclusive time filters and a per-room event limit. |
 | GET | `user/redact_status/{id}` | Reads the job outcome and the individual events the operator could not redact. |
-| POST | `send_server_notice` | Delivers an operator notice. |
+| POST | `send_server_notice` | Delivers an operator notice, in a room that the notices account makes for the user the first time: only the two of them are in it, and its invitation cannot be declined. |
 | PUT | `send_server_notice/{txnId}` | Delivers a notice using a client-supplied transaction ID. |
 
 Bulk redactions are ordinary Matrix room events. For another local account, submit `use_admin: true` so that redactions carry the actual operator’s identity. Without that option the request is refused. A user can redact their own messages wherever the usual room rules allow it.

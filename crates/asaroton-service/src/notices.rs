@@ -1,14 +1,20 @@
 //! Server notices: messages from the server to a user, delivered in a dedicated room the
 //! user cannot decline (Synapse-compatible `send_server_notice`).
 
+use std::collections::HashSet;
+
 use asaroton_auth::Sender;
-use asaroton_store::NewUser;
-use ruma::{OwnedRoomId, OwnedUserId, RoomId, UserId, events::room::member::MembershipState};
+use asaroton_store::{Membership, NewUser};
+use ruma::{
+    OwnedUserId, RoomId, UserId,
+    api::error::ErrorKind,
+    events::{StateEventType, room::member::MembershipState},
+};
 use serde_json::{Value, json};
 
 use crate::{Error, Result, Services, rooms::create::CreateRoomRequest};
 
-/// The room tag marking a user's server notices room.
+/// The room tag by which clients show a server notices room as one.
 const TAG: &str = "m.server_notice";
 
 impl Services {
@@ -47,26 +53,98 @@ impl Services {
         Ok(user)
     }
 
-    /// The user's server notices room, found through the `m.server_notice` tag.
-    pub async fn server_notice_room_for(&self, user: &UserId) -> Result<Option<OwnedRoomId>> {
-        for ad in self.store.account_data_since(user, 0).await? {
-            if ad.data_type == "m.tag"
-                && let Some(room) = &ad.room_id
-                && ad
-                    .content
-                    .get("tags")
-                    .and_then(Value::as_object)
-                    .is_some_and(|t| t.contains_key(TAG))
+    /// Whether `room_id` is a room for notices to `user`: made by the account that sends them,
+    /// which is still in it, with nobody else there and nobody else to talk. The
+    /// `m.server_notice` tag says nothing about that: tags are the user's own.
+    async fn is_room_for_notices(
+        &self,
+        sender: &UserId,
+        user: &UserId,
+        room_id: &RoomId,
+    ) -> Result<bool> {
+        let made_by = self.store.get_room(room_id).await?.and_then(|r| r.creator);
+        if made_by.as_deref() != Some(sender) || !self.is_joined(room_id, sender).await? {
+            return Ok(false);
+        }
+        let others = self
+            .store
+            .members(room_id, None)
+            .await?
+            .into_iter()
+            .any(|m| {
+                m.user_id != sender
+                    && m.user_id != user
+                    && matches!(
+                        m.membership,
+                        MembershipState::Join | MembershipState::Invite
+                    )
+            });
+        if others {
+            return Ok(false);
+        }
+        let levels = self
+            .store
+            .current_state_event(room_id, &StateEventType::RoomPowerLevels, "")
+            .await?;
+        let Some(id) = levels else {
+            return Ok(false);
+        };
+        let levels = self.store.get_event(&id).await?;
+        Ok(levels.is_some_and(|levels| {
+            serde_json::from_str::<Value>(levels.pdu.content().get())
+                .ok()
+                .and_then(|content| content.get("users_default")?.as_i64())
+                .is_some_and(|level| level < 0)
+        }))
+    }
+
+    /// The user's server notices room, and what they are in it. If there are more, the one that
+    /// they are in, and the newest of those.
+    async fn server_notice_room_for(
+        &self,
+        sender: &UserId,
+        user: &UserId,
+    ) -> Result<Option<Membership>> {
+        let senders: HashSet<_> = (self.store.rooms_for_user(sender, "join").await?)
+            .into_iter()
+            .collect();
+        let mut found = self.store.memberships_for_user(user).await?;
+        found.retain(|m| senders.contains(&m.room_id));
+        found.sort_by_key(|m| {
+            let rank = match m.membership {
+                MembershipState::Join => 0,
+                MembershipState::Invite => 1,
+                _ => 2,
+            };
+            (rank, std::cmp::Reverse(m.stream_ordering))
+        });
+        for membership in found {
+            if self
+                .is_room_for_notices(sender, user, &membership.room_id)
+                .await?
             {
-                return Ok(Some(room.clone()));
+                return Ok(Some(membership));
             }
         }
         Ok(None)
     }
 
-    /// Whether `room_id` is `user`'s server notices room.
-    pub async fn is_server_notice_room(&self, user: &UserId, room_id: &RoomId) -> Result<bool> {
-        Ok(self.server_notice_room_for(user).await?.as_deref() == Some(room_id))
+    /// Error if `user` is invited to `room_id` and that is their server notices room: that
+    /// invitation cannot be declined.
+    pub async fn require_declinable(&self, room_id: &RoomId, user: &UserId) -> Result<()> {
+        let Some(sender) = self.server_notices_user() else {
+            return Ok(());
+        };
+        let invited = (self.store.get_membership(room_id, user).await?)
+            .is_some_and(|m| m.membership == MembershipState::Invite);
+        if invited && self.is_room_for_notices(&sender, user, room_id).await? {
+            return Err(Error::matrix(
+                ErrorKind::CannotLeaveServerNoticeRoom,
+                http::StatusCode::FORBIDDEN,
+                "Your account cannot decline this invitation.",
+            ));
+        }
+        Ok(())
     }
 
     async fn tag_notice_room(&self, user: &UserId, room_id: &RoomId) -> Result<()> {
@@ -172,22 +250,27 @@ impl Services {
         if self.store.get_user(target).await?.is_none() {
             return Err(Error::not_found("Unknown local user."));
         }
+        if notices_user == target {
+            return Err(Error::invalid_param(
+                "A server notice needs another recipient than the account that sends it.",
+            ));
+        }
         // One notice at a time for a user: two that find no room for notices would each
         // make one.
         let _turn = self.txn_turn(target, None, "notice").await;
-        let room_id = match self.server_notice_room_for(target).await? {
-            Some(room) => {
-                let membership = self
-                    .store
-                    .get_membership(&room, target)
-                    .await?
-                    .map(|m| m.membership);
+        let room_id = match self.server_notice_room_for(&notices_user, target).await? {
+            Some(there) => {
+                let room = there.room_id;
                 if !matches!(
-                    membership,
-                    Some(MembershipState::Join | MembershipState::Invite)
+                    there.membership,
+                    MembershipState::Join | MembershipState::Invite
                 ) {
                     self.invite_user(&room, &notices_user, target, None, false)
                         .await?;
+                }
+                // Until they join, the tag is the server's to set: it may have stopped before.
+                if there.membership != MembershipState::Join {
+                    self.tag_notice_room(target, &room).await?;
                 }
                 room
             }

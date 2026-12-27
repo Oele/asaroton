@@ -77,6 +77,7 @@ rebind its TCP port. Programs outside the lab can still claim the TCP port indep
 | `scripts/adminaccountstest.py`, `scripts/adminregistrationtest.py` | Exercise account search and expiry, device revocation and invitation quotas through real client sessions. |
 | `scripts/adminmediatest.py BACKEND BINARY`, `scripts/adminexperimentaltest.py BACKEND BINARY` | Verify media moderation, report storage, and per-device notification delivery. Both accept `--base-binary PREVIOUS` to populate the previous schema before the upgrade. |
 | `scripts/adminnoticetest.py BINARY` | Check notice transaction replay protection and the audience of configured announcements. |
+| `scripts/noticeroomtest.py` | Server notices and report alerts go to the room that the notices account made for the user, whatever is tagged `m.server_notice`; the invitation to it cannot be declined |
 | `scripts/emulab/` | Element X calls in an Android emulator with headless Element Web. See the [emulator lab guide](emulab/README.md). |
 | `scripts/authsettest.py` | An event's auth events must be exactly the right set: one named twice, or one of a type the event does not need (also on an outlier it rests on), gets it rejected |
 | `scripts/backfillordertest.py` | One server in a room cannot end everyone's history: with a mock that has the most members and answers every /backfill with a fresh event of its own, a user on another Asaroton still pages back through all of the room's history |
