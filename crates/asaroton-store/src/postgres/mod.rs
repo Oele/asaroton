@@ -93,7 +93,10 @@ mod users;
 
 pub use events::search_text_of;
 #[cfg(any(feature = "sqlite", feature = "mysql"))]
-pub(crate) use events::{MAX_STICKY_PER_SENDER, relation_of_json, search_text_of_json};
+pub(crate) use events::{
+    ANNOTATIONS_READ, MAX_STICKY_PER_SENDER, annotation_keys_in, relation_of_json,
+    search_text_of_json,
+};
 
 use std::time::Duration;
 

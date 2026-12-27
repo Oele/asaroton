@@ -859,6 +859,15 @@ pub trait EventStore: Send + Sync {
         &self,
         event_ids: &[OwnedEventId],
     ) -> Result<std::collections::HashMap<OwnedEventId, Vec<RelationRow>>>;
+    /// The keys with which `sender` annotated `event_id` in events of this type, apart from
+    /// those that were redacted, rejected or soft-failed: of the newest hundred.
+    async fn annotation_keys(
+        &self,
+        room_id: &RoomId,
+        event_id: &EventId,
+        event_type: &str,
+        sender: &UserId,
+    ) -> Result<Vec<String>>;
     /// Thread roots in a room ordered by latest activity (newest first), paged by the latest
     /// reply's stream ordering.
     async fn threads(

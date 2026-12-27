@@ -354,6 +354,7 @@ impl Services {
     ) -> Result<StoredEvent> {
         let sent = ev.sent_as.take();
         let pdu = self.build_local_event_locked(ctx, ev)?;
+        self.refuse_second_annotation(&pdu).await?;
         self.persist_own_event_locked(ctx, pdu, sent, false).await
     }
 
