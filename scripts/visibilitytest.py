@@ -19,6 +19,7 @@ one that shows its members who is invited:
   * `/search` finds nothing in what is hidden, and neither its count nor its pages say that there
     was something; the events around a result are those that the searcher may see;
   * a member sees all of this, as before;
+  * who knocks on a room that anybody may read, reads on;
   * a message counts as a reply, an edit or a reference only in the room of what it answers, and
     a deletion works only there.
 
@@ -300,6 +301,25 @@ def run(hs, peers):
                   f"{name} has nothing of a room that is {visibility} ({ {k: v.get('count', '') for k, v in found.items()} })")
         st, found = threads(elsewhere, a)
         check(st == 200 and not found, f"and that room has no thread of this one ({st}, {len(found)})")
+
+    print("-- knocking on a room")
+    for visibility, readable in (("world_readable", True), ("shared", False)):
+        there, path = create(initial_state=[
+            {"type": "m.room.join_rules", "state_key": "", "content": {"join_rule": "knock"}},
+            {"type": "m.room.history_visibility", "state_key": "", "content": {"history_visibility": visibility}}])
+        said = say(path, "hello outside")
+        reads = {what: f"{path}/{what}" for what in ("messages?dir=b", "state", "members", f"event/{quote(said)}", f"context/{quote(said)}")}
+        look = lambda: {what.split("/")[0].split("?")[0]: hs.req("GET", read, None, f)[0] for what, read in reads.items()}
+        before = look()
+        call("POST", f"{API}/knock/{quote(there)}", {}, f)
+        during = look()
+        call("POST", f"{path}/leave", {}, f)
+        withdrawn = look()
+        call("POST", f"{path}/forget", {}, f)
+        forgotten = look()
+        check({status == 200 for status in before.values()} == {readable} and during == before, f"{visibility}: a knock changes nothing about what Frank may read ({before}, then {during})")
+        if readable:
+            check(withdrawn == before and 200 not in forgotten.values(), f"nor does taking it back, until he forgets the room ({withdrawn}, {forgotten})")
 
 
 if __name__ == "__main__":

@@ -397,15 +397,17 @@ impl Services {
             if m.forgotten {
                 return Ok(false);
             }
-            return Ok(matches!(
+            if matches!(
                 m.membership,
                 MembershipState::Join
                     | MembershipState::Leave
                     | MembershipState::Invite
                     | MembershipState::Ban
-            ));
+            ) {
+                return Ok(true);
+            }
         }
-        // World-readable rooms.
+        // World-readable rooms: also for who knocks on one, as for who never did.
         Ok(self.history_visibility(room_id).await?.as_deref() == Some("world_readable"))
     }
 
