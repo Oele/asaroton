@@ -142,8 +142,8 @@ impl RoomStore for MySqlStore {
         Self::directory_users(self, rooms, term).await
     }
 
-    async fn rooms_with_state_changes(&self, since: i64, upto: i64) -> Result<Vec<OwnedRoomId>> {
-        Self::rooms_with_state_changes(self, since, upto).await
+    async fn rooms_with_events(&self, since: i64, upto: i64) -> Result<Vec<OwnedRoomId>> {
+        Self::rooms_with_events(self, since, upto).await
     }
 
     async fn list_rooms(

@@ -382,9 +382,10 @@ pub trait RoomStore: Send + Sync {
     /// These rooms as the public room directory shows them, in this order, public or not. A room
     /// that is not there (any more) is left out.
     async fn directory_rooms(&self, rooms: &[OwnedRoomId]) -> Result<Vec<DirectoryRoom>>;
-    /// Rooms with a state event or a redaction at a stream position after `since` and up to
-    /// `upto`: those whose name, topic or canonical alias may have changed.
-    async fn rooms_with_state_changes(&self, since: i64, upto: i64) -> Result<Vec<OwnedRoomId>>;
+    /// Rooms with an event at a stream position after `since` and up to `upto`: those whose
+    /// current state may have changed. A message can do that too: where branches of the room's
+    /// history come together, the state is resolved anew, and an older event can win.
+    async fn rooms_with_events(&self, since: i64, upto: i64) -> Result<Vec<OwnedRoomId>>;
     /// The rooms whose members anyone may know (join rule `public`, or `world_readable`
     /// history) and that a user of this server is in: all of them, or those in `rooms`.
     async fn open_rooms(&self, rooms: Option<&[OwnedRoomId]>) -> Result<Vec<OwnedRoomId>>;

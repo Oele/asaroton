@@ -331,14 +331,9 @@ impl MySqlStore {
         Ok(directory_rooms::entries(rooms, &state, &joined))
     }
 
-    pub async fn rooms_with_state_changes(
-        &self,
-        since: i64,
-        upto: i64,
-    ) -> Result<Vec<OwnedRoomId>> {
+    pub async fn rooms_with_events(&self, since: i64, upto: i64) -> Result<Vec<OwnedRoomId>> {
         let ids=sqlx::query_scalar("SELECT CONVERT(r.room_id USING utf8mb4) FROM rooms r
-            JOIN (SELECT DISTINCT room_pk FROM events WHERE stream_ordering>? AND stream_ordering<=?
-            AND (state_key IS NOT NULL OR event_type='m.room.redaction')) changed ON changed.room_pk=r.id")
+            JOIN (SELECT DISTINCT room_pk FROM events WHERE stream_ordering>? AND stream_ordering<=?) changed ON changed.room_pk=r.id")
             .bind(since).bind(upto).fetch_all(&self.pool).await?;
         decode_ids(ids)
     }

@@ -371,11 +371,10 @@ impl RoomStore for PostgresStore {
         Ok(directory_rooms::entries(rooms, &state, &joined))
     }
 
-    async fn rooms_with_state_changes(&self, since: i64, upto: i64) -> Result<Vec<OwnedRoomId>> {
+    async fn rooms_with_events(&self, since: i64, upto: i64) -> Result<Vec<OwnedRoomId>> {
         let rows = sqlx::query(
             "SELECT DISTINCT room_id FROM events
-              WHERE stream_ordering > $1 AND stream_ordering <= $2
-                AND (state_key IS NOT NULL OR event_type = 'm.room.redaction')",
+              WHERE stream_ordering > $1 AND stream_ordering <= $2",
         )
         .bind(since)
         .bind(upto)

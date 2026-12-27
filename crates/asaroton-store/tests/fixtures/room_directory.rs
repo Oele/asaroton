@@ -36,16 +36,16 @@ async fn check_directory(db: &dyn asaroton_store::RoomStore) {
     assert_eq!(entries[0].joined_members, 0);
     assert_eq!(db.directory_rooms(&[]).await.unwrap(), []);
     assert_eq!(
-        db.rooms_with_state_changes(3, 4).await.unwrap(),
-        Vec::<ruma::OwnedRoomId>::new()
+        db.rooms_with_events(3, 4).await.unwrap(),
+        vec![b.clone()]
     );
-    assert_eq!(db.rooms_with_state_changes(4, 5).await.unwrap(), vec![b]);
+    assert_eq!(db.rooms_with_events(4, 5).await.unwrap(), vec![b]);
     assert_eq!(
-        db.rooms_with_state_changes(5, 6).await.unwrap(),
+        db.rooms_with_events(5, 6).await.unwrap(),
         vec![c.clone()]
     );
     assert_eq!(
-        db.rooms_with_state_changes(4, 3).await.unwrap(),
+        db.rooms_with_events(4, 3).await.unwrap(),
         Vec::<ruma::OwnedRoomId>::new()
     );
     assert_eq!(

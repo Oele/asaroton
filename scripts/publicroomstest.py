@@ -31,6 +31,7 @@ import json, re, time, urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 from fedlab import SERVER_NAME, check, query, run_lab
+from redactionordertest import Room
 
 
 def run(hs, peers):
@@ -230,6 +231,26 @@ def run(hs, peers):
     check(search("garden") == {workshop}, "a room taken out of the directory is no longer found")
     shed = create({"preset": "public_chat", "visibility": "public", "name": "Garden shed"})
     check(search("garden") == {workshop, shed}, "a new public room is found at once")
+
+    # A message can change the state too. Bob names the room, but he is kicked before that gets
+    # here: the name does not count. He comes back, and then a message arrives that was written after
+    # the name. The state of the two branches is resolved, and has it: by its time he named the room
+    # after he came back.
+    room = Room(hs, "11", token)
+    bob, carol = room.join(mock, "bob"), room.join(mock, "carol")
+    st, levels = hs.req("GET", f"/_matrix/client/v3/rooms/{q(room.id)}/state/m.room.power_levels", None, token)
+    levels["users"][bob] = 50
+    for path, body in ((f"rooms/{q(room.id)}/state/m.room.power_levels", levels), (f"directory/list/room/{q(room.id)}", {"visibility": "public"})):
+        st, r = hs.req("PUT", f"/_matrix/client/v3/{path}", body, token)
+        assert st == 200, r
+    name = room.event(mock, bob, "m.room.name", {"name": "Quartz"}, state_key="", origin_server_ts=int(time.time() * 1000) + 60_000)
+    st, r = hs.req("POST", f"/_matrix/client/v3/rooms/{q(room.id)}/kick", {"user_id": bob}, token)
+    assert st == 200, r
+    room.push(mock, name)
+    room.join(mock, "bob")
+    check(search("quartz") == set() and ("m.room.name", "") not in room.state(), "a name that does not count is not found")
+    room.push(mock, room.message(mock, carol, [name], "after the name"))
+    check(room.state().get(("m.room.name", "")) == name and search("quartz") == {room.id}, "it is once a message brought it into the room's state")
 
     st, r = hs.req("GET", "/_matrix/client/v3/publicRooms?limit=1")
     public = r["total_room_count_estimate"]

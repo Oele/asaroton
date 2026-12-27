@@ -504,10 +504,10 @@ impl RoomStore for SqliteStore {
         .await?;
         Ok(row.get::<i64, _>(0))
     }
-    async fn rooms_with_state_changes(&self, since: i64, upto: i64) -> Result<Vec<OwnedRoomId>> {
+    async fn rooms_with_events(&self, since: i64, upto: i64) -> Result<Vec<OwnedRoomId>> {
         let ids = sqlx::query_scalar(
             "SELECT DISTINCT room_id FROM events WHERE stream_ordering > ? AND stream_ordering <= ?
-               AND (state_key IS NOT NULL OR event_type = 'm.room.redaction') ORDER BY room_id",
+              ORDER BY room_id",
         )
         .bind(since)
         .bind(upto)
