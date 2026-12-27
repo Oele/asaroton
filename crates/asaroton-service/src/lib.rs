@@ -166,6 +166,9 @@ pub struct Services {
     /// Room contexts left behind by the last local write per room (see `room_context`).
     pub(crate) room_ctx_cache:
         std::sync::Mutex<lru::LruCache<ruma::OwnedRoomId, Arc<rooms::pipeline::RoomContext>>>,
+    /// Where in the stream a room got state that it should have had from the start (see
+    /// `bring_in_state`). No event that clients get to see says so.
+    pub(crate) late_state: dashmap::DashMap<ruma::OwnedRoomId, i64>,
     /// Parsed push rulesets with their stream id, dropped when the user changes them.
     pub push_rules_cache: dashmap::DashMap<ruma::OwnedUserId, Arc<(ruma::push::Ruleset, i64)>>,
     /// Rooms whose unread counts could not be computed, so that each is reported once and
@@ -298,6 +301,7 @@ impl Services {
             store,
             started_at: std::time::Instant::now(),
             room_locks: dashmap::DashMap::new(),
+            late_state: dashmap::DashMap::new(),
             rooms_in_the_making: rooms::making::RoomsInTheMaking::default(),
             guest_access: rooms::guests::GuestAccessChanges::default(),
             txn_turns: txn::Turns::default(),

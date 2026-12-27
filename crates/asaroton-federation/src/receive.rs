@@ -725,6 +725,7 @@ impl Federation {
         let outcome = self
             .process_pdu(origin, pdu.clone(), &rules, &prepared.states)
             .await;
+        self.heard_from(room_id, pdu.sender().server_name());
         match (outcome, prepared.waits) {
             (Err(e), Some(why)) if !e.is_local() => Err(Error::Waits(why)),
             (outcome, _) => Ok((pdu.event_id().to_owned(), outcome?)),
@@ -1891,14 +1892,21 @@ impl Federation {
                 Some(prev) if prev.pdu.room_id() != pdu.room_id() => {}
                 Some(StoredEvent {
                     state_group: Some(group),
+                    stream_ordering,
                     ..
-                }) => self.add_state(&mut states, group).await?,
+                }) => {
+                    let group = self
+                        .with_late_state(room_id, group, stream_ordering)
+                        .await?;
+                    self.add_state(&mut states, group).await?;
+                }
                 Some(prev) => match self.groups_before(&prev.pdu).await? {
                     // Known but without state (rejected or outlier): the state after its own
                     // prev events tells what it was before it.
                     Some(groups) => {
                         let mut before = States::default();
-                        for group in groups {
+                        for (group, at) in groups {
+                            let group = self.with_late_state(room_id, group, at).await?;
                             self.add_state(&mut before, group).await?;
                         }
                         let state = self.resolve_all(room_id, rules, &before, &[]).await?;
@@ -1976,9 +1984,12 @@ impl Federation {
         }
     }
 
-    /// The state after the prev events of `pdu`, as groups. `None` when one of them is not here,
-    /// or is here without a state.
-    pub(crate) async fn groups_before(&self, pdu: &Pdu) -> Result<Option<Vec<StateGroupId>>> {
+    /// The state after the prev events of `pdu`, as groups, each with the place of that event in the
+    /// stream. `None` when one of them is not here, or is here without a state.
+    pub(crate) async fn groups_before(
+        &self,
+        pdu: &Pdu,
+    ) -> Result<Option<Vec<(StateGroupId, i64)>>> {
         let prevs = pdu.prev_events();
         if prevs.is_empty() && !pdu.is_create() {
             return Ok(None);
@@ -1989,6 +2000,7 @@ impl Federation {
             // One that came in after `pdu` was not checked then.
             prev.state_group
                 .filter(|_| prev.pdu.room_id() == pdu.room_id())
+                .map(|group| (group, prev.stream_ordering))
         };
         Ok(prevs.iter().map(group).collect())
     }
@@ -2174,7 +2186,7 @@ impl Federation {
     /// Stores a verified state event as an outlier, with the verdict that its auth events give.
     /// `None` when it names an event of another room: that is not kept, and has no effect.
     /// [`Error::Unverified`] when one of its auth events is not to be had.
-    async fn keep_state_event(
+    pub(crate) async fn keep_state_event(
         &self,
         origin: &ServerName,
         room_id: &RoomId,

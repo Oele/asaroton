@@ -135,11 +135,21 @@ impl Services {
             (None, Some(oldest)) => oldest.stream_ordering - 1,
             (None, None) => return Ok(()),
         };
-        if let Some(gap) = self.store.newest_gap(room_id, after, upper).await? {
+        let gap = self.store.newest_gap(room_id, after, upper).await?;
+        // For state that came late there is no other way to tell, except to a client that gets all
+        // of the state.
+        let late = lower.and_then(|lower| self.state_came_late(room_id, lower, upper));
+        if let Some(gap) = gap.max(late) {
             newest.events.retain(|e| e.stream_ordering >= gap);
             newest.more = true;
         }
         Ok(())
+    }
+
+    /// Where in `(after, upto]` the room got state that it should have had from the start.
+    pub(crate) fn state_came_late(&self, room_id: &RoomId, after: i64, upto: i64) -> Option<i64> {
+        let at = self.late_state.get(room_id).map(|at| *at);
+        at.filter(|at| after < *at && *at <= upto)
     }
 
     async fn newest_of_at_most(

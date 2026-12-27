@@ -89,6 +89,13 @@ class Room:
         self.last = event_id
         return event_id
 
+    def member_event(self, user):
+        return next(event_id for event_id, event in reversed(self.events.items()) if event["state_key"] == user)
+
+    def auth_of(self, user):
+        """The auth events of what a member sends now."""
+        return [*self.auth[:2], self.member_event(user)]
+
     def current(self):
         return list({(event["type"], event["state_key"]): event for event in self.state}.values())
 

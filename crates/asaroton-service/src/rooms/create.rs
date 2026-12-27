@@ -262,6 +262,7 @@ impl Services {
             state_group: None,
             extremities: Vec::new(),
             unreferenced: Vec::new(),
+            brought_in: Vec::new(),
             prev_refs: Vec::new(),
             next_depth: 1,
         };

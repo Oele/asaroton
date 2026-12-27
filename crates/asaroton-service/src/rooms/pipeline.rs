@@ -14,7 +14,7 @@ use asaroton_core::{
 };
 use asaroton_store::{
     CurrentStateDelta, EventState, PersistEvent, PersistedEvent, RedactionReach, RedactionRule,
-    StoredEvent,
+    StateDelta, StoredEvent,
 };
 use ruma::{
     CanonicalJsonObject, EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId,
@@ -96,6 +96,9 @@ pub struct RoomContext {
     /// Extremities that the next event does not name as prev events, because an event may
     /// name only so many. They stay extremities, and later events tie them up.
     pub unreferenced: Vec<OwnedEventId>,
+    /// What `state` has that the room has not yet: it gets that with the next event (see
+    /// `bring_in_state`).
+    pub brought_in: StateDelta,
 }
 
 /// The largest content of an event of ours.
@@ -300,6 +303,7 @@ impl Services {
             prev_refs,
             next_depth,
             unreferenced,
+            brought_in: StateDelta::new(),
         })
     }
 
@@ -453,7 +457,7 @@ impl Services {
     ) -> Result<StoredEvent> {
         let pdu = self.policy_sign_local(ctx, pdu).await?;
         // state bookkeeping
-        let (state, delta) = match pdu.state_tuple() {
+        let (state, mut delta) = match pdu.state_tuple() {
             Some((ty, key)) => {
                 let d = vec![((ty, key.to_owned()), pdu.event_id().to_owned())];
                 // The state after several events has no group yet: it gets one. What the event
@@ -491,6 +495,13 @@ impl Services {
             },
         };
 
+        let brought_in = std::mem::take(&mut ctx.brought_in);
+        let brings_state = !brought_in.is_empty();
+        if brings_state {
+            let delta = delta.get_or_insert_default();
+            delta.upsert.extend(brought_in);
+        }
+
         let event = PersistEvent {
             pdu: pdu.clone(),
             state,
@@ -509,6 +520,10 @@ impl Services {
             .persist_checked(event, &ctx.rules, &ctx.state, sent)
             .await?;
         fan_out.stored(persisted.stream_ordering);
+        if brings_state {
+            self.late_state
+                .insert(ctx.room_id.clone(), persisted.stream_ordering);
+        }
 
         // update the in-memory context for the next event in this batch
         if let Some((ty, key)) = pdu.state_tuple() {
@@ -532,6 +547,8 @@ impl Services {
         if !unseen {
             self.notify_room_event(&pdu, persisted.stream_ordering);
             self.rtc_on_event(&pdu);
+        } else if brings_state {
+            self.notify_missed_room_event(&pdu, persisted.stream_ordering);
         }
         self.notify_released(&persisted);
         if super::guests::touches_guest_access(&pdu, &ctx.state, None) {

@@ -36,6 +36,9 @@ pub(crate) const KEY_MISS_TTL: Duration = Duration::from_mins(10);
 /// would find the same. It is ten times as long as the search took, within these bounds.
 const MIN_SEARCH_PAUSE: Duration = Duration::from_secs(5);
 const MAX_SEARCH_PAUSE: Duration = Duration::from_mins(1);
+/// How long it is known that a server did not answer for its keys: longer than the search for them
+/// can be put off.
+pub(crate) const SILENT_TTL: Duration = Duration::from_hours(1);
 
 /// The keys of a server are not looked for until then.
 pub(crate) struct SearchPause {
@@ -177,6 +180,16 @@ fn signed_by_notary(
 /// How long our published keys are valid for. Spec recommends at most a week.
 fn our_key_validity() -> Duration {
     Duration::from_hours(24 * 7)
+}
+
+/// The servers whose signatures an event needs.
+fn signing_servers(event: &Pdu, rules: &RoomVersionRules) -> BTreeSet<OwnedServerName> {
+    let mut servers =
+        asaroton_core::signing::required_signing_servers(event.raw(), rules).unwrap_or_default();
+    // Of an event that turns out to be redacted, the sender's server must have signed even where
+    // the full event does not need it (see `parse_and_verify_with`).
+    servers.insert(event.sender().server_name().to_owned());
+    servers
 }
 
 impl Federation {
@@ -369,12 +382,7 @@ impl Federation {
         let mut wanted: BTreeMap<OwnedServerName, (BTreeSet<OwnedServerSigningKeyId>, i64)> =
             BTreeMap::new();
         for pdu in events {
-            let mut servers = asaroton_core::signing::required_signing_servers(pdu.raw(), rules)
-                .unwrap_or_default();
-            // Of an event that turns out to be redacted, the sender's server must have signed
-            // even where the full event does not need it (see `parse_and_verify_with`).
-            servers.insert(pdu.sender().server_name().to_owned());
-            for server in servers {
+            for server in signing_servers(&pdu, rules) {
                 let named = named_keys(pdu.raw(), &server);
                 // Our own key needs no asking, and one from a server we do not deal with
                 // counts for nothing, also when it is still stored.
@@ -419,6 +427,26 @@ impl Federation {
             "gathered the signing keys for a room"
         );
         Ok(GatheredKeys(found))
+    }
+
+    /// The servers for want of whose answer an event could not be checked with the `gathered` keys,
+    /// whatever a notary said: that it has no keys of a server says nothing about the event, when
+    /// the server itself was not heard. None for an event that was checked and refused.
+    pub(crate) fn gave_no_answer(
+        &self,
+        gathered: &GatheredKeys,
+        event: &Pdu,
+        rules: &RoomVersionRules,
+    ) -> Vec<OwnedServerName> {
+        let mut servers = signing_servers(event, rules);
+        servers.retain(|server| {
+            let named = named_keys(event.raw(), server);
+            let at = signed_at(event, rules);
+            !named.is_empty()
+                && self.silent_servers.contains_key(server)
+                && gathered.keys_for(server, &named, at).is_err()
+        });
+        servers.into_iter().collect()
     }
 
     /// [`Self::public_keys_for`] from the given source.
@@ -474,6 +502,12 @@ impl Federation {
             Ok(keys) => self.take_keys(server_name, server_name, keys, store).await,
             Err(e) => Err(e),
         };
+        if direct.as_ref().is_err_and(Error::may_pass) {
+            self.silent_servers
+                .insert(server_name.to_owned(), Instant::now());
+        } else {
+            self.silent_servers.remove(server_name);
+        }
         match direct {
             Ok(keys) => {
                 found.extend(keys);

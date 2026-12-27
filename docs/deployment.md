@@ -500,6 +500,16 @@ proxy; Asaroton answers them with an error when delegation is on. Clients discov
   The next event of the room brings in those that wait. When none comes, Asaroton asks for them
   again by itself, at the times given above: for the last twenty that a server sent for a room,
   as these bring in the ones before them.
+- The state of a room that is joined over federation counts by the signatures of the servers
+  that sent it. What belongs to a server that does not answer for its keys during the join is
+  left out, unless a notary has them, and one line in the log gives the numbers ("part of a
+  joined room could not be checked"). Those servers are asked again after
+  `federation.unchecked_event_retry_secs`, and three more times with pauses that are four times
+  as long each: with the default the last is almost three hours after the join. When one
+  sends something in the room before that, what belongs to it is looked at right away. What
+  can be checked then is in the room from that moment, with the messages that were refused
+  for want of it. The line "part of a joined room stays out" tells what is given up in the
+  end, which is normal in old rooms: many of their servers are gone.
 - A resident may send events while Asaroton is still joining its room. An incoming
   transaction with events for that room waits for the join to finish before processing
   any part of the transaction. Normal room and membership checks then apply, including
