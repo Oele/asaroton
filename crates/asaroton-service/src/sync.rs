@@ -1275,9 +1275,9 @@ impl Services {
                 (Some(s), Some(_), Some(g)) => {
                     self.state_changes_until(room_id, s.events, g).await?
                 }
-                (Some(s), None, _) if scanned > 0 || limited => {
-                    self.state_changes_since(room_id, s.events).await?
-                }
+                // Also where the window shows no event: one that it does not show may have
+                // changed the state, and the next answer goes on from after it.
+                (Some(s), None, _) => self.state_changes_since(room_id, s.events).await?,
                 _ => Vec::new(),
             }
         } else if left_out && let Some(s) = since {

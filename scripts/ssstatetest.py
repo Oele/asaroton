@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""What a client on sliding sync holds of a room's state is the state of the room, whatever other
+"""What a client that syncs holds of a room's state is the state of the room, whatever other
 servers send.
 
 A room with users of a mock server in it, who write topics, names, power levels, profiles, kicks,
@@ -7,9 +7,9 @@ bans and joins, chosen at random (the same ones in every run): one after another
 branches that do not know of each other, over two branches, and after events that the homeserver
 was not sent. State resolution then sets state, takes it back to an earlier event, and removes it,
 also with an event that is no state or that no timeline shows. After each step Ann's connections on
-`/v4/sync` and on the unstable endpoint are asked for what is new, and what they were given so far
-has to be what `/state` says. Once in a while a connection skips some steps, the homeserver is
-started again, or Ann writes something.
+`/v4/sync` and on the unstable endpoint, and her client on `/v3/sync` with `use_state_after`, are
+asked for what is new, and what they were given so far has to be what `/state` says. Once in a while
+a connection skips some steps, the homeserver is started again, or Ann writes something.
 
 Needs what scripts/fedlab.py needs. Takes about a minute.
 
@@ -19,7 +19,7 @@ import random, sys, urllib.parse
 
 from fedlab import RoomThere, check, run_lab
 
-V4, UNSTABLE = "/_matrix/client/v4/sync", "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"
+V4, UNSTABLE, CLASSIC = "/_matrix/client/v4/sync", "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync", "/_matrix/client/v3/sync"
 number = lambda name, usual: int(sys.argv[sys.argv.index(name) + 1]) if name in sys.argv else usual
 USUAL = 200, 5
 STEPS, SEED = number("--steps", USUAL[0]), number("--seed", USUAL[1])
@@ -53,6 +53,23 @@ class Connection:
         return n + 1
 
 
+class Classic(Connection):
+    def __init__(self, hs, token, room):
+        super().__init__(hs, token, room, CLASSIC)
+
+    def ask(self):
+        for n in range(10):
+            query = {"timeout": 0, "use_state_after": "true"} | ({"since": self.pos} if self.pos else {})
+            st, r = self.hs.req("GET", f"{CLASSIC}?{urllib.parse.urlencode(query)}", None, self.token)
+            assert st == 200, (st, r)
+            self.pos = r["next_batch"]
+            room = r.get("rooms", {}).get("join", {}).get(self.room)
+            if room is None:
+                return n
+            self.held |= {(e["type"], e["state_key"]): e["event_id"] for e in room["state_after"]["events"]}
+        return n + 1
+
+
 def run(hs, peers):
     pick = random.Random(SEED)
     far = peers["far"]
@@ -67,7 +84,7 @@ def run(hs, peers):
     stands = {room.last: room.state}  # the events that a new one can follow
     joined = lambda state, user: member(user) in state and there.get(state[member(user)], "join") == "join"
     there = {}  # member event -> membership, where it is not the first join
-    connections = [Connection(hs, a, room.room_id, path) for path in (V4, UNSTABLE)]
+    connections = [Connection(hs, a, room.room_id, path) for path in (V4, UNSTABLE)] + [Classic(hs, a, room.room_id)]
     for connection in connections:
         connection.ask()
 
@@ -152,11 +169,11 @@ def run(hs, peers):
             answers = connection.ask()
             held = dict(connection.held)
             if connection.path != V4:
-                # The unstable endpoint cannot say that state is gone.
+                # The other two cannot say that state is gone.
                 held = {key: event for key, event in held.items() if key in state}
             differs = {key: (held.get(key), state.get(key)) for key in held.keys() | state.keys() if held.get(key) != state.get(key)}
             if differs or answers > 3:
-                wrong.append((n, kind, "v4" if connection.path == V4 else "unstable", answers, differs))
+                wrong.append((n, kind, connection.path, answers, differs))
                 connection.held = {**state}
     print(f"     {seen}, {len(missing)} not sent, {refused} refused")
     check(not wrong, f"after each step a client holds the state that the room has ({len(wrong)} times not, {wrong[:3]})")
