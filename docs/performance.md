@@ -110,9 +110,16 @@ after somebody joined a room of 5,000. The whole text is gone through each time,
 the number of members.
 
 The process grew by 9 MB with 7,221 open rooms and by 31 MB with 72,201 (120,001 memberships). That
-is about 150 MB for 361,000 rooms. The first read holds no more than what stays afterwards. It takes
-one query for every 20 rooms: 0.6 to 2 s for 7,221 rooms and 16 s for 72,201. A search that comes
-before it is done waits for it.
+is about 150 MB for 361,000 rooms. That was measured while the first read still asked for 20 rooms at
+a time. It now asks for up to 10,000, and right after it the process is about 12 MB larger than it was
+then with 72,201 rooms.
+
+| First read, `dev` build, load average 44-70 | 20 rooms at a time | now |
+|---|---|---|
+| 7,221 rooms, median of 16 starts | 1.6 s (1.5-1.9) | 0.6 s (0.5-1.3) |
+| 72,201 rooms, each start | 14.3, 14.9 and 16.7 s | 6.5 and 8.2 s |
+
+A search that comes before the first read is done waits for it.
 
 ## Follow-up ideas from the benchmark runs
 
@@ -124,5 +131,3 @@ before it is done waits for it.
 3. Profile federation fan-out separately; the sender batches per destination already.
 4. Connections to PostgreSQL over TCP without `TCP_NODELAY` (see above): a unix socket, or a
    sqlx that sets it.
-5. The first read of the open rooms for the user directory asks for 20 rooms at a time, whatever
-   their size. Batches with a bound on the members would need fewer round trips.
