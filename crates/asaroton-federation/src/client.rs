@@ -523,7 +523,7 @@ impl FederationClient {
         let resp = match req.send().await {
             Ok(r) => r,
             Err(e) => {
-                self.discovery.invalidate(destination);
+                self.discovery.invalidate(destination).await;
                 return Err(Error::Transport(destination.to_owned(), error_chain(&e)));
             }
         };
@@ -580,7 +580,7 @@ impl FederationClient {
         let resp = match req.send().await {
             Ok(r) => r,
             Err(e) => {
-                self.discovery.invalidate(destination);
+                self.discovery.invalidate(destination).await;
                 return Err(Error::Transport(destination.to_owned(), error_chain(&e)));
             }
         };
@@ -605,17 +605,18 @@ impl FederationClient {
     ) -> Result<serde_json::Value> {
         let resolved = self.discovery.resolve(destination).await?;
         let url = format!("{}{path}", resolved.base_url());
-        let resp = self
+        let req = self
             .http
             .get(&url)
             .header(http::header::HOST, &resolved.host_header)
-            .timeout(REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(|e| {
-                self.discovery.invalidate(destination);
-                Error::Transport(destination.to_owned(), error_chain(&e))
-            })?;
+            .timeout(REQUEST_TIMEOUT);
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                self.discovery.invalidate(destination).await;
+                return Err(Error::Transport(destination.to_owned(), error_chain(&e)));
+            }
+        };
         let status = resp.status();
         if !status.is_success() {
             return Err(Error::RemoteError {
@@ -638,17 +639,18 @@ impl FederationClient {
     ) -> Result<(Vec<u8>, String, Option<String>)> {
         let resolved = self.discovery.resolve(destination).await?;
         let url = format!("{}{path}", resolved.base_url());
-        let resp = self
+        let req = self
             .http
             .get(&url)
             .header(http::header::HOST, &resolved.host_header)
-            .timeout(LONG_REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(|e| {
-                self.discovery.invalidate(destination);
-                Error::Transport(destination.to_owned(), error_chain(&e))
-            })?;
+            .timeout(LONG_REQUEST_TIMEOUT);
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                self.discovery.invalidate(destination).await;
+                return Err(Error::Transport(destination.to_owned(), error_chain(&e)));
+            }
+        };
         let status = resp.status();
         let content_type = resp
             .headers()
