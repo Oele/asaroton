@@ -12,7 +12,7 @@ crates depends on another, its dependency appears earlier in the table.
 | `asaroton-service` | Local event creation, room membership and timelines, classic and Simplified Sliding Sync, E2EE key storage, push, presence, typing, receipts and notifications. |
 | `asaroton-federation` | Inbound room and ephemeral events, missing history and state resolution. Outbound server key retrieval, request signing and per-destination transaction queues. |
 | `asaroton-api` | axum routers for the client-server, server-server, media, appservice, admin and well-known APIs. Thin handlers. |
-| `asaroton` | Binary: config, CLI, startup wiring, TLS listeners, metrics, tracing. |
+| `asaroton` | Binary: config, CLI, startup wiring, TLS listeners, tracing. |
 
 ## The event pipeline
 

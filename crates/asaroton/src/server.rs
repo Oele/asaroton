@@ -1251,25 +1251,39 @@ async fn listen(
     Ok(())
 }
 
-/// Read every appservice registration named in the config.
+/// Read every appservice registration named in the config. An appservice that is left out is not
+/// noticed until its bridge stops working, so what cannot be read stops the start; only a
+/// directory that is not there (yet) counts as empty, with a warning.
 pub(crate) fn load_appservices(
     config: &Config,
 ) -> anyhow::Result<Vec<asaroton_service::appservice::Registration>> {
     let mut files: Vec<std::path::PathBuf> = config.appservices.registration_files.clone();
-    if let Some(dir) = &config.appservices.registration_dir
-        && let Ok(entries) = std::fs::read_dir(dir)
-    {
-        let mut found: Vec<std::path::PathBuf> = entries
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| {
-                p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e == "yaml" || e == "yml")
-            })
-            .collect();
-        found.sort();
-        files.extend(found);
+    if let Some(dir) = &config.appservices.registration_dir {
+        let found = std::fs::read_dir(dir).and_then(|entries| {
+            entries
+                .map(|e| e.map(|e| e.path()))
+                .collect::<std::io::Result<Vec<_>>>()
+        });
+        match found {
+            Ok(mut found) => {
+                found.retain(|p| {
+                    p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e == "yaml" || e == "yml")
+                });
+                found.sort();
+                files.extend(found);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                tracing::warn!(dir = %dir.display(), "appservices.registration_dir is not there: no registrations are read from it");
+            }
+            Err(e) => {
+                anyhow::bail!(
+                    "reading appservices.registration_dir {}: {e}",
+                    dir.display()
+                )
+            }
+        }
     }
     let mut out = Vec::new();
     let mut texts = std::collections::HashSet::new();
@@ -1488,6 +1502,27 @@ protocols:
         let read = load_appservices(&config).unwrap();
         let ids: Vec<_> = read.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, ["two", "one"]);
+    }
+
+    #[test]
+    fn a_registration_directory_that_cannot_be_read_stops_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a-file"), "").unwrap();
+        let read = |name: &str| {
+            let config: Config = toml::from_str(&format!(
+                "server_name = \"example.org\"\ndatabase_url = \"postgres://x/y\"\n\
+                 [appservices]\nregistration_dir = \"{}\"\n",
+                dir.path().join(name).display()
+            ))
+            .unwrap();
+            load_appservices(&config)
+        };
+        assert!(read("not-there").unwrap().is_empty());
+        let err = read("a-file").unwrap_err().to_string();
+        assert!(
+            err.contains("registration_dir") && err.contains("a-file"),
+            "{err}"
+        );
     }
 
     #[test]

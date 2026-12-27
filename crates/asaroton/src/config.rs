@@ -87,10 +87,6 @@ pub struct Listeners {
     pub federation: Listener,
     /// Optional plain HTTP listener that redirects browser requests to the public HTTPS URL.
     pub http_redirect: Option<Listener>,
-    /// Prometheus metrics listener; disabled when absent.
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub metrics: Option<Listener>,
 }
 
 impl Default for Listeners {
@@ -99,7 +95,6 @@ impl Default for Listeners {
             client: default_client_listener(),
             federation: default_federation_listener(),
             http_redirect: None,
-            metrics: None,
         }
     }
 }
@@ -954,16 +949,13 @@ impl Config {
             "registration.minimum_password_length exceeds the {maximum}-byte limit for public signup"
         );
         let listeners = [
-            ("client", Some(&self.listeners.client)),
-            ("federation", Some(&self.listeners.federation)),
-            ("metrics", self.listeners.metrics.as_ref()),
+            ("client", &self.listeners.client),
+            ("federation", &self.listeners.federation),
         ];
         for (name, listener) in listeners {
-            if let Some(listener) = listener {
-                listener
-                    .tls()
-                    .map_err(|e| anyhow::anyhow!("listeners.{name}: {e}"))?;
-            }
+            listener
+                .tls()
+                .map_err(|e| anyhow::anyhow!("listeners.{name}: {e}"))?;
         }
         if self.acme_listeners() > 0 {
             anyhow::ensure!(
@@ -1260,13 +1252,25 @@ pub struct AppservicesConfig {
     /// Individual registration files (YAML).
     #[serde(default)]
     pub registration_files: Vec<PathBuf>,
-    /// A directory whose `*.yaml`/`*.yml` files are registrations; missing is fine.
+    /// A directory whose `*.yaml`/`*.yml` files are registrations. When it is not there the log
+    /// has a warning; when it cannot be read the server does not start.
     #[serde(default)]
     pub registration_dir: Option<PathBuf>,
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_listener_that_does_not_exist_is_refused_by_name() {
+        let error = toml::from_str::<super::Config>(
+            "server_name = \"example.org\"\ndatabase_url = \"postgres://x/y\"\n\
+             [listeners.metrics]\nbind = \"127.0.0.1:9000\"\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("unknown field `metrics`"), "{error}");
+    }
+
     #[test]
     fn remote_publishers_accept_booleans_or_exact_matrix_server_names() {
         let parse = |option: &str| {
