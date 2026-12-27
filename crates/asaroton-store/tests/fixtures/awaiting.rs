@@ -2,7 +2,7 @@
 //! fills no more than its share, and what is purged is off the list. Every database has to say
 //! the same.
 use asaroton_core::{Pdu, SigningKey, builder::PduBuilder, room_version};
-use asaroton_store::{EventState, PersistEvent, RoomInfo, Store};
+use asaroton_store::{EventState, OldHistory, PersistEvent, RoomInfo, Store};
 use ruma::{
     OwnedEventId, RoomId, RoomVersionId, events::TimelineEventType, room_id, server_name, user_id,
 };
@@ -82,7 +82,12 @@ pub(crate) async fn check(db: &dyn Store) {
     ];
     assert_eq!(listed(100).await, left);
 
-    assert_eq!(db.purge_history(busy, i64::MAX).await.unwrap(), 1);
+    assert_eq!(
+        db.purge_history(busy, &OldHistory::before(i64::MAX))
+            .await
+            .unwrap(),
+        1
+    );
     let left = ["far6", "quiet", "far7", "later", "other"].map(id);
     assert_eq!(listed(100).await, left);
     db.purge_room(busy).await.unwrap();

@@ -159,11 +159,9 @@ impl OpenRooms {
         let mut rooms: HashMap<&RoomId, String> = HashMap::new();
         for member in members {
             let room = &*member.room_id;
-            let text = rooms.entry(room).or_insert_with(|| {
-                self.get(room)
-                    .map(|text| text.to_string())
-                    .unwrap_or_default()
-            });
+            let text = rooms
+                .entry(room)
+                .or_insert_with(|| self.get(room).map(ToString::to_string).unwrap_or_default());
             push_line(text, member);
         }
         for (room, text) in rooms {

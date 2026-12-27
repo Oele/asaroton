@@ -208,7 +208,7 @@ async fn for_services(db: &dyn Store, one: &UserId, two: &UserId) {
     assert_eq!(positions("bridge", 0, *first, 10).await, [*first]);
     assert_eq!(positions("Bridge", 0, i64::MAX, 10).await, [*first]);
     assert_eq!(positions("br\u{fc}cke", 0, i64::MAX, 10).await.len(), 2);
-    assert!(positions("nothing", 0, i64::MAX, 10).await.is_empty());
+    assert_eq!(positions("nothing", 0, i64::MAX, 10).await, [0; 0]);
 
     // A row goes once the service has had it. Of a service that is not there any more nobody
     // knows where it is: its rows go with time.
@@ -218,6 +218,6 @@ async fn for_services(db: &dyn Store, one: &UserId, two: &UserId) {
     assert_eq!(positions("Bridge", 0, i64::MAX, 10).await, [*first]);
     assert_eq!(db.prune_gone_rooms(now_ts() + 60_000).await.unwrap(), 4);
     for service in ["bridge", "Bridge", "br\u{fc}cke"] {
-        assert!(positions(service, 0, i64::MAX, 10).await.is_empty());
+        assert_eq!(positions(service, 0, i64::MAX, 10).await, [0; 0]);
     }
 }
