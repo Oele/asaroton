@@ -9,6 +9,9 @@ Alice, the local user, must see his name change and his later messages; the even
 unstorable state key is refused alone. Locally, requests with NUL in the path or the JSON are
 answered 400, not 500.
 
+An administrator can count the rooms that he joined, also after a member event with a hundred
+levels of nesting, which is more than MySQL's JSON takes (tracker #647).
+
 usage: scripts/nultest.py   (starts its own server, like the other fedlab scripts)
 """
 import time
@@ -16,6 +19,7 @@ import urllib.parse
 import uuid
 
 from fedlab import check, run_lab, signed_event, wait_for
+from roomadminfedtest import admin
 
 
 def run(hs, peers):
@@ -88,6 +92,18 @@ def run(hs, peers):
             "search_term": "zoekwoord", "filter": {"rooms": [room_id], **flt}}}}, token)
         hits = [x["result"]["event_id"] for x in r.get("search_categories", {}).get("room_events", {}).get("results", [])]
         check(st == 200 and hits == [nul_id], f"/search finds it with filter {flt} ({st} {r.get('errcode', '')} {len(hits)} hits)")
+
+    # 3c. An administrator counts the rooms that he joined.
+    deep = 1
+    for _ in range(105):
+        deep = [deep]
+    deep_id, deep_ev = event("m.room.member", {"membership": "join", "org.example.deep": deep}, [create, power, rules, name_id], nul_id, 24, bob)
+    st, result = deliver(deep_id, deep_ev)
+    check(st == 200 and result == {}, f"a deeply nested member event is taken ({st} {result})")
+    _, operator = admin(hs)
+    for what, wanted in ("cumulative_joined_room_count", 1), ("sent_invite_count", 0):
+        st, r = hs.req("GET", f"/_synapse/admin/v1/users/{q(bob)}/{what}?from_ts=0", None, operator)
+        check(st == 200 and list(r.values()) == [wanted], f"{what} of Bob ({st} {r})")
 
     # 4. Locally: NUL in the path or in the body is a 400, not a 500.
     st, r = hs.req("PUT", f"/_matrix/client/v3/rooms/{q(room_id)}/state/org.example.nul/a%00b", {"x": 1}, token)
