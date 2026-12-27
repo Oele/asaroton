@@ -365,8 +365,8 @@ pub enum ThreepidIssue {
     Send(ThreepidDelivery),
 }
 
-/// The code becomes visible when delivery succeeds and this transaction commits.
-/// Dropping the reservation rolls back the proposed code and releases the session lock.
+/// The code becomes visible when delivery succeeds and this is committed. Dropping it leaves
+/// the session as it was and releases its lock.
 #[derive(Debug)]
 pub struct ThreepidDelivery {
     pub sid: String,
@@ -379,10 +379,7 @@ pub(crate) enum ThreepidTransaction {
     #[cfg(feature = "mysql")]
     MySql(crate::mysql::threepids::Delivery),
     #[cfg(feature = "sqlite")]
-    Sqlite(
-        sqlx::Transaction<'static, sqlx::Sqlite>,
-        crate::sqlite::threepids::Reservation,
-    ),
+    Sqlite(Box<crate::sqlite::threepids::Delivery>),
 }
 
 impl ThreepidDelivery {
@@ -392,7 +389,7 @@ impl ThreepidDelivery {
             #[cfg(feature = "mysql")]
             ThreepidTransaction::MySql(tx) => tx.commit().await?,
             #[cfg(feature = "sqlite")]
-            ThreepidTransaction::Sqlite(tx, _reservation) => tx.commit().await?,
+            ThreepidTransaction::Sqlite(delivery) => delivery.commit().await?,
         }
         Ok(())
     }
@@ -403,7 +400,8 @@ impl ThreepidDelivery {
             #[cfg(feature = "mysql")]
             ThreepidTransaction::MySql(tx) => tx.rollback().await?,
             #[cfg(feature = "sqlite")]
-            ThreepidTransaction::Sqlite(tx, _reservation) => tx.rollback().await?,
+            // Nothing is written yet.
+            ThreepidTransaction::Sqlite(_) => {}
         }
         Ok(())
     }

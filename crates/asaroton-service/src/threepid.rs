@@ -18,7 +18,8 @@ use crate::{Error, Result, Services};
 const SESSION_LIFETIME_MS: i64 = 60 * 60 * 1000;
 /// The least time between two mails to one address.
 const RESEND_AFTER_MS: i64 = 60 * 1000;
-/// A delivery keeps its proof transaction open until the mail transport acknowledges it.
+/// A delivery keeps its session to itself, and on PostgreSQL and MySQL a connection to the
+/// database, until the mail transport acknowledges it.
 static DELIVERY_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Wrong codes a session takes before it is spent.

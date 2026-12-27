@@ -1,4 +1,4 @@
-//! Email verification codes stay private to their transaction until the mail is delivered.
+//! Email verification codes are not stored until the mail is delivered.
 
 #![cfg(feature = "sqlite")]
 #![allow(clippy::unwrap_used)]
@@ -154,7 +154,7 @@ async fn competing_requests_reuse_only_delivered_codes_and_cancelled_resends_kee
 }
 
 #[tokio::test]
-async fn unrelated_writer_contention_is_transient_and_databases_have_independent_deliveries()
+async fn a_mail_on_its_way_holds_up_nothing_but_another_for_the_same_proof()
 -> asaroton_store::Result<()> {
     let (_dir, _url, db) = database().await;
     let (_separate_dir, _separate_url, other) = database().await;
@@ -167,14 +167,35 @@ async fn unrelated_writer_contention_is_transient_and_databases_have_independent
         sid: "second".into(),
         ..primary
     };
-    // A write transaction is outstanding in this database for another key.
-    let err = db
-        .put_threepid_session(different.clone(), 0)
-        .await
-        .unwrap_err();
-    assert!(err.is_transient());
-    held.rollback().await?;
+    // Nor has another proof in this one, and anything else can be written.
     start(&db, &different).await?.commit().await?;
+    db.create_user(account(user_id!("@carol:example.org")))
+        .await?;
+    held.commit().await?;
+    assert!(db.threepid_session("id").await?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_code_given_back_while_the_next_is_on_its_way_stands() -> asaroton_store::Result<()> {
+    let (_dir, _url, db) = database().await;
+    let first = proof("first", ThreepidPurpose::Add);
+    start(&db, &first).await?.commit().await?;
+    let next = ThreepidSession {
+        token_hash: "next-digest".into(),
+        send_attempt: 2,
+        ..first.clone()
+    };
+    let sending = start(&db, &next).await?;
+    assert_eq!(
+        db.confirm_threepid_session("first", "client", &first.token_hash, 5)
+            .await?,
+        ThreepidConfirmation::Confirmed(first.next_link.clone())
+    );
+    sending.commit().await?;
+    let session = db.threepid_session("first").await?.unwrap();
+    assert!(session.validated_at.is_some());
+    assert_eq!(session.token_hash, first.token_hash);
     Ok(())
 }
 
