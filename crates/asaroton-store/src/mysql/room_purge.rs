@@ -103,6 +103,7 @@ impl MySqlStore {
              JOIN rooms k ON k.id=e.room_pk AND k.room_hash=a.room_hash AND k.room_id=a.room_id",
             "DELETE q FROM federation_outbox q JOIN events e ON e.event_hash=UNHEX(SHA2(q.event_id,256)) AND e.event_id=q.event_id",
             "DELETE t FROM event_txn_ids t JOIN events e ON t.event_hash=e.event_hash AND t.event_id=e.event_id",
+            "DELETE d FROM event_delay_ids d JOIN events e ON d.event_hash=e.event_hash AND d.event_id=e.event_id",
         ] {
             sqlx::query(sqlx::AssertSqlSafe(format!("{statement} WHERE {SELECTED}")))
                 .bind(pk)

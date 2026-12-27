@@ -56,6 +56,14 @@ async fn seed_purge(store: &SqliteStore, conn: &mut SqliteConnection) {
         .execute(&mut *conn)
         .await
         .unwrap();
+    sqlx::raw_sql(
+        "UPDATE event_stream_positions SET live=9;
+         UPDATE sync_stream_positions SET position=4
+          WHERE name IN ('receipts','thread_subscriptions','account_data');",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
     let dest = [server_name!("remote.test").to_owned()];
     for event in [event_id!("$old"), event_id!("$m")] {
         store.enqueue_pdu(&dest, event).await.unwrap();
@@ -270,4 +278,29 @@ async fn history_rollback_and_success_keep_state_extremities_cutoff_and_the_othe
         receipt_edu()["content"]["!beta:x"]
     );
     assert!(remaining[3].id > queued.last().unwrap().id);
+}
+
+#[path = "fixtures/room_purge.rs"]
+mod room_purge;
+
+#[tokio::test]
+async fn what_goes_with_the_events_of_a_purge_matches_postgres() {
+    let dir = tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("purge.sqlite").display());
+    let store = SqliteStore::connect(&url).await.unwrap();
+    let mut conn = SqliteConnection::connect(&url).await.unwrap();
+    for seed in [
+        include_str!("fixtures/room_directory.sql"),
+        include_str!("fixtures/room_purge.sql"),
+    ] {
+        sqlx::raw_sql(seed).execute(&mut conn).await.unwrap();
+    }
+    let conn = tokio::sync::Mutex::new(conn);
+    room_purge::check(&store, async |sql| {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .fetch_one(&mut *conn.lock().await)
+            .await
+            .unwrap()
+    })
+    .await;
 }

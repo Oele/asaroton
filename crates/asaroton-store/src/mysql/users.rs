@@ -1,7 +1,10 @@
 //! User storage shared by local registration, authentication, and account management.
 
+use std::collections::HashSet;
+
 use asaroton_store_macros::retry_deadlocks;
 use async_trait::async_trait;
+use futures::TryStreamExt;
 use ruma::{DeviceId, OwnedUserId, UserId};
 
 use super::MySqlStore;
@@ -227,20 +230,39 @@ impl UserStore for MySqlStore {
         since: crate::Ts,
         invites: bool,
     ) -> Result<i64> {
-        let (what, whose, membership) = if invites {
-            ("*", "sender", "invite")
-        } else {
-            ("DISTINCT room_pk", "state_key", "join")
-        };
-        let given = super::json_text("json", "$.content.membership");
-        let sql = format!(
-            "SELECT COUNT({what}) FROM events WHERE event_type='m.room.member' AND {whose}=? AND received_ts>=? AND NOT rejected AND NOT soft_failed AND {given}='{membership}'"
-        );
-        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-            .bind(user.as_str())
-            .bind(since)
-            .fetch_one(&self.pool)
-            .await?)
+        #[derive(serde::Deserialize)]
+        struct Event {
+            content: Content,
+        }
+        #[derive(serde::Deserialize)]
+        struct Content {
+            membership: String,
+        }
+        // By the user's memberships, as `events` has no index by sender here. Only a member invites
+        // or joins, but a room where the user has no membership row any more does not count, unlike
+        // on the other databases. MySQL's own JSON fails on an event that is nested deeper than 100
+        // levels.
+        let mut events = sqlx::query_as::<_, (i64, String)>(
+            "SELECT e.room_pk, e.json FROM room_memberships m STRAIGHT_JOIN events e FORCE INDEX (room_type) ON e.room_pk=m.room_pk
+             WHERE m.user_hash=UNHEX(SHA2(?,256)) AND m.user_id=? AND e.event_type='m.room.member' AND e.sender=?
+               AND (? OR e.state_key=e.sender) AND e.received_ts>=? AND NOT e.rejected AND NOT e.soft_failed",
+        )
+        .bind(user.as_str())
+        .bind(user.as_str())
+        .bind(user.as_str())
+        .bind(invites)
+        .bind(since)
+        .fetch(&self.pool);
+        let wanted = if invites { "invite" } else { "join" };
+        let (mut count, mut rooms) = (0, HashSet::new());
+        while let Some((room, json)) = events.try_next().await? {
+            if serde_json::from_str::<Event>(&json).is_ok_and(|e| e.content.membership == wanted)
+                && (rooms.insert(room) || invites)
+            {
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 
     async fn admin_users(

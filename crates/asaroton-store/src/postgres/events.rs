@@ -702,7 +702,7 @@ async fn index_event(
 }
 
 /// `(target, rel_type)` of the event's `m.relates_to`, when it points at a valid event ID.
-fn relation_of(pdu: &Pdu) -> Option<(String, String)> {
+pub fn relation_of(pdu: &Pdu) -> Option<(String, String)> {
     relation_in(&serde_json::from_str(pdu.content().get()).ok()?)
 }
 

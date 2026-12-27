@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 use ruma::{OwnedRoomId, RoomId, UserId};
-use sqlx::Row;
+use sqlx::{Postgres, Row, Transaction};
 
 use super::PostgresStore;
 use crate::{BackupKey, BackupVersion, Error, KeyBackupStore, Result};
@@ -42,17 +42,42 @@ impl PostgresStore {
         .transpose()
     }
 
-    async fn bump_etag(&self, user_id: &UserId, version: i64) -> Result<(i64, i64)> {
-        let row = sqlx::query(
-            "UPDATE key_backup_versions SET etag = etag + 1 WHERE user_id = $1 AND version = $2
-             RETURNING etag, (SELECT COUNT(*) FROM key_backup_keys k WHERE k.user_id = $1 AND k.version = $2)",
+    /// The version's keys are about to change: its next etag. Until the transaction ends the version
+    /// stays, and other changes of its keys wait.
+    async fn begin_key_update(
+        &self,
+        user_id: &UserId,
+        version: i64,
+    ) -> Result<(Transaction<'static, Postgres>, i64)> {
+        let mut tx = self.begin().await?;
+        let etag = sqlx::query_scalar(
+            "UPDATE key_backup_versions SET etag = etag + 1
+              WHERE user_id = $1 AND version = $2 AND NOT deleted RETURNING etag",
         )
         .bind(user_id.as_str())
         .bind(version)
-        .fetch_one(&self.pool)
-        .await?;
-        Ok((row.get(0), row.get(1)))
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::NotFound("backup version"))?;
+        Ok((tx, etag))
     }
+}
+
+async fn finish_key_update(
+    mut tx: Transaction<'_, Postgres>,
+    user_id: &UserId,
+    version: i64,
+    etag: i64,
+) -> Result<(i64, i64)> {
+    let count = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM key_backup_keys WHERE user_id = $1 AND version = $2",
+    )
+    .bind(user_id.as_str())
+    .bind(version)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok((etag, count))
 }
 
 #[async_trait]
@@ -122,18 +147,20 @@ impl KeyBackupStore for PostgresStore {
         let Some(n) = parse_version(version) else {
             return Ok(false);
         };
+        let mut tx = self.begin().await?;
         let res = sqlx::query(
             "UPDATE key_backup_versions SET deleted = TRUE WHERE user_id = $1 AND version = $2 AND NOT deleted",
         )
         .bind(user_id.as_str())
         .bind(n)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
         sqlx::query("DELETE FROM key_backup_keys WHERE user_id = $1 AND version = $2")
             .bind(user_id.as_str())
             .bind(n)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(res.rows_affected() > 0)
     }
 
@@ -144,7 +171,7 @@ impl KeyBackupStore for PostgresStore {
         keys: &[BackupKey],
     ) -> Result<(i64, i64)> {
         let n = parse_version(version).ok_or_else(|| Error::NotFound("backup version"))?;
-        let mut tx = self.begin().await?;
+        let (mut tx, etag) = self.begin_key_update(user_id, n).await?;
         for key in keys {
             // BackupKey::should_be_replaced_by, in the statement itself: a row that another device
             // is just writing cannot be looked at first.
@@ -172,8 +199,7 @@ impl KeyBackupStore for PostgresStore {
             .execute(&mut *tx)
             .await?;
         }
-        tx.commit().await?;
-        self.bump_etag(user_id, n).await
+        finish_key_update(tx, user_id, n, etag).await
     }
 
     async fn get_backup_keys(
@@ -224,6 +250,7 @@ impl KeyBackupStore for PostgresStore {
         session_id: Option<&str>,
     ) -> Result<(i64, i64)> {
         let n = parse_version(version).ok_or_else(|| Error::NotFound("backup version"))?;
+        let (mut tx, etag) = self.begin_key_update(user_id, n).await?;
         sqlx::query(
             "DELETE FROM key_backup_keys WHERE user_id = $1 AND version = $2
                 AND ($3::text IS NULL OR room_id = $3) AND ($4::text IS NULL OR session_id = $4)",
@@ -232,8 +259,8 @@ impl KeyBackupStore for PostgresStore {
         .bind(n)
         .bind(room_id.map(RoomId::as_str))
         .bind(session_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        self.bump_etag(user_id, n).await
+        finish_key_update(tx, user_id, n, etag).await
     }
 }

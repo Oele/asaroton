@@ -115,6 +115,7 @@ impl SqliteStore {
                 (SELECT user_id, device_id, 'event:' || event_id FROM event_txn_ids
                   WHERE event_id IN purge_event_ids)",
             "DELETE FROM event_txn_ids WHERE txn_id NOT GLOB 'event:*' AND event_id IN purge_event_ids",
+            "DELETE FROM event_delay_ids WHERE event_id IN purge_event_ids",
         ] {
             sqlx::query(stmt).execute(&mut *tx).await?;
         }

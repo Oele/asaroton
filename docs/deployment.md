@@ -295,7 +295,13 @@ The import counts these at the end, if there are any:
   when somebody needs them, so a file is lost when its server no longer has it;
 - events that an application service has not taken yet. Synapse sends these while it runs: leave it
   running until the queue is empty, if you can;
-- scheduled events that an application service gave a time of their own.
+- scheduled events that an application service gave a time of their own;
+- events that Asaroton cannot read, such as one with a fraction in a room of version 5 or older. The
+  import names each of them. Where one was in the state of a room, that entry is left out of it, and
+  the import says which entry the room now lacks.
+
+PostgreSQL does not keep a NUL character in what it reads as JSON or text. It is left out of names,
+settings, keys and messages between devices. Events stay as they are.
 
 Not counted: which experimental features Synapse switched on for single accounts, and which events
 other servers had missed: they fetch those when the next event in the room reaches them. Nor

@@ -9,7 +9,8 @@ A room has 1300 messages from a mock server. An administrator purges them:
     how many went before that; the others are still there, and so are the members and the
     newest message. Once the database deletes again, the next purge takes the rest;
   * the database does not take the end of a purge. It is written as soon as the database does;
-  * nothing of the deleted messages is left in the tables that go with them.
+  * nothing of the deleted messages is left in the tables that go with them, and what those tables
+    have of the messages that stay is still there.
 
 Needs what scripts/fedlab.py needs.
 
@@ -66,9 +67,13 @@ def scenario(hs, peers):
     def say(room, body):
         return room.ask("PUT", f"{room.path}/send/m.room.message/{time.monotonic_ns()}", {"msgtype": "m.text", "body": body})["event_id"]
 
-    def purge(room):
-        """Purges everything before now. The answer, and what the status says until the end."""
-        answer = ok(hs, "POST", f"{PURGE}/{q(room.id)}", {"purge_up_to_ts": int(time.time() * 1000)}, a)
+    def purge(room, before_event=None):
+        """Purges everything before now, or before an event. The answer, and what the status says
+        until the end."""
+        path, body = f"{PURGE}/{q(room.id)}", {"purge_up_to_ts": int(time.time() * 1000)}
+        if before_event:
+            path, body = f"{path}/{q(before_event)}", {"delete_local_events": True}
+        answer = ok(hs, "POST", path, body, a)
         return answer, lambda: ok(hs, "GET", f"{PURGE}_status/{answer['purge_id']}", token=a)
 
     def end(status):
@@ -132,9 +137,40 @@ def scenario(hs, peers):
     check(end(purge(room)[1])["status"] == "complete", "and the room can be purged again")
 
     print("\n== the tables that go with events")
-    for table in ("event_edges", "event_auth", "event_search"):
-        rows = query(f"SELECT count(*) FROM {table} WHERE event_id IN ({', '.join(repr(i) for i in ids)})")
-        check(rows == [["0"]], f"{table} has nothing of the deleted messages ({rows[0][0]})")
+
+    def left(table, ids, column="event_id"):
+        return int(query(f"SELECT count(*) FROM {table} WHERE {column} IN ({', '.join(repr(i) for i in ids)})")[0][0])
+
+    def own(room):
+        """Messages of the administrator, in order: two that were sent later, and one that is sticky."""
+        delayed = [room.ask("PUT", f"{room.path}/send/m.room.message/{time.monotonic_ns()}?org.matrix.msc4140.delay=10",
+                            {"msgtype": "m.text", "body": "later"})["delay_id"] for _ in range(2)]
+        assert wait_for(lambda: left("event_delay_ids", delayed, "delay_id") == 2, 20)
+        sent = [row[0] for row in query("SELECT e.event_id FROM event_delay_ids d JOIN events e ON e.event_id = d.event_id WHERE d.delay_id IN"
+                                        f" ({', '.join(map(repr, delayed))}) ORDER BY e.stream_ordering")]
+        sticky = room.ask("PUT", f"{room.path}/send/m.room.message/{time.monotonic_ns()}?org.matrix.msc4354.sticky_duration_ms=3000000",
+                          {"msgtype": "m.text", "body": "sticky"})["event_id"]
+        return [*sent, sticky]
+
+    def rows(ids):
+        """How many rows there are of these messages in each table."""
+        counts = {table: left(table, ids) for table in ("event_edges", "event_auth", "event_search", "event_delay_ids", "sticky_events")}
+        return {**counts, "event_txn_ids": left("event_txn_ids", ids) + left("event_txn_ids", ["event:" + i for i in ids], "txn_id"),
+                "missing_events": left("missing_events", ids, "referenced_by")}
+
+    room = Room(hs, "11", a)
+    bob = room.join(far, "bob")
+    old = [*own(room), *fill(room, bob)]
+    if BACKEND != "mysql":    # which has a foreign key for this
+        query(f"INSERT INTO missing_events (room_id, event_id, referenced_by) VALUES ('{room.id}', '$lacks', '{old[-1]}')")
+    before = rows(old)
+    kept = own(room)
+    assert wait_for(lambda: left("event_search", kept) == len(kept), 20)
+    there = rows(kept)
+    r = end(purge(room, before_event=kept[0])[1])
+    check(all(before[t] for t in before if (BACKEND, t) != ("mysql", "missing_events")) and rows(old) == dict.fromkeys(before, 0),
+          f"nothing is left of the deleted messages ({r['deleted_events']}, {before}, {rows(old)})")
+    check(rows(kept) == there and all(there[t] for t in there if t != "missing_events"), f"and all of what stays ({there}, {rows(kept)})")
 
 
 if __name__ == "__main__":

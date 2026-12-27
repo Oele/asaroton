@@ -51,7 +51,6 @@ pub mod mysql;
 pub mod postgres;
 mod redactions;
 pub use redactions::{RedactionReach, RedactionRule};
-#[cfg(any(feature = "sqlite", feature = "mysql"))]
 mod room_receipts;
 mod room_rows;
 #[cfg(feature = "sqlite")]
@@ -71,7 +70,7 @@ use ruma::{
 };
 
 pub use error::{Error, Result};
-pub use postgres::{PostgresStore, search_text_of};
+pub use postgres::{PostgresStore, relation_of, search_text_of};
 pub use types::*;
 
 /// The name in `server_settings` that marks the target of a conversion ([`convert`]) until all

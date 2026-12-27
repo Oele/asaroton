@@ -91,12 +91,12 @@ mod thread_subscriptions;
 mod threepids;
 mod users;
 
-pub use events::search_text_of;
 #[cfg(any(feature = "sqlite", feature = "mysql"))]
 pub(crate) use events::{
     ANNOTATIONS_READ, MAX_STICKY_PER_SENDER, annotation_keys_in, relation_of_json,
     search_text_of_json,
 };
+pub use events::{relation_of, search_text_of};
 
 use std::time::Duration;
 
@@ -763,6 +763,10 @@ mod tests {
             (
                 69,
                 "6159f059c62b8d299f20fce726b9059551d0db240fdb638925315a78240a95b95110de1f660d4649ec23c15b1f1c0660",
+            ),
+            (
+                70,
+                "3a02a0c7387620aad6651b2b4a5a576ee818b85603dc9a472ccd9c04597f1011ab5c714f90bfc9141591790590c1862d",
             ),
         ];
         let actual: Vec<(i64, String)> = MIGRATOR

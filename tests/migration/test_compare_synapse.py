@@ -70,6 +70,12 @@ if [ "$side" = source ]; then exit "$SOURCE_STATUS"; else exit "$DEST_STATUS"; f
                               result.stdout.splitlines())
                 self.assertEqual(result.stdout.splitlines()[-1], "OK")
 
+    def test_the_import_leaves_out_a_nul(self):
+        source = [(ALICE, 2, r'{"types": ["a\u0000b\u0000", "\\u0000", "\\\u0000"]}')]
+        for types, differences in (r'["ab", "\\u0000", "\\"]', 0), (r'["ab", "", "\\"]', 1):
+            result = self.compare(source, [(ALICE, 2, '{"types": ' + types + "}")])
+            self.assertIn(f"saved filters for active users: 1 synapse, 1 asaroton, {differences} differences", result.stdout.splitlines())
+
     def test_missing_extra_and_changed(self):
         source = [(ALICE, 2, '{}'), (ALICE, 10, '{}'), (BOB, 2, '{"private-filter-value":true}')]
         destination = [(ALICE, 10, '{}'), (BOB, 2, '{"private-filter-value":1}'), (BOB, 10, '{}')]

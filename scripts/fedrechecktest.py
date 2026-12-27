@@ -110,14 +110,17 @@ def run(hs, peers):
 
     print("-- while the cited event is withheld")
     st, verdict = deliver(x_id, x)
+    # Counted at once here and before Y: the worker, which tries again after RETRY_SECS, asks as well.
+    fetches = asked.count(p_id)
     check(st == 200 and verdict == {}, f"the sender is not told the event failed ({st} {verdict})")
     check(stored(x_id) == (True, True), f"X is kept, as rejected and outside the timeline ({stored(x_id)})")
     check(x_id in waiting(), "and listed to be tried again")
-    fetches = asked.count(p_id)
     check(fetches == 1, f"the mock was asked for the withheld event once ({fetches})")
+    fetches = asked.count(p_id)
     st, verdict = deliver(y_id, y)
+    again = asked.count(p_id) - fetches
     check(st == 200 and verdict == {} and y_id in waiting(), "Y, which cites the same event, is set aside too")
-    check(asked.count(p_id) == fetches, f"without asking the mock again so soon ({asked.count(p_id)})")
+    check(again == 0, f"without asking the mock again so soon ({again} times)")
     st, verdict = deliver(z_id, z)
     check(st == 200 and stored(z_id) == (True, False), f"Z, which cites X, is rejected in the timeline ({st} {verdict} {stored(z_id)})")
     check(z_id not in waiting(), "and not listed: it could be checked, against a rejected event")
