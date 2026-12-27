@@ -546,6 +546,21 @@ impl RoomStore for SqliteStore {
         room_directory::directory_users(self, rooms, term).await
     }
 
+    async fn directory_members(
+        &self,
+        members: &[(OwnedRoomId, OwnedUserId)],
+    ) -> Result<Vec<DirectoryUser>> {
+        room_directory::directory_members(self, members).await
+    }
+
+    async fn member_changes(
+        &self,
+        since: StreamOrdering,
+        upto: StreamOrdering,
+    ) -> Result<Vec<(OwnedRoomId, OwnedUserId)>> {
+        room_directory::member_changes(self, since, upto).await
+    }
+
     async fn list_rooms(
         &self,
         search: Option<&str>,

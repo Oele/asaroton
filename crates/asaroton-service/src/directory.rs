@@ -11,16 +11,13 @@
 //! An application service can keep directories of its own, one for each network it bridges
 //! (`PUT /directory/list/appservice/{networkId}/{roomId}`). Which of them a room is in is
 //! written down as account data of the service's own user in that room.
-//!
-//! The user directory is here too. It has the members of the searcher's own rooms and of every
-//! room that anyone may join or read; which rooms those are is kept in memory in the same way.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use asaroton_store::{DirectoryUser, PublicRoomText};
+use asaroton_store::PublicRoomText;
 use ruma::{
-    OwnedRoomId, RoomId, UserId,
+    OwnedRoomId, RoomId,
     directory::{Filter, RoomNetwork},
 };
 use serde_json::json;
@@ -67,14 +64,6 @@ impl Wanted {
 #[derive(Debug, Default)]
 pub struct DirectoryText {
     snapshot: Mutex<Option<Snapshot>>,
-    open_rooms: Mutex<Option<OpenRooms>>,
-}
-
-/// The rooms that anyone may join or read, as of an event stream position.
-#[derive(Debug)]
-struct OpenRooms {
-    upto: i64,
-    rooms: BTreeSet<OwnedRoomId>,
 }
 
 #[derive(Debug)]
@@ -99,9 +88,6 @@ pub fn start_warmup(services: Arc<Services>) {
             Err(e) => {
                 tracing::warn!(error = %e, "loading the room directory text failed; the first search loads it");
             }
-        }
-        if let Err(e) = services.open_rooms().await {
-            tracing::warn!(error = %e, "loading the open rooms failed; the first user search loads them");
         }
     });
 }
@@ -274,73 +260,6 @@ impl Services {
     }
 }
 
-impl Services {
-    /// Users whose ID or display name contains `term`, whatever the case, and whether there are
-    /// more than `limit`: those who share a room with `searcher` first, then those in a room
-    /// that anyone may join or read, and in both groups the ones with a display name first. The
-    /// searcher is among them only by a room of the second kind: others would find them too.
-    pub async fn search_users(
-        &self,
-        searcher: &UserId,
-        term: &str,
-        limit: usize,
-    ) -> Result<(Vec<DirectoryUser>, bool)> {
-        let term = term.to_lowercase();
-        let own = self.store.rooms_for_user(searcher, "join").await?;
-        let mut open = self.open_rooms().await?;
-        let mut finds_self = false;
-        for room in &own {
-            finds_self |= open.remove(room);
-        }
-        let mut seen = HashSet::new();
-        let mut found = Vec::new();
-        for rooms in [own, open.into_iter().collect()] {
-            if found.len() > limit {
-                break;
-            }
-            let from = found.len();
-            found.extend(
-                self.store
-                    .directory_users(&rooms, &term)
-                    .await?
-                    .into_iter()
-                    .filter(|u| {
-                        (finds_self || u.user_id != *searcher)
-                            && user_matches(u, &term)
-                            && seen.insert(u.user_id.clone())
-                    }),
-            );
-            found[from..].sort_by_key(|u| u.display_name.is_none());
-        }
-        let limited = found.len() > limit;
-        found.truncate(limit);
-        Ok((found, limited))
-    }
-
-    async fn open_rooms(&self) -> Result<BTreeSet<OwnedRoomId>> {
-        let mut guard = self.directory_text.open_rooms.lock().await;
-        let now = self.store.stream_positions().await?.events;
-        let rooms = match guard.take() {
-            None => self.store.open_rooms(None).await?.into_iter().collect(),
-            Some(old) if now > old.upto => {
-                let changed = self.store.rooms_with_state_changes(old.upto, now).await?;
-                let mut rooms = old.rooms;
-                for room in &changed {
-                    rooms.remove(room);
-                }
-                rooms.extend(self.store.open_rooms(Some(&changed)).await?);
-                rooms
-            }
-            Some(old) => old.rooms,
-        };
-        *guard = Some(OpenRooms {
-            upto: now,
-            rooms: rooms.clone(),
-        });
-        Ok(rooms)
-    }
-}
-
 /// The networks in [`APPSERVICE_DIRECTORIES`].
 fn networks_in(content: &serde_json::Value) -> BTreeSet<String> {
     content
@@ -350,14 +269,6 @@ fn networks_in(content: &serde_json::Value) -> BTreeSet<String> {
         .flatten()
         .filter_map(|network| network.as_str().map(str::to_owned))
         .collect()
-}
-
-/// Whether a user's ID or display name contains `term` (lower case).
-fn user_matches(u: &DirectoryUser, term: &str) -> bool {
-    u.user_id.as_str().to_lowercase().contains(term)
-        || u.display_name
-            .as_deref()
-            .is_some_and(|name| name.to_lowercase().contains(term))
 }
 
 /// Whether a public room's name, topic or canonical alias contains `term` (lower case).

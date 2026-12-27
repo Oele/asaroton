@@ -16,15 +16,19 @@ unless it says so:
   * upper and lower case are the same, also outside ASCII, and `%` and `_` mean themselves;
   * who shares a room with the searcher comes first, then who has a display name; `limited` says
     that there are more;
-  * a new display name is found at once, the old one no longer.
+  * a new display name is found at once, the old one no longer, also of a remote user;
+  * two equal searches give the same people in the same order;
+  * a room that an administrator deletes and an account that is deactivated are gone at once;
+  * after any changes, one or several, it finds who is to be found, and after a restart the same.
 
-Needs what scripts/fedlab.py needs. Takes about ten seconds.
+Needs what scripts/fedlab.py needs. Takes about half a minute.
 
 Usage: scripts/userdirectorytest.py [--keep]     (--keep leaves the work directory and database)
 """
-import urllib.parse
+import random, urllib.parse
 
-from fedlab import check, run_lab
+from fedlab import check, run_lab, signed_event
+from roomadminfedtest import admin
 
 API = "/_matrix/client/v3"
 q = lambda s: urllib.parse.quote(s, safe="")
@@ -101,6 +105,76 @@ def scenario(hs, peers):
     print("-- a new name")
     name(ann, a, "Someone Else")
     check(search("someone") == [ann] and search("émilie") == [], f"{search('someone')}, {search('émilie')}")
+    _, _, ev = remote.make_membership_event(hs.fed, room, "rob", "join")
+    ev["content"] = {"membership": "join", "displayname": "Robbie of ELSEWHERE"}
+    event_id, ev = signed_event(remote.name, remote.key, "ed25519:k1", ev)
+    st, r = remote.fed(hs.fed, "PUT", "/_matrix/federation/v1/send/name", {
+        "origin": remote.name, "origin_server_ts": ev["origin_server_ts"], "pdus": [ev]})
+    assert st == 200 and r["pdus"] == {event_id: {}}, (st, r)
+    check(search("elsewhere") == [rob], f"a remote user's too ({search('elsewhere')})")
+
+    print("-- the same again")
+    first = [search("test", limit=n) for n in (1, 2, 3, 50)]
+    check(all([search("test", limit=n) for n in (1, 2, 3, 50)] == first for _ in range(3)), f"equal searches, equal answers ({first})")
+    check(first[3][:2] == first[1], "a smaller limit gives the first of them")
+
+    print("-- rooms and accounts that go")
+    operator, root = admin(hs)
+    dan, d = hs.register("dan")
+    second = ok("POST", "/createRoom", {"preset": "public_chat", "room_version": "11"}, d)["room_id"]
+    remote.join(hs.fed, second, "sue")
+    check(set(search("@sue")) == {f"@sue:{remote.name}"} and search("@dan") == [dan], "a second open room")
+    st, _ = hs.req("DELETE", "/_synapse/admin/v1/rooms/" + q(second), {"purge": True}, root)
+    assert st == 200, st
+    check(search("@sue") + search("@dan") == [], f"deleted: its members are gone ({search('@sue')}, {search('@dan')})")
+    third = ok("POST", "/createRoom", {"preset": "public_chat", "room_version": "11"}, a)["room_id"]
+    ok("POST", f"/join/{q(third)}", {}, d)
+    name(dan, d, "Daniel")
+    check(search("daniel") == [dan], "a third one")
+    st, _ = hs.req("POST", "/_synapse/admin/v1/deactivate/" + q(dan), {"erase": True}, root)
+    assert st == 200, st
+    check(search("daniel") + search("@dan") == [], f"a deactivated account is gone ({search('daniel')}, {search('@dan')})")
+
+    print("-- many changes, one or several between two searches")
+    rng = random.Random(580)
+    owner, o = hs.register("keeper")
+    people = {user: token for user, token in (hs.register(f"many{n}") for n in range(8))}
+    names = {user: f"many{n}" for n, user in enumerate(people)}
+    rooms = {ok("POST", "/createRoom", {"preset": "public_chat"}, o)["room_id"]: set() for _ in range(5)}
+    is_open = {room: True for room in rooms}
+    wrong = []
+    for turn in range(120):
+        for _ in range(rng.choice((1, 1, 2, 9))):
+            room, (user, token) = rng.choice(list(rooms)), rng.choice(list(people.items()))
+            what = rng.random()
+            if what < 0.15:
+                is_open[room] = not is_open[room]
+                state(room, "m.room.join_rules", {"join_rule": "public" if is_open[room] else "invite"}, o)
+            elif what < 0.3:
+                names[user] = f"many{rng.randrange(100)}"
+                name(user, token, names[user])
+            elif user in rooms[room]:
+                rooms[room].remove(user)
+                ok("POST", f"/rooms/{q(room)}/leave", {}, token)
+            elif is_open[room]:
+                rooms[room].add(user)
+                ok("POST", f"/join/{q(room)}", {}, token)
+        shown = {user for room in rooms if is_open[room] for user in rooms[room]}
+        digit = str(rng.randrange(10))
+        for term, want in (("@many", shown), (digit, {u for u in shown if digit in u[:u.index(":")] + names[u]})):
+            found = [u for u in search(term, limit=100) if u in people]
+            if set(found) != want or len(found) != len(want):
+                wrong.append((turn, term, sorted(want), sorted(found)))
+    check(not wrong, f"{turn + 1} times what was to be found ({len(wrong)} times not: {wrong[:2]})")
+
+    print("-- after a restart")
+    name(ben, b, "Changed before the stop")
+    before = search("test", limit=50)
+    hs.stop()
+    hs.start()
+    found = search("test", limit=50)
+    check(found == before, f"the same people ({found}, before {before})")
+    check(search("before the") == [ben], f"with the names of now ({search('before the')})")
 
 
 if __name__ == "__main__":

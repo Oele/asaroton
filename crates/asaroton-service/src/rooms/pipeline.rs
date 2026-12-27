@@ -17,8 +17,8 @@ use asaroton_store::{
     StoredEvent,
 };
 use ruma::{
-    CanonicalJsonObject, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedUserId,
-    RoomId, UInt,
+    CanonicalJsonObject, EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId,
+    OwnedUserId, RoomId, UInt, UserId,
     events::{StateEventType, TimelineEventType},
     room_version_rules::{EventsReferenceFormatVersion, RoomVersionRules},
 };
@@ -574,6 +574,10 @@ impl Services {
         sent: Option<asaroton_store::SentAs>,
     ) -> Result<PersistedEvent> {
         let room_id = event.pdu.room_id().to_owned();
+        let others = event
+            .current_state_delta
+            .as_ref()
+            .and_then(|delta| others_changed(delta, event.pdu.event_id()));
         let rule = (event.pdu.event_type() == &TimelineEventType::RoomRedaction)
             .then(|| redaction_rule(&event.pdu, &self.config.server_name, rules, state));
         let stored = match (rule, sent) {
@@ -581,6 +585,9 @@ impl Services {
             (Some(rule), None) => self.store.persist_redaction(event, rule).await?,
             (None, None) => self.store.persist_event(event).await?,
         };
+        if let Some(users) = others {
+            self.people.look_again(&room_id, users);
+        }
         if (rule.is_some() && !stored.held_back) || stored.redacted.is_some() {
             self.unread_cache.invalidate(&room_id);
             // It may have changed a state event's content behind the context.
@@ -595,6 +602,21 @@ impl Services {
             self.notify_room_event(redaction, *position);
         }
     }
+}
+
+/// Whether the state changes in more than the event itself, as where branches of the history come
+/// together: then the users whose membership does.
+fn others_changed(delta: &CurrentStateDelta, event: &EventId) -> Option<Vec<OwnedUserId>> {
+    let replaced = delta.upsert.iter().filter(|(_, id)| id != event);
+    let others: Vec<_> = replaced.map(|(key, _)| key).chain(&delta.remove).collect();
+    (!others.is_empty()).then(|| {
+        let members = others
+            .into_iter()
+            .filter(|(kind, _)| *kind == StateEventType::RoomMember);
+        members
+            .filter_map(|(_, user)| UserId::parse(user).ok())
+            .collect()
+    })
 }
 
 /// What a redaction that passed its checks may redact, and whether clients may see it before
@@ -637,7 +659,30 @@ mod tests {
     };
     use serde_json::json;
 
-    use super::{MAX_PREV_EVENTS, choose_prev_events, redaction_rule};
+    use super::{
+        CurrentStateDelta, MAX_PREV_EVENTS, choose_prev_events, others_changed, redaction_rule,
+    };
+
+    #[test]
+    fn a_state_event_changes_only_itself_unless_branches_come_together() {
+        let member = |user: &str| (StateEventType::RoomMember, user.to_owned());
+        let rule = (StateEventType::RoomJoinRules, String::new());
+        let new = event_id!("$new").to_owned();
+        let mut delta = CurrentStateDelta {
+            upsert: vec![(member("@ann:x"), new.clone())],
+            ..CurrentStateDelta::default()
+        };
+        assert_eq!(others_changed(&delta, &new), None);
+        // The room is to be looked at, and nobody in it.
+        delta.upsert.push((rule, event_id!("$old").to_owned()));
+        assert_eq!(others_changed(&delta, &new), Some(vec![]));
+        delta
+            .upsert
+            .push((member("@ben:x"), event_id!("$older").to_owned()));
+        delta.remove.push(member("@cas:y"));
+        let users = others_changed(&delta, &new).unwrap();
+        assert_eq!(users, ["@ben:x", "@cas:y"]);
+    }
 
     #[test]
     fn what_a_redaction_reaches_depends_on_its_server_and_its_senders_power() {

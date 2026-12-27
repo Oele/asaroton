@@ -197,9 +197,10 @@ pub struct PublicRoomText {
     pub room_type: Option<String>,
 }
 
-/// A user as the user directory shows them.
+/// A member of a room as the user directory shows them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirectoryUser {
+    pub room_id: OwnedRoomId,
     pub user_id: OwnedUserId,
     pub display_name: Option<String>,
     pub avatar_url: Option<String>,

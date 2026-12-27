@@ -390,18 +390,17 @@ impl RoomStore for PostgresStore {
              WHERE EXISTS (SELECT 1 FROM room_memberships m JOIN users u ON u.user_id = m.user_id
                            WHERE m.room_id = r.room_id AND m.membership = 'join')";
         let rows = match rooms {
-            None => sqlx::query_as(SELECT).fetch_all(&self.pool).await?,
+            None => sqlx::query_as(SELECT).fetch(&self.pool),
             Some(rooms) => {
                 let ids: Vec<&str> = rooms.iter().map(|id| id.as_str()).collect();
                 sqlx::query_as(sqlx::AssertSqlSafe(format!(
                     "{SELECT} AND r.room_id = ANY($1)"
                 )))
                 .bind(ids)
-                .fetch_all(&self.pool)
-                .await?
+                .fetch(&self.pool)
             }
         };
-        user_directory::open_rooms(rows)
+        user_directory::open_rooms(rows).await
     }
 
     async fn directory_users(
@@ -412,8 +411,8 @@ impl RoomStore for PostgresStore {
         let ids: Vec<&str> = rooms.iter().map(|id| id.as_str()).collect();
         // The "C" collation folds ASCII letters and nothing else, whatever the database's own.
         let rows: Vec<DirectoryUserRow> = sqlx::query_as(
-            "SELECT user_id, display_name, avatar_url FROM (
-                 SELECT m.user_id, m.stream_ordering,
+            "SELECT room_id, user_id, display_name, avatar_url FROM (
+                 SELECT m.room_id, m.user_id, m.stream_ordering,
                         CASE WHEN u.user_id IS NULL THEN m.display_name ELSE u.display_name END
                             AS display_name,
                         CASE WHEN u.user_id IS NULL THEN m.avatar_url ELSE u.avatar_url END
@@ -430,6 +429,47 @@ impl RoomStore for PostgresStore {
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter().map(DirectoryUser::try_from).collect()
+    }
+
+    async fn directory_members(
+        &self,
+        members: &[(OwnedRoomId, OwnedUserId)],
+    ) -> Result<Vec<DirectoryUser>> {
+        let (rooms, users): (Vec<&str>, Vec<&str>) =
+            members.iter().map(|(r, u)| (r.as_str(), u.as_str())).unzip();
+        let rows: Vec<DirectoryUserRow> = sqlx::query_as(
+            "SELECT m.room_id, m.user_id,
+                    CASE WHEN u.user_id IS NULL THEN m.display_name ELSE u.display_name END
+                        AS display_name,
+                    CASE WHEN u.user_id IS NULL THEN m.avatar_url ELSE u.avatar_url END
+                        AS avatar_url
+             FROM UNNEST($1::text[], $2::text[]) AS w(room_id, user_id)
+             JOIN room_memberships m ON m.room_id = w.room_id AND m.user_id = w.user_id
+              AND m.membership = 'join'
+             LEFT JOIN users u ON u.user_id = m.user_id",
+        )
+        .bind(rooms)
+        .bind(users)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(DirectoryUser::try_from).collect()
+    }
+
+    async fn member_changes(
+        &self,
+        since: StreamOrdering,
+        upto: StreamOrdering,
+    ) -> Result<Vec<(OwnedRoomId, OwnedUserId)>> {
+        let rows = sqlx::query_as(
+            "SELECT DISTINCT room_id, state_key FROM events
+              WHERE stream_ordering > $1 AND stream_ordering <= $2
+                AND event_type = 'm.room.member' AND state_key IS NOT NULL",
+        )
+        .bind(since)
+        .bind(upto)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(user_directory::members(rows))
     }
 
     async fn list_rooms(

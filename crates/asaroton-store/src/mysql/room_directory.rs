@@ -2,7 +2,7 @@
 
 use std::{cmp::Ordering, collections::BTreeMap};
 
-use ruma::OwnedRoomId;
+use ruma::{OwnedRoomId, OwnedUserId};
 use sqlx::types::Json;
 
 use super::MySqlStore;
@@ -198,7 +198,7 @@ impl MySqlStore {
         if let Some(rooms) = rooms {
             query = query.bind(Json(rooms));
         }
-        user_directory::open_rooms(query.fetch_all(&self.pool).await?)
+        user_directory::open_rooms(query.fetch(&self.pool)).await
     }
 
     pub async fn directory_users(
@@ -212,9 +212,9 @@ impl MySqlStore {
         // Compared as binary after folding: a collation would let more than ASCII case differ.
         // The rows are sorted here, not by the database: they hold long texts.
         let sql = format!(
-            "SELECT stream_ordering, CONVERT(user_id USING utf8mb4) AS user_id,
-                    display_name, avatar_url
-             FROM (SELECT m.user_id, m.stream_ordering,
+            "SELECT stream_ordering, CONVERT(room_id USING utf8mb4) AS room_id,
+                    CONVERT(user_id USING utf8mb4) AS user_id, display_name, avatar_url
+             FROM (SELECT r.room_id, m.user_id, m.stream_ordering,
                           IF(u.id IS NULL, m.display_name, u.display_name) AS display_name,
                           IF(u.id IS NULL, m.avatar_url, u.avatar_url) AS avatar_url
                    FROM {WANTED_ROOMS}
@@ -226,16 +226,17 @@ impl MySqlStore {
                 OR LOCATE(wanted.term, CAST(LOWER(CONVERT(user_id USING utf8mb4)) AS BINARY)) > 0
                 OR LOCATE(wanted.term, CAST(LOWER(display_name) AS BINARY)) > 0"
         );
-        let mut rows: Vec<(i64, String, Option<String>, Option<String>)> =
+        let mut rows: Vec<(i64, String, String, Option<String>, Option<String>)> =
             sqlx::query_as(sqlx::AssertSqlSafe(sql))
                 .bind(Json(rooms))
                 .bind(user_directory::ascii_term(term))
                 .fetch_all(&self.pool)
                 .await?;
-        rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
         rows.into_iter()
-            .map(|(_, user_id, display_name, avatar_url)| {
+            .map(|(_, room_id, user_id, display_name, avatar_url)| {
                 DirectoryUserRow {
+                    room_id,
                     user_id,
                     display_name,
                     avatar_url,
@@ -243,6 +244,53 @@ impl MySqlStore {
                 .try_into()
             })
             .collect()
+    }
+
+    pub async fn directory_members(
+        &self,
+        members: &[(OwnedRoomId, OwnedUserId)],
+    ) -> Result<Vec<DirectoryUser>> {
+        if members.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<DirectoryUserRow> = sqlx::query_as(
+            "SELECT STRAIGHT_JOIN CONVERT(r.room_id USING utf8mb4) AS room_id,
+                    CONVERT(m.user_id USING utf8mb4) AS user_id,
+                    IF(u.id IS NULL, m.display_name, u.display_name) AS display_name,
+                    IF(u.id IS NULL, m.avatar_url, u.avatar_url) AS avatar_url
+             FROM JSON_TABLE(?, '$[*]' COLUMNS(
+                      room_id LONGTEXT CHARACTER SET utf8mb4 PATH '$[0]',
+                      user_id LONGTEXT CHARACTER SET utf8mb4 PATH '$[1]')) w
+             JOIN rooms r ON r.room_hash=UNHEX(SHA2(CAST(w.room_id AS BINARY),256))
+              AND r.room_id=CAST(w.room_id AS BINARY)
+             JOIN room_memberships m ON m.room_pk=r.id
+              AND m.user_hash=UNHEX(SHA2(CAST(w.user_id AS BINARY),256))
+              AND m.user_id=CAST(w.user_id AS BINARY)
+              AND CAST(m.membership AS BINARY)=_binary'join'
+             LEFT JOIN users u ON u.user_hash=m.user_hash AND u.user_id=m.user_id",
+        )
+        .bind(Json(members))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(DirectoryUser::try_from).collect()
+    }
+
+    pub async fn member_changes(
+        &self,
+        since: i64,
+        upto: i64,
+    ) -> Result<Vec<(OwnedRoomId, OwnedUserId)>> {
+        let rows = sqlx::query_as(
+            "SELECT CONVERT(r.room_id USING utf8mb4), CONVERT(e.state_key USING utf8mb4)
+             FROM events e JOIN rooms r ON r.id=e.room_pk
+             WHERE e.stream_ordering>? AND e.stream_ordering<=?
+               AND e.event_type=_binary'm.room.member' AND e.state_key IS NOT NULL",
+        )
+        .bind(since)
+        .bind(upto)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(user_directory::members(rows))
     }
 
     pub async fn public_rooms_text(

@@ -869,6 +869,7 @@ impl Federation {
                 forward_extremities: Some(vec![join.event_id().to_owned()]),
             })
             .await?;
+        services.state_was_replaced(room_id);
         self.cache_event(join.event_id().to_owned(), join.clone());
         services.notify_room_event(&join, persisted.stream_ordering);
         self.wake_departed(departed, persisted.stream_ordering);

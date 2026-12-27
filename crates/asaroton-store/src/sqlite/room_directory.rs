@@ -6,7 +6,7 @@ use crate::{
     room_rows::{ROOM_COLUMNS, RoomRow},
     user_directory::{self, DirectoryUserRow},
 };
-use ruma::OwnedRoomId;
+use ruma::{OwnedRoomId, OwnedUserId};
 use sqlx::{Row, types::Json};
 
 /// PostgreSQL wraps its admin query in '%' and treats '%' and '_' as ILIKE
@@ -101,9 +101,8 @@ pub(super) async fn open_rooms(
                        WHERE m.room_id = r.room_id AND m.membership = 'join')",
     )
     .bind(rooms.map(Json))
-    .fetch_all(&store.readers)
-    .await?;
-    user_directory::open_rooms(rows)
+    .fetch(&store.readers);
+    user_directory::open_rooms(rows).await
 }
 
 pub(super) async fn directory_users(
@@ -113,8 +112,8 @@ pub(super) async fn directory_users(
 ) -> Result<Vec<DirectoryUser>> {
     // SQLite's `lower` folds ASCII letters only.
     let rows: Vec<DirectoryUserRow> = sqlx::query_as(
-        "SELECT user_id, display_name, avatar_url FROM (
-             SELECT m.user_id, m.stream_ordering,
+        "SELECT room_id, user_id, display_name, avatar_url FROM (
+             SELECT m.room_id, m.user_id, m.stream_ordering,
                     CASE WHEN u.user_id IS NULL THEN m.display_name ELSE u.display_name END
                         AS display_name,
                     CASE WHEN u.user_id IS NULL THEN m.avatar_url ELSE u.avatar_url END
@@ -131,6 +130,44 @@ pub(super) async fn directory_users(
     .fetch_all(&store.readers)
     .await?;
     rows.into_iter().map(DirectoryUser::try_from).collect()
+}
+
+pub(super) async fn directory_members(
+    store: &SqliteStore,
+    members: &[(OwnedRoomId, OwnedUserId)],
+) -> Result<Vec<DirectoryUser>> {
+    let rows: Vec<DirectoryUserRow> = sqlx::query_as(
+        "SELECT m.room_id, m.user_id,
+                CASE WHEN u.user_id IS NULL THEN m.display_name ELSE u.display_name END
+                    AS display_name,
+                CASE WHEN u.user_id IS NULL THEN m.avatar_url ELSE u.avatar_url END
+                    AS avatar_url
+         FROM json_each(?) w CROSS JOIN room_memberships m
+           ON m.room_id = json_extract(w.value, '$[0]')
+          AND m.user_id = json_extract(w.value, '$[1]') AND m.membership = 'join'
+         LEFT JOIN users u ON u.user_id = m.user_id",
+    )
+    .bind(Json(members))
+    .fetch_all(&store.readers)
+    .await?;
+    rows.into_iter().map(DirectoryUser::try_from).collect()
+}
+
+pub(super) async fn member_changes(
+    store: &SqliteStore,
+    since: i64,
+    upto: i64,
+) -> Result<Vec<(OwnedRoomId, OwnedUserId)>> {
+    let rows = sqlx::query_as(
+        "SELECT DISTINCT room_id, state_key FROM events
+          WHERE stream_ordering > ? AND stream_ordering <= ?
+            AND event_type = 'm.room.member' AND state_key IS NOT NULL",
+    )
+    .bind(since)
+    .bind(upto)
+    .fetch_all(&store.readers)
+    .await?;
+    Ok(user_directory::members(rows))
 }
 
 pub(super) async fn list_rooms(

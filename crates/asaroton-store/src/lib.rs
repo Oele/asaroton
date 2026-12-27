@@ -394,6 +394,19 @@ pub trait RoomStore: GoneRoomStore + Send + Sync {
         rooms: &[OwnedRoomId],
         term: &str,
     ) -> Result<Vec<DirectoryUser>>;
+    /// Of these users, each in the room it is with, those who are joined there, as
+    /// [`directory_users`](Self::directory_users) shows them.
+    async fn directory_members(
+        &self,
+        members: &[(OwnedRoomId, OwnedUserId)],
+    ) -> Result<Vec<DirectoryUser>>;
+    /// The users with a member event at a stream position after `since` and up to `upto`, each
+    /// with the room.
+    async fn member_changes(
+        &self,
+        since: StreamOrdering,
+        upto: StreamOrdering,
+    ) -> Result<Vec<(OwnedRoomId, OwnedUserId)>>;
     /// A page of all rooms (admin listing, optionally filtered by ID/alias/name substring
     /// via `search`), newest first, and the total count.
     async fn list_rooms(

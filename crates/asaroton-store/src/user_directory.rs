@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use futures::{Stream, TryStreamExt};
 use ruma::{OwnedRoomId, OwnedUserId};
 
 use crate::{DirectoryUser, Error, Result};
@@ -11,14 +12,17 @@ pub(crate) type OpeningRow = (String, String, String);
 
 /// The rooms with an event that opens them. The JSON is parsed here and not in the database:
 /// an event can hold a NUL character, which PostgreSQL's `jsonb` refuses.
-pub(crate) fn open_rooms(rows: Vec<OpeningRow>) -> Result<Vec<OwnedRoomId>> {
-    let open: BTreeSet<OwnedRoomId> = rows
-        .into_iter()
-        .filter(|(_, event_type, json)| opens_room(event_type, json))
-        .map(|(room_id, ..)| {
-            OwnedRoomId::try_from(room_id).map_err(|e| Error::Corrupt(format!("room id: {e}")))
-        })
-        .collect::<Result<_>>()?;
+pub(crate) async fn open_rooms(
+    mut rows: impl Stream<Item = sqlx::Result<OpeningRow>> + Unpin,
+) -> Result<Vec<OwnedRoomId>> {
+    let mut open: BTreeSet<OwnedRoomId> = BTreeSet::new();
+    // One by one: together the events of all rooms are large.
+    while let Some((room_id, event_type, json)) = rows.try_next().await? {
+        if opens_room(&event_type, &json) {
+            let id = OwnedRoomId::try_from(room_id);
+            open.insert(id.map_err(|e| Error::Corrupt(format!("room id: {e}")))?);
+        }
+    }
     Ok(open.into_iter().collect())
 }
 
@@ -34,6 +38,7 @@ fn opens_room(event_type: &str, json: &str) -> bool {
 
 #[derive(sqlx::FromRow)]
 pub(crate) struct DirectoryUserRow {
+    pub(crate) room_id: String,
     pub(crate) user_id: String,
     pub(crate) display_name: Option<String>,
     pub(crate) avatar_url: Option<String>,
@@ -43,12 +48,21 @@ impl TryFrom<DirectoryUserRow> for DirectoryUser {
     type Error = Error;
     fn try_from(r: DirectoryUserRow) -> Result<Self> {
         Ok(Self {
+            room_id: OwnedRoomId::try_from(r.room_id)
+                .map_err(|e| Error::Corrupt(format!("room_memberships.room_id: {e}")))?,
             user_id: OwnedUserId::try_from(r.user_id)
                 .map_err(|e| Error::Corrupt(format!("room_memberships.user_id: {e}")))?,
             display_name: r.display_name,
             avatar_url: r.avatar_url,
         })
     }
+}
+
+/// The rooms and users of member events. What is not an ID names nobody.
+pub(crate) fn members(rows: Vec<(String, String)>) -> Vec<(OwnedRoomId, OwnedUserId)> {
+    rows.into_iter()
+        .filter_map(|(room, user)| Some((room.try_into().ok()?, user.try_into().ok()?)))
+        .collect()
 }
 
 /// `term` as the databases can look for it: they agree on the case of ASCII letters only.
