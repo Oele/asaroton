@@ -562,7 +562,10 @@ impl Services {
             .store
             .get_event(event_id)
             .await?
-            .filter(|e| e.pdu.room_id() == room_id && !e.outlier && !e.soft_failed)
+            // Of those that are kept, only what the timeline shows, as in `get_room_event`.
+            .filter(|e| {
+                e.pdu.room_id() == room_id && !e.outlier && !e.pdu.rejected() && !e.soft_failed
+            })
             .ok_or_else(|| Error::not_found("This event is unavailable."))?;
         let limit = limit.min(1000);
         let half = limit / 2;
