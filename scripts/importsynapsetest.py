@@ -405,7 +405,8 @@ def verify_waiting(hs, left, there, since, say):
         f"the messages for a device on another server reach it, in their order ({reached()})")
 
     a, later, path = left["a"], left["later"], "/_matrix/client/unstable/org.matrix.msc4140/delayed_events"
-    chunk = lambda: request(hs, "GET", f"/rooms/{q(left['rooms']['back'])}/messages?dir=b&limit=20", a)["chunk"]
+    back = f"/_matrix/client/v3/rooms/{q(left['rooms']['back'])}/messages?dir=b&limit=20"
+    chunk = lambda: hs.req("GET", back, None, a)[1].get("chunk", [])
     said = lambda: [e["content"].get("body") for e in chunk() if e["content"].get("body") in later]
     planned = lambda: {e["delay_id"]: e["delay"] for e in hs.req("GET", path, None, a)[1]["delayed_events"]}
     say(wait_for(lambda: said() == ["overdue"], 20, 0.2), f"a scheduled event whose time has passed is sent ({said()})")
