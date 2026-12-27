@@ -616,6 +616,27 @@ impl Services {
         }
     }
 
+    /// What `room_state` gives for these keys, without reading the rest of the room's state.
+    pub async fn room_state_for(
+        &self,
+        room_id: &RoomId,
+        user: &UserId,
+        keys: &[(StateEventType, String)],
+    ) -> Result<Vec<StoredEvent>> {
+        self.require_state_readable(room_id, user).await?;
+        match self.state_after_leaving(room_id, user).await? {
+            StateAfterLeaving::Current => {
+                Ok(self.store.current_state_pdus_for(room_id, keys).await?)
+            }
+            StateAfterLeaving::AsOf { group, .. } => {
+                let state = self.store.state_at_group_filtered(group, keys).await?;
+                let ids: Vec<OwnedEventId> = state.into_iter().map(|e| e.event_id).collect();
+                Ok(self.store.get_events(&ids).await?)
+            }
+            StateAfterLeaving::Never => Err(never_a_member()),
+        }
+    }
+
     /// The room's state as `room_state` gives it, to go with events that `user` may see;
     /// nothing where the events are theirs to read and the state is not.
     pub async fn room_state_beside_events(
