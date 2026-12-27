@@ -1915,6 +1915,29 @@ pub fn receipts_content_for(
     content
 }
 
+/// Users in the order in which they were added, each once.
+#[derive(Default)]
+struct OnceEach {
+    users: Vec<OwnedUserId>,
+    known: HashSet<OwnedUserId>,
+}
+
+impl OnceEach {
+    fn add(&mut self, user: &UserId) {
+        if !self.known.contains(user) {
+            self.known.insert(user.to_owned());
+            self.users.push(user.to_owned());
+        }
+    }
+}
+
+impl From<Vec<OwnedUserId>> for OnceEach {
+    fn from(users: Vec<OwnedUserId>) -> Self {
+        let known = users.iter().cloned().collect();
+        Self { users, known }
+    }
+}
+
 impl Services {
     /// Device-list `changed`/`left` for an incremental sync between `s` and `now`.
     #[allow(clippy::too_many_arguments)]
@@ -1928,31 +1951,20 @@ impl Services {
         all_my_rooms: &[OwnedRoomId],
         changed_in_my_rooms: &[Membership],
     ) -> Result<(Vec<OwnedUserId>, Vec<OwnedUserId>)> {
-        let (mut changed, mut left) = self
+        let (listed, _) = self
             .device_list_changes_for(user, s.device_lists, now.device_lists)
             .await?;
+        let mut changed = OnceEach::from(listed);
+        // Who may share no room with us any more: they left a room we are in, or we left theirs.
+        let mut parted = OnceEach::default();
         // Users who joined or left rooms we are in during the window.
         for m in changed_in_my_rooms {
             if m.user_id == *user || m.stream_ordering > now.events {
                 continue;
             }
             match m.membership {
-                MembershipState::Join => {
-                    if !changed.contains(&m.user_id) {
-                        changed.push(m.user_id.clone());
-                    }
-                }
-                MembershipState::Leave | MembershipState::Ban => {
-                    let still_shared = self
-                        .store
-                        .rooms_for_user(&m.user_id, "join")
-                        .await?
-                        .iter()
-                        .any(|r| all_my_rooms.contains(r));
-                    if !still_shared && !left.contains(&m.user_id) {
-                        left.push(m.user_id.clone());
-                    }
-                }
+                MembershipState::Join => changed.add(&m.user_id),
+                MembershipState::Leave | MembershipState::Ban => parted.add(&m.user_id),
                 _ => {}
             }
         }
@@ -1965,29 +1977,21 @@ impl Services {
                 continue;
             }
             for other in self.store.members(&m.room_id, Some("join")).await? {
-                if other.user_id == *user || left.contains(&other.user_id) {
-                    continue;
-                }
-                let still_shared = self
-                    .store
-                    .rooms_for_user(&other.user_id, "join")
-                    .await?
-                    .iter()
-                    .any(|r| all_my_rooms.contains(r));
-                if !still_shared {
-                    left.push(other.user_id);
+                if other.user_id != *user {
+                    parted.add(&other.user_id);
                 }
             }
         }
+        let mut left = parted.users;
+        let sharing = self.sharing_a_room_with(user, all_my_rooms, &left).await?;
+        left.retain(|u| !sharing.contains(u));
         // Members of newly joined rooms need their device lists fetched.
         for room in newly_joined {
             for m in self.store.members(room, Some("join")).await? {
-                if !changed.contains(&m.user_id) {
-                    changed.push(m.user_id);
-                }
+                changed.add(&m.user_id);
             }
         }
-        Ok((changed, left))
+        Ok((changed.users, left))
     }
 
     /// Whether `user` was joined to the room as of stream position `position`: the membership

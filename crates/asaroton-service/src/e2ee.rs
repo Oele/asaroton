@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, HashSet};
 use asaroton_core::canonical;
 use asaroton_store::{KeyNews, KeySignature, OneTimeKeyRow, UserKeysChange};
 use ruma::{
-    CanonicalJsonValue, DeviceId, OwnedDeviceId, OwnedServerName, OwnedUserId, ServerName, UserId,
-    serde::Base64, signatures::PublicKeyMap,
+    CanonicalJsonValue, DeviceId, OwnedDeviceId, OwnedRoomId, OwnedServerName, OwnedUserId,
+    ServerName, UserId, serde::Base64, signatures::PublicKeyMap,
 };
 use serde_json::{Value, json};
 
@@ -726,7 +726,7 @@ impl Services {
         since: i64,
         to: i64,
     ) -> Result<(Vec<OwnedUserId>, Vec<OwnedUserId>)> {
-        let changed = self
+        let mut changed = self
             .store
             .device_list_changes_since(user, since, to)
             .await?;
@@ -734,18 +734,35 @@ impl Services {
             return Ok((Vec::new(), Vec::new()));
         }
         let my_rooms = self.store.rooms_for_user(user, "join").await?;
-        let mut shared = Vec::new();
-        for u in changed {
-            if u == user {
-                shared.push(u);
-                continue;
-            }
-            let their_rooms = self.store.rooms_for_user(&u, "join").await?;
-            if their_rooms.iter().any(|r| my_rooms.contains(r)) {
-                shared.push(u);
-            }
+        let sharing = self.sharing_a_room_with(user, &my_rooms, &changed).await?;
+        changed.retain(|u| u == user || sharing.contains(u));
+        Ok((changed, Vec::new()))
+    }
+
+    /// Which of `others` are in one of `my_rooms`, those that `user` is joined to. For a few the
+    /// database is asked for their rooms, for many once for everybody in the rooms of `user`:
+    /// never once for each of them.
+    pub(crate) async fn sharing_a_room_with(
+        &self,
+        user: &UserId,
+        my_rooms: &[OwnedRoomId],
+        others: &[OwnedUserId],
+    ) -> Result<HashSet<OwnedUserId>> {
+        const FEW: usize = 100;
+        if others.is_empty() || my_rooms.is_empty() {
+            return Ok(HashSet::new());
         }
-        Ok((shared, Vec::new()))
+        if others.len() > FEW {
+            let sharing = self.store.users_sharing_rooms_with(user).await?;
+            return Ok(sharing.into_iter().collect());
+        }
+        let my_rooms: HashSet<&OwnedRoomId> = my_rooms.iter().collect();
+        let theirs = self.store.joined_memberships_of(others).await?;
+        Ok(theirs
+            .into_iter()
+            .filter(|m| my_rooms.contains(&m.room_id))
+            .map(|m| m.user_id)
+            .collect())
     }
 
     /// The devices of local `user` that messages keyed by device go to: every device for
