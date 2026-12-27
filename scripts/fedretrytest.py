@@ -228,6 +228,27 @@ def failed_startup_scan(hs, token, peer):
           "startup: the marker arrives once without another enqueue or restart")
 
 
+def queued_during_backoff(hs, token, peer):
+    """What is queued for a server in its backoff waits there: its retry state is not read again."""
+    now = int(time.time() * 1000)
+    query(f"""INSERT INTO federation_destinations (destination, failure_ts, retry_last_ts, retry_interval_ms)
+              VALUES ('{peer.name}', {now}, {now}, 12000)""")
+    hs.to_device(token, peer, "first")
+    time.sleep(1)
+    query("ALTER TABLE federation_destinations RENAME COLUMN last_failure TO lab_hidden")
+    try:
+        hs.to_device(token, peer, "second")
+        time.sleep(2)
+        reads = [line for line in hs.log_lines("reading federation retry state") if f"destination={peer.name}" in line]
+        check(not reads and peer.count() == 0, f"backoff: nothing is read for what is queued in it ({len(reads)} reads)")
+    finally:
+        query("ALTER TABLE federation_destinations RENAME COLUMN lab_hidden TO last_failure")
+    check(wait_for(lambda: not queued(peer), 20, 0.25), "backoff: the queue drains after it")
+    got = [markers(r) for r in peer.requests()]
+    check(got == [["first", "second"]] and peer.requests()[0]["t"] >= now / 1000 + 12,
+          f"backoff: both go out together when it ends ({got})")
+
+
 def run(hs, peers):
     _, token = hs.register("alice")
     failed_read(hs, token, peers["read"])
@@ -236,9 +257,10 @@ def run(hs, peers):
     failed_batch_delete(hs, token, peers["receipt"], accepted=True)
     failed_room_receipt(hs, token, peers["rooms"])
     failed_empty_delete(hs, peers["empty"])
+    queued_during_backoff(hs, token, peers["backoff"])
     failed_startup_scan(hs, token, peers["startup"])
 
 
 if __name__ == "__main__":
     postgres_only("sequences and constraints added while the server runs make its storage fail")
-    run_lab(["read", "write", "discard", "receipt", "rooms", "empty", "startup"], run)
+    run_lab(["read", "write", "discard", "receipt", "rooms", "empty", "backoff", "startup"], run)

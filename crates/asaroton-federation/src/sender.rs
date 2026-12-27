@@ -74,6 +74,9 @@ struct Wake {
     any: Notify,
     /// Something that must not wait was queued: a PDU or a to-device message.
     urgent: Notify,
+    /// A destination in its backoff may be tried sooner: it contacted us, or an administrator
+    /// cleared its retry timer. What is queued for it meanwhile does not wake the worker.
+    retry: Notify,
     /// The worker waits out a backoff that contact from the destination may end.
     backing_off: AtomicBool,
 }
@@ -152,7 +155,7 @@ impl SenderHandle {
         if let Some(wake) = self.workers.get(origin)
             && wake.backing_off.load(Ordering::SeqCst)
         {
-            wake.any.notify_one();
+            wake.retry.notify_one();
         }
     }
 
@@ -214,6 +217,9 @@ impl Federation {
     /// Wake the ordinary sender after an administrator clears a destination's retry timer.
     pub fn resume_destination(self: &Arc<Self>, destination: &ServerName) {
         self.sender.notify(self, destination, false);
+        if let Some(wake) = self.sender.workers.get(destination) {
+            wake.retry.notify_one();
+        }
     }
 
     /// Queue a PDU for the given destinations and wake their workers.
@@ -869,16 +875,23 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
     let mut pace = Pace::new(Instant::now());
     // Once restored, keep using the monotonic clock even if wall time changes.
     let mut contact_allowed_at = None;
+    // What is stored of a destination that does not fail. Only this worker stores a failure, so
+    // it need not be read for every event.
+    let mut answering: Option<DestinationState> = None;
+    let if_answering = |state: DestinationState| state.failure_ts.is_none().then_some(state);
     loop {
         // The store returns the default for a new destination. A read failure
         // leaves its deadline unknown, even when we already have a pending batch.
-        let state = match store.destination_state(&destination).await {
-            Ok(state) => state,
-            Err(error) => {
-                tracing::error!(%destination, %error, "reading federation retry state");
-                tokio::time::sleep(STORE_RETRY).await;
-                continue;
-            }
+        let state = match answering.take() {
+            Some(state) => state,
+            None => match store.destination_state(&destination).await {
+                Ok(state) => state,
+                Err(error) => {
+                    tracing::error!(%destination, %error, "reading federation retry state");
+                    tokio::time::sleep(STORE_RETRY).await;
+                    continue;
+                }
+            },
         };
         let (last_kind, asked_until) = previous_failure(&state);
         let now = now_ts();
@@ -906,7 +919,7 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                 };
                 tokio::select! {
                     () = tokio::time::sleep(wait) => {}
-                    () = wake.any.notified() => {}
+                    () = wake.retry.notified() => {}
                 }
                 wake.backing_off.store(false, Ordering::SeqCst);
                 continue;
@@ -923,6 +936,7 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                     Ok(Some(batch)) => batch,
                     Ok(None) => {
                         pace.idle();
+                        answering = if_answering(state);
                         wake.any.notified().await;
                         continue;
                     }
@@ -950,6 +964,7 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                             () = tokio::time::sleep(wait) => {}
                             () = wake.urgent.notified() => {}
                         }
+                        answering = if_answering(state);
                         continue;
                     }
                     pace.spend(now);
@@ -1011,6 +1026,10 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                     tracing::info!(%destination, down_for = ?Duration::from_secs(down_for.as_secs()), "the destination answers again");
                 }
                 cap = cap.saturating_mul(2).min(MAX_ITEMS);
+                answering = Some(DestinationState {
+                    last_successful_ts: Some(accepted_at),
+                    ..DestinationState::default()
+                });
             }
             Verdict::Split if batch.ids.len() > 1 => {
                 // Fewer items make a different transaction, so there is nothing to wait for.
