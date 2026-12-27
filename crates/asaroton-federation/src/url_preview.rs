@@ -13,7 +13,7 @@ use crate::{Error, Federation, Result};
 
 /// Bytes of HTML that are read of a page.
 const MAX_HTML_BYTES: usize = 1024 * 1024;
-/// Bytes of HTML that are read while the page's head goes on, where its tags are (YouTube puts
+/// Bytes of HTML that are read while the page's head goes on, where its tags are (`youtube.com` puts
 /// them behind 830 kB of scripts).
 const MAX_HEAD_BYTES: usize = 2 * MAX_HTML_BYTES;
 /// Where in a page the tag has to be that names its encoding, in bytes.
