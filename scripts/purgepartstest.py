@@ -142,11 +142,12 @@ def scenario(hs, peers):
         return int(query(f"SELECT count(*) FROM {table} WHERE {column} IN ({', '.join(repr(i) for i in ids)})")[0][0])
 
     def own(room):
-        """Messages of the administrator: two that were sent later, and one that is sticky."""
+        """Messages of the administrator, in order: two that were sent later, and one that is sticky."""
         delayed = [room.ask("PUT", f"{room.path}/send/m.room.message/{time.monotonic_ns()}?org.matrix.msc4140.delay=10",
                             {"msgtype": "m.text", "body": "later"})["delay_id"] for _ in range(2)]
         assert wait_for(lambda: left("event_delay_ids", delayed, "delay_id") == 2, 20)
-        sent = [row[0] for row in query(f"SELECT event_id FROM event_delay_ids WHERE delay_id IN ({', '.join(map(repr, delayed))})")]
+        sent = [row[0] for row in query("SELECT e.event_id FROM event_delay_ids d JOIN events e ON e.event_id = d.event_id WHERE d.delay_id IN"
+                                        f" ({', '.join(map(repr, delayed))}) ORDER BY e.stream_ordering")]
         sticky = room.ask("PUT", f"{room.path}/send/m.room.message/{time.monotonic_ns()}?org.matrix.msc4354.sticky_duration_ms=3000000",
                           {"msgtype": "m.text", "body": "sticky"})["event_id"]
         return [*sent, sticky]
