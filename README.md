@@ -12,9 +12,9 @@ everything that ever fell on it. A homeserver never sweeps an event away either.
 
 ## Where it stands
 
-Asaroton is young: the first commit is from October 2026. It runs two small homeservers
-that federate with the public network, one of them moved over from Synapse with its history,
-and people use it every day with Element Web, Element X and other clients. It has not been
+Asaroton is young: the first commit is from October 2026. It runs one small homeserver
+that federates with the public network and was moved over from Synapse with its history.
+People use it every day with Element Web, Element X and other clients. It has not been
 run with many users or in many rooms of the largest size, and nobody outside its author has
 operated it yet. Expect rough edges, and read `docs/deployment.md` before trusting it with
 data you cannot lose.
