@@ -26,7 +26,7 @@ pub enum RedactionReach {
 }
 
 impl RedactionReach {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Room => "room",
             Self::Server => "server",

@@ -29,6 +29,7 @@ use asaroton_service::{
     directory::APPSERVICE_DIRECTORIES,
     rooms::{pipeline::redaction_rule, power::StatePdus},
 };
+use asaroton_store::RedactionRule;
 use futures::StreamExt;
 use ruma::{OwnedEventId, OwnedRoomId, RoomVersionId};
 use serde_json::{Value, json};
@@ -169,6 +170,7 @@ async fn import(config: &Config, args: &ImportArgs) -> anyhow::Result<()> {
     imp.rooms().await?;
     imp.appservice_directories(&appservices).await?;
     imp.events().await?;
+    imp.waiting_redactions().await?;
     imp.state().await?;
     imp.memberships_and_extremities().await?;
     imp.receipts().await?;
@@ -1062,6 +1064,15 @@ impl Importer {
         target: &Pdu,
         rules: &ruma::room_version_rules::RoomVersionRules,
     ) -> anyhow::Result<bool> {
+        let rule = self.rule_for(redaction, rules).await?;
+        Ok(rule.reach.covers(redaction, target))
+    }
+
+    async fn rule_for(
+        &self,
+        redaction: &Pdu,
+        rules: &ruma::room_version_rules::RoomVersionRules,
+    ) -> anyhow::Result<RedactionRule> {
         // Rooms of version 12 do not name the create event among those that authorize.
         let create: Option<String> = sqlx::query_scalar(
             "SELECT event_id FROM current_state_events WHERE room_id = $1 AND type = 'm.room.create'",
@@ -1079,8 +1090,43 @@ impl Importer {
             }
         }
         let server = <&ruma::ServerName>::try_from(self.server_name.as_str())?;
-        let rule = redaction_rule(redaction, server, rules, &state);
-        Ok(rule.reach.covers(redaction, target))
+        Ok(redaction_rule(redaction, server, rules, &state))
+    }
+
+    /// Redactions of events that Synapse does not have. When such an event comes later, from
+    /// another server, it is redacted as it is stored.
+    async fn waiting_redactions(&self) -> anyhow::Result<()> {
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT r.event_id, r.redacts, e.room_id FROM redactions r JOIN events e ON e.event_id = r.event_id
+              WHERE e.room_id = ANY($1) AND NOT e.outlier AND r.redacts IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM events t WHERE t.event_id = r.redacts)
+                AND NOT EXISTS (SELECT 1 FROM rejections x WHERE x.event_id = r.event_id)",
+        )
+        .bind(&self.rooms)
+        .fetch_all(&self.src)
+        .await?;
+        let mut n = 0u64;
+        for (event_id, redacts, room) in &rows {
+            let Some(rules) = self.rules.get(room) else {
+                continue;
+            };
+            let Some(redaction) = self.load_pdu(event_id, rules).await else {
+                continue;
+            };
+            let rule = self.rule_for(&redaction, rules).await?;
+            n += sqlx::query(
+                "INSERT INTO waiting_redactions (event_id, redacts, reach)
+                 SELECT event_id, $2, $3 FROM events WHERE event_id = $1 ON CONFLICT DO NOTHING",
+            )
+            .bind(event_id)
+            .bind(redacts)
+            .bind(rule.reach.as_str())
+            .execute(&self.dst)
+            .await?
+            .rows_affected();
+        }
+        println!("redactions that wait for their event: {n}");
+        Ok(())
     }
 
     async fn load_pdu(
