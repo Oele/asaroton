@@ -126,7 +126,9 @@ pub(crate) fn decode_report(id: i64, text: &str) -> Result<Value> {
 }
 
 macro_rules! impl_admin_media {
-    ($store:ident, $db:ident, $read:ident, $write:ident, $origin:literal, $media_id:literal, $cast:literal, $own:literal, $unflushed:expr) => {
+    ($store:ident, $db:ident, $read:ident, $write:ident, $origin:literal, $media_id:literal, $cast:literal, $own:literal, $unflushed:expr,
+     // How a file is looked for: its server and its ID, each before the value, and what follows it.
+     ($server_is:literal, $id_is:literal, $end:literal)) => {
         #[cfg_attr(feature = "mysql", asaroton_store_macros::retry_deadlocks)]
         #[async_trait::async_trait]
         impl crate::AdminMediaStore for $store {
@@ -291,14 +293,14 @@ macro_rules! impl_admin_media {
                 let make = |start: &'static str| {
                     let mut q = sqlx::QueryBuilder::<sqlx::$db>::new(start);
                     q.push(" FROM media WHERE uploaded_ts IS NOT NULL");
-                    for (col, val) in [
-                        ("server_name=", f.origin),
-                        ("media_id=", f.id),
-                        ("server_name<>", f.remote_to),
-                        ($own, f.owner),
+                    for (col, val, end) in [
+                        ($server_is, f.origin, $end),
+                        ($id_is, f.id, $end),
+                        ("server_name<>", f.remote_to, ""),
+                        ($own, f.owner, ""),
                     ] {
                         if let Some(v) = val {
-                            q.push(" AND ").push(col).push_bind(v);
+                            q.push(" AND ").push(col).push_bind(v).push(end);
                         }
                     }
                     if let Some(v) = f.before {
@@ -365,10 +367,11 @@ macro_rules! impl_admin_media {
                 let mut q =
                     sqlx::QueryBuilder::<sqlx::$db>::new("UPDATE media SET protected_media=");
                 q.push_bind(protected)
-                    .push(" WHERE server_name=")
+                    .push(concat!(" WHERE ", $server_is))
                     .push_bind(origin)
-                    .push(" AND media_id=")
-                    .push_bind(id);
+                    .push(concat!($end, " AND ", $id_is))
+                    .push_bind(id)
+                    .push($end);
                 q.build().execute(&self.$write).await?;
                 Ok(())
             }
@@ -384,10 +387,11 @@ macro_rules! impl_admin_media {
                 q.push_bind(value)
                     .push(", quarantine_actor=")
                     .push_bind(actor)
-                    .push(" WHERE server_name=")
+                    .push(concat!(" WHERE ", $server_is))
                     .push_bind(origin)
-                    .push(" AND media_id=")
+                    .push(concat!($end, " AND ", $id_is))
                     .push_bind(id)
+                    .push($end)
                     .push(" AND quarantined<>")
                     .push_bind(value);
                 if value {
@@ -459,10 +463,11 @@ macro_rules! impl_admin_media {
                 let mut q = sqlx::QueryBuilder::<sqlx::$db>::new("UPDATE media SET last_access_ts=");
                 q.push_bind(ts)
                     .push($unflushed)
-                    .push(" WHERE server_name=")
+                    .push(concat!(" WHERE ", $server_is))
                     .push_bind(origin)
-                    .push(" AND media_id=")
+                    .push(concat!($end, " AND ", $id_is))
                     .push_bind(id)
+                    .push($end)
                     .push(" AND (last_access_ts IS NULL OR last_access_ts<")
                     .push_bind(ts)
                     .push(")");

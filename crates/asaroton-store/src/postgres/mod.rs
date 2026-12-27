@@ -79,7 +79,8 @@ crate::admin_media::impl_admin_media!(
     "media_id",
     "BIGINT",
     "user_id=",
-    concat!(" FROM ", unflushed!())
+    concat!(" FROM ", unflushed!()),
+    ("server_name=", "media_id=", "")
 );
 mod oauth;
 mod room_turns;

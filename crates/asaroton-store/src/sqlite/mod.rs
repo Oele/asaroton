@@ -72,7 +72,8 @@ crate::admin_media::impl_admin_media!(
     "media_id",
     "BIGINT",
     "user_id=",
-    ""
+    "",
+    ("server_name=", "media_id=", "")
 );
 mod oauth;
 mod receipts;

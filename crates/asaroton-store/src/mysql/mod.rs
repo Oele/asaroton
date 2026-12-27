@@ -94,7 +94,12 @@ crate::admin_media::impl_admin_media!(
     "CONVERT(media_id USING utf8mb4)",
     "SIGNED",
     "BINARY user_id=",
-    ""
+    "",
+    (
+        "server_hash=UNHEX(SHA2(",
+        "media_hash=UNHEX(SHA2(",
+        ",256))"
+    )
 );
 mod memberships;
 mod migrations;
