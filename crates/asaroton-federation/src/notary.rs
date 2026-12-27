@@ -176,7 +176,7 @@ impl Federation {
                 answer.push(&self.our_server_keys().await?)?;
                 continue;
             }
-            let held = self.stored_for_others(server).await?;
+            let held = self.stored_keys(server).await?;
             let will_do = held.iter().any(|k| k.valid_until_ts >= query.valid_until)
                 && query
                     .key_ids
@@ -201,7 +201,7 @@ impl Federation {
         let _ = tokio::time::timeout_at((started + ANSWER_TIME).into(), replies).await;
         for (server, known, reply) in asked {
             if known {
-                let held = self.stored_for_others(&server).await?;
+                let held = self.stored_keys(&server).await?;
                 self.add_signed(&mut answer, held.into_iter().map(|k| k.key_json))?;
             } else {
                 self.add_signed(&mut answer, reply.peek().cloned().flatten())?;
@@ -210,8 +210,8 @@ impl Federation {
         Ok(answer.documents)
     }
 
-    /// The stored keys of a server. Ones that cannot be read do not cost whoever asks the rest.
-    async fn stored_for_others(&self, server: &ServerName) -> Result<Vec<RemoteVerifyKey>> {
+    /// All stored keys of a server; ones that cannot be read count as none.
+    pub(crate) async fn stored_keys(&self, server: &ServerName) -> Result<Vec<RemoteVerifyKey>> {
         match self.services.store.remote_verify_keys(server).await {
             Ok(held) => Ok(held),
             Err(e) => {
@@ -279,7 +279,7 @@ impl Federation {
     async fn fetch_for_others(&self, server: &ServerName, known: bool) -> Result<Option<String>> {
         let keys = self.fetch_keys_direct(server).await?;
         if known {
-            self.store_fetched_keys(server, server, keys).await?;
+            self.take_keys(server, server, keys, true).await?;
             return Ok(None);
         }
         let mut keys = Self::checked_keys(server, server, keys)?;

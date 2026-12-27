@@ -710,13 +710,7 @@ impl FederationClient {
                 "X-Matrix destination is not this server".into(),
             ));
         }
-        let keys = fed
-            .public_key_map_for(
-                &xm.origin,
-                std::slice::from_ref(&xm.key),
-                asaroton_store::now_ts(),
-            )
-            .await?;
+        let keys = fed.request_key(&xm.origin, &xm.key).await?;
         Ok(InboundKeys(xm, keys))
     }
 }

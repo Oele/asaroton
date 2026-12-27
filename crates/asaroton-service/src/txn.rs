@@ -149,6 +149,11 @@ impl Services {
             .await
     }
 
+    /// Waits for the turn to look for keys of a server, at the server itself and the notaries.
+    pub async fn key_search_turn(&self, server: &ServerName) -> TxnTurn {
+        self.txn_turns.take(format!("\nkey search\n{server}")).await
+    }
+
     /// Waits for the turn of a call in an interactive authentication session. A client that got
     /// no answer sends the last stage again, perhaps while the first is still being worked on.
     pub async fn uia_turn(&self, session: &str) -> TxnTurn {

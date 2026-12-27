@@ -31,6 +31,18 @@ const MAX_STORED_SERVER_KEY_BYTES: usize = 4 * 1024 * 1024;
 
 /// How long a key that could not be found is not looked for again.
 pub(crate) const KEY_MISS_TTL: Duration = Duration::from_mins(10);
+/// How long none of a server's keys are looked for after a search that did not find all it was
+/// for. That brings all the keys there are, whichever it was for, so another one a moment later
+/// would find the same. It is ten times as long as the search took, within these bounds.
+const MIN_SEARCH_PAUSE: Duration = Duration::from_secs(5);
+const MAX_SEARCH_PAUSE: Duration = Duration::from_mins(1);
+
+/// The keys of a server are not looked for until then.
+pub(crate) struct SearchPause {
+    pub(crate) until: Instant,
+    /// Why nobody could be asked for them, when that is how it went.
+    unasked: Option<String>,
+}
 
 /// How many servers are asked for their keys at the same time for a room that is being joined.
 const GATHER_PARALLEL: usize = 64;
@@ -74,7 +86,7 @@ impl GatheredKeys {
 /// A key only vouches for what was signed while it was valid: a retired key up to the moment it
 /// was retired, any other key up to the end of the validity its server last stated for it. (A
 /// caller that does not hold the signature to a time passes 0.)
-fn vouching_keys(
+pub(crate) fn vouching_keys(
     server: &ServerName,
     mut keys: Vec<RemoteVerifyKey>,
     at: i64,
@@ -90,6 +102,18 @@ fn vouching_keys(
         }
     }
     Ok(set)
+}
+
+/// Those of `wanted` that a fetch could still supply or refresh: they are not in `held`, or only
+/// in a copy whose stated validity has run out before `at`. (A retired key does not change any
+/// more.)
+pub(crate) fn lacking_keys(wanted: &[String], held: &[RemoteVerifyKey], at: i64) -> Vec<String> {
+    let stale = |k: &RemoteVerifyKey| k.expired_ts.is_none() && k.valid_until_ts < at;
+    wanted
+        .iter()
+        .filter(|id| !held.iter().any(|k| k.key_id.as_str() == *id && !stale(k)))
+        .cloned()
+        .collect()
 }
 
 /// The keys an event names for `server`. Servers change keys; an event from before the change
@@ -216,51 +240,104 @@ impl Federation {
             );
             return Ok(set);
         }
+        // What names no key of the server has no signature of it to check.
+        if key_ids.is_empty() {
+            return Ok(PublicKeySet::new());
+        }
         let wanted: Vec<String> = key_ids.iter().map(ToString::to_string).collect();
         let mut cached = self.cached_keys(server_name, &wanted).await?;
-        // A copy whose stated validity has run out for this purpose: asking again may bring a
-        // fresh one. (A retired key does not change any more.)
-        let stale =
-            |k: &RemoteVerifyKey| k.expired_ts.is_none() && k.valid_until_ts < min_valid_until;
-        // The named keys that a fetch could still supply or refresh.
-        let lacking = |keys: &[RemoteVerifyKey]| -> Vec<String> {
-            wanted
-                .iter()
-                .filter(|id| !keys.iter().any(|k| k.key_id.as_str() == *id && !stale(k)))
-                .cloned()
-                .collect()
-        };
-        let need = lacking(&cached);
-        let fetch = if wanted.is_empty() {
-            cached.is_empty() || cached.iter().any(stale)
-        } else {
-            !need.is_empty() && !self.gave_up_recently(server_name, &need)
-        };
-        let mut unasked = None;
-        if fetch {
-            let fetched = self
-                .fetch_server_keys(server_name, &wanted, min_valid_until)
-                .await;
+        let mut need = self.to_look_for(server_name, &wanted, &cached, min_valid_until);
+        if need.as_ref().is_ok_and(|need| !need.is_empty()) {
+            // One at a time looks for the keys of a server: the next finds what came of it.
+            let _turn = self.services.key_search_turn(server_name).await;
             cached = self.cached_keys(server_name, &wanted).await?;
-            let still = lacking(&cached);
-            for id in &wanted {
-                let key = (server_name.to_owned(), id.clone());
-                if !still.contains(id) {
-                    self.key_misses.remove(&key);
-                } else if fetched.is_ok() {
-                    // Somebody answered, and the key was not among what they have or their
-                    // copy is no fresher than ours. (When nobody could be reached the next
-                    // event simply tries again.)
-                    self.key_misses.insert(key, std::time::Instant::now());
-                }
-            }
-            if let Err(e) = fetched
-                && (cached.is_empty() || e.may_pass())
+            need = self.to_look_for(server_name, &wanted, &cached, min_valid_until);
+            if let Ok(ids) = &need
+                && !ids.is_empty()
             {
-                unasked = Some(e);
+                let found = self
+                    .look_for_keys(server_name, ids, min_valid_until, true)
+                    .await;
+                cached = self.cached_keys(server_name, &wanted).await?;
+                need = found.map(|_| Vec::new());
             }
         }
-        vouching_keys(server_name, cached, min_valid_until).map_err(|e| unasked.unwrap_or(e))
+        vouching_keys(server_name, cached, min_valid_until).map_err(|e| need.err().unwrap_or(e))
+    }
+
+    /// The keys that are worth looking for: those of `wanted` that are not in `held`, or in a
+    /// copy that does not reach to `at`. When that was done a moment ago without success, the
+    /// error is what came of it.
+    pub(crate) fn to_look_for(
+        &self,
+        server_name: &ServerName,
+        wanted: &[String],
+        held: &[RemoteVerifyKey],
+        at: i64,
+    ) -> Result<Vec<String>> {
+        let need = lacking_keys(wanted, held, at);
+        let missed = |id: &String| {
+            self.key_misses
+                .get(&(server_name.to_owned(), id.clone()))
+                .is_some_and(|at| at.elapsed() < KEY_MISS_TTL)
+        };
+        if need.is_empty() {
+            return Ok(need);
+        }
+        if need.iter().all(missed) {
+            return Err(Error::NoKeys(server_name.to_owned()));
+        }
+        match self.search_pauses.get(server_name) {
+            Some(pause) if pause.until > Instant::now() => Err(match &pause.unasked {
+                Some(why) => Error::Transport(server_name.to_owned(), why.clone()),
+                None => Error::NoKeys(server_name.to_owned()),
+            }),
+            _ => Ok(need),
+        }
+    }
+
+    /// [`Self::fetch_server_keys`], which remembers what it did not find. Without this every
+    /// event signed with an unobtainable key would start a round of requests to its server and
+    /// the notaries.
+    pub(crate) async fn look_for_keys(
+        &self,
+        server_name: &ServerName,
+        wanted: &[String],
+        at: i64,
+        store: bool,
+    ) -> Result<Vec<RemoteVerifyKey>> {
+        let started = Instant::now();
+        let found = self.fetch_server_keys(server_name, wanted, at, store).await;
+        // Of a database that does not answer nothing is learned about the keys.
+        if found.as_ref().is_err_and(Error::is_local) {
+            return found;
+        }
+        let lacking = lacking_keys(wanted, found.as_deref().unwrap_or_default(), at);
+        if !lacking.is_empty() {
+            let pause = started.elapsed().saturating_mul(10);
+            let pause = SearchPause {
+                until: Instant::now() + pause.clamp(MIN_SEARCH_PAUSE, MAX_SEARCH_PAUSE),
+                unasked: match &found {
+                    Err(Error::Transport(_, why)) => Some(why.clone()),
+                    Err(e) if e.may_pass() => Some(e.to_string()),
+                    _ => None,
+                },
+            };
+            self.search_pauses.insert(server_name.to_owned(), pause);
+        }
+        // Somebody answered: a key that was not among what they have, or in a copy no fresher
+        // than ours, can wait longer.
+        if found.is_ok() {
+            for id in wanted {
+                let key = (server_name.to_owned(), id.clone());
+                if lacking.contains(id) {
+                    self.key_misses.insert(key, Instant::now());
+                } else {
+                    self.key_misses.remove(&key);
+                }
+            }
+        }
+        found
     }
 
     /// The keys for checking `events`, which can be the thousands that make up a room: every
@@ -351,7 +428,7 @@ impl Federation {
         }
     }
 
-    async fn cached_keys(
+    pub(crate) async fn cached_keys(
         &self,
         server_name: &ServerName,
         wanted: &[String],
@@ -366,57 +443,37 @@ impl Federation {
         })
     }
 
-    /// Whether the keys still lacking were all asked for a moment ago without success.
-    /// Without this every event signed with an unobtainable key would start a round of
-    /// requests to its server and the notaries.
-    fn gave_up_recently(&self, server_name: &ServerName, lacking: &[String]) -> bool {
-        !lacking.is_empty()
-            && lacking.iter().all(|id| {
-                self.key_misses
-                    .get(&(server_name.to_owned(), id.clone()))
-                    .is_some_and(|at| at.elapsed() < KEY_MISS_TTL)
-            })
-    }
-
-    /// A one-server `PublicKeyMap`.
-    pub async fn public_key_map_for(
-        &self,
-        server_name: &ServerName,
-        key_ids: &[OwnedServerSigningKeyId],
-        min_valid_until: i64,
-    ) -> Result<PublicKeyMap> {
-        let set = self
-            .public_keys_for(server_name, key_ids, min_valid_until)
-            .await?;
-        let mut map = PublicKeyMap::new();
-        map.insert(server_name.to_string(), set);
-        Ok(map)
-    }
-
     /// Fetch keys from the server itself and, when that fails or does not yield every key in
-    /// `wanted`, from the configured notaries. Each response is verified and cached.
-    pub async fn fetch_server_keys(
+    /// `wanted`, from the configured notaries. Each response is verified. All that came is
+    /// returned, and with `store` it is stored as well.
+    async fn fetch_server_keys(
         &self,
         server_name: &ServerName,
         wanted: &[String],
         min_valid_until: i64,
-    ) -> Result<()> {
+        store: bool,
+    ) -> Result<Vec<RemoteVerifyKey>> {
         // A denied subject must not be looked up through an allowed notary either.
         crate::check_server(&self.services, server_name)?;
-        let mut found_any = false;
+        let mut found = Vec::new();
         // Whether a notary said that it has none. Otherwise an error that may pass counts.
         let mut nobody_has_them = false;
         let mut last_err = Error::NoKeys(server_name.to_owned());
-        match self.fetch_keys_direct(server_name).await {
+        // A server that answers with something else than its keys (it has another name now, say)
+        // is one that has none for us, like one that is gone.
+        let direct = match self.fetch_keys_direct(server_name).await {
+            Ok(keys) => self.take_keys(server_name, server_name, keys, store).await,
+            Err(e) => Err(e),
+        };
+        match direct {
             Ok(keys) => {
-                self.store_fetched_keys(server_name, server_name, keys)
-                    .await?;
-                found_any = true;
-                if self.has_keys(server_name, wanted, min_valid_until).await? {
-                    return Ok(());
+                found.extend(keys);
+                if vouch_for_all(&found, wanted, min_valid_until) {
+                    return Ok(found);
                 }
                 tracing::debug!(server = %server_name, ?wanted, "the server does not publish this key any more, asking notaries");
             }
+            Err(e) if e.is_local() => return Err(e),
             Err(e) => {
                 tracing::debug!(server = %server_name, error = %e, "direct key fetch failed, trying notaries");
                 if e.may_pass() {
@@ -452,15 +509,16 @@ impl Federation {
                             tracing::warn!(server = %server_name, %notary, error = %e, "ignoring a key response that the notary has not validly signed");
                             continue;
                         }
-                        match self.store_fetched_keys(server_name, notary, keys).await {
-                            Ok(()) => found_any = true,
+                        match self.take_keys(server_name, notary, keys, store).await {
+                            Ok(keys) => found.extend(keys),
+                            Err(e) if e.is_local() => return Err(e),
                             Err(e) => {
                                 tracing::debug!(server = %server_name, %notary, error = %e, "ignoring a key response from the notary");
                             }
                         }
                     }
-                    if found_any && self.has_keys(server_name, wanted, min_valid_until).await? {
-                        return Ok(());
+                    if !found.is_empty() && vouch_for_all(&found, wanted, min_valid_until) {
+                        return Ok(found);
                     }
                     nobody_has_them = true;
                 }
@@ -470,38 +528,13 @@ impl Federation {
                 Err(e) => last_err = e,
             }
         }
-        if found_any {
-            Ok(())
+        if !found.is_empty() {
+            Ok(found)
         } else if nobody_has_them {
             Err(Error::NoKeys(server_name.to_owned()))
         } else {
             Err(last_err)
         }
-    }
-
-    /// Whether every key in `wanted` is cached in a copy that vouches for a signature made at
-    /// `min_valid_until` (trivially so when none is named). A server that has replaced a key
-    /// without listing the old one leaves us with a copy that has run out; a notary may hold
-    /// one that reaches further.
-    async fn has_keys(
-        &self,
-        server_name: &ServerName,
-        wanted: &[String],
-        min_valid_until: i64,
-    ) -> Result<bool> {
-        if wanted.is_empty() {
-            return Ok(true);
-        }
-        let cached = self
-            .services
-            .store
-            .remote_verify_keys_for(server_name, wanted)
-            .await?;
-        Ok(wanted.iter().all(|id| {
-            cached
-                .iter()
-                .any(|k| k.key_id.as_str() == id && vouches_at(k, min_valid_until))
-        }))
     }
 
     pub(crate) async fn fetch_keys_direct(
@@ -619,14 +652,23 @@ impl Federation {
         Ok(rows)
     }
 
-    /// Verify a `ServerSigningKeys` response against itself and store its keys.
-    pub(crate) async fn store_fetched_keys(
+    /// The keys in a `ServerSigningKeys` response, verified against itself, and with `store`
+    /// stored.
+    pub(crate) async fn take_keys(
         &self,
         server_name: &ServerName,
         fetched_from: &ServerName,
         keys: CanonicalJsonObject,
-    ) -> Result<()> {
+        store: bool,
+    ) -> Result<Vec<RemoteVerifyKey>> {
         let rows = Self::checked_keys(server_name, fetched_from, keys)?;
+        if store {
+            self.store_keys(server_name, &rows).await?;
+        }
+        Ok(rows)
+    }
+
+    async fn store_keys(&self, server_name: &ServerName, rows: &[RemoteVerifyKey]) -> Result<()> {
         // Keys that a server no longer has are kept, for the events they signed: up to a limit.
         let _turn = self.services.server_keys_turn(server_name).await;
         let held = self.services.store.remote_verify_keys(server_name).await?;
@@ -640,6 +682,7 @@ impl Federation {
                 "{server_name} has more keys here than are kept for one server"
             )));
         }
+        let rows = rows.to_vec();
         self.services.store.store_remote_verify_keys(rows).await?;
         Ok(())
     }
@@ -651,7 +694,7 @@ impl Federation {
         let mut cached = self.services.store.remote_verify_keys(notary).await?;
         if cached.is_empty() || cached.iter().all(|k| k.valid_until_ts < now) {
             let keys = self.fetch_keys_direct(notary).await?;
-            self.store_fetched_keys(notary, notary, keys).await?;
+            self.take_keys(notary, notary, keys, true).await?;
             cached = self.services.store.remote_verify_keys(notary).await?;
         }
         let mut set = PublicKeySet::new();
@@ -706,6 +749,16 @@ fn vouched_until(key: &RemoteVerifyKey) -> i64 {
             stated.min(bound).max(key.valid_until_ts)
         })
         .min(bound)
+}
+
+/// Whether `keys` has every key in `wanted` in a copy that vouches for a signature made at `at`
+/// (trivially so when none is named). A server that has replaced a key without listing the old
+/// one leaves us with a copy that has run out; a notary may hold one that reaches further.
+fn vouch_for_all(keys: &[RemoteVerifyKey], wanted: &[String], at: i64) -> bool {
+    wanted.iter().all(|id| {
+        keys.iter()
+            .any(|k| k.key_id.as_str() == id && vouches_at(k, at))
+    })
 }
 
 /// Whether the key vouches for a signature made at `at`: a retired key up to the moment it

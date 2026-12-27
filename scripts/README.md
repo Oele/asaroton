@@ -106,7 +106,7 @@ rebind its TCP port. Programs outside the lab can still claim the TCP port indep
 | `scripts/rejointest.py` | A room that everybody here has left can be joined and knocked on again by its ID or an alias of this server; the next server is asked when one does not know; the fields that a client adds to a join over federation are in the event (two Asaroton servers) |
 | `scripts/joinanswertest.py` | What a resident server gives back for a join is the join that was sent, with the signatures it added, or the join fails; other rooms keep their state |
 | `scripts/joininboxtest.py` | Messages arriving during a remote join, failed join recovery and transaction retries |
-| `scripts/slowjointest.py` | Joining a room with many servers that are gone: their keys are asked for once and at the same time; joins during a join wait for it; a join, a knock and a summary do not hang on one server that is silent |
+| `scripts/slowjointest.py` | Joining a room with many servers that are gone: their keys are asked for once and at the same time, also when others came in by an event of theirs or more events come later; joins during a join wait for it; a join, a knock and a summary do not hang on one server that is silent |
 | `scripts/claimkeystest.py` | One-time keys are claimed from all servers at once: those that are gone take no longer than the client's `timeout` and are among the failures, and a server gives keys of its own users only |
 | `scripts/keyformtest.py` | Uploaded keys have the spec's form and a sensible size: malformed or oversized device keys, more than 200 one-time keys in one upload, or one over 4 KiB are refused; a real set is taken and served |
 | `scripts/tagtest.py` | Changes of a room's tags at the same time are all kept: tags set and removed one by one, and the whole of them written as account data |
@@ -182,7 +182,7 @@ rebind its TCP port. Programs outside the lab can still claim the TCP port indep
 | `scripts/internaladdrtest.py` | Federation does not go to internal addresses: server names that are or resolve to loopback addresses, in any spelling, are not contacted, test servers in `insecure_http_servers` still are, and with the range exempted the same lookups go through |
 | `scripts/joinreplaytest.py` | What another server learns through its own membership events: a join or knock that it sends again gets the first answer while the membership stands and none after it, and a template for a leave is only for who is in the room, invited or knocking, also after everybody here has left |
 | `scripts/outsidergaptest.py` | What a server outside a room can have this one fetch: the events before its event and the state there are asked for only when the event shows how its sender came in, no room is locked meanwhile, and a server whose join got lost is still heard |
-| `scripts/serverlimitstest.py` | What one other server can make this one hold: key documents, to-device messages, events, presence, `/state_ids` answers and request bodies are limited, and what is ordinary is taken |
+| `scripts/serverlimitstest.py` | What one other server can make this one hold: key documents (those of a server that nobody here knows are not stored), to-device messages, events, presence, `/state_ids` answers and request bodies are limited, and what is ordinary is taken |
 | `scripts/invitepushtest.py` | An invitation pushes the invited user (`.m.rule.invite_for_me`), on this server and from another one over `/invite`; messages after the join push as before; nobody else is woken |
 | `scripts/staleinvitepushtest.py` | A delayed worker skips accepted and replaced invitations. The new invitation and a message after joining still reach the device. |
 | `scripts/queuedinvitepushtest.py` | Hold the first invitation POST while a second invitation queues. Accept the first and replace the second before returning 503. Check the exact sequence and contents at both gateways, including a message after joining. |
@@ -289,7 +289,7 @@ rebind its TCP port. Programs outside the lab can still claim the TCP port indep
 | `scripts/fedrechecktest.py` | Events that could not be checked when they came are checked again later |
 | `scripts/fedthirdpartyinvitetest.py` | An invite posing as a third-party invite with a broken content hash is used in its redacted form, so it needs the sender's server's signature: no unsigned invites in an admin's name in room versions 1-10 (tracker #438) |
 | `scripts/fedrelaytest.py` | Events relayed by a third server. Two servers using the same transaction ID get their own original replies after the receiver restarts, without rewriting either stored reply. |
-| `scripts/keyrotationtest.py` | A server that changes its signing key |
+| `scripts/keyrotationtest.py` | A server that changes its signing key, or its name |
 | `scripts/notarytest.py` | Other servers ask this one for the keys of a list of servers: 1500 names are answered within ten seconds and at once the next time, each server is asked once in ten minutes and no other notary is, and the keys of a server that nobody here knows stay out of the database |
 | `scripts/outboundtest.py` | Requests to addresses somebody else chose (previews, pushers, media) reach public addresses only |
 | `scripts/remoteleavetest.py` | Leaving and being removed from rooms on other servers |

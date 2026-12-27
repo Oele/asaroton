@@ -39,6 +39,7 @@ pub mod sender;
 mod state_res;
 mod tips;
 pub mod url_preview;
+mod visitors;
 
 use std::sync::Arc;
 
@@ -136,6 +137,10 @@ pub struct Federation {
     foreign_room_events: dashmap::DashMap<ruma::OwnedRoomId, (u64, ruma::OwnedServerName)>,
     /// Signing keys that could not be obtained, and when that was last tried.
     key_misses: dashmap::DashMap<(ruma::OwnedServerName, String), std::time::Instant>,
+    /// Servers of which no keys are looked for now, after a search that did not find them all.
+    search_pauses: dashmap::DashMap<ruma::OwnedServerName, keys::SearchPause>,
+    /// The keys of servers that sent a request and are not known otherwise.
+    visitors: visitors::Visitors,
     /// Servers that were asked for their keys on behalf of others.
     notary: notary::Notary,
     /// Invitations and knocks of our users that another server is asked about (see `pending`).
@@ -205,6 +210,8 @@ impl Federation {
             auth_misses: dashmap::DashMap::new(),
             foreign_room_events: dashmap::DashMap::new(),
             key_misses: dashmap::DashMap::new(),
+            search_pauses: dashmap::DashMap::new(),
+            visitors: visitors::Visitors::default(),
             notary: notary::Notary::default(),
             asked_about: pending::AskedAbout::default(),
             policy_down: dashmap::DashMap::new(),
@@ -245,6 +252,10 @@ impl Federation {
                 cache_owner
                     .key_misses
                     .retain(|_, at| at.elapsed() < keys::KEY_MISS_TTL);
+                cache_owner
+                    .search_pauses
+                    .retain(|_, pause| pause.until > std::time::Instant::now());
+                cache_owner.visitors.prune();
                 cache_owner.notary.prune();
                 cache_owner
                     .policy_down

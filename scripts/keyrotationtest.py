@@ -18,6 +18,8 @@ rests on a leave signed with the old key). A mock notary may or may not know the
      messages arrive.
   3. A signature counts only while its key was valid: an event dated after the validity its
      server states for the key is refused.
+  4. A server that has another name by now answers with the keys of that one. For its old name
+     the notary is asked, as for a server that is gone (tracker #594).
 
 Needs what scripts/fedlab.py needs. Takes about twenty seconds.
 
@@ -75,11 +77,11 @@ class Room:
                     todo.append(a)
         return seen
 
-    def message(self, body, prev, ts=None):
+    def message(self, body, prev, ts=None, key=None, key_id="ed25519:k1"):
         event = {"type": "m.room.message", "room_id": self.id, "sender": self.member, "content": {"msgtype": "m.text", "body": body},
                  "auth_events": [self.create, self.power, self.second_join], "prev_events": [prev], "depth": len(self.order) + 5,
                  "origin_server_ts": ts or int(time.time() * 1000)}
-        event_id, event = signed_event(self.rotated.name, self.rotated.key, "ed25519:k1", event)
+        event_id, event = signed_event(self.rotated.name, key or self.rotated.key, key_id, event)
         self.events[event_id] = event
         return event_id, event
 
@@ -140,11 +142,21 @@ def run(hs, peers):
 
     notary.signs = True
 
+    def key_response(name, key_id, key):
+        response = {"server_name": name, "valid_until_ts": int(time.time() * 1000) + DAY, "old_verify_keys": {},
+                    "verify_keys": {key_id: {"key": b64(bytes(key.verify_key))}}}
+        response["signatures"] = {name: {key_id: b64(key.sign(canonical(response)).signature)}}
+        return response
+
+    rotated.last_key = None
+
     def query(handler, m):
         server = urllib.parse.unquote(m.group(1))
         known = [p.server_keys() for p in peers.values() if p.name == server]
         if server == rotated.name and notary.knows_old_key:
             known.append(old_response)
+        if server == rotated.name and rotated.last_key:
+            known = [key_response(rotated.name, "ed25519:last", rotated.last_key)]
         out = []
         for document in known:
             document = json.loads(json.dumps(document))
@@ -261,6 +273,17 @@ def run(hs, peers):
     verdict = r.get("pdus", {}).get(m6_id, {})
     time.sleep(1)
     check(st == 200 and "no keys" in verdict.get("error", "") and "dated eight days ahead" not in bodies(), f"an event dated eight days ahead is refused ({st} {verdict})")
+
+    # ---- 6. a server that has another name by now
+    rotated.last_key = SigningKey.generate()
+    rotated.server_keys = lambda: key_response("new-name.example", "ed25519:new", SigningKey.generate())
+    hs.stop()
+    hs.start()
+    m7_id, m7 = room.message("said under the old name", m2_id, key=rotated.last_key, key_id="ed25519:last")
+    st, r = send(m7)
+    wait_for(lambda: "said under the old name" in bodies(), 5)
+    check(st == 200 and r.get("pdus", {}).get(m7_id) == {} and "said under the old name" in bodies(),
+          f"the notary is asked for the keys of the old name ({st} {r.get('pdus')})")
     check(hs.proc.poll() is None, "the server is still running")
 
 

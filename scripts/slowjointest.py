@@ -10,6 +10,10 @@ server in whose room are the members of twelve servers that take a connection an
   * the join takes about as long as one such server, not as long as all of them together, and
     each is asked once;
   * the members whose servers do answer are in the room, and the others are left out;
+  * the same goes when what was left out is what other members came in by: it is not asked for
+    again (tracker #594);
+  * events of one such server that come later have it asked once, not for each of them, also when
+    the notary has nothing about it (tracker #594);
   * a second join by the same user and one by another user, both during the first, wait for it and
     succeed, without a second join at the other server;
   * when the first one fails, the one that waited for it makes an attempt of its own;
@@ -62,7 +66,7 @@ class Room:
     def __init__(self, peer, name, servers=()):
         self.peer, self.id = peer, f"!{name}:{peer.name}"
         self.owner = f"@owner:{peer.name}"
-        self.state = []
+        self.state, self.events = [], {}
         self.now = int(time.time() * 1000) - 60_000
         create = self.add("m.room.create", {"room_version": "11"}, [])
         self.member = self.add("m.room.member", {"membership": "join"}, [create], self.owner)
@@ -81,8 +85,12 @@ class Room:
             "auth_events": auth, "prev_events": [self.last] if self.state else [], "depth": len(self.state) + 1,
             "origin_server_ts": self.now + len(self.state)})
         self.state.append(event)
+        self.events[event_id] = event
         self.last = event_id
         return event_id
+
+    def current(self):
+        return list({(event["type"], event["state_key"]): event for event in self.state}.values())
 
 
 def serve_joins(peer, rooms):
@@ -105,7 +113,7 @@ def serve_joins(peer, rooms):
         gate.wait(20)
         # A response without the create event does not pass the check.
         handler.answer(200, {"origin": peer.name, "event": body, "members_omitted": False,
-                             "state": [] if failing else room.state, "auth_chain": [] if failing else room.state})
+                             "state": [] if failing else room.current(), "auth_chain": [] if failing else room.state})
     peer.routes.append((re.compile(r"/_matrix/federation/v1/make_join/([^/]+)/([^/?]+)"), make_join))
     peer.put_routes.append((re.compile(r"/_matrix/federation/v2/send_join/([^/]+)/"), send_join))
     return joins, gate, broken
@@ -118,7 +126,26 @@ def run(hs, peers):
     bob, b = hs.register("bob")
     large, small, fickle, around, onward, shut = rooms = (
         Room(resident, "large", [*dead, *living]), *(Room(resident, name) for name in ("small", "fickle", "around", "onward", "shut")))
-    joins, gate, broken = serve_joins(resident, {room.id: room for room in rooms})
+    gone = [DeadServer() for _ in range(DEAD_SERVERS)]
+    invited = Room(resident, "invited", gone)
+    for n, server in enumerate(gone):
+        guest, host = f"@guest{n}:{living[0].name}", f"@member:{server.name}"
+        came_in = next(event_id for event_id, event in invited.events.items() if event["state_key"] == host)
+        invite = invited.add("m.room.member", {"membership": "invite"}, [*invited.auth, came_in], guest, server=server, sender=host)
+        invited.add("m.room.member", {"membership": "join"}, [*invited.auth, invite], guest, server=living[0], sender=guest)
+    joins, gate, broken = serve_joins(resident, {room.id: room for room in (*rooms, invited)})
+    fetched, notary_asked = [], []
+
+    def event(handler, match):
+        fetched.append(unquote(match[1]))
+        found = [event for room in (*rooms, invited) for event_id, event in room.events.items() if event_id == fetched[-1]]
+        handler.answer(200 if found else 404, {"origin": resident.name, "origin_server_ts": 1, "pdus": found})
+
+    def as_notary(handler, _match):
+        notary_asked.append(1)
+        handler.answer(200, {"server_keys": []})
+    resident.routes.append((re.compile(r"/_matrix/federation/v1/event/([^/?]+)"), event))
+    resident.routes.append((re.compile(r"/_matrix/key/v2/query/"), as_notary))
 
     def join(room, token, via=(resident,), verb="join"):
         started = time.monotonic()
@@ -140,6 +167,12 @@ def run(hs, peers):
     expected = {alice, large.owner, *(f"@member:{server.name}" for server in living)}
     found = members(large, a)
     check(found == expected, f"the owner, Alice and the members of the servers that answer are in the room ({len(found)} of {len(expected)})")
+
+    status, answer, seconds = join(invited, a)
+    check(status == 200 and seconds < 8 * SILENCE, f"she joins one where such members invited others ({status} {answer}, {seconds:.1f} s)")
+    asked = [server.asked for server in gone]
+    check(set(asked) == {1}, f"each of their servers was asked for its key once ({sorted(set(asked))} connections)")
+    check(fetched == [], f"and what was left out is not asked for again ({len(fetched)} events)")
 
     def during_the_first(room, *tokens):
         """The answers to joins by the holders of `tokens`, all sent while the first is held."""
@@ -169,6 +202,26 @@ def run(hs, peers):
     check(waited and answers[0][0] >= 500, f"the first join fails ({answers[0]})")
     check(answers[1][0] == 200, f"and the one that waited succeeds by itself ({answers[1]})")
     check([user for room, user in joins if room == fickle.id] == [alice, bob], "the other server got a join from each")
+
+    print("-- events of a server that is gone")
+    late = DeadServer()
+    notary_asked.clear()
+
+    def transaction(names):
+        pdus = [signed_event(late.name, late.key, "ed25519:k1", {
+            "type": "m.room.member", "room_id": small.id, "sender": f"@{name}:{late.name}", "state_key": f"@{name}:{late.name}",
+            "content": {"membership": "join"}, "auth_events": small.auth, "prev_events": [small.last], "depth": 9,
+            "origin_server_ts": int(time.time() * 1000)})[1] for name in names]
+        started = time.monotonic()
+        status, _ = resident.fed(hs.fed, "PUT", f"/_matrix/federation/v1/send/{time.time_ns()}",
+                                 {"origin": resident.name, "origin_server_ts": int(time.time() * 1000), "pdus": pdus, "edus": []})
+        return status, time.monotonic() - started
+    with ThreadPoolExecutor(2) as pool:
+        sent = list(pool.map(transaction, (["a", "b", "c", "d"], ["e", "f", "g", "h"])))
+    slowest = max(seconds for _, seconds in sent)
+    check([status for status, _ in sent] == [200, 200] and late.asked == 1 and len(notary_asked) == 1,
+          f"eight of them, in two transactions: it is asked once, and so is the notary ({late.asked}, {len(notary_asked)})")
+    check(slowest < 3 * SILENCE, f"and nobody waits for it eight times ({slowest:.1f} s)")
 
     print("-- through a server that does not answer, and another")
     silence = 12

@@ -305,13 +305,13 @@ impl Federation {
             .check_join_response(server, room_id, join, &version, &rules, &room_state)
             .await;
         let barred_guest = is_guest
-            && matches!(&response, Ok((_, _, state)) if !guests_may_join(
+            && matches!(&response, Ok((_, _, state, _)) if !guests_may_join(
                 state.iter().find(|p| p.state_tuple() == Some((StateEventType::RoomGuestAccess, ""))),
             ));
         if barred_guest {
             response = Err(guests_not_allowed().into());
         }
-        let (join, auth_chain, state_events) = match response {
+        let (join, auth_chain, state_events, left_out) = match response {
             Ok(verified) => verified,
             Err(error) if barred_guest || services.config.allowed_servers.is_some() => {
                 // A resident can accept our signed join before we learn who else is
@@ -358,6 +358,7 @@ impl Federation {
                 &rules,
                 auth_chain,
                 state_events,
+                left_out,
                 join,
                 server,
             )
@@ -407,7 +408,8 @@ impl Federation {
         answer.is_ok_and(|answer| !answer.room.summary.guest_can_join)
     }
 
-    /// Validate the state returned by a resident before writing anything to the room.
+    /// Validate the state returned by a resident before writing anything to the room. Gives our
+    /// join, the auth chain, the state, and which of their events did not check out.
     async fn check_join_response(
         &self,
         server: &ServerName,
@@ -416,7 +418,7 @@ impl Federation {
         version: &RoomVersionId,
         rules: &RoomVersionRules,
         room_state: &create_join_event::v2::RoomState,
-    ) -> Result<(Pdu, Vec<Pdu>, Vec<Pdu>)> {
+    ) -> Result<(Pdu, Vec<Pdu>, Vec<Pdu>, HashSet<OwnedEventId>)> {
         let config = &self.services.config;
         let expected_joins = if config.allowed_servers.is_some() {
             Some(
@@ -452,11 +454,14 @@ impl Federation {
 
         // Parse and verify everything we were given, with the keys for all of it at hand.
         let events = room_state.auth_chain.iter().chain(&room_state.state);
+        let mut left_out = HashSet::new();
         let keys = self
             .gather_keys(
                 events.filter_map(|raw| {
                     let event = crate::receive::event_object(raw.get()).ok()?;
-                    Pdu::from_canonical(event, rules).ok()
+                    let event = Pdu::from_canonical(event, rules).ok()?;
+                    left_out.insert(event.event_id().to_owned());
+                    Some(event)
                 }),
                 rules,
                 None,
@@ -519,7 +524,10 @@ impl Federation {
             ));
         }
 
-        Ok((join, auth_chain, state_events))
+        for event in auth_chain.iter().chain(&state_events) {
+            left_out.remove(event.event_id());
+        }
+        Ok((join, auth_chain, state_events, left_out))
     }
 
     /// Refuses a room version from another server that is not the one the room has. A room never
@@ -658,6 +666,7 @@ impl Federation {
         rules: &RoomVersionRules,
         auth_chain: Vec<Pdu>,
         state_events: Vec<Pdu>,
+        left_out: HashSet<OwnedEventId>,
         join: Pdu,
         via: &ServerName,
     ) -> Result<()> {
@@ -708,6 +717,11 @@ impl Federation {
             }
             for id in wanted {
                 if all.contains_key(&id) {
+                    continue;
+                }
+                // It did not check out a moment ago, and would be the same event again.
+                if left_out.contains(&id) {
+                    unobtainable.insert(id);
                     continue;
                 }
                 match self.fetch_event(via, &id, rules).await {

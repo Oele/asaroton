@@ -6,6 +6,8 @@ server with two mock homeservers, `member` (with a user in a room here) and `out
 
   * a key document is stored once for each key in it: one with a few keys is taken, one with a
     thousand is not, and a server that comes with new keys each time is limited as well;
+  * the keys of a server that nobody here has to do with are kept in memory, not stored; they are
+    asked for once for all its requests, and of two hundred such servers at the same time;
   * a to-device message for all of a user's devices is taken, but not one larger than an event
     may be, or with a very long type;
   * presence of users nobody here shares a room with is taken in up to a number; users in a room
@@ -22,7 +24,8 @@ Needs what scripts/fedlab.py needs. Takes about a minute.
 
 Usage: scripts/serverlimitstest.py
 """
-import inspect, json, pathlib, random, re, select, socket, string, time, urllib.error, urllib.parse, urllib.request
+import inspect, json, pathlib, random, re, select, socket, string, threading, time, urllib.error, urllib.parse, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 import fedlab
 from fedlab import b64, check, query, run_lab, signed_event, wait_for
@@ -94,10 +97,53 @@ def run(hs, peers):
     check(few == 11, f"a document with 11 keys is stored ({few} rows)")
     check(many == few, f"one with 1001 keys is not ({many} rows)")
 
+    time.sleep(5)  # the pause after a search that did not find the key
     for count in range(90, 102):
         key_rows(count)
     [[size]] = query(f"SELECT SUM(LENGTH(key_json)) FROM remote_server_keys WHERE server_name = '{member.name}'")
     check(2 * MIB < int(size) <= 4 * MIB, f"twelve documents with a hundred new keys each are not all kept ({int(size) / MIB:.1f} MB)")
+
+    print("\n== servers that nobody here knows")
+    asked, plain = [], outsider.server_keys
+    outsider.server_keys = lambda: asked.append(1) or plain()
+    profile = f"/_matrix/federation/v1/query/profile?user_id={q(alice)}"
+    got = [outsider.fed(hs.fed, "GET", profile)[0] for _ in range(3)]
+    [[rows]] = query(f"SELECT count(*) FROM remote_server_keys WHERE server_name = '{outsider.name}'")
+    check(got == [200] * 3 and len(asked) == 1 and int(rows) == 0,
+          f"three requests of one are answered, with its keys fetched once and not stored ({got}, {len(asked)}, {rows} rows)")
+    del outsider.server_keys
+
+    listener = socket.create_server(("0.0.0.0", 0), backlog=512)
+    port, held, seen = listener.getsockname()[1], [], []
+
+    def hold():
+        """Takes every connection and says nothing for three seconds."""
+        while True:
+            connection, _ = listener.accept()
+            held.append(connection)
+            seen.append(len(held))
+            threading.Timer(3, lambda c=connection: (held.remove(c), c.close())).start()
+    threading.Thread(target=hold, daemon=True).start()
+
+    def from_nowhere(host):
+        auth = f'X-Matrix origin="{host}:{port}",destination="{fedlab.SERVER_NAME}",key="ed25519:k1",sig="{b64(bytes(64))}"'
+        try:
+            return urllib.request.urlopen(urllib.request.Request(hs.fed + profile, headers={"Authorization": auth}), timeout=60).status
+        except urllib.error.HTTPError as e:
+            return e.code
+
+    with ThreadPoolExecutor(300) as pool:
+        got = set(pool.map(from_nowhere, ["127.0.2.1"] * 20))
+        check(got == {401} and len(seen) == 1, f"twenty requests at once from one that is silent have it asked once ({got}, {len(seen)} connections)")
+        seen.clear()
+        crowd = [pool.submit(from_nowhere, f"127.0.3.{n}") for n in range(1, 251)]
+        time.sleep(1.5)
+        began = time.time()
+        got = [server.fed(hs.fed, "GET", profile)[0] for server in (outsider, member)]
+        check(got == [200, 200] and time.time() - began < 1, f"those that were here before are answered next to 250 silent ones ({got}, {time.time() - began:.1f} s)")
+        got = {future.result() for future in crowd}
+        check(got == {401} and len(seen) == 250 and max(seen) <= 200, f"which are asked two hundred at a time ({got}, {len(seen)} connections, {max(seen)} at once)")
+    listener.close()
 
     print("\n== to-device messages")
     victim, _ = hs.register("victim")
@@ -292,4 +338,4 @@ def run(hs, peers):
 
 
 if __name__ == "__main__":
-    run_lab(["outsider", "member"], run)
+    run_lab(["outsider", "member"], run, federation_extra='allowed_internal_ranges = ["127.0.0.0/8"]\n')
