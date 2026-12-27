@@ -13,7 +13,8 @@ out, with all that rests on them. On a throwaway server with mock servers:
   * what has changed in the room since is not turned back;
   * it goes the same way after a restart, where nobody here may send messages, and where the
     settings of the room itself were left out;
-  * a server that stays silent is asked a few more times, and then no more;
+  * a server that stays silent is asked a few more times, and then no more. One that does not give
+    its keys and sends one event after the other does not have us look each time;
   * an event with a wrong signature stays out, and is not asked for again.
 
 Needs what scripts/fedlab.py needs. Takes about two minutes, for the pauses. Runs on every storage
@@ -43,7 +44,7 @@ SILENT = 503, {"errcode": "M_UNKNOWN", "error": "mock"}
 def run(hs, peers):
     resident, one = peers["resident"], peers["one"]
     alice, a = hs.register("alice")
-    rooms, fetched, states = {}, [], []
+    rooms, fetched, states, known = {}, [], [], {}
     serve_joins(resident, rooms)
 
     def event(handler, match):
@@ -59,7 +60,10 @@ def run(hs, peers):
     api = r"/_matrix/federation/v1"
     resident.routes.append((re.compile(rf"{api}/event/([^/?]+)"), event))
     resident.routes.append((re.compile(rf"{api}/state/([^/?]+)\?"), state))
-    resident.routes.append((re.compile(r"/_matrix/key/v2/query/"), lambda handler, _match: handler.answer(200, {"server_keys": []})))
+
+    def as_notary(handler, match):
+        handler.answer(200, {"server_keys": known.get(unquote(match[1]), [])})
+    resident.routes.append((re.compile(r"/_matrix/key/v2/query/([^/?]+)"), as_notary))
 
     def client(method, room, path, body=None):
         status, answer = hs.req(method, f"/_matrix/client/v3/rooms/{quote(room.id)}/{path}", body, a)
@@ -123,6 +127,24 @@ def run(hs, peers):
     began = time.monotonic()
     join(old)
     check(gone.asked == 1, f"the silent server was asked once ({gone.asked})")
+
+    # The notary has a key of this one, but not the one that signed what is in the room.
+    talks = peers["talks"]
+    talks.keys_answer = SILENT
+    keys = talks.server_keys()
+    signatures = keys.pop("signatures")
+    known[talks.name] = [{**keys, "signatures": {**signatures, resident.name: {"ed25519:k1": resident.sign(keys)}}}]
+    loud = made("loud", talks)
+    for event in loud.state:
+        if talks.name in event["signatures"]:
+            event["signatures"][talks.name] = {"ed25519:k0": event["signatures"][talks.name]["ed25519:k1"]}
+    join(loud)
+    # They say nothing of being in the room, or their own join would be asked for each time.
+    says = [push(talks, loud, loud.lou, "m.room.message", {"msgtype": "m.text", "body": f"{n}"}, auth_events=loud.auth[:2]) for n in range(30)]
+    with open(hs.log) as log:
+        looks = sum("as its server sent something" in line and loud.id in line for line in log)
+    check(all(status == 200 for status, _ in says) and 1 <= looks <= 4, f"30 events of a server that does not give its keys: {looks} looks")
+    check(members(loud) == loud.first, "which bring nothing")
 
     print("-- one that answers again")
     late = peers["late"]
@@ -205,10 +227,11 @@ def run(hs, peers):
     time.sleep(3 * RETRY_SECS)
     check(gone.asked == asked and members(old) == old.first, f"and then no more ({gone.asked})")
     check(f"@forged:{one.name}" not in members(old) and forged not in fetched, "the event with a wrong signature is not there, and was not asked for")
-    check(hs.query("SELECT event_id FROM events_awaiting_auth") == [], "nothing waits any more")
+    listed = lambda: hs.query("SELECT event_id FROM events_awaiting_auth")
+    check(wait_for(lambda: listed() == [], 60), f"nothing waits any more ({listed()})")
     check(hs.proc.poll() is None, "the server is still running")
 
 
 if __name__ == "__main__":
-    run_lab(["resident", "one", "late", "spoke", "strict", "asleep"], run,
+    run_lab(["resident", "one", "talks", "late", "spoke", "strict", "asleep"], run,
             f'unchecked_event_retry_secs = {RETRY_SECS}\nallowed_internal_ranges = ["127.0.0.0/8"]')

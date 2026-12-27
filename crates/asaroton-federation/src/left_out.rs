@@ -8,8 +8,9 @@
 //!
 //! So those servers are asked again for their keys, a few times, with long pauses: most of the
 //! servers that do not answer are gone for good, and an old room can have thousands of them. One
-//! that sends something in the room has its events looked at right away. An event that was checked
-//! and refused is not among these.
+//! that sends something in the room has its events looked at right away, and after ever longer
+//! pauses when that was in vain, however much it sends. An event that was checked and refused is not
+//! among these.
 //!
 //! What passes becomes part of the room's state (`Services::bring_in_state`), and what was
 //! rejected meanwhile for want of it is judged again. The events themselves are kept in memory.
@@ -18,7 +19,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use asaroton_core::{
@@ -36,6 +37,7 @@ use crate::{
     join::{auth_events_first, is_join},
     keys::KeySource,
     receive::event_object,
+    recheck::delay_after,
 };
 
 /// How often the servers are asked again. The pauses are four times as long each time: with the
@@ -75,6 +77,18 @@ pub(crate) struct LeftOut {
     events: HashMap<OwnedEventId, LeftOutEvent>,
     /// All that did not answer for one of them.
     silent: HashSet<OwnedServerName>,
+    /// Those that sent something in the room since.
+    heard: HashMap<OwnedServerName, Heard>,
+    /// One look at a time.
+    turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// The looks at what waits for one server because it sent something.
+#[derive(Default)]
+struct Heard {
+    looks: i32,
+    /// When the next may come. Unknown while one is under way.
+    next: Option<Instant>,
 }
 
 impl LeftOut {
@@ -96,6 +110,8 @@ impl LeftOut {
             via: via.to_owned(),
             events,
             silent: HashSet::new(),
+            heard: HashMap::new(),
+            turn: Arc::default(),
         };
         left_out.note_silent();
         left_out
@@ -104,6 +120,32 @@ impl LeftOut {
     fn note_silent(&mut self) {
         let silent = self.events.values().flat_map(|event| &event.silent);
         self.silent = silent.cloned().collect();
+    }
+
+    /// Whether to look at what waits for a server, now that it sent something: not while that is
+    /// going on, nor too soon after it was in vain. If so, it is going on from now until
+    /// [`Self::end_look`].
+    fn begin_look(&mut self, server: &ServerName, now: Instant) -> bool {
+        if !self.silent.contains(server) {
+            return false;
+        }
+        if let Some(heard) = self.heard.get(server)
+            && heard.next.is_none_or(|next| now < next)
+        {
+            return false;
+        }
+        let heard = self.heard.entry(server.to_owned()).or_default();
+        heard.looks += 1;
+        heard.next = None;
+        true
+    }
+
+    /// The pauses are as long as those between the tries: `first`, and then four times as long
+    /// each time.
+    fn end_look(&mut self, server: &ServerName, first: Duration, now: Instant) {
+        if let Some(heard) = self.heard.get_mut(server) {
+            heard.next = Some(now + delay_after(first, 2 * (heard.looks - 1)));
+        }
     }
 }
 
@@ -214,14 +256,30 @@ impl Federation {
     /// A server sent something in a room. If it did not answer when we joined that room, what was
     /// left out for that is looked at now, and what it sent is judged again.
     pub(crate) fn heard_from(&self, room_id: &RoomId, server: &ServerName) {
-        let left_out = self.left_out.get(room_id);
-        if !left_out.is_some_and(|left_out| left_out.silent.contains(server)) {
+        // Mostly nothing waits, and this is asked for every event.
+        if !self.left_out.contains_key(room_id) {
             return;
         }
+        let join = {
+            let Some(mut left_out) = self.left_out.get_mut(room_id) else {
+                return;
+            };
+            if !left_out.begin_look(server, Instant::now()) {
+                return;
+            }
+            left_out.join.clone()
+        };
+        tracing::debug!(%room_id, %server, "looking again at what was left out of a joined room, as its server sent something");
         let (fed, room_id, server) = (self.self_arc(), room_id.to_owned(), server.to_owned());
         tokio::spawn(async move {
             if let Err(error) = fed.take_in_left_out(&room_id, Some(&server)).await {
                 tracing::warn!(%room_id, %server, %error, "looking again at what was left out of a joined room failed");
+            }
+            let first = fed.first_recheck_delay();
+            if let Some(mut left_out) = fed.left_out.get_mut(&room_id)
+                && left_out.join == join
+            {
+                left_out.end_look(&server, first, Instant::now());
             }
         });
     }
@@ -268,6 +326,10 @@ impl Federation {
             return Ok(());
         };
         let rules = room_version::rules(&room.room_version)?;
+        let Some(turn) = self.left_out.get(room_id).map(|l| Arc::clone(&l.turn)) else {
+            return Ok(());
+        };
+        let _turn = turn.lock().await;
         let mut look = Look::default();
         let (join, via) = {
             let Some(left_out) = self.left_out.get(room_id) else {
@@ -484,5 +546,53 @@ impl Federation {
             late.whole.insert(group, whole);
         }
         Ok(whole)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ruma::{event_id, server_name};
+
+    use super::*;
+
+    #[test]
+    fn a_server_that_sends_much_is_looked_at_with_pauses() {
+        let (server, other) = (server_name!("talks.test"), server_name!("other.test"));
+        let event = LeftOutEvent {
+            text: "{}".into(),
+            in_state: true,
+            silent: vec![server.to_owned()],
+        };
+        let mut left_out = LeftOut {
+            join: event_id!("$join").to_owned(),
+            joined_at: 1,
+            since: 1,
+            via: other.to_owned(),
+            events: HashMap::from([(event_id!("$left-out").to_owned(), event)]),
+            silent: HashSet::new(),
+            heard: HashMap::new(),
+            turn: Arc::default(),
+        };
+        left_out.note_silent();
+        let first = Duration::from_mins(2);
+        let mut now = Instant::now();
+        assert!(!left_out.begin_look(other, now), "nothing waits for it");
+        for pause in [2, 8, 32] {
+            assert!(left_out.begin_look(server, now));
+            assert!(
+                !left_out.begin_look(server, now + Duration::from_hours(1)),
+                "one is going on"
+            );
+            now += Duration::from_secs(5);
+            left_out.end_look(server, first, now);
+            now += Duration::from_mins(pause);
+            assert!(
+                !left_out.begin_look(server, now - Duration::from_secs(1)),
+                "too soon"
+            );
+        }
+        left_out.events.clear();
+        left_out.note_silent();
+        assert!(!left_out.begin_look(server, now), "nothing waits any more");
     }
 }

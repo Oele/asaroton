@@ -50,7 +50,7 @@ fn millis(d: Duration) -> i64 {
 }
 
 /// The wait before try number `tries + 1`: the first delay, doubling, up to [`MAX_DELAY`].
-fn delay_after(first: Duration, tries: i32) -> Duration {
+pub(crate) fn delay_after(first: Duration, tries: i32) -> Duration {
     let doublings = u32::try_from(tries).unwrap_or(0).min(20);
     first.saturating_mul(1 << doublings).min(MAX_DELAY)
 }
