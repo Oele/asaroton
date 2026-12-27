@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """What a bridge is told, from when on, and how its requests are counted.
 
-A bridge is an application service with many users of its own. Three listen next to the server:
-"bridge" and "free", each with users of its own, and "archive", with an interest in every room,
-which is only registered later on. Checked:
+A bridge is an application service with many users of its own. Four listen next to the server:
+"bridge" and "free", each with users of its own, "herald", with an interest in the rooms that have
+one of its aliases, and "archive", with an interest in every room, which is only registered later
+on. Checked:
 
 - A service that is new here hears what happens from then on, not what was there before
   (tracker #595).
@@ -14,23 +15,30 @@ which is only registered later on. Checked:
   every one of them. Of private receipts it gets those of its own users (tracker #596).
 - It gets the presence of who is in a room with one of its users, and of nobody else
   (tracker #596).
+- When an administrator deletes a room, each service that is interested in it hears of every member
+  who left, once and in order with what else there is to tell: one that keeps up, one that is slow,
+  and one that was down meanwhile, over restarts of the server. The deletion waits for none of
+  them, nothing else of the room stays, and what was delivered is not kept (tracker #616).
 
-Needs what scripts/fedlab.py needs. Takes about half a minute.
+Needs what scripts/fedlab.py needs. Takes about a minute.
 
 Usage: scripts/bridgetest.py [--keep]
 """
-import atexit, hashlib, hmac, json, os, re, shutil, sys, tempfile, threading, time, uuid
+import atexit, hashlib, hmac, json, os, re, shutil, subprocess, sys, tempfile, threading, time, uuid
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import quote, unquote
 
-from fedlab import SERVER_NAME, SHARED_SECRET, check, lab_http_server, run_lab, signed_event, wait_for
+from fedlab import SERVER_NAME, SHARED_SECRET, check, lab_http_server, query, run_lab, signed_event, wait_for
 
 API = "/_matrix/client/v3"
 MEMBERS = 1100
+BATCH = 100     # events in a transaction, at most
 
 delivered = []  # (service, transaction) of every one that was accepted
 down = set()    # the services that answer every transaction with an error
 refused = []    # the services that did so
+held = {}       # the services that answer only when their event is set
+holding = []    # the services that do so
 
 
 class Services(BaseHTTPRequestHandler):
@@ -42,6 +50,10 @@ class Services(BaseHTTPRequestHandler):
     def do_PUT(self):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
         service = self.path.split("/", 2)[1]
+        gate = held.get(service)
+        if gate:
+            holding.append(service)
+            gate.wait(14)  # The server waits for 15 seconds.
         (refused if service in down else delivered).append((service, body))
         self.send_response(503 if service in down else 200)
         self.send_header("Content-Length", "2")
@@ -66,6 +78,7 @@ def registration(name, **more):
 
 registration("bridge")
 registration("free", rate_limited=False)
+registration("herald", namespaces={"aliases": [{"exclusive": False, "regex": "#herald_.*"}]})
 
 
 def user(name):
@@ -102,6 +115,14 @@ def join(hs, room, token, name=None):
     assert st == 200, r
 
 
+def administrator(hs):
+    nonce = hs.req("GET", "/_synapse/admin/v1/register")[1]["nonce"]
+    mac = hmac.new(SHARED_SECRET.encode(), "\0".join([nonce, "root", "pwpwpwpw", "admin"]).encode(), hashlib.sha1).hexdigest()
+    st, r = hs.req("POST", "/_synapse/admin/v1/register", {"nonce": nonce, "username": "root", "password": "pwpwpwpw", "admin": True, "mac": mac})
+    assert st == 200, r
+    return r["access_token"]
+
+
 def new_here(hs, token):
     print("-- a service that is new here")
     room = create(hs, token)
@@ -131,13 +152,8 @@ def new_here(hs, token):
     check(told("archive") == ["three", "four", "five"], f"and so does the new one from now on, over a restart ({told('archive')})")
 
 
-def allowances(hs, token):
+def allowances(hs, token, admin):
     print("-- rate limits")
-    st, r = hs.req("GET", "/_synapse/admin/v1/register")
-    mac = hmac.new(SHARED_SECRET.encode(), "\0".join([r["nonce"], "root", "pwpwpwpw", "admin"]).encode(), hashlib.sha1).hexdigest()
-    st, r = hs.req("POST", "/_synapse/admin/v1/register", {"nonce": r["nonce"], "username": "root", "password": "pwpwpwpw", "admin": True, "mac": mac})
-    assert st == 200, r
-    admin = r["access_token"]
     room = create(hs, token)
     for service, names in (("bridge", ("bridge_ada", "bridge_bob", None)), ("free", ("free_ada",))):
         for name in names:
@@ -277,13 +293,122 @@ def presence(hs):
     check(user("stranger") not in seen(), "and not of somebody who is in none")
 
 
+def deleted_rooms(hs, token, admin):
+    print("-- rooms that an administrator deletes")
+    everyone = ("bridge", "herald", "archive")
+    stays = create(hs, token, room_alias_name="herald_stays")
+    join(hs, stays, token_of("bridge"), "bridge_ada")
+
+    def room_of(name, *others):
+        """A room of Alice's with these users of the bridge, and who leaves it when it is deleted, in order."""
+        room = create(hs, token, room_alias_name=f"herald_{name}")
+        for other in others:
+            join(hs, room, token_of("bridge"), other)
+        return room, [f"leave {user(who)}" for who in ("alice", *others)]
+
+    def in_step():
+        """Every service has heard everything so far; returns the number of transactions until then."""
+        text = uuid.uuid4().hex
+        hs.message(token, stays, text)
+        assert wait_for(lambda: all(text in told(service) for service in everyone), 60), "a service does not hear all"
+        return len(delivered)
+
+    def delete(room):
+        started = time.monotonic()
+        st, r = hs.req("DELETE", f"/_synapse/admin/v2/rooms/{quote(room, safe='')}", {"purge": True}, admin)
+        assert st == 200, r
+        status = lambda: hs.req("GET", f"/_synapse/admin/v2/rooms/delete_status/{r['delete_id']}", None, admin)[1]["status"]
+        assert wait_for(lambda: status() in ("complete", "failed"), 120) and status() == "complete", status()
+        return time.monotonic() - started
+
+    def heard(service, since):
+        """What a service is told of since then, in order: texts, and memberships."""
+        return [e["content"].get("body") or f"{e['content']['membership']} {e['state_key']}" for name, txn in delivered[since:]
+                if name == service for e in txn["events"] if e["type"] in ("m.room.message", "m.room.member")]
+
+    def answered(since):
+        """The services that have taken a transaction since then."""
+        return {name for name, _ in delivered[since:]} & {*everyone}
+
+    def all_refused():
+        return {name for name, _ in list(refused)} >= {*everyone}
+
+    def hears(since, wanted, how):
+        for service in everyone:
+            wait_for(lambda: wanted[-1] in heard(service, since), 90)
+            got = heard(service, since)
+            missing, extra = [e for e in wanted if e not in got], [e for e in got if e not in wanted]
+            check(got == wanted, f"{service}, {how}: hears of who left, once and in order "
+                  f"({len(got)} events; missing {missing[:3]}, too much {extra[:3]})")
+
+    # Services that keep up: they read the events while the room goes.
+    rooms = [room_of(f"quick_{n}", "bridge_ada", "bridge_bob") for n in range(5)]
+    since = in_step()
+    for room, _ in rooms:
+        delete(room)
+    hs.message(token, stays, "after the quick ones")
+    hears(since, [who for _, left in rooms for who in left] + ["after the quick ones"], "that keeps up")
+
+    # A service that takes its time for one transaction, while the room goes.
+    room, left = room_of("slow", "bridge_ada", "bridge_bob")
+    since = in_step()
+    holding.clear()
+    held.update({service: threading.Event() for service in everyone})
+    hs.message(token, stays, "this one takes a while")
+    assert wait_for(lambda: {*holding} == {*everyone}, 10), holding
+    took = delete(room)
+    check(not answered(since), f"the deletion does not wait for a slow service ({took:.1f} s)")
+    hs.message(token, stays, "after the slow one")
+    for gate in held.values():
+        gate.set()
+    held.clear()
+    hears(since, ["this one takes a while", *left, "after the slow one"], "that is slow")
+
+    # Services that are down for longer: more leaves than fit in one transaction, in two rooms.
+    small, few = room_of("small", "bridge_ada")
+    large, many = room_of("large", *(f"bridge_m{n}" for n in range(BATCH + 20)))
+    since = in_step()
+    refused.clear()
+    down.update(everyone)
+    hs.message(token, stays, "on its way when the room goes")
+    assert wait_for(all_refused, 15), "nothing goes to one of them"
+    hs.message(token, large, "not read by a service yet")
+    delete(small)
+    delete(large)
+    hs.message(token, stays, "after the rooms")
+    for _ in range(2):
+        refused.clear()
+        hs.stop()
+        hs.start()
+        assert wait_for(all_refused, 30), "nothing goes to one of them after a restart"
+    check(not answered(since), "a service that is down has had nothing")
+    down.clear()
+    hears(since, ["on its way when the room goes", *few, *many, "after the rooms"], "that was down over a restart")
+    sizes = [len(txn["events"]) for _, txn in delivered[since:]]
+    check(max(sizes) <= BATCH, f"in transactions of the usual size ({sorted(sizes)[-3:]})")
+    leaves = [e["event_id"] for _, txn in delivered[since:] for e in txn["events"] if e["room_id"] in (small, large)]
+    got = query("SELECT COUNT(*) FROM events WHERE event_id IN ('%s')" % "','".join(leaves))[0][0]
+    check(got == "0", f"nothing of the rooms is among the events ({got})")
+    in_step()
+    hs.stop()
+    hs.start()
+    kept = lambda: query("SELECT COUNT(*) FROM appservice_leaves")[0][0]
+    try:
+        wait_for(lambda: kept() == "0", 15)
+        check(kept() == "0", f"what has been delivered is not kept ({kept()})")
+    except subprocess.CalledProcessError:
+        check(False, "there is a table for the leaves")
+
+
 def run(hs, peers):
     alice, token = hs.register("alice")
+    admin = administrator(hs)
     new_here(hs, token)
-    allowances(hs, token)
+    allowances(hs, token, admin)
     many_receipts(hs, peers["mock"], token)
     private_receipts(hs, token)
     presence(hs)
+    deleted_rooms(hs, token, admin)
 
 
 if __name__ == "__main__":

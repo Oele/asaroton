@@ -9,8 +9,9 @@
 //! What is found in the text is looked up in the database before it is given out. An entry that is
 //! no longer right is passed over then, and read again.
 //!
-//! [`start_worker`] reads the open rooms in after a start. A search that comes earlier waits until
-//! that is done.
+//! [`start_worker`] reads the open rooms in when the server starts, beside everything else. A search
+//! that comes before that is done waits for it: what the searcher's own rooms have would be there
+//! at once, but would pass for all there is.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::DefaultHasher},
@@ -20,8 +21,9 @@ use std::{
 };
 
 use asaroton_store::DirectoryUser;
+use futures::{StreamExt, TryStreamExt};
 use ruma::{OwnedRoomId, OwnedUserId, RoomId, UserId};
-use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore};
+use tokio::sync::{Mutex, Semaphore};
 
 use crate::{Error, Result, Services};
 
@@ -37,8 +39,11 @@ const MATCHES_KEPT: usize = 8;
 const NAME_CHARS: usize = 512;
 /// The rooms or members that one query is about.
 const BATCH: usize = 500;
-/// The rooms that everyone is read of in one query. Each can have many thousands of members.
-const WHOLE_ROOMS: usize = 20;
+/// The rooms that one query reads everyone of. Many, so that there are few queries: on PostgreSQL
+/// each one with more than some hundred costs a wait (docs/performance.md).
+const WHOLE_ROOMS: usize = 10_000;
+/// How many members are taken in at once while whole rooms are read. One room can have more.
+const MEMBERS: usize = 20_000;
 
 /// The text of the open rooms and what keeps it up to date.
 #[derive(Debug)]
@@ -149,14 +154,29 @@ impl OpenRooms {
         }
     }
 
-    /// Rooms as they are now: `members` is everyone in them.
-    fn put(&mut self, members: &[DirectoryUser]) {
+    /// More members of rooms that are being read: a room can come in parts.
+    fn add(&mut self, members: &[DirectoryUser]) {
         let mut rooms: HashMap<&RoomId, String> = HashMap::new();
         for member in members {
-            push_line(rooms.entry(&member.room_id).or_default(), member);
+            let room = &*member.room_id;
+            let text = rooms.entry(room).or_insert_with(|| {
+                self.get(room)
+                    .map(|text| text.to_string())
+                    .unwrap_or_default()
+            });
+            push_line(text, member);
         }
         for (room, text) in rooms {
             self.set(room, Some(text));
+        }
+    }
+
+    /// Takes in the rooms that were read.
+    fn put(&mut self, read: Self) {
+        for (part, read) in self.0.iter_mut().zip(read.0) {
+            if !read.is_empty() {
+                Arc::make_mut(part).extend(Arc::unwrap_or_clone(read));
+            }
         }
     }
 
@@ -220,16 +240,10 @@ impl OpenRooms {
 }
 
 /// Changes the text on a thread of its own: a room can have a hundred thousand lines.
-async fn change(
-    mut kept: OwnedMutexGuard<Kept>,
-    work: impl FnOnce(&mut OpenRooms) + Send + 'static,
-) -> Result<OwnedMutexGuard<Kept>> {
-    tokio::task::spawn_blocking(move || {
-        work(&mut kept.rooms);
-        kept
-    })
-    .await
-    .map_err(|e| Error::internal(format!("the user directory could not be changed: {e}")))
+async fn change<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| Error::internal(format!("the user directory could not be changed: {e}")))
 }
 
 /// Reads the open rooms in, and follows them.
@@ -413,19 +427,55 @@ impl Services {
             kept.rooms = OpenRooms::default();
             opened = self.store.open_rooms(None).await?;
         }
-        for rooms in opened.chunks(WHOLE_ROOMS) {
-            let members = self.store.directory_users(rooms, "").await?;
-            kept = change(kept, move |open| open.put(&members)).await?;
+        if !opened.is_empty() {
+            let read = self.read_whole(&opened).await?;
+            kept = change(move || {
+                kept.rooms.put(read);
+                kept
+            })
+            .await?;
         }
         let members: Vec<_> = members.into_iter().collect();
         for asked in members.chunks(BATCH) {
             let joined = self.store.directory_members(asked).await?;
             let asked = asked.to_vec();
-            kept = change(kept, move |open| open.update(&asked, &joined)).await?;
+            kept = change(move || {
+                kept.rooms.update(&asked, &joined);
+                kept
+            })
+            .await?;
         }
         kept.upto = Some(now);
         kept.again.clear();
         Ok(kept.rooms.clone())
+    }
+
+    /// Everyone in `rooms`, which are open. This is a while with all the rooms of a large server:
+    /// what was read counts only when it is whole.
+    async fn read_whole(&self, rooms: &[OwnedRoomId]) -> Result<OpenRooms> {
+        let mut read = OpenRooms::default();
+        for rooms in rooms.chunks(WHOLE_ROOMS) {
+            let mut everyone = self.store.everyone_in(rooms).fuse();
+            loop {
+                let mut members = Vec::new();
+                while members.len() < MEMBERS
+                    && let Some(member) = everyone.try_next().await?
+                {
+                    members.push(member);
+                    // The rows can come without a pause, and others have to do their work too.
+                    tokio::task::consume_budget().await;
+                }
+                if members.is_empty() {
+                    break;
+                }
+                read = change(move || {
+                    read.add(&members);
+                    read
+                })
+                .await?;
+            }
+        }
+        Ok(read)
     }
 }
 
@@ -460,14 +510,22 @@ mod tests {
 
     #[test]
     fn the_text_of_the_open_rooms_follows_the_members() {
-        let mut open = OpenRooms::default();
-        open.put(&[
+        // As they are read: in any order, and a room in parts.
+        let mut read = OpenRooms::default();
+        read.add(&[
             member("!a:x", "@ann:x", Some("Émilie 100%")),
-            member("!a:x", "@Ben:x", None),
-            member("!a:x", "@cas:y", Some("Two\nlines\tand a tab")),
             member("!b:x", "@ann:x", Some("Émilie 100%")),
-            member("!b:x", "@dot:x", Some("")),
+            member("!a:x", "@Ben:x", None),
         ]);
+        read.add(&[
+            member("!b:x", "@dot:x", Some("")),
+            member("!a:x", "@cas:y", Some("Two\nlines\tand a tab")),
+        ]);
+        let mut open = OpenRooms::default();
+        open.add(&[member("!c:x", "@eve:x", None)]);
+        open.put(read);
+        assert_eq!(found(&open, "@eve", &[], 9), ["@eve:x"]);
+        open.set(&RoomId::parse("!c:x").unwrap(), None);
         assert_eq!(found(&open, "émil", &[], 9), ["@ann:x"]);
         // The user, not the room: and whoever shares a room comes first, then who has a name.
         assert_eq!(found(&open, "!a", &[], 9), [""; 0]);
@@ -525,7 +583,7 @@ mod tests {
     fn a_long_name_counts_up_to_a_length() {
         let mut open = OpenRooms::default();
         let name = "É".repeat(NAME_CHARS) + "end";
-        open.put(&[member("!a:x", "@ann:x", Some(&name))]);
+        open.add(&[member("!a:x", "@ann:x", Some(&name))]);
         assert_eq!(found(&open, "éé", &[], 9).len(), 1);
         assert_eq!(found(&open, "end", &[], 9).len(), 0);
     }

@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use futures::TryStreamExt;
+use futures::{TryStreamExt, stream::BoxStream};
 use ruma::{
     OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId, RoomVersionId,
     UserId,
@@ -153,6 +153,13 @@ impl PostgresStore {
         Ok(deleted)
     }
 }
+
+/// The joined members of the rooms `$1`, a local user with the name and picture of the profile.
+const EVERYONE: &str = "SELECT m.room_id, m.user_id, m.stream_ordering,
+            CASE WHEN u.user_id IS NULL THEN m.display_name ELSE u.display_name END AS display_name,
+            CASE WHEN u.user_id IS NULL THEN m.avatar_url ELSE u.avatar_url END AS avatar_url
+     FROM room_memberships m LEFT JOIN users u ON u.user_id = m.user_id
+     WHERE m.room_id = ANY($1) AND m.membership = 'join'";
 
 #[async_trait]
 impl RoomStore for PostgresStore {
@@ -411,25 +418,23 @@ impl RoomStore for PostgresStore {
     ) -> Result<Vec<DirectoryUser>> {
         let ids: Vec<&str> = rooms.iter().map(|id| id.as_str()).collect();
         // The "C" collation folds ASCII letters and nothing else, whatever the database's own.
-        let rows: Vec<DirectoryUserRow> = sqlx::query_as(
-            "SELECT room_id, user_id, display_name, avatar_url FROM (
-                 SELECT m.room_id, m.user_id, m.stream_ordering,
-                        CASE WHEN u.user_id IS NULL THEN m.display_name ELSE u.display_name END
-                            AS display_name,
-                        CASE WHEN u.user_id IS NULL THEN m.avatar_url ELSE u.avatar_url END
-                            AS avatar_url
-                 FROM room_memberships m LEFT JOIN users u ON u.user_id = m.user_id
-                 WHERE m.room_id = ANY($1) AND m.membership = 'join') members
+        let rows: Vec<DirectoryUserRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT * FROM ({EVERYONE}) members
              WHERE $2::text IS NULL
                 OR strpos(lower(user_id COLLATE \"C\"), $2) > 0
                 OR strpos(lower(display_name COLLATE \"C\"), $2) > 0
              ORDER BY stream_ordering DESC, user_id",
-        )
+        )))
         .bind(ids)
         .bind(user_directory::ascii_term(term))
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter().map(DirectoryUser::try_from).collect()
+    }
+
+    fn everyone_in<'a>(&'a self, rooms: &'a [OwnedRoomId]) -> BoxStream<'a, Result<DirectoryUser>> {
+        let ids: Vec<&str> = rooms.iter().map(|id| id.as_str()).collect();
+        user_directory::everyone(sqlx::query_as(EVERYONE).bind(ids).fetch(&self.pool))
     }
 
     async fn directory_members(

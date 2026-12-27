@@ -1,7 +1,7 @@
 //! Talking to application services: queries, pings and the transaction stream of events.
 
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::{BTreeMap, HashMap, hash_map::Entry},
     sync::Arc,
     time::Duration,
 };
@@ -310,29 +310,49 @@ async fn next_batch(
     let open_key = open_transaction_key(a);
     let open_upto = services.store.appservice_position(&open_key).await?;
     let open_upto = open_upto.filter(|upto| *upto > position);
+    // Not the newest there is: an event or a receipt that is still being written may get a lower
+    // number than one that is done, and would be passed over.
+    let settled = services.store.stream_positions().await?;
     let events = services
         .store
         .events_for_appservices(position, open_upto, BATCH, &services.config.server_name)
         .await?;
-    let full = events.len() == BATCH;
-    let last = events.last().map(|e| e.stream_ordering);
-    // The last event of an open transaction need not be there any more.
-    let upto = if full { last } else { open_upto.or(last) };
     let mut interests = Interests {
         services,
         appservice: a,
         rooms: HashMap::new(),
     };
-    let mut payload: Vec<Value> = Vec::new();
+    // What comes next in the stream, by position; `None` for what this appservice is not told.
+    let mut next: BTreeMap<i64, Option<Value>> = BTreeMap::new();
     for ev in &events {
         let interest = interests.of_room(ev.pdu.room_id()).await?;
-        if services
+        let told = services
             .appservice_interested_in_event(a, interest, ev)
-            .await?
-        {
-            payload.push(services.client_event_plain(ev));
-        }
+            .await?;
+        next.insert(
+            ev.stream_ordering,
+            told.then(|| services.client_event_plain(ev)),
+        );
     }
+    // And who left the rooms that are gone. This is read last: when a room goes while the events
+    // are looked at, what makes this appservice interested in it may not be found any more.
+    let last = next.last_key_value().map_or(0, |(last, _)| *last);
+    let known = open_upto.unwrap_or_else(|| settled.events.max(last));
+    let kept = services
+        .store
+        .kept_for_appservice(&a.id, position, known, BATCH)
+        .await?;
+    for ev in &kept {
+        next.insert(ev.stream_ordering, Some(services.client_event_plain(ev)));
+    }
+    let full = next.len() >= BATCH;
+    while next.len() > BATCH {
+        next.pop_last();
+    }
+    let last = next.last_key_value().map(|(last, _)| *last);
+    // The last event of an open transaction need not be there any more.
+    let upto = if full { last } else { open_upto.or(last) };
+    let payload: Vec<Value> = next.into_values().flatten().collect();
     // Ephemeral data (typing, receipts, presence) for appservices that asked for it.
     let mut ephemeral: Vec<Value> = Vec::new();
     let mut more_receipts = false;
@@ -343,9 +363,7 @@ async fn next_batch(
     } else {
         EphemeralCursor {
             typing: services.typing.position(),
-            // Not the newest receipt there is: one that is still being written may get a lower
-            // number than one that is done, and would be passed over.
-            receipts: services.store.stream_positions().await?.receipts,
+            receipts: settled.receipts,
             presence: services.presence.position(),
         }
     };

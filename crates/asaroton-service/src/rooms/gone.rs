@@ -1,18 +1,21 @@
 //! Rooms that an administrator deleted. Nothing is left of such a room but, for a while, the event
 //! that ended the membership of each user who was in it (`gone_rooms` in the store). A client that
-//! was away when the room went is told with it that the user left, as of any other room.
+//! was away when the room went is told with it that the user left, as of any other room. So is an
+//! application service that was behind (`appservice_leaves`).
 
 use std::{sync::Arc, time::Duration};
 
 use asaroton_store::{Membership, StoredEvent, now_ts};
-use ruma::{OwnedUserId, UserId, events::room::member::MembershipState};
+use ruma::{OwnedEventId, OwnedUserId, RoomId, UserId, events::room::member::MembershipState};
 
 use super::timeline::membership_of;
 use crate::{Result, Services, sync::SyncToken};
 
-/// A client that stays away longer keeps the room.
+/// A client or an application service that stays away longer keeps the room.
 const KEPT_MS: i64 = 90 * 24 * 3600 * 1000;
 const PRUNE_EVERY: Duration = Duration::from_hours(6);
+/// Events that are read at once.
+const LEAVES: usize = 100;
 
 impl Services {
     /// Adds the memberships that ended after `since` in rooms that are gone, for a sync: as those
@@ -56,6 +59,54 @@ impl Services {
             .gone_rooms(&m.user_id, m.stream_ordering - 1)
             .await?;
         Ok(gone.into_iter().find(|e| *e.event_id() == m.event_id))
+    }
+
+    /// Keeps, for each application service, the events that ended a membership in a room that is
+    /// about to go, as far as it is interested in them and has not had them. The room is locked,
+    /// and still has its aliases: they can be what makes a service interested.
+    pub(crate) async fn keep_leaves_for_appservices(&self, room_id: &RoomId) -> Result<()> {
+        let mut behind = Vec::new();
+        for a in self.appservices.all().iter().filter(|a| a.url.is_some()) {
+            // One without a position is new here, and is told what happens from now on.
+            if let Some(position) = self.store.appservice_position(&a.id).await? {
+                behind.push((a, position));
+            }
+        }
+        let Some(first) = behind.iter().map(|(_, position)| *position).min() else {
+            return Ok(());
+        };
+        let mut ended = self.store.members(room_id, None).await?;
+        // A membership never counts from before its event.
+        ended.retain(|m| {
+            matches!(m.membership, MembershipState::Leave | MembershipState::Ban)
+                && m.stream_ordering > first
+        });
+        for (a, position) in behind {
+            let interest = self.appservice_interest(a, room_id).await?;
+            let ids: Vec<OwnedEventId> = (ended.iter())
+                .filter(|m| m.stream_ordering > position)
+                .map(|m| m.event_id.clone())
+                .collect();
+            for ids in ids.chunks(LEAVES) {
+                let mut kept = Vec::new();
+                for leave in self.store.get_events(ids).await? {
+                    let user = leave.pdu.state_key().map(<&UserId>::try_from);
+                    let ours = user.is_some_and(|u| u.is_ok_and(|u| self.is_local(u)));
+                    // As in `events_for_appservices`.
+                    if leave.stream_ordering > position
+                        && !leave.soft_failed
+                        && (ours || !leave.outlier)
+                        && self
+                            .appservice_interested_in_event(a, &interest, &leave)
+                            .await?
+                    {
+                        kept.push(leave.event_id().to_owned());
+                    }
+                }
+                self.store.keep_for_appservice(&a.id, &kept).await?;
+            }
+        }
+        Ok(())
     }
 }
 

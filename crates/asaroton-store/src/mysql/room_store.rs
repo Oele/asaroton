@@ -2,6 +2,7 @@
 
 use asaroton_store_macros::retry_deadlocks;
 use async_trait::async_trait;
+use futures::stream::BoxStream;
 use ruma::{
     DeviceId, EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomAliasId, RoomId, RoomVersionId,
     ServerName, UserId,
@@ -136,6 +137,10 @@ impl RoomStore for MySqlStore {
         term: &str,
     ) -> Result<Vec<DirectoryUser>> {
         Self::directory_users(self, rooms, term).await
+    }
+
+    fn everyone_in<'a>(&'a self, rooms: &'a [OwnedRoomId]) -> BoxStream<'a, Result<DirectoryUser>> {
+        Self::everyone_in(self, rooms)
     }
 
     async fn directory_members(

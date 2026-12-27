@@ -1,5 +1,6 @@
-//! What is kept of a room that was deleted here: for each user of this server who was in it, the
-//! event that ended the membership. Written by [`RoomStore::purge_room`](crate::RoomStore).
+//! What is kept of a room that was deleted here. For each user of this server who was in it, the
+//! event that ended the membership, written by [`RoomStore::purge_room`](crate::RoomStore). And
+//! for each application service the events of that kind that it has not had yet.
 use asaroton_core::{Pdu, room_version};
 use async_trait::async_trait;
 use ruma::{OwnedEventId, RoomId, RoomVersionId, UserId};
@@ -13,7 +14,21 @@ pub trait GoneRoomStore: Send + Sync {
     async fn gone_rooms(&self, user: &UserId, since: StreamOrdering) -> Result<Vec<StoredEvent>>;
     /// Whether there was something to forget.
     async fn forget_gone_room(&self, room: &RoomId, user: &UserId) -> Result<bool>;
-    /// Forget the rooms that were deleted before `before`; returns how many rows went.
+    /// Keep these events for an application service, at the positions that they have, for when
+    /// their room is gone.
+    async fn keep_for_appservice(&self, appservice_id: &str, events: &[OwnedEventId])
+    -> Result<()>;
+    /// The first `limit` events that are kept for an application service after one position and
+    /// up to another, in order.
+    async fn kept_for_appservice(
+        &self,
+        appservice_id: &str,
+        after: StreamOrdering,
+        upto: StreamOrdering,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>>;
+    /// Forget the rooms that were deleted before `before`, and what is kept for an application
+    /// service that has had it; returns how many rows went.
     async fn prune_gone_rooms(&self, before: Ts) -> Result<u64>;
 }
 
@@ -64,7 +79,8 @@ impl TryFrom<GoneRow> for StoredEvent {
 
 macro_rules! gone_room_store {
     ($store:ty,$driver:ident,$read:ident,$write:ident,$event_id:literal,
-     $user:literal,$room:literal,$end:literal) => {
+     $user:literal,$room:literal,$service:literal,$event:literal,$end:literal,
+     $in_room:literal,$known:literal) => {
         #[cfg_attr(feature = "mysql", asaroton_store_macros::retry_deadlocks)]
         #[async_trait]
         impl GoneRoomStore for $store {
@@ -100,12 +116,78 @@ macro_rules! gone_room_store {
                 Ok(done.rows_affected() > 0)
             }
 
-            async fn prune_gone_rooms(&self, before: Ts) -> Result<u64> {
+            async fn keep_for_appservice(
+                &self,
+                appservice_id: &str,
+                events: &[OwnedEventId],
+            ) -> Result<()> {
+                if events.is_empty() {
+                    return Ok(());
+                }
                 let mut query = sqlx::QueryBuilder::<sqlx::$driver>::new(
-                    "DELETE FROM gone_rooms WHERE deleted_ts < ",
+                    "INSERT INTO appservice_leaves
+                            (event_id, room_version, json, stream_ordering, appservice_id, kept_ts)
+                     SELECT e.event_id, r.room_version, e.json, e.stream_ordering, ",
                 );
-                query.push_bind(before);
-                Ok(query.build().execute(&self.$write).await?.rows_affected())
+                query.push_bind(appservice_id);
+                query.push(", ");
+                query.push_bind(crate::now_ts());
+                query.push(concat!(
+                    " FROM events e JOIN rooms r ON ",
+                    $in_room,
+                    " WHERE ("
+                ));
+                for (n, event_id) in events.iter().enumerate() {
+                    query.push(if n > 0 { " OR " } else { "" });
+                    query.push($event);
+                    query.push_bind(event_id.as_str());
+                    query.push($end);
+                }
+                // The same event again when an earlier deletion of the room was broken off.
+                query.push(concat!(") ", $known));
+                query.build().execute(&self.$write).await?;
+                Ok(())
+            }
+
+            async fn kept_for_appservice(
+                &self,
+                appservice_id: &str,
+                after: StreamOrdering,
+                upto: StreamOrdering,
+                limit: usize,
+            ) -> Result<Vec<StoredEvent>> {
+                let mut query = sqlx::QueryBuilder::<sqlx::$driver>::new(concat!(
+                    "SELECT ",
+                    $event_id,
+                    " AS event_id, room_version, json, stream_ordering, kept_ts AS deleted_ts
+                      FROM appservice_leaves WHERE ",
+                    $service
+                ));
+                query.push_bind(appservice_id);
+                query.push(concat!($end, " AND stream_ordering > "));
+                query.push_bind(after);
+                query.push(" AND stream_ordering <= ");
+                query.push_bind(upto);
+                query.push(" ORDER BY stream_ordering LIMIT ");
+                query.push_bind(i64::try_from(limit).unwrap_or(i64::MAX));
+                let rows: Vec<GoneRow> = query.build_query_as().fetch_all(&self.$read).await?;
+                rows.into_iter().map(StoredEvent::try_from).collect()
+            }
+
+            async fn prune_gone_rooms(&self, before: Ts) -> Result<u64> {
+                let mut pruned = 0;
+                for table in [
+                    "DELETE FROM gone_rooms WHERE deleted_ts < ",
+                    "DELETE FROM appservice_leaves WHERE stream_ordering <=
+                            (SELECT p.stream_ordering FROM appservice_positions p
+                              WHERE p.appservice_id = appservice_leaves.appservice_id)
+                         OR kept_ts < ",
+                ] {
+                    let mut query = sqlx::QueryBuilder::<sqlx::$driver>::new(table);
+                    query.push_bind(before);
+                    pruned += query.build().execute(&self.$write).await?.rows_affected();
+                }
+                Ok(pruned)
             }
         }
     };
@@ -119,7 +201,11 @@ gone_room_store!(
     "event_id",
     "user_id=",
     "room_id=",
-    ""
+    "appservice_id=",
+    "e.event_id=",
+    "",
+    "r.room_id=e.room_id",
+    "ON CONFLICT DO NOTHING"
 );
 #[cfg(feature = "sqlite")]
 gone_room_store!(
@@ -130,7 +216,11 @@ gone_room_store!(
     "event_id",
     "user_id=",
     "room_id=",
-    ""
+    "appservice_id=",
+    "e.event_id=",
+    "",
+    "r.room_id=e.room_id",
+    "ON CONFLICT DO NOTHING"
 );
 #[cfg(feature = "mysql")]
 gone_room_store!(
@@ -141,5 +231,9 @@ gone_room_store!(
     "CONVERT(event_id USING utf8mb4)",
     "user_hash=UNHEX(SHA2(",
     "room_hash=UNHEX(SHA2(",
-    ",256))"
+    "service_hash=UNHEX(SHA2(",
+    "e.event_hash=UNHEX(SHA2(",
+    ",256))",
+    "r.id=e.room_pk",
+    "ON DUPLICATE KEY UPDATE kept_ts=appservice_leaves.kept_ts"
 );

@@ -3,6 +3,7 @@
 async fn check_user_directory(db: &dyn asaroton_store::Store) {
     use asaroton_core::{SigningKey, builder::PduBuilder, room_version};
     use asaroton_store::{CurrentStateDelta, DirectoryUser, EventState, NewUser, PersistEvent, RoomInfo};
+    use futures::TryStreamExt as _;
     use ruma::{RoomVersionId, events::TimelineEventType, server_name, user_id};
     use serde_json::json;
 
@@ -150,6 +151,18 @@ async fn check_user_directory(db: &dyn asaroton_store::Store) {
         ]
     );
     assert_eq!(db.directory_users(&[], "").await.unwrap(), []);
+
+    // All members, in any order.
+    let everyone_in = async |rooms: &[ruma::OwnedRoomId]| {
+        let mut found: Vec<_> = db.everyone_in(rooms).try_collect().await.unwrap();
+        found.sort_by_key(|user| everyone.iter().position(|known| known == user));
+        found
+    };
+    assert_eq!(everyone_in(&open).await, everyone);
+    let some = ids(&["!open:here.test", "!left:there.test", "!unknown:x"]);
+    let of_some = [user("!left:there.test", far, Some("Far")), everyone[1].clone(), everyone[2].clone()];
+    assert_eq!(everyone_in(&some).await, of_some);
+    assert_eq!(everyone_in(&[]).await, []);
 
     // Members one by one, each in the room that is asked for: who left, or is only elsewhere, is
     // not among them.

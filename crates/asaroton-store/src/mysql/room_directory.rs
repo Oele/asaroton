@@ -2,6 +2,7 @@
 
 use std::{cmp::Ordering, collections::BTreeMap};
 
+use futures::stream::BoxStream;
 use ruma::{OwnedRoomId, OwnedUserId};
 use sqlx::types::Json;
 
@@ -246,6 +247,24 @@ impl MySqlStore {
                 .try_into()
             })
             .collect()
+    }
+
+    pub fn everyone_in<'a>(
+        &'a self,
+        rooms: &'a [OwnedRoomId],
+    ) -> BoxStream<'a, Result<DirectoryUser>> {
+        let sql = format!(
+            "SELECT STRAIGHT_JOIN CONVERT(r.room_id USING utf8mb4) AS room_id,
+                    CONVERT(m.user_id USING utf8mb4) AS user_id,
+                    IF(u.id IS NULL, m.display_name, u.display_name) AS display_name,
+                    IF(u.id IS NULL, m.avatar_url, u.avatar_url) AS avatar_url
+             FROM {WANTED_ROOMS}
+             JOIN room_memberships m ON m.room_pk=r.id
+              AND CAST(m.membership AS BINARY)=_binary'join'
+             LEFT JOIN users u ON u.user_hash=m.user_hash AND u.user_id=m.user_id"
+        );
+        let rows = sqlx::query_as(sqlx::AssertSqlSafe(sql)).bind(Json(rooms));
+        user_directory::everyone(rows.fetch(&self.pool))
     }
 
     pub async fn directory_members(
