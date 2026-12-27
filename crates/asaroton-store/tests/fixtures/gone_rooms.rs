@@ -1,5 +1,5 @@
-//! What is kept of a deleted room for the users of this server who were in it. Every database has
-//! to say the same (tracker #581).
+//! What is kept of a deleted room for the users of this server who were in it (tracker #581), and
+//! for the application services that are behind (tracker #616). Every database has to say the same.
 use asaroton_core::{Pdu, SigningKey, builder::PduBuilder, canonical, room_version};
 use asaroton_store::{
     CurrentStateDelta, EventState, NewUser, PersistEvent, RoomInfo, Store, StoredEvent, now_ts,
@@ -157,4 +157,67 @@ pub(crate) async fn check(db: &dyn Store) {
     assert_eq!(gone(ann, 0).await.len(), 1);
     assert_eq!(db.prune_gone_rooms(now + 60_000).await.unwrap(), 1);
     assert!(gone(ann, 0).await.is_empty());
+
+    for_services(db, bridged, far).await;
+}
+
+/// What application services that are behind have still to get, whoever left.
+async fn for_services(db: &dyn Store, one: &UserId, two: &UserId) {
+    let room = room_id!("!bridged:here.test");
+    let group = open(db, room).await;
+    let mut left = Vec::new();
+    for (user, depth) in [(one, 1), (two, 3)] {
+        write(db, group, &member(room, user, user, "join", depth)).await;
+        let leave = member(room, user, user, "leave", depth + 1);
+        left.push((write(db, group, &leave).await, leave));
+    }
+    let [(first, one), (second, two)] = &left[..] else {
+        unreachable!()
+    };
+    let ids = [two.event_id().to_owned(), one.event_id().to_owned()];
+    // The names of the services differ in letter case alone, and one has more than ASCII.
+    db.keep_for_appservice("bridge", &ids).await.unwrap();
+    db.keep_for_appservice("bridge", &ids).await.unwrap();
+    db.keep_for_appservice("Bridge", &ids[1..]).await.unwrap();
+    db.keep_for_appservice("br\u{fc}cke", &ids).await.unwrap();
+    db.keep_for_appservice("nothing", &[]).await.unwrap();
+    db.purge_room(room).await.unwrap();
+
+    let kept = async |service: &str, after, upto, limit| {
+        let kept = db.kept_for_appservice(service, after, upto, limit).await;
+        kept.unwrap()
+    };
+    let positions = async |service: &str, after, upto, limit| -> Vec<i64> {
+        let kept = kept(service, after, upto, limit).await;
+        kept.iter().map(|e| e.stream_ordering).collect()
+    };
+    let all = kept("bridge", 0, i64::MAX, 10).await;
+    assert_eq!(all.len(), 2);
+    for (kept, (at, pdu)) in all.iter().zip(&left) {
+        assert_eq!(
+            (kept.stream_ordering, kept.pdu.event_id()),
+            (*at, pdu.event_id())
+        );
+        assert_eq!(
+            canonical::to_string(&kept.pdu.to_federation_json()),
+            canonical::to_string(&pdu.to_federation_json())
+        );
+    }
+    assert_eq!(positions("bridge", 0, i64::MAX, 1).await, [*first]);
+    assert_eq!(positions("bridge", *first, i64::MAX, 10).await, [*second]);
+    assert_eq!(positions("bridge", 0, *first, 10).await, [*first]);
+    assert_eq!(positions("Bridge", 0, i64::MAX, 10).await, [*first]);
+    assert_eq!(positions("br\u{fc}cke", 0, i64::MAX, 10).await.len(), 2);
+    assert!(positions("nothing", 0, i64::MAX, 10).await.is_empty());
+
+    // A row goes once the service has had it. Of a service that is not there any more nobody
+    // knows where it is: its rows go with time.
+    db.set_appservice_position("bridge", *first).await.unwrap();
+    assert_eq!(db.prune_gone_rooms(0).await.unwrap(), 1);
+    assert_eq!(positions("bridge", 0, i64::MAX, 10).await, [*second]);
+    assert_eq!(positions("Bridge", 0, i64::MAX, 10).await, [*first]);
+    assert_eq!(db.prune_gone_rooms(now_ts() + 60_000).await.unwrap(), 4);
+    for service in ["bridge", "Bridge", "br\u{fc}cke"] {
+        assert!(positions(service, 0, i64::MAX, 10).await.is_empty());
+    }
 }

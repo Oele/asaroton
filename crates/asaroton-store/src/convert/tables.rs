@@ -1112,6 +1112,18 @@ pub(super) static TABLES: &[Table] = &[
         "appservice_positions",
         &[text("appservice_id"), int("stream_ordering")],
     ),
+    plain(
+        "appservice_leaves",
+        &[
+            text("appservice_id"),
+            int("stream_ordering"),
+            text("event_id"),
+            text("room_version"),
+            // Signed: byte for byte.
+            text("json"),
+            int("kept_ts"),
+        ],
+    ),
     // Federation.
     Table {
         name: "federation_destinations",
