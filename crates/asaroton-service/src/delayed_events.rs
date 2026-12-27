@@ -33,6 +33,8 @@ const IN_CALL_RECHECK: Duration = Duration::from_secs(5);
 /// can take up. A policy server may need seconds for each event.
 const ROOMS_AT_ONCE: usize = 16;
 const ROOMS_AT_ONCE_PER_USER: usize = 4;
+/// How long the worker waits at most before it looks at what is due.
+const LONGEST_WAIT: Duration = Duration::from_secs(60);
 /// How late a delayed event may be sent: the specification allows 30 seconds.
 const MAY_BE_LATE_MS: i64 = 30 * 1000;
 
@@ -525,52 +527,65 @@ enum Later {
     Room(OwnedRoomId),
 }
 
-/// The due events to begin with now, room by room, first the room that has waited longest. `busy`
-/// are the rooms that are sent to already, and for which user each counts.
-fn rooms_to_begin(
-    due: Vec<DueDelayedEvent>,
-    busy: Vec<&(OwnedRoomId, OwnedUserId)>,
-) -> Vec<(OwnedUserId, Vec<DueDelayedEvent>)> {
-    let mut rooms: Vec<Vec<DueDelayedEvent>> = Vec::new();
+/// The due events of one room, in their order.
+type InRoom = Vec<DueDelayedEvent>;
+
+/// The events by room, first the room that has waited longest.
+fn by_room(due: Vec<DueDelayedEvent>) -> Vec<InRoom> {
+    let mut rooms: Vec<InRoom> = Vec::new();
     let mut place: HashMap<OwnedRoomId, usize> = HashMap::new();
     for ev in due {
-        if busy.iter().any(|(room, _)| *room == ev.room_id) {
-            continue;
-        }
         let place = *place.entry(ev.room_id.clone()).or_insert(rooms.len());
         if place == rooms.len() {
             rooms.push(Vec::new());
         }
         rooms[place].push(ev);
     }
+    rooms
+}
+
+/// Takes the rooms to begin with now out of those that wait. `busy` are the rooms that are sent to
+/// already, and for which user each counts.
+fn rooms_to_begin(
+    waiting: &mut Vec<InRoom>,
+    busy: &[&(OwnedRoomId, OwnedUserId)],
+) -> Vec<(OwnedUserId, InRoom)> {
     let mut free = ROOMS_AT_ONCE.saturating_sub(busy.len());
     let mut per_user: HashMap<OwnedUserId, usize> = HashMap::new();
     for (_, user) in busy {
         *per_user.entry(user.clone()).or_default() += 1;
     }
     let mut begin = Vec::new();
-    for events in rooms {
-        if free == 0 {
-            break;
+    waiting.retain_mut(|events| {
+        if free == 0 || busy.iter().any(|(room, _)| *room == events[0].room_id) {
+            return true;
         }
         // It counts for somebody in it who has not reached the limit.
-        let Some(user) = events
-            .iter()
-            .map(|ev| &ev.user_id)
-            .find(|user| {
-                per_user
-                    .get(*user)
-                    .is_none_or(|n| *n < ROOMS_AT_ONCE_PER_USER)
-            })
-            .cloned()
-        else {
-            continue;
+        let has_room = |user: &&OwnedUserId| {
+            per_user
+                .get(*user)
+                .is_none_or(|n| *n < ROOMS_AT_ONCE_PER_USER)
+        };
+        let Some(user) = events.iter().map(|ev| &ev.user_id).find(has_room).cloned() else {
+            return true;
         };
         *per_user.entry(user.clone()).or_default() += 1;
         free -= 1;
-        begin.push((user, events));
-    }
+        begin.push((user, std::mem::take(events)));
+        false
+    });
     begin
+}
+
+/// What is due now, and how long it takes until more is.
+async fn look(services: &Services) -> Result<(Vec<DueDelayedEvent>, Duration)> {
+    let now = now_ts();
+    let due = services.store.due_delayed_events(now).await?;
+    let wait = match services.store.next_delayed_event_due(now).await? {
+        Some(next) => Duration::from_millis((next - now_ts()).max(0).unsigned_abs()),
+        None => LONGEST_WAIT,
+    };
+    Ok((due, wait.min(LONGEST_WAIT)))
 }
 
 /// Starts the worker that sends delayed events when their timeout passes, and prunes the
@@ -582,39 +597,39 @@ pub fn start_worker(services: Arc<Services>) {
         let mut sending: Lanes<(OwnedRoomId, OwnedUserId), Vec<(Later, Duration)>> =
             Lanes::default();
         let mut later: HashMap<Later, Instant> = HashMap::new();
+        // What was due at the last look and has not been begun with. The worker looks again when
+        // more is due or something has changed, not each time that a room is done.
+        let mut waiting: Vec<InRoom> = Vec::new();
+        let mut look_at = Instant::now();
         while !services.closing.has_begun() {
-            later.retain(|_, again| *again > Instant::now());
-            let mut wait = Duration::from_secs(60);
-            let now = now_ts();
-            match services.store.due_delayed_events(now).await {
-                Ok(mut due) => {
-                    due.retain(|ev| {
-                        !later.contains_key(&Later::Event(ev.delay_id.clone()))
-                            && !later.contains_key(&Later::Room(ev.room_id.clone()))
-                    });
-                    for (user, events) in rooms_to_begin(due, sending.keys().collect()) {
-                        let room = events[0].room_id.clone();
-                        let services = Arc::clone(&services);
-                        sending.start((room, user), async move {
-                            services.send_due_in_room(events).await
+            if look_at <= Instant::now() {
+                later.retain(|_, again| *again > Instant::now());
+                match look(&services).await {
+                    Ok((mut due, wait)) => {
+                        due.retain(|ev| {
+                            !later.contains_key(&Later::Event(ev.delay_id.clone()))
+                                && !later.contains_key(&Later::Room(ev.room_id.clone()))
                         });
-                    }
-                    match services.store.next_delayed_event_due(now).await {
-                        Ok(Some(due)) => {
-                            let until =
-                                Duration::from_millis((due - now_ts()).max(0).unsigned_abs());
-                            wait = wait.min(until);
+                        waiting = by_room(due);
+                        look_at = Instant::now() + wait;
+                        if let Some(again) = later.values().min() {
+                            look_at = look_at.min(*again);
                         }
-                        Ok(None) => {}
-                        // The database did not tell what is due: nothing else may wake the
-                        // worker for an event that is.
-                        Err(_) => wait = wait.min(RETRY_AFTER),
+                    }
+                    // Nothing else may wake the worker for what is due.
+                    Err(e) => {
+                        tracing::warn!(error = %e, "loading due delayed events failed");
+                        look_at = Instant::now() + RETRY_AFTER;
                     }
                 }
-                Err(e) => {
-                    tracing::warn!(error = %e, "loading due delayed events failed");
-                    wait = RETRY_AFTER;
-                }
+            }
+            for (user, events) in rooms_to_begin(&mut waiting, &sending.keys().collect::<Vec<_>>())
+            {
+                let room = events[0].room_id.clone();
+                let services = Arc::clone(&services);
+                sending.start((room, user), async move {
+                    services.send_due_in_room(events).await
+                });
             }
             if last_prune.is_none_or(|t| t.elapsed() >= PRUNE_EVERY) {
                 last_prune = Some(Instant::now());
@@ -631,16 +646,21 @@ pub fn start_worker(services: Arc<Services>) {
                     Err(e) => tracing::warn!(error = %e, "pruning delayed events failed"),
                 }
             }
-            if let Some(again) = later.values().min() {
-                wait = wait.min(again.saturating_duration_since(Instant::now()));
-            }
             tokio::select! {
-                () = tokio::time::sleep(wait) => {}
-                () = services.delayed.wake.notified() => {}
+                () = tokio::time::sleep_until(look_at) => {}
+                () = services.delayed.wake.notified() => look_at = Instant::now(),
                 ((room, _), left) = sending.next_done() => {
-                    let left = left.unwrap_or_else(|| vec![(Later::Room(room), RETRY_AFTER)]);
+                    let left =
+                        left.unwrap_or_else(|| vec![(Later::Room(room.clone()), RETRY_AFTER)]);
+                    if !left.is_empty() {
+                        // The next look tells what else is due in it by then.
+                        waiting.retain(|events| events[0].room_id != room);
+                        look_at = look_at.min(Instant::now() + RETRY_AFTER);
+                    }
                     for (what, again) in left {
-                        later.insert(what, Instant::now() + again);
+                        let again = Instant::now() + again;
+                        look_at = look_at.min(again);
+                        later.insert(what, again);
                     }
                 }
             }
@@ -654,7 +674,7 @@ mod tests {
     use ruma::{OwnedRoomId, OwnedUserId, owned_room_id, owned_user_id};
     use serde_json::json;
 
-    use super::{ROOMS_AT_ONCE, ROOMS_AT_ONCE_PER_USER, rooms_to_begin};
+    use super::{ROOMS_AT_ONCE, ROOMS_AT_ONCE_PER_USER, by_room, rooms_to_begin};
 
     fn due(n: usize, room: &str, user: &str) -> DueDelayedEvent {
         DueDelayedEvent {
@@ -664,7 +684,8 @@ mod tests {
         }
     }
 
-    fn begun(due: Vec<DueDelayedEvent>, busy: &[(&str, &str)]) -> Vec<(String, String)> {
+    /// The rooms that are begun with, for whom and with which events; and how many still wait.
+    fn begun(due: Vec<DueDelayedEvent>, busy: &[(&str, &str)]) -> (Vec<(String, String)>, usize) {
         let busy: Vec<_> = busy
             .iter()
             .map(|(room, user)| {
@@ -672,13 +693,15 @@ mod tests {
                 (ev.room_id, ev.user_id)
             })
             .collect();
-        rooms_to_begin(due, busy.iter().collect())
+        let mut waiting = by_room(due);
+        let begun = rooms_to_begin(&mut waiting, &busy.iter().collect::<Vec<_>>())
             .into_iter()
             .map(|(user, events)| {
                 let ids: Vec<_> = events.into_iter().map(|ev| ev.delay_id).collect();
                 (user.localpart().to_owned(), ids.join(" "))
             })
-            .collect()
+            .collect();
+        (begun, waiting.len())
     }
 
     fn list(rooms: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -696,12 +719,12 @@ mod tests {
         ];
         assert_eq!(
             begun(all.clone(), &[]),
-            list(&[("alice", "1 3"), ("alice", "2"), ("bob", "4")])
+            (list(&[("alice", "1 3"), ("alice", "2"), ("bob", "4")]), 0)
         );
         // A room that is sent to is left alone until that is done.
         assert_eq!(
             begun(all, &[("one", "alice")]),
-            list(&[("alice", "2"), ("bob", "4")])
+            (list(&[("alice", "2"), ("bob", "4")]), 1)
         );
     }
 
@@ -710,15 +733,16 @@ mod tests {
         let mut all: Vec<_> = (0..20).map(|n| due(n, &n.to_string(), "alice")).collect();
         all.push(due(20, "19", "bob"));
         all.push(due(21, "last", "carol"));
-        let rooms = begun(all, &[]);
+        let (rooms, waiting) = begun(all, &[]);
         assert_eq!(rooms.len(), ROOMS_AT_ONCE_PER_USER + 2);
+        assert_eq!(waiting, 21 - rooms.len());
         // Bob's event is behind one of alice's: that room counts for him.
         assert_eq!(rooms[4..], list(&[("bob", "19 20"), ("carol", "21")]));
         let many = (0..40).map(|n| due(n, &n.to_string(), &n.to_string()));
-        assert_eq!(begun(many.collect(), &[]).len(), ROOMS_AT_ONCE);
+        assert_eq!(begun(many.collect(), &[]).0.len(), ROOMS_AT_ONCE);
         let many = (0..40).map(|n| due(n, &n.to_string(), &n.to_string()));
         assert_eq!(
-            begun(many.collect(), &[("a", "a"), ("b", "b")]).len(),
+            begun(many.collect(), &[("a", "a"), ("b", "b")]).0.len(),
             ROOMS_AT_ONCE - 2
         );
     }
