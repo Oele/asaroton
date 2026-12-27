@@ -40,7 +40,6 @@ const MAX_SEARCH_PAUSE: Duration = Duration::from_mins(1);
 /// The keys of a server are not looked for until then.
 pub(crate) struct SearchPause {
     pub(crate) until: Instant,
-    /// Why nobody could be asked for them, when that is how it went.
     unasked: Option<String>,
 }
 
@@ -296,6 +295,20 @@ impl Federation {
         }
     }
 
+    /// After a search that took so long without finding all it was for. `unasked` says why nobody
+    /// could be asked, when that is how it went.
+    pub(crate) fn pause_search(
+        &self,
+        server_name: &ServerName,
+        took: Duration,
+        unasked: Option<String>,
+    ) {
+        let pause = (took.saturating_mul(10)).clamp(MIN_SEARCH_PAUSE, MAX_SEARCH_PAUSE);
+        let until = Instant::now() + pause;
+        let pause = SearchPause { until, unasked };
+        self.search_pauses.insert(server_name.to_owned(), pause);
+    }
+
     /// [`Self::fetch_server_keys`], which remembers what it did not find. Without this every
     /// event signed with an unobtainable key would start a round of requests to its server and
     /// the notaries.
@@ -314,16 +327,12 @@ impl Federation {
         }
         let lacking = lacking_keys(wanted, found.as_deref().unwrap_or_default(), at);
         if !lacking.is_empty() {
-            let pause = started.elapsed().saturating_mul(10);
-            let pause = SearchPause {
-                until: Instant::now() + pause.clamp(MIN_SEARCH_PAUSE, MAX_SEARCH_PAUSE),
-                unasked: match &found {
-                    Err(Error::Transport(_, why)) => Some(why.clone()),
-                    Err(e) if e.may_pass() => Some(e.to_string()),
-                    _ => None,
-                },
+            let unasked = match &found {
+                Err(Error::Transport(_, why)) => Some(why.clone()),
+                Err(e) if e.may_pass() => Some(e.to_string()),
+                _ => None,
             };
-            self.search_pauses.insert(server_name.to_owned(), pause);
+            self.pause_search(server_name, started.elapsed(), unasked);
         }
         // Somebody answered: a key that was not among what they have, or in a copy no fresher
         // than ours, can wait longer.

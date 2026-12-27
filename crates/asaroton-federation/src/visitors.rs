@@ -105,7 +105,11 @@ impl Federation {
             let need = self.to_look_for(origin, &wanted, &held, now)?;
             if !need.is_empty() {
                 let place = tokio::time::timeout(MAX_WAIT, self.visitors.searches.acquire());
-                let _place = place.await.map_err(|_| Error::NoKeys(origin.to_owned()))?;
+                let Ok(_place) = place.await else {
+                    // Its other requests, which wait for this one, do not wait as long again.
+                    self.pause_search(origin, Duration::ZERO, None);
+                    return Err(Error::NoKeys(origin.to_owned()));
+                };
                 held = self.look_for_keys(origin, &need, now, false).await?;
                 self.visitors.remember(origin, held.clone());
             }
