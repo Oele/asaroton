@@ -94,6 +94,8 @@ class Sfu:
         # Every call of the room API: (method, body).
         self.calls = []
         self.down = False
+        # LiveKit rooms for which it answers with an error.
+        self.broken = set()
         # Seconds that an answer to ListParticipants takes.
         self.slow = 0
         sfu = self
@@ -142,9 +144,10 @@ api_secret = "{LK_SECRET}"
             self.rooms.setdefault(body["name"], {})
             return 200, {"name": body["name"]}
         if method == "ListParticipants":
-            if body["room"] not in self.rooms:
-                return 404, {"code": "not_found", "msg": "requested room does not exist"}
-            return 200, {"participants": [{"identity": i, "state": s} for i, s in self.rooms[body["room"]].items()]}
+            if body["room"] in self.broken:
+                return 500, {"code": "internal", "msg": "mock"}
+            # LiveKit gives an empty list for a room that it does not know.
+            return 200, {"participants": [{"identity": i, "state": s} for i, s in self.rooms.get(body["room"], {}).items()]}
         if method == "RemoveParticipant":
             if self.rooms.get(body["room"], {}).pop(body["identity"], None) is None:
                 return 404, {"code": "not_found", "msg": "participant does not exist"}

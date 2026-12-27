@@ -6,7 +6,6 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use asaroton_store::{RtcParticipant, now_ts};
-use tokio::time::Instant;
 
 use super::Place;
 use crate::Services;
@@ -32,23 +31,30 @@ const PARTICIPANT_MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// is then still there for a day, longer than the last token that the SFU gave is valid.
 const PARTICIPANT_RENEW_AGE_MS: i64 = 6 * 24 * 60 * 60 * 1000;
 
+/// How long they are kept when the SFU cannot be asked who is in a call.
+const PARTICIPANT_MAX_AGE_UNASKED_MS: i64 = 2 * PARTICIPANT_MAX_AGE_MS;
+
 /// How long participants who were connected before an SFU in the process started (that is,
 /// before the server restarted) are given to connect again before their leave is sent. The
 /// clients reconnect by themselves within seconds; `LiveKit`'s JavaScript SDK gives up after
 /// about 45 s.
 const RECONNECT_GRACE_MS: i64 = 60 * 1000;
 
-/// Starts the worker; does nothing when no SFU is configured.
+/// Starts the worker; does nothing when no SFU is configured. The cleanup goes on beside it: an
+/// SFU that is slow to answer about old calls holds up no leave.
 pub fn start_worker(services: Arc<Services>) {
+    let cleaning = Arc::clone(&services);
     tokio::spawn(async move {
-        let mut next_cleanup = Instant::now() + FIRST_CLEANUP;
+        tokio::time::sleep(FIRST_CLEANUP).await;
         loop {
-            if Instant::now() >= next_cleanup {
-                next_cleanup = Instant::now() + CLEANUP_INTERVAL;
-                if let Err(e) = cleanup(&services).await {
-                    tracing::warn!(error = %e, "RTC cleanup failed");
-                }
+            if let Err(e) = cleanup(&cleaning).await {
+                tracing::warn!(error = %e, "RTC cleanup failed");
             }
+            tokio::time::sleep(CLEANUP_INTERVAL).await;
+        }
+    });
+    tokio::spawn(async move {
+        loop {
             if services.rtc.rooms().is_some()
                 && let Err(e) = poll(&services).await
             {
@@ -65,23 +71,31 @@ pub fn start_worker(services: Arc<Services>) {
 async fn cleanup(services: &Services) -> crate::Result<()> {
     let now = now_ts();
     services.store.purge_expired_openid_tokens(now).await?;
-    if let Some(rooms) = services.rtc.rooms() {
-        renew_participants(&*services.store, &**rooms, now).await?;
-    }
+    let all_asked = match services.rtc.rooms() {
+        Some(rooms) => renew_participants(&*services.store, &**rooms, now).await?,
+        None => true,
+    };
+    let max_age = if all_asked {
+        PARTICIPANT_MAX_AGE_MS
+    } else {
+        PARTICIPANT_MAX_AGE_UNASKED_MS
+    };
     services
         .store
-        .purge_rtc_participants_before(now - PARTICIPANT_MAX_AGE_MS)
+        .purge_rtc_participants_before(now - max_age)
         .await?;
     Ok(())
 }
 
 /// Keeps the records of the participants that are still in a call: they say whom to take out of it
-/// when somebody has to leave the room.
+/// when somebody has to leave the room. Whether the SFU told of every call who is in it; a call
+/// that it does not know any more has nobody.
 async fn renew_participants(
     store: &dyn asaroton_store::Store,
     rooms: &dyn super::livekit::SfuRooms,
     now: i64,
-) -> crate::Result<()> {
+) -> crate::Result<bool> {
+    let mut all_asked = true;
     let mut by_room: HashMap<String, Vec<RtcParticipant>> = HashMap::new();
     for p in store
         .rtc_participants_before(now - PARTICIPANT_RENEW_AGE_MS)
@@ -90,10 +104,14 @@ async fn renew_participants(
         by_room.entry(p.lk_room.clone()).or_default().push(p);
     }
     for (lk_room, records) in by_room {
-        let participants = rooms
-            .list_participants(&lk_room)
-            .await
-            .map_err(|e| super::api_error(&e))?;
+        let participants = match rooms.list_participants(&lk_room).await {
+            Ok(list) => list,
+            Err(e) => {
+                tracing::warn!(lk_room, error = %e, "listing the participants of an old call failed");
+                all_asked = false;
+                continue;
+            }
+        };
         for record in records {
             if participants
                 .iter()
@@ -108,7 +126,7 @@ async fn renew_participants(
             }
         }
     }
-    Ok(())
+    Ok(all_asked)
 }
 
 async fn poll(services: &Services) -> crate::Result<()> {

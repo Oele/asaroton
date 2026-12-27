@@ -17,7 +17,8 @@ order of the events:
   * the room's policy server or the SFU is away when a session ends: the leave is sent when it is
     back, without the client, also by the next server;
   * a leave with a short delay waits for as long as its participant is in the call;
-  * who is in a call for more than a week is still taken out of it when kicked from the room.
+  * who is in a call for more than a week is still taken out of it when kicked from the room;
+    calls of which the SFU cannot say who is in them hold up nothing of that.
 
 Then the same with the SFU in the server's process and two real signalling connections.
 
@@ -264,6 +265,37 @@ def away(call, policy):
     restarted.leaves_within(20, "is sent by the next server")
 
 
+def issued(call, days=None):
+    """When the tokens for this call were issued, one per participant; `days`: as if so long ago."""
+    where = f"WHERE lk_room = '{call.lk_room}'"
+    if days:
+        changed(f"UPDATE {base('rtc_participants')} SET issued_ts = {int(time.time() * 1000) - days * 24 * HOUR} {where}")
+    return [int(row[0]) for row in query(f"SELECT issued_ts FROM rtc_participants {where}")]
+
+
+def old_calls(call):
+    """Calls of a week ago and more, for the server's first look at them after its start."""
+    calls = {}
+    for name, days, broken in (("still there", 8, False), ("unknown", 8, True), ("long unknown", 15, True)):
+        old = Call(call.hs, call.user, call.token, call.sfu)
+        calls[name] = member = old.member("old")
+        member.joins()
+        issued(old, days)
+        if broken:
+            call.sfu.broken.add(old.lk_room)
+    return calls
+
+
+def old_calls_seen(calls):
+    long_ago = int(time.time() * 1000) - HOUR
+    check(wait_for(lambda: not issued(calls["long unknown"].call), 100, 1), "a record of two weeks is dropped, also when the SFU cannot say who is in the call")
+    check(issued(calls["unknown"].call) != [], "one of a week is kept then")
+    check([ts > long_ago for ts in issued(calls["still there"].call)] == [True], "and that of who is still there is renewed")
+    for member in calls.values():
+        member.call.sfu.broken.clear()
+        member.session_ends("CLIENT_INITIATED")
+
+
 def long_call(call):
     """The server forgets after a week whom it gave a token, unless they are still in the call."""
     hs, sfu = call.hs, call.sfu
@@ -274,10 +306,7 @@ def long_call(call):
     assert st == 200, r
     identity = hashed([bob, "bob"])
     sfu.put(call.lk_room, identity)
-    week_ago = int(time.time() * 1000) - 8 * 24 * HOUR
-    changed(f"UPDATE {base('rtc_participants')} SET issued_ts = {week_ago}")
-    old = lambda: int(query(f"SELECT count(*) FROM rtc_participants WHERE issued_ts <= {week_ago}")[0][0])
-    check(old() > 1 and wait_for(lambda: old() == 0, 100, 1), "the records of participants are cleaned up after a week")
+    check(len(issued(call, days=8)) > 1 and wait_for(lambda: len(issued(call)) == 1, 100, 1), "the records of participants are cleaned up after a week")
     call.request("POST", f"v3/rooms/{q(call.room)}/kick", {"user_id": bob})
     removed = ("RemoveParticipant", {"room": call.lk_room, "identity": identity})
     check(wait_for(lambda: removed in sfu.calls, 5), "but who is still in the call is taken out of it when kicked")
@@ -286,6 +315,7 @@ def long_call(call):
 def beside(hs, peers, sfu):
     alice, token = hs.register("alice")
     call = Call(hs, alice, token, sfu)
+    calls = old_calls(call)
     stay = replaced(call)
     more, lost = on_the_way(call)
     stay += more
@@ -293,6 +323,7 @@ def beside(hs, peers, sfu):
     short_delay(call)
     for member, since in lost:
         member.leaves_within(max(0, since + 60 - time.time()), f"{member.name}: whom nobody sees again leaves within a minute")
+    old_calls_seen(calls)
     away(Call(hs, alice, token, sfu), peers["policy"])
     long_call(call)
     # By now the server looked at the SFU by itself several times, and was restarted.
