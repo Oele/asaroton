@@ -66,7 +66,7 @@ async fn token_expiry_and_participant_refresh_survive_reopen() {
     );
     assert_eq!(
         db.rtc_participants_for(room, alice).await.unwrap(),
-        [other.clone()]
+        std::slice::from_ref(&other)
     );
     assert_eq!(
         db.rtc_participants_for(room, bob).await.unwrap(),

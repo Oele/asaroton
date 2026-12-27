@@ -282,7 +282,7 @@ impl Federation {
             self.take_keys(server, server, keys, true).await?;
             return Ok(None);
         }
-        let mut keys = Self::checked_keys(server, server, keys)?;
+        let mut keys = Self::checked_keys(server, server, &keys)?;
         Ok(keys.pop().map(|key| key.key_json))
     }
 }

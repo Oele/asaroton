@@ -12,7 +12,7 @@ use crate::{Result, Services, sync::SyncToken};
 
 /// A client that stays away longer keeps the room.
 const KEPT_MS: i64 = 90 * 24 * 3600 * 1000;
-const PRUNE_EVERY: Duration = Duration::from_secs(6 * 3600);
+const PRUNE_EVERY: Duration = Duration::from_hours(6);
 
 impl Services {
     /// Adds the memberships that ended after `since` in rooms that are gone, for a sync: as those
@@ -67,7 +67,7 @@ pub fn start_worker(services: Arc<Services>) {
                 Ok(0) => {}
                 Ok(n) => tracing::debug!(n, "the last of old deleted rooms was removed"),
                 Err(error) => {
-                    tracing::warn!(%error, "removing the last of old deleted rooms failed")
+                    tracing::warn!(%error, "removing the last of old deleted rooms failed");
                 }
             }
             tokio::select! {

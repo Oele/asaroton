@@ -93,6 +93,9 @@ fn decode_ids(ids: Vec<String>) -> Result<Vec<OwnedRoomId>> {
 
 type Bounds = (i64, Option<i64>, Option<i64>, Option<i64>);
 
+/// Of a member: the position, the room, the user, their name and their picture.
+type MemberRow = (i64, String, String, Option<String>, Option<String>);
+
 impl MySqlStore {
     pub async fn list_public_rooms(&self, limit: i64, offset: i64) -> Result<Vec<RoomInfo>> {
         Ok(self.room_page(true, None, limit, offset).await?.0)
@@ -226,12 +229,11 @@ impl MySqlStore {
                 OR LOCATE(wanted.term, CAST(LOWER(CONVERT(user_id USING utf8mb4)) AS BINARY)) > 0
                 OR LOCATE(wanted.term, CAST(LOWER(display_name) AS BINARY)) > 0"
         );
-        let mut rows: Vec<(i64, String, String, Option<String>, Option<String>)> =
-            sqlx::query_as(sqlx::AssertSqlSafe(sql))
-                .bind(Json(rooms))
-                .bind(user_directory::ascii_term(term))
-                .fetch_all(&self.pool)
-                .await?;
+        let mut rows: Vec<MemberRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(Json(rooms))
+            .bind(user_directory::ascii_term(term))
+            .fetch_all(&self.pool)
+            .await?;
         rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
         rows.into_iter()
             .map(|(_, room_id, user_id, display_name, avatar_url)| {

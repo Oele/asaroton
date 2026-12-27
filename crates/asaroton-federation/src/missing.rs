@@ -734,9 +734,9 @@ impl Federation {
 /// between branches, the depth and the time that their servers gave them decide. Events that
 /// build on themselves are left out (event IDs of the first room versions do not rule it out).
 pub(crate) fn oldest_first(events: impl IntoIterator<Item = Pdu>) -> Vec<Pdu> {
+    type Place = (UInt, MilliSecondsSinceUnixEpoch, OwnedEventId);
     let events = events.into_iter().map(|p| (p.event_id().to_owned(), p));
     let mut events: HashMap<OwnedEventId, Pdu> = events.collect();
-    type Place = (UInt, MilliSecondsSinceUnixEpoch, OwnedEventId);
     let place = |p: &Pdu| -> Place { (p.depth(), p.origin_server_ts(), p.event_id().to_owned()) };
     let mut waits_for: HashMap<OwnedEventId, usize> = HashMap::new();
     let mut next: HashMap<OwnedEventId, Vec<OwnedEventId>> = HashMap::new();

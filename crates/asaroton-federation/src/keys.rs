@@ -576,9 +576,9 @@ impl Federation {
     pub(crate) fn checked_keys(
         server_name: &ServerName,
         fetched_from: &ServerName,
-        keys: CanonicalJsonObject,
+        keys: &CanonicalJsonObject,
     ) -> Result<Vec<RemoteVerifyKey>> {
-        let key_json = asaroton_core::canonical::to_string(&keys);
+        let key_json = asaroton_core::canonical::to_string(keys);
         if key_json.len() > MAX_KEY_DOCUMENT_BYTES {
             return Err(Error::Protocol(format!(
                 "the key response of {server_name} is too large: {} bytes",
@@ -670,7 +670,7 @@ impl Federation {
         keys: CanonicalJsonObject,
         store: bool,
     ) -> Result<Vec<RemoteVerifyKey>> {
-        let rows = Self::checked_keys(server_name, fetched_from, keys)?;
+        let rows = Self::checked_keys(server_name, fetched_from, &keys)?;
         if store {
             self.store_keys(server_name, &rows).await?;
         }
