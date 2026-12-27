@@ -56,7 +56,7 @@ def browser_signup(hs, maildir):
     require(target == issuer + "register/email", "the browser requests its registration mail locally")
     status, _, _ = browser.open(target, {**hidden, "email": TYPED_ADDRESS})
     require(status == 200, "the browser's registration mail was queued")
-    code = read_code(maildir, before, register_url)
+    code = read_code(maildir, before, register_url, "Verify your email address on ")
     target, hidden = registration_form(browser, register_url, 'name="password2"')
     require(target == register_url and hidden.get("terms_version") == TERMS_VERSION,
             "the signup form carries the current terms version")
