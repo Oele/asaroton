@@ -218,12 +218,13 @@ class Member:
     def token(self):
         return self.call.rtc("get_token", self.name)["jwt"]
 
-    def delegate(self, delay=HOUR):
-        """Schedules a leave and hands it to the server."""
+    def delegate(self, delay=HOUR, after=0):
+        """Schedules a leave and hands it to the server `after` that many seconds."""
         call = self.call
         call.txn += 1
         delay_id = call.request("PUT", f"unstable/org.matrix.msc4140/rooms/{q(call.room)}/delayed_event/{TYPE}/t{call.txn}",
                                 {"delay_ms": delay, "state_key": self.key, "content": {}})["delay_id"]
+        time.sleep(after)
         call.rtc("delegate_delayed_leave", self.name, delay_id=delay_id)
         self.leaves.append(delay_id)
 
