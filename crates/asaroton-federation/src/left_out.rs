@@ -585,11 +585,9 @@ mod tests {
             );
             now += Duration::from_secs(5);
             left_out.end_look(server, first, now);
-            now += Duration::from_mins(pause);
-            assert!(
-                !left_out.begin_look(server, now - Duration::from_secs(1)),
-                "too soon"
-            );
+            now += Duration::from_secs(pause * 60 - 1);
+            assert!(!left_out.begin_look(server, now), "too soon");
+            now += Duration::from_secs(1);
         }
         left_out.events.clear();
         left_out.note_silent();
