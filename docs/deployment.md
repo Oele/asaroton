@@ -742,7 +742,8 @@ authorization grant and the rendezvous (under `/_matrix/client`) that signing in
 and account pages (sessions, password, cross-signing reset and account deactivation) at
 `oauth.path` + `/account/`. Users can confirm deactivation with their password and choose
 whether to erase their content. Deactivation signs out their devices. With erasure, people
-who join a room afterwards see the user's earlier events redacted.
+who join a room afterwards see the user's earlier events redacted. The pages, and the mails with
+codes that they send, are in English or Dutch, by the language that the browser asks for.
 
 ### Administrative sessions
 

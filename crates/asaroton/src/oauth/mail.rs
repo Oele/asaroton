@@ -1,7 +1,7 @@
 use std::time::{Duration, SystemTime};
 
 use asaroton_service::{config::EmailSettings, email};
-use lithostroton::{EmailCode, HostError};
+use lithostroton::{EmailCode, HostError, page_language};
 use tokio::sync::mpsc;
 
 #[derive(Clone, Copy)]
@@ -26,6 +26,9 @@ pub(super) struct MailQueue {
 pub(super) struct Permit {
     slot: mpsc::OwnedPermit<Message>,
     server: String,
+    /// Of the page that asks for the mail. It is sent from a task of its own at times, where the
+    /// language is not known.
+    language: &'static str,
 }
 
 impl MailQueue {
@@ -65,31 +68,14 @@ impl MailQueue {
         Ok(Permit {
             slot,
             server: self.server.clone(),
+            language: page_language(),
         })
     }
 }
 
 impl Permit {
     pub(super) fn send(self, address: &str, purpose: Purpose<'_>, code: &EmailCode) {
-        let server = &self.server;
-        let (subject, operation) = match purpose {
-            Purpose::Account(user) => (
-                format!("Verify your email address on {server}"),
-                format!("add this address to {user}"),
-            ),
-            Purpose::Registration => (
-                format!("Verify your email address on {server}"),
-                format!("register an account on {server}"),
-            ),
-            Purpose::Recovery => (
-                format!("Reset your password on {server}"),
-                format!("reset your password on {server}"),
-            ),
-        };
-        let body = format!(
-            "To {operation}, open the page below and enter this code.\n\n{}\n\n{}\n\nIf you did not request this, you can ignore this message.\n",
-            code.code, code.page
-        );
+        let (subject, body) = written(self.language, &self.server, purpose, code);
         self.slot.send(Message {
             address: address.to_owned(),
             subject,
@@ -97,4 +83,51 @@ impl Permit {
             expires_at: code.expires_at,
         });
     }
+}
+
+fn written(
+    language: &str,
+    server: &str,
+    purpose: Purpose<'_>,
+    code: &EmailCode,
+) -> (String, String) {
+    let (code, page) = (&code.code, &code.page);
+    if language == "nl" {
+        let (subject, operation) = match purpose {
+            Purpose::Account(user) => (
+                format!("Bevestig je e-mailadres op {server}"),
+                format!("dit adres toe te voegen aan {user}"),
+            ),
+            Purpose::Registration => (
+                format!("Bevestig je e-mailadres op {server}"),
+                format!("een account te maken op {server}"),
+            ),
+            Purpose::Recovery => (
+                format!("Nieuw wachtwoord voor {server}"),
+                format!("een nieuw wachtwoord te kiezen op {server}"),
+            ),
+        };
+        let body = format!(
+            "Open de pagina hieronder en vul deze code in om {operation}.\n\n{code}\n\n{page}\n\nHeb je dit niet aangevraagd, dan kun je dit bericht negeren.\n"
+        );
+        return (subject, body);
+    }
+    let (subject, operation) = match purpose {
+        Purpose::Account(user) => (
+            format!("Verify your email address on {server}"),
+            format!("add this address to {user}"),
+        ),
+        Purpose::Registration => (
+            format!("Verify your email address on {server}"),
+            format!("register an account on {server}"),
+        ),
+        Purpose::Recovery => (
+            format!("Reset your password on {server}"),
+            format!("reset your password on {server}"),
+        ),
+    };
+    let body = format!(
+        "To {operation}, open the page below and enter this code.\n\n{code}\n\n{page}\n\nIf you did not request this, you can ignore this message.\n"
+    );
+    (subject, body)
 }
