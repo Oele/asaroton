@@ -9,7 +9,7 @@ use ruma::{DeviceId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use crate::{Error, Result, Services, lanes::Lanes};
+use crate::{Error, Result, Services, lanes::Lanes, rooms::pipeline::MAX_CONTENT_BYTES};
 
 /// The longest delay accepted: 24 hours.
 pub const MAX_DELAY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -155,6 +155,13 @@ impl Services {
         }
         if !content.is_object() {
             return Err(Error::bad_json("Event content must be an object."));
+        }
+        // The limits that it has to keep to when it is sent (`check_size_limits` in the core).
+        if event_type.len() > 255
+            || state_key.as_ref().is_some_and(|key| key.len() > 255)
+            || content.to_string().len() > MAX_CONTENT_BYTES
+        {
+            return Err(Error::event_too_large());
         }
         // A transaction ID belongs to the request's path: the same one for another room or type
         // is another event.

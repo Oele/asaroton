@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Limits on what one asks for a call: tokens (MSC4195, over the client and the federation API and
-with an OpenID token) and leaves that are handed to the server.
+with an OpenID token) and leaves that are handed to the server; and on a delayed event.
 
 A slot ID may have 255 bytes, as MSC4143 has it, and a member ID or device ID 512. A longer one gets
 400, also when the token is another server's to give, which is then not asked. A room can have a
@@ -12,6 +12,8 @@ for its users. With low ones: what a user asks for tokens and for handing over l
 together, for all their devices, and leaves the next user alone; another server has a limit for
 all of its users; so has an address from which OpenID tokens are shown. An account that an
 administrator freed is not limited. Another server's 429 reaches the client with its wait.
+
+A delayed event (MSC4140) that is too large to be sent is refused when it is scheduled.
 
 Needs what scripts/fedlab.py needs. Takes about a minute.
 
@@ -108,6 +110,19 @@ def slots(hs, peer, sfu, call, alice, carol):
     check(code(alice.ask(slot="game#99")) == (200, None), "when their tokens are no longer valid there is room again")
 
 
+def delayed(alice, room):
+    def schedule(event_type, content, key=None, txn="t"):
+        path = f"unstable/org.matrix.msc4140/rooms/{q(room)}/delayed_event/{q(event_type)}/{txn}"
+        return alice.hs.req("PUT", "/_matrix/client/" + path, {"delay_ms": HOUR, "content": content, **({} if key is None else {"state_key": key})}, alice.token)
+    pending = lambda: len(alice.hs.req("GET", "/_matrix/client/unstable/org.matrix.msc4140/delayed_events", None, alice.token)[1]["delayed_events"])
+    too_large = (413, "M_TOO_LARGE")
+    check(code(schedule("a.b", {"body": "x" * 60_000})) == too_large, "a delayed event with a content that is too large is refused at once")
+    check(code(schedule("a.b", {"body": "x" * 60_000}, "key")) == too_large, "also a state event")
+    check(code(schedule("a.b", {}, "k" * 256)) == too_large and code(schedule("t" * 256, {})) == too_large, "also for its state key or type")
+    check(pending() == 0, "nothing of it is scheduled")
+    check(code(schedule("t" * 255, {"body": "x" * 59_000}, "k" * 255)) == (200, None) and pending() == 1, "one that can be sent is")
+
+
 def rates(hs, peer, call, users, remote, openid_token, admin_token):
     alice, alices, bob = users
     hs.stop()
@@ -169,6 +184,7 @@ def run(hs, peers, sfu):
 
     lengths(hs, peer, call, alice, openid_token, remote[0])
     slots(hs, peer, sfu, call, alice, remote[0])
+    delayed(alice, call.room)
     rates(hs, peer, call, (alice, alices, bob), remote, openid_token, admin_token)
 
 
