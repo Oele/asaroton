@@ -37,6 +37,7 @@ use sqlx::{PgPool, Row, postgres::PgPoolOptions};
 use crate::config::Config;
 
 mod accounts;
+mod administration;
 #[cfg(test)]
 mod current_state_tests;
 #[cfg(test)]
@@ -157,6 +158,7 @@ async fn import(config: &Config, args: &ImportArgs) -> anyhow::Result<()> {
     imp.users().await?;
     imp.email_addresses().await?;
     imp.sign_in_links(&config.oauth.oidc_providers).await?;
+    imp.administration().await?;
     imp.sessions().await?;
     imp.e2ee().await?;
     imp.account_data().await?;
@@ -214,6 +216,22 @@ fn strip_nul(s: &str) -> String {
 }
 
 impl Importer {
+    /// A small table of Synapse, each row as JSON: also of a version that lacks some of its
+    /// columns, or all of it.
+    async fn rows_of(&self, table: &'static str) -> anyhow::Result<Vec<Value>> {
+        let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(table)
+            .fetch_one(&self.src)
+            .await?;
+        if !exists {
+            return Ok(Vec::new());
+        }
+        let rows = format!("SELECT to_jsonb(t) FROM {table} t");
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(rows))
+            .fetch_all(&self.src)
+            .await?)
+    }
+
     async fn select(&mut self) -> anyhow::Result<()> {
         let rows = sqlx::query("SELECT name FROM users WHERE deactivated = 0")
             .fetch_all(&self.src)
@@ -242,6 +260,8 @@ impl Importer {
         let mut chunks = sqlx::query(
             "SELECT u.name, u.password_hash, u.creation_ts, u.admin, u.is_guest, u.appservice_id,
                     u.deactivated, p.displayname, p.avatar_url,
+                    COALESCE((to_jsonb(u)->>'locked')::boolean, false) AS locked,
+                    COALESCE((to_jsonb(u)->>'suspended')::boolean, false) AS suspended,
                     CASE WHEN u.deactivated = 0 AND jsonb_typeof(to_jsonb(p)->'fields') = 'object'
                          THEN (to_jsonb(p)->'fields')::text ELSE '{}' END AS profile_fields
                FROM users u LEFT JOIN profiles p ON p.full_user_id = u.name",
@@ -261,7 +281,11 @@ impl Importer {
                 mut names,
                 mut avatars,
                 mut profile_fields,
+                mut locked,
+                mut suspended,
             ) = (
+                Vec::new(),
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
@@ -299,20 +323,23 @@ impl Importer {
                     r.get::<Option<String>, _>("avatar_url")
                 });
                 profile_fields.push(r.get::<String, _>("profile_fields"));
+                locked.push(r.get::<bool, _>("locked"));
+                suspended.push(r.get::<bool, _>("suspended"));
             }
             // Only the users written by this batch can release destination addresses.
             // Count imported users independently of how many addresses were removed.
             n += sqlx::query_scalar::<_, i64>(
                 "WITH imported AS (
-                 INSERT INTO users (user_id, password_hash, display_name, avatar_url, is_admin, is_guest, is_deactivated, appservice_id, created_ts, profile_fields)
-                 SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::bool[], $6::bool[], $7::bool[], $8::text[], $9::bigint[], $10::text[]::jsonb[])
+                 INSERT INTO users (user_id, password_hash, display_name, avatar_url, is_admin, is_guest, is_deactivated, appservice_id, created_ts, profile_fields, is_locked, is_suspended)
+                 SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::bool[], $6::bool[], $7::bool[], $8::text[], $9::bigint[], $10::text[]::jsonb[], $11::bool[], $12::bool[])
                  ON CONFLICT (user_id) DO UPDATE SET
                     credential_version = users.credential_version + CASE
                         WHEN users.password_hash IS DISTINCT FROM EXCLUDED.password_hash
                           OR users.is_deactivated <> EXCLUDED.is_deactivated THEN 1 ELSE 0 END,
                     password_hash = EXCLUDED.password_hash, display_name = EXCLUDED.display_name,
                     avatar_url = EXCLUDED.avatar_url, is_admin = EXCLUDED.is_admin, is_deactivated = EXCLUDED.is_deactivated,
-                    profile_fields = EXCLUDED.profile_fields
+                    profile_fields = EXCLUDED.profile_fields,
+                    is_locked = EXCLUDED.is_locked, is_suspended = EXCLUDED.is_suspended
                  RETURNING user_id, is_deactivated
                  ), released AS (
                      DELETE FROM user_threepids t USING imported i
@@ -320,7 +347,7 @@ impl Importer {
                  )
                  SELECT count(*) FROM imported",
             )
-            .bind(&ids).bind(&hashes).bind(&names).bind(&avatars).bind(&admins).bind(&guests).bind(&deact).bind(&appservices).bind(&created).bind(&profile_fields)
+            .bind(&ids).bind(&hashes).bind(&names).bind(&avatars).bind(&admins).bind(&guests).bind(&deact).bind(&appservices).bind(&created).bind(&profile_fields).bind(&locked).bind(&suspended)
             .fetch_one(&self.dst)
             .await?;
         }
