@@ -164,8 +164,7 @@ pub struct Services {
     /// `MatrixRTC` over `LiveKit` (MSC4195).
     pub rtc: rtc::RtcState,
     /// Room contexts left behind by the last local write per room (see `room_context`).
-    pub(crate) room_ctx_cache:
-        std::sync::Mutex<lru::LruCache<ruma::OwnedRoomId, Arc<rooms::pipeline::RoomContext>>>,
+    pub(crate) room_contexts: rooms::contexts::RoomContexts,
     /// Where in the stream a room got state that it should have had from the start (see
     /// `bring_in_state`). No event that clients get to see says so.
     pub(crate) late_state: dashmap::DashMap<ruma::OwnedRoomId, i64>,
@@ -290,9 +289,7 @@ impl Services {
             push_rules_cache: dashmap::DashMap::new(),
             unread_failures: dashmap::DashSet::new(),
             pushers_generation: std::sync::atomic::AtomicU64::new(0),
-            room_ctx_cache: std::sync::Mutex::new(lru::LruCache::new(
-                std::num::NonZeroUsize::new(256).unwrap_or(std::num::NonZeroUsize::MIN),
-            )),
+            room_contexts: rooms::contexts::RoomContexts::default(),
             admin_nonces: nonces::Nonces::default(),
             space_walks: space_walks::Walks::default(),
             federation_hooks: federation_hooks::HooksSlot::default(),

@@ -1214,28 +1214,11 @@ impl Federation {
     /// Record a leave from a room we are not in as an outlier that updates membership.
     async fn record_remote_leave(&self, user_id: &UserId, leave: &Pdu) -> Result<()> {
         let services = &self.services;
-        let delta = leave.state_tuple().map(|(t, k)| CurrentStateDelta {
-            upsert: vec![((t, k.to_owned()), leave.event_id().to_owned())],
-            remove: vec![],
-            left: vec![],
-        });
         // The wake-up waits until a sync can be told about the leave's position (see
         // `wake_when_reportable`); without a stored event there is none.
         let mut at = 0;
         if services.store.room_exists(leave.room_id()).await? {
-            at = services
-                .store
-                .persist_event(PersistEvent {
-                    pdu: leave.clone(),
-                    state: EventState::Outlier,
-                    soft_failed: false,
-                    backfilled: false,
-                    stream_ordering: None,
-                    current_state_delta: delta,
-                    forward_extremities: None,
-                })
-                .await?
-                .stream_ordering;
+            at = self.store_membership_alone(leave, true).await?;
         }
         services.unread_may_be_lower(user_id);
         services.wake_when_reportable(
@@ -1402,25 +1385,8 @@ impl Federation {
                             created_ts: now_ts(),
                         })
                         .await?;
-                    let delta = knock.state_tuple().map(|(t, k)| CurrentStateDelta {
-                        upsert: vec![((t, k.to_owned()), knock.event_id().to_owned())],
-                        remove: vec![],
-                        left: vec![],
-                    });
                     let participating = self.we_are_in_room(room_id).await?;
-                    let at = services
-                        .store
-                        .persist_event(PersistEvent {
-                            pdu: knock.clone(),
-                            state: EventState::Outlier,
-                            soft_failed: false,
-                            backfilled: false,
-                            stream_ordering: None,
-                            current_state_delta: if participating { None } else { delta },
-                            forward_extremities: None,
-                        })
-                        .await?
-                        .stream_ordering;
+                    let at = self.store_membership_alone(&knock, !participating).await?;
                     let stripped = asaroton_service::sync::received_stripped_state(
                         resp.knock_room_state
                             .iter()
@@ -2028,27 +1994,10 @@ impl Federation {
                 created_ts: now_ts(),
             })
             .await?;
-        let delta = pdu.state_tuple().map(|(t, k)| CurrentStateDelta {
-            upsert: vec![((t, k.to_owned()), pdu.event_id().to_owned())],
-            remove: vec![],
-            left: vec![],
-        });
         // Only let the invite drive current state if we are not already participating.
         let participating = self.we_are_in_room(room_id).await?;
         tracing::info!(%room_id, invitee = %invitee, participating, "federation invite received");
-        let at = services
-            .store
-            .persist_event(PersistEvent {
-                pdu: pdu.clone(),
-                state: EventState::Outlier,
-                soft_failed: false,
-                backfilled: false,
-                stream_ordering: None,
-                current_state_delta: if participating { None } else { delta },
-                forward_extremities: None,
-            })
-            .await?
-            .stream_ordering;
+        let at = self.store_membership_alone(&pdu, !participating).await?;
         services
             .store
             .set_invite_state(room_id, &invitee, &stripped_state.unwrap_or_default(), None)

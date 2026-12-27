@@ -265,6 +265,7 @@ impl Services {
             brought_in: Vec::new(),
             prev_refs: Vec::new(),
             next_depth: 1,
+            forgotten_before: self.room_contexts.times_forgotten(&provisional_room_id),
         };
 
         // The create event needs the room row to exist for the store's version lookup. For v12
@@ -576,6 +577,7 @@ impl Services {
         };
         let room_id = pdu.room_id().to_owned();
         ctx.room_id = room_id.clone();
+        ctx.forgotten_before = self.room_contexts.times_forgotten(&room_id);
         let mut ev = create_ev;
         ev.room_id = room_id.clone();
         ev.origin_server_ts = Some(pdu.origin_server_ts());
