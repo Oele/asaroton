@@ -40,6 +40,7 @@ use crate::config::Config;
 mod current_state_tests;
 #[cfg(test)]
 mod media_tests;
+mod outside;
 #[cfg(test)]
 mod profile_tests;
 mod push_rules;
@@ -1160,6 +1161,7 @@ impl Importer {
              ON CONFLICT (room_id, user_id) DO NOTHING",
         )
         .execute(&self.dst).await?.rows_affected();
+        self.rooms_outside().await?;
         // Synapse has a row for each membership that there was. Who forgot the room and came back
         // later has not forgotten it.
         let mut chunks = sqlx::query_as::<_, (String, String)>(
