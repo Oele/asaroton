@@ -513,7 +513,8 @@ proxy; Asaroton answers them with an error when delegation is on. Clients discov
   seconds. Those tried in an app that is signed in, those at `/login` with a name, and those with
   an email address or on the OAuth pages are counted apart. So are, of the last two, those from an
   address where the account signed in before (the last eight, until a restart). A name that nobody
-  has is answered in the same way. The OAuth pages have limits of their own besides.
+  has is answered in the same way. The OAuth pages limit the sign-ins of each client address
+  besides.
 - `retention`: a periodic job purges non-state events older than a room's
   `m.room.retention` `max_lifetime` (or the configured default), by their own time and by when
   they came here. A room's own lifetime is

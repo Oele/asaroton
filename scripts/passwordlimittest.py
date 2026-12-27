@@ -24,21 +24,27 @@ an address that the account signed in from before (tracker #636). On a throwaway
   * on the OAuth sign-in page, which never tells of a limit, frank signs in from where he did before
     whatever is tried from elsewhere, and is known at /login then as well; from another address
     the right password is refused as wrong after fourteen wrong ones. A name that nobody has is
-    answered the same.
+    answered the same;
+  * so it is with rate limits on, and on the page with grace's email address too. The page and
+    /login with the address take ten wrong ones together and then one every six seconds, /login with
+    her name as many again, however many addresses they come from. The page still takes ten
+    sign-ins at once from one address.
 
-Needs what scripts/fedlab.py needs. Takes about half a minute.
+Needs what scripts/fedlab.py needs. Takes about forty seconds.
 
 Usage: scripts/passwordlimittest.py [--keep]     (--keep leaves the work directory and database)
 """
-import json, re, time, urllib.error, urllib.request
+import json, math, os, re, time, urllib.error, urllib.request
 
 from concurrent.futures import ThreadPoolExecutor
-from fedlab import SQL_TRUE, base, check, query, run_lab
+from fedlab import BACKEND, SQL_TRUE, base, check, query, run_lab
 from oauthtest import Browser
+
+OAUTH = "disabled = true\n[oauth]\nenabled = true\n"
 
 
 def main():
-    run_lab(["mock"], run, federation_extra="disabled = true\n[oauth]\nenabled = true\n")
+    run_lab(["mock"], run, federation_extra=OAUTH)
 
 
 def run(hs, peers):
@@ -58,7 +64,9 @@ def run(hs, peers):
         return hs.req("POST", "/_matrix/client/v3/delete_devices", {"devices": ["NOSUCHDEVICE"], "auth": auth}, a)
 
     def login(user, password, client="192.0.2.1"):
-        body = {"type": "m.login.password", "password": password, "identifier": {"type": "m.id.user", "user": user}}
+        identifier = ({"type": "m.id.thirdparty", "medium": "email", "address": user} if "@" in user[1:]
+                      else {"type": "m.id.user", "user": user})
+        body = {"type": "m.login.password", "password": password, "identifier": identifier}
         request = urllib.request.Request(hs.url + "/_matrix/client/v3/login", data=json.dumps(body).encode(), method="POST",
                                          headers={"Content-Type": "application/json", "X-Forwarded-For": client})
         try:
@@ -138,9 +146,10 @@ def run(hs, peers):
     check(ok and st == 429, f"where wrong ones are counted too ({st} {r.get('errcode')})")
 
     on_the_oauth_page(hs, login, wrong_logins)
+    with_rate_limits(hs, login)
 
 
-def on_the_oauth_page(hs, login, wrong_logins):
+def page_sign_in(hs):
     st, meta = hs.req("GET", "/_matrix/client/v1/auth_metadata")
     assert st == 200, meta
 
@@ -154,6 +163,12 @@ def on_the_oauth_page(hs, login, wrong_logins):
         if st == 200 and 'name="username"' not in page:
             return None
         return st, " ".join(re.sub(r"<[^>]*>", " ", page).replace(user, "NAME").split())
+
+    return sign_in
+
+
+def on_the_oauth_page(hs, login, wrong_logins):
+    sign_in = page_sign_in(hs)
 
     def wrong_on_page(user, client):
         with ThreadPoolExecutor(14) as pool:
@@ -176,6 +191,65 @@ def on_the_oauth_page(hs, login, wrong_logins):
     wrong_on_page("frank", "192.0.2.6")
     then = sign_in("frank", "pwpwpwpw", "192.0.2.6")
     check(his == {then}, f"where wrong ones are counted too ({then})")
+
+
+def with_rate_limits(hs, login):
+    """Here the OAuth pages have limits of their own as well."""
+    grace, _ = hs.register("grace")
+    address = "grace@example.org"
+    user = (("user_pk", f"(SELECT id FROM {base('users')} WHERE user_id = '{grace}')") if BACKEND == "mysql"
+            else ("user_id", f"'{grace}'"))
+    query(f"INSERT INTO {base('user_threepids')} ({user[0]}, medium, address, validated_at, added_at)"
+          f" VALUES ({user[1]}, 'email', '{address}', 0, 0)")
+    mail = os.path.join(hs.work, "mail")
+    os.makedirs(mail)
+    hs.stop()
+    hs.start(OAUTH + '[email]\nenabled = true\nfrom = "Lab <matrix@sender.test>"\ntransport = "directory"\n'
+             f"directory = {json.dumps(mail)}\n", rate_limits="enabled = true\ntrust_x_forwarded_for = true")
+    sign_in = page_sign_in(hs)
+    said = sign_in("grace", "pwpwpwpw", "192.0.2.8")
+    check(said is None, f"with rate limits on, grace signs in on the page ({said})")
+
+    # Each from an address of its own, so that no limit per address is met.
+    ways = [(sign_in, "grace"), (sign_in, address), (login, address), (login, "grace"), (sign_in, "nobody3")]
+    tries = [(way, n) for n in range(12) for way in range(len(ways))]
+
+    def attempt(tried):
+        way, n = tried
+        ask, name = ways[way]
+        return way, ask(name, f"guess{n}", f"203.0.{way}.{n + 1}")
+
+    begun = time.monotonic()
+    with ThreadPoolExecutor(len(tries)) as pool:
+        answers = list(pool.map(attempt, tries))
+    # One more may be tried for every six seconds that they take.
+    most = 10 + math.ceil((time.monotonic() - begun) / 6)
+    by_name, by_address, api_address, api_name, nobodys = (
+        [answer for way, answer in answers if way == wanted] for wanted in range(len(ways)))
+    check(len(set(by_name)) == 1 and set(by_name) == set(nobodys) and "Wrong username or password" in str(by_name[0]),
+          f"every wrong one on the page is refused as wrong, as for a name that nobody has ({set(by_name)}, {set(nobodys)})")
+    check(len(set(by_address)) == 1 and "Wrong username or password" in str(by_address[0]),
+          f"with her email address too ({set(by_address)})")
+    check(all((st, r["errcode"]) == (403, "M_FORBIDDEN") for st, r in api_address), "and so is /login with it")
+    # What is not tried says so only in the log.
+    left_out = [line for line in hs.log_lines("too many wrong passwords were tried for this account") if grace in line]
+    tried = len(by_name + by_address + api_address) - len(left_out)
+    check(10 <= tried <= most, f"of those {len(by_name + by_address + api_address)} no more than {most} are tried ({tried})")
+    tried = [st for st, _ in api_name].count(403)
+    check(10 <= tried <= most and tried + [st for st, _ in api_name].count(429) == len(api_name),
+          f"and as many again of /login with her name ({tried})")
+    for name in ("grace", address):
+        said = sign_in(name, "pwpwpwpw", "192.0.2.8")
+        check(said is None, f"grace signs in on the page from where she did before, as {name} ({said})")
+
+    begun = time.monotonic()
+    with ThreadPoolExecutor(14) as pool:
+        answers = list(pool.map(lambda n: sign_in("nobody3", f"guess{n}", "198.51.100.9"), range(14)))
+    most = 10 + math.ceil((time.monotonic() - begun) / 6)
+    tried = [answer for answer in answers if answer == nobodys[0]]
+    waits = [answer for answer in answers if answer[0] == 429 and "Too many attempts" in answer[1]]
+    check(10 <= len(tried) <= most and len(tried) + len(waits) == 14,
+          f"the page takes ten sign-ins at once from one address ({len(tried)}, {len(waits)})")
 
 
 if __name__ == "__main__":

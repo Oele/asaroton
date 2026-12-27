@@ -70,6 +70,9 @@ pub async fn start(services: &Arc<Services>, config: &Config) -> anyhow::Result<
         oauth.rate_limits = lithostroton::RateLimits::unlimited();
         tracing::warn!("rate limiting is off: the OAuth 2.0 sign-in has no rate limits either");
     }
+    // The wrong passwords for an account are counted here (`account::PasswordTries`), apart for the
+    // addresses that it signed in from before. The limits per address stay Lithostroton's.
+    oauth.rate_limits.password_per_user = lithostroton::RateLimit::unlimited();
     let embedded = Embedded::start(
         oauth,
         Arc::new(AsarotonHost {
