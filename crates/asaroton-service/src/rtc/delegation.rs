@@ -5,7 +5,8 @@
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use asaroton_store::now_ts;
+use asaroton_store::{RtcParticipant, now_ts};
+use tokio::time::Instant;
 
 use super::Place;
 use crate::Services;
@@ -20,8 +21,16 @@ const CONNECT_WAIT_MS: i64 = 60 * 60 * 1000;
 /// Expired `OpenID` tokens and stale participant records are purged this often.
 const CLEANUP_INTERVAL: Duration = Duration::from_mins(10);
 
+/// The first time is this long after the start: whoever was in a call has found an SFU that
+/// started with the server by then ([`RECONNECT_GRACE_MS`]).
+const FIRST_CLEANUP: Duration = Duration::from_secs(75);
+
 /// Participant records older than this are dropped.
 const PARTICIPANT_MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// Those of participants who are in a call are renewed from this age on. After the call a record
+/// is then still there for a day, longer than the last token that the SFU gave is valid.
+const PARTICIPANT_RENEW_AGE_MS: i64 = 6 * 24 * 60 * 60 * 1000;
 
 /// How long participants who were connected before an SFU in the process started (that is,
 /// before the server restarted) are given to connect again before their leave is sent. The
@@ -32,10 +41,13 @@ const RECONNECT_GRACE_MS: i64 = 60 * 1000;
 /// Starts the worker; does nothing when no SFU is configured.
 pub fn start_worker(services: Arc<Services>) {
     tokio::spawn(async move {
-        let mut last_cleanup = std::time::Instant::now();
+        let mut next_cleanup = Instant::now() + FIRST_CLEANUP;
         loop {
-            if let Err(e) = cleanup(&services, &mut last_cleanup).await {
-                tracing::warn!(error = %e, "RTC cleanup failed");
+            if Instant::now() >= next_cleanup {
+                next_cleanup = Instant::now() + CLEANUP_INTERVAL;
+                if let Err(e) = cleanup(&services).await {
+                    tracing::warn!(error = %e, "RTC cleanup failed");
+                }
             }
             if services.rtc.rooms().is_some()
                 && let Err(e) = poll(&services).await
@@ -50,17 +62,52 @@ pub fn start_worker(services: Arc<Services>) {
     });
 }
 
-async fn cleanup(services: &Services, last: &mut std::time::Instant) -> crate::Result<()> {
-    if last.elapsed() < CLEANUP_INTERVAL {
-        return Ok(());
-    }
-    *last = std::time::Instant::now();
+async fn cleanup(services: &Services) -> crate::Result<()> {
     let now = now_ts();
     services.store.purge_expired_openid_tokens(now).await?;
+    if let Some(rooms) = services.rtc.rooms() {
+        renew_participants(&*services.store, &**rooms, now).await?;
+    }
     services
         .store
         .purge_rtc_participants_before(now - PARTICIPANT_MAX_AGE_MS)
         .await?;
+    Ok(())
+}
+
+/// Keeps the records of the participants that are still in a call: they say whom to take out of it
+/// when somebody has to leave the room.
+async fn renew_participants(
+    store: &dyn asaroton_store::Store,
+    rooms: &dyn super::livekit::SfuRooms,
+    now: i64,
+) -> crate::Result<()> {
+    let mut by_room: HashMap<String, Vec<RtcParticipant>> = HashMap::new();
+    for p in store
+        .rtc_participants_before(now - PARTICIPANT_RENEW_AGE_MS)
+        .await?
+    {
+        by_room.entry(p.lk_room.clone()).or_default().push(p);
+    }
+    for (lk_room, records) in by_room {
+        let participants = rooms
+            .list_participants(&lk_room)
+            .await
+            .map_err(|e| super::api_error(&e))?;
+        for record in records {
+            if participants
+                .iter()
+                .any(|p| p.is_connected() && p.identity == record.lk_identity)
+            {
+                store
+                    .add_rtc_participant(&RtcParticipant {
+                        issued_ts: now,
+                        ..record
+                    })
+                    .await?;
+            }
+        }
+    }
     Ok(())
 }
 

@@ -64,11 +64,16 @@ async fn token_expiry_and_participant_refresh_survive_reopen() {
         db.rtc_participant("sfu", "desktop").await.unwrap().as_ref(),
         Some(&refreshed)
     );
-    assert_eq!(db.rtc_participants_for(room, alice).await.unwrap(), [other]);
+    assert_eq!(
+        db.rtc_participants_for(room, alice).await.unwrap(),
+        [other.clone()]
+    );
     assert_eq!(
         db.rtc_participants_for(room, bob).await.unwrap(),
         [refreshed]
     );
+    assert_eq!(db.rtc_participants_before(12).await.unwrap(), []);
+    assert_eq!(db.rtc_participants_before(19).await.unwrap(), [other]);
     assert_eq!(db.purge_rtc_participants_before(19).await.unwrap(), 1);
     db.remove_rtc_participant("sfu", "desktop").await.unwrap();
     assert_eq!(db.rtc_participant("sfu", "desktop").await.unwrap(), None);

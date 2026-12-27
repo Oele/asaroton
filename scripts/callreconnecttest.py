@@ -16,18 +16,19 @@ order of the events:
   * a client that never got in keeps its leave, also when the room of the SFU closes;
   * the room's policy server or the SFU is away when a session ends: the leave is sent when it is
     back, without the client, also by the next server;
-  * a leave with a short delay waits for as long as its participant is in the call.
+  * a leave with a short delay waits for as long as its participant is in the call;
+  * who is in a call for more than a week is still taken out of it when kicked from the room.
 
 Then the same with the SFU in the server's process and two real signalling connections.
 
-Needs what scripts/fedlab.py needs. Takes about three minutes.
+Needs what scripts/fedlab.py needs. Takes about four minutes.
 
 Usage: scripts/callreconnecttest.py [--keep]     (--keep leaves the work directory and database)
 """
 import time, urllib.parse
 
 import sfulab
-from fedlab import check, run_lab, wait_for
+from fedlab import base, changed, check, query, run_lab, wait_for
 from sfulab import CALL_SLOT, PREFIX, Sfu, hashed, lk_room, signal, webhook
 
 TYPE = "org.matrix.msc3401.call.member"
@@ -263,6 +264,25 @@ def away(call, policy):
     restarted.leaves_within(20, "is sent by the next server")
 
 
+def long_call(call):
+    """The server forgets after a week whom it gave a token, unless they are still in the call."""
+    hs, sfu = call.hs, call.sfu
+    bob, token = hs.register("bob")
+    st, r = hs.req("POST", f"/_matrix/client/v3/join/{q(call.room)}", {}, token)
+    assert st == 200, r
+    st, r = hs.req("POST", PREFIX + "/get_token", {"url": call.url, "room_id": call.room, "slot_id": CALL_SLOT, "member_id": "bob"}, token)
+    assert st == 200, r
+    identity = hashed([bob, "bob"])
+    sfu.put(call.lk_room, identity)
+    week_ago = int(time.time() * 1000) - 8 * 24 * HOUR
+    changed(f"UPDATE {base('rtc_participants')} SET issued_ts = {week_ago}")
+    old = lambda: int(query(f"SELECT count(*) FROM rtc_participants WHERE issued_ts <= {week_ago}")[0][0])
+    check(old() > 1 and wait_for(lambda: old() == 0, 100, 1), "the records of participants are cleaned up after a week")
+    call.request("POST", f"v3/rooms/{q(call.room)}/kick", {"user_id": bob})
+    removed = ("RemoveParticipant", {"room": call.lk_room, "identity": identity})
+    check(wait_for(lambda: removed in sfu.calls, 5), "but who is still in the call is taken out of it when kicked")
+
+
 def beside(hs, peers, sfu):
     alice, token = hs.register("alice")
     call = Call(hs, alice, token, sfu)
@@ -274,6 +294,7 @@ def beside(hs, peers, sfu):
     for member, since in lost:
         member.leaves_within(max(0, since + 60 - time.time()), f"{member.name}: whom nobody sees again leaves within a minute")
     away(Call(hs, alice, token, sfu), peers["policy"])
+    long_call(call)
     # By now the server looked at the SFU by itself several times, and was restarted.
     for member in stay:
         check(member.listed(), f"{member.name} is still in the call")

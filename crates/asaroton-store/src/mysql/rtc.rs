@@ -244,6 +244,14 @@ impl RtcStore for MySqlStore {
         Ok(())
     }
 
+    async fn rtc_participants_before(&self, issued_before: i64) -> Result<Vec<RtcParticipant>> {
+        let rows = sqlx::query(AssertSqlSafe(format!("{PARTICIPANTS} WHERE issued_ts<?")))
+            .bind(issued_before)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(participant).collect()
+    }
+
     async fn purge_rtc_participants_before(&self, issued_before: i64) -> Result<u64> {
         let removed = sqlx::query("DELETE FROM rtc_participants WHERE issued_ts<?")
             .bind(issued_before)

@@ -74,6 +74,10 @@ async fn tokens_and_participants(store: &dyn RtcStore) -> Result<()> {
     let refreshed = transferred(participant("Room", "A", 12));
     store.add_rtc_participant(&refreshed).await?;
     store.add_rtc_participant(&refreshed).await?;
+    assert_eq!(
+        store.rtc_participants_before(10).await?,
+        [participant("other", "A", 9)]
+    );
     assert_eq!(store.purge_rtc_participants_before(10).await?, 1);
     store
         .remove_rtc_participant(&long("room"), &long("A"))
