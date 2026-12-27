@@ -268,10 +268,10 @@ import, which lists these accounts. To let one in, an administrator unlocks it:
 
 What administrators set comes along: locked, suspended and shadow-banned accounts, the
 account types `bot` and `support`, rate limits per account, blocked rooms, registration tokens,
-quarantined and protected media, and the reports that users made. Where a ban also hid what the
-user had said in the room (Synapse's experimental MSC4293), those events come along redacted by that
-ban. Asaroton has no such bans itself: it does not hide messages of that user that it fetches from
-another server later.
+quarantined and protected media, and the reports that users made. Where a ban or a kick also hid
+what the user had said in the room (Synapse's experimental MSC4293), those events come along
+redacted by that ban. Asaroton has no such bans itself: it does not hide messages of that user that
+it fetches from another server later.
 
 Links to an OpenID Connect provider come along when `asaroton.toml` names that provider under
 [`[[oauth.oidc_providers]]`](#link-an-external-openid-connect-account) during the import. Give it

@@ -781,9 +781,9 @@ impl Importer {
             let of_target = redactions.entry(r.get("redacts")).or_default();
             of_target.push(r.get("event_id"));
         }
-        // Bans that hid what the user had said in the room as well (MSC4293), up to the place in
-        // the stream where the user was let in again. Synapse writes one down when whoever
-        // banned may redact.
+        // Bans and kicks that hid what the user had said in the room as well (MSC4293), up to the
+        // event that let the user in again, which is not hidden. Synapse writes one down when
+        // whoever banned may redact.
         let mut bans = HashMap::new();
         for row in self.rows_of("room_ban_redactions").await? {
             let id = |column| text(&row, column).unwrap_or_default().to_owned();
@@ -900,7 +900,7 @@ impl Importer {
                 if because.is_none()
                     && let Some((ban, until)) =
                         bans.get(&(room_id.clone(), pdu.sender().to_string()))
-                    && stream <= *until
+                    && stream < *until
                 {
                     because = Some(self.load_pdu(ban, rules).await);
                     hidden += 1;

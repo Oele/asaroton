@@ -86,21 +86,22 @@ impl PostgresStore {
                 }
             }
         }
-        for table in [
-            "event_edges WHERE",
-            "event_auth WHERE",
-            "event_txn_ids WHERE",
-            "federation_outbox WHERE",
-            "event_relations WHERE",
-            "event_search WHERE",
+        for rows in [
+            "event_edges WHERE event_id",
+            "event_auth WHERE event_id",
+            "event_txn_ids WHERE event_id",
+            "federation_outbox WHERE event_id",
+            "event_relations WHERE event_id",
+            "event_search WHERE event_id",
             // Found by their room: no index has their event.
-            "receipts WHERE room_id = $1 AND",
-            "waiting_redactions WHERE",
-            "event_media WHERE",
-            "events_awaiting_auth WHERE",
+            "receipts WHERE room_id = $1 AND event_id",
+            "thread_subscriptions WHERE room_id = $1 AND thread_root",
+            "waiting_redactions WHERE event_id",
+            "event_media WHERE event_id",
+            "events_awaiting_auth WHERE event_id",
         ] {
             sqlx::query(sqlx::AssertSqlSafe(format!(
-                "DELETE FROM {table} event_id IN ({OLD_HISTORY})"
+                "DELETE FROM {rows} IN ({OLD_HISTORY})"
             )))
             .bind(r)
             .bind(old.before)
