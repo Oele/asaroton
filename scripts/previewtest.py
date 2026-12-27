@@ -11,6 +11,10 @@ names the site's host and the reason, not the URL.
 
 A page is read in the encoding that it names, in its header or in its first tags.
 
+A link that leads to another host is followed, also when the new address names the host that it came
+from (`youtu.be` does); one that ends at a page which is told to send the visitor back, a login or a
+consent page, has no preview.
+
 What a preview may take is limited (tracker #524): a page with thousands of og: properties gives a
 small preview that still has its title, and a picture's type is not kept when it is long; ten
 requests at once for one address fetch it once; eight pages at a time are fetched for one user, and
@@ -78,6 +82,13 @@ class Site(BaseHTTPRequestHandler):
             self.answer(406, b"<html><head><title>406 WAF Forbidden</title></head><body>Forbidden</body></html>")
         elif self.path == "/moved":
             self.answer(302, b"", headers={"Location": "/waf"})
+        elif self.path == "/short":
+            self.answer(303, b"", headers={"Location": f"{SITE}/kiln?v=1&feature=localhost"})
+        elif self.path == "/closed":
+            back = urllib.parse.quote(f"http://localhost:{PORT}/closed", safe="")
+            self.answer(303, b"", headers={"Location": f"{SITE}/kiln?return_to={back}"})
+        elif self.path.startswith("/kiln?"):
+            self.answer(200, article("Kiln opening on Saturday", "/kiln.png"))
         elif self.path == "/glaze":
             self.answer(200, article("Glazes for beginners", "/gone.png"))
         elif self.path == "/tweet":
@@ -136,8 +147,8 @@ threading.Thread(target=ThreadingHTTPServer(("127.0.0.1", PORT), Site).serve_for
 def run(hs, peers):
     alice, a = hs.register("alice")
 
-    def preview(path):
-        url = urllib.parse.quote(SITE + path, safe="")
+    def preview(path, site=SITE):
+        url = urllib.parse.quote(site + path, safe="")
         return hs.req("GET", f"/_matrix/client/v1/media/preview_url?url={url}", None, a)
 
     st, r = preview("/kiln")
@@ -160,6 +171,12 @@ def run(hs, peers):
           f"the refusal is logged with the site's host and status, without the path ({lines[-1][-200:] if lines else None})")
     st, r = preview("/moved")
     check(st == 200 and "og:title" not in r, f"nor has a redirect that ends at the refusal ({st}, {r})")
+    elsewhere = f"http://localhost:{PORT}"
+    st, r = preview("/short", elsewhere)
+    check(st == 200 and r.get("og:title") == "Kiln opening on Saturday",
+          f"a short link has the preview of the page on the other host, which is told where the visitor came from ({st}, {r.get('og:title')})")
+    st, r = preview("/closed", elsewhere)
+    check(st == 200 and "og:title" not in r, f"but there is none of a page that is told to send the visitor back ({st}, {r})")
     st, r = preview("/nowhere")
     check(st == 200 and "og:title" not in r, f"nor a page that is not there ({st}, {r})")
     st, r = preview("/glaze")

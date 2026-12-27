@@ -465,7 +465,8 @@ fn host_of(url: &reqwest::Url) -> String {
 /// and their title and picture are their own, not the linked page's.
 ///
 /// A plain redirect to another host (a link shortener, a site that moved) names no way back
-/// and is followed as before.
+/// and is followed as before. Neither is the bare name of the host a way back: it says where the
+/// visitor came from (`youtu.be` goes to `https://www.youtube.com/watch?v=…&feature=youtu.be`).
 fn is_a_gate(asked: &reqwest::Url, ended: &reqwest::Url) -> bool {
     let (Some(from), Some(to)) = (asked.host_str(), ended.host_str()) else {
         return false;
@@ -479,7 +480,7 @@ fn is_a_gate(asked: &reqwest::Url, ended: &reqwest::Url) -> bool {
     ended.query_pairs().any(|(_, value)| {
         let mut value = value.into_owned();
         for _ in 0..3 {
-            if value.to_ascii_lowercase().contains(&from) {
+            if leads_to(&value.to_ascii_lowercase(), &from) {
                 return true;
             }
             let unwrapped = percent_encoding::percent_decode_str(&value)
@@ -491,6 +492,16 @@ fn is_a_gate(asked: &reqwest::Url, ended: &reqwest::Url) -> bool {
             value = unwrapped;
         }
         false
+    })
+}
+
+/// Whether `text` holds an address at `host`: `//host`, or `host/…` at its beginning.
+fn leads_to(text: &str, host: &str) -> bool {
+    text.match_indices(host).any(|(at, _)| {
+        let rest = &text[at + host.len()..];
+        (text[..at].ends_with("//")
+            && !rest.starts_with(|c: char| c.is_alphanumeric() || c == '.' || c == '-'))
+            || (at == 0 && rest.starts_with('/'))
     })
 }
 
@@ -890,6 +901,23 @@ mod tests {
             &url("https://docs.example.org/page"),
             &url("https://login.example.com/?return_to=https://DOCS.example.org/page")
         ));
+        assert!(is_a_gate(
+            &url("https://docs.example.org/page"),
+            &url("https://login.example.com/?next=docs.example.org/page")
+        ));
+        // The bare name of the host says where the visitor came from.
+        for (asked, ended) in [
+            (
+                "https://youtu.be/dQw4w9WgXcQ",
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ&feature=youtu.be",
+            ),
+            (
+                "https://short.example/abc",
+                "https://news.example.org/story?utm_source=short.example&via=https://short.example.net/",
+            ),
+        ] {
+            assert!(!is_a_gate(&url(asked), &url(ended)), "{ended}");
+        }
         // The page itself, also after a redirect within the site.
         assert!(!is_a_gate(&article, &article));
         assert!(!is_a_gate(
