@@ -178,6 +178,7 @@ async fn import(config: &Config, args: &ImportArgs) -> anyhow::Result<()> {
     imp.appservice_directories(&appservices).await?;
     imp.events().await?;
     imp.waiting_redactions().await?;
+    imp.scheduled_events().await?;
     imp.state().await?;
     imp.memberships_and_extremities().await?;
     imp.receipts().await?;

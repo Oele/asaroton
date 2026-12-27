@@ -21,6 +21,7 @@ And what is easily forgotten:
   * who is locked, suspended, shadow banned or a bot is so here; quarantined files stay away, also
     those of another server; reports, registration tokens, blocked rooms and rate limits;
   * messages between devices that wait for a server that does not answer reach it, in their order;
+  * a scheduled event can be restarted, sent and cancelled, and one whose time has passed is sent;
   * the import says how much it left behind.
 
 Needs a binary with both backends, Docker and `openssl`. SYNAPSE_IMAGE names another Synapse.
@@ -68,6 +69,7 @@ enable_registration: true
 enable_registration_without_verification: true
 report_stats: false
 trusted_key_servers: []
+max_event_delay_duration: 24h
 federation_verify_certificates: false
 ip_range_blacklist: []
 experimental_features: {msc3814_enabled: true, msc4293_enabled: true, msc4306_enabled: true}
@@ -383,7 +385,15 @@ def waiting(server, there, left):
     left["far"] = far = f"@far:{there.name}"
     for n in range(3):
         request(server, "PUT", f"/sendToDevice/m.test/{uuid.uuid4().hex}", left["a"], {"messages": {far: {"FAR": {"n": n}}}})
-    return lambda: there.put_routes.remove(refuse)
+    room = q(left["rooms"]["back"])
+    left["later"] = {name: request(server, "PUT", f"/rooms/{room}/send/m.room.message/{name}?org.matrix.msc4140.delay=3600000",
+                                   left["a"], {"msgtype": "m.text", "body": name})["delay_id"] for name in ("overdue", "wanted", "unwanted")}
+
+    def stopped():
+        there.put_routes.remove(refuse)
+        # As when the move takes two hours.
+        sql(server, f"UPDATE delayed_events SET send_ts = send_ts - 7200000 WHERE delay_id = '{left['later']['overdue']}'")
+    return stopped
 
 
 def verify_waiting(hs, left, there, since, say):
@@ -393,6 +403,18 @@ def verify_waiting(hs, left, there, since, say):
     wait_for(lambda: len(reached()) >= 3, 20, 0.2)
     say(reached() == [(left["alice"], "m.test", n) for n in range(3)],
         f"the messages for a device on another server reach it, in their order ({reached()})")
+
+    a, later, path = left["a"], left["later"], "/_matrix/client/unstable/org.matrix.msc4140/delayed_events"
+    chunk = lambda: request(hs, "GET", f"/rooms/{q(left['rooms']['back'])}/messages?dir=b&limit=20", a)["chunk"]
+    said = lambda: [e["content"].get("body") for e in chunk() if e["content"].get("body") in later]
+    planned = lambda: {e["delay_id"]: e["delay"] for e in hs.req("GET", path, None, a)[1]["delayed_events"]}
+    say(wait_for(lambda: said() == ["overdue"], 20, 0.2), f"a scheduled event whose time has passed is sent ({said()})")
+    got = planned()
+    say(got == {later["wanted"]: 3600000, later["unwanted"]: 3600000}, f"the others are planned still ({got})")
+    did = [hs.req("POST", f"{path}/{later[name]}", {"action": action}, a)[0]
+           for name, action in (("wanted", "restart"), ("wanted", "send"), ("unwanted", "cancel"))]
+    say(did == [200] * 3 and wait_for(lambda: said() == ["wanted", "overdue"], 20, 0.2) and planned() == {},
+        f"and can be restarted, sent and cancelled ({did}, {said()}, {planned()})")
 
 
 def verify_outside(hs, left, resident, say):
@@ -613,9 +635,9 @@ def main():
             outside(source, there, left)
             bans(source, left)
             accounts(source, there, left)
-            answer_again = waiting(source, there, left)
+            stopped = waiting(source, there, left)
             docker("stop", source.container)
-            answer_again()
+            stopped()
             for kind in fedlab.BACKENDS:
                 work = root / kind
                 work.mkdir()

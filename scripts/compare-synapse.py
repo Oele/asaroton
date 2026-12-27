@@ -318,6 +318,11 @@ compare("messages between devices for other servers",
         "SELECT destination, count(*) FROM device_federation_outbox GROUP BY 1",
         """SELECT destination, count(*) FROM federation_outbox
            WHERE kind = 'edu' AND edu_json->>'edu_type' = 'm.direct_to_device' GROUP BY 1""")
+compare("scheduled events",
+        f"""SELECT delay_id, room_id, event_type, state_key, delay, send_ts
+            FROM delayed_events d WHERE room_id = ANY({arr}) AND NOT is_processed AND to_jsonb(d)->>'origin_server_ts' IS NULL
+              AND user_localpart IN (SELECT split_part(substr(u, 2), ':', 1) FROM UNNEST({users_arr}) u)""",
+        "SELECT delay_id, room_id, event_type, state_key, delay_ms, running_since + delay_ms FROM delayed_events")
 compare("blocked rooms", "SELECT room_id, user_id FROM blocked_rooms", "SELECT room_id, operator_id FROM admin_room_blocks")
 compare("registration tokens",
         "SELECT token, uses_allowed, completed, expiry_time FROM registration_tokens",

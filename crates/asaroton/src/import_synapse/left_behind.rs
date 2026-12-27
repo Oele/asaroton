@@ -59,9 +59,13 @@ const COUNTS: &[(&str, &str, &str)] = &[
     ),
     (
         "delayed_events",
-        "events that were to be sent later",
+        "scheduled events: with a time of their own, or for a room or an account that stays behind",
         "SELECT count(*) FROM delayed_events d
-          WHERE (to_jsonb(d)->>'is_processed')::boolean IS NOT TRUE",
+          WHERE (to_jsonb(d)->>'is_processed')::boolean IS NOT TRUE
+            AND (to_jsonb(d)->>'origin_server_ts' IS NOT NULL
+              OR NOT EXISTS (SELECT 1 FROM taken WHERE taken.room_id = d.room_id)
+              OR NOT EXISTS (SELECT 1 FROM active
+                              WHERE split_part(substr(active.user_id, 2), ':', 1) = d.user_localpart))",
     ),
     (
         "application_services_txns",
