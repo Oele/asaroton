@@ -19,6 +19,7 @@ pub use forget_redacted::ForgetRedactedStore;
 mod background;
 pub use background::{BackgroundJob, BackgroundStore};
 mod admin_maintenance;
+mod directory_rooms;
 pub use admin_maintenance::*;
 mod admin_federation;
 pub use admin_federation::*;
@@ -377,6 +378,9 @@ pub trait RoomStore: Send + Sync {
     /// search matches on.
     async fn public_rooms_text(&self, rooms: Option<&[OwnedRoomId]>)
     -> Result<Vec<PublicRoomText>>;
+    /// These rooms as the public room directory shows them, in this order, public or not. A room
+    /// that is not there (any more) is left out.
+    async fn directory_rooms(&self, rooms: &[OwnedRoomId]) -> Result<Vec<DirectoryRoom>>;
     /// Rooms with a state event or a redaction at a stream position after `since` and up to
     /// `upto`: those whose name, topic or canonical alias may have changed.
     async fn rooms_with_state_changes(&self, since: i64, upto: i64) -> Result<Vec<OwnedRoomId>>;

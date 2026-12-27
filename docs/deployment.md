@@ -438,7 +438,8 @@ proxy; Asaroton answers them with an error when delegation is on. Clients discov
 
 ## Operations
 
-- `rate_limiting`: token buckets per client address (logins, registration), per access
+- `rate_limiting`: token buckets per client address (logins, registration, and the public room
+  list and room summaries for who is not signed in: `directory`), per access
   token (sends, joins, invites) and per user (link previews that have to be made), returning
   `M_LIMIT_EXCEEDED` with `retry_after_ms`.
 - `retention`: a periodic job purges non-state events older than a room's

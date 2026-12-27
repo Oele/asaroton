@@ -246,6 +246,7 @@ pub struct RateLimits {
     pub joins: Rate,
     pub invites: Rate,
     pub previews: Rate,
+    pub directory: Rate,
 }
 
 impl Default for RateLimits {
@@ -276,6 +277,10 @@ impl Default for RateLimits {
             previews: Rate {
                 per_second: 0.5,
                 burst: 100,
+            },
+            directory: Rate {
+                per_second: 1.0,
+                burst: 30,
             },
         }
     }

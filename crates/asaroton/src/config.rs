@@ -324,6 +324,9 @@ pub struct RateLimitingConfig {
     /// Per user: previews of links that this server has to fetch.
     #[serde(default = "default_rate_previews")]
     pub previews: RateConfig,
+    /// Per client address: the public room list and room summaries, for who is not signed in.
+    #[serde(default = "default_rate_directory")]
+    pub directory: RateConfig,
 }
 
 /// A token bucket: `burst` requests at once, then `per_second`.
@@ -365,6 +368,13 @@ fn default_rate_previews() -> RateConfig {
         burst: 100,
     }
 }
+/// Enough to page through a large directory at once.
+fn default_rate_directory() -> RateConfig {
+    RateConfig {
+        per_second: 1.0,
+        burst: 30,
+    }
+}
 fn default_rate_invites() -> RateConfig {
     RateConfig {
         per_second: 0.3,
@@ -383,6 +393,7 @@ impl Default for RateLimitingConfig {
             joins: default_rate_joins(),
             invites: default_rate_invites(),
             previews: default_rate_previews(),
+            directory: default_rate_directory(),
         }
     }
 }

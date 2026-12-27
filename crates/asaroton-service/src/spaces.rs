@@ -17,7 +17,6 @@ use tokio::time::Instant;
 
 use crate::{
     Error, Result, Services,
-    rooms::pipeline::RoomContext,
     space_walks::{Pending, Walk},
 };
 
@@ -141,16 +140,27 @@ fn summary_json(room: &RoomSummary) -> Value {
     v
 }
 
-fn state_content(ctx: &RoomContext, ty: StateEventType) -> Option<Value> {
-    serde_json::from_str(ctx.get(ty, "")?.content().get()).ok()
-}
+/// The contents of the state events that say what a room is and who may see it ([`SHOWN`]).
+type Shown = HashMap<StateEventType, Value>;
+
+/// The state events that a room's summary is made of, all with an empty state key.
+const SHOWN: [StateEventType; 9] = [
+    StateEventType::RoomCreate,
+    StateEventType::RoomName,
+    StateEventType::RoomTopic,
+    StateEventType::RoomCanonicalAlias,
+    StateEventType::RoomAvatar,
+    StateEventType::RoomEncryption,
+    StateEventType::RoomJoinRules,
+    StateEventType::RoomHistoryVisibility,
+    StateEventType::RoomGuestAccess,
+];
 
 /// What decides who may see a room: its join rule, the rooms that this lets people in from, and
 /// whether everyone may read it.
-fn openness(ctx: &RoomContext) -> (String, Vec<OwnedRoomId>, bool) {
-    let content = state_content(ctx, StateEventType::RoomJoinRules);
-    let (rule, allowed) = join_rule_summary(content.as_ref());
-    let history = state_content(ctx, StateEventType::RoomHistoryVisibility);
+fn openness(shown: &Shown) -> (String, Vec<OwnedRoomId>, bool) {
+    let (rule, allowed) = join_rule_summary(shown.get(&StateEventType::RoomJoinRules));
+    let history = shown.get(&StateEventType::RoomHistoryVisibility);
     let world_readable = history.is_some_and(|c| c["history_visibility"] == "world_readable");
     (rule, allowed, world_readable)
 }
@@ -362,19 +372,37 @@ impl Services {
 
     /// The spec's room summary for a local room.
     pub async fn room_summary_json(&self, room_id: &RoomId) -> Result<Value> {
-        let ctx = self.room_context(room_id).await?;
+        let shown = self.shown_state(room_id).await?;
+        if !shown.contains_key(&StateEventType::RoomCreate) {
+            return Err(Error::not_found("This room is not known to this server."));
+        }
         let joined = self.store.joined_member_count(room_id).await?;
-        Ok(summary_of(room_id, joined, |ty| state_content(&ctx, ty)))
+        Ok(summary_of(room_id, joined, |ty| shown.get(&ty).cloned()))
+    }
+
+    /// Only what a summary is made of: the whole state has an event for every member.
+    async fn shown_state(&self, room_id: &RoomId) -> Result<Shown> {
+        let keys = SHOWN.map(|ty| (ty, String::new()));
+        let events = self.store.current_state_pdus_for(room_id, &keys).await?;
+        Ok(events
+            .iter()
+            .filter_map(|e| {
+                let content = serde_json::from_str(e.pdu.content().get()).ok()?;
+                Some((e.pdu.state_tuple()?.0, content))
+            })
+            .collect())
     }
 
     /// `m.space.child` events of a room with a non-empty `via`, as stripped events, in the
     /// spec's order (`order` key, then age).
     pub async fn space_children(&self, room_id: &RoomId) -> Result<Vec<Value>> {
         let mut children: Vec<(String, u64, Value)> = Vec::new();
-        for ev in self.store.current_state_pdus(room_id).await? {
-            if ev.pdu.event_type() != &ruma::events::TimelineEventType::SpaceChild {
-                continue;
-            }
+        let child = StateEventType::SpaceChild;
+        for ev in self
+            .store
+            .current_state_pdus_of_type(room_id, &child)
+            .await?
+        {
             let content: Value = serde_json::from_str(ev.pdu.content().get()).unwrap_or_default();
             let via_ok = content
                 .get("via")
@@ -416,8 +444,8 @@ impl Services {
         {
             return Ok(true);
         }
-        let ctx = self.room_context(room_id).await?;
-        let (rule, allowed, world_readable) = openness(&ctx);
+        let shown = self.shown_state(room_id).await?;
+        let (rule, allowed, world_readable) = openness(&shown);
         if world_readable || matches!(rule.as_str(), "public" | "knock" | "knock_restricted") {
             return Ok(true);
         }
@@ -481,8 +509,8 @@ impl Services {
         room_id: &RoomId,
         server: &ServerName,
     ) -> Result<bool> {
-        let ctx = self.room_context(room_id).await?;
-        let (rule, allowed, world_readable) = openness(&ctx);
+        let shown = self.shown_state(room_id).await?;
+        let (rule, allowed, world_readable) = openness(&shown);
         if world_readable || matches!(rule.as_str(), "public" | "knock" | "knock_restricted") {
             return Ok(true);
         }

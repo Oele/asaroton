@@ -25,6 +25,16 @@ async fn check_directory(db: &dyn asaroton_store::RoomStore) {
         db.public_rooms_text(Some(&[])).await.unwrap(),
         Vec::<asaroton_store::PublicRoomText>::new()
     );
+    let entries = db
+        .directory_rooms(&[c.clone(), a.clone(), room_id!("!none:x").to_owned()])
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 1, "a room without a create event has none");
+    assert_eq!(entries[0].room_id, c);
+    assert_eq!(entries[0].room_type.as_deref(), Some("m.space"));
+    assert_eq!(entries[0].name, None, "the state key is not empty");
+    assert_eq!(entries[0].joined_members, 0);
+    assert_eq!(db.directory_rooms(&[]).await.unwrap(), []);
     assert_eq!(
         db.rooms_with_state_changes(3, 4).await.unwrap(),
         Vec::<ruma::OwnedRoomId>::new()

@@ -7,7 +7,7 @@ use sqlx::types::Json;
 
 use super::MySqlStore;
 use crate::{
-    DirectoryUser, Error, PublicRoomText, Result, RoomInfo,
+    DirectoryRoom, DirectoryUser, Error, PublicRoomText, Result, RoomInfo, directory_rooms,
     room_rows::RoomRow,
     user_directory::{self, DirectoryUserRow},
 };
@@ -306,6 +306,29 @@ impl MySqlStore {
                 .and_then(|v| v.get("content")?.get(key)?.as_str().map(str::to_owned));
         }
         Ok(text.into_values().collect())
+    }
+
+    pub async fn directory_rooms(&self, rooms: &[OwnedRoomId]) -> Result<Vec<DirectoryRoom>> {
+        let state = join_state("JOIN", &directory_rooms::SHOWN);
+        let state: Vec<directory_rooms::ShownRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT CONVERT(r.room_id USING utf8mb4), CONVERT(c.event_type USING utf8mb4), e.json
+             FROM {WANTED_ROOMS}
+             {state}
+             JOIN events e ON e.id=c.event_pk"
+        )))
+        .bind(Json(rooms))
+        .fetch_all(&self.pool)
+        .await?;
+        let joined: Vec<(String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT CONVERT(r.room_id USING utf8mb4),
+                    (SELECT COUNT(*) FROM room_memberships m WHERE m.room_pk=r.id
+                        AND CAST(m.membership AS BINARY)=_binary'join')
+             FROM {WANTED_ROOMS}"
+        )))
+        .bind(Json(rooms))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(directory_rooms::entries(rooms, &state, &joined))
     }
 
     pub async fn rooms_with_state_changes(

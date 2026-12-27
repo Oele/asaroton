@@ -18,11 +18,17 @@ search: in a directory of tens of thousands of rooms that took under a minute on
 and other searches waited for it (Smaltino's lab, 2026-12-21). After a restart the log says it
 was loaded, with the number of public rooms, and a search finds what it found before.
 
-Needs what scripts/fedlab.py needs. Takes about ten seconds.
+An entry says all that the room's state says of it, its type too, so that a client which asks for
+the spaces of another Asaroton server gets them. For a page of hundreds of rooms only the state
+events are read that an entry shows. Who is not signed in is counted by address
+(`[rate_limiting] directory`), for the list and for room summaries; users and other servers are not.
+
+Needs what scripts/fedlab.py needs. Takes about a minute.
 
 Usage: scripts/publicroomstest.py [--keep]
 """
 import json, re, time, urllib.error, urllib.parse, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 from fedlab import SERVER_NAME, check, query, run_lab
 
@@ -237,6 +243,97 @@ def run(hs, peers):
     check(len(loaded) == 1 and f"rooms={public}" in loaded[0],
           f"after a restart the text of the {public} public rooms is loaded before any search ({loaded[-1:]})")
     check(search("garden") == {workshop, shed}, "after the restart a search finds the same rooms")
+
+    def entries(limit=500, token=token):
+        """The whole directory, page by page."""
+        rooms, since = [], ""
+        while True:
+            st, r = hs.req("GET", f"/_matrix/client/v3/publicRooms?limit={limit}{since}", None, token)
+            assert st == 200, r
+            rooms += r["chunk"]
+            if "next_batch" not in r:
+                return rooms
+            since = f"&since={r['next_batch']}"
+
+    # What an entry says.
+    bob, bob_token = hs.register("bob")
+    atrium = create({"preset": "public_chat", "visibility": "public", "name": "Atrium", "topic": "Light and air", "room_alias_name": "atrium",
+                     "creation_content": {"type": "m.space"}, "initial_state": [
+                         {"type": "m.room.avatar", "content": {"url": f"mxc://{SERVER_NAME}/atrium"}},
+                         {"type": "m.room.history_visibility", "content": {"history_visibility": "world_readable"}},
+                         {"type": "m.room.guest_access", "content": {"guest_access": "can_join"}},
+                         {"type": "m.room.join_rules", "content": {"join_rule": "knock"}}]})
+    st, r = hs.req("POST", f"/_matrix/client/v3/rooms/{q(atrium)}/invite", {"user_id": bob}, token)
+    assert st == 200, r
+    st, r = hs.req("POST", f"/_matrix/client/v3/join/{q(atrium)}", {}, bob_token)
+    assert st == 200, r
+    whole = {"room_id": atrium, "name": "Atrium", "topic": "Light and air", "canonical_alias": f"#atrium:{SERVER_NAME}",
+             "avatar_url": f"mxc://{SERVER_NAME}/atrium", "room_type": "m.space", "join_rule": "knock", "num_joined_members": 2,
+             "world_readable": True, "guest_can_join": True}
+    bare = {"room_id": shed, "name": "Garden shed", "join_rule": "public", "num_joined_members": 1, "world_readable": False, "guest_can_join": False}
+
+    def entry(room_id, rooms):
+        return next((room for room in rooms if room["room_id"] == room_id), None)
+
+    there = entries()
+    check(entry(atrium, there) == whole, f"an entry has all that the room's state says ({entry(atrium, there)})")
+    check(entry(shed, there) == bare, f"and nothing that it does not ({entry(shed, there)})")
+    st, r = mock.fed(hs.fed, "POST", "/_matrix/federation/v1/publicRooms", {"filter": {"room_types": ["m.space"]}})
+    check(st == 200 and entry(atrium, r["chunk"]) == whole, f"another server gets the same ({st}, {entry(atrium, r.get('chunk', []))})")
+
+    # The mock server answers what this server says: another Asaroton.
+    def directory_relay(handler, m, body):
+        handler.answer(*mock.fed(hs.fed, "POST", "/_matrix/federation/v1/publicRooms", body))
+
+    mock.put_routes[:] = [route for route in mock.put_routes if route[1] is not directory_post]
+    mock.put_routes.append((re.compile(r"/_matrix/federation/v1/publicRooms"), directory_relay))
+    st, r = hs.req("POST", f"/_matrix/client/v3/publicRooms?server={q(mock.name)}", {"filter": {"room_types": ["m.space"]}}, token)
+    check(st == 200 and ids(r) == {kiln, atrium}, f"the spaces of another Asaroton server are found ({st}, {len(ids(r))})")
+    st, r = hs.req("POST", f"/_matrix/client/v3/publicRooms?server={q(mock.name)}", {"limit": 500, "filter": {"room_types": [None]}}, token)
+    check(st == 200 and workshop in ids(r) and not ids(r) & {kiln, atrium, shelf}, f"and its other rooms without them ({st}, {len(ids(r))})")
+
+    # Hundreds of rooms.
+    def many(n):
+        extra = {"creation_content": {"type": "m.space"}} if n % 5 == 0 else {}
+        return create({"preset": "public_chat", "visibility": "public", "name": f"Room {n}", "topic": f"Number {n}", **extra})
+
+    with ThreadPoolExecutor(8) as pool:
+        made = dict(zip(pool.map(many, range(250)), range(250)))
+    for limit in (500, 70):
+        t0 = time.monotonic()
+        there = entries(limit)
+        took = time.monotonic() - t0
+        right = {room["room_id"] for room in there if (n := made.get(room["room_id"])) is not None and room["name"] == f"Room {n}"
+                 and room["topic"] == f"Number {n}" and room.get("room_type") == ("m.space" if n % 5 == 0 else None)
+                 and room["num_joined_members"] == 1 and room["join_rule"] == "public"}
+        check(right == set(made) and len({room["room_id"] for room in there}) == len(there),
+              f"in pages of {limit} all 250 new rooms are there once, each with its own name, topic and type ({len(right)}, {took:.2f}s)")
+
+    # A page needs none of the other state of a room: a member event that cannot be read is in nobody's way.
+    member = query(f"SELECT event_id FROM current_state_events WHERE room_id = '{atrium}' AND event_type = 'm.room.member' AND state_key = '{bob}'")[0][0]
+    hs.stop()
+    query(f"UPDATE events SET json = '[]' WHERE event_id = '{member}'")
+    hs.start()
+    st, r = hs.req("POST", "/_matrix/client/v3/publicRooms", {"filter": {"generic_search_term": "atrium"}}, token)
+    check(st == 200 and r["chunk"] == [whole], f"only the state that an entry shows is read ({st}, {r.get('chunk', r)})")
+    st, r = hs.req("GET", f"/_matrix/client/v1/room_summary/{q(atrium)}")
+    check(st == 200 and r["name"] == "Atrium" and r["num_joined_members"] == 2, f"for a summary too ({st}, {r})")
+
+    # Who is not signed in is counted by address.
+    hs.stop()
+    hs.start(rate_limits="enabled = true\n[rate_limiting.directory]\nper_second = 0.01\nburst = 4")
+    path = "/_matrix/client/v3/publicRooms?limit=1"
+    summary = f"/_matrix/client/v1/room_summary/{q(garden)}"
+    got = [hs.req("GET", path)[0], hs.req("GET", path, None, "unknown")[0], hs.req("GET", summary)[0], hs.req("GET", path)[0]]
+    check(got == [200] * 4, f"somebody who is not signed in gets the list as often as is set ({got})")
+    st, r = hs.req("GET", path)
+    check(st == 429 and r.get("errcode") == "M_LIMIT_EXCEEDED" and r.get("retry_after_ms", 0) > 0, f"and then has to wait ({st}, {r})")
+    got = [hs.req("GET", path, None, "unknown")[0], hs.req("GET", summary)[0]]
+    check(got == [429, 429], f"also with a token that nobody has, and for a summary ({got})")
+    got = [hs.req("GET", at, None, token)[0] for at in (path, summary, path, summary, path)]
+    check(got == [200] * 5, f"a user goes on ({got})")
+    got = [mock.fed(hs.fed, "GET", "/_matrix/federation/v1/publicRooms?limit=1")[0] for _ in range(6)]
+    check(got == [200] * 6, f"and so does another server ({got})")
 
 
 if __name__ == "__main__":

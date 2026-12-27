@@ -9,8 +9,8 @@ use ruma::{
 
 use super::MySqlStore;
 use crate::{
-    DirectoryUser, Membership, PublicRoomText, Receipt, Result, RoomAlias, RoomInfo, RoomStore,
-    StreamOrdering, Ts,
+    DirectoryRoom, DirectoryUser, Membership, PublicRoomText, Receipt, Result, RoomAlias, RoomInfo,
+    RoomStore, StreamOrdering, Ts,
 };
 
 #[retry_deadlocks]
@@ -124,6 +124,10 @@ impl RoomStore for MySqlStore {
         rooms: Option<&[OwnedRoomId]>,
     ) -> Result<Vec<PublicRoomText>> {
         Self::public_rooms_text(self, rooms).await
+    }
+
+    async fn directory_rooms(&self, rooms: &[OwnedRoomId]) -> Result<Vec<DirectoryRoom>> {
+        Self::directory_rooms(self, rooms).await
     }
 
     async fn open_rooms(&self, rooms: Option<&[OwnedRoomId]>) -> Result<Vec<OwnedRoomId>> {

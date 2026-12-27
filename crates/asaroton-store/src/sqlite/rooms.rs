@@ -11,8 +11,8 @@ use sqlx::Row;
 use super::{SqliteStore, room_directory};
 use crate::room_rows::{MEMBERSHIP_COLUMNS, MembershipRow, ROOM_COLUMNS, RoomRow, decode_alias};
 use crate::{
-    DirectoryUser, Error, Membership, PublicRoomText, Receipt, Result, RoomAlias, RoomInfo,
-    RoomStore, StreamOrdering, Ts, now_ts, parse_ids,
+    DirectoryRoom, DirectoryUser, Error, Membership, PublicRoomText, Receipt, Result, RoomAlias,
+    RoomInfo, RoomStore, StreamOrdering, Ts, now_ts, parse_ids,
 };
 
 /// Note which event answers a client's transaction ID, and the ID to echo with that event.
@@ -532,6 +532,10 @@ impl RoomStore for SqliteStore {
         rooms: Option<&[OwnedRoomId]>,
     ) -> Result<Vec<PublicRoomText>> {
         room_directory::public_rooms_text(self, rooms).await
+    }
+
+    async fn directory_rooms(&self, rooms: &[OwnedRoomId]) -> Result<Vec<DirectoryRoom>> {
+        room_directory::directory_rooms(self, rooms).await
     }
 
     async fn open_rooms(&self, rooms: Option<&[OwnedRoomId]>) -> Result<Vec<OwnedRoomId>> {

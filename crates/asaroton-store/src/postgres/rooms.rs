@@ -9,8 +9,8 @@ use sqlx::Row;
 use super::PostgresStore;
 use crate::SyncStream as Stream;
 use crate::{
-    DirectoryUser, Error, Membership, PublicRoomText, Result, RoomAlias, RoomInfo, RoomStore,
-    StreamOrdering, Ts, now_ts, parse_ids,
+    DirectoryRoom, DirectoryUser, Error, Membership, PublicRoomText, Result, RoomAlias, RoomInfo,
+    RoomStore, StreamOrdering, Ts, directory_rooms, now_ts, parse_ids,
 };
 
 use crate::room_rows::{MEMBERSHIP_COLUMNS, MembershipRow, ROOM_COLUMNS, RoomRow, decode_alias};
@@ -362,6 +362,27 @@ impl RoomStore for PostgresStore {
                 .and_then(|v| v.get("content")?.get(key)?.as_str().map(str::to_owned));
         }
         Ok(out)
+    }
+
+    async fn directory_rooms(&self, rooms: &[OwnedRoomId]) -> Result<Vec<DirectoryRoom>> {
+        let ids: Vec<&str> = rooms.iter().map(|id| id.as_str()).collect();
+        let state: Vec<directory_rooms::ShownRow> = sqlx::query_as(
+            "SELECT c.room_id, c.event_type, e.json
+               FROM current_state_events c JOIN events e ON e.event_id = c.event_id
+              WHERE c.room_id = ANY($1) AND c.event_type = ANY($2) AND c.state_key = ''",
+        )
+        .bind(&ids)
+        .bind(&directory_rooms::SHOWN[..])
+        .fetch_all(&self.pool)
+        .await?;
+        let joined: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT room_id, count(*) FROM room_memberships
+              WHERE room_id = ANY($1) AND membership = 'join' GROUP BY room_id",
+        )
+        .bind(&ids)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(directory_rooms::entries(rooms, &state, &joined))
     }
 
     async fn rooms_with_state_changes(&self, since: i64, upto: i64) -> Result<Vec<OwnedRoomId>> {

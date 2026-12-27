@@ -197,6 +197,21 @@ pub struct PublicRoomText {
     pub room_type: Option<String>,
 }
 
+/// A room as the public room directory shows it, from its current state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectoryRoom {
+    pub room_id: OwnedRoomId,
+    pub joined_members: i64,
+    pub room_type: Option<String>,
+    pub name: Option<String>,
+    pub topic: Option<String>,
+    pub alias: Option<String>,
+    pub avatar_url: Option<String>,
+    pub join_rule: Option<String>,
+    pub history_visibility: Option<String>,
+    pub guest_access: Option<String>,
+}
+
 /// A user as the user directory shows them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirectoryUser {
