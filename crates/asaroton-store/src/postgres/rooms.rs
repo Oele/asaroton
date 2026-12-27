@@ -9,8 +9,8 @@ use sqlx::Row;
 use super::PostgresStore;
 use crate::SyncStream as Stream;
 use crate::{
-    DirectoryRoom, DirectoryUser, Error, Membership, PublicRoomText, Result, RoomAlias, RoomInfo,
-    RoomStore, StreamOrdering, Ts, directory_rooms, now_ts, parse_ids,
+    DirectoryRoom, DirectoryUser, Error, Membership, OldHistory, PublicRoomText, Result, RoomAlias,
+    RoomInfo, RoomStore, StreamOrdering, directory_rooms, now_ts, parse_ids,
 };
 
 use crate::room_rows::{MEMBERSHIP_COLUMNS, MembershipRow, ROOM_COLUMNS, RoomRow, decode_alias};
@@ -55,46 +55,29 @@ pub(super) async fn record_txn(
     Ok(())
 }
 
+/// The IDs of the events that go when old history ($2 to $5) of a room ($1) is purged. Non-state
+/// events only: state events are needed to authorise what remains.
+const OLD_HISTORY: &str = "SELECT event_id FROM events WHERE room_id = $1 AND stream_ordering < $2
+    AND origin_server_ts < $4 AND received_ts < $4
+    AND ($3::text IS NULL OR substr(sender, strpos(sender,':')+1) <> $3)
+    AND state_key IS NULL AND stream_ordering > $5
+    AND event_id NOT IN (SELECT event_id FROM forward_extremities WHERE room_id = $1)";
+
 impl PostgresStore {
-    async fn purge_events(
-        &self,
-        room_id: &RoomId,
-        mut before: StreamOrdering,
-        older_than: Ts,
-        preserve_server: Option<&str>,
-    ) -> Result<u64> {
+    async fn purge_events(&self, room_id: &RoomId, old: &OldHistory<'_>) -> Result<u64> {
         let mut tx = self.begin().await?;
         let r = room_id.as_str();
-        // Non-state events only: state events are needed to authorise what remains.
-        let selector = "SELECT event_id FROM events WHERE room_id = $1 AND stream_ordering < $2
-             AND origin_server_ts < $4 AND received_ts < $4
-             AND ($3::text IS NULL OR substr(sender, strpos(sender,':')+1) <> $3)
-             AND state_key IS NULL
-             AND event_id NOT IN (SELECT event_id FROM forward_extremities WHERE room_id = $1)";
-        let last: Option<StreamOrdering> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT max(stream_ordering) FROM events WHERE event_id IN ({selector})"
-        )))
-        .bind(r)
-        .bind(before)
-        .bind(preserve_server)
-        .bind(older_than)
-        .fetch_one(&mut *tx)
-        .await?;
-        let Some(last) = last else {
-            return Ok(0);
-        };
-        // The statements below need not read what is newer.
-        before = last + 1;
         let (mut redactions, mut redacted) = (Vec::new(), Vec::new());
         {
             let mut rows = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(format!(
                 "SELECT event_id, json FROM events
-                  WHERE original_json IS NOT NULL AND event_id IN ({selector})"
+                  WHERE original_json IS NOT NULL AND event_id IN ({OLD_HISTORY})"
             )))
             .bind(r)
-            .bind(before)
-            .bind(preserve_server)
-            .bind(older_than)
+            .bind(old.before)
+            .bind(old.preserve_server)
+            .bind(old.older_than)
+            .bind(old.after)
             .fetch(&mut *tx);
             while let Some((event, json)) = rows.try_next().await? {
                 if let Some(redaction) = crate::redactions::redacted_by(&json) {
@@ -104,33 +87,36 @@ impl PostgresStore {
             }
         }
         for table in [
-            "event_edges",
-            "event_auth",
-            "event_txn_ids",
-            "federation_outbox",
-            "event_relations",
-            "event_search",
-            "receipts",
-            "waiting_redactions",
-            "event_media",
+            "event_edges WHERE",
+            "event_auth WHERE",
+            "event_txn_ids WHERE",
+            "federation_outbox WHERE",
+            "event_relations WHERE",
+            "event_search WHERE",
+            // Found by their room: no index has their event.
+            "receipts WHERE room_id = $1 AND",
+            "waiting_redactions WHERE",
+            "event_media WHERE",
         ] {
             sqlx::query(sqlx::AssertSqlSafe(format!(
-                "DELETE FROM {table} WHERE event_id IN ({selector})"
+                "DELETE FROM {table} event_id IN ({OLD_HISTORY})"
             )))
             .bind(r)
-            .bind(before)
-            .bind(preserve_server)
-            .bind(older_than)
+            .bind(old.before)
+            .bind(old.preserve_server)
+            .bind(old.older_than)
+            .bind(old.after)
             .execute(&mut *tx)
             .await?;
         }
         let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DELETE FROM events WHERE event_id IN ({selector})"
+            "DELETE FROM events WHERE event_id IN ({OLD_HISTORY})"
         )))
         .bind(r)
-        .bind(before)
-        .bind(preserve_server)
-        .bind(older_than)
+        .bind(old.before)
+        .bind(old.preserve_server)
+        .bind(old.older_than)
+        .bind(old.after)
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -542,24 +528,29 @@ impl RoomStore for PostgresStore {
         Ok(())
     }
 
-    async fn purge_history_filtered(
+    async fn old_history_end(
         &self,
         room_id: &RoomId,
-        before: StreamOrdering,
-        preserve_server: Option<&str>,
-    ) -> Result<u64> {
-        self.purge_events(room_id, before, Ts::MAX, preserve_server)
-            .await
+        old: &OldHistory<'_>,
+        events: i64,
+    ) -> Result<Option<StreamOrdering>> {
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT max(stream_ordering) FROM (
+                 SELECT stream_ordering FROM events WHERE event_id IN ({OLD_HISTORY})
+                  ORDER BY stream_ordering LIMIT $6) AS part"
+        )))
+        .bind(room_id.as_str())
+        .bind(old.before)
+        .bind(old.preserve_server)
+        .bind(old.older_than)
+        .bind(old.after)
+        .bind(events)
+        .fetch_one(&self.pool)
+        .await?)
     }
 
-    async fn purge_history_older_than(
-        &self,
-        room_id: &RoomId,
-        ts: Ts,
-        preserve_server: Option<&str>,
-    ) -> Result<u64> {
-        self.purge_events(room_id, StreamOrdering::MAX, ts, preserve_server)
-            .await
+    async fn purge_history(&self, room_id: &RoomId, old: &OldHistory<'_>) -> Result<u64> {
+        self.purge_events(room_id, old).await
     }
 
     async fn create_alias(&self, alias: RoomAlias) -> Result<()> {

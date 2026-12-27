@@ -5,34 +5,65 @@ use ruma::RoomId;
 use sqlx::{MySql, Transaction, types::Json};
 
 use super::{MySqlStore, streams};
-use crate::{Result, StreamOrdering, SyncStream, Ts, redactions::redacted_by};
+use crate::{OldHistory, Result, StreamOrdering, SyncStream, redactions::redacted_by};
 
 mod outbox;
 
 // The caller holds the event stream and the room row until commit. This set
 // stays fixed across statements without a connection-scoped temporary table.
 const SELECTED: &str = "e.room_pk=? AND (? IS NULL OR
-    (e.stream_ordering < ? AND GREATEST(e.origin_server_ts, e.received_ts) < ? AND (? IS NULL OR SUBSTRING(e.sender, LOCATE(':', e.sender)+1) <> CAST(? AS BINARY)) AND e.state_key IS NULL AND NOT EXISTS (
+    (e.stream_ordering > ? AND e.stream_ordering < ? AND GREATEST(e.origin_server_ts, e.received_ts) < ? AND (? IS NULL OR SUBSTRING(e.sender, LOCATE(':', e.sender)+1) <> CAST(? AS BINARY)) AND e.state_key IS NULL AND NOT EXISTS (
         SELECT 1 FROM forward_extremities f WHERE f.room_pk=e.room_pk AND f.event_pk=e.id)))";
 
 impl MySqlStore {
     pub async fn purge_room(&self, room: &RoomId) -> Result<()> {
-        self.purge_room_events(room, None, Ts::MAX, None).await?;
+        self.purge_room_events(room, None).await?;
         Ok(())
     }
 
-    pub async fn purge_history(&self, room: &RoomId, before: StreamOrdering) -> Result<u64> {
-        self.purge_room_events(room, Some(before), Ts::MAX, None)
-            .await
+    pub async fn purge_history(&self, room: &RoomId, old: &OldHistory<'_>) -> Result<u64> {
+        self.purge_room_events(room, Some(old)).await
     }
 
-    pub(super) async fn purge_room_events(
+    pub async fn old_history_end(
         &self,
         room: &RoomId,
-        mut before: Option<StreamOrdering>,
-        older_than: Ts,
-        preserve_server: Option<&str>,
+        old: &OldHistory<'_>,
+        events: i64,
+    ) -> Result<Option<StreamOrdering>> {
+        let identity = room.as_str().as_bytes();
+        let pk: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM rooms WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?",
+        )
+        .bind(identity)
+        .bind(identity)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT MAX(part.stream_ordering) FROM (SELECT e.stream_ordering FROM events e
+              WHERE {SELECTED} ORDER BY e.stream_ordering LIMIT ?) part"
+        )))
+        .bind(pk)
+        .bind(old.before)
+        .bind(old.after)
+        .bind(old.before)
+        .bind(old.older_than)
+        .bind(old.preserve_server)
+        .bind(old.preserve_server)
+        .bind(events)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// Deletes the old history of a room, or without that the room.
+    async fn purge_room_events(
+        &self,
+        room: &RoomId,
+        history: Option<&OldHistory<'_>>,
     ) -> Result<u64> {
+        let (after, before) = history.map(|old| (old.after, old.before)).unzip();
+        let older_than = history.map(|old| old.older_than);
+        let preserve_server = history.and_then(|old| old.preserve_server);
         let mut tx = self.pool.begin().await?;
         let identity = room.as_str().as_bytes();
         streams::lock(&mut tx, SyncStream::Events).await?;
@@ -43,31 +74,13 @@ impl MySqlStore {
         .bind(identity)
         .fetch_optional(&mut *tx)
         .await?;
-        if before.is_some() {
-            let last: Option<StreamOrdering> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                "SELECT MAX(e.stream_ordering) FROM events e WHERE {SELECTED}"
-            )))
-            .bind(pk)
-            .bind(before)
-            .bind(before)
-            .bind(older_than)
-            .bind(preserve_server)
-            .bind(preserve_server)
-            .fetch_one(&mut *tx)
-            .await?;
-            let Some(last) = last else {
-                tx.commit().await?;
-                return Ok(0);
-            };
-            // The statements below need not read what is newer.
-            before = Some(last + 1);
-        } else {
+        if history.is_none() {
             streams::lock(&mut tx, SyncStream::AccountData).await?;
         }
         streams::lock(&mut tx, SyncStream::Receipts).await?;
         streams::lock(&mut tx, SyncStream::ThreadSubscriptions).await?;
-        outbox::prune(&mut tx, room, pk, before, older_than, preserve_server).await?;
-        if before.is_none() {
+        outbox::prune(&mut tx, room, pk, history).await?;
+        if history.is_none() {
             sqlx::query(
                 "UPDATE federation_outbox q JOIN events e
                     ON e.event_hash=UNHEX(SHA2(q.event_id,256)) AND e.event_id=q.event_id
@@ -91,6 +104,7 @@ impl MySqlStore {
             sqlx::query(sqlx::AssertSqlSafe(format!("{statement} WHERE {SELECTED}")))
                 .bind(pk)
                 .bind(before)
+                .bind(after)
                 .bind(before)
                 .bind(older_than)
                 .bind(preserve_server)
@@ -98,7 +112,7 @@ impl MySqlStore {
                 .execute(&mut *tx)
                 .await?;
         }
-        if before.is_none() {
+        if history.is_none() {
             delete_room_records(&mut tx, identity, pk).await?;
         } else {
             for statement in [
@@ -118,6 +132,7 @@ impl MySqlStore {
                     .bind(identity)
                     .bind(pk)
                     .bind(before)
+                    .bind(after)
                     .bind(before)
                     .bind(older_than)
                     .bind(preserve_server)
@@ -128,13 +143,14 @@ impl MySqlStore {
         }
         // Pairs of a redaction and the event it redacted.
         let mut redacted = Vec::new();
-        if before.is_some() {
+        if history.is_some() {
             let mut rows = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(format!(
                 "SELECT CONVERT(e.event_id USING utf8mb4), e.json FROM events e
                   WHERE e.original_json IS NOT NULL AND {SELECTED}"
             )))
             .bind(pk)
             .bind(before)
+            .bind(after)
             .bind(before)
             .bind(older_than)
             .bind(preserve_server)
@@ -151,6 +167,7 @@ impl MySqlStore {
         )))
         .bind(pk)
         .bind(before)
+        .bind(after)
         .bind(before)
         .bind(older_than)
         .bind(preserve_server)
@@ -176,7 +193,7 @@ impl MySqlStore {
             .execute(&mut *tx)
             .await?;
         }
-        if before.is_none()
+        if history.is_none()
             && let Some(pk) = pk
         {
             // InnoDB enforces the self-reference immediately on each row.

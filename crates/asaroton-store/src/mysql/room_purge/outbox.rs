@@ -6,7 +6,7 @@ use sqlx::{MySql, Transaction, types::Json};
 
 use super::SELECTED;
 use crate::{
-    Result, Ts,
+    OldHistory, Result,
     room_receipts::{receipt_targets, remove_receipts},
 };
 
@@ -14,9 +14,7 @@ pub(super) async fn prune(
     tx: &mut Transaction<'_, MySql>,
     room: &RoomId,
     pk: Option<i64>,
-    before: Option<i64>,
-    older_than: Ts,
-    preserve_server: Option<&str>,
+    history: Option<&OldHistory<'_>>,
 ) -> Result<()> {
     let high: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id),0) FROM federation_outbox")
         .fetch_one(&mut **tx)
@@ -29,7 +27,7 @@ pub(super) async fn prune(
           AND q.is_edu AND (q.edu_type='m.receipt' OR (? AND q.edu_type='m.typing')))",
     )
     .bind(high)
-    .bind(before.is_none())
+    .bind(history.is_none())
     .fetch_all(&mut **tx)
     .await?;
     destinations.sort_unstable();
@@ -49,7 +47,7 @@ pub(super) async fn prune(
             .bind(dest)
             .bind(after)
             .bind(high)
-            .bind(before.is_none())
+            .bind(history.is_none())
             .fetch_all(&mut **tx)
             .await?;
             if rows.is_empty() {
@@ -72,7 +70,7 @@ pub(super) async fn prune(
                     let Some(receipts) = content.get_mut(room.as_str()) else {
                         continue;
                     };
-                    if let Some(cutoff) = before {
+                    if let Some(old) = history {
                         let targets = receipt_targets(receipts);
                         let sql=format!("SELECT CONVERT(e.event_id USING utf8mb4)
                             FROM events e JOIN JSON_TABLE(?, '$[*]' COLUMNS(
@@ -82,11 +80,12 @@ pub(super) async fn prune(
                         let deleted: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
                             .bind(Json(&targets))
                             .bind(pk)
-                            .bind(cutoff)
-                            .bind(cutoff)
-                            .bind(older_than)
-                            .bind(preserve_server)
-                            .bind(preserve_server)
+                            .bind(old.before)
+                            .bind(old.after)
+                            .bind(old.before)
+                            .bind(old.older_than)
+                            .bind(old.preserve_server)
+                            .bind(old.preserve_server)
                             .fetch_all(&mut **tx)
                             .await?;
                         if deleted.is_empty() {

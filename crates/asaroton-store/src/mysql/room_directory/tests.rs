@@ -10,8 +10,9 @@ use sqlx::{Connection, MySqlConnection};
 
 use crate as asaroton_store;
 use crate::{
-    AccountDataStore, CurrentStateDelta, EventState, FederationStore, OutboxKind, PersistEvent,
-    Receipt, RoomAlias, RoomInfo, StateStore, ThreadSubscriptionStore, mysql::MySqlStore,
+    AccountDataStore, CurrentStateDelta, EventState, FederationStore, OldHistory, OutboxKind,
+    PersistEvent, Receipt, RoomAlias, RoomInfo, StateStore, ThreadSubscriptionStore,
+    mysql::MySqlStore,
 };
 include!("../../../tests/fixtures/room_directory.rs");
 include!("../../../tests/fixtures/user_directory.rs");
@@ -625,7 +626,7 @@ async fn exercise(db: &MySqlStore, f: &Data) {
     db.subscribe_thread(user, b, old, true).await.unwrap();
     let tokens = db.stream_positions().await.unwrap();
     sqlx::raw_sql("CREATE TRIGGER stop_purge BEFORE DELETE ON events FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='rollback'").execute(&db.pool).await.unwrap();
-    assert!(db.purge_history(a, 9).await.is_err());
+    assert!(db.purge_history(a, &OldHistory::before(9)).await.is_err());
     assert_eq!(
         db.get_thread_subscription(user, a, old)
             .await
@@ -640,8 +641,14 @@ async fn exercise(db: &MySqlStore, f: &Data) {
         .execute(&db.pool)
         .await
         .unwrap();
-    assert_eq!(db.purge_history(a, 9).await.unwrap(), 1);
-    assert_eq!(db.purge_history(a, 9).await.unwrap(), 0);
+    assert_eq!(
+        db.purge_history(a, &OldHistory::before(9)).await.unwrap(),
+        1
+    );
+    assert_eq!(
+        db.purge_history(a, &OldHistory::before(9)).await.unwrap(),
+        0
+    );
     assert!(
         db.get_thread_subscription(user, a, old)
             .await

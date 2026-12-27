@@ -429,27 +429,19 @@ pub trait RoomStore: Send + Sync {
     /// The room's events that are still queued for other servers are kept there
     /// ([`KEPT_PDU`]): its last ones say that our users left.
     async fn purge_room(&self, room_id: &RoomId) -> Result<()>;
-    /// Delete non-state events of a room with a stream position below `before` (keeping
-    /// forward extremities); returns how many were deleted. Redactions of them that stay are
-    /// applied again if other servers give those events back.
-    async fn purge_history(&self, room_id: &RoomId, before: StreamOrdering) -> Result<u64> {
-        self.purge_history_filtered(room_id, before, None).await
-    }
-    /// Keep events sent by users of this server when `preserve_server` is set.
-    async fn purge_history_filtered(
+    /// Where to stop for `old` to hold no more than `events` that go: at the position of the last
+    /// of them. `None` if nothing in it goes.
+    async fn old_history_end(
         &self,
         room_id: &RoomId,
-        before: StreamOrdering,
-        preserve_server: Option<&str>,
-    ) -> Result<u64>;
-    /// The same for what is older than `ts`: the time in the event and the moment it came here
-    /// both lie before it. The server that sends an event chooses the first.
-    async fn purge_history_older_than(
-        &self,
-        room_id: &RoomId,
-        ts: Ts,
-        preserve_server: Option<&str>,
-    ) -> Result<u64>;
+        old: &OldHistory<'_>,
+        events: i64,
+    ) -> Result<Option<StreamOrdering>>;
+    /// Delete the non-state events of a room that are in `old` (keeping forward extremities);
+    /// returns how many were deleted. Redactions of them that stay are applied again if other
+    /// servers give those events back. Everybody who writes waits for it, so a caller takes a
+    /// large room in parts ([`old_history_end`](Self::old_history_end)).
+    async fn purge_history(&self, room_id: &RoomId, old: &OldHistory<'_>) -> Result<u64>;
 
     async fn create_alias(&self, alias: RoomAlias) -> Result<()>;
     async fn get_alias(&self, alias: &RoomAliasId) -> Result<Option<RoomAlias>>;

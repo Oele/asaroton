@@ -2,19 +2,44 @@
 
 use super::SqliteStore;
 use crate::room_receipts::{receipt_targets, remove_receipts};
-use crate::{Result, StreamOrdering, Ts, redactions::redacted_by};
+use crate::{OldHistory, Result, StreamOrdering, redactions::redacted_by};
 use futures::TryStreamExt;
 use ruma::RoomId;
 use serde_json::Value;
 use sqlx::{SqliteConnection, types::Json};
 
+/// Which events go when old history (?2 to ?5) of a room (?1) is purged.
+const OLD_HISTORY: &str = "room_id = ?1 AND stream_ordering > ?2 AND stream_ordering < ?3
+    AND origin_server_ts < ?4 AND received_ts < ?4
+    AND (?5 IS NULL OR substr(sender, instr(sender,':')+1) <> ?5) AND state_key IS NULL
+    AND event_id NOT IN (SELECT event_id FROM forward_extremities WHERE room_id = ?1)";
+
 impl SqliteStore {
+    pub(super) async fn old_history_end(
+        &self,
+        room: &RoomId,
+        old: &OldHistory<'_>,
+        events: i64,
+    ) -> Result<Option<StreamOrdering>> {
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT max(stream_ordering) FROM (SELECT stream_ordering FROM events
+              WHERE {OLD_HISTORY} ORDER BY stream_ordering LIMIT ?6)"
+        )))
+        .bind(room.as_str())
+        .bind(old.after)
+        .bind(old.before)
+        .bind(old.older_than)
+        .bind(old.preserve_server)
+        .bind(events)
+        .fetch_one(&self.readers)
+        .await?)
+    }
+
+    /// Deletes the old history of a room, or without that the room.
     pub(super) async fn purge_room_events(
         &self,
         room: &RoomId,
-        before: Option<StreamOrdering>,
-        older_than: Ts,
-        preserve_server: Option<&str>,
+        history: Option<&OldHistory<'_>>,
     ) -> Result<u64> {
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let room = room.as_str();
@@ -23,25 +48,32 @@ impl SqliteStore {
         sqlx::query("CREATE TEMP TABLE purge_event_ids (event_id TEXT PRIMARY KEY) WITHOUT ROWID")
             .execute(&mut *tx)
             .await?;
-        let selected = sqlx::query(
-            "INSERT INTO purge_event_ids SELECT event_id FROM events WHERE room_id = ?1
-               AND (?2 IS NULL OR (stream_ordering < ?2 AND origin_server_ts < ?4 AND received_ts < ?4 AND (?3 IS NULL OR substr(sender, instr(sender,':')+1) <> ?3) AND state_key IS NULL AND event_id NOT IN
-                    (SELECT event_id FROM forward_extremities WHERE room_id = ?1)))",
-        )
-        .bind(room)
-        .bind(before)
-        .bind(preserve_server)
-        .bind(older_than)
-        .execute(&mut *tx)
-        .await?;
-
-        if before.is_some() && selected.rows_affected() == 0 {
-            tx.rollback().await?;
-            return Ok(0);
+        if let Some(old) = history {
+            let selected = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO purge_event_ids SELECT event_id FROM events WHERE {OLD_HISTORY}"
+            )))
+            .bind(room)
+            .bind(old.after)
+            .bind(old.before)
+            .bind(old.older_than)
+            .bind(old.preserve_server)
+            .execute(&mut *tx)
+            .await?;
+            if selected.rows_affected() == 0 {
+                tx.rollback().await?;
+                return Ok(0);
+            }
+        } else {
+            sqlx::query(
+                "INSERT INTO purge_event_ids SELECT event_id FROM events WHERE room_id = ?",
+            )
+            .bind(room)
+            .execute(&mut *tx)
+            .await?;
         }
         // Pairs of a redaction and the event it redacted.
         let mut redacted = Vec::new();
-        if before.is_some() {
+        if history.is_some() {
             let mut rows = sqlx::query_as::<_, (String, String)>(
                 "SELECT event_id, json FROM events
                   WHERE original_json IS NOT NULL AND event_id IN purge_event_ids",
@@ -51,7 +83,7 @@ impl SqliteStore {
                 redacted.extend(redacted_by(&json).map(|redaction| (redaction, event)));
             }
         }
-        if before.is_none() {
+        if history.is_none() {
             sqlx::query(
                 "UPDATE federation_outbox SET kind = 'edu', event_id = NULL, edu_json = json_object(
                     'edu_type', ?, 'content', json_object('pdu', e.json))
@@ -68,14 +100,17 @@ impl SqliteStore {
             "DELETE FROM events_awaiting_auth WHERE event_id IN purge_event_ids",
             "DELETE FROM federation_outbox WHERE event_id IN purge_event_ids",
             // 'event:<id>' is the reverse mapping; its value is an arbitrary client
-            // transaction identifier, and might equal another room's event ID.
-            "DELETE FROM event_txn_ids WHERE txn_id IN (SELECT 'event:' || event_id FROM purge_event_ids)
-                OR (txn_id NOT GLOB 'event:*' AND event_id IN purge_event_ids)",
+            // transaction identifier, and might equal another room's event ID. The mapping that
+            // it reverses has the same user and device.
+            "DELETE FROM event_txn_ids WHERE (user_id, device_id, txn_id) IN
+                (SELECT user_id, device_id, 'event:' || event_id FROM event_txn_ids
+                  WHERE event_id IN purge_event_ids)",
+            "DELETE FROM event_txn_ids WHERE txn_id NOT GLOB 'event:*' AND event_id IN purge_event_ids",
         ] {
             sqlx::query(stmt).execute(&mut *tx).await?;
         }
-        prune_queued_receipts(&mut tx, room, before.is_none()).await?;
-        if before.is_none() {
+        prune_queued_receipts(&mut tx, room, history.is_none()).await?;
+        if history.is_none() {
             for stmt in [
                 "DELETE FROM federation_outbox WHERE kind = 'edu' AND json_extract(edu_json,'$.edu_type') = 'm.typing'
                      AND json_extract(edu_json,'$.content.room_id') = ?",
@@ -108,11 +143,12 @@ impl SqliteStore {
             .execute(&mut *tx)
             .await?
             .rows_affected();
-        // The redactions that are still here wait for their events again.
+        // The redactions that are still here wait for their events again. CROSS JOIN: each is looked
+        // up, and not the whole room read for them.
         sqlx::query(
             "INSERT INTO waiting_redactions (event_id, redacts, reach)
              SELECT e.event_id, gone.value ->> 1, 'room' FROM json_each(?2) gone
-               JOIN events e ON e.event_id = gone.value ->> 0
+              CROSS JOIN events e ON e.event_id = gone.value ->> 0
               WHERE e.room_id = ?1 AND NOT e.rejected
              ON CONFLICT (event_id) DO NOTHING",
         )

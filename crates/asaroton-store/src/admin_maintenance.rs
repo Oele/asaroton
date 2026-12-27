@@ -36,6 +36,9 @@ pub trait MaintenanceStore: Send + Sync {
         action: &str,
         owner: &str,
     ) -> Result<bool>;
+    /// Keeps how far an active task is as its outcome.
+    async fn note_admin_task(&self, id: &str, owner: &str, outcome: &str) -> Result<()>;
+    /// Without an outcome, the one that was noted last stays.
     async fn finish_admin_task(
         &self,
         id: &str,
@@ -73,10 +76,18 @@ macro_rules! implement_queries {
                 }
             }
 
+            async fn note_admin_task(&self, id: &str, owner: &str, outcome: &str) -> Result<()> {
+                let mut sql = sqlx::QueryBuilder::<$db>::new("UPDATE admin_room_tasks SET outcome=");
+                sql.push_bind(outcome).push(" WHERE task_id=").push_bind(id)
+                    .push(" AND task_owner=").push_bind(owner).push(" AND status='active'");
+                sql.build().execute(&self.$write).await?;
+                Ok(())
+            }
+
             async fn finish_admin_task(&self, id: &str, owner: &str, status: &str,
                 outcome: Option<&str>, failure: Option<&str>) -> Result<bool> {
                 let mut sql = sqlx::QueryBuilder::<$db>::new("UPDATE admin_room_tasks SET status=");
-                sql.push_bind(status).push(", outcome=").push_bind(outcome)
+                sql.push_bind(status).push(", outcome=COALESCE(").push_bind(outcome).push(", outcome)")
                     .push(", failure=").push_bind(failure).push(", updated_ms=").push_bind(crate::now_ts())
                     .push(", active_room=NULL WHERE task_id=").push_bind(id)
                     .push(" AND task_owner=").push_bind(owner)

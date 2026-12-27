@@ -197,6 +197,40 @@ pub struct PublicRoomText {
     pub room_type: Option<String>,
 }
 
+/// Which events of a room are old enough for a purge.
+#[derive(Clone, Copy, Debug)]
+pub struct OldHistory<'a> {
+    /// Those that lie after this stream position,
+    pub after: StreamOrdering,
+    /// and before this one,
+    pub before: StreamOrdering,
+    /// and are older than this: the time in the event and the moment it came here both lie before
+    /// it. The server that sends an event chooses the first.
+    pub older_than: Ts,
+    /// Without those that users of this server sent.
+    pub preserve_server: Option<&'a str>,
+}
+
+impl OldHistory<'_> {
+    /// Everything before a stream position.
+    pub fn before(position: StreamOrdering) -> Self {
+        Self {
+            after: StreamOrdering::MIN,
+            before: position,
+            older_than: Ts::MAX,
+            preserve_server: None,
+        }
+    }
+
+    /// Everything older than this.
+    pub fn older_than(ts: Ts) -> Self {
+        Self {
+            older_than: ts,
+            ..Self::before(StreamOrdering::MAX)
+        }
+    }
+}
+
 /// A room as the public room directory shows it, from its current state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirectoryRoom {

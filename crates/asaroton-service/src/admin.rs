@@ -1,7 +1,11 @@
 //! Server administration: room deletion, history purging and retention.
 
-use std::time::Duration;
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
 
+use asaroton_store::OldHistory;
 use ruma::{
     OwnedRoomId, OwnedUserId, RoomId, UserId,
     events::{StateEventType, TimelineEventType, room::member::MembershipState},
@@ -10,8 +14,12 @@ use serde_json::{Value, json};
 
 use crate::{
     Error, Result, Services,
+    admin_tasks::AdminTask,
     rooms::{LocalEvent, membership::join_rule, pipeline::RoomContext, power},
 };
+
+/// How many events of a purge go at a time.
+const PURGE_PART: i64 = 500;
 
 /// What deleting a room did.
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -352,14 +360,44 @@ impl Services {
         Ok(out)
     }
 
-    /// Delete the room's non-state history older than `ts` (milliseconds), by the time in the
-    /// events and by when they came here.
-    pub async fn purge_history_older_than(&self, room_id: &RoomId, ts: i64) -> Result<u64> {
-        let _guard = self.lock_room(room_id).await;
-        Ok(self
+    /// Delete old non-state history of a room, part by part: who sends a message to the room, or on
+    /// SQLite writes anything, waits for one part and not for all of it. What an error or a stop
+    /// leaves goes with the next purge. `task` is told how far it is.
+    pub async fn purge_history(
+        &self,
+        room_id: &RoomId,
+        mut old: OldHistory<'_>,
+        task: Option<&AdminTask>,
+    ) -> Result<u64> {
+        // What comes during the purge is not old.
+        old.before = old
+            .before
+            .min(self.store.max_stream_ordering().await?.saturating_add(1));
+        let mut deleted = 0;
+        while let Some(end) = self
             .store
-            .purge_history_older_than(room_id, ts, None)
-            .await?)
+            .old_history_end(room_id, &old, PURGE_PART)
+            .await?
+        {
+            let part = OldHistory {
+                before: end + 1,
+                ..old
+            };
+            let started = Instant::now();
+            {
+                let _guard = self.lock_room(room_id).await;
+                deleted += self.store.purge_history(room_id, &part).await?;
+            }
+            old.after = end;
+            let took = started.elapsed();
+            if let Some(task) = task {
+                let outcome = json!({"deleted_events": deleted}).to_string();
+                task.note(self.store.as_ref(), &outcome).await;
+            }
+            // Others get as much of the database as this does.
+            tokio::time::sleep(took.min(Duration::from_secs(1))).await;
+        }
+        Ok(deleted)
     }
 
     /// One pass of message retention: rooms with an `m.room.retention` policy lose events
@@ -367,22 +405,26 @@ impl Services {
     pub async fn apply_retention_policies(&self, policy: &RetentionPolicy) -> Result<u64> {
         let default_max_lifetime_ms = policy.default_max_lifetime_ms;
         let mut total = 0;
-        let mut rooms: Vec<OwnedRoomId> =
-            self.store.rooms_with_state_type("m.room.retention").await?;
+        let mut rooms =
+            BTreeSet::from_iter(self.store.rooms_with_state_type("m.room.retention").await?);
         if default_max_lifetime_ms.is_some() {
             // A server-wide default applies to every room we know.
             let (all, _) = self.store.list_rooms(None, i64::MAX, 0).await?;
-            for r in all {
-                if !rooms.contains(&r.room_id) {
-                    rooms.push(r.room_id);
-                }
-            }
+            rooms.extend(all.into_iter().map(|r| r.room_id));
         }
         let now = asaroton_store::now_ts();
         for room_id in rooms {
-            let room_policy = self
+            let room_policy = match self
                 .state_content(&room_id, &StateEventType::from("m.room.retention"), "")
-                .await?;
+                .await
+            {
+                Ok(content) => content,
+                // The other rooms have their turn all the same.
+                Err(e) => {
+                    tracing::warn!(%room_id, error = %e, "could not read the retention policy");
+                    continue;
+                }
+            };
             // A room's own lifetime is clamped into the server's allowed range (MSC1763):
             // anyone who may set `m.room.retention` on any server in the room would otherwise
             // purge our copy of its history at will (tracker #117). The server's own default is
@@ -398,7 +440,7 @@ impl Services {
                 continue;
             };
             match self
-                .purge_history_older_than(&room_id, now - max_lifetime)
+                .purge_history(&room_id, OldHistory::older_than(now - max_lifetime), None)
                 .await
             {
                 Ok(n) => total += n,

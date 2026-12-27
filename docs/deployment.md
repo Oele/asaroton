@@ -97,6 +97,10 @@ The server applies all seven even when optional OAuth and registration features 
 disabled. The `migrate` command also applies pending migrations. For the effect of
 migration 0038 on existing sessions, see [Administrative sessions](#administrative-sessions).
 
+Migration 0064 (SQLite: 0050) indexes `event_txn_ids`, which has two rows for every message that
+a client of this server sent. The server answers when that is done: with three million rows after
+28 seconds on PostgreSQL and a busy disk, and after 3 seconds on SQLite.
+
 For systemd deployments, update the receiver on each target host from the tested checkout.
 An administrator can run `deploy/systemd/install-deploy.sh` as root without arguments to
 update an existing installation. This preserves the existing settings and SSH keys.

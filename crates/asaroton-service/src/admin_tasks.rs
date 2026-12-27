@@ -37,6 +37,13 @@ pub struct AdminTask {
 }
 
 impl AdminTask {
+    /// Notes how far the work is, for who asks. Work does not end because this cannot be written.
+    pub async fn note(&self, store: &dyn Store, outcome: &str) {
+        if let Err(e) = store.note_admin_task(&self.id, &self.owner, outcome).await {
+            tracing::warn!(task_id=%self.id, error=%e, "could not note how far an operator task is");
+        }
+    }
+
     pub async fn finish(
         &self,
         store: &dyn Store,

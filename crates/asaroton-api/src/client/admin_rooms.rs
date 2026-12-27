@@ -9,6 +9,8 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use asaroton_store::OldHistory;
+
 use super::admin::{JsonBody, parse_room, require_admin, respond, room_info};
 use crate::{AppState, Error};
 
@@ -130,8 +132,13 @@ async fn finish_task(
             )
         }
     };
-    task.finish(s.store.as_ref(), status, outcome.as_deref(), error)
-        .await?;
+    if let Err(e) = task
+        .finish(s.store.as_ref(), status, outcome.as_deref(), error)
+        .await
+    {
+        tracing::warn!(task_id=%task.id, error=%e, "could not keep how an operator room task ended");
+        return Err(e.into());
+    }
     result
 }
 
@@ -307,12 +314,6 @@ pub(super) async fn purge_history(
     respond(purge(&s, &headers, &room, None, &body).await)
 }
 
-/// What a purge goes by: the order of the room, or the time.
-enum Cutoff {
-    Position(asaroton_store::StreamOrdering),
-    Time(i64),
-}
-
 async fn purge(
     s: &AppState,
     headers: &HeaderMap,
@@ -334,7 +335,7 @@ async fn purge(
     let cutoff = if let Some(event) = event {
         let id = ruma::OwnedEventId::try_from(event)
             .map_err(|_| Error::invalid_param("The cutoff must be a Matrix event ID."))?;
-        Cutoff::Position(
+        OldHistory::before(
             s.store
                 .get_event(&id)
                 .await?
@@ -350,41 +351,23 @@ async fn purge(
             .ok_or_else(|| {
                 Error::invalid_param("Specify the cutoff as milliseconds since the Unix epoch.")
             })?;
-        Cutoff::Time(ts)
+        OldHistory::older_than(ts)
     };
     let task = start_task(s, &room, "purge").await?;
     let id = task.id.clone();
     let services = s.clone();
-    // Complete a submitted purge even if the caller disconnects during the request.
-    let outcome = tokio::spawn(async move {
-        let result: crate::Result<Value> = async {
-            let _guard = services.lock_room(&room).await;
-            let preserve = (!local).then_some(services.config.server_name.as_str());
-            let deleted = match cutoff {
-                Cutoff::Position(before) => {
-                    services
-                        .store
-                        .purge_history_filtered(&room, before, preserve)
-                        .await?
-                }
-                Cutoff::Time(ts) => {
-                    services
-                        .store
-                        .purge_history_older_than(&room, ts, preserve)
-                        .await?
-                }
-            };
-            Ok(json!({"deleted_events":deleted}))
-        }
-        .await;
-        finish_task(&services, &task, result).await
-    })
-    .await
-    .map_err(|_| Error::internal("The history task stopped unexpectedly."))??;
-    Ok((
-        StatusCode::OK,
-        json!({"purge_id":id, "status":"complete", "deleted_events":outcome["deleted_events"]}),
-    ))
+    tokio::spawn(async move {
+        let old = OldHistory {
+            preserve_server: (!local).then_some(services.config.server_name.as_str()),
+            ..cutoff
+        };
+        let result = services.purge_history(&room, old, Some(&task)).await;
+        let result = result
+            .map(|deleted| json!({"deleted_events": deleted}))
+            .map_err(Error::from);
+        let _ = finish_task(&services, &task, result).await;
+    });
+    Ok((StatusCode::OK, json!({"purge_id": id})))
 }
 
 pub(super) async fn purge_status(
@@ -402,6 +385,11 @@ pub(super) async fn purge_status(
                 .filter(|t| t.action == "purge")
                 .ok_or_else(|| Error::not_found("No history operation has that identifier."))?;
             let mut result = json!({"status":t.status});
+            if let Some(data) = &t.outcome {
+                let outcome: Value = serde_json::from_str(data)
+                    .map_err(|_| Error::internal("The saved purge outcome is unreadable."))?;
+                result["deleted_events"] = outcome["deleted_events"].clone();
+            }
             if let Some(error) = t.failure {
                 result["error"] = json!(error);
             }
