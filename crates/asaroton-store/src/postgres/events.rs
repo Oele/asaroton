@@ -706,7 +706,7 @@ fn relation_of(pdu: &Pdu) -> Option<(String, String)> {
 /// Same, from an event's stored JSON.
 #[cfg(any(feature = "sqlite", feature = "mysql"))]
 pub(crate) fn relation_of_json(json: &str) -> Option<(String, String)> {
-    let event: serde_json::Value = serde_json::from_str(json).ok()?;
+    let event: serde_json::Value = asaroton_core::canonical::value_from_stored(json).ok()?;
     relation_in(event.get("content")?)
 }
 
@@ -732,7 +732,7 @@ pub fn search_text_of(pdu: &Pdu) -> Option<String> {
 
 /// Same, from an event's stored JSON.
 pub(crate) fn search_text_of_json(json: &str) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let v: serde_json::Value = asaroton_core::canonical::value_from_stored(json).ok()?;
     let ty = v.get("type")?.as_str()?.to_owned();
     search_text_for(&ty, v.get("content")?)
 }

@@ -5,7 +5,7 @@
 //! these helpers convert to and from `serde_json` and bytes.
 
 use ruma::{CanonicalJsonObject, CanonicalJsonValue, canonical_json::try_from_json_map};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result};
 
@@ -13,6 +13,64 @@ use crate::{Error, Result};
 const OBJECT: usize = 640;
 /// Memory that any other value takes, or a key.
 const VALUE: usize = 64;
+
+/// How many levels of arrays and objects a client's request may have, and the content of an event
+/// of ours. Far more than anybody uses, and far from where readers of JSON give up (128 levels
+/// here, 100 in MySQL): on its way a value is wrapped in an event or EDU and in a transaction.
+pub const MAX_LEVELS: usize = 64;
+
+/// How many levels an event may have in our own storage. Another server's may have come with 127,
+/// and its redaction is put into it.
+const MAX_STORED_LEVELS: usize = 200;
+
+/// How many levels of arrays and objects the JSON text `json` has.
+pub fn levels(json: &[u8]) -> usize {
+    let (mut level, mut most, mut in_text, mut escaped) = (0_usize, 0, false, false);
+    for byte in json {
+        if in_text {
+            in_text = escaped || *byte != b'"';
+            escaped = !escaped && *byte == b'\\';
+            continue;
+        }
+        match byte {
+            b'"' => in_text = true,
+            b'{' | b'[' => {
+                level += 1;
+                most = most.max(level);
+            }
+            b'}' | b']' => level = level.saturating_sub(1),
+            _ => {}
+        }
+    }
+    most
+}
+
+/// Whether `value` has a canonical form and at most `levels` levels: what is sent to another
+/// server is signed in that form.
+pub fn check(value: &serde_json::Value, levels: usize) -> Result<()> {
+    use serde_json::Value;
+    let inside = || {
+        levels
+            .checked_sub(1)
+            .ok_or_else(|| Error::NoCanonicalForm("The JSON is nested too deep.".to_owned()))
+    };
+    match value {
+        Value::Number(n) if n.as_i64().is_none_or(|n| ruma::Int::try_from(n).is_err()) => {
+            Err(Error::NoCanonicalForm(format!(
+                "Numbers must be integers of at most 2^53 - 1 here: {n} is not."
+            )))
+        }
+        Value::Array(items) => {
+            let inside = inside()?;
+            items.iter().try_for_each(|item| check(item, inside))
+        }
+        Value::Object(fields) => {
+            let inside = inside()?;
+            fields.values().try_for_each(|field| check(field, inside))
+        }
+        _ => Ok(()),
+    }
+}
 
 /// About what the JSON text `json` takes in memory once it is read as values, at most.
 pub fn memory_as_values(json: &[u8]) -> usize {
@@ -66,6 +124,25 @@ pub fn from_slice(bytes: &[u8]) -> Result<CanonicalJsonObject> {
 /// Parse a JSON string into a canonical JSON object.
 pub fn from_str(s: &str) -> Result<CanonicalJsonObject> {
     from_slice(s.as_bytes())
+}
+
+/// Parse an event as our own storage has it, which may be nested deeper than one that arrives.
+pub fn from_stored(json: &str) -> Result<CanonicalJsonObject> {
+    from_json_value(value_from_stored(json)?)
+}
+
+/// [`from_stored`], as a `serde_json::Value`.
+pub fn value_from_stored(json: &str) -> Result<serde_json::Value> {
+    match serde_json::from_str(json) {
+        Err(_) if (128..=MAX_STORED_LEVELS).contains(&levels(json.as_bytes())) => {
+            let mut parser = serde_json::Deserializer::from_str(json);
+            parser.disable_recursion_limit();
+            let value = serde_json::Value::deserialize(&mut parser)?;
+            parser.end()?;
+            Ok(value)
+        }
+        read => Ok(read?),
+    }
 }
 
 /// Convert a `serde_json::Value` (which must be an object) into a canonical JSON object.
@@ -160,6 +237,63 @@ mod tests {
     #[test]
     fn rejects_floats() {
         assert!(from_str(r#"{"a": 1.5}"#).is_err());
+    }
+
+    /// An object with this many levels, an even number.
+    fn nested(levels: usize) -> String {
+        format!(
+            "{}1{}",
+            r#"{"a":["#.repeat(levels / 2),
+            "]}".repeat(levels / 2)
+        )
+    }
+
+    #[test]
+    fn what_has_no_canonical_form_is_told_apart() {
+        let field = |json: &str| -> serde_json::Value {
+            serde_json::from_str(&format!(r#"{{"a":[{json}]}}"#)).unwrap()
+        };
+        for good in [
+            "0",
+            "9007199254740991",
+            "-9007199254740991",
+            r#""1.5""#,
+            "null",
+        ] {
+            assert!(check(&field(good), 2).is_ok(), "{good}");
+            assert!(from_json_value(field(good)).is_ok(), "{good}");
+        }
+        for bad in [
+            "1.5",
+            "1.0",
+            "1e3",
+            "9007199254740992",
+            "-9007199254740992",
+            "18446744073709551615",
+        ] {
+            assert!(check(&field(bad), 2).is_err(), "{bad}");
+            assert!(from_json_value(field(bad)).is_err(), "{bad}");
+        }
+        let deep = serde_json::from_str(&nested(8)).unwrap();
+        assert!(check(&deep, 8).is_ok() && check(&deep, 7).is_err());
+    }
+
+    #[test]
+    fn levels_are_counted_outside_texts() {
+        assert_eq!(levels(b"1"), 0);
+        assert_eq!(levels(nested(8).as_bytes()), 8);
+        assert_eq!(levels(br#"[{"[[[": "\"[[["}, [{}], "\\"]"#), 3);
+    }
+
+    #[test]
+    fn a_stored_event_is_read_also_when_it_is_nested_deeper_than_one_that_arrives() {
+        for deep in [126, 128, MAX_STORED_LEVELS] {
+            let object = from_stored(&nested(deep)).unwrap();
+            assert_eq!(to_string(&object), nested(deep));
+        }
+        assert!(from_str(&nested(128)).is_err());
+        assert!(from_stored(&nested(MAX_STORED_LEVELS + 2)).is_err());
+        assert!(from_stored(&format!("{}}}", nested(128))).is_err());
     }
 
     #[test]

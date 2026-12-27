@@ -372,9 +372,14 @@ pub async fn make_join(
     Ok(resp)
 }
 
-/// The event in a request's body. What is no JSON object, or has a number that an event may not
-/// have, is the other server's mistake.
+/// The membership event in a request's body. What is no JSON object, or has a number that an event
+/// may not have, is the other server's mistake. The event is in no room yet and this server passes
+/// it on: one that is nested deeper than those of our own users is not taken.
 fn event_in(raw: &serde_json::value::RawValue) -> Result<CanonicalJsonObject> {
+    use asaroton_core::canonical::{MAX_LEVELS, levels};
+    if levels(raw.get().as_bytes()) > MAX_LEVELS + 1 {
+        return Err(Error::bad_json("The event is nested too deep."));
+    }
     asaroton_federation::receive::event_object(raw.get()).map_err(|e| match e {
         asaroton_federation::Error::Rejected(why) => Error::matrix(
             ruma::api::error::ErrorKind::TooLarge,

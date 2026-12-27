@@ -408,7 +408,7 @@ impl TryFrom<EventRow> for StoredEvent {
         let rules = room_version::rules(&row.version()?)?;
         let event_id = ruma::OwnedEventId::try_from(row.event_id.as_str())
             .map_err(|e| Error::Corrupt(format!("event id: {e}")))?;
-        let raw = asaroton_core::canonical::from_str(&row.json)?;
+        let raw = asaroton_core::canonical::from_stored(&row.json)?;
         let pdu = Pdu::from_canonical_trusted(raw, &rules, event_id)?.with_rejected(row.rejected);
         Ok(StoredEvent {
             pdu,

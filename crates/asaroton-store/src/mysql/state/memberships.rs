@@ -31,7 +31,7 @@ pub(super) async fn project(
     .bind(room)
     .fetch_one(&mut *conn)
     .await?;
-    let json: serde_json::Value = serde_json::from_str(&json)?;
+    let json: serde_json::Value = asaroton_core::canonical::value_from_stored(&json)?;
     let text = |field: &str| json["content"][field].as_str().map(|s| s.replace('\0', ""));
     let Some(membership) = text("membership") else {
         return Ok(None);

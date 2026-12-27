@@ -62,7 +62,7 @@ impl TryFrom<GoneRow> for StoredEvent {
         let corrupt = |e: ruma::IdParseError| Error::Corrupt(format!("gone_rooms: {e}"));
         let version = RoomVersionId::try_from(row.room_version).map_err(corrupt)?;
         let event_id = OwnedEventId::try_from(row.event_id).map_err(corrupt)?;
-        let raw = asaroton_core::canonical::from_str(&row.json)?;
+        let raw = asaroton_core::canonical::from_stored(&row.json)?;
         Ok(StoredEvent {
             pdu: Pdu::from_canonical_trusted(raw, &room_version::rules(&version)?, event_id)?,
             stream_ordering: row.stream_ordering,

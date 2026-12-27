@@ -361,8 +361,14 @@ impl Services {
     pub fn build_local_event_locked(&self, ctx: &RoomContext, ev: LocalEvent) -> Result<Pdu> {
         let rules = ctx.rules.clone();
         // Spec: events are at most 65536 bytes; leave headroom for hashes, signatures, ids.
-        if asaroton_core::canonical::to_string(&ev.content).len() > MAX_CONTENT_BYTES {
+        let content = asaroton_core::canonical::to_string(&ev.content);
+        if content.len() > MAX_CONTENT_BYTES {
             return Err(Error::event_too_large());
+        }
+        if asaroton_core::canonical::levels(content.as_bytes())
+            > asaroton_core::canonical::MAX_LEVELS
+        {
+            return Err(Error::bad_json("The event is nested too deep."));
         }
 
         // prev events and depth, as kept with the context
@@ -370,9 +376,7 @@ impl Services {
         let prev_refs = ctx.prev_refs.clone();
 
         // auth events from current state
-        let content_raw = serde_json::value::RawValue::from_string(
-            asaroton_core::canonical::to_string(&ev.content),
-        )?;
+        let content_raw = serde_json::value::RawValue::from_string(content)?;
         let auth_ids = auth::select_auth_events(
             &ev.event_type,
             &ev.sender,

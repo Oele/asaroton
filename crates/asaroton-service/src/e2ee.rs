@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use asaroton_core::canonical;
 use asaroton_store::OneTimeKeyRow;
 use ruma::{
     CanonicalJsonValue, DeviceId, OwnedDeviceId, OwnedServerName, OwnedUserId, ServerName, UserId,
@@ -181,6 +182,12 @@ pub(crate) fn prepare_key_upload(
         one_time_keys_refusal(one_time_keys).or_else(|| one_time_keys_refusal(fallback_keys))
     {
         return Err(Error::bad_json(why));
+    }
+    for key in (device_keys.into_iter())
+        .chain(one_time_keys.values())
+        .chain(fallback_keys.values())
+    {
+        canonical::check(key, canonical::MAX_LEVELS)?;
     }
     Ok((key_rows(one_time_keys)?, key_rows(fallback_keys)?))
 }
@@ -371,6 +378,7 @@ impl Services {
         ];
         for (ty, key) in &keys {
             let Some(key) = key else { continue };
+            canonical::check(key, canonical::MAX_LEVELS)?;
             if key.get("user_id").and_then(|v| v.as_str()) != Some(user_id.as_str()) {
                 return Err(Error::invalid_param(format!("{ty} key user_id mismatch")));
             }
@@ -740,6 +748,11 @@ impl Services {
         event_type: &str,
         messages: &BTreeMap<OwnedUserId, BTreeMap<String, Value>>,
     ) -> Result<()> {
+        // Also when it stays on this server: whether a message is right does not depend on where
+        // its devices are.
+        for content in messages.values().flat_map(BTreeMap::values) {
+            canonical::check(content, canonical::MAX_LEVELS)?;
+        }
         let mut rows = Vec::new();
         let mut recipients = Vec::new();
         // Remote recipients get one m.direct_to_device EDU per server.

@@ -242,6 +242,7 @@ async fn schedule_inner(
     }
     let room_id = ruma::OwnedRoomId::try_from(room_id)
         .map_err(|_| Error::invalid_param("Invalid room ID."))?;
+    crate::extract::check_client_json(body)?;
     let body: Value = serde_json::from_slice(body).map_err(|e| Error::bad_json(e.to_string()))?;
     let delay = body
         .get("delay_ms")

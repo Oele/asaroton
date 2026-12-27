@@ -41,7 +41,7 @@ pub(crate) fn entries(
         .map(|room| {
             let text = |event_type: &str, key: &str| {
                 let json = state.get(&(room.as_str(), event_type))?;
-                let event: Value = serde_json::from_str(json).ok()?;
+                let event: Value = asaroton_core::canonical::value_from_stored(json).ok()?;
                 event.get("content")?.get(key)?.as_str().map(str::to_owned)
             };
             DirectoryRoom {

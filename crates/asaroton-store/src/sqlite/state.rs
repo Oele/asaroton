@@ -162,7 +162,7 @@ async fn update_membership(
     let Some((raw, sender, ordering)) = row else {
         return Ok(None);
     };
-    let event: serde_json::Value = serde_json::from_str(&raw)?;
+    let event: serde_json::Value = asaroton_core::canonical::value_from_stored(&raw)?;
     let text = |field: &str| {
         event["content"][field]
             .as_str()
