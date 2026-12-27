@@ -1565,7 +1565,8 @@ pub trait FederationStore: FederationDiagnostics + Send + Sync {
     /// Thin out the queues of destinations that have been failing since before `failing_since`:
     /// of their PDUs only the newest per room stays, and of their EDUs only the newest change of
     /// each user's devices and of their cross-signing keys. That is enough for a server that
-    /// returns to fetch what it missed. Returns the number of rows deleted.
+    /// returns to fetch what it missed. It cannot fetch to-device messages, which carry the keys
+    /// of rooms: those queued since `failing_since` stay too. Returns the number of rows deleted.
     async fn prune_dead_outbox(&self, failing_since: Ts) -> Result<u64>;
     async fn destination_state(&self, destination: &ServerName) -> Result<DestinationState>;
     async fn set_destination_state(

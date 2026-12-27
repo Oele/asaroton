@@ -192,7 +192,7 @@ async fn check_device_keys(db: &dyn asaroton_store::Store) {
 }
 
 // Of what waits for a server that has been away for long, the newest change of each user's devices
-// and of their cross-signing keys stays.
+// and of their cross-signing keys stays, and the to-device messages that are not that old.
 async fn check_queue_of_dead_server(db: &dyn asaroton_store::Store) {
     use asaroton_store::{DestinationState, OutboxKind};
     use ruma::server_name;
@@ -208,20 +208,26 @@ async fn check_queue_of_dead_server(db: &dyn asaroton_store::Store) {
         edu("m.typing", "@ann:here.test", 4),
         edu(devices, "@ann:here.test", 5),
         edu(keys, "@ann:here.test", 6),
+        edu("m.direct_to_device", "@ann:here.test", 7),
+        edu("m.direct_to_device", "@ann:here.test", 8),
     ] {
         db.enqueue_edu(&[away.to_owned()], &edu).await.unwrap();
     }
     let state = DestinationState { failure_ts: Some(1), ..DestinationState::default() };
     db.set_destination_state(away, &state).await.unwrap();
-    db.prune_dead_outbox(2).await.unwrap();
-    db.prune_dead_outbox(2).await.unwrap();
-    let queued = db.outbox_for(away, 50, 50, &[]).await.unwrap();
-    let left: Vec<_> = queued
-        .into_iter()
-        .map(|item| match item.kind {
-            OutboxKind::Edu(edu) => edu["content"]["n"].as_u64(),
-            OutboxKind::Pdu(_) => None,
-        })
-        .collect();
-    assert_eq!(left, [Some(3), Some(5), Some(6)]);
+    let now = asaroton_store::now_ts();
+    for (failing_since, expected) in [(2, vec![3, 5, 6, 7, 8]), (now + 60_000, vec![3, 5, 6])] {
+        for _ in 0..2 {
+            db.prune_dead_outbox(failing_since).await.unwrap();
+            let queued = db.outbox_for(away, 50, 50, &[]).await.unwrap();
+            let left: Vec<_> = queued
+                .into_iter()
+                .filter_map(|item| match item.kind {
+                    OutboxKind::Edu(edu) => edu["content"]["n"].as_u64(),
+                    OutboxKind::Pdu(_) => None,
+                })
+                .collect();
+            assert_eq!(left, expected);
+        }
+    }
 }

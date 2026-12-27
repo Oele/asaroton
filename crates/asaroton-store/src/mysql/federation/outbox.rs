@@ -187,6 +187,7 @@ pub(super) async fn prune(store: &MySqlStore, failing_since: Ts) -> Result<u64> 
     Ok(sqlx::query(AssertSqlSafe(format!(
         "DELETE o FROM federation_outbox o JOIN (
             SELECT q.id, e.room_pk, q.edu_type IN ('m.device_list_update','m.signing_key_update') AS of_devices,
+                q.edu_type='m.direct_to_device' AND q.created_ts>=? AS waits,
                 ROW_NUMBER() OVER (
                     PARTITION BY q.destination_pk, e.room_pk, q.edu_type,
                         {user} ORDER BY q.id DESC
@@ -195,8 +196,10 @@ pub(super) async fn prune(store: &MySqlStore, failing_since: Ts) -> Result<u64> 
             LEFT JOIN events e ON e.event_hash=UNHEX(SHA2(q.event_id,256)) AND e.event_id=q.event_id
             WHERE d.failure_ts < ?
          ) ranked ON ranked.id=o.id
-         WHERE ranked.place>1 OR (ranked.room_pk IS NULL AND NOT COALESCE(ranked.of_devices,FALSE))"
+         WHERE ranked.waits IS NOT TRUE
+           AND (ranked.place>1 OR (ranked.room_pk IS NULL AND NOT COALESCE(ranked.of_devices,FALSE)))"
     )))
+    .bind(failing_since)
     .bind(failing_since)
     .execute(&store.pool)
     .await?

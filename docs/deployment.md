@@ -523,8 +523,8 @@ proxy; Asaroton answers them with an error when delegation is on. Clients discov
   asks; only a `400` or `403` answer discards it. A queued event or EDU without a canonical
   JSON form cannot be signed: it is left out, and logs an error with its row and type.
   Once an hour Asaroton forgets inbound transactions older than a day and, for destinations
-  that have been failing for a week, drops queued EDUs and all but the newest queued event
-  per room.
+  that have been failing for a week, drops of what is queued all but the newest event per
+  room, the newest news of each user's devices and the to-device messages of the last week.
 - Inbound federation: a transaction from another server that fails on a fault of this server
   (typically the database pool timing out) is answered with `500 M_UNKNOWN` and not noted as
   received, so that the other server sends it again; each such attempt logs a warning ("an

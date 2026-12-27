@@ -230,14 +230,13 @@ async fn pruning(db: &MySqlStore) {
         .await
         .unwrap();
     db.enqueue_edu(&destinations, &urgent()).await.unwrap();
+    newest.push(OutboxKind::Edu(urgent()));
     // MySQL itself cannot read JSON of more than 100 levels.
     let deep = (0..120).fold(json!(1), |inside, _| json!([inside]));
     for kind in ["m.direct_to_device", "m.device_list_update"] {
         let edu = json!({"edu_type":kind,"content":{"user_id":local,"deep":deep}});
         db.enqueue_edu(&destinations, &edu).await.unwrap();
-        if kind == "m.device_list_update" {
-            newest.push(OutboxKind::Edu(edu));
-        }
+        newest.push(OutboxKind::Edu(edu));
     }
     for (server, ts) in destinations.iter().zip([10, 99]) {
         db.set_destination_state(
@@ -250,7 +249,7 @@ async fn pruning(db: &MySqlStore) {
         .await
         .unwrap();
     }
-    assert_eq!(db.prune_dead_outbox(99).await.unwrap(), 5);
+    assert_eq!(db.prune_dead_outbox(99).await.unwrap(), 3);
     assert_eq!(db.prune_dead_outbox(99).await.unwrap(), 0);
     assert_eq!(
         pending(db, &destinations[0])
@@ -360,7 +359,7 @@ async fn verify(db: &MySqlStore) -> Vec<OutboxItem> {
             two.clone()
         ]
     );
-    assert_eq!(pending(db, server_name!("dead.test")).await.len(), 3);
+    assert_eq!(pending(db, server_name!("dead.test")).await.len(), 5);
     assert_eq!(pending(db, server_name!("threshold.test")).await.len(), 8);
     let id = txn_id();
     assert_eq!(

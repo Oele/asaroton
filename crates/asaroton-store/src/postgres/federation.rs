@@ -190,7 +190,8 @@ impl FederationStore for PostgresStore {
              )
              DELETE FROM federation_outbox o USING dead
              WHERE o.destination = dead.destination
-               AND NOT EXISTS (SELECT 1 FROM keep WHERE keep.id = o.id)",
+               AND NOT EXISTS (SELECT 1 FROM keep WHERE keep.id = o.id)
+               AND (o.created_ts >= $1 AND o.edu_json->>'edu_type' = 'm.direct_to_device') IS NOT TRUE",
         )
         .bind(failing_since)
         .execute(&self.pool)

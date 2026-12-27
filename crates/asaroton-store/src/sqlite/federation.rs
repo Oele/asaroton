@@ -144,7 +144,7 @@ impl FederationStore for SqliteStore {
     async fn prune_dead_outbox(&self, failing_since: Ts) -> Result<u64> {
         Ok(sqlx::query(
             "WITH dead AS (
-                 SELECT destination FROM federation_destinations WHERE failure_ts < ?
+                 SELECT destination FROM federation_destinations WHERE failure_ts < ?1
              ), keep AS MATERIALIZED (
                  SELECT MAX(o.id) AS id FROM federation_outbox o
                  JOIN dead ON dead.destination = o.destination
@@ -157,7 +157,8 @@ impl FederationStore for SqliteStore {
                  GROUP BY o.destination, o.edu_json ->> '$.edu_type', o.edu_json ->> '$.content.user_id'
              )
              DELETE FROM federation_outbox WHERE destination IN (SELECT destination FROM dead)
-               AND id NOT IN (SELECT id FROM keep)",
+               AND id NOT IN (SELECT id FROM keep)
+               AND (created_ts >= ?1 AND edu_json ->> '$.edu_type' = 'm.direct_to_device') IS NOT TRUE",
         )
         .bind(failing_since)
         .execute(&self.writer)
