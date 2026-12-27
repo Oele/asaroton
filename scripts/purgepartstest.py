@@ -8,6 +8,7 @@ A room has 1300 messages from a mock server. An administrator purges them:
   * the database refuses to delete one message of the third part. The purge ends as failed and says
     how many went before that; the others are still there, and so are the members and the
     newest message. Once the database deletes again, the next purge takes the rest;
+  * the database does not take the end of a purge. It is written as soon as the database does;
   * nothing of the deleted messages is left in the tables that go with them.
 
 Needs what scripts/fedlab.py needs.
@@ -32,6 +33,16 @@ def refuse(event_id):
     query(f"""CREATE FUNCTION lab_keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
         IF OLD.event_id = '{event_id}' THEN RAISE EXCEPTION 'lab keeps this event'; END IF; RETURN OLD; END $$;
         CREATE TRIGGER lab_keep BEFORE DELETE ON events FOR EACH ROW EXECUTE FUNCTION lab_keep()""")
+
+
+def refuse_the_end():
+    """The database does not take that a task has ended."""
+    if BACKEND != "postgres":
+        create_trigger("lab_no_end", "BEFORE UPDATE", "admin_room_tasks", "NEW.status <> 'active'", failure("lab keeps this task"))
+        return
+    query("""CREATE FUNCTION lab_no_end() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+        IF NEW.status <> 'active' THEN RAISE EXCEPTION 'lab keeps this task'; END IF; RETURN NEW; END $$;
+        CREATE TRIGGER lab_no_end BEFORE UPDATE ON admin_room_tasks FOR EACH ROW EXECUTE FUNCTION lab_no_end()""")
 
 
 def scenario(hs, peers):
@@ -105,6 +116,20 @@ def scenario(hs, peers):
     check(r == {"status": "complete", "deleted_events": MESSAGES - 1000}, f"the next purge takes the rest ({r})")
     history = room.history()
     check(not set(ids) & set(history) and room.state() == members, "only the messages went")
+
+    print("\n== the end of a purge that the database does not take at once")
+    room, ids = new_room()
+    say(room, "the newest")
+    refuse_the_end()
+    _, status = purge(room)
+    assert wait_for(lambda: status().get("deleted_events") == MESSAGES, 60)
+    time.sleep(1.5)
+    st, again = hs.req("POST", f"{PURGE}/{q(room.id)}", {"purge_up_to_ts": 0}, a)
+    check(status()["status"] == "active" and st == 400, f"it counts as active, and there is no second one next to it ({status()}, {st})")
+    drop_trigger("lab_no_end", "admin_room_tasks")
+    r = end(status)
+    check(r == {"status": "complete", "deleted_events": MESSAGES}, f"the end is written once the database takes it ({r})")
+    check(end(purge(room)[1])["status"] == "complete", "and the room can be purged again")
 
     print("\n== the tables that go with events")
     for table in ("event_edges", "event_auth", "event_search"):

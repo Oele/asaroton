@@ -5,11 +5,12 @@ use std::{
     io::ErrorKind,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::PathBuf,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
+    time::Duration,
 };
 
 use crate::{Error, Result, Services};
-use asaroton_store::Store;
+use asaroton_store::{DynStore, Store};
 
 fn identity(file: &File) -> Result<String> {
     // All participating processes on Linux see the same kernel boot ID. With no boot
@@ -44,23 +45,54 @@ impl AdminTask {
         }
     }
 
+    /// Writes how the work ended. Nobody can start other work on the same room or account until
+    /// that is written, so when the database does not take it now, it is asked again until it
+    /// does; the error is for who waits for an answer.
     pub async fn finish(
-        &self,
-        store: &dyn Store,
-        status: &str,
-        outcome: Option<&str>,
-        failure: Option<&str>,
+        self,
+        store: &DynStore,
+        status: &'static str,
+        outcome: Option<String>,
+        failure: Option<&'static str>,
     ) -> Result<()> {
-        if !store
-            .finish_admin_task(&self.id, &self.owner, status, outcome, failure)
-            .await?
-        {
-            return Err(Error::internal(
-                "The task reservation no longer belongs to this worker.",
-            ));
-        }
-        self.remove_file();
-        Ok(())
+        const LONGEST_PAUSE: Duration = Duration::from_mins(1);
+        let written = store
+            .finish_admin_task(&self.id, &self.owner, status, outcome.as_deref(), failure)
+            .await;
+        let error = match written {
+            Ok(true) => {
+                self.remove_file();
+                return Ok(());
+            }
+            Ok(false) => {
+                return Err(Error::internal(
+                    "The task reservation no longer belongs to this worker.",
+                ));
+            }
+            Err(error) => error,
+        };
+        tracing::warn!(task_id=%self.id, %error, "could not write how an operator task ended; trying again");
+        let store = Arc::clone(store);
+        tokio::spawn(async move {
+            let mut pause = Duration::from_secs(1);
+            loop {
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(LONGEST_PAUSE);
+                match store
+                    .finish_admin_task(&self.id, &self.owner, status, outcome.as_deref(), failure)
+                    .await
+                {
+                    // Also when nothing changed: an earlier try arrived after all.
+                    Ok(_) => break,
+                    Err(error) => {
+                        tracing::warn!(task_id=%self.id, %error, "still could not write how an operator task ended");
+                    }
+                }
+            }
+            self.remove_file();
+            tracing::info!(task_id=%self.id, "wrote how an operator task ended");
+        });
+        Err(error.into())
     }
 
     fn remove_file(&self) {

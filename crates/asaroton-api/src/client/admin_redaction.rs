@@ -147,12 +147,12 @@ async fn run_job(
     req: Request,
     rooms: Vec<OwnedRoomId>,
 ) {
-    let job = &task.id;
+    let job = task.id.clone();
     let mut failed = BTreeMap::new();
     let mut failure = None;
     for room in &rooms {
         if let Err(error) =
-            redact_room(&app, &operator, &target, job, &req, room, &mut failed).await
+            redact_room(&app, &operator, &target, &job, &req, room, &mut failed).await
         {
             tracing::warn!(%job, %error, "bulk redaction stopped");
             failure = Some("The job stopped before all rooms were processed.");
@@ -165,10 +165,7 @@ async fn run_job(
         "complete"
     };
     let outcome = json!({"failed_redactions": failed}).to_string();
-    if let Err(error) = task
-        .finish(app.store.as_ref(), state, Some(&outcome), failure)
-        .await
-    {
+    if let Err(error) = task.finish(&app.store, state, Some(outcome), failure).await {
         tracing::error!(%job, %error, "saving bulk redaction outcome");
     }
 }

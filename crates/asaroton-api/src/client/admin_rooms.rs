@@ -118,7 +118,7 @@ async fn start_task(
 
 async fn finish_task(
     s: &AppState,
-    task: &asaroton_service::admin_tasks::AdminTask,
+    task: asaroton_service::admin_tasks::AdminTask,
     result: crate::Result<Value>,
 ) -> crate::Result<Value> {
     let (status, outcome, error) = match &result {
@@ -132,13 +132,7 @@ async fn finish_task(
             )
         }
     };
-    if let Err(e) = task
-        .finish(s.store.as_ref(), status, outcome.as_deref(), error)
-        .await
-    {
-        tracing::warn!(task_id=%task.id, error=%e, "could not keep how an operator room task ended");
-        return Err(e.into());
-    }
+    task.finish(&s.store, status, outcome, error).await?;
     result
 }
 
@@ -187,18 +181,13 @@ async fn shutdown(
                 let outcome = json!(out).to_string();
                 let message =
                     "Some local members could not leave. Their room history was retained.";
-                task.finish(
-                    services.store.as_ref(),
-                    "failed",
-                    Some(&outcome),
-                    Some(message),
-                )
-                .await?;
+                task.finish(&services.store, "failed", Some(outcome), Some(message))
+                    .await?;
                 return Err(Error::unknown(message));
             }
             other => other.map(|out| json!(out)),
         };
-        finish_task(&services, &task, result).await
+        finish_task(&services, task, result).await
     });
     if background {
         Ok((StatusCode::OK, json!({"delete_id":id})))
@@ -365,7 +354,7 @@ async fn purge(
         let result = result
             .map(|deleted| json!({"deleted_events": deleted}))
             .map_err(Error::from);
-        let _ = finish_task(&services, &task, result).await;
+        let _ = finish_task(&services, task, result).await;
     });
     Ok((StatusCode::OK, json!({"purge_id": id})))
 }
