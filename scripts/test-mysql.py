@@ -45,6 +45,7 @@ STORE_TESTS = {
     "mysql::redactions::tests::an_event_and_its_redaction_meet_in_any_order": ("redactions", False),
     "mysql::registration::tests::a_guest_becomes_an_ordinary_user": ("guest_upgrade", False),
     "mysql::registration::tests::registration_evidence_survives_reopen": ("registration", True),
+    "mysql::relations::tests::an_event_that_gets_its_place_later_is_found_there": ("placed", False),
     "mysql::relations::tests::relations_and_threads_survive_reopen": ("relations", True),
     "mysql::room_directory::tests::directory_and_purge_survive_reopen": ("directory", True),
     "mysql::room_directory::tests::the_user_directory_has_the_members_of_open_rooms": ("user_directory", False),

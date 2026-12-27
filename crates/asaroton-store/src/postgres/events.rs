@@ -165,7 +165,9 @@ async fn persist_one(
             .fetch_one(&mut *conn)
             .await?;
             // The text of a redacted event stays out of the indexes, whatever copy came in now.
-            if accepted_after_all && !row.get::<bool, _>("redacted") {
+            if !accepted_after_all {
+                move_index_rows(&mut *conn, pdu.event_id(), new_ordering).await?;
+            } else if !row.get::<bool, _>("redacted") {
                 index_event(&mut *conn, pdu, new_ordering, keep_plaintext).await?;
             }
             if !ev.soft_failed && !pdu.rejected() {

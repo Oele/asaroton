@@ -266,3 +266,13 @@ async fn threads_use_latest_visible_activity_and_any_participation_in_the_same_r
             .is_empty()
     );
 }
+
+#[path = "fixtures/placed_outlier.rs"]
+mod placed_outlier;
+
+#[tokio::test]
+async fn an_event_that_gets_its_place_later_is_found_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("placed.db").display());
+    placed_outlier::check(&SqliteStore::connect(&url).await.unwrap()).await;
+}

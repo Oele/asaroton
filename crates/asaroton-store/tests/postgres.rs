@@ -6284,3 +6284,11 @@ mod media_copies;
 async fn an_upload_is_never_among_the_copies_to_remove(pool: PgPool) {
     media_copies::check(&PostgresStore::from_pool(pool)).await;
 }
+
+#[path = "fixtures/placed_outlier.rs"]
+mod placed_outlier;
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_event_that_gets_its_place_later_is_found_there(pool: PgPool) {
+    placed_outlier::check(&PostgresStore::from_pool(pool)).await;
+}
