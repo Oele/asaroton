@@ -4086,6 +4086,51 @@ async fn a_deleted_room_keeps_no_event_that_was_under_way(pool: PgPool) {
     assert_eq!(left().await, 0);
 }
 
+/// Events of a room that is not here are found, and go as a room does. Not those of a room that is
+/// here, or of which there is more than events (tracker #611).
+#[sqlx::test(migrations = "./migrations")]
+async fn what_is_left_of_deleted_rooms_is_found(pool: PgPool) {
+    let store = PostgresStore::from_pool(pool.clone());
+    let run = async |sql: &'static str| sqlx::query(sql).execute(&pool).await.unwrap();
+    let count = async |sql: &'static str| -> i64 {
+        sqlx::query_scalar(sql).fetch_one(&pool).await.unwrap()
+    };
+    let gone = asaroton_core::ruma::room_id!("!0:a");
+    assert!(store.rooms_left_over().await.unwrap().is_empty());
+    let here = build_room(&store, &RoomVersionId::V10).await;
+    // Before, between and after the others in the index.
+    run(
+        "INSERT INTO events (stream_ordering, event_id, room_id, event_type, sender,
+                             origin_server_ts, depth, json, received_ts)
+         SELECT -n, '$left' || n, room_id, 'm.room.message', '@bob:example.org', 1, 1, '{}', 1
+           FROM unnest(ARRAY['!0:a', '!0:a', '!1:state', '!2:member', '!3:tip', '~:z'])
+                WITH ORDINALITY AS r (room_id, n)",
+    )
+    .await;
+    run("INSERT INTO event_edges (event_id, prev_event_id) VALUES ('$left1', '$left0')").await;
+    run(
+        "INSERT INTO current_state_events (room_id, event_type, state_key, event_id)
+         VALUES ('!1:state', 'm.room.name', '', '$left3')",
+    )
+    .await;
+    run(
+        "INSERT INTO room_memberships (room_id, user_id, membership, event_id, sender, stream_ordering)
+         VALUES ('!2:member', '@bob:example.org', 'leave', '$left4', '@bob:example.org', 1)",
+    )
+    .await;
+    run("INSERT INTO forward_extremities (room_id, event_id) VALUES ('!3:tip', '$left5')").await;
+    let left = store.rooms_left_over().await.unwrap();
+    assert_eq!(left, [gone.to_owned()], "nor what is no room ID");
+    store.purge_room(gone).await.unwrap();
+    assert!(store.rooms_left_over().await.unwrap().is_empty());
+    let edges = count("SELECT count(*) FROM event_edges WHERE event_id = '$left1'").await;
+    assert_eq!(edges, 0);
+    let others = count("SELECT count(*) FROM events WHERE event_id LIKE '$left%'").await;
+    assert_eq!(others, 4);
+    let room = here.room_id.as_ref().unwrap();
+    assert!(!store.current_state(room).await.unwrap().is_empty());
+}
+
 /// The same for a stream that is written with single statements: account data and push rules
 /// share one.
 #[sqlx::test(migrations = "./migrations")]

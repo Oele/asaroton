@@ -454,6 +454,13 @@ pub trait RoomStore: GoneRoomStore + Send + Sync {
     /// ([`KEPT_PDU`]): its last ones say that our users left. For our own users the event that
     /// ended their membership is kept ([`GoneRoomStore`]), except for who forgot the room.
     async fn purge_room(&self, room_id: &RoomId) -> Result<()>;
+    /// Rooms that are not here but of which events are: what was still coming in while they were
+    /// deleted. [`Self::purge_room`] takes that away. A room of which there is any state, member or
+    /// tip is not among them. PostgreSQL refuses such events since December 2026. The other
+    /// databases always did, and answer with none.
+    async fn rooms_left_over(&self) -> Result<Vec<OwnedRoomId>> {
+        Ok(Vec::new())
+    }
     /// Where to stop for `old` to hold no more than `events` that go: at the position of the last
     /// of them. `None` if nothing in it goes.
     async fn old_history_end(
