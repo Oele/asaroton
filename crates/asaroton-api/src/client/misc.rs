@@ -243,33 +243,49 @@ pub async fn delete_tag(
 pub async fn delete_global_account_data(
     axum::extract::State(services): axum::extract::State<AppState>,
     headers: axum::http::HeaderMap,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     axum::extract::Path((user_id, data_type)): axum::extract::Path<(String, String)>,
 ) -> axum::response::Response {
-    delete_account_data(&services, &headers, &user_id, None, &data_type).await
+    delete_account_data(
+        &services,
+        (&headers, query.as_deref()),
+        &user_id,
+        None,
+        &data_type,
+    )
+    .await
 }
 
 /// `DELETE /_matrix/client/unstable/org.matrix.msc3391/user/{userId}/rooms/{roomId}/account_data/{type}`
 pub async fn delete_room_account_data(
     axum::extract::State(services): axum::extract::State<AppState>,
     headers: axum::http::HeaderMap,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     axum::extract::Path((user_id, room_id, data_type)): axum::extract::Path<(
         String,
         String,
         String,
     )>,
 ) -> axum::response::Response {
-    delete_account_data(&services, &headers, &user_id, Some(&room_id), &data_type).await
+    delete_account_data(
+        &services,
+        (&headers, query.as_deref()),
+        &user_id,
+        Some(&room_id),
+        &data_type,
+    )
+    .await
 }
 
 async fn delete_account_data(
     services: &AppState,
-    headers: &axum::http::HeaderMap,
+    (headers, query): (&axum::http::HeaderMap, Option<&str>),
     user_id: &str,
     room_id: Option<&str>,
     data_type: &str,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    match delete_account_data_inner(services, headers, user_id, room_id, data_type).await {
+    match delete_account_data_inner(services, (headers, query), user_id, room_id, data_type).await {
         Ok(()) => {
             let mut resp = axum::Json(json!({})).into_response();
             crate::extract::add_cors(resp.headers_mut());
@@ -281,12 +297,12 @@ async fn delete_account_data(
 
 async fn delete_account_data_inner(
     services: &AppState,
-    headers: &axum::http::HeaderMap,
+    (headers, query): (&axum::http::HeaderMap, Option<&str>),
     user_id: &str,
     room_id: Option<&str>,
     data_type: &str,
 ) -> Result<()> {
-    let sender = crate::client::account::authenticate_headers(services, headers).await?;
+    let sender = crate::extract::authenticate_headers(services, headers, query).await?;
     if sender.user_id != user_id {
         return Err(Error::forbidden(
             "Cannot delete another user's account data.",
@@ -792,13 +808,8 @@ pub async fn mutual_rooms(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     let result: Result<Value> = async {
-        let token = headers
-            .get(http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.strip_prefix("Bearer "))
-            .map(str::trim)
-            .ok_or_else(Error::missing_token)?;
-        let sender = services.auth.authenticate(token).await?;
+        // `user_id` is the other user here, not one that an application service acts as.
+        let sender = crate::extract::authenticate_headers(&services, &headers, None).await?;
         let other = q
             .get("user_id")
             .ok_or_else(|| Error::missing_param("Missing query parameter: `user_id`"))?;

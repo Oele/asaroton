@@ -1055,11 +1055,20 @@ pub async fn get_profile_field(
 pub async fn set_profile_field(
     axum::extract::State(services): axum::extract::State<AppState>,
     headers: axum::http::HeaderMap,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     axum::extract::Path((user_id, key)): axum::extract::Path<(String, String)>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    match set_profile_field_inner(&services, &headers, &user_id, &key, &body).await {
+    match set_profile_field_inner(
+        &services,
+        (&headers, query.as_deref()),
+        &user_id,
+        &key,
+        &body,
+    )
+    .await
+    {
         Ok(()) => {
             let mut resp = axum::Json(serde_json::json!({})).into_response();
             crate::extract::add_cors(resp.headers_mut());
@@ -1071,12 +1080,12 @@ pub async fn set_profile_field(
 
 async fn set_profile_field_inner(
     services: &AppState,
-    headers: &axum::http::HeaderMap,
+    (headers, query): (&axum::http::HeaderMap, Option<&str>),
     user_id: &str,
     key: &str,
     body: &[u8],
 ) -> Result<()> {
-    let sender = authenticate_headers(services, headers).await?;
+    let sender = crate::extract::authenticate_headers(services, headers, query).await?;
     if sender.shadow_banned {
         return Ok(());
     }
@@ -1200,20 +1209,6 @@ pub async fn delete_profile_field(
     let mut resp = axum::Json(serde_json::json!({})).into_response();
     crate::extract::add_cors(resp.headers_mut());
     Ok(resp)
-}
-
-/// Bearer authentication for raw handlers.
-pub(crate) async fn authenticate_headers(
-    services: &AppState,
-    headers: &axum::http::HeaderMap,
-) -> Result<asaroton_auth::Sender> {
-    let token = headers
-        .get(http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .map(str::trim)
-        .ok_or_else(Error::missing_token)?;
-    Ok(services.auth.authenticate(token).await?)
 }
 
 pub async fn get_display_name(

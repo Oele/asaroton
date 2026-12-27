@@ -16,7 +16,7 @@ use asaroton_service::{
 };
 use axum::{
     body::Bytes,
-    extract::{ConnectInfo, Request, State},
+    extract::{ConnectInfo, RawQuery, Request, State},
     http::HeaderMap,
     response::{IntoResponse, Response},
 };
@@ -25,8 +25,7 @@ use serde_json::{Value, json};
 
 use crate::{
     AppState, Error, Result, Ruma,
-    client::account::authenticate_headers,
-    extract::add_cors,
+    extract::{add_cors, authenticate_headers},
     ratelimit::{count_call, count_call_from, count_call_of},
 };
 
@@ -63,9 +62,13 @@ async fn openid_user(
 }
 
 /// `GET /_matrix/client/{v1,unstable/org.matrix.msc4143}/rtc/transports`
-pub async fn transports(State(services): State<AppState>, headers: HeaderMap) -> Response {
+pub async fn transports(
+    State(services): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> Response {
     let result = async {
-        authenticate_headers(&services, &headers).await?;
+        authenticate_headers(&services, &headers, query.as_deref()).await?;
         if !services.has_rtc() {
             return Err(Error::unrecognized("This server offers no RTC transports."));
         }
@@ -84,6 +87,7 @@ pub async fn get_token(
     State(services): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
+    RawQuery(query): RawQuery,
     body: Bytes,
 ) -> Response {
     let result = async {
@@ -93,7 +97,7 @@ pub async fn get_token(
             let token = services.rtc_legacy_get_token(&user, req).await?;
             return Ok(json!({ "url": token.url, "jwt": token.jwt }));
         }
-        let sender = authenticate_headers(&services, &headers).await?;
+        let sender = authenticate_headers(&services, &headers, query.as_deref()).await?;
         // A suspended account (v1.13) does not join calls: no SFU token.
         if sender.suspended {
             return Err(Error::suspended());
@@ -135,6 +139,7 @@ pub async fn delegate_delayed_leave(
     State(services): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
+    RawQuery(query): RawQuery,
     body: Bytes,
 ) -> Response {
     let result = async {
@@ -144,7 +149,7 @@ pub async fn delegate_delayed_leave(
             services.rtc_legacy_delegate(&user, req).await?;
             return Ok(json!({}));
         }
-        let sender = authenticate_headers(&services, &headers).await?;
+        let sender = authenticate_headers(&services, &headers, query.as_deref()).await?;
         count_call(&services, &sender).await?;
         let req: DelegateRequest = parse(&body)?;
         services

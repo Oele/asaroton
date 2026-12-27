@@ -109,12 +109,14 @@ fn download_response(
 pub async fn delete(
     axum::extract::State(services): axum::extract::State<AppState>,
     headers: http::HeaderMap,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     axum::extract::Path((server, media_id)): axum::extract::Path<(String, String)>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     let deleted = async {
         // Also a suspended account may: like redacting its own messages, it takes something back.
-        let sender = super::account::authenticate_headers(&services, &headers).await?;
+        let sender =
+            crate::extract::authenticate_headers(&services, &headers, query.as_deref()).await?;
         let server = OwnedServerName::try_from(server)
             .map_err(|_| Error::invalid_param("Invalid server name."))?;
         services

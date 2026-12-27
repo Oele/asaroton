@@ -150,6 +150,7 @@ pub async fn send_state(
 pub async fn schedule(
     axum::extract::State(services): axum::extract::State<AppState>,
     headers: axum::http::HeaderMap,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     axum::extract::Path((room_id, event_type, txn_id)): axum::extract::Path<(
         String,
         String,
@@ -160,7 +161,7 @@ pub async fn schedule(
     let api = DelayedApi::Unstable;
     match schedule_inner(
         &services,
-        &headers,
+        (&headers, query.as_deref()),
         &room_id,
         &event_type,
         &txn_id,
@@ -179,6 +180,7 @@ pub async fn schedule(
 pub async fn schedule_stable(
     axum::extract::State(services): axum::extract::State<AppState>,
     headers: axum::http::HeaderMap,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     axum::extract::Path((room_id, event_type, txn_id)): axum::extract::Path<(
         String,
         String,
@@ -189,7 +191,7 @@ pub async fn schedule_stable(
     let api = DelayedApi::Stable;
     match schedule_inner(
         &services,
-        &headers,
+        (&headers, query.as_deref()),
         &room_id,
         &event_type,
         &txn_id,
@@ -208,10 +210,12 @@ pub async fn schedule_stable(
 pub async fn get_one(
     axum::extract::State(services): axum::extract::State<AppState>,
     headers: axum::http::HeaderMap,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     axum::extract::Path(delay_id): axum::extract::Path<String>,
 ) -> Response {
     let result = async {
-        let sender = super::account::authenticate_headers(&services, &headers).await?;
+        let sender =
+            crate::extract::authenticate_headers(&services, &headers, query.as_deref()).await?;
         Ok::<_, Error>(
             services
                 .delayed_event_view(&sender.user_id, &delay_id)
@@ -227,14 +231,14 @@ pub async fn get_one(
 
 async fn schedule_inner(
     services: &AppState,
-    headers: &axum::http::HeaderMap,
+    (headers, query): (&axum::http::HeaderMap, Option<&str>),
     room_id: &str,
     event_type: &str,
     txn_id: &str,
     body: &[u8],
     api: DelayedApi,
 ) -> Result<String> {
-    let sender = super::account::authenticate_headers(services, headers).await?;
+    let sender = crate::extract::authenticate_headers(services, headers, query).await?;
     // A suspended account schedules nothing (v1.13); what it scheduled before may still end a
     // call membership (see the service's `fire_delayed`).
     if sender.suspended {
@@ -291,6 +295,7 @@ pub async fn list(
 pub async fn update_with_body(
     axum::extract::State(services): axum::extract::State<AppState>,
     headers: axum::http::HeaderMap,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     axum::extract::Path(delay_id): axum::extract::Path<String>,
     body: axum::body::Bytes,
 ) -> Response {
@@ -298,7 +303,16 @@ pub async fn update_with_body(
         .ok()
         .and_then(|v| v.get("action")?.as_str()?.parse::<UpdateAction>().ok());
     match action {
-        Some(action) => update(&services, &headers, &delay_id, action, DelayedApi::Unstable).await,
+        Some(action) => {
+            update(
+                &services,
+                (&headers, query.as_deref()),
+                &delay_id,
+                action,
+                DelayedApi::Unstable,
+            )
+            .await
+        }
         None => Error::invalid_param("Missing or unknown action.").into_response(),
     }
 }
@@ -307,10 +321,20 @@ pub async fn update_with_body(
 pub async fn update_with_path(
     axum::extract::State(services): axum::extract::State<AppState>,
     headers: axum::http::HeaderMap,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     axum::extract::Path((delay_id, action)): axum::extract::Path<(String, String)>,
 ) -> Response {
     match action.parse::<UpdateAction>() {
-        Ok(action) => update(&services, &headers, &delay_id, action, DelayedApi::Unstable).await,
+        Ok(action) => {
+            update(
+                &services,
+                (&headers, query.as_deref()),
+                &delay_id,
+                action,
+                DelayedApi::Unstable,
+            )
+            .await
+        }
         Err(()) => Error::unrecognized("Unknown delayed event action.").into_response(),
     }
 }
@@ -319,23 +343,33 @@ pub async fn update_with_path(
 pub async fn update_stable(
     axum::extract::State(services): axum::extract::State<AppState>,
     headers: axum::http::HeaderMap,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     axum::extract::Path((delay_id, action)): axum::extract::Path<(String, String)>,
 ) -> Response {
     match action.parse::<UpdateAction>() {
-        Ok(action) => update(&services, &headers, &delay_id, action, DelayedApi::Stable).await,
+        Ok(action) => {
+            update(
+                &services,
+                (&headers, query.as_deref()),
+                &delay_id,
+                action,
+                DelayedApi::Stable,
+            )
+            .await
+        }
         Err(()) => Error::unrecognized("Unknown delayed event action.").into_response(),
     }
 }
 
 async fn update(
     services: &AppState,
-    headers: &axum::http::HeaderMap,
+    (headers, query): (&axum::http::HeaderMap, Option<&str>),
     delay_id: &str,
     action: UpdateAction,
     api: DelayedApi,
 ) -> Response {
     let result = async {
-        let sender = super::account::authenticate_headers(services, headers).await?;
+        let sender = crate::extract::authenticate_headers(services, headers, query).await?;
         services
             .update_delayed_event(&sender.user_id, delay_id, action, api)
             .await?;
