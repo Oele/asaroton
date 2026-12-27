@@ -249,9 +249,9 @@ impl Federation {
     ) -> Result<bool> {
         // Our own event comes back this way when another server has let one of us in.
         if self.services.is_local(pdu.sender())
-            || (self.services.store.servers_in_room(pdu.room_id()).await?)
-                .iter()
-                .any(|server| server == origin)
+            || (self.services.store)
+                .server_in_room(pdu.room_id(), origin)
+                .await?
         {
             return Ok(true);
         }

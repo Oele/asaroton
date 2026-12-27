@@ -246,8 +246,7 @@ async fn require_in_room(
     origin: &ruma::ServerName,
     room_id: &ruma::RoomId,
 ) -> Result<()> {
-    let servers = app.store.servers_in_room(room_id).await?;
-    if servers.iter().any(|s| s == origin) {
+    if app.store.server_in_room(room_id, origin).await? {
         Ok(())
     } else {
         Err(Error::forbidden("Your server is not in this room."))
@@ -1079,12 +1078,7 @@ async fn filter_visible_to_server(
             let joined = match origin_joined.get(&room_id) {
                 Some(joined) => *joined,
                 None => {
-                    let joined = app
-                        .store
-                        .servers_in_room(&room_id)
-                        .await?
-                        .iter()
-                        .any(|s| s.as_str() == origin.as_str());
+                    let joined = app.store.server_in_room(&room_id, origin).await?;
                     origin_joined.insert(room_id, joined);
                     joined
                 }
@@ -1198,15 +1192,7 @@ pub async fn timestamp_to_event(
     req: Ruma<ruma::api::federation::event::get_event_by_timestamp::v1::Request>,
 ) -> Result<ruma::api::federation::event::get_event_by_timestamp::v1::Response> {
     let origin = req.origin()?.clone();
-    let in_room = app
-        .store
-        .members(&req.body.room_id, Some("join"))
-        .await?
-        .iter()
-        .any(|m| m.user_id.server_name() == origin);
-    if !in_room {
-        return Err(Error::forbidden("Your server is not in this room."));
-    }
+    require_in_room(&app, &origin, &req.body.room_id).await?;
     let dir = match req.body.dir {
         ruma::api::Direction::Forward => asaroton_store::Direction::Forwards,
         ruma::api::Direction::Backward => asaroton_store::Direction::Backwards,

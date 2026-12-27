@@ -490,6 +490,9 @@ pub trait RoomStore: GoneRoomStore + Send + Sync {
     async fn members(&self, room_id: &RoomId, membership: Option<&str>) -> Result<Vec<Membership>>;
     /// Servers with at least one joined user in the room.
     async fn servers_in_room(&self, room_id: &RoomId) -> Result<Vec<ruma::OwnedServerName>>;
+    /// Whether anybody of `server` is joined to the room, by the user IDs: a user of ours can be
+    /// in a room without an account here, from before this server was set up anew.
+    async fn server_in_room(&self, room_id: &RoomId, server: &ServerName) -> Result<bool>;
     async fn joined_member_count(&self, room_id: &RoomId) -> Result<i64>;
     /// Everyone joined to a room the user is joined to (the user included).
     async fn users_sharing_rooms_with(&self, user_id: &UserId) -> Result<Vec<OwnedUserId>>;

@@ -244,14 +244,6 @@ fn summary_of_stripped(room_id: &RoomId, stripped: &[Value]) -> Value {
 }
 
 impl Services {
-    /// Whether one of our users is in the room, so that what is here of it is how it is. Of
-    /// other rooms there can be something here as well: the member event of somebody who is
-    /// invited or has knocked, or the state as it was when the last of our users left.
-    async fn we_are_in(&self, room_id: &RoomId) -> Result<bool> {
-        let servers = self.store.servers_in_room(room_id).await?;
-        Ok(servers.contains(&self.config.server_name))
-    }
-
     /// The servers that can tell `user` about a room that this server is not in, the likeliest
     /// first: those in `via`, the inviter's, the one in the room's ID, those that the
     /// invitation names, and those that were in it when the last of our users left.
@@ -517,21 +509,17 @@ impl Services {
         // Restricted rooms: a server with a member in one of the allowed rooms may see it.
         if rule == "restricted" {
             for r in &allowed {
-                let servers = self.store.servers_in_room(r).await?;
                 // Who is in a room that we have left ourselves is not known here.
-                let we_are_in = servers.contains(&self.config.server_name);
-                if we_are_in && servers.iter().any(|s| s == server) {
+                if self.store.server_in_room(r, server).await? && self.we_are_in(r).await? {
                     return Ok(true);
                 }
             }
         }
-        Ok(self.store.members(room_id, None).await?.iter().any(|m| {
-            m.user_id.server_name() == server
-                && matches!(
-                    m.membership,
-                    MembershipState::Join | MembershipState::Invite
-                )
-        }))
+        if self.store.server_in_room(room_id, server).await? {
+            return Ok(true);
+        }
+        let invited = self.store.members(room_id, Some("invite")).await?;
+        Ok(invited.iter().any(|m| m.user_id.server_name() == server))
     }
 
     /// `GET /rooms/{roomId}/hierarchy`: a page of the space tree, depth first. Other servers are
