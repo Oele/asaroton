@@ -306,6 +306,7 @@ rebind its TCP port. Programs outside the lab can still claim the TCP port indep
 | `scripts/receiptforwardtest.py` | A read receipt only goes forward, per type and thread: one that a device sends late makes nothing unread again and is told to nobody, also from another server, in `read_markers` and of forty at once; `m.fully_read` goes where a client puts it |
 | `scripts/forgetleavetest.py` | A room left and forgotten on one device is shown as left, once, to another device's sliding sync connection; invite and joined, both dialects. |
 | `scripts/goneroomtest.py` | A room that an administrator deleted is told as left, once, to the devices of its members, waiting or away, over `/sync` and both sliding sync endpoints: nothing else of the room, not in a first sync, not after `/forget`, not after a new join or invite. `--sqlite` and `--mysql`. |
+| `scripts/goneroomgaptest.py` | A room that an administrator deletes while another server is being asked what comes before an event stays gone: nothing of the answers is stored, nor of an event that had to wait; another room goes on |
 | `scripts/reinvitetest.py` | A new invite after one declined and forgotten at once reaches sliding sync, unstable and v4. |
 | `scripts/quarantinetest.py` | Quarantined media is served nowhere, cached thumbnails included. |
 | `scripts/forgettest.py` | `/forget` is refused while an invite or knock is pending and works once rejected or withdrawn. |
