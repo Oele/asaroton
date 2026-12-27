@@ -577,6 +577,7 @@ impl RoomStore for PostgresStore {
             "DELETE FROM current_state_events WHERE room_id = $1",
             "DELETE FROM room_memberships WHERE room_id = $1",
             "DELETE FROM invite_state WHERE room_id = $1",
+            "DELETE FROM thread_subscriptions WHERE room_id = $1",
             "DELETE FROM account_data WHERE room_id = $1",
             "DELETE FROM room_aliases WHERE room_id = $1",
             "UPDATE events SET state_group = NULL WHERE room_id = $1",
