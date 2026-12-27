@@ -2,6 +2,8 @@
 """Small client endpoints answer what the specification says.
 
   - `GET /capabilities` is served under the old `r0` prefix as well as under `v3`.
+  - A device ID of more than 255 bytes is refused at `/login` and at `/register`, before there is
+    an account.
   - `GET /account/3pid` is an empty list on a server that keeps no e-mail addresses or phone
     numbers, not an unknown endpoint.
   - A room of version 1 is announced in the server's log when it comes to the server, because
@@ -97,6 +99,15 @@ def run(hs, peers):
     check(st == 200 and st0 == 200 and r0 == v3 and "m.room_versions" in r0.get("capabilities", {}), f"the r0 path gives the same answer as v3 ({st0})")
     st0, r0 = hs.req("GET", "/_matrix/client/r0/capabilities")
     check(st0 == 401, f"and asks for a token like v3 does ({st0} {r0.get('errcode')})")
+
+    print("-- the length of a device ID")
+    long_id = "".join(uuid.uuid4().hex for _ in range(200))
+    login = {"type": "m.login.password", "identifier": {"type": "m.id.user", "user": "alice"}, "password": "pwpwpwpw"}
+    register = {"username": "dave", "password": "pwpwpwpw", "auth": {"type": "m.login.dummy"}}
+    got = [hs.req("POST", f"/_matrix/client/v3/{path}", {**body, "device_id": device})
+           for path, body in (("login", login), ("register", register)) for device in (long_id, long_id[:256], long_id[:255])]
+    check([(st, r.get("errcode")) for st, r in got] == [(400, "M_INVALID_PARAM"), (400, "M_INVALID_PARAM"), (200, None)] * 2,
+          f"at most 255 bytes, also for a new account, whose name stays free ({[(st, r.get('errcode')) for st, r in got]})")
 
     print("-- third-party identifiers")
     st, r = hs.req("GET", "/_matrix/client/v3/account/3pid", None, a)

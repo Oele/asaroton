@@ -13,7 +13,7 @@ use asaroton_service::{
 use asaroton_store::{RegistrationEmail, ThreepidPurpose};
 use ruma::api::error::ErrorKind;
 use ruma::{
-    MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, UInt,
+    DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, UInt,
     api::client::{
         account::{
             add_3pid, change_password, check_registration_token_validity, deactivate, delete_3pid,
@@ -76,6 +76,18 @@ async fn uia_unless_appservice(
         return Ok(());
     }
     uia_for_sender(services, sender, operation, auth).await?;
+    Ok(())
+}
+
+/// The longest device ID that a client may choose, the same as with OAuth.
+const MAX_DEVICE_ID_BYTES: usize = 255;
+
+pub(super) fn check_device_id(device_id: Option<&DeviceId>) -> Result<()> {
+    if device_id.is_some_and(|id| id.as_str().len() > MAX_DEVICE_ID_BYTES) {
+        return Err(Error::invalid_param(format!(
+            "A device ID may take at most {MAX_DEVICE_ID_BYTES} bytes."
+        )));
+    }
     Ok(())
 }
 
@@ -151,6 +163,7 @@ async fn register_account(
     req: Ruma<register::v3::Request>,
 ) -> Result<register::v3::Response> {
     let body = req.body;
+    check_device_id(body.device_id.as_deref())?;
 
     // With delegated authentication only appservices register users here.
     if services.mas.is_some() && body.login_type != Some(register::LoginType::ApplicationService) {
@@ -909,6 +922,7 @@ pub async fn update_device(
             let Some(service) = super::rooms::acting_appservice(&services, req.sender()?) else {
                 return Err(Error::not_found("Device not found."));
             };
+            check_device_id(Some(&req.body.device_id))?;
             // The service's own user has no account before its first use.
             services.ensure_appservice_user(&service, user_id).await?;
             services

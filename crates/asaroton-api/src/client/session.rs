@@ -43,6 +43,7 @@ pub async fn login(
 ) -> Result<login::v3::Response> {
     reject_if_delegated(&services)?;
     let body = req.body;
+    super::account::check_device_id(body.device_id.as_deref())?;
     let session = match &body.login_info {
         LoginInfo::Password(p) => match &p.identifier {
             Some(UserIdentifier::Matrix(m)) => {
