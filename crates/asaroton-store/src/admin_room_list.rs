@@ -56,9 +56,7 @@ impl Backend {
             #[cfg(feature = "sqlite")]
             Self::Sqlite => format!("json_extract(e.json,'$.content.\"{key}\"')"),
             #[cfg(feature = "mysql")]
-            Self::Mysql => format!(
-                "JSON_UNQUOTE(JSON_EXTRACT(IF(JSON_VALID(e.json),e.json,'{{}}'),'$.content.\"{key}\"'))"
-            ),
+            Self::Mysql => crate::mysql::json_text("e.json", &format!("$.content.\"{key}\"")),
         }
     }
 

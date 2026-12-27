@@ -92,7 +92,10 @@ mod threepids;
 mod users;
 
 #[cfg(any(feature = "sqlite", feature = "mysql"))]
-pub(crate) use events::{MAX_STICKY_PER_SENDER, relation_of_json, search_text_of_json};
+pub(crate) use events::{
+    ANNOTATIONS_READ, MAX_STICKY_PER_SENDER, annotation_keys_in, relation_of_json,
+    search_text_of_json,
+};
 pub use events::{relation_of, search_text_of};
 
 use std::time::Duration;
@@ -408,7 +411,7 @@ impl TryFrom<EventRow> for StoredEvent {
         let rules = room_version::rules(&row.version()?)?;
         let event_id = ruma::OwnedEventId::try_from(row.event_id.as_str())
             .map_err(|e| Error::Corrupt(format!("event id: {e}")))?;
-        let raw = asaroton_core::canonical::from_str(&row.json)?;
+        let raw = asaroton_core::canonical::from_stored(&row.json)?;
         let pdu = Pdu::from_canonical_trusted(raw, &rules, event_id)?.with_rejected(row.rejected);
         Ok(StoredEvent {
             pdu,

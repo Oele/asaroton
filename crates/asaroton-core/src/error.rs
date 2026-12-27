@@ -21,6 +21,11 @@ pub enum Error {
     #[error("canonical JSON field error: {0}")]
     CanonicalJsonField(#[from] ruma::canonical_json::CanonicalJsonFieldError),
 
+    /// A value that does not go into an event or to another server: see
+    /// [`crate::canonical::check`].
+    #[error("{0}")]
+    NoCanonicalForm(String),
+
     /// JSON (de)serialization failure.
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),

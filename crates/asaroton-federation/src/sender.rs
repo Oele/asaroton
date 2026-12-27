@@ -25,6 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use asaroton_core::canonical;
 use asaroton_store::{DestinationState, KEPT_PDU, OutboxItem, OutboxKind, Ts, now_ts};
 use dashmap::DashMap;
 use parking_lot::Mutex;
@@ -437,6 +438,30 @@ async fn next_batch(
     build_batch(store, items).await.map(Some)
 }
 
+/// How many levels an event or EDU may have: a request of more than 127 cannot be signed, and the
+/// transaction around it has two.
+const MAX_ITEM_LEVELS: usize = 125;
+
+/// The JSON of a queued item for a transaction. A transaction is signed over its canonical form:
+/// an item without one is left out, and its row goes with the rest.
+fn sendable(
+    destination: &ServerName,
+    row: i64,
+    kind: &str,
+    json: &serde_json::Value,
+) -> Option<Box<RawValue>> {
+    let checked = if json.is_object() {
+        canonical::check(json, MAX_ITEM_LEVELS).map_err(|e| e.to_string())
+    } else {
+        Err("It cannot be read.".to_owned())
+    };
+    if let Err(why) = checked {
+        tracing::error!(%destination, row, kind, %why, "a queued item cannot be sent and is left out");
+        return None;
+    }
+    serde_json::value::to_raw_value(json).ok()
+}
+
 /// Turn queued items into a transaction.
 async fn build_batch(
     store: &dyn asaroton_store::EventStore,
@@ -456,9 +481,8 @@ async fn build_batch(
                 urgent = true;
                 match store.get_event(&event_id).await {
                     Ok(Some(ev)) => {
-                        let json =
-                            asaroton_core::canonical::to_json_value(ev.pdu.to_federation_json());
-                        if let Ok(raw) = serde_json::value::to_raw_value(&json) {
+                        let json = canonical::to_json_value(ev.pdu.to_federation_json());
+                        if let Some(raw) = sendable(&item.destination, item.id, "event", &json) {
                             positions.push((
                                 event_id,
                                 ev.pdu.room_id().to_owned(),
@@ -484,20 +508,26 @@ async fn build_batch(
                 }
                 urgent = true;
                 let pdu = json["content"]["pdu"].as_str().unwrap_or_default();
-                match RawValue::from_string(pdu.to_owned()) {
-                    Ok(raw) => pdus.push(raw),
+                match canonical::value_from_stored(pdu) {
+                    Ok(event) => pdus.extend(sendable(&item.destination, item.id, "event", &event)),
                     Err(error) => {
                         tracing::error!(row = item.id, %error, "decoding a queued event of a deleted room");
                     }
                 }
             }
             OutboxKind::Edu(json) => {
-                if let Some(t) = json.get("edu_type").and_then(|t| t.as_str()) {
-                    urgent |= is_urgent_edu(t);
-                    edu_types.push(t.to_owned());
-                }
-                if let Ok(raw) = serde_json::value::to_raw_value(&json) {
+                let edu_type = json.get("edu_type").and_then(|t| t.as_str());
+                if let Some(raw) = sendable(
+                    &item.destination,
+                    item.id,
+                    edu_type.unwrap_or("unknown"),
+                    &json,
+                ) {
                     edus.push(Raw::from_json(raw));
+                    if let Some(t) = edu_type {
+                        urgent |= is_urgent_edu(t);
+                        edu_types.push(t.to_owned());
+                    }
                 }
             }
         }
@@ -1092,15 +1122,18 @@ mod tests {
             ),
             created_ts: 1,
         };
-        // Byte for byte: a number beyond what a JSON number holds elsewhere stays as it is.
-        let text = r#"{"depth":9007199254740993,"type":"m.room.member"}"#;
-        let one = build_batch(&store, vec![kept(1, text.into()), kept(2, "{".into())])
+        let text = r#"{"depth":9007199254740991,"type":"m.room.member"}"#;
+        let bad = [
+            kept(2, "{".into()),
+            kept(3, r#"{"depth":9007199254740992}"#.into()),
+        ];
+        let one = build_batch(&store, [vec![kept(1, text.into())], bad.into()].concat())
             .await
             .unwrap();
         assert_eq!(one.pdus.iter().map(|p| p.get()).collect::<Vec<_>>(), [text]);
         assert!(one.edus.is_empty() && one.urgent);
-        // One that cannot be read holds up nothing.
-        assert_eq!(one.ids, [1, 2]);
+        // One that cannot be read or signed holds up nothing.
+        assert_eq!(one.ids, [1, 2, 3]);
 
         // No more events than a transaction may have; the rest stay queued.
         let many = (1..=60)
@@ -1109,6 +1142,23 @@ mod tests {
         let many = build_batch(&store, many).await.unwrap();
         assert_eq!(many.pdus.len(), MAX_PDUS);
         assert_eq!(many.ids, (1..=50).collect::<Vec<i64>>());
+    }
+
+    #[test]
+    fn only_what_can_be_signed_in_a_transaction_is_sent() {
+        let peer = ruma::server_name!("peer.example");
+        let nested =
+            |levels| (1..levels).fold(serde_json::json!({}), |v, _| serde_json::json!({ "a": v }));
+        let item = sendable(peer, 1, "m.test", &nested(MAX_ITEM_LEVELS)).unwrap();
+        let transaction = format!(r#"{{"edus":[{item}]}}"#);
+        assert!(canonical::from_str(&transaction).is_ok());
+        for bad in [
+            nested(MAX_ITEM_LEVELS + 1),
+            serde_json::json!({ "n": 1.5 }),
+            serde_json::Value::Null,
+        ] {
+            assert!(sendable(peer, 1, "m.test", &bad).is_none());
+        }
     }
 
     fn reply(status: u16, retry_after: Option<u64>, body: &str) -> TransactionReply {

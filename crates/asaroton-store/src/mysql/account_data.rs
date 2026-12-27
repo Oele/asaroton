@@ -1,3 +1,4 @@
+use asaroton_core::canonical::value_from_stored;
 use asaroton_store_macros::retry_deadlocks;
 use async_trait::async_trait;
 use ruma::{OwnedRoomId, RoomId, UserId};
@@ -258,13 +259,14 @@ impl AccountDataStore for MySqlStore {
 impl MySqlStore {
     /// Read saved push rules and their account-data stream position.
     pub async fn get_push_rules(&self, user_id: &UserId) -> Result<Option<(Value, i64)>> {
-        Ok(sqlx::query_as::<_, (Json<Value>, i64)>(
+        sqlx::query_as::<_, (String, i64)>(
             "SELECT ruleset, stream_id FROM push_rules WHERE user_id=?",
         )
         .bind(user_id.as_str().as_bytes())
         .fetch_optional(&self.pool)
         .await?
-        .map(|(j, p)| (j.0, p)))
+        .map(|(rules, p)| Ok((value_from_stored(&rules)?, p)))
+        .transpose()
     }
 
     /// Publish push rules to the stream shared with account data.

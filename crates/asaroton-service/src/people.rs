@@ -2,16 +2,20 @@
 //! every open room: one that anyone may join or read.
 //!
 //! The members of the open rooms are kept in memory, as the text that is searched: about 30 MB for
-//! 72,000 rooms with 120,000 members (docs/performance.md). Each search first brings that up to
-//! date from what changed since the previous one, member by member. So it costs what changed and
-//! what is found, and reads no room as a whole, but the searcher's own that are not open.
+//! 72,000 rooms with 120,000 members (docs/performance.md). Each search first has [`start_worker`]
+//! bring that up to date from what changed since the previous one, member by member. So it costs
+//! what changed and what is found, and reads no room as a whole, but the searcher's own that are
+//! not open.
+//!
+//! Only a room that opened is read as a whole, and a large one takes a while. A search waits for a
+//! tenth of a second at most, and then takes the text as it is.
 //!
 //! What is found in the text is looked up in the database before it is given out. An entry that is
 //! no longer right is passed over then, and read again.
 //!
-//! [`start_worker`] reads the open rooms in when the server starts, beside everything else. A search
-//! that comes before that is done waits for it: what the searcher's own rooms have would be there
-//! at once, but would pass for all there is.
+//! When the server starts, all open rooms are read in, beside everything else. A search that comes
+//! before that is done does wait for it: what the searcher's own rooms have would be there at once,
+//! but would pass for all there is.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::DefaultHasher},
@@ -23,13 +27,15 @@ use std::{
 use asaroton_store::DirectoryUser;
 use futures::{StreamExt, TryStreamExt};
 use ruma::{OwnedRoomId, OwnedUserId, RoomId, UserId};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Semaphore, watch};
 
 use crate::{Error, Result, Services};
 
 /// How often the text is brought up to date when nobody searches, so that who does has little to
 /// wait for.
 const REFRESH_EVERY: Duration = Duration::from_secs(60);
+/// How long a search waits for the text to be brought up to date, once there is one.
+const WAIT: Duration = Duration::from_millis(100);
 /// Searches through the text at the same time.
 const SCANS_AT_ONCE: usize = 2;
 /// For each result that is asked for, how many matches are kept. Some fall off when they are
@@ -48,9 +54,23 @@ const MEMBERS: usize = 20_000;
 /// The text of the open rooms and what keeps it up to date.
 #[derive(Debug)]
 pub(crate) struct People {
-    kept: Arc<Mutex<Kept>>,
+    /// How many searches there were. Each has the worker bring the text up to date: once for all
+    /// that came while it was busy.
+    asked: watch::Sender<u64>,
+    given: watch::Sender<Given>,
     again: std::sync::Mutex<Vec<Again>>,
     scans: Arc<Semaphore>,
+}
+
+/// What the worker gives the searches.
+#[derive(Debug, Default)]
+struct Given {
+    /// `None` until every open room was read.
+    rooms: Option<OpenRooms>,
+    /// The last search that `rooms` is up to date for, by its number in [`People::asked`].
+    done: u64,
+    /// The last one that this was tried for.
+    tried: u64,
 }
 
 /// A room to look at again, and the users in it who are, or `None` for everyone.
@@ -59,7 +79,8 @@ type Again = (OwnedRoomId, Option<Vec<OwnedUserId>>);
 impl Default for People {
     fn default() -> Self {
         Self {
-            kept: Arc::default(),
+            asked: watch::Sender::default(),
+            given: watch::Sender::default(),
             again: std::sync::Mutex::default(),
             scans: Arc::new(Semaphore::new(SCANS_AT_ONCE)),
         }
@@ -85,8 +106,27 @@ impl People {
             .unwrap_or_else(PoisonError::into_inner)
             .push(again);
     }
+
+    /// The text of the open rooms, and whether it is up to date. `None` when the rooms could not
+    /// be read since the start.
+    async fn open_rooms(&self) -> Option<(OpenRooms, bool)> {
+        let mut given = self.given.subscribe();
+        let mut number = 0;
+        self.asked.send_modify(|asked| {
+            *asked += 1;
+            number = *asked;
+        });
+        let tried = |given: &Given| given.tried >= number;
+        // The sender lives in `self`, so these cannot fail while we wait.
+        let _ = given.wait_for(|g| g.rooms.is_some() || tried(g)).await;
+        let _ = tokio::time::timeout(WAIT, given.wait_for(tried)).await;
+        let given = given.borrow();
+        let rooms = given.rooms.clone()?;
+        Some((rooms, given.done >= number))
+    }
 }
 
+/// What the worker has.
 #[derive(Debug, Default)]
 struct Kept {
     /// The positions of the event stream and of the profile updates that `rooms` is up to date
@@ -244,29 +284,41 @@ async fn change<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) ->
         .map_err(|e| Error::internal(format!("the user directory could not be changed: {e}")))
 }
 
-/// Reads the open rooms in, and follows them.
+/// Reads the open rooms in, and follows them: when somebody searches, and now and then.
 pub fn start_worker(services: Arc<Services>) {
     tokio::spawn(async move {
         let started = Instant::now();
-        let mut read = false;
+        let mut kept = Kept::default();
+        let mut asked = services.people.asked.subscribe();
         loop {
-            match services.open_rooms_now().await {
-                Ok(open) if !read => {
-                    read = true;
-                    tracing::info!(
-                        rooms = open.0.iter().map(|part| part.len()).sum::<usize>(),
-                        ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                        "the members of the open rooms are read for the user directory"
-                    );
+            let first = kept.upto.is_none();
+            let number = *asked.borrow_and_update();
+            let followed = services.follow_open_rooms(&mut kept).await;
+            services.people.given.send_modify(|given| {
+                given.tried = number;
+                if followed.is_ok() {
+                    given.done = number;
+                    given.rooms = Some(kept.rooms.clone());
                 }
-                Ok(_) => {}
+            });
+            match followed {
+                Ok(()) if first => tracing::info!(
+                    rooms = kept.rooms.0.iter().map(|part| part.len()).sum::<usize>(),
+                    ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "the members of the open rooms are read for the user directory"
+                ),
+                Ok(()) => {}
                 Err(error) => tracing::warn!(%error, "reading the open rooms failed"),
             }
             tokio::select! {
-                () = services.closing.begun() => return,
+                () = services.closing.begun() => break,
                 () = tokio::time::sleep(REFRESH_EVERY) => {}
+                _ = asked.changed() => {}
             }
         }
+        // Who searches from here on takes what there is.
+        let given = &services.people.given;
+        given.send_modify(|given| given.tried = u64::MAX);
     });
 }
 
@@ -289,9 +341,15 @@ impl Services {
     ) -> Result<(Vec<DirectoryUser>, bool)> {
         let term = term.to_lowercase();
         let own = self.store.rooms_for_user(searcher, "join").await?;
-        let open = self.open_rooms_now().await?;
-        let (own, closed): (Vec<_>, Vec<_>) =
+        let (open, up_to_date) = (self.people.open_rooms().await)
+            .ok_or_else(|| Error::internal("the members of the open rooms could not be read"))?;
+        let (mut own, mut closed): (Vec<_>, Vec<_>) =
             own.into_iter().partition(|room| open.get(room).is_some());
+        if !up_to_date {
+            // One that the text still has can be closed by now.
+            let still = self.open_among(&own).await?;
+            closed.extend(own.extract_if(.., |room| !still.contains(room)));
+        }
 
         let mut found: BTreeMap<Rank, DirectoryUser> = BTreeMap::new();
         let mut seen = HashSet::new();
@@ -363,89 +421,110 @@ impl Services {
         Ok(there)
     }
 
-    /// The text of the open rooms, up to date.
-    async fn open_rooms_now(&self) -> Result<OpenRooms> {
-        let mut kept = Arc::clone(&self.people.kept).lock_owned().await;
-        let again = std::mem::take(
-            &mut *(self.people.again)
+    /// The ones of `rooms` that are open.
+    async fn open_among(&self, rooms: &[OwnedRoomId]) -> Result<HashSet<OwnedRoomId>> {
+        let mut open = HashSet::new();
+        for rooms in rooms.chunks(BATCH) {
+            open.extend(self.store.open_rooms(Some(rooms)).await?);
+        }
+        Ok(open)
+    }
+
+    /// Brings `kept` up to date. What an error leaves undone is for the next time.
+    async fn follow_open_rooms(&self, kept: &mut Kept) -> Result<()> {
+        kept.again.append(
+            &mut (self.people.again)
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
         );
-        kept.again.extend(again);
         let now = self.store.stream_positions().await?;
         let now = (now.events, now.profile_updates);
         if kept.upto == Some(now) && kept.again.is_empty() {
-            return Ok(kept.rooms.clone());
+            return Ok(());
         }
 
-        let mut opened = Vec::new();
-        let mut members = BTreeSet::new();
-        if let Some((events, profiles)) = kept.upto {
-            let mut changed: BTreeSet<OwnedRoomId> = BTreeSet::new();
-            for (room, users) in kept.again.clone() {
-                if let Some(users) = users {
-                    members.extend(users.into_iter().map(|user| (room.clone(), user)));
-                } else {
-                    kept.rooms.set(&room, None);
-                }
-                changed.insert(room);
+        let opened = if let Some(upto) = kept.upto {
+            let opened = self.follow_known_rooms(kept, upto, now).await?;
+            if !opened.is_empty() {
+                // Reading these can take a while. The searches have the rest from here on.
+                let rooms = Some(kept.rooms.clone());
+                (self.people.given).send_modify(|given| given.rooms = rooms);
             }
-            if now.0 > events {
-                changed.extend(self.store.rooms_with_events(events, now.0).await?);
-                members.extend(self.store.member_changes(events, now.0).await?);
-            }
-            if now.1 > profiles {
-                let name = ["displayname".to_owned()];
-                let renamed: Vec<OwnedUserId> = self
-                    .store
-                    .profile_updates_between(profiles, now.1, Some(&name))
-                    .await?
-                    .into_iter()
-                    .map(|(user, _)| user)
-                    .collect();
-                let rooms = self.store.joined_memberships_of(&renamed).await?;
-                members.extend(rooms.into_iter().map(|m| (m.room_id, m.user_id)));
-            }
-            let changed: Vec<OwnedRoomId> = changed.into_iter().collect();
-            for rooms in changed.chunks(BATCH) {
-                let open: HashSet<OwnedRoomId> = (self.store.open_rooms(Some(rooms)).await?)
-                    .into_iter()
-                    .collect();
-                for room in rooms {
-                    if !open.contains(room) {
-                        kept.rooms.set(room, None);
-                    } else if kept.rooms.get(room).is_none() {
-                        opened.push(room.clone());
-                    }
-                }
-            }
-            // Of a room that was not open before, everyone is read.
-            members.retain(|(room, _)| kept.rooms.get(room).is_some());
+            opened
         } else {
-            kept.rooms = OpenRooms::default();
-            opened = self.store.open_rooms(None).await?;
-        }
+            self.store.open_rooms(None).await?
+        };
         if !opened.is_empty() {
             let read = self.read_whole(&opened).await?;
-            kept = change(move || {
-                kept.rooms.put(read);
-                kept
-            })
-            .await?;
-        }
-        let members: Vec<_> = members.into_iter().collect();
-        for asked in members.chunks(BATCH) {
-            let joined = self.store.directory_members(asked).await?;
-            let asked = asked.to_vec();
-            kept = change(move || {
-                kept.rooms.update(&asked, &joined);
-                kept
+            let mut rooms = kept.rooms.clone();
+            kept.rooms = change(move || {
+                rooms.put(read);
+                rooms
             })
             .await?;
         }
         kept.upto = Some(now);
         kept.again.clear();
-        Ok(kept.rooms.clone())
+        Ok(())
+    }
+
+    /// Takes the rooms that closed out of the text, and has it follow the members of the others.
+    /// The rooms that are to be read as a whole are returned: everyone in them can be new.
+    async fn follow_known_rooms(
+        &self,
+        kept: &mut Kept,
+        upto: (i64, i64),
+        now: (i64, i64),
+    ) -> Result<Vec<OwnedRoomId>> {
+        let mut changed: BTreeSet<OwnedRoomId> = BTreeSet::new();
+        let mut replaced: HashSet<&OwnedRoomId> = HashSet::new();
+        let mut members = BTreeSet::new();
+        for (room, users) in &kept.again {
+            if let Some(users) = users {
+                members.extend(users.iter().map(|user| (room.clone(), user.clone())));
+            } else {
+                replaced.insert(room);
+            }
+            changed.insert(room.clone());
+        }
+        if now.0 > upto.0 {
+            changed.extend(self.store.rooms_with_events(upto.0, now.0).await?);
+            members.extend(self.store.member_changes(upto.0, now.0).await?);
+        }
+        if now.1 > upto.1 {
+            let name = ["displayname".to_owned()];
+            let renamed: Vec<OwnedUserId> = self
+                .store
+                .profile_updates_between(upto.1, now.1, Some(&name))
+                .await?
+                .into_iter()
+                .map(|(user, _)| user)
+                .collect();
+            let rooms = self.store.joined_memberships_of(&renamed).await?;
+            members.extend(rooms.into_iter().map(|m| (m.room_id, m.user_id)));
+        }
+        let mut opened = Vec::new();
+        let changed: Vec<OwnedRoomId> = changed.into_iter().collect();
+        let open = self.open_among(&changed).await?;
+        for room in changed {
+            if !open.contains(&room) {
+                kept.rooms.set(&room, None);
+            } else if replaced.contains(&room) || kept.rooms.get(&room).is_none() {
+                opened.push(room);
+            }
+        }
+        members.retain(|(room, _)| kept.rooms.get(room).is_some());
+        let members: Vec<_> = members.into_iter().collect();
+        for asked in members.chunks(BATCH) {
+            let joined = self.store.directory_members(asked).await?;
+            let (asked, mut rooms) = (asked.to_vec(), kept.rooms.clone());
+            kept.rooms = change(move || {
+                rooms.update(&asked, &joined);
+                rooms
+            })
+            .await?;
+        }
+        Ok(opened)
     }
 
     /// Everyone in `rooms`, which are open. This is a while with all the rooms of a large server:
@@ -575,6 +654,62 @@ mod tests {
         open.set(&everyone[0].0, None);
         assert!(open.get(&everyone[0].0).is_none());
         assert_eq!(found(&open, "", &[], 9), ["@ann:x", "@dot:x"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_search_waits_for_the_first_text_and_a_moment_for_a_later_one() {
+        let long = Duration::from_secs(3600);
+        let people = Arc::new(People::default());
+        let search = || {
+            let people = Arc::clone(&people);
+            tokio::spawn(async move {
+                let began = tokio::time::Instant::now();
+                let given = people.open_rooms().await;
+                let given = given.map(|(rooms, done)| (found(&rooms, "", &[], 9), done));
+                (given, began.elapsed())
+            })
+        };
+        let give = |users: &[&str], done, tried| {
+            let mut rooms = OpenRooms::default();
+            rooms.add(
+                &users
+                    .iter()
+                    .map(|u| member("!a:x", u, None))
+                    .collect::<Vec<_>>(),
+            );
+            (people.given).send_modify(|g| (g.rooms, g.done, g.tried) = (Some(rooms), done, tried));
+        };
+        let ann = vec!["@ann:x".to_owned()];
+
+        let first = search();
+        tokio::time::sleep(long).await;
+        assert!(!first.is_finished());
+        people.given.send_modify(|given| given.tried = 1);
+        assert_eq!(first.await.unwrap(), (None, long), "it could not be read");
+
+        // The text comes, but it was begun before this search.
+        let second = search();
+        tokio::time::sleep(long).await;
+        give(&["@ann:x"], 1, 1);
+        let late = (Some((ann.clone(), false)), long + WAIT);
+        assert_eq!(second.await.unwrap(), late);
+        let late = (Some((ann.clone(), false)), WAIT);
+        assert_eq!(search().await.unwrap(), late);
+
+        let (fourth, fifth) = (search(), search());
+        tokio::time::sleep(WAIT / 2).await;
+        assert_eq!(*people.asked.borrow(), 5);
+        give(&["@ann:x", "@ben:x"], 5, 5);
+        let both = vec!["@ann:x".to_owned(), "@ben:x".to_owned()];
+        for search in [fourth, fifth] {
+            let in_time = (Some((both.clone(), true)), WAIT / 2);
+            assert_eq!(search.await.unwrap(), in_time);
+        }
+        // An error is not waited out, and leaves what there is.
+        let sixth = search();
+        tokio::time::sleep(WAIT / 2).await;
+        people.given.send_modify(|given| given.tried = 6);
+        assert_eq!(sixth.await.unwrap(), (Some((both, false)), WAIT / 2));
     }
 
     #[test]

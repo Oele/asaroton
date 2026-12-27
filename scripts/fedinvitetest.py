@@ -51,6 +51,8 @@ def run(hs, peers):
     check(st == 200 and len(invitations) == 1, f"the invitation reaches the guest's server over /invite ({st}, {len(invitations)})")
     st, members = hs.req("GET", f"/_matrix/client/v3/rooms/{q(room_id)}/members?membership=invite", None, token)
     check([e["state_key"] for e in members.get("chunk", [])] == [guest], "and the guest is invited")
+    told = lambda: mock.fed(hs.fed, "GET", f"/_matrix/federation/v1/hierarchy/{q(room_id)}")[0]
+    check(told() == 200, "whose server is told about the room")
     # Give the sender time for a transaction, and something else to send so that it is seen
     # to be at work.
     hs.message(token, room_id, "while the guest thinks it over")
@@ -59,6 +61,7 @@ def run(hs, peers):
 
     st, r = hs.req("POST", f"/_matrix/client/v3/rooms/{q(room_id)}/kick", {"user_id": guest, "reason": "another time"}, token)
     assert st == 200, r
+    check(told() == 404, "whose server is told nothing about the room any more")
     check(wait_for(lambda: memberships_sent() == ["leave"], 10, 0.2), f"taking the invitation back does reach the guest's server ({memberships_sent()})")
     check(not hs.log_lines("remote rejected PDU"), "and nothing was refused")
 

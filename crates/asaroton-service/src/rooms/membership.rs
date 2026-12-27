@@ -372,12 +372,7 @@ impl Services {
             };
             // Our view of a room we are no longer in may be stale: only rooms with a local
             // member still count.
-            let we_are_in = self
-                .store
-                .members(&other, Some("join"))
-                .await?
-                .iter()
-                .any(|m| self.is_local(&m.user_id));
+            let we_are_in = self.we_are_in(&other).await?;
             all_known &= we_are_in;
             if we_are_in
                 && let Some(m) = self.store.get_membership(&other, user).await?
@@ -742,6 +737,14 @@ impl Services {
             .get_membership(room_id, user)
             .await?
             .is_some_and(|m| m.membership == MembershipState::Join))
+    }
+
+    /// Whether one of our users is in the room, so that what is here of it is how it is. Of
+    /// other rooms there can be something here as well: the member event of somebody who is
+    /// invited or has knocked, or the state as it was when the last of our users left.
+    pub async fn we_are_in(&self, room_id: &RoomId) -> Result<bool> {
+        let us = &self.config.server_name;
+        Ok(self.store.server_in_room(room_id, us).await?)
     }
 }
 

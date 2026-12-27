@@ -220,7 +220,7 @@ fn is_reaction(json: &str) -> bool {
 /// The JSON of an event that `redaction` redacted, after that was redacted itself: the copy of it
 /// in `unsigned.redacted_because` loses its reason too. None if another redaction is there.
 pub(crate) fn with_redacted_redaction(target: &str, redaction: &Pdu) -> Option<String> {
-    let mut event = canonical::from_str(target).ok()?;
+    let mut event = canonical::from_stored(target).ok()?;
     let Some(CanonicalJsonValue::Object(unsigned)) = event.get_mut("unsigned") else {
         return None;
     };
@@ -228,7 +228,7 @@ pub(crate) fn with_redacted_redaction(target: &str, redaction: &Pdu) -> Option<S
     if by.get("event_id")?.as_str()? != redaction.event_id().as_str() {
         return None;
     }
-    let now = canonical::from_json_value(redaction.to_client_json()).ok()?;
+    let now = asaroton_core::redaction::shown_in_target(redaction).ok()?;
     unsigned.insert("redacted_because".to_owned(), now.into());
     Some(canonical::to_string(&event))
 }

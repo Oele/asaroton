@@ -752,13 +752,10 @@ where
         if json_body && !bytes.is_empty() && std::str::from_utf8(&bytes).is_err() {
             return Err(Error::not_json("Request body is not valid UTF-8."));
         }
-        // A client's JSON may not carry a NUL character either: account data, filters, keys
-        // and the rest are stored as jsonb, which cannot hold one. Federation requests are
-        // left alone here; their events and EDUs are dealt with one by one.
-        if auth != Auth::Server && holds_nul(&bytes) {
-            return Err(Error::bad_json(
-                "NUL characters are not allowed in request bodies.",
-            ));
+        // Federation requests are left alone here; their events and EDUs are dealt with one by
+        // one.
+        if auth != Auth::Server {
+            check_client_json(&bytes)?;
         }
 
         let query = parts.uri.query().map(str::to_owned);
@@ -843,6 +840,24 @@ pub(crate) async fn require_server_allowed(
             "The room's access control list does not allow your server.",
         ))
     }
+}
+
+/// Refuses JSON of a client that could not be kept or passed on. It may carry no NUL character:
+/// account data, filters, keys and the rest are stored as jsonb, which cannot hold one. And what
+/// is nested too deep cannot be read back, or not by the server it is sent to.
+pub(crate) fn check_client_json(bytes: &[u8]) -> Result<(), Error> {
+    use asaroton_core::canonical::{MAX_LEVELS, levels};
+    if levels(bytes) > MAX_LEVELS {
+        return Err(Error::bad_json(format!(
+            "The JSON is nested too deep: at most {MAX_LEVELS} levels are allowed."
+        )));
+    }
+    if holds_nul(bytes) {
+        return Err(Error::bad_json(
+            "NUL characters are not allowed in request bodies.",
+        ));
+    }
+    Ok(())
 }
 
 /// Whether the body is JSON in which a string or an object key holds a NUL character. Read

@@ -135,6 +135,9 @@ def never_connected(call):
 
 def short_delay(call):
     """A leave whose delay is shorter than the time between two looks at the SFU."""
+    handed_late = call.member("handedlate")
+    handed_late.joins()
+    handed_late.delegate(8000, after=6)
     short = call.member("short", delay=4000)
     short.joins()
     unseen = call.member("unseen", delay=4000)
@@ -143,8 +146,10 @@ def short_delay(call):
     call.sfu.take(call.lk_room, unseen.identity)
     unseen.leaves_within(12, "a leave of 4 s whose participant is gone goes out, also when the SFU did not say so")
     short.stays("one whose participant is in the call waits", 12)
-    short.session_ends("CLIENT_INITIATED")
-    short.leaves_within(AT_ONCE, "and goes out when that is over")
+    handed_late.stays("also one that was handed over when most of its delay had passed", 4)
+    for member in (short, handed_late):
+        member.session_ends("CLIENT_INITIATED")
+        member.leaves_within(AT_ONCE, f"and goes out when that is over: {member.name}")
     nobody.leaves_within(45, "and that of who never came after its delay")
 
 

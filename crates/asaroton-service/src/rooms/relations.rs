@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use asaroton_core::Pdu;
 use asaroton_store::{Direction, RelationRow, StoredEvent, ThreadSummary};
 use ruma::{EventId, OwnedEventId, OwnedUserId, RoomId, UserId};
 use serde_json::{Value, json};
@@ -72,7 +73,45 @@ impl PrevState {
     }
 }
 
+/// The event that this one annotates, and with which key. A state event is left out: it takes the
+/// place of the one before it, also where both have the same key.
+fn annotation(pdu: &Pdu) -> Option<(&EventId, &str)> {
+    if pdu.is_state() {
+        return None;
+    }
+    let content = pdu.raw().get("content")?.as_object()?;
+    let relation = content.get("m.relates_to")?.as_object()?;
+    let text = |field: &str| relation.get(field)?.as_str();
+    // The store cannot look for a NUL character, and has no relation to an ID with one.
+    let target = text("event_id").filter(|id| !id.contains('\0'))?;
+    if text("rel_type")? != "m.annotation" {
+        return None;
+    }
+    Some((<&EventId>::try_from(target).ok()?, text("key")?))
+}
+
 impl Services {
+    /// Refuses an event of one of our users who has annotated the same event already, with the
+    /// same type and key. The caller holds the room's lock: of two at once, one is the second.
+    pub(super) async fn refuse_second_annotation(&self, pdu: &Pdu) -> Result<()> {
+        let Some((target, key)) = annotation(pdu) else {
+            return Ok(());
+        };
+        let event_type = pdu.event_type().to_string();
+        let keys = self
+            .store
+            .annotation_keys(pdu.room_id(), target, &event_type, pdu.sender())
+            .await?;
+        if keys.iter().any(|there| there == key) {
+            return Err(Error::matrix(
+                ruma::api::error::ErrorKind::DuplicateAnnotation,
+                http::StatusCode::BAD_REQUEST,
+                "You have already annotated this event with this key.",
+            ));
+        }
+        Ok(())
+    }
+
     /// Events relating to `event_id`, paged by stream token.
     #[allow(clippy::too_many_arguments)]
     pub async fn relations(

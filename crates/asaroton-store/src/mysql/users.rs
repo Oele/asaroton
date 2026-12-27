@@ -238,8 +238,10 @@ impl UserStore for MySqlStore {
         struct Content {
             membership: String,
         }
-        // Only a member invites or joins, so the rooms are those with a membership. MySQL's own
-        // JSON fails on an event that is nested deeper than 100 levels.
+        // By the user's memberships, as `events` has no index by sender here. Only a member invites
+        // or joins, but a room where the user has no membership row any more does not count, unlike
+        // on the other databases. MySQL's own JSON fails on an event that is nested deeper than 100
+        // levels.
         let mut events = sqlx::query_as::<_, (i64, String)>(
             "SELECT e.room_pk, e.json FROM room_memberships m STRAIGHT_JOIN events e FORCE INDEX (room_type) ON e.room_pk=m.room_pk
              WHERE m.user_hash=UNHEX(SHA2(?,256)) AND m.user_id=? AND e.event_type='m.room.member' AND e.sender=?
