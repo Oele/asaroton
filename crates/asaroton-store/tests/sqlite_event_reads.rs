@@ -95,7 +95,7 @@ impl Fixture {
 
     async fn persist(&self, pdu: &Pdu, backfilled: bool) -> i64 {
         self.store
-            .persist_timeline_event(&PersistEvent {
+            .persist_event(PersistEvent {
                 pdu: pdu.clone(),
                 state: EventState::New {
                     prev: None,
