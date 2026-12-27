@@ -1559,9 +1559,10 @@ impl Federation {
     ) -> Result<Outcome> {
         let services = &self.services;
         let reason = format!("{AUTH_UNAVAILABLE}: {why}");
-        // One that was accepted before stays that: others were accepted because of it.
+        // One that was accepted before stays that: others were accepted because of it. And a
+        // message out of the history is not kept, so that what is missing there is asked for again.
         let known = services.store.get_event(pdu.event_id()).await?;
-        if known.is_none_or(|e| e.pdu.rejected()) {
+        if known.is_none_or(|e| e.pdu.rejected()) && (pdu.is_state() || !backfilled) {
             let stored = pdu.with_rejected(true);
             services
                 .store

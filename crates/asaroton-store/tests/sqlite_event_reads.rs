@@ -555,6 +555,27 @@ async fn joined_room_with_only_an_outlier_predecessor_supplies_a_backfill_point(
 }
 
 #[tokio::test]
+async fn history_goes_on_before_an_event_that_was_refused_or_could_not_be_checked() {
+    let lab = Fixture::open().await;
+    let room = first_room();
+    let lost = ["before refused", "before unchecked"].map(|n| lab.message(room, n, &[], &[]));
+    let refused = lab.message(room, "refused", &[&lost[0]], &[]);
+    let unchecked = lab.message(room, "unchecked", &[&lost[1]], &[]);
+    lab.persist(&refused.with_rejected(true), true).await;
+    lab.persist(&unchecked.with_rejected(true), true).await;
+    let mut db = SqliteConnection::connect(&lab.url).await.unwrap();
+    sqlx::query("UPDATE events SET outlier=1, state_group=NULL WHERE event_id=?")
+        .bind(unchecked.event_id().as_str())
+        .execute(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(
+        sorted(lab.store.backfill_points(room, 5).await.unwrap()),
+        sorted(ids(&[&lost[0], &lost[1]]))
+    );
+}
+
+#[tokio::test]
 async fn federation_history_is_breadth_first_and_stops_at_known_history() {
     let lab = Fixture::open().await;
     let room = first_room();

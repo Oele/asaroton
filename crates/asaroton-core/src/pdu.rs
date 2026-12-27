@@ -62,6 +62,44 @@ impl fmt::Debug for Pdu {
     }
 }
 
+/// The ID of an event as another server gives it. Room versions 3+ do not carry it on the wire:
+/// any stray copy is removed, so that it never takes part in hashing or signing.
+fn take_event_id(raw: &mut CanonicalJsonObject, rules: &RoomVersionRules) -> Result<OwnedEventId> {
+    if rules.event_id_format == EventIdFormatVersion::V1 {
+        return Ok(OwnedEventId::try_from(required_str(raw, "event_id")?)?);
+    }
+    raw.remove("event_id");
+    let hash = reference_hash(raw, rules)?;
+    Ok(OwnedEventId::try_from(format!("${hash}"))?)
+}
+
+/// The ID of an event and its prev events, whatever else is wrong with it.
+pub fn id_and_prev_events(
+    json: &str,
+    rules: &RoomVersionRules,
+) -> Result<(OwnedEventId, Vec<OwnedEventId>)> {
+    // The oldest room versions allow numbers that canonical JSON does not. They can only be in
+    // the content, and the ID does not depend on those.
+    fn no_fractions(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Number(number)
+                if number.as_i64().is_none_or(|n| n.unsigned_abs() >= 1 << 53) =>
+            {
+                *value = 0.into();
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(no_fractions),
+            serde_json::Value::Object(fields) => fields.values_mut().for_each(no_fractions),
+            _ => {}
+        }
+    }
+    let mut raw = serde_json::from_str(json)?;
+    no_fractions(&mut raw);
+    let mut raw = canonical::from_json_value(raw)?;
+    let event_id = take_event_id(&mut raw, rules)?;
+    let pairs = rules.events_reference_format == EventsReferenceFormatVersion::V1;
+    Ok((event_id, event_id_list(&raw, "prev_events", pairs)?))
+}
+
 impl Pdu {
     /// Build a `Pdu` from a canonical JSON object received over federation or loaded from
     /// storage, computing the event ID according to the room version.
@@ -69,17 +107,7 @@ impl Pdu {
     /// This performs *shape* validation only (the fields exist and have the right types). Size
     /// limits and auth rules are checked separately, see [`crate::auth`].
     pub fn from_canonical(mut raw: CanonicalJsonObject, rules: &RoomVersionRules) -> Result<Self> {
-        let event_id = if rules.event_id_format == EventIdFormatVersion::V1 {
-            let id = required_str(&raw, "event_id")?;
-            OwnedEventId::try_from(id)?
-        } else {
-            // Room versions 3+ do not carry the event ID on the wire; remove any stray copy
-            // so it never takes part in hashing or signing.
-            raw.remove("event_id");
-            let hash = reference_hash(&raw, rules)?;
-            OwnedEventId::try_from(format!("${hash}"))?
-        };
-
+        let event_id = take_event_id(&mut raw, rules)?;
         let pairs = rules.events_reference_format == EventsReferenceFormatVersion::V1;
         Self::parse(raw, rules, event_id, pairs)
     }

@@ -469,12 +469,13 @@ impl SqliteStore {
                 SELECT m.event_id, e.stream_ordering FROM missing_events m
                 JOIN events e ON e.event_id = m.referenced_by AND e.room_id = m.room_id
                 LEFT JOIN events p ON p.event_id = m.event_id
-                WHERE m.room_id = ?1 AND NOT e.outlier AND NOT e.rejected AND p.event_id IS NULL
+                WHERE m.room_id = ?1 AND (NOT e.outlier OR e.state_key IS NULL) AND p.event_id IS NULL
                 UNION ALL
                 SELECT p.event_id, e.stream_ordering FROM events p
                 JOIN event_edges g ON g.prev_event_id = p.event_id
                 JOIN events e ON e.event_id = g.event_id AND e.room_id = p.room_id
-                WHERE p.room_id = ?1 AND p.state_key IS NOT NULL AND p.outlier AND NOT e.outlier AND NOT e.rejected
+                WHERE p.room_id = ?1 AND p.state_key IS NOT NULL AND p.outlier
+                  AND (NOT e.outlier OR e.state_key IS NULL)
             ) GROUP BY event_id ORDER BY MIN(stream_ordering), event_id LIMIT ?2",
         )
             .bind(room.as_str())

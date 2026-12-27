@@ -2,15 +2,16 @@
 //! what we hold.
 
 use std::{
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use asaroton_core::Pdu;
+use asaroton_core::{Pdu, pdu::id_and_prev_events};
 use asaroton_service::places::Places;
-use asaroton_store::Direction;
+use asaroton_store::{Direction, RoomInfo};
 use ruma::{
-    OwnedEventId, OwnedRoomId, OwnedServerName, RoomId, UInt, UserId,
+    EventId, OwnedEventId, OwnedRoomId, OwnedServerName, RoomId, ServerName, UInt, UserId,
     api::federation::backfill::get_backfill,
 };
 use tokio::sync::OwnedSemaphorePermit;
@@ -25,6 +26,8 @@ use crate::{
 
 /// Servers asked at most in one backfill.
 const MOST_SERVERS_ASKED: usize = 5;
+/// From how many points in the history one request goes back.
+const MOST_POINTS: usize = 5;
 
 /// How long one server may take over its answer.
 const ANSWER_TIME: Duration = Duration::from_secs(60);
@@ -36,12 +39,44 @@ const ASK_TIME: Duration = Duration::from_mins(5);
 const ASKED_AT_ONCE: usize = 32;
 /// Of which for one user.
 const ASKED_AT_ONCE_PER_USER: usize = 4;
+/// How long an event that a server gave and that could not be taken in is passed over.
+const PASSED_FOR: Duration = Duration::from_hours(1);
+/// How many such events are remembered.
+const MOST_PASSED: usize = 10_000;
 
 /// The history that is being asked of other servers.
 pub(crate) struct History {
     pub(crate) places: Places,
     /// When nothing was found for a room, for those who waited for that.
     nothing_found: dashmap::DashMap<OwnedRoomId, Instant>,
+    /// What a server gave as history and could not be taken in (nobody has the key that an event
+    /// was signed with, for one): the history goes on beyond it.
+    passed: dashmap::DashMap<(OwnedServerName, OwnedEventId), Passed>,
+}
+
+struct Passed {
+    at: Instant,
+    prev_events: Vec<OwnedEventId>,
+}
+
+impl History {
+    /// What came before an event that `server` gave and that could not be taken in.
+    fn beyond(&self, server: &ServerName, id: &EventId) -> Option<Vec<OwnedEventId>> {
+        let passed = self.passed.get(&(server.to_owned(), id.to_owned()))?;
+        (passed.at.elapsed() < PASSED_FOR).then(|| passed.prev_events.clone())
+    }
+
+    fn pass(&self, server: &ServerName, id: OwnedEventId, prev_events: Vec<OwnedEventId>) {
+        if self.passed.len() >= MOST_PASSED {
+            self.passed
+                .retain(|_, passed| passed.at.elapsed() < PASSED_FOR);
+        }
+        if self.passed.len() < MOST_PASSED {
+            let at = Instant::now();
+            let passed = Passed { at, prev_events };
+            self.passed.insert((server.to_owned(), id), passed);
+        }
+    }
 }
 
 impl Default for History {
@@ -49,6 +84,7 @@ impl Default for History {
         Self {
             places: Places::new(ASKED_AT_ONCE, ASKED_AT_ONCE_PER_USER),
             nothing_found: dashmap::DashMap::new(),
+            passed: dashmap::DashMap::new(),
         }
     }
 }
@@ -129,22 +165,14 @@ impl Federation {
     async fn ask_for_history(&self, room_id: &RoomId, limit: usize) -> Result<usize> {
         let until = Instant::now() + ASK_TIME;
         let services = &self.services;
-        // Continue from the gaps in the timeline itself; the prev events of outlier state
-        // events (a join's auth chain reaches back to the room's creation) are not history.
-        let mut from: Vec<OwnedEventId> = services.store.backfill_points(room_id, 5).await?;
-        if from.is_empty() {
-            from = services.store.backward_extremities(room_id).await?;
-        }
-        if from.is_empty() {
+        if (services.store.backfill_points(room_id, 1).await?).is_empty() {
             return Ok(0);
         }
-        from.truncate(5);
         // The servers with the most members first: the likeliest to hold the history. They
         // were asked in the order of their names, and the first that answered with anything
         // new ended the search: a server whose name sorted first could end everyone's history
         // (tracker #150).
-        let mut members_per_server: std::collections::HashMap<ruma::OwnedServerName, usize> =
-            std::collections::HashMap::new();
+        let mut members_per_server: HashMap<OwnedServerName, usize> = HashMap::new();
         for m in services.store.members(room_id, Some("join")).await? {
             *members_per_server
                 .entry(m.user_id.server_name().to_owned())
@@ -153,137 +181,201 @@ impl Federation {
         let mut servers = services.remote_servers_in_room(room_id).await?;
         servers.sort_by_key(|s| std::cmp::Reverse(members_per_server.get(s).copied().unwrap_or(0)));
         servers.truncate(MOST_SERVERS_ASKED);
-        // What fills the gaps: the prev events of the points we continue from, or the points
-        // themselves where we lack them (backward extremities). An answer that holds none of
-        // them does not reach back from where we asked.
-        let mut wanted: std::collections::HashSet<OwnedEventId> = from.iter().cloned().collect();
-        for stored in services.store.get_events(&from).await? {
-            wanted.remove(stored.pdu.event_id());
-            wanted.extend(stored.pdu.prev_events().iter().cloned());
-        }
         let room = services.store.get_room(room_id).await?.ok_or_else(|| {
             crate::Error::Protocol("This room is not known to this server.".into())
         })?;
-        let rules = asaroton_core::room_version::rules(&room.room_version)?;
         let limit = limit.clamp(1, 100);
         for server in servers {
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            let req = get_backfill::v1::Request::new(
-                room_id.to_owned(),
-                from.clone(),
-                UInt::try_from(limit).unwrap_or(UInt::MAX),
-            );
-            // At most 100 events of 64 KiB, not the 512 MiB of a join (#156).
-            let resp = match self
-                .client
-                .send_with_timeout(
-                    &server,
-                    req,
-                    left.min(ANSWER_TIME),
-                    Some(crate::client::MAX_SMALL_LONG_RESPONSE_BYTES),
-                )
-                .await
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::debug!(%server, error = %e, "backfill request failed");
-                    continue;
-                }
-            };
-            let raw = || {
-                resp.pdus
-                    .iter()
-                    .take(limit)
-                    .map(|raw| event_object(raw.get()))
-            };
-            // The keys for all of it at once, each server asked once: one by one those of servers
-            // that are gone can take all the time there is, and nothing would be stored.
-            let events = raw().filter_map(|event| Pdu::from_canonical(event.ok()?, &rules).ok());
-            let events = events.filter(|pdu| pdu.room_id() == room_id);
-            let keys_until = until.min(Instant::now() + KEYS_TIME);
-            let keys = self.gather_keys(events, &rules, Some(keys_until)).await?;
-            let mut pdus: Vec<Pdu> = Vec::new();
-            let mut left_out = crate::receive::LeftOut::default();
-            for event in raw() {
-                let verified = async {
-                    let (keys, version) = (KeySource::Gathered(&keys), Some(&room.room_version));
-                    let pdu = self
-                        .parse_and_verify_with(keys, &server, event?, &rules, "backfill", version)
-                        .await?;
-                    of_room(pdu, room_id)
-                };
-                match verified.await {
-                    Ok(p) => pdus.push(p),
-                    Err(e) => left_out.note(&e),
-                }
-            }
-            left_out.report(&server, room_id, "backfill");
-            let ids: Vec<OwnedEventId> = pdus.iter().map(|p| p.event_id().to_owned()).collect();
-            let have: std::collections::HashSet<OwnedEventId> = services
-                .store
-                .have_events(&ids)
-                .await?
-                .into_iter()
-                .collect();
-            // Outliers we already hold (from a join's auth chain) still need to become history.
-            let mut new: Vec<Pdu> = Vec::new();
-            for p in pdus {
-                let stored = services.store.get_event(p.event_id()).await?;
-                if !have.contains(p.event_id()) || stored.is_some_and(|e| e.outlier) {
-                    new.push(p);
-                }
-            }
-            if new.is_empty() {
-                continue;
-            }
-            if !wanted.is_empty() && !new.iter().any(|p| wanted.contains(p.event_id())) {
-                tracing::debug!(%server, %room_id, "backfill answer does not reach back from where we asked");
-                continue;
-            }
-            // Oldest first for processing, whatever depth their servers wrote; the reserved
-            // orderings run the other way so the oldest event ends up earliest in the stream.
-            let new = oldest_first(new);
-            let mut orderings = services.store.reserve_backfill_orderings(new.len()).await?;
-            orderings.reverse();
-            let newest = orderings.iter().copied().max().unwrap_or(i64::MIN);
-            let _arriving = services.arriving_history.begin(room_id, newest);
-            let mut stored = 0usize;
-            for (p, so) in new.into_iter().zip(orderings) {
-                if Instant::now() >= until {
-                    tracing::debug!(%server, %room_id, "storing the history takes too long: the rest is left");
+            // Once more when its answer got us further, but had nothing to show.
+            let mut before = Vec::new();
+            for _ in 0..MOST_POINTS {
+                let (from, wanted) = self.points_to_go_on_from(&server, room_id).await?;
+                if from == before || Instant::now() >= until {
                     break;
                 }
-                match self
-                    .process_pdu_inner(
-                        &server,
-                        p.clone(),
-                        &rules,
-                        true,
-                        Arrival::Alone { until },
-                        Some(so),
-                    )
-                    .await
-                {
-                    Ok(crate::receive::Outcome::Rejected(reason)) => {
-                        tracing::debug!(event_id = %p.event_id(), %reason, "backfilled event rejected");
-                    }
-                    Ok(_) => stored += 1,
-                    Err(e) => {
-                        tracing::warn!(event_id = %p.event_id(), error = %e, "backfill processing failed");
-                    }
+                before.clone_from(&from);
+                let asked = self.ask_from(&server, &room, from, wanted, limit, until);
+                let stored = asked.await?;
+                // An answer of which nothing could be stored (all of it rejected) is no answer:
+                // the next server is asked.
+                if stored > 0 {
+                    return Ok(stored);
                 }
-            }
-            // An answer of which nothing could be stored (all of it rejected) is no answer:
-            // the next server is asked.
-            if stored > 0 {
-                return Ok(stored);
             }
         }
         Ok(0)
     }
+
+    /// Where the history that is here stops, oldest first, and what fills the gaps there: those
+    /// events themselves, or what they name when they are here without a place in the history.
+    /// An event that `server` gave before and could not be taken in is passed over.
+    async fn points_to_go_on_from(
+        &self,
+        server: &ServerName,
+        room_id: &RoomId,
+    ) -> Result<(Vec<OwnedEventId>, HashSet<OwnedEventId>)> {
+        let store = &self.services.store;
+        // The gaps in the timeline itself; the prev events of outlier state events (a join's
+        // auth chain reaches back to the room's creation) are not history.
+        let points = store.backfill_points(room_id, 4 * MOST_POINTS).await?;
+        let (mut from, mut seen) = (Vec::new(), HashSet::new());
+        for point in points {
+            let mut look = vec![point];
+            while let Some(id) = look.pop() {
+                if from.len() == MOST_POINTS {
+                    break;
+                }
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                if let Some(prevs) = self.history.beyond(server, &id) {
+                    look.extend(prevs);
+                } else if self.placed(std::slice::from_ref(&id)).await?.is_empty() {
+                    from.push(id);
+                }
+            }
+        }
+        let mut wanted: HashSet<OwnedEventId> = from.iter().cloned().collect();
+        for stored in store.get_events(&from).await? {
+            wanted.extend(stored.pdu.prev_events().iter().cloned());
+        }
+        Ok((from, wanted))
+    }
+
+    /// Those of the events that have their place in the history here.
+    async fn placed(&self, ids: &[OwnedEventId]) -> Result<HashSet<OwnedEventId>> {
+        let stored = self.services.store.get_events(ids).await?;
+        let placed = stored.into_iter().filter(|e| !e.outlier);
+        Ok(placed.map(|e| e.event_id().to_owned()).collect())
+    }
+
+    /// Asks one server for what came before `from`, and stores it if it fills one of the gaps:
+    /// an event in `wanted`, or one that can be reached from there. Returns how much was stored.
+    async fn ask_from(
+        &self,
+        server: &ServerName,
+        room: &RoomInfo,
+        from: Vec<OwnedEventId>,
+        wanted: HashSet<OwnedEventId>,
+        limit: usize,
+        until: Instant,
+    ) -> Result<usize> {
+        let services = &self.services;
+        let room_id = &*room.room_id;
+        let rules = asaroton_core::room_version::rules(&room.room_version)?;
+        let left = until.saturating_duration_since(Instant::now());
+        let req = get_backfill::v1::Request::new(
+            room_id.to_owned(),
+            from,
+            UInt::try_from(limit).unwrap_or(UInt::MAX),
+        );
+        // At most 100 events of 64 KiB, not the 512 MiB of a join (#156).
+        let resp = match self
+            .client
+            .send_with_timeout(
+                server,
+                req,
+                left.min(ANSWER_TIME),
+                Some(crate::client::MAX_SMALL_LONG_RESPONSE_BYTES),
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::debug!(%server, error = %e, "backfill request failed");
+                return Ok(0);
+            }
+        };
+        let raw = || {
+            resp.pdus
+                .iter()
+                .take(limit)
+                .map(|raw| event_object(raw.get()))
+        };
+        // What the answer reaches, going by all of it: one event in it that cannot be verified
+        // is no end of the history.
+        let mut given: HashMap<_, _> = (resp.pdus.iter().take(limit).map(|raw| raw.get()))
+            .filter(|json| json.len() <= crate::receive::MAX_EVENT_TEXT)
+            .filter_map(|json| id_and_prev_events(json, &rules).ok())
+            .collect();
+        let mut look: Vec<_> = wanted.iter().cloned().collect();
+        let mut reached = wanted;
+        while let Some(id) = look.pop() {
+            let prevs = given.get(&id).into_iter().flatten();
+            look.extend(prevs.filter(|id| reached.insert((*id).clone())).cloned());
+        }
+        // The keys for all of it at once, each server asked once: one by one those of servers
+        // that are gone can take all the time there is, and nothing would be stored.
+        let events = raw().filter_map(|event| Pdu::from_canonical(event.ok()?, &rules).ok());
+        let events = events.filter(|pdu| pdu.room_id() == room_id);
+        let keys_until = until.min(Instant::now() + KEYS_TIME);
+        let keys = self.gather_keys(events, &rules, Some(keys_until)).await?;
+        let mut new: Vec<Pdu> = Vec::new();
+        let mut left_out = crate::receive::LeftOut::default();
+        for event in raw() {
+            let verified = async {
+                let (keys, version) = (KeySource::Gathered(&keys), Some(&room.room_version));
+                let pdu = self
+                    .parse_and_verify_with(keys, server, event?, &rules, "backfill", version)
+                    .await?;
+                of_room(pdu, room_id)
+            };
+            match verified.await {
+                Ok(p) => new.push(p),
+                Err(e) => left_out.note(&e),
+            }
+        }
+        left_out.report(server, room_id, "backfill");
+        // Outliers we already hold (from a join's auth chain) still need to become history.
+        let ids: Vec<OwnedEventId> = new.iter().map(|p| p.event_id().to_owned()).collect();
+        let placed = self.placed(&ids).await?;
+        new.retain(|p| !placed.contains(p.event_id()));
+        if !new.is_empty() && !new.iter().any(|p| reached.contains(p.event_id())) {
+            tracing::debug!(%server, %room_id, "backfill answer does not reach back from where we asked");
+            return Ok(0);
+        }
+        // Oldest first for processing, whatever depth their servers wrote; the reserved
+        // orderings run the other way so the oldest event ends up earliest in the stream.
+        let new = oldest_first(new);
+        let mut orderings = services.store.reserve_backfill_orderings(new.len()).await?;
+        orderings.reverse();
+        let newest = orderings.iter().copied().max().unwrap_or(i64::MIN);
+        let _arriving = services.arriving_history.begin(room_id, newest);
+        let mut stored = 0usize;
+        for (p, so) in new.into_iter().zip(orderings) {
+            if Instant::now() >= until {
+                tracing::debug!(%server, %room_id, "storing the history takes too long: the rest is left");
+                return Ok(stored);
+            }
+            let arrival = Arrival::Alone { until };
+            match self
+                .process_pdu_inner(server, p.clone(), &rules, true, arrival, Some(so))
+                .await
+            {
+                Ok(crate::receive::Outcome::Rejected(reason)) => {
+                    tracing::debug!(event_id = %p.event_id(), %reason, "backfilled event rejected");
+                }
+                Ok(_) => stored += 1,
+                Err(e) => {
+                    tracing::warn!(event_id = %p.event_id(), error = %e, "backfill processing failed");
+                    // The history does not go on past what may be taken in the next time.
+                    if e.is_local() || e.may_pass() {
+                        given.remove(p.event_id());
+                    }
+                }
+            }
+        }
+        given.retain(|id, _| reached.contains(id));
+        let ids: Vec<_> = given.keys().cloned().collect();
+        let placed = self.placed(&ids).await?;
+        for (id, prev_events) in given {
+            if !placed.contains(&id) {
+                self.history.pass(server, id, prev_events);
+            }
+        }
+        Ok(stored)
+    }
+
     /// The event nearest to a moment that other servers in the room know of, stored as history.
     pub(crate) async fn event_near(
         self: &Arc<Self>,

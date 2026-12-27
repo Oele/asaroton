@@ -1993,19 +1993,21 @@ impl EventStore for PostgresStore {
         // only as an outlier, part of the room's state from a join. The second is the usual
         // case right after joining a room whose newest event was a state event; without it
         // the joiner got no history at all (tracker #155). Backfill from there turns the
-        // outliers into history. Outliers are state events: the partial index on them finds
+        // outliers into history. The partial index on state events that are outliers finds
         // a room's few without going through its timeline.
+        // What an event names that was refused is a gap as well, and what a message names that
+        // is an outlier because it could not be checked.
         let rows = sqlx::query(
             "SELECT event_id FROM (
                 SELECT m.event_id, e.stream_ordering FROM missing_events m
                 JOIN events e ON e.event_id = m.referenced_by
-                WHERE m.room_id = $1 AND NOT e.outlier AND NOT e.rejected
+                WHERE m.room_id = $1 AND (NOT e.outlier OR e.state_key IS NULL)
                 UNION ALL
                 SELECT o.event_id, e.stream_ordering FROM events o
                 JOIN event_edges ed ON ed.prev_event_id = o.event_id
                 JOIN events e ON e.event_id = ed.event_id
                 WHERE o.room_id = $1 AND o.state_key IS NOT NULL AND o.outlier
-                  AND NOT e.outlier AND NOT e.rejected
+                  AND (NOT e.outlier OR e.state_key IS NULL)
              ) gaps GROUP BY event_id ORDER BY MIN(stream_ordering) LIMIT $2",
         )
         .bind(room_id.as_str())
