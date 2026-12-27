@@ -37,7 +37,7 @@ use ruma::{
 };
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 
 use crate::{Federation, client::TransactionReply};
 
@@ -67,6 +67,10 @@ const DESTINATION_INTERVAL: Duration = Duration::from_secs(5);
 /// a few active users peaks around 200 a minute.
 pub const DEFAULT_EDU_TRANSACTIONS_PER_MINUTE: u32 = 600;
 
+/// How many workers are at the database at a time. One event can go to thousands of servers, and
+/// what a request asks of the database comes after all that was asked before it.
+const STORE_PLACES: usize = 8;
+
 /// Wake-up signals for one destination's worker.
 #[derive(Debug, Default)]
 struct Wake {
@@ -92,6 +96,8 @@ pub struct SenderHandle {
     /// Transactions of any kind in the current minute, for the alarm.
     minute: Mutex<(Instant, u32)>,
     per_minute: u32,
+    /// Places at the database for the workers.
+    places: Semaphore,
 }
 
 impl SenderHandle {
@@ -114,7 +120,14 @@ impl SenderHandle {
             )),
             minute: Mutex::new((now, 0)),
             per_minute,
+            places: Semaphore::new(STORE_PLACES),
         }
+    }
+
+    /// Does something at the database once there is a place for it.
+    async fn in_turn<T>(&self, step: impl Future<Output = T>) -> T {
+        let _place = self.places.acquire().await;
+        step.await
     }
 
     pub(super) fn notify(&self, fed: &Arc<Federation>, destination: &ServerName, urgent: bool) {
@@ -854,12 +867,9 @@ fn one_line(body: &[u8]) -> String {
 
 /// Retry only the local deletion. Reading the queue again could put a refused
 /// item in a new transaction or spin on an empty batch of vanished events.
-async fn discard_items(
-    store: &dyn asaroton_store::FederationStore,
-    destination: &ServerName,
-    ids: &[i64],
-) {
-    while let Err(error) = store.delete_outbox_items(ids).await {
+async fn discard_items(fed: &Federation, destination: &ServerName, ids: &[i64]) {
+    let store = &fed.services.store;
+    while let Err(error) = fed.sender.in_turn(store.delete_outbox_items(ids)).await {
         tracing::error!(%destination, %error, items = ids.len(), "deleting federation outbox items");
         tokio::time::sleep(STORE_RETRY).await;
     }
@@ -884,7 +894,11 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
         // leaves its deadline unknown, even when we already have a pending batch.
         let state = match answering.take() {
             Some(state) => state,
-            None => match store.destination_state(&destination).await {
+            None => match fed
+                .sender
+                .in_turn(store.destination_state(&destination))
+                .await
+            {
                 Ok(state) => state,
                 Err(error) => {
                     tracing::error!(%destination, %error, "reading federation retry state");
@@ -932,7 +946,11 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
         {
             Some(batch) => batch,
             None => {
-                let batch = match next_batch(store.as_ref(), &destination, cap).await {
+                let batch = match fed
+                    .sender
+                    .in_turn(next_batch(store.as_ref(), &destination, cap))
+                    .await
+                {
                     Ok(Some(batch)) => batch,
                     Ok(None) => {
                         pace.idle();
@@ -948,7 +966,7 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                 };
                 if batch.is_empty() {
                     // All selected events are gone or malformed.
-                    discard_items(store.as_ref(), &destination, &batch.ids).await;
+                    discard_items(&fed, &destination, &batch.ids).await;
                     continue;
                 }
                 if !batch.urgent {
@@ -1011,8 +1029,14 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                 let rooms = acknowledged_rooms(&batch.positions, &rejected);
                 // The destination has accepted the transaction. Retry only the
                 // local receipt, with the original time and room checkpoints.
-                while let Err(error) = store
-                    .acknowledge_transaction(&destination, &batch.ids, &rooms, accepted_at)
+                while let Err(error) = fed
+                    .sender
+                    .in_turn(store.acknowledge_transaction(
+                        &destination,
+                        &batch.ids,
+                        &rooms,
+                        accepted_at,
+                    ))
                     .await
                 {
                     tracing::error!(%destination, %txn_id, %error, "saving transaction receipt");
@@ -1056,7 +1080,11 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                     last_successful_ts: state.last_successful_ts,
                     last_failure: Some(stored_failure(kind, now, requested)),
                 };
-                while let Err(error) = store.set_destination_state(&destination, &failed).await {
+                while let Err(error) = fed
+                    .sender
+                    .in_turn(store.set_destination_state(&destination, &failed))
+                    .await
+                {
                     tracing::error!(%destination, %error, "saving federation retry state");
                     tokio::time::sleep(STORE_RETRY).await;
                 }
@@ -1068,7 +1096,7 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                     tracing::debug!(%destination, error, retry_in = ?next, action, pdu_count, edu_count, %txn_id, "transaction failed");
                 }
                 if discard {
-                    discard_items(store.as_ref(), &destination, &batch.ids).await;
+                    discard_items(&fed, &destination, &batch.ids).await;
                 } else {
                     pending = Some(batch);
                 }

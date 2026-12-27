@@ -16,6 +16,7 @@ use asaroton_store::{DiscoveryEntry, Ts, now_ts};
 use dashmap::DashMap;
 use hickory_resolver::{TokioResolver, proto::rr::RecordType};
 use ruma::{OwnedServerName, ServerName};
+use tokio::sync::Semaphore;
 
 use crate::{
     Error, FederationConfig, Result,
@@ -89,6 +90,7 @@ pub struct Discovery {
     http_exempt: reqwest::Client,
     allowed: Arc<[IpRange]>,
     cache: Arc<DashMap<OwnedServerName, Kept>>,
+    places: Arc<Semaphore>,
     insecure: Vec<OwnedServerName>,
     /// Host name (lower case) -> addresses, consulted by the federation HTTP client's DNS
     /// hook so that SRV targets are honoured while SNI/Host stay on the delegated name.
@@ -109,6 +111,9 @@ const FAILURE_TTL: Duration = Duration::from_hours(1);
 const RETRY: Duration = Duration::from_mins(1);
 /// How long past its time an address is still used when the server cannot be looked up.
 const OLD_ADDRESS_TTL: Duration = Duration::from_hours(24);
+/// How many servers at a time are looked up in the database, or written there: there can be
+/// thousands to look up at once (see `sender::STORE_PLACES`).
+const STORE_PLACES: usize = 4;
 /// A `.well-known/matrix/server` answer is a line of JSON; a longer one is not read on.
 const MAX_WELL_KNOWN_BYTES: usize = 64 * 1024;
 
@@ -155,6 +160,7 @@ impl Discovery {
             http_exempt,
             allowed,
             cache: Arc::new(DashMap::new()),
+            places: Arc::new(Semaphore::new(STORE_PLACES)),
             insecure: config.insecure_http_servers.clone(),
             overrides: Arc::new(DashMap::new()),
         })
@@ -172,7 +178,10 @@ impl Discovery {
         {
             return Ok(kept.resolved.clone());
         }
-        let known = self.services.store.get_discovery(server_name).await?;
+        let known = {
+            let _place = self.places.acquire().await;
+            self.services.store.get_discovery(server_name).await?
+        };
         let known = known.map(|db| {
             let resolved = Resolved {
                 host: db.host,
@@ -242,6 +251,7 @@ impl Discovery {
             tls_name: resolved.tls_name.clone(),
             expires_ts,
         };
+        let _place = self.places.acquire().await;
         if let Err(e) = self.services.store.set_discovery(&entry).await {
             tracing::warn!(server = %server_name, error = %e, "the address of a server could not be stored");
         }
