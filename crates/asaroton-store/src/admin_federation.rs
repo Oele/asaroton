@@ -186,7 +186,9 @@ fn contains_pattern(search: &str) -> String {
 // The outer queries and update transaction are identical across the three engines. The
 // underlying SELECTs normalize MySQL's surrogate destination keys to protocol identifiers.
 macro_rules! implement_diagnostics {
-    ($store:ty, $db:ty, $read:ident, $write:ident, $dest:expr, $rooms:expr, $outbox_owner:expr, $success:expr, $checkpoint:expr) => {
+    ($store:ty, $db:ty, $read:ident, $write:ident, $dest:expr, $rooms:expr, $outbox_owner:expr, $success:expr, $checkpoint:expr,
+     // How a destination is looked for: what comes before its name, and after it.
+     ($named:literal, $end:literal)) => {
         #[cfg_attr(feature = "mysql", asaroton_store_macros::retry_deadlocks)]
         #[async_trait]
         impl FederationDiagnostics for $store {
@@ -282,17 +284,13 @@ macro_rules! implement_diagnostics {
             }
 
             async fn reset_destination_retry(&self, destination: &ServerName) -> Result<bool> {
-                let mut update = sqlx::QueryBuilder::<$db>::new(
-                            "UPDATE federation_destinations SET failure_ts=NULL, retry_last_ts=0,
-                             retry_interval_ms=0, last_failure=NULL WHERE retry_last_ts > 0 AND destination = "
-                        );
-                update.push_bind(destination.as_str());
-                Ok(update
-                    .build()
-                    .execute(&self.$write)
-                    .await?
-                    .rows_affected()
-                    != 0)
+                let mut update = sqlx::QueryBuilder::<$db>::new(concat!(
+                    "UPDATE federation_destinations SET failure_ts=NULL, retry_last_ts=0,
+                     retry_interval_ms=0, last_failure=NULL WHERE retry_last_ts > 0 AND ",
+                    $named
+                ));
+                update.push_bind(destination.as_str()).push($end);
+                Ok(update.build().execute(&self.$write).await?.rows_affected() != 0)
             }
 
             async fn acknowledge_transaction(
@@ -370,7 +368,8 @@ implement_diagnostics!(
     ),
     "INSERT INTO federation_delivered_rooms (destination,room_id,stream_ordering) VALUES ($1,$2,$3)
      ON CONFLICT(destination,room_id) DO UPDATE SET stream_ordering=excluded.stream_ordering
-     WHERE excluded.stream_ordering > federation_delivered_rooms.stream_ordering"
+     WHERE excluded.stream_ordering > federation_delivered_rooms.stream_ordering",
+    ("destination=", "")
 );
 
 #[cfg(feature = "sqlite")]
@@ -380,7 +379,8 @@ implement_diagnostics!(crate::sqlite::SqliteStore, sqlx::Sqlite, readers, writer
      failure_ts=NULL,retry_last_ts=NULL,retry_interval_ms=0,last_failure=NULL",
     "INSERT INTO federation_delivered_rooms (destination,room_id,stream_ordering) VALUES (?,?,?)
      ON CONFLICT(destination,room_id) DO UPDATE SET stream_ordering=excluded.stream_ordering
-     WHERE excluded.stream_ordering > federation_delivered_rooms.stream_ordering");
+     WHERE excluded.stream_ordering > federation_delivered_rooms.stream_ordering",
+    ("destination=", ""));
 
 #[cfg(feature = "mysql")]
 implement_diagnostics!(crate::mysql::MySqlStore, sqlx::MySql, pool, pool,
@@ -395,8 +395,9 @@ implement_diagnostics!(crate::mysql::MySqlStore, sqlx::MySql, pool, pool,
      FROM federation_delivered_rooms r JOIN federation_destinations d ON r.destination_pk=d.id",
     "(SELECT d.destination FROM federation_destinations d WHERE d.id=federation_outbox.destination_pk)",
     "UPDATE federation_destinations SET last_successful_ts=?,failure_ts=NULL,retry_last_ts=NULL,
-       retry_interval_ms=0,last_failure=NULL WHERE destination=?",
+       retry_interval_ms=0,last_failure=NULL WHERE destination_hash=UNHEX(SHA2(?,256))",
     "INSERT INTO federation_delivered_rooms (destination_pk,room_id,stream_ordering)
        VALUES ((SELECT d.id FROM federation_destinations d JOIN (SELECT ? AS target) a
                 ON d.destination_hash=UNHEX(SHA2(a.target,256)) AND d.destination=a.target),?,?) AS incoming
-       ON DUPLICATE KEY UPDATE stream_ordering=GREATEST(federation_delivered_rooms.stream_ordering,incoming.stream_ordering)");
+       ON DUPLICATE KEY UPDATE stream_ordering=GREATEST(federation_delivered_rooms.stream_ordering,incoming.stream_ordering)",
+    ("destination_hash=UNHEX(SHA2(", ",256))"));

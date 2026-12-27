@@ -4,7 +4,9 @@ use serde_json::Value;
 use sqlx::{MySql, Row, Transaction, mysql::MySqlRow, types::Json};
 
 use super::{MySqlStore, accounts::lock_account_id, device_keys::SignedKeys, sessions};
-use crate::{DehydratedDeviceChange, DehydratedDeviceUpload, Error, Pusher, Result, now_ts};
+use crate::{
+    DehydratedDeviceChange, DehydratedDeviceUpload, Error, Pusher, Result, now_ts, parse_ids,
+};
 
 async fn device_pk(
     tx: &mut Transaction<'_, MySql>,
@@ -277,17 +279,22 @@ impl MySqlStore {
         app_id: &str,
         pushkey: &str,
     ) -> Result<()> {
-        sqlx::query(
-            "DELETE FROM pushers WHERE app_hash=UNHEX(SHA2(?,256)) AND app_id=?
-             AND pushkey_hash=UNHEX(SHA2(?,256)) AND pushkey=? AND user_id<>?",
+        // No index begins with the app, so looked up without a lock on the pushers of everybody.
+        let others: Vec<String> = sqlx::query_scalar(
+            "SELECT CONVERT(user_id USING utf8mb4) FROM pushers
+              WHERE app_hash=UNHEX(SHA2(?,256)) AND app_id=?
+                AND pushkey_hash=UNHEX(SHA2(?,256)) AND pushkey=? AND user_id<>?",
         )
         .bind(app_id.as_bytes())
         .bind(app_id.as_bytes())
         .bind(pushkey.as_bytes())
         .bind(pushkey.as_bytes())
         .bind(user.as_str().as_bytes())
-        .execute(&self.pool)
+        .fetch_all(&self.pool)
         .await?;
+        for other in parse_ids::<OwnedUserId>(others) {
+            self.delete_pusher(&other, app_id, pushkey).await?;
+        }
         Ok(())
     }
 

@@ -65,6 +65,7 @@ STORE_TESTS = {
     "mysql::tests::a_dropped_query_does_not_keep_its_connection": ("dropped", False),
     "mysql::tests::a_lock_timeout_and_a_full_table_are_passing_failures": ("passing", False),
     "mysql::tests::a_write_that_lost_a_deadlock_runs_again": ("deadlock", False),
+    "mysql::tests::a_write_waits_for_its_own_row_only": ("own_row", False),
     "mysql::tests::signing_key_store_and_migration_recovery": ("", False),
     "mysql::thread_subscriptions::tests::thread_subscriptions_survive_reopen": ("thread_subscriptions", True),
     "mysql::threepids::tests::threepid_sessions_survive_reopen": ("threepids", True),

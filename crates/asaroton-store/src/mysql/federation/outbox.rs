@@ -4,7 +4,7 @@ use sqlx::{AssertSqlSafe, MySqlConnection, types::Json};
 
 use super::{MySqlStore, lock_server};
 use crate::mysql::json_text;
-use crate::{Error, OutboxItem, OutboxKind, Result, Ts, now_ts};
+use crate::{Error, FederationStore, OutboxItem, OutboxKind, Result, Ts, now_ts};
 
 /// A typing update supersedes the same room and user. A single-user presence
 /// update can supersede another single-user update, but never a multi-user batch.
@@ -181,11 +181,11 @@ pub(super) async fn read(
 }
 
 pub(super) async fn prune(store: &MySqlStore, failing_since: Ts) -> Result<u64> {
-    // The window materializes the candidate IDs before DELETE. An enqueue after
-    // this selection cannot be picked up by a broader destination predicate.
+    // Read without locks, as ranking the queue takes a while and reads every destination. What
+    // is found goes by its own key after that; an enqueue in between is not among it.
     let user = json_text("q.edu_json", "$.content.user_id");
-    Ok(sqlx::query(AssertSqlSafe(format!(
-        "DELETE o FROM federation_outbox o JOIN (
+    let dead: Vec<i64> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT ranked.id FROM (
             SELECT q.id, e.room_pk, q.edu_type IN ('m.device_list_update','m.signing_key_update') AS of_devices,
                 q.edu_type='m.direct_to_device' AND q.created_ts>=? AS waits,
                 ROW_NUMBER() OVER (
@@ -195,13 +195,16 @@ pub(super) async fn prune(store: &MySqlStore, failing_since: Ts) -> Result<u64> 
             FROM federation_outbox q JOIN federation_destinations d ON d.id=q.destination_pk
             LEFT JOIN events e ON e.event_hash=UNHEX(SHA2(q.event_id,256)) AND e.event_id=q.event_id
             WHERE d.failure_ts < ?
-         ) ranked ON ranked.id=o.id
+         ) ranked
          WHERE ranked.waits IS NOT TRUE
            AND (ranked.place>1 OR (ranked.room_pk IS NULL AND NOT COALESCE(ranked.of_devices,FALSE)))"
     )))
     .bind(failing_since)
     .bind(failing_since)
-    .execute(&store.pool)
-    .await?
-    .rows_affected())
+    .fetch_all(&store.pool)
+    .await?;
+    for ids in dead.chunks(1000) {
+        store.delete_outbox_items(ids).await?;
+    }
+    Ok(dead.len() as u64)
 }
