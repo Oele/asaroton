@@ -3,8 +3,8 @@
 use asaroton_core::{Pdu, SigningKey, builder::PduBuilder, room_version};
 use asaroton_store::{
     CurrentStateDelta, DelayedEvent, Direction, Error, EventState, MediaHold, MediaInfo,
-    OldHistory, PersistEvent, PersistedEvent, RedactedThread, RedactionReach, RedactionRule,
-    RoomInfo, SentAs, Store,
+    OldHistory, PersistEvent, PersistedEvent, Receipt, RedactedThread, RedactionReach,
+    RedactionRule, RoomInfo, SentAs, Store,
 };
 use ruma::{
     MilliSecondsSinceUnixEpoch, OwnedRoomId, RoomId, RoomVersionId, UInt,
@@ -854,12 +854,23 @@ async fn purged(db: &dyn Store) {
     room.put(&first).await;
     room.redact(&second, LATER).await;
     assert_eq!(room.redacted_by(&early).await, Some(id(&early_redaction)));
-    // Who follows a thread does so until its first message goes.
+    // Who follows a thread, or has read in it, does so until its first message goes.
     let reader = user_id!("@reads:here.test");
     for root in [&redacted[0], &plain] {
         db.subscribe_thread(reader, &room.id, root.pdu.event_id(), false)
             .await
             .unwrap();
+        // What was read last is still here afterwards.
+        let receipt = Receipt {
+            room_id: room.id.clone(),
+            user_id: reader.to_owned(),
+            receipt_type: "m.read".into(),
+            thread_id: Some(id(root)),
+            event_id: plain.pdu.event_id().to_owned(),
+            data: json!({ "ts": 1 }),
+            stream_id: 0,
+        };
+        assert!(db.set_receipt(receipt).await.unwrap().is_some());
     }
 
     // A part of one event at a time: the end is that of one purge.
@@ -889,6 +900,9 @@ async fn purged(db: &dyn Store) {
     let threads = threads.await.unwrap();
     assert_eq!(threads.len(), 1);
     assert_eq!(threads[0].thread_root, id(&plain));
+    let read = db.user_receipts(&room.id, reader).await.unwrap();
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].thread_id, Some(id(&plain)));
     let position = room.position().await;
     for (message, redaction) in redacted.iter_mut().zip(&redactions) {
         assert!(room.shown(redaction).await);
