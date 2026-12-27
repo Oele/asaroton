@@ -15,7 +15,7 @@ import urllib.parse
 
 # CI invokes this script using Python isolated mode.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mysql_lab import FAST, disposable_mysql
+from mysql_lab import disposable_mysql
 
 ROOT = Path(__file__).resolve().parents[1]
 TEST = 'convert::tests::a_round_trip_through_all_databases'
@@ -33,7 +33,7 @@ def main():
     subprocess.run(['cargo', 'test', '--locked', '--no-run', '-p', 'asaroton-store', '--lib',
                     '--features', 'sqlite,mysql'], cwd=ROOT, check=True)
     with tempfile.TemporaryDirectory(prefix='asaroton-mysql-') as work:
-        with disposable_mysql(Path(work), *FAST) as db:
+        with disposable_mysql(Path(work)) as db:
             db.sql('CREATE DATABASE asaroton_convert_test')
             try:
                 for name in names:

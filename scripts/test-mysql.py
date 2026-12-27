@@ -11,7 +11,7 @@ import tempfile
 
 # CI invokes this script using Python isolated mode.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mysql_lab import FAST, disposable_mysql
+from mysql_lab import disposable_mysql
 
 ROOT = Path(__file__).resolve().parents[1]
 # Each fixture guards its exact database name. The flag marks fixtures that can
@@ -154,7 +154,7 @@ def main():
     binaries = build_binaries()
     with tempfile.TemporaryDirectory(prefix='asaroton-mysql-') as name:
         work = Path(name)
-        with disposable_mysql(work, *FAST) as db:
+        with disposable_mysql(work) as db:
             exercise(db, work, *binaries)
 
 
