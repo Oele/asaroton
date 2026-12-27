@@ -287,23 +287,23 @@ def hall(server, left):
 
 
 def bans(server, left):
-    """Bob bans two people with all that they said, and lets one in again. Alice may ban, and may
-    not redact: she bans somebody whose words stay."""
+    """Bob bans two people with all that they said, and lets one in again; a third he kicks. Alice
+    may ban, and may not redact: she bans somebody whose words stay."""
     a, b = left["a"], left["b"]
-    people = {name: server.register(name) for name in ("mallory", "trudy", "victor")}
+    people = {name: server.register(name) for name in ("mallory", "trudy", "nell", "victor")}
     left["hall"] = room = request(server, "POST", "/createRoom", b, {
         "preset": "public_chat", "name": "hall", "room_version": "11", "power_level_content_override": {
             "users": {left["bob"]: 100, left["alice"]: 50}, "ban": 50, "redact": 75, "events": {"m.room.topic": 0}}})["room_id"]
     request(server, "POST", f"/join/{q(room)}", a, {})
-    ban = lambda token, name: request(server, "POST", f"/rooms/{q(room)}/ban", token, {
+    remove = lambda how, token, name: request(server, "POST", f"/rooms/{q(room)}/{how}", token, {
         "user_id": people[name][0], "reason": "enough", "org.matrix.msc4293.redact_events": True})
-    for name, by in (("mallory", b), ("trudy", b), ("victor", a)):
+    for name, how, by in (("mallory", "ban", b), ("trudy", "ban", b), ("nell", "kick", b), ("victor", "ban", a)):
         token = people[name][1]
         request(server, "POST", f"/join/{q(room)}", token, {})
         send(server, token, room, f"ptarmigan of {name}", "h1")
         request(server, "PUT", f"/rooms/{q(room)}/state/m.room.topic", token, {"topic": f"topic of {name}"})
         send(server, a, room, f"what is this, {name}?", f"h{name}")
-        ban(by, name)
+        remove(how, by, name)
     request(server, "POST", f"/rooms/{q(room)}/unban", b, {"user_id": people["trudy"][0]})
     request(server, "POST", f"/join/{q(room)}", people["trudy"][1], {})
     send(server, people["trudy"][1], room, "trudy is sorry", "h2")
@@ -312,7 +312,7 @@ def bans(server, left):
     said = {content.get("body") for _, content, _ in seen.values()}
     print("in Synapse, bans hid:", ", ".join(sorted(hidden)))
     assert hidden and said >= {"ptarmigan of victor", "trudy is sorry"}, seen
-    assert not said & {"ptarmigan of mallory", "ptarmigan of trudy"}, seen
+    assert not said & {f"ptarmigan of {name}" for name in ("mallory", "trudy", "nell")}, seen
 
 
 def accounts(server, there, left):
