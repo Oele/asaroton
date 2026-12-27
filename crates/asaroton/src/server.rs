@@ -311,6 +311,8 @@ pub(super) fn service_config(
                 joins: rate(&rl.joins),
                 invites: rate(&rl.invites),
                 previews: rate(&rl.previews),
+                calls: rate(&rl.calls),
+                calls_per_origin: rate(&rl.calls_per_origin),
             }
         },
         admins: config

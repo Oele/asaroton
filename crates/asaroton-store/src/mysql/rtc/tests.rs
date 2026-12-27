@@ -74,6 +74,11 @@ async fn tokens_and_participants(store: &dyn RtcStore) -> Result<()> {
     let refreshed = transferred(participant("Room", "A", 12));
     store.add_rtc_participant(&refreshed).await?;
     store.add_rtc_participant(&refreshed).await?;
+    let mut slots = store.rtc_slots_since(&b.room_id, 10).await?;
+    slots.sort_unstable();
+    assert_eq!(slots, [(long("Room"), 10), (long("room"), 10)]);
+    let slots = store.rtc_slots_since(&refreshed.room_id, 12).await?;
+    assert_eq!(slots, [(long("Room"), 12)]);
     assert_eq!(
         store.rtc_participants_before(10).await?,
         [participant("other", "A", 9)]

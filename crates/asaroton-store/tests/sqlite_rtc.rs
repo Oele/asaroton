@@ -73,6 +73,14 @@ async fn token_expiry_and_participant_refresh_survive_reopen() {
         [refreshed]
     );
     assert_eq!(db.rtc_participants_before(12).await.unwrap(), []);
+    let mut slots = db.rtc_slots_since(room, 0).await.unwrap();
+    slots.sort_unstable();
+    assert_eq!(slots, [("other".to_owned(), 12), ("sfu".to_owned(), 19)]);
+    let mut slots = db.rtc_slots_since(room, 13).await.unwrap();
+    assert_eq!(slots.pop(), Some(("sfu".to_owned(), 19)));
+    assert_eq!(slots, []);
+    let elsewhere = db.rtc_slots_since(room_id!("!other:x"), 0).await.unwrap();
+    assert_eq!(elsewhere, []);
     assert_eq!(db.rtc_participants_before(19).await.unwrap(), [other]);
     assert_eq!(db.purge_rtc_participants_before(19).await.unwrap(), 1);
     db.remove_rtc_participant("sfu", "desktop").await.unwrap();

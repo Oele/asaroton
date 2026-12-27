@@ -84,6 +84,16 @@ impl Error {
     pub fn forbidden(message: impl Into<String>) -> Self {
         Self::matrix(ErrorKind::Forbidden, http::StatusCode::FORBIDDEN, message)
     }
+    /// 429, with how long to wait.
+    pub fn limit_exceeded(retry_after: std::time::Duration, message: impl Into<String>) -> Self {
+        let mut limit = ruma::api::error::LimitExceededErrorData::new();
+        limit.retry_after = Some(ruma::api::error::RetryAfter::Delay(retry_after));
+        Self::matrix(
+            ErrorKind::LimitExceeded(limit),
+            http::StatusCode::TOO_MANY_REQUESTS,
+            message,
+        )
+    }
     pub fn event_too_large() -> Self {
         Self::matrix(
             ErrorKind::TooLarge,

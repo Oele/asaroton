@@ -14,7 +14,7 @@ pub mod jwt;
 pub mod livekit;
 pub mod signal;
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use asaroton_core::Pdu;
 use asaroton_store::{DelegatedLeave, RtcParticipant, now_ts};
@@ -79,6 +79,17 @@ pub const FEDERATION_GET_TOKEN_STABLE_PATH: &str = "/_matrix/federation/v1/rtc/l
 
 /// How long an SFU access token stays valid for joining.
 const TOKEN_TTL_SECS: i64 = 60 * 60;
+
+/// The longest slot ID, in bytes (MSC4143: that of a state key).
+const MAX_SLOT_ID: usize = 255;
+
+/// The longest member ID or device ID. MSC4143 sets no limit; clients make them of random text, or
+/// of a user ID (at most 255 bytes) and a device ID.
+const MAX_MEMBER_ID: usize = 512;
+
+/// How many slots of a room may be open besides its call: have had a token within the time that
+/// one is valid. A room has one call, or a few.
+const MAX_OPEN_SLOTS: usize = 100;
 
 /// How long a participant is waited for that got a token, or that the SFU told to join again,
 /// before the end of its previous session counts as leaving. Clients do that within seconds.
@@ -266,6 +277,21 @@ pub struct LegacyDelegateRequest {
     pub delay_id: String,
 }
 
+/// Refuses an ID that is longer than any that a client makes. What is in it is not looked at.
+fn check_ids(slot_id: &str, member_ids: &[&str]) -> Result<()> {
+    if slot_id.len() > MAX_SLOT_ID {
+        return Err(Error::invalid_param(format!(
+            "The slot ID exceeds {MAX_SLOT_ID} bytes."
+        )));
+    }
+    if member_ids.iter().any(|id| id.len() > MAX_MEMBER_ID) {
+        return Err(Error::invalid_param(format!(
+            "The member ID or device ID exceeds {MAX_MEMBER_ID} bytes."
+        )));
+    }
+    Ok(())
+}
+
 /// Whether two addresses are the same, a slash at the end aside.
 fn same_address(a: &str, b: &str) -> bool {
     let (a, b) = (a.trim_end_matches('/'), b.trim_end_matches('/'));
@@ -416,6 +442,27 @@ impl Services {
         }
     }
 
+    /// Refuses a token for one more slot of a room that has very many of them open. The room's call
+    /// and the slots that are open are not refused.
+    async fn check_open_slots(&self, room_id: &RoomId, lk_room: &str) -> Result<()> {
+        let call = livekit_room_name(room_id, STABLE_CALL_SLOT_ID);
+        if lk_room == call {
+            return Ok(());
+        }
+        let valid_since = now_ts() - TOKEN_TTL_SECS * 1000;
+        let mut open = self.store.rtc_slots_since(room_id, valid_since).await?;
+        open.retain(|(slot, _)| *slot != call);
+        if open.len() < MAX_OPEN_SLOTS || open.iter().any(|(slot, _)| slot == lk_room) {
+            return Ok(());
+        }
+        let first = open.iter().map(|(_, issued)| *issued).min();
+        let wait = first.map_or(0, |issued| (issued - valid_since).max(0)) + 1;
+        Err(Error::limit_exceeded(
+            Duration::from_millis(wait.unsigned_abs()),
+            "Too many calls in this room.",
+        ))
+    }
+
     /// Signs a token for `identity` to join `lk_room`, creates the room and remembers the
     /// participant.
     async fn issue_token(
@@ -427,6 +474,7 @@ impl Services {
         can_publish: bool,
     ) -> Result<String> {
         let keys = self.sfu_keys()?;
+        self.check_open_slots(room_id, lk_room).await?;
         let now = livekit::now_secs();
         let video = json!({
             "room": lk_room,
@@ -466,6 +514,7 @@ impl Services {
     /// A local user asks for a token, for this server's SFU or a remote one. A server without
     /// an SFU of its own still forwards requests for remote ones.
     pub async fn rtc_get_token(&self, user_id: &UserId, req: GetTokenRequest) -> Result<String> {
+        check_ids(&req.slot_id, &[&req.member_id])?;
         self.require_user_joined(&req.room_id, user_id).await?;
         let server = req
             .server_name
@@ -494,7 +543,8 @@ impl Services {
             .map_err(|e| match e {
                 Error::Matrix { status, .. } | Error::Custom { status, .. }
                     if status == http::StatusCode::FORBIDDEN
-                        || status == http::StatusCode::BAD_REQUEST =>
+                        || status == http::StatusCode::BAD_REQUEST
+                        || status == http::StatusCode::TOO_MANY_REQUESTS =>
                 {
                     e
                 }
@@ -519,18 +569,30 @@ impl Services {
             })
     }
 
+    /// Whether a remote server asks for a token for one of its own users.
+    pub fn rtc_check_origin(
+        &self,
+        origin: &ServerName,
+        req: &FederationGetTokenRequest,
+    ) -> Result<()> {
+        self.livekit_settings()?;
+        if req.user_id.server_name() != origin {
+            return Err(Error::forbidden(
+                "The user_id does not belong to the origin server.",
+            ));
+        }
+        Ok(())
+    }
+
     /// A remote server asks for a token for one of its users, for this server's SFU.
     pub async fn rtc_federation_get_token(
         &self,
         origin: &ServerName,
         req: FederationGetTokenRequest,
     ) -> Result<String> {
+        self.rtc_check_origin(origin, &req)?;
+        check_ids(&req.slot_id, &[&req.member_id])?;
         let settings = self.livekit_settings()?;
-        if req.user_id.server_name() != origin {
-            return Err(Error::forbidden(
-                "The user_id does not belong to the origin server.",
-            ));
-        }
         self.require_server_in_room(&req.room_id, &self.config.server_name)
             .await?;
         self.require_user_joined(&req.room_id, &req.user_id).await?;
@@ -599,6 +661,7 @@ impl Services {
         user_id: &UserId,
         req: DelegateRequest,
     ) -> Result<()> {
+        check_ids(&req.slot_id, &[&req.member_id])?;
         self.require_local_sfu(&req.url)?;
         self.require_user_joined(&req.room_id, user_id).await?;
         let lk_room = livekit_room_name(&req.room_id, &req.slot_id);
@@ -612,7 +675,8 @@ impl Services {
     /// Who an `OpenID` token belongs to, asking the issuing server when it is not us. A token
     /// that says which service it is for has to be for this one, by the address that clients
     /// get from us. The request's own `Host` proves nothing: whoever shows the token chooses it.
-    async fn verify_openid(&self, token: &OpenIdToken) -> Result<OwnedUserId> {
+    pub async fn rtc_openid_user(&self, token: &OpenIdToken) -> Result<OwnedUserId> {
+        self.livekit_settings()?;
         let owner = if token.matrix_server_name == self.config.server_name {
             self.openid_token_owner(&token.access_token).await?
         } else {
@@ -650,21 +714,25 @@ impl Services {
 
     /// The legacy `/sfu/get` endpoint: a token for the room's single call, with the
     /// `user:device` identity; a `delay_id` also delegates the delayed leave.
-    pub async fn rtc_legacy_sfu_get(&self, req: LegacySfuRequest) -> Result<SfuToken> {
+    pub async fn rtc_legacy_sfu_get(
+        &self,
+        user: &UserId,
+        req: LegacySfuRequest,
+    ) -> Result<SfuToken> {
         let settings = self.livekit_settings()?;
-        let user = self.verify_openid(&req.openid_token).await?;
-        let local = self.is_local(&user);
+        check_ids(LEGACY_SLOT_ID, &[&req.device_id])?;
+        let local = self.is_local(user);
         if req.delay_id.is_some() && !local {
             return Err(Error::bad_json(
                 "Delegation of delayed events is only supported for local users.",
             ));
         }
-        self.require_user_joined(&req.room, &user).await?;
+        self.require_user_joined(&req.room, user).await?;
         let lk_room = livekit_room_name(&req.room, LEGACY_SLOT_ID);
-        let identity = legacy_identity(&user, &req.device_id);
+        let identity = legacy_identity(user, &req.device_id);
         let jwt = self
             .issue_token(
-                &user,
+                user,
                 &req.room,
                 &lk_room,
                 &identity,
@@ -672,33 +740,40 @@ impl Services {
             )
             .await?;
         if let Some(delay_id) = &req.delay_id {
-            self.delegate(&user, &req.room, delay_id, &lk_room, &identity)
+            self.delegate(user, &req.room, delay_id, &lk_room, &identity)
                 .await?;
         }
         self.sfu_token(jwt)
     }
 
     /// The legacy `/get_token` endpoint, with the hashed `(user, device, member)` identity.
-    pub async fn rtc_legacy_get_token(&self, req: LegacyGetTokenRequest) -> Result<SfuToken> {
+    pub async fn rtc_legacy_get_token(
+        &self,
+        user: &UserId,
+        req: LegacyGetTokenRequest,
+    ) -> Result<SfuToken> {
         let settings = self.livekit_settings()?;
-        let user = self.verify_openid(&req.openid_token).await?;
+        check_ids(
+            &req.slot_id,
+            &[&req.member.id, &req.member.claimed_device_id],
+        )?;
         if req.member.claimed_user_id != user {
             return Err(Error::invalid_param(
                 "The claimed user does not match the OpenID token.",
             ));
         }
-        let local = self.is_local(&user);
+        let local = self.is_local(user);
         if req.delay_id.is_some() && !local {
             return Err(Error::bad_json(
                 "Delegation of delayed events is only supported for local users.",
             ));
         }
-        self.require_user_joined(&req.room_id, &user).await?;
+        self.require_user_joined(&req.room_id, user).await?;
         let lk_room = livekit_room_name(&req.room_id, &req.slot_id);
-        let identity = legacy_hashed_identity(&user, &req.member.claimed_device_id, &req.member.id);
+        let identity = legacy_hashed_identity(user, &req.member.claimed_device_id, &req.member.id);
         let jwt = self
             .issue_token(
-                &user,
+                user,
                 &req.room_id,
                 &lk_room,
                 &identity,
@@ -706,30 +781,36 @@ impl Services {
             )
             .await?;
         if let Some(delay_id) = &req.delay_id {
-            self.delegate(&user, &req.room_id, delay_id, &lk_room, &identity)
+            self.delegate(user, &req.room_id, delay_id, &lk_room, &identity)
                 .await?;
         }
         self.sfu_token(jwt)
     }
 
     /// The legacy `/delegate_delayed_leave` endpoint.
-    pub async fn rtc_legacy_delegate(&self, req: LegacyDelegateRequest) -> Result<()> {
-        self.livekit_settings()?;
-        let user = self.verify_openid(&req.openid_token).await?;
+    pub async fn rtc_legacy_delegate(
+        &self,
+        user: &UserId,
+        req: LegacyDelegateRequest,
+    ) -> Result<()> {
+        check_ids(
+            &req.slot_id,
+            &[&req.member.id, &req.member.claimed_device_id],
+        )?;
         if req.member.claimed_user_id != user {
             return Err(Error::invalid_param(
                 "The claimed user does not match the OpenID token.",
             ));
         }
-        if !self.is_local(&user) {
+        if !self.is_local(user) {
             return Err(Error::forbidden(
                 "Delegation of delayed events is only supported for local users.",
             ));
         }
-        self.require_user_joined(&req.room_id, &user).await?;
+        self.require_user_joined(&req.room_id, user).await?;
         let lk_room = livekit_room_name(&req.room_id, &req.slot_id);
-        let identity = legacy_hashed_identity(&user, &req.member.claimed_device_id, &req.member.id);
-        self.delegate(&user, &req.room_id, &req.delay_id, &lk_room, &identity)
+        let identity = legacy_hashed_identity(user, &req.member.claimed_device_id, &req.member.id);
+        self.delegate(user, &req.room_id, &req.delay_id, &lk_room, &identity)
             .await
     }
 

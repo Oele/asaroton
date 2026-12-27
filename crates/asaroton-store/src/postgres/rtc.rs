@@ -141,6 +141,17 @@ impl RtcStore for PostgresStore {
         Ok(())
     }
 
+    async fn rtc_slots_since(&self, room_id: &RoomId, since: i64) -> Result<Vec<(String, i64)>> {
+        Ok(sqlx::query_as(
+            "SELECT lk_room, MAX(issued_ts) FROM rtc_participants
+             WHERE room_id = $1 AND issued_ts >= $2 GROUP BY lk_room",
+        )
+        .bind(room_id.as_str())
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     async fn rtc_participants_before(&self, issued_before: i64) -> Result<Vec<RtcParticipant>> {
         let rows = sqlx::query(
             "SELECT lk_room, lk_identity, user_id, room_id, issued_ts FROM rtc_participants

@@ -259,6 +259,8 @@ pub struct RateLimits {
     pub joins: Rate,
     pub invites: Rate,
     pub previews: Rate,
+    pub calls: Rate,
+    pub calls_per_origin: Rate,
 }
 
 impl Default for RateLimits {
@@ -289,6 +291,14 @@ impl Default for RateLimits {
             previews: Rate {
                 per_second: 0.5,
                 burst: 100,
+            },
+            calls: Rate {
+                per_second: 0.5,
+                burst: 200,
+            },
+            calls_per_origin: Rate {
+                per_second: 2.0,
+                burst: 300,
             },
         }
     }
