@@ -4,10 +4,12 @@ use ruma::{
     OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId, RoomVersionId,
     UserId,
 };
-use sqlx::Row;
+use serde_json::Value;
+use sqlx::{PgConnection, Row};
 
 use super::PostgresStore;
 use crate::SyncStream as Stream;
+use crate::room_receipts::{receipt_targets, remove_receipts};
 use crate::{
     DirectoryRoom, DirectoryUser, Error, Membership, OldHistory, PublicRoomText, Result, RoomAlias,
     RoomInfo, RoomStore, StreamOrdering, directory_rooms, now_ts, parse_ids,
@@ -86,31 +88,39 @@ impl PostgresStore {
                 }
             }
         }
+        prune_queued_receipts(&mut tx, room_id, old).await?;
         for rows in [
-            "event_edges WHERE event_id",
-            "event_auth WHERE event_id",
-            "event_txn_ids WHERE event_id",
-            "federation_outbox WHERE event_id",
-            "event_relations WHERE event_id",
-            "event_search WHERE event_id",
+            "event_edges WHERE event_id IN old",
+            "event_auth WHERE event_id IN old",
+            // The echo row of an event, and then the other. The transaction ID in the first is the
+            // client's own, and could be the ID of any event.
+            "event_txn_ids WHERE (user_id, device_id, txn_id) IN (SELECT user_id, device_id,
+                'event:' || event_id FROM event_txn_ids WHERE event_id IN old)",
+            "event_txn_ids WHERE txn_id NOT LIKE 'event:%' AND event_id IN old",
+            "event_delay_ids WHERE event_id IN old",
+            "federation_outbox WHERE event_id IN old",
+            "event_relations WHERE event_id IN old",
+            "event_search WHERE event_id IN old",
             // Found by their room: no index has their event.
-            "receipts WHERE room_id = $1 AND event_id",
-            "receipts WHERE room_id = $1 AND thread_id",
-            "thread_subscriptions WHERE room_id = $1 AND thread_root",
-            "waiting_redactions WHERE event_id",
-            "event_media WHERE event_id",
-            "events_awaiting_auth WHERE event_id",
+            "missing_events WHERE room_id = $1 AND referenced_by IN old",
+            "receipts WHERE room_id = $1 AND event_id IN old",
+            "receipts WHERE room_id = $1 AND thread_id IN old",
+            "thread_subscriptions WHERE room_id = $1 AND thread_root IN old",
+            "waiting_redactions WHERE event_id IN old",
+            "event_media WHERE event_id IN old",
+            "events_awaiting_auth WHERE event_id IN old",
+            "sticky_events WHERE event_id IN old",
+            "soft_failed_sticky WHERE event_id IN old",
         ] {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "DELETE FROM {rows} IN ({OLD_HISTORY})"
-            )))
-            .bind(r)
-            .bind(old.before)
-            .bind(old.preserve_server)
-            .bind(old.older_than)
-            .bind(old.after)
-            .execute(&mut *tx)
-            .await?;
+            let rows = rows.replace("IN old", &format!("IN ({OLD_HISTORY})"));
+            sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {rows}")))
+                .bind(r)
+                .bind(old.before)
+                .bind(old.preserve_server)
+                .bind(old.older_than)
+                .bind(old.after)
+                .execute(&mut *tx)
+                .await?;
         }
         let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM events WHERE event_id IN ({OLD_HISTORY})"
@@ -139,6 +149,72 @@ impl PostgresStore {
         .await?;
         tx.commit().await?;
         Ok(deleted)
+    }
+}
+
+/// Takes the events that go out of the receipts that are queued for other servers. A receipt EDU can
+/// have several rooms, users and events: what is left of it is queued under another ID, as the
+/// answer to the one that may be on its way deletes that one.
+async fn prune_queued_receipts(
+    db: &mut PgConnection,
+    room: &RoomId,
+    old: &OldHistory<'_>,
+) -> Result<()> {
+    let mut after = 0;
+    loop {
+        let rows: Vec<(i64, Value)> = sqlx::query_as(
+            "SELECT id, edu_json FROM federation_outbox
+              WHERE id > $2 AND kind = 'edu' AND edu_json->>'edu_type' = 'm.receipt'
+                AND edu_json->'content' ? $1
+              ORDER BY id LIMIT 200",
+        )
+        .bind(room.as_str())
+        .bind(after)
+        .fetch_all(&mut *db)
+        .await?;
+        let Some((last, _)) = rows.last() else {
+            return Ok(());
+        };
+        after = *last;
+        for (id, mut edu) in rows {
+            let Some(content) = edu.get_mut("content").and_then(Value::as_object_mut) else {
+                continue;
+            };
+            let Some(receipts) = content.get_mut(room.as_str()) else {
+                continue;
+            };
+            let gone: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "{OLD_HISTORY} AND event_id = ANY($6)"
+            )))
+            .bind(room.as_str())
+            .bind(old.before)
+            .bind(old.preserve_server)
+            .bind(old.older_than)
+            .bind(old.after)
+            .bind(receipt_targets(receipts))
+            .fetch_all(&mut *db)
+            .await?;
+            if gone.is_empty() {
+                continue;
+            }
+            remove_receipts(receipts, &gone.into_iter().collect());
+            if receipts.as_object().is_some_and(serde_json::Map::is_empty) {
+                content.remove(room.as_str());
+            }
+            let empty = content.is_empty();
+            sqlx::query(
+                "WITH gone AS (
+                     DELETE FROM federation_outbox WHERE id = $1 RETURNING destination, created_ts
+                 )
+                 INSERT INTO federation_outbox (destination, kind, edu_json, created_ts)
+                 SELECT destination, 'edu', $2, created_ts FROM gone WHERE NOT $3",
+            )
+            .bind(id)
+            .bind(edu)
+            .bind(empty)
+            .execute(&mut *db)
+            .await?;
+        }
     }
 }
 
@@ -567,7 +643,12 @@ impl RoomStore for PostgresStore {
         for sql in [
             "DELETE FROM event_edges WHERE event_id IN (SELECT event_id FROM events WHERE room_id = $1)",
             "DELETE FROM event_auth WHERE event_id IN (SELECT event_id FROM events WHERE room_id = $1)",
-            "DELETE FROM event_txn_ids WHERE event_id IN (SELECT event_id FROM events WHERE room_id = $1)",
+            "DELETE FROM event_txn_ids WHERE (user_id, device_id, txn_id) IN (
+                SELECT user_id, device_id, 'event:' || event_id FROM event_txn_ids
+                 WHERE event_id IN (SELECT event_id FROM events WHERE room_id = $1))",
+            "DELETE FROM event_txn_ids WHERE txn_id NOT LIKE 'event:%'
+                AND event_id IN (SELECT event_id FROM events WHERE room_id = $1)",
+            "DELETE FROM event_delay_ids WHERE event_id IN (SELECT event_id FROM events WHERE room_id = $1)",
             "DELETE FROM waiting_redactions WHERE event_id IN (SELECT event_id FROM events WHERE room_id = $1)",
             "DELETE FROM event_media WHERE event_id IN (SELECT event_id FROM events WHERE room_id = $1)",
             "DELETE FROM event_relations WHERE room_id = $1",
@@ -575,6 +656,8 @@ impl RoomStore for PostgresStore {
             "DELETE FROM receipts WHERE room_id = $1",
             "DELETE FROM missing_events WHERE room_id = $1",
             "DELETE FROM events_awaiting_auth WHERE room_id = $1",
+            "DELETE FROM sticky_events WHERE room_id = $1",
+            "DELETE FROM soft_failed_sticky WHERE room_id = $1",
             "DELETE FROM forward_extremities WHERE room_id = $1",
             "DELETE FROM current_state_events WHERE room_id = $1",
             "DELETE FROM room_memberships WHERE room_id = $1",
@@ -586,6 +669,18 @@ impl RoomStore for PostgresStore {
             "DELETE FROM state_groups WHERE room_id = $1",
             "DELETE FROM events WHERE room_id = $1",
             "DELETE FROM rooms WHERE room_id = $1",
+            "DELETE FROM federation_outbox WHERE edu_json->>'edu_type' = 'm.typing'
+                AND edu_json #>> '{content,room_id}' = $1",
+            // A receipt EDU can have those of other rooms. They are queued under another ID, as the
+            // answer to the one that may be on its way deletes that one.
+            "WITH gone AS (
+                 DELETE FROM federation_outbox
+                  WHERE edu_json->>'edu_type' = 'm.receipt' AND edu_json->'content' ? $1
+                 RETURNING id, destination, edu_json #- ARRAY['content', $1] AS edu_json, created_ts
+             )
+             INSERT INTO federation_outbox (destination, kind, edu_json, created_ts)
+             SELECT destination, 'edu', edu_json, created_ts FROM gone
+              WHERE edu_json->'content' <> '{}' ORDER BY id",
         ] {
             sqlx::query(sql).bind(r).execute(&mut *tx).await?;
         }

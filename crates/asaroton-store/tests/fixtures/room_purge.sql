@@ -21,9 +21,13 @@ INSERT INTO receipts (room_id,user_id,receipt_type,thread_id,event_id,data,strea
     ('!alpha:x','@c:x','m.read','','$tip','{}',3),('!beta:x','@a:x','m.read','','$m','{}',4);
 INSERT INTO thread_subscriptions
     (user_id,room_id,thread_root,subscribed,automatic,stream_id) VALUES
-    ('@a:x','!alpha:x','$old',1,0,1),('@a:x','!alpha:x','$tip',1,0,2),('@a:x','!beta:x','$m',1,0,3);
+    ('@a:x','!alpha:x','$old',TRUE,FALSE,1),('@a:x','!alpha:x','$tip',TRUE,FALSE,2),('@a:x','!beta:x','$m',TRUE,FALSE,3);
 INSERT INTO account_data VALUES
     ('@a:x','!alpha:x','t','{}',1),('@a:x','!beta:x','t','{}',2),('@a:x','','t','{}',3);
 INSERT INTO invite_state (room_id,user_id,state) VALUES ('!alpha:x','@b:x','[]'),('!beta:x','@b:x','[]');
-UPDATE event_stream_positions SET live=9;
-UPDATE sync_stream_positions SET position=4 WHERE name IN ('receipts','thread_subscriptions','account_data');
+INSERT INTO sticky_events (event_id,room_id,sender,stream_ordering,expires_at) VALUES
+    ('$old','!alpha:x','@a:x',7,99),('$tip','!alpha:x','@a:x',8,99),('$m','!beta:x','@a:x',4,99);
+INSERT INTO soft_failed_sticky (event_id,room_id,expires_at) VALUES
+    ('$old','!alpha:x',99),('$tip','!alpha:x',99),('$m','!beta:x',99);
+INSERT INTO event_delay_ids (event_id,user_id,delay_id) VALUES
+    ('$old','@a:x','one'),('$tip','@a:x','two'),('$m','@a:x','three');

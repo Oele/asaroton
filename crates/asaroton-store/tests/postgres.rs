@@ -5860,6 +5860,56 @@ async fn directory_filters_state_and_pagination_match_sqlite(pool: PgPool) {
     check_directory(&PostgresStore::from_pool(pool)).await;
 }
 
+#[path = "fixtures/room_purge.rs"]
+mod room_purge;
+
+#[sqlx::test(migrations = "./migrations")]
+async fn what_goes_with_the_events_of_a_purge_matches_sqlite(pool: PgPool) {
+    for seed in [
+        include_str!("fixtures/room_directory.sql"),
+        include_str!("fixtures/room_purge.sql"),
+    ] {
+        sqlx::raw_sql(seed).execute(&pool).await.unwrap();
+    }
+    room_purge::check(&PostgresStore::from_pool(pool.clone()), async |sql| {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    })
+    .await;
+}
+
+/// What purges of before migration 70 left behind of events that are gone.
+#[sqlx::test(migrations = false)]
+async fn what_purges_left_behind_goes_with_the_update(pool: PgPool) {
+    use asaroton_store::postgres::MIGRATOR;
+    MIGRATOR.run_to(68, &pool).await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO events (stream_ordering, event_id, room_id, event_type, sender,
+                             origin_server_ts, depth, json, received_ts)
+         VALUES (1, '$here', '!room:x', 'm.room.message', '@a:x', 1, 1, '{}', 1),
+                (2, '$lone', '!room:x', 'm.room.message', '@a:x', 1, 1, '{}', 1);
+         INSERT INTO missing_events VALUES
+             ('!room:x', '$unknown', '$here'), ('!room:x', '$unknown', '$gone');
+         INSERT INTO event_txn_ids VALUES
+             ('@a:x', 'dev', 'send:1', '$here', 0), ('@a:x', 'dev', 'event:$here', '1', 0),
+             ('@a:x', 'dev', 'event:$gone', '2', 0), ('@a:x', 'dev', 'event:$lone', '3', 0);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    MIGRATOR.run(&pool).await.unwrap();
+    let left: Vec<String> = sqlx::query_scalar(
+        "SELECT referenced_by FROM missing_events UNION ALL
+         SELECT txn_id FROM event_txn_ids ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(left, ["$here", "event:$here", "event:$lone", "send:1"]);
+}
+
 include!("fixtures/deactivation.rs");
 
 #[sqlx::test(migrations = "./migrations")]
