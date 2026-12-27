@@ -100,7 +100,8 @@ def run(hs, peers):
         return not account(r, room) and not readers(r, room) and typing(r, room) is None
 
     low, middle, top = create("Low"), create("Middle"), create("Top")
-    first, second = send(low, "first"), send(low, "second")
+    # A receipt only goes forward: each is for a later message than the one before.
+    first, second, third, last = (send(low, text) for text in ("first", "second", "third", "last"))
     in_middle = send(middle, "in the middle")
     send(top, "on top")
     read(b, low, first)
@@ -160,19 +161,19 @@ def run(hs, peers):
 
     print("-- over a restart")
     app.sync(0)
-    third = send(top, "read by both")
-    read(a, top, third)
+    on_top = send(top, "read by Alice")
+    read(a, top, on_top)
     r = app.sync(0)
-    check(readers(r, top) == {(third, alice)}, "a room in the window is up to date")
+    check(readers(r, top) == {(on_top, alice)}, "a room in the window is up to date")
     tag(low, "u.before")
     app.sync(0)
     hs.stop()
     hs.start()
-    read(b, low, first)
+    read(b, low, third)
     app.sync(0)
     r = app.sync(2)
     check(tags(r, low) == ["u.before", "u.old"], f"the tag of before the restart comes ({tags(r, low)})")
-    check(readers(r, low) == {(first, bob)}, f"and the receipt of after it ({sorted(readers(r, low))})")
+    check(readers(r, low) == {(third, bob)}, f"and the receipt of after it ({sorted(readers(r, low))})")
     r = app.sync(2)
     check(nothing(r, low) and nothing(r, middle), "and only once")
 
@@ -183,7 +184,7 @@ def run(hs, peers):
     r = narrow.sync(2)
     check(r["rooms"].get(low, {}).get("initial") is True and tags(r, low) == ["u.before", "u.old", "u.unseen"],
           f"a room new to the connection brings all its account data ({tags(r, low)})")
-    read(b, low, second)
+    read(b, low, last)
     subscription = {low: {"timeline_limit": 1, "required_state": []}}
     scope = {"enabled": True, "lists": []}
     scoped = Client("scoped", {"account_data": scope, "receipts": scope, "typing": scope})
@@ -195,7 +196,6 @@ def run(hs, peers):
     check(readers(r, low) == {(second, alice)}, f"and how far Alice read ({sorted(readers(r, low))})")
 
     print("-- a longer timeline")
-    read(b, low, first)
     list_only = Client("longer")
     list_only.sync(2)
     r = list_only.sync(2)
@@ -203,7 +203,7 @@ def run(hs, peers):
     r = list_only.sync(2, subscribe={low: {"timeline_limit": 20, "required_state": []}})
     shown = [e["event_id"] for e in r["rooms"].get(low, {}).get("timeline", [])]
     check(r["rooms"].get(low, {}).get("expanded_timeline") is True and first in shown, "the subscription sends the older events")
-    check(readers(r, low) == {(first, bob), (second, alice)}, f"with the receipts on them ({sorted(readers(r, low))})")
+    check(readers(r, low) == {(second, alice), (last, bob)}, f"with the receipts on them ({sorted(readers(r, low))})")
     r = list_only.sync(2, subscribe={low: {"timeline_limit": 20, "required_state": []}})
     check(nothing(r, low), "and only once")
 

@@ -72,8 +72,8 @@ def run(hs, peers):
         return next((e["content"]["event_id"] for e in sync(token)[1].get("account_data", {}).get("events", []) if e["type"] == "m.fully_read"), None)
 
     def sent(event_id):
-        """How often Bob's server was sent Alice's receipt for this event."""
-        return sum(event_id in who["event_ids"] for request in remote.requests() for edu in request["body"].get("edus", []) if edu.get("edu_type") == "m.receipt"
+        """How often Bob's server was sent Alice's receipt for this event, not that of a thread."""
+        return sum(event_id in who["event_ids"] and "thread_id" not in who["data"] for request in remote.requests() for edu in request["body"].get("edus", []) if edu.get("edu_type") == "m.receipt"
                    for kinds in edu["content"].values() for user, who in kinds.get("m.read", {}).items() if user == alice)
 
     print("-- read further on another device")
