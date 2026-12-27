@@ -29,6 +29,33 @@ impl Importer {
         Ok(())
     }
 
+    /// Synapse lets nobody sign in whose account waits for approval. Here a lock does that, and an
+    /// administrator can take it away.
+    pub(super) async fn accounts_to_approve(&self) -> Result<()> {
+        // Without a word on it, it does not wait.
+        let users: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM users u
+              WHERE deactivated = 0 AND (to_jsonb(u)->>'approved')::boolean IS FALSE ORDER BY name",
+        )
+        .fetch_all(&self.src)
+        .await?;
+        if users.is_empty() {
+            return Ok(());
+        }
+        sqlx::query("UPDATE users SET is_locked = TRUE WHERE user_id = ANY($1)")
+            .bind(&users)
+            .execute(&self.dst)
+            .await?;
+        println!(
+            "accounts that wait for approval, and are locked for that: {}. To let one in: PUT /_synapse/admin/v2/users/<user ID> with {{\"locked\": false}}",
+            users.len()
+        );
+        for user in users {
+            println!("  {user}");
+        }
+        Ok(())
+    }
+
     async fn shadow_bans(&self) -> Result<u64> {
         let users: Vec<String> = sqlx::query_scalar(
             "SELECT name FROM users u WHERE (to_jsonb(u)->>'shadow_banned')::boolean",

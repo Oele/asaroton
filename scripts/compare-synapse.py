@@ -287,12 +287,14 @@ taken = [tuple(r) for r in q(tes, "SELECT subject, user_id FROM external_oidc_id
 strange = [link for link in taken if link not in own]
 print(f"links to sign-in providers of active users: {links} synapse, {len(taken)} asaroton, {len(strange)} unknown to synapse")
 problems += len(strange)
+# The import locks an account that waits for approval.
 compare("deactivation, admin, guest, lock and suspension per account",
         """SELECT name,
                   CASE deactivated WHEN 0 THEN 'active' WHEN 1 THEN 'deactivated' ELSE 'unknown' END,
                   CASE WHEN admin <> 0 THEN 'admin' ELSE 'non-admin' END,
                   CASE WHEN is_guest <> 0 THEN 'guest' ELSE 'non-guest' END,
-                  CASE WHEN (to_jsonb(u)->>'locked')::boolean THEN 'locked' ELSE 'open' END,
+                  CASE WHEN (to_jsonb(u)->>'locked')::boolean
+                         OR deactivated = 0 AND (to_jsonb(u)->>'approved')::boolean IS FALSE THEN 'locked' ELSE 'open' END,
                   CASE WHEN (to_jsonb(u)->>'suspended')::boolean THEN 'suspended' ELSE 'free' END
            FROM users u""",
         """SELECT user_id,

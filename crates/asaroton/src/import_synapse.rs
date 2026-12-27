@@ -163,6 +163,7 @@ async fn import(config: &Config, args: &ImportArgs) -> anyhow::Result<()> {
     imp.users().await?;
     imp.email_addresses().await?;
     imp.sign_in_links(&config.oauth.oidc_providers).await?;
+    imp.accounts_to_approve().await?;
     imp.administration().await?;
     imp.sessions().await?;
     imp.e2ee().await?;

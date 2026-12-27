@@ -32,12 +32,6 @@ const COUNTS: &[(&str, &str, &str)] = &[
         "SELECT count(*) FROM user_threepids t JOIN active USING (user_id) WHERE t.medium = 'msisdn'",
     ),
     (
-        "users",
-        "accounts that wait for approval: they can sign in here, so lock those that should not",
-        "SELECT count(*) FROM users u JOIN active ON active.user_id = u.name
-          WHERE (to_jsonb(u)->>'approved')::boolean = false",
-    ),
-    (
         "account_validity",
         "accounts with an end date: set it again as an administrator",
         "SELECT count(*) FROM account_validity JOIN active USING (user_id)",

@@ -17,6 +17,7 @@ And what is easily forgotten:
   * the email address signs in, and the link to a sign-in provider that the configuration names is
     there; the picture that a deactivated account put in a room is too;
   * what a ban hid in a room stays hidden;
+  * an account that waits for approval is locked, and an administrator can let it in;
   * who is locked, suspended, shadow banned or a bot is so here; quarantined files stay away, also
     those of another server; reports, registration tokens, blocked rooms and rate limits;
   * the import says how much it left behind.
@@ -325,7 +326,7 @@ def accounts(server, there, left):
         answer = json.loads(raw(server, "POST", "/_matrix/media/v3/upload?filename=picture.png", token, data))
         return answer["content_uri"].removeprefix("mxc://")
 
-    names = ("carol", "dora", "lena", "sven", "shady", "robot")
+    names = ("carol", "dora", "lena", "sven", "shady", "robot", "wendy")
     left.update({name: server.register(name) for name in names})
     account = lambda name: q(left[name][0])
     admin("PUT", f"/v2/users/{account('carol')}", {
@@ -334,6 +335,7 @@ def accounts(server, there, left):
                          {"auth_provider": "saml", "external_id": "carol-2"}]})
     admin("PUT", f"/v2/users/{account('lena')}", {"locked": True})
     admin("PUT", f"/v1/suspend/{account('sven')}", {"suspend": True})
+    sql(server, f"UPDATE users SET approved = false WHERE name = '{left['wendy'][0]}'")
     admin("POST", f"/v1/users/{account('shady')}/shadow_ban", {})
     admin("PUT", f"/v2/users/{account('robot')}", {"user_type": "bot"})
     admin("POST", f"/v1/users/{account('robot')}/override_ratelimit", {"messages_per_second": 7, "burst_count": 9})
@@ -414,6 +416,11 @@ def verify_accounts(hs, left, say):
     say(links == [{"auth_provider": ISSUER, "external_id": "carol-1"}], f"the link to the sign-in provider ({links})")
     refused = {name: hs.req("POST", "/_matrix/client/v3/createRoom", {}, left[name][1])[1].get("errcode") for name in ("lena", "sven")}
     say(refused == {"lena": "M_USER_LOCKED", "sven": "M_USER_SUSPENDED"}, f"the locked and the suspended account are so ({refused})")
+    create = lambda name: hs.req("POST", "/_matrix/client/v3/createRoom", {}, left[name][1])
+    before, _ = create("wendy")
+    hs.req("PUT", f"/_synapse/admin/v2/users/{q(left['wendy'][0])}", {"locked": False}, root)
+    after, _ = create("wendy")
+    say((before, after) == (401, 200), f"an account that waits for approval is locked until it gets that ({before}, {after})")
     marks = about("shady")["shadow_banned"], about("robot")["user_type"]
     say(marks == (True, "bot"), f"the shadow ban and the type of account ({marks})")
     say(about("dora")["deactivated"] is True, "the deactivated account is so")
@@ -525,6 +532,9 @@ def bring_over(source, data, kind, work, storages, left, key, resident):
     check("no registration with that ID" in done.stdout and '"forgotten"' in done.stdout,
           f"{kind}: the import names the application service that is not configured")
     check("may not redact the event: 1\n" in done.stdout, f"{kind}: the import counts the redaction it left out")
+    waiting = done.stdout.partition("accounts that wait for approval, and are locked for that: ")[2].splitlines()
+    check(waiting[:1] and waiting[0].startswith("1. ") and waiting[1] == f"  {left['wendy'][0]}",
+          f"{kind}: the import names the account that waits for approval ({waiting[:2]})")
     behind = done.stdout.partition("left behind in Synapse:\n")[2]
     says = {what: what in behind for what in ("  1 phone numbers", "  1 copies of files of other servers",
                                              "  1 links to accounts of the sign-in provider \"saml\"")}

@@ -256,6 +256,10 @@ comparison script checks each user's counts of pending and completed uploads.
 The rooms that an application service lists in a directory of its own come along when
 `asaroton.toml` names its registration; the importer reports the services it does not know.
 
+Asaroton has no approval of new accounts. An account that waits for it in Synapse is locked by the
+import, which lists these accounts. To let one in, an administrator unlocks it:
+`PUT /_synapse/admin/v2/users/<user ID>` with `{"locked": false}`.
+
 What administrators set comes along: locked, suspended and shadow-banned accounts, the
 account types `bot` and `support`, rate limits per account, blocked rooms, registration tokens,
 quarantined and protected media, and the reports that users made. Where a ban also hid what the
@@ -279,7 +283,6 @@ The import counts these at the end, if there are any:
   their addresses;
 - phone numbers, since nothing here uses one;
 - links to sign-in providers that `asaroton.toml` does not name;
-- that an account waits for approval: here it can sign in, so lock the accounts that should not;
 - end dates of accounts, the version of the terms that an account agreed to, and account types
   other than `bot` and `support`;
 - the pictures of link previews and the copies of files on other servers. Both are fetched again
