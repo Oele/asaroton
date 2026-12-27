@@ -11,7 +11,7 @@ use std::{
 use asaroton_service::config::{Rate, RateLimits};
 use axum::{
     extract::{ConnectInfo, Request, State},
-    http::{HeaderMap, Method, StatusCode, header},
+    http::{Extensions, HeaderMap, Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -27,6 +27,9 @@ use crate::{
 pub enum Class {
     Login,
     Register,
+    /// Giving back the code from a verification mail. At the rate of logins, apart from them and
+    /// from asking for the mail.
+    Code,
     Message,
     Join,
     Invite,
@@ -142,6 +145,9 @@ fn classify(method: &Method, path: &str) -> Option<Class> {
         }
         // A verification mail goes out per request: as scarce as registrations.
         Method::POST if rest.ends_with("/requestToken") => Some(Class::Register),
+        Method::GET | Method::POST if rest == "add_threepid/email/submit_token" => {
+            Some(Class::Code)
+        }
         Method::PUT
             if rest.starts_with("rooms/")
                 && (rest.contains("/send/")
@@ -179,6 +185,16 @@ fn classify(method: &Method, path: &str) -> Option<Class> {
 /// would let a client choose the address it is rate-limited by.
 fn client_ip(headers: &HeaderMap, addr: SocketAddr, trust_forwarded: bool) -> String {
     one_client(client_address(headers, Some(addr), trust_forwarded))
+}
+
+/// The same for a handler; `-` when the peer's address is not known.
+pub(crate) fn client_of(
+    headers: &HeaderMap,
+    request: &Extensions,
+    trust_forwarded: bool,
+) -> String {
+    let peer = (request.get::<ConnectInfo<SocketAddr>>()).map(|ConnectInfo(addr)| *addr);
+    one_client(client_address(headers, peer, trust_forwarded))
 }
 
 /// The address that a client is counted by: of IPv6 the first 64 bits, since the rest is the
@@ -257,7 +273,7 @@ pub async fn middleware(
     let (rate, key) = match class {
         // Not told by the path: a preview made before costs nothing.
         Class::Preview | Class::Call | Class::CallOrigin => return next.run(req).await,
-        Class::Login => (
+        Class::Login | Class::Code => (
             limits.logins,
             format!(
                 "ip:{}",
@@ -496,6 +512,12 @@ mod tests {
             classify(&Method::POST, "/_matrix/client/r0/register"),
             Some(Class::Register)
         );
+        for method in [Method::GET, Method::POST] {
+            assert_eq!(
+                classify(&method, asaroton_service::threepid::SUBMIT_PATH),
+                Some(Class::Code)
+            );
+        }
         assert_eq!(
             classify(
                 &Method::PUT,

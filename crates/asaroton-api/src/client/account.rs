@@ -599,6 +599,7 @@ pub async fn request_registration_email_token(
     let b = &req.body;
     let done = services
         .request_email_token(
+            &req.client,
             ThreepidPurpose::Registration,
             b.client_secret.as_str(),
             &b.email,
@@ -622,6 +623,7 @@ pub async fn request_3pid_email_token(
     let b = &req.body;
     let done = services
         .request_email_token(
+            &req.client,
             ThreepidPurpose::Add,
             b.client_secret.as_str(),
             &b.email,

@@ -270,6 +270,8 @@ pub struct Ruma<T> {
     /// The authenticated remote server, for federation endpoints (filled in by the federation
     /// layer in a later phase).
     pub origin: Option<OwnedServerName>,
+    /// The address that the client is counted by.
+    pub client: String,
     /// The body, when it is small enough to be had as a JSON value ([`Ruma::json`]).
     raw: Option<Bytes>,
     /// The body's length.
@@ -649,6 +651,8 @@ where
         // --- authentication -------------------------------------------------------------
         let auth = auth_kind::<T>();
         let token = extract_token(&req);
+        let forwarded = services.config.rate_limits.trust_x_forwarded_for;
+        let client = crate::ratelimit::client_of(req.headers(), req.extensions(), forwarded);
         let req = if auth != Auth::Server && token.is_some() {
             req.map(ReadAway::unless_empty)
         } else {
@@ -842,6 +846,7 @@ where
             body,
             sender,
             origin,
+            client,
             raw,
             raw_len,
             query,

@@ -9,6 +9,7 @@
 pub mod account;
 pub mod admin;
 pub mod admin_tasks;
+pub mod allowances;
 pub mod announcements;
 pub mod appservice;
 pub mod background;
@@ -142,6 +143,8 @@ pub struct Services {
     pub password_failures:
         dashmap::DashMap<(ruma::OwnedUserId, account::Asked), (f64, std::time::Instant)>,
     password_sweep: asaroton_auth::Sweep,
+    /// Verification mails and wrong codes, by mailbox.
+    mail_counts: threepid::MailCounts,
     /// How many report alerts each reporter has had this hour ([`report_alerts`]).
     pub report_alerts: report_alerts::AlertLimiter,
     /// How many fetches of other servers' media may run at once (each up to the upload limit
@@ -261,6 +264,7 @@ impl Services {
             cross_signing_reset_allowed: cross_signing_reset::ResetApprovals::default(),
             password_failures: dashmap::DashMap::new(),
             password_sweep: asaroton_auth::Sweep::default(),
+            mail_counts: threepid::MailCounts::default(),
             report_alerts: report_alerts::AlertLimiter::default(),
             remote_media_permits: tokio::sync::Semaphore::new(media::REMOTE_FETCHES_AT_ONCE),
             pending_uploads: pending_uploads::PendingUploads::default(),

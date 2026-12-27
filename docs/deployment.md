@@ -495,7 +495,8 @@ proxy; Asaroton answers them with an error when delegation is on. Clients discov
 ## Operations
 
 - `rate_limiting`: token buckets per client address (logins, registration, and the public room
-  list and room summaries for who is not signed in: `directory`) and per user, on all devices
+  list and room summaries for who is not signed in: `directory`; codes from verification mails
+  count at the rate of logins, apart from them) and per user, on all devices
   together (sends, joins, invites and link previews that have to be made), returning
   `M_LIMIT_EXCEEDED` with `retry_after_ms`. The people invited along with a new room count as
   invites as well, and there can be no more of them than the `burst` of `invites` (10 by
@@ -845,6 +846,12 @@ needs `none`), or for labs into a directory as `.eml` files (`transport = "direc
 `directory = "/path"`). `from` is the sender. The service's unit has `NoNewPrivileges`, which
 rules out a setgid `sendmail`; use SMTP to the local mail server instead. Password reset by
 email is available on the embedded OAuth server when both `[oauth]` and `[email]` are enabled.
+
+A mailbox gets one verification mail a minute, whoever asks for it; one client address can ask for
+five of them, and then five an hour, so that others can still ask. Who has to wait is told how
+long. A code takes five wrong tries. After twenty in a day for one mailbox a code takes one, so
+its owner should open the link in the mail, or type the code right. These numbers are kept in
+memory and start again with the server; the mails of the OAuth pages are counted there.
 
 Whether an address is on an account here is told to nobody but its owner. A request for a code for
 such an address is answered like any other, where the specification has `M_THREEPID_IN_USE`, and the

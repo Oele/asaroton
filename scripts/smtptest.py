@@ -124,7 +124,10 @@ def run(hs, peers):
                      {"sid": r.get("sid"), "client_secret": "secret-3", "token": re.search(r"The code is: (\d{6})", sent["body"]).group(1)})
     check(st == 200 and sent["rcpt"] == [SLOW] and st2 == 200, f"and the code of that mail works ({st}, {st2}, {r2})")
 
-    # Age just the delivered fixture past the one-minute resend interval.
+    # Age just the delivered fixture past the one-minute resend interval; the count of the mailbox
+    # is in memory.
+    hs.stop()
+    hs.start()
     proof = "purpose = 'add' AND medium = 'email' AND address = 'ann@example.org'"
     aged = changed("UPDATE threepid_sessions SET created_ts = created_ts - 120000, "
                    "last_sent_ts = last_sent_ts - 120000, expires_ts = expires_ts - 120000 "
