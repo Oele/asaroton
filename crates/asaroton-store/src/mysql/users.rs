@@ -227,12 +227,16 @@ impl UserStore for MySqlStore {
         since: crate::Ts,
         invites: bool,
     ) -> Result<i64> {
-        let sql = if invites {
-            "SELECT COUNT(*) FROM events WHERE event_type='m.room.member' AND sender=? AND received_ts>=? AND NOT rejected AND NOT soft_failed AND JSON_UNQUOTE(JSON_EXTRACT(json,'$.content.membership'))='invite'"
+        let (what, whose, membership) = if invites {
+            ("*", "sender", "invite")
         } else {
-            "SELECT COUNT(DISTINCT room_pk) FROM events WHERE event_type='m.room.member' AND state_key=? AND received_ts>=? AND NOT rejected AND NOT soft_failed AND JSON_UNQUOTE(JSON_EXTRACT(json,'$.content.membership'))='join'"
+            ("DISTINCT room_pk", "state_key", "join")
         };
-        Ok(sqlx::query_scalar(sql)
+        let given = super::json_text("json", "$.content.membership");
+        let sql = format!(
+            "SELECT COUNT({what}) FROM events WHERE event_type='m.room.member' AND {whose}=? AND received_ts>=? AND NOT rejected AND NOT soft_failed AND {given}='{membership}'"
+        );
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
             .bind(user.as_str())
             .bind(since)
             .fetch_one(&self.pool)

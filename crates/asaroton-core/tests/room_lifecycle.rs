@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use asaroton_core::{
     Pdu, SigningKey, auth,
     builder::{PduBuilder, random_room_id},
-    redaction, room_version,
+    canonical, redaction, room_version,
     ruma::{
         OwnedEventId, OwnedRoomId, RoomVersionId, UInt,
         events::{StateEventType, TimelineEventType},
@@ -262,6 +262,25 @@ fn redaction_keeps_event_id_and_strips_content() {
         assert_eq!(content["state_default"], json!(50));
         assert!(redaction::is_redacted_form(&redacted_pl, &room.rules).unwrap());
     }
+}
+
+/// Each redaction shows the one that redacted it, which must not make the event unreadable.
+#[test]
+fn a_long_chain_of_redactions_is_cut_off() {
+    let room = build_room(&RoomVersionId::V11);
+    let msg = room
+        .events
+        .values()
+        .find(|p| *p.event_type() == TimelineEventType::RoomMessage)
+        .unwrap();
+    let mut last = msg.clone();
+    for _ in 0..100 {
+        last = redaction::redact_pdu(msg, &room.rules, Some(&last)).unwrap();
+    }
+    let because = last.to_client_json()["unsigned"]["redacted_because"].clone();
+    assert_eq!(because["event_id"], json!(msg.event_id()));
+    let json = canonical::to_string(last.raw());
+    assert!(canonical::levels(json.as_bytes()) <= canonical::MAX_LEVELS + 2);
 }
 
 #[test]

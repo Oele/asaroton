@@ -579,7 +579,7 @@ pub(crate) fn with_event_signature(
     use asaroton_core::canonical;
     use ruma::{CanonicalJsonObject, CanonicalJsonValue};
 
-    let mut object = canonical::from_str(json)
+    let mut object = canonical::from_stored(json)
         .map_err(|e| crate::Error::Corrupt(format!("event {event_id}: {e}")))?;
     let CanonicalJsonValue::Object(servers) = object
         .entry("signatures".to_owned())

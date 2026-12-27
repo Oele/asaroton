@@ -13,7 +13,7 @@ use ruma::{
 };
 use serde_json::Value;
 
-use crate::{Error, Notification, Result, Services, txn::TxnTurn};
+use crate::{Notification, Result, Services, txn::TxnTurn};
 
 // Limits on the push rules a user sets (tracker #145). Every rule is evaluated for every event
 // in the user's rooms, in the push worker and for unread counts. A keyword (content) rule builds
@@ -331,16 +331,17 @@ impl Services {
 
     /// The ruleset as stored, with the stream id of its last change.
     async fn stored_push_rules(&self, user_id: &UserId) -> Result<(Ruleset, i64)> {
+        let defaults = default_ruleset(user_id);
         Ok(match self.store.get_push_rules(user_id).await? {
-            Some((json, stream)) => (
-                with_new_defaults(
-                    serde_json::from_value(json)
-                        .map_err(|e| Error::internal(format!("stored push rules: {e}")))?,
-                    &default_ruleset(user_id),
-                ),
-                stream,
-            ),
-            None => (default_ruleset(user_id), 0),
+            Some((json, stream)) => match serde_json::from_value(json) {
+                Ok(rules) => (with_new_defaults(rules, &defaults), stream),
+                Err(error) => {
+                    // Without rules the user could not sync at all.
+                    tracing::error!(%user_id, %error, "stored push rules cannot be read; the default ones hold");
+                    (defaults, stream)
+                }
+            },
+            None => (defaults, 0),
         })
     }
 

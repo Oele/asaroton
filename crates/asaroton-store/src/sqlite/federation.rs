@@ -105,7 +105,11 @@ impl FederationStore for SqliteStore {
                     Some(id) => OutboxKind::Pdu(
                         OwnedEventId::try_from(id).map_err(|e| Error::Corrupt(e.to_string()))?,
                     ),
-                    None => OutboxKind::Edu(r.try_get::<Json<Value>, _>("edu_json")?.0),
+                    // Null when it cannot be read: the sender leaves it out, and goes on.
+                    None => OutboxKind::Edu(
+                        r.try_get::<Json<Value>, _>("edu_json")
+                            .map_or(Value::Null, |edu| edu.0),
+                    ),
                 };
                 Ok(OutboxItem {
                     id: r.try_get("id")?,
