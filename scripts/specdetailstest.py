@@ -74,11 +74,12 @@ def scenario(hs, peers):
     shared = ok("POST", "/createRoom", {"preset": "public_chat", "room_version": "11"})["room_id"]
     remote.join(hs.fed, shared, "ria")
     ok("POST", f"/join/{q(shared)}", {}, b)
-    ok("PUT", f"/rooms/{q(shared)}/typing/{q(ann)}", {"typing": True, "timeout": 700})
+    ok("PUT", f"/rooms/{q(shared)}/typing/{q(ann)}", {"typing": True, "timeout": 1500})
     told = lambda: [e["content"]["typing"] for r in remote.requests() for e in r["body"].get("edus", [])
                     if e["edu_type"] == "m.typing" and e["content"]["room_id"] == shared]
-    # Ben's client keeps asking who types, also in the moment that Ann's time is up.
-    wait_for(lambda: ok("GET", "/sync?timeout=0", None, b) and told() == [True, False], 5, 0.02)
+    # Longer than the start can be held back at the sender, a second after Ben's join was sent. Ben's
+    # client keeps asking who types, also in the moment that Ann's time is up.
+    wait_for(lambda: ok("GET", "/sync?timeout=0", None, b) and told() == [True, False], 8, 0.02)
     check(told() == [True, False], f"the other server hears when it runs out ({told()})")
 
     print("-- receipts")
