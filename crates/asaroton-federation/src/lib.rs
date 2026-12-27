@@ -37,6 +37,7 @@ pub mod receive;
 mod recheck;
 mod remote_joins;
 pub mod sender;
+mod state_look;
 mod state_res;
 mod tips;
 pub mod url_preview;
@@ -239,6 +240,7 @@ impl Federation {
         housekeeping::start(Arc::clone(&fed.services));
         recheck::start(&fed);
         fed.report_foreign_state();
+        state_look::start(&fed);
         start_local_workers(&fed.services, fed.outbound.clone());
         // Keep the event cache bounded.
         let cache_owner = Arc::clone(&fed);

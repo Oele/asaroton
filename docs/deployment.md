@@ -552,6 +552,18 @@ proxy; Asaroton answers them with an error when delegation is on. Clients discov
   The next event of the room brings in those that wait. When none comes, Asaroton asks for them
   again by itself, at the times given above: for the last twenty that a server sent for a room,
   as these bring in the ones before them.
+- Once, from ten minutes after the first start of the version that brings it, Asaroton compares
+  the state of each room that it shares with other servers with what one of them has: the state
+  before an event which that server sent itself. It asks about one room at a time, with ten
+  seconds in between, so a few hundred rooms take about an hour. Nothing in a room changes. For a
+  room in which the other server has more, the log has the line "another server has more in the
+  state of a room than this one", with the types of those events: `lacking` for what this server
+  does not have in the state of the room, `refused` for what it has refused, and `unread` for how
+  much could not be read. The last line, "the state of the rooms was compared with what other
+  servers have", counts the rooms: `looked_at`, `skipped` (no server could be asked, or it gave no
+  answer), `different`, and `unclear` when all that differs could not be read. A room that lacks
+  something is repaired by hand as above, by leaving and rejoining it. A restart halfway begins
+  the look anew, and pausing the background work of the [admin API](admin-api.md) holds it up.
 - The state of a room that is joined over federation counts by the signatures of the servers
   that sent it. What belongs to a server that does not answer for its keys during the join is
   left out, unless a notary has them, and one line in the log gives the numbers ("part of a

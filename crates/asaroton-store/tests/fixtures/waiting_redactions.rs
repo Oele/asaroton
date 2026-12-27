@@ -440,6 +440,20 @@ pub(crate) async fn check_forgotten(
     let jobs = db.background_jobs().await.unwrap();
     let job = (jobs.iter().find(|j| j.job_name == "forget_redacted")).unwrap();
     assert_eq!((job.phase.as_str(), job.repaired), ("complete", 3));
+
+    // A job that is done elsewhere writes down itself how far it is.
+    let look = async || {
+        let jobs = db.background_jobs().await.unwrap();
+        let mut jobs = jobs.into_iter();
+        jobs.find(|j| j.job_name == "room_state_look").unwrap()
+    };
+    let mut job = look().await;
+    assert_eq!((job.phase.as_str(), job.item_count), ("queued", 0));
+    "active".clone_into(&mut job.phase);
+    (job.cursor_pos, job.end_pos, job.elapsed_ms) = (3, 4, 5);
+    (job.item_count, job.mismatches) = (2, 1);
+    db.record_background_job(&job).await.unwrap();
+    assert_eq!(look().await, job);
 }
 
 /// A file of `here.test`, as if somebody uploaded it at that time.
