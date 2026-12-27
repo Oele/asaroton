@@ -90,6 +90,8 @@ pub struct Listeners {
     pub federation: Listener,
     /// Optional plain HTTP listener that redirects browser requests to the public HTTPS URL.
     pub http_redirect: Option<Listener>,
+    /// Earlier versions took this and did nothing with it. A start gives a warning.
+    pub metrics: Option<serde::de::IgnoredAny>,
 }
 
 impl Default for Listeners {
@@ -98,6 +100,7 @@ impl Default for Listeners {
             client: default_client_listener(),
             federation: default_federation_listener(),
             http_redirect: None,
+            metrics: None,
         }
     }
 }
@@ -1299,13 +1302,16 @@ pub struct AppservicesConfig {
 mod tests {
     #[test]
     fn a_listener_that_does_not_exist_is_refused_by_name() {
-        let error = toml::from_str::<super::Config>(
-            "server_name = \"example.org\"\ndatabase_url = \"postgres://x/y\"\n\
-             [listeners.metrics]\nbind = \"127.0.0.1:9000\"\n",
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("unknown field `metrics`"), "{error}");
+        let parse = |name: &str| {
+            toml::from_str::<super::Config>(&format!(
+                "server_name = \"example.org\"\ndatabase_url = \"postgres://x/y\"\n\
+                 [listeners.{name}]\nbind = \"127.0.0.1:9000\"\n",
+            ))
+        };
+        let error = parse("statistics").unwrap_err().to_string();
+        assert!(error.contains("unknown field `statistics`"), "{error}");
+        // A server that has this one from before still starts.
+        assert!(parse("metrics").unwrap().listeners.metrics.is_some());
     }
 
     #[test]

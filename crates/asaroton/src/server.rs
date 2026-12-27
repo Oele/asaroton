@@ -692,6 +692,9 @@ pub async fn serve(
         }
         None
     };
+    if config.listeners.metrics.is_some() {
+        tracing::warn!("[listeners.metrics] does nothing: there is no such listener");
+    }
     let mut tasks = tokio::task::JoinSet::new();
     let handle = axum_server::Handle::new();
     if config.listeners.client.enabled {
