@@ -36,7 +36,7 @@ use crate::{
     Error, Federation, Result,
     ask::{NEXT_SERVER_AFTER, first_answer, most_telling},
     keys::{GatheredKeys, KeySource},
-    missing::{Allowance, Prepared, StatesAt},
+    missing::{Allowance, Prepared, StatesAfter},
     receive::Outcome,
 };
 
@@ -609,7 +609,7 @@ impl Federation {
         via: &ServerName,
         join: Pdu,
         rules: &RoomVersionRules,
-        states: &StatesAt,
+        states: &StatesAfter,
     ) -> Result<JoinAttempt> {
         let event_id = join.event_id().to_owned();
         let refusal = match self.process_pdu(via, join, rules, states).await? {
@@ -628,7 +628,7 @@ impl Federation {
     pub(crate) async fn take_in_own_event(&self, pdu: &Pdu, version: &RoomVersionId) -> Result<()> {
         let rules = room_version::rules(version)?;
         // What it builds on was the end of the room here: nothing has to be fetched.
-        let states = StatesAt::default();
+        let states = StatesAfter::default();
         match self
             .process_pdu(self.server_name(), pdu.clone(), &rules, &states)
             .await?

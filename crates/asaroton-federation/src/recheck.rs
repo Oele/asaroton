@@ -19,7 +19,7 @@ use ruma::{EventId, OwnedEventId, OwnedServerName, RoomId, room_version_rules::R
 
 use crate::{
     Federation, Result,
-    missing::{Allowance, StatesAt},
+    missing::{Allowance, StatesAfter},
     receive::{AUTH_UNAVAILABLE, Arrival, Outcome, auth_event_ids},
 };
 
@@ -286,7 +286,7 @@ impl Federation {
             let pdu = ev.pdu.with_rejected(false);
             // Nobody is asked for anything while the room is locked. Where another server gave
             // the state before the event, that is still what the event is stored with.
-            let mut states = StatesAt::new();
+            let mut states = StatesAfter::new();
             if let Some(group) = ev.state_group {
                 for prev in self.prevs_without_state(&pdu).await? {
                     let state = store.state_at_group(group).await?.into_iter();

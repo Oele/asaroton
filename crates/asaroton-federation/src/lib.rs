@@ -116,10 +116,10 @@ pub struct Federation {
     pub(crate) previews: url_preview::Previews,
     /// History that is asked of other servers.
     pub(crate) history: backfill::History,
-    /// The state of `/state_ids` answers fetched while processing events, keyed by room and
-    /// event: the state at a gap is needed more than once while the events around it are
-    /// processed. An answer is about the room that was asked for, whatever room the event is in.
-    state_at_cache:
+    /// The state after events that are missing, as other servers told it, keyed by room and event:
+    /// the state at a gap is needed more than once while the events around it are processed. An
+    /// answer is about the room that was asked for, whatever room the event is in.
+    state_after_cache:
         dashmap::DashMap<(ruma::OwnedRoomId, ruma::OwnedEventId), asaroton_core::state::StateMap>,
     /// Auth events a server could not give us, and when that was last tried.
     auth_misses: dashmap::DashMap<(ruma::OwnedServerName, ruma::OwnedEventId), std::time::Instant>,
@@ -188,7 +188,7 @@ impl Federation {
             event_cache_added: std::sync::atomic::AtomicUsize::new(0),
             previews: url_preview::Previews::default(),
             history: backfill::History::default(),
-            state_at_cache: dashmap::DashMap::new(),
+            state_after_cache: dashmap::DashMap::new(),
             auth_misses: dashmap::DashMap::new(),
             foreign_room_events: dashmap::DashMap::new(),
             key_misses: dashmap::DashMap::new(),
@@ -220,7 +220,7 @@ impl Federation {
                     cache_owner.event_cache.clear();
                 }
                 cache_owner.trim_event_cache();
-                cache_owner.state_at_cache.clear();
+                cache_owner.state_after_cache.clear();
                 cache_owner
                     .auth_misses
                     .retain(|_, at| at.elapsed() < receive::AUTH_MISS_TTL);

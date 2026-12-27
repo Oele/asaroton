@@ -185,14 +185,15 @@ def run(hs, peers):
     ids = state(public)
     in_ = ids[("m.room.member", dave)]
     auth = [ids[("m.room.create", "")], ids[("m.room.power_levels", "")], in_]
-    above, ev = event(other, public, dave, {"body": "above"}, [nowhere(300)], auth)
+    lost, before = event(other, public, dave, {"body": "lost"}, [nowhere(300)], auth)
+    above, ev = event(other, public, dave, {"body": "above"}, [lost], auth)
     given = dict(event(other, public, dave, {"n": n}, [in_], auth) for n in range(25))
     never = [nowhere(400 + n) for n in range(50)]
 
     def halfway(handler, m):
         event_id = urllib.parse.unquote(m[1])
-        if event_id in given:
-            handler.answer(200, {"origin": other.name, "origin_server_ts": 1, "pdus": [given[event_id]]})
+        if event_id in given or event_id == lost:
+            handler.answer(200, {"origin": other.name, "origin_server_ts": 1, "pdus": [given.get(event_id, before)]})
         else:
             time.sleep(0.5)  # until those above have arrived
             handler.close_connection = True

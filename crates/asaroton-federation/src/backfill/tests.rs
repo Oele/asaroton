@@ -16,7 +16,7 @@ use serde_json::json;
 use crate::{
     Federation, FederationConfig,
     join::resident_tests::{Remote, config, create_room, join_template, register},
-    missing::StatesAt,
+    missing::StatesAfter,
     receive::{Arrival, Outcome},
 };
 
@@ -102,7 +102,7 @@ async fn an_accepted_event_that_cannot_be_checked_is_tried_again(pool: sqlx::PgP
     let unknown = event_id!("$c29tZXRoaW5nLXRoYXQtaXMtbm90LWhlcmUtYXQtYWxsISE");
     let (remote, pdu) = accepted_outlier(&fed, &rules, unknown, Some(unknown)).await;
 
-    let states = StatesAt::default();
+    let states = StatesAfter::default();
     let arrival = Arrival::Fetched {
         states: &states,
         quiet: true,

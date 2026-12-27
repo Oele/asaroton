@@ -99,6 +99,7 @@ class History:
         self.asked, self.states_asked, self.given = [], [], 0
         peer.put_routes.append((re.compile(rf"{FED}/v1/get_missing_events/"), self.serve_missing))
         peer.routes.append((re.compile(rf"{FED}/v1/state_ids/"), self.serve_state_ids))
+        peer.routes.append((re.compile(rf"{FED}/v1/event/([^/?]+)"), self.serve_event))
         peer.routes.append((re.compile(rf"{FED}/v1/backfill/[^?]+\?(.*)"), self.serve_backfill))
 
     def walk(self, latest, stop, limit):
@@ -121,6 +122,10 @@ class History:
         self.states_asked.append(handler.path)
         time.sleep(self.state_delay)
         handler.answer(200, {"pdu_ids": self.state, "auth_chain_ids": self.state})
+
+    def serve_event(self, handler, m):
+        event = self.events.get(urllib.parse.unquote(m.group(1)))
+        handler.answer(*((200, {"origin": self.peer.name, "origin_server_ts": 0, "pdus": [event]}) if event else (404, {"errcode": "M_NOT_FOUND", "error": "mock"})))
 
     def serve_backfill(self, handler, m):
         asked = urllib.parse.parse_qs(m.group(1))

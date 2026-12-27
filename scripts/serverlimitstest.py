@@ -183,10 +183,14 @@ def run(hs, peers):
         handler.answer(200, {"pdu_ids": [], "auth_chain_ids": ["$a"] * MIB})
 
     member.put_routes[:] = [(re.compile(r"/_matrix/federation/v1/get_missing_events/"), missing)]
-    member.routes[:] = [(re.compile(r"/_matrix/federation/v1/state_ids/"), state_ids)]
+    def one(handler, m):
+        handler.answer(200, {"origin": member.name, "origin_server_ts": 1, "pdus": [member.lost]})
+
+    member.routes[:] = [(re.compile(r"/_matrix/federation/v1/state_ids/"), state_ids), (re.compile(r"/_matrix/federation/v1/event/"), one)]
     resident = []
     for n in range(12):
-        first, member.next_missing = event(member, public, bob, "m.room.message", {"n": n}, [f"${n:043d}"], auth)
+        lost, member.lost = event(member, public, bob, "m.room.message", {"n": n}, [f"${n:043d}"], auth)
+        first, member.next_missing = event(member, public, bob, "m.room.message", {"n": n}, [lost], auth)
         _, ev = event(member, public, bob, "m.room.message", {"n": n, "x": 1}, [first], auth)
         send(member, [ev])
         resident.append(round(memory("VmRSS")))

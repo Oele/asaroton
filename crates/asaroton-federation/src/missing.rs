@@ -69,8 +69,9 @@ const MOST_NOTIFYING: usize = 10;
 /// How many earlier member events of a user are followed back to the join.
 const MAX_MEMBER_EVENTS: usize = 20;
 
-/// The room's state at events that we do not have, as another server gave it.
-pub(crate) type StatesAt = HashMap<OwnedEventId, StateMap<OwnedEventId>>;
+/// The room's state after events that we do not have in their place, going by what another server
+/// gave.
+pub(crate) type StatesAfter = HashMap<OwnedEventId, StateMap<OwnedEventId>>;
 
 /// What may still be asked for on behalf of the events of one transaction. A server that
 /// never closes the gap costs us this once, and not again for every event it sends along.
@@ -131,8 +132,8 @@ impl Allowance {
 /// What was done for a pushed event before the room is locked for it.
 #[derive(Default)]
 pub(crate) struct Prepared {
-    /// The state at those of its prev events that are here without.
-    pub(crate) states: StatesAt,
+    /// The state after those of its prev events that are here without.
+    pub(crate) states: StatesAfter,
     /// Whether anything was asked for, which takes time: the event itself may be here by now.
     pub(crate) asked: bool,
     /// Held until the event is stored, so that the next to miss it finds it here.
@@ -213,11 +214,11 @@ impl Federation {
                     if e.is_local() {
                         Err(e)
                     } else {
-                        Ok(StatesAt::new())
+                        Ok(StatesAfter::new())
                     }
                 })?
         } else {
-            StatesAt::new()
+            StatesAfter::new()
         };
         Ok(Prepared {
             states,
@@ -538,7 +539,7 @@ impl Federation {
         Ok(())
     }
 
-    /// Ask for what has to be here to process `pdu` and is not: the state at prev events that
+    /// Ask for what has to be here to process `pdu` and is not: the state after prev events that
     /// are missing or are here without, and auth events. Auth events that cannot be had are no
     /// error: the event is then set aside when it is processed.
     pub(crate) async fn states_and_auth_events(
@@ -547,9 +548,9 @@ impl Federation {
         pdu: &Pdu,
         rules: &RoomVersionRules,
         allowance: &mut Allowance,
-    ) -> Result<StatesAt> {
+    ) -> Result<StatesAfter> {
         let room_id = pdu.room_id();
-        let mut states = StatesAt::new();
+        let mut states = StatesAfter::new();
         let without_state = self.prevs_without_state(pdu).await?;
         let missing = self.not_stored(&without_state).await?;
         let (missing, placed): (Vec<_>, Vec<_>) = without_state
@@ -558,7 +559,7 @@ impl Federation {
         // The state at a gap comes with its auth chain, which holds most auth events.
         for prev in missing {
             let state = self
-                .state_at_gap(origin, room_id, &prev, rules, allowance)
+                .state_after_gap(origin, room_id, &prev, rules, allowance)
                 .await?;
             states.insert(prev, state);
         }
@@ -584,15 +585,15 @@ impl Federation {
         }
         for prev in placed {
             let state = self
-                .state_at_gap(origin, room_id, &prev, rules, allowance)
+                .state_after_gap(origin, room_id, &prev, rules, allowance)
                 .await?;
             states.insert(prev, state);
         }
         Ok(states)
     }
 
-    /// The room's state at an event, from `origin`, if it may still be asked for.
-    async fn state_at_gap(
+    /// The room's state after an event, from `origin`, if it may still be asked for.
+    async fn state_after_gap(
         &self,
         origin: &ServerName,
         room_id: &RoomId,
@@ -607,7 +608,7 @@ impl Federation {
         }
         let started = Instant::now();
         let state = self
-            .fetch_state_at(origin, room_id, event_id, rules, allowance.states)
+            .fetch_state_after(origin, room_id, event_id, rules, allowance.states)
             .await;
         allowance.states = allowance.states.saturating_sub(started.elapsed());
         match state {
@@ -622,8 +623,8 @@ impl Federation {
         }
     }
 
-    /// The prev events of `pdu` at which only another server can tell the room's state: we do
-    /// not have them, or have them without state, and their own prev events as well (see
+    /// The prev events of `pdu` after which only another server can tell the room's state: we do
+    /// not have them, or have them without state, and one of their own prev events as well (see
     /// `state_before_event`).
     pub(crate) async fn prevs_without_state(&self, pdu: &Pdu) -> Result<Vec<OwnedEventId>> {
         let store = &self.services.store;
@@ -635,11 +636,7 @@ impl Federation {
                 Some(prev) => {
                     prev.state_group.is_some()
                         || prev.pdu.room_id() != pdu.room_id()
-                        || store
-                            .get_events(prev.pdu.prev_events())
-                            .await?
-                            .iter()
-                            .any(|e| e.state_group.is_some() && e.pdu.room_id() == pdu.room_id())
+                        || self.groups_before(&prev.pdu).await?.is_some()
                 }
             };
             if !known {

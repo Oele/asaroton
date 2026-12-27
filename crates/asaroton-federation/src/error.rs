@@ -26,6 +26,10 @@ pub enum Error {
     Unauthorized(String),
     #[error("event rejected: {0}")]
     Rejected(String),
+    /// An event whose signature could not be checked, for want of a key of its server. That says
+    /// nothing about the event.
+    #[error("event rejected: {0}")]
+    Unverified(String),
     /// A room version that one of the two servers cannot use, as this server tells the other.
     #[error("{message} ({room_version})")]
     IncompatibleRoomVersion {
@@ -222,7 +226,7 @@ impl From<Error> for asaroton_service::Error {
                 http::StatusCode::UNAUTHORIZED,
                 m,
             ),
-            Error::Rejected(m) => asaroton_service::Error::matrix(
+            Error::Rejected(m) | Error::Unverified(m) => asaroton_service::Error::matrix(
                 ErrorKind::Forbidden,
                 http::StatusCode::FORBIDDEN,
                 m,

@@ -40,7 +40,7 @@ use serde_json::Value;
 use crate::{
     Error, Federation, Result, failed_txns,
     keys::{KeySource, named_keys, signed_at},
-    missing::{Allowance, StatesAt},
+    missing::{Allowance, StatesAfter},
     tips::{MAX_TIPS, States},
 };
 
@@ -63,7 +63,7 @@ const BULKY_EVENT: usize = 256 * 1024;
 const MAX_PRESENCE_LOOKUPS: usize = 100;
 /// State entries that the cached answers to `/state_ids` hold together at most.
 const STATE_CACHE_ENTRIES: usize = 500_000;
-/// Events of a fetched state that are fetched at once (`fetch_state_at`). Synapse, for one,
+/// Events of a fetched state that are fetched at once (`fetch_state_before`). Synapse, for one,
 /// queues a peer's requests beyond a few at a time and refuses beyond fifty.
 const STATE_FETCH_PARALLEL: usize = 10;
 /// How many events of one state are fetched at most, and how many requests for them may go without
@@ -98,12 +98,15 @@ pub enum Outcome {
 pub(crate) enum Arrival<'a> {
     /// Another server pushed it. What it lacked has been asked for before the room was locked
     /// (see `missing`), and nothing is asked for now. Without its prev events it is refused.
-    /// The states are those at prev events that are here without.
-    Pushed(&'a StatesAt),
+    /// The states are those after prev events that are here without.
+    Pushed(&'a StatesAfter),
     /// It was fetched because a pushed event builds on it, or is looked at again. Again nothing is
     /// asked for now, but it may come after a gap, with one of the states. `quiet`: no device is
     /// notified of it.
-    Fetched { states: &'a StatesAt, quiet: bool },
+    Fetched {
+        states: &'a StatesAfter,
+        quiet: bool,
+    },
     /// It comes by itself: history for a client. What it lacks is asked for as it is processed,
     /// `until` the time for that is over, so the room must not be locked.
     Alone { until: std::time::Instant },
@@ -840,7 +843,7 @@ impl Federation {
                     if e.is_local() {
                         e
                     } else {
-                        Error::Rejected(format!(
+                        Error::Unverified(format!(
                             "no keys to verify signature of {server} (via {origin}): {e}"
                         ))
                     }
@@ -919,7 +922,7 @@ impl Federation {
         origin: &ServerName,
         pdu: Pdu,
         rules: &RoomVersionRules,
-        states: &StatesAt,
+        states: &StatesAfter,
     ) -> Result<Outcome> {
         self.process_pdu_inner(origin, pdu, rules, false, Arrival::Pushed(states), None)
             .await
@@ -961,11 +964,10 @@ impl Federation {
         if let Err(e) = auth::check_size_limits(&pdu) {
             let reason = e.to_string();
             tracing::info!(event_id = %pdu.event_id(), %reason, "rejecting event");
-            let stored = pdu.with_rejected(true);
             services
                 .store
                 .persist_event(PersistEvent {
-                    pdu: stored.clone(),
+                    pdu: pdu.with_rejected(true),
                     state: EventState::Outlier,
                     soft_failed: false,
                     backfilled,
@@ -974,7 +976,7 @@ impl Federation {
                     forward_extremities: None,
                 })
                 .await?;
-            self.cache_event(pdu.event_id().to_owned(), stored);
+            self.event_cache.remove(pdu.event_id());
             return Ok(Outcome::Rejected(reason));
         }
 
@@ -996,7 +998,7 @@ impl Federation {
             Arrival::Alone { until } => {
                 for prev in self.not_stored(pdu.prev_events()).await? {
                     let left = until.saturating_duration_since(std::time::Instant::now());
-                    let state = self.fetch_state_at(origin, &room_id, &prev, rules, left);
+                    let state = self.fetch_state_after(origin, &room_id, &prev, rules, left);
                     match state.await {
                         Ok(_) => {}
                         Err(e) if e.is_local() => return Err(e),
@@ -1088,11 +1090,10 @@ impl Federation {
                         .collect(),
                 },
             };
-            let stored = pdu.with_rejected(true);
             services
                 .store
                 .persist_event(PersistEvent {
-                    pdu: stored.clone(),
+                    pdu: pdu.with_rejected(true),
                     state,
                     soft_failed: false,
                     backfilled,
@@ -1101,7 +1102,8 @@ impl Federation {
                     forward_extremities: None,
                 })
                 .await?;
-            self.cache_event(pdu.event_id().to_owned(), stored);
+            // The verdict that counts is the store's, which keeps an outlier that was accepted.
+            self.event_cache.remove(pdu.event_id());
             return Ok(Outcome::Rejected(reason));
         }
 
@@ -1794,6 +1796,17 @@ impl Federation {
         of_room(pdu, room_id)
     }
 
+    /// `GET /event/{id}` from a server, as it gives it.
+    async fn ask_for_event(
+        &self,
+        origin: &ServerName,
+        event_id: &ruma::EventId,
+    ) -> Result<CanonicalJsonObject> {
+        let request = get_event::v1::Request::new(event_id.to_owned());
+        let answer = self.client.send_small(origin, request).await?;
+        event_object(answer.pdu.get())
+    }
+
     /// `GET /event/{id}` from a server, verified.
     pub async fn fetch_event(
         &self,
@@ -1801,11 +1814,7 @@ impl Federation {
         event_id: &ruma::EventId,
         rules: &RoomVersionRules,
     ) -> Result<Pdu> {
-        let resp = self
-            .client
-            .send_small(origin, get_event::v1::Request::new(event_id.to_owned()))
-            .await?;
-        let obj = event_object(resp.pdu.get())?;
+        let obj = self.ask_for_event(origin, event_id).await?;
         let pdu = self
             .parse_and_verify_from(origin, obj, rules, "event", None)
             .await?;
@@ -1840,32 +1849,32 @@ impl Federation {
                     state_group: Some(group),
                     ..
                 }) => self.add_state(&mut states, group).await?,
-                Some(prev) => {
-                    // Known but without state (rejected or outlier): use the state after its own
-                    // prev events instead, which is what the event would have seen.
-                    let mut found = false;
-                    for pp in prev.pdu.prev_events() {
-                        if let Some(ppe) = self.services.store.get_event(pp).await?
-                            // That one can have come in after `prev`, so what it names was not
-                            // checked then.
-                            && ppe.pdu.room_id() == pdu.room_id()
-                            && let Some(g) = ppe.state_group
-                        {
-                            self.add_state(&mut states, g).await?;
-                            found = true;
+                Some(prev) => match self.groups_before(&prev.pdu).await? {
+                    // Known but without state (rejected or outlier): the state after its own
+                    // prev events tells what it was before it.
+                    Some(groups) => {
+                        let mut before = States::default();
+                        for group in groups {
+                            self.add_state(&mut before, group).await?;
+                        }
+                        let state = self.resolve_all(room_id, rules, &before, &[]).await?;
+                        let after = self.state_with(state, &prev.pdu, rules).await?;
+                        let group = before.group_of(&after);
+                        if !group.is_some_and(|group| states.has(group)) {
+                            states.push(group, after);
                         }
                     }
-                    if !found {
+                    None => {
                         let map = self
-                            .remote_state_at(origin, room_id, prev_id, rules, arrival)
+                            .remote_state_after(origin, room_id, prev_id, rules, arrival)
                             .await?;
                         states.push(None, map);
                     }
-                }
+                },
                 None => {
                     // Unknown prev: the state at that point comes from the origin.
                     let map = self
-                        .remote_state_at(origin, room_id, prev_id, rules, arrival)
+                        .remote_state_after(origin, room_id, prev_id, rules, arrival)
                         .await?;
                     states.push(None, map);
                 }
@@ -1917,14 +1926,63 @@ impl Federation {
         pinned: &[Pdu],
     ) -> Result<StateMap<OwnedEventId>> {
         match states.maps.as_slice() {
+            [] => Ok(StateMap::new()),
             [only] => Ok(only.clone()),
             maps => self.resolve_states(room_id, rules, maps, pinned).await,
         }
     }
 
-    /// The state at an event as the origin gives it: from what was asked for before the room
+    /// The state after the prev events of `pdu`, as groups. `None` when one of them is not here,
+    /// or is here without a state.
+    pub(crate) async fn groups_before(&self, pdu: &Pdu) -> Result<Option<Vec<StateGroupId>>> {
+        let prevs = pdu.prev_events();
+        if prevs.is_empty() && !pdu.is_create() {
+            return Ok(None);
+        }
+        let stored = self.services.store.get_events(prevs).await?;
+        let group = |id: &OwnedEventId| {
+            let prev = stored.iter().find(|e| e.event_id() == id)?;
+            // One that came in after `pdu` was not checked then.
+            prev.state_group
+                .filter(|_| prev.pdu.room_id() == pdu.room_id())
+        };
+        Ok(prevs.iter().map(group).collect())
+    }
+
+    /// The state after `event`, which has no place in the timeline here, from the state `before`
+    /// it: with the event in it, if it is a state event that was allowed there.
+    async fn state_with(
+        &self,
+        mut before: StateMap<OwnedEventId>,
+        event: &Pdu,
+        rules: &RoomVersionRules,
+    ) -> Result<StateMap<OwnedEventId>> {
+        let Some((ty, key)) = event.state_tuple().filter(|_| !event.rejected()) else {
+            return Ok(before);
+        };
+        let mut wanted = auth::auth_types(event, rules)?;
+        wanted.push((StateEventType::RoomCreate, String::new()));
+        let ids: Vec<_> = (wanted.iter())
+            .filter_map(|key| before.get(key).cloned())
+            .collect();
+        let state = self.events_by_id(&ids).await?;
+        let state: HashMap<_, _> = (state.into_values())
+            .filter_map(|p| Some((p.state_tuple().map(|(ty, key)| (ty, key.to_owned()))?, p)))
+            .collect();
+        match auth::check_against_state(event, rules, &state) {
+            Ok(()) => {
+                before.insert((ty, key.to_owned()), event.event_id().to_owned());
+            }
+            Err(e) => {
+                tracing::info!(event_id = %event.event_id(), error = %e, "an event at a gap changes no state: it was not allowed there");
+            }
+        }
+        Ok(before)
+    }
+
+    /// The state after an event as the origin tells it: from what was asked for before the room
     /// was locked, or asked for now when nothing was (see [`Arrival`]).
-    async fn remote_state_at(
+    async fn remote_state_after(
         &self,
         origin: &ServerName,
         room_id: &RoomId,
@@ -1935,21 +1993,24 @@ impl Federation {
         match arrival {
             Arrival::Pushed(states) | Arrival::Fetched { states, .. } => {
                 states.get(event_id).cloned().ok_or_else(|| {
-                    Error::Rejected(format!("the state at {event_id} is not available"))
+                    Error::Rejected(format!("the state after {event_id} is not available"))
                 })
             }
             Arrival::Alone { until } => {
                 let left = until.saturating_duration_since(std::time::Instant::now());
-                self.fetch_state_at(origin, room_id, event_id, rules, left)
+                self.fetch_state_after(origin, room_id, event_id, rules, left)
                     .await
             }
         }
     }
 
-    /// Fetch `/state_ids` at an event from the origin, make sure we have all those events
-    /// (persisting them as outliers), and return the state map. What has arrived when the time is
-    /// over is stored all the same, so that a next try has less to ask for.
-    pub(crate) async fn fetch_state_at(
+    /// The state of the room just after an event whose place in it is not known here. The origin
+    /// tells the state before the event, and gives the event itself if that is not here either:
+    /// what it changes counts if it passes its checks.
+    ///
+    /// A state event that is fetched is kept as an outlier, so that it can be part of the state. A
+    /// message is not: that would hide the gap (see `backfill_points`).
+    pub(crate) async fn fetch_state_after(
         &self,
         origin: &ServerName,
         room_id: &RoomId,
@@ -1958,9 +2019,146 @@ impl Federation {
         time: std::time::Duration,
     ) -> Result<StateMap<OwnedEventId>> {
         let key = (room_id.to_owned(), event_id.to_owned());
-        if let Some(cached) = self.state_at_cache.get(&key) {
+        if let Some(cached) = self.state_after_cache.get(&key) {
             return Ok(cached.clone());
         }
+        let until = tokio::time::Instant::now() + time;
+        let too_late = |_| {
+            Error::Rejected(format!(
+                "{origin} takes too long to give the state at {event_id}"
+            ))
+        };
+        let stored = self.services.store.get_event(event_id).await?;
+        let known = stored.is_some();
+        let event = match stored {
+            Some(stored) => Some(of_room(stored.pdu, room_id)?),
+            None => {
+                let given = self.state_event_at_gap(origin, room_id, event_id, rules);
+                let given = tokio::time::timeout_at(until, given).await;
+                given.map_err(too_late)??
+            }
+        };
+        let state = match &event {
+            Some(create) if create.is_create() => StateMap::new(),
+            _ => {
+                let left = until.saturating_duration_since(tokio::time::Instant::now());
+                self.fetch_state_before(origin, room_id, event_id, rules, left)
+                    .await?
+            }
+        };
+        let state = match event {
+            Some(event) if known => self.state_with(state, &event, rules).await?,
+            Some(event) => {
+                let kept = self.keep_state_event(origin, room_id, event, rules);
+                let kept = tokio::time::timeout_at(until, kept).await;
+                match kept.map_err(too_late)?? {
+                    Some(event) => self.state_with(state, &event, rules).await?,
+                    None => state,
+                }
+            }
+            None => state,
+        };
+        let held: usize = self.state_after_cache.iter().map(|state| state.len()).sum();
+        if self.state_after_cache.len() > 5_000 || held + state.len() > STATE_CACHE_ENTRIES {
+            self.state_after_cache.clear();
+        }
+        self.state_after_cache.insert(key, state.clone());
+        Ok(state)
+    }
+
+    /// The event that is missing at a gap, from the origin, if it is one that can change the
+    /// state. `None` for a message, and for an event that no server can have accepted.
+    async fn state_event_at_gap(
+        &self,
+        origin: &ServerName,
+        room_id: &RoomId,
+        event_id: &ruma::EventId,
+        rules: &RoomVersionRules,
+    ) -> Result<Option<Pdu>> {
+        let read = |given: CanonicalJsonObject| {
+            let event = Pdu::from_canonical(given.clone(), rules)?;
+            Ok((event, given))
+        };
+        let (event, given) = match self.ask_for_event(origin, event_id).await.and_then(read) {
+            Ok(read) => read,
+            Err(e @ (Error::Core(_) | Error::Rejected(_))) => {
+                tracing::info!(%event_id, %origin, error = %e, "an event at a gap changes no state: it cannot be read");
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        if event.event_id() != event_id {
+            return Err(Error::Protocol(format!(
+                "{origin} returned {} for {event_id}",
+                event.event_id()
+            )));
+        }
+        // Whoever signed a message: it leaves the state as it was.
+        if !of_room(event, room_id)?.is_state() {
+            return Ok(None);
+        }
+        match self
+            .parse_and_verify_from(origin, given, rules, "event", None)
+            .await
+        {
+            Ok(event) => Ok(Some(event)),
+            Err(e @ (Error::Rejected(_) | Error::FederationDenied(_))) => {
+                tracing::info!(%event_id, %origin, error = %e, "an event at a gap changes no state: it is not valid");
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Stores a verified state event as an outlier, with the verdict that its auth events give.
+    /// `None` when it names an event of another room: that is not kept, and has no effect.
+    async fn keep_state_event(
+        &self,
+        origin: &ServerName,
+        room_id: &RoomId,
+        event: Pdu,
+        rules: &RoomVersionRules,
+    ) -> Result<Option<Pdu>> {
+        let named = std::slice::from_ref(&event);
+        if !self.foreign_links(room_id, named).await?.is_empty() {
+            return Ok(None);
+        }
+        self.ensure_auth_events(origin, room_id, &event, rules, 0, AUTH_MISS_TTL)
+            .await?;
+        let rejected = (self.outlier_is_rejected(&event, room_id, rules).await?).map_err(|id| {
+            Error::Rejected(format!(
+                "{id}, cited by {}, is no longer stored",
+                event.event_id()
+            ))
+        })?;
+        let event = event.with_rejected(rejected);
+        self.services
+            .store
+            .persist_event(PersistEvent {
+                pdu: event.clone(),
+                state: EventState::Outlier,
+                soft_failed: false,
+                backfilled: false,
+                stream_ordering: None,
+                current_state_delta: None,
+                forward_extremities: None,
+            })
+            .await?;
+        self.cache_event(event.event_id().to_owned(), event.clone());
+        Ok(Some(event))
+    }
+
+    /// The state of the room just before an event: `/state_ids` from the origin. Makes sure we have
+    /// all those events (persisting them as outliers). What has arrived when the time is over is
+    /// stored all the same, so that a next try has less to ask for.
+    async fn fetch_state_before(
+        &self,
+        origin: &ServerName,
+        room_id: &RoomId,
+        event_id: &ruma::EventId,
+        rules: &RoomVersionRules,
+        time: std::time::Duration,
+    ) -> Result<StateMap<OwnedEventId>> {
         let until = tokio::time::Instant::now() + time;
         let req = get_room_state_ids::v1::Request::new(event_id.to_owned(), room_id.to_owned());
         // Event IDs only: 64 MiB holds a million of them (#156).
@@ -2023,7 +2221,7 @@ impl Federation {
                     }
                     fetched.push(p);
                 }
-                // Without it the state would be wrong, and kept so in `state_at_cache`.
+                // Without it the state would be wrong, and kept so in `state_after_cache`.
                 Err(e) if e.is_local() => return Err(e),
                 Err(e) => {
                     unanswered += usize::from(matches!(e, Error::Transport(..)));
@@ -2089,11 +2287,6 @@ impl Federation {
                 map.insert((ty, key.to_owned()), id.clone());
             }
         }
-        let held: usize = self.state_at_cache.iter().map(|state| state.len()).sum();
-        if self.state_at_cache.len() > 5_000 || held + map.len() > STATE_CACHE_ENTRIES {
-            self.state_at_cache.clear();
-        }
-        self.state_at_cache.insert(key, map.clone());
         Ok(map)
     }
 

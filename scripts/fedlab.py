@@ -939,6 +939,182 @@ def signed_event_v1(server, key, key_id, event):
     return event
 
 
+class RoomThere:
+    """A room as a mock server has it: the events that its users write there, each with the state
+    of the room before and after it, and what it answers when it is asked for them: `/event`,
+    `/state_ids`, `/event_auth`, `/backfill` and `/get_missing_events`.
+
+    Nothing is sent by itself: `push` sends events to the server under test. `asked` has what was
+    asked for, as (kind, event ID or body, time). `instead[(kind, event ID)]` or `instead[kind]` is
+    a function of the handler that answers in its place. `most` is the largest number of events in
+    an answer of the last two.
+
+    `RoomThere.made` makes such a room; `here`, `said` and `joined` are what a client sees of it."""
+
+    def __init__(self, peer, hs, token, room_id):
+        self.peer, self.hs, self.token, self.room_id = peer, hs, token, room_id
+        self.events, self.known, self.before, self.after = {}, {}, {}, {}
+        self.asked, self.instead, self.most, self.depth, self.written_at = [], {}, 20, 100, 0
+        # A request for an event does not say its room: another one of this server may have it.
+        self._older, peer.room_there = getattr(peer, "room_there", None), self
+        q = lambda text: urllib.parse.quote(text, safe="")
+        self._path = f"/_matrix/client/v3/rooms/{q(room_id)}"
+        api, room = "/_matrix/federation/v1", re.escape(q(room_id))
+        room = f"(?:{room}|{re.escape(room_id)})"
+        for kind, pattern in (("state_ids", rf"{room}\?event_id=([^&]+)"), ("event_auth", rf"{room}/([^/?]+)"),
+                              ("backfill", rf"{room}\?(.*)"), ("event", r"([^/?]+)")):
+            peer.routes.insert(0, (re.compile(rf"{api}/{kind}/{pattern}"), lambda h, m, kind=kind: self._serve(h, kind, m[1])))
+        peer.put_routes.insert(0, (re.compile(rf"{api}/get_missing_events/{room}"), lambda h, _m, body: self._serve(h, "missing", body)))
+        self.look()
+
+    @classmethod
+    def made(cls, peer, hs, token, *names, **content):
+        """A new public room of `token`, with users of the mock server in it: the first, who
+        is an admin, and the rest. Returns the room and those users."""
+        def ask(method, path, body):
+            st, r = hs.req(method, f"/_matrix/client/v3/{path}", body, token)
+            assert st == 200, (path, st, r)
+            return r
+        room = ask("POST", "createRoom", {"preset": "public_chat", "room_version": "11", "topic": "old", **content})["room_id"]
+        users = [peer.join(hs.fed, room, name, content.get("room_version", "11")) for name in names]
+        owner = hs.req("GET", "/_matrix/client/v3/account/whoami", None, token)[1]["user_id"]
+        ask("PUT", f"rooms/{urllib.parse.quote(room, safe='')}/state/m.room.power_levels", {"users": {owner: 100, users[0]: 100}})
+        return cls(peer, hs, token, room), *users
+
+    def here(self):
+        """The state of the room on the server under test: event IDs."""
+        return {(e["type"], e["state_key"]): e["event_id"] for e in self.hs.req("GET", self._path + "/state", None, self.token)[1]}
+
+    def joined(self):
+        return set(self.hs.req("GET", self._path + "/joined_members", None, self.token)[1]["joined"])
+
+    def said(self, pages=12):
+        """The messages that a client gets by paging back, oldest first."""
+        seen, token = [], ""
+        for _ in range(pages):
+            st, r = self.hs.req("GET", f"{self._path}/messages?dir=b&limit=100{token}", None, self.token)
+            assert st == 200, (st, r)
+            seen += [e["content"]["body"] for e in r["chunk"] if "body" in e["content"]]
+            if "end" not in r:
+                break
+            token = "&from=" + urllib.parse.quote(r["end"], safe="")
+        return seen[::-1]
+
+    def after_gap(self, user, *missing):
+        """Pushes the second of two messages after what is missing; asked what is missing, this
+        server hands over the first alone. What the server under test says of it."""
+        self.most = 1
+        self.say(user, "just after the gap", list(missing) or None)
+        self.asked.clear()
+        self.pushed = self.say(user, "pushed")
+        return self.push(self.pushed)
+
+    def look(self):
+        """Take over the room as the server under test has it now: its state and its last event."""
+        ask = lambda path: self.hs.req("GET", self._path + path, None, self.token)[1]
+        self.state = self.here()
+        self.last = ask("/messages?dir=b&limit=1")["chunk"][0]["event_id"]
+        self.after[self.last] = self.state
+        for event_id in {self.last, *self.state.values()} - self.events.keys() - self.known.keys():
+            st, r = self.peer.fed(self.hs.fed, "GET", f"/_matrix/federation/v1/event/{urllib.parse.quote(event_id, safe='')}")
+            if st == 200:
+                self.known[event_id] = r["pdus"][0]
+
+    def write(self, user, kind, content, prevs=None, *, by=None, auth=None, **more):
+        """An event of `user`, after `prevs` (the last one written, if not given). Returns its ID.
+        `by` is the mock server of the user, if that is another one; `auth` the state that its
+        auth events come from, if that is not the one before it."""
+        prevs = [self.last] if prevs is None else prevs
+        # Where branches meet, what was written last holds.
+        written = {event_id: n for n, event_id in enumerate(self.events)}
+        both = [kv for prev in prevs for kv in self.after.get(prev, self.state).items()]
+        before = dict(sorted(both, key=lambda kv: written.get(kv[1], -1)))
+        auth = before if auth is None else auth
+        needed = [("m.room.create", ""), ("m.room.power_levels", ""), ("m.room.member", user)]
+        if kind == "m.room.member":
+            needed.append((kind, more["state_key"]))
+            if content["membership"] in ("join", "invite"):
+                needed.append(("m.room.join_rules", ""))
+        self.depth += 1
+        # No two at the same moment: state resolution goes by it.
+        self.written_at = max(self.written_at + 1, int(time.time() * 1000))
+        by = by or self.peer
+        event_id, event = signed_event(by.name, by.key, "ed25519:k1", {
+            "type": kind, "room_id": self.room_id, "sender": user, "content": content, "prev_events": prevs,
+            "auth_events": [auth[k] for k in dict.fromkeys(needed) if k in auth],
+            "depth": self.depth, "origin_server_ts": self.written_at, **more})
+        self.events[event_id], self.before[event_id], self.last = event, before, event_id
+        self.after[event_id] = {**before, (kind, more["state_key"]): event_id} if "state_key" in more else before
+        return event_id
+
+    def say(self, user, body, prevs=None, **more):
+        return self.write(user, "m.room.message", {"msgtype": "m.text", "body": body}, prevs, **more)
+
+    def member(self, user, membership, target=None, prevs=None, **more):
+        """`user` joins or leaves, or does this to `target`."""
+        return self.write(user, "m.room.member", {"membership": membership}, prevs, state_key=target or user, **more)
+
+    def push(self, *event_ids):
+        """Sends events; what the server under test says of each: {} when it took it."""
+        st, r = self.peer.fed(self.hs.fed, "PUT", f"/_matrix/federation/v1/send/{uuid.uuid4().hex}", {
+            "origin": self.peer.name, "origin_server_ts": int(time.time() * 1000), "pdus": [self.events[i] for i in event_ids], "edus": []})
+        assert st == 200, (st, r)
+        found = [r["pdus"].get(i) for i in event_ids]
+        return found[0] if len(found) == 1 else found
+
+    def count(self, kind, event_id=None):
+        """How often this was asked for, for this event."""
+        return sum(k == kind and event_id in (None, what) for k, what, _ in self.asked)
+
+    def auth_chain(self, event_ids):
+        found, look = {}, list(event_ids)
+        while look:
+            event = self.events.get(look[-1]) or self.known.get(look[-1])
+            look.pop()
+            for i in event["auth_events"] if event else ():
+                if i not in found:
+                    found[i] = True
+                    look.append(i)
+        return list(found)
+
+    def _walk(self, latest, stop, limit):
+        found, edge = [], list(latest)
+        while edge and len(found) < limit:
+            edge = [p for i in edge for p in self.events.get(i, {}).get("prev_events", ()) if p in self.events and p not in stop and p not in found]
+            edge = list(dict.fromkeys(edge))
+            found += edge
+        return found[:limit]
+
+    def _serve(self, handler, kind, what):
+        event = lambda i: self.events.get(i) or self.known.get(i)
+        if kind != "backfill" and isinstance(what, str):
+            what = urllib.parse.unquote(what)
+        if kind == "event" and not event(what) and self._older:
+            return self._older._serve(handler, kind, what)
+        self.asked.append((kind, what, time.time()))
+        instead = self.instead.get((kind, what) if isinstance(what, str) else kind) or self.instead.get(kind)
+        if instead:
+            return instead(handler)
+        answer, now = None, int(time.time() * 1000)
+        if kind == "event" and event(what):
+            answer = {"origin": self.peer.name, "origin_server_ts": now, "pdus": [event(what)]}
+        elif kind == "state_ids" and what in self.before:
+            ids = list(self.before[what].values())
+            answer = {"pdu_ids": ids, "auth_chain_ids": self.auth_chain(ids)}
+        elif kind == "event_auth" and event(what):
+            answer = {"auth_chain": [event(i) for i in self.auth_chain([what]) if event(i)]}
+        elif kind == "backfill":
+            asked = urllib.parse.parse_qs(what)
+            limit = min(int(asked["limit"][0]), self.most)
+            ids = [i for i in asked["v"] if i in self.events]
+            ids += self._walk(asked["v"], ids, limit - len(ids))
+            answer = {"origin": self.peer.name, "origin_server_ts": now, "pdus": [self.events[i] for i in ids]}
+        elif kind == "missing":
+            ids = self._walk(what["latest_events"], what["earliest_events"], min(what.get("limit", 10), self.most))
+            answer = {"events": [self.events[i] for i in reversed(ids)]}
+        handler.answer(200, answer) if answer else handler.answer(404, {"errcode": "M_NOT_FOUND", "error": "mock"})
+
+
 def _cleanup_lab(servers, works, created_databases, *, keep_on_failure):
     """Try every stop before removing any storage a server might still use."""
     stopped = False
