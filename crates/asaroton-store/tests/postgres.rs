@@ -4024,6 +4024,68 @@ async fn a_membership_stored_as_an_outlier_holds_the_position_too(pool: PgPool) 
     );
 }
 
+/// An event that is being written while its room is deleted goes with the room, and one that comes
+/// while the room is being deleted is refused: nothing of either stays (tracker #610).
+#[sqlx::test(migrations = "./migrations")]
+async fn a_deleted_room_keeps_no_event_that_was_under_way(pool: PgPool) {
+    let store = PostgresStore::from_pool(pool.clone());
+    let left = async || -> i64 {
+        sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM events) + (SELECT count(*) FROM event_edges)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let purge = |room: &OwnedRoomId| {
+        let (store, room) = (store.clone(), room.clone());
+        tokio::spawn(async move { store.purge_room(&room).await.unwrap() })
+    };
+
+    let d = build_room(&store, &RoomVersionId::V10).await;
+    let lock = lock_against_writing(&pool, "forward_extremities").await;
+    let group = d.state_group.unwrap();
+    let written = write_in_a_task(&store, message_in(&d, "just before"), group, true, None);
+    until(&pool, LOCK_WAITERS, 1).await;
+    let purged = purge(d.room_id.as_ref().unwrap());
+    until(&pool, LOCK_WAITERS, 2).await;
+    lock.rollback().await.unwrap();
+    written.await.unwrap();
+    purged.await.unwrap();
+    assert_eq!(left().await, 0);
+
+    let d = build_room(&store, &RoomVersionId::V10).await;
+    // The last that a deletion comes to but the events and the room itself.
+    let lock = lock_against_writing(&pool, "state_groups").await;
+    let purged = purge(d.room_id.as_ref().unwrap());
+    until(&pool, LOCK_WAITERS, 1).await;
+    let late = {
+        let (store, pdu) = (store.clone(), message_in(&d, "just after"));
+        tokio::spawn(async move {
+            store
+                .persist_event(PersistEvent {
+                    pdu,
+                    state: EventState::Outlier,
+                    soft_failed: false,
+                    backfilled: false,
+                    stream_ordering: None,
+                    current_state_delta: None,
+                    forward_extremities: None,
+                })
+                .await
+        })
+    };
+    until(&pool, LOCK_WAITERS, 2).await;
+    lock.rollback().await.unwrap();
+    purged.await.unwrap();
+    let refused = late.await.unwrap();
+    assert!(matches!(
+        refused,
+        Err(asaroton_store::Error::NotFound("room"))
+    ));
+    assert_eq!(left().await, 0);
+}
+
 /// The same for a stream that is written with single statements: account data and push rules
 /// share one.
 #[sqlx::test(migrations = "./migrations")]

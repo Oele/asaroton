@@ -526,6 +526,11 @@ impl RoomStore for PostgresStore {
     async fn purge_room(&self, room_id: &RoomId) -> Result<()> {
         let mut tx = self.begin().await?;
         let r = room_id.as_str();
+        // Events that are being written are waited for, and later ones find no room (`hold_rooms`).
+        sqlx::query("SELECT FROM rooms WHERE room_id = $1 FOR UPDATE")
+            .bind(r)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query(
             "UPDATE federation_outbox o
                 SET kind = 'edu', event_id = NULL, edu_json = jsonb_build_object(
