@@ -436,8 +436,10 @@ impl RoomStore for PostgresStore {
         &self,
         members: &[(OwnedRoomId, OwnedUserId)],
     ) -> Result<Vec<DirectoryUser>> {
-        let (rooms, users): (Vec<&str>, Vec<&str>) =
-            members.iter().map(|(r, u)| (r.as_str(), u.as_str())).unzip();
+        let (rooms, users): (Vec<&str>, Vec<&str>) = members
+            .iter()
+            .map(|(r, u)| (r.as_str(), u.as_str()))
+            .unzip();
         let rows: Vec<DirectoryUserRow> = sqlx::query_as(
             "SELECT m.room_id, m.user_id,
                     CASE WHEN u.user_id IS NULL THEN m.display_name ELSE u.display_name END

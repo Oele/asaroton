@@ -199,7 +199,8 @@ impl OpenRooms {
             for line in text.split_terminator('\n').filter(|l| l.contains(term)) {
                 let (id, rest) = line.split_once(' ').unwrap_or((line, ""));
                 let rank = (stranger, rest.is_empty() || rest.starts_with('\t'), id);
-                if (best.len() < most || best.last_key_value().is_some_and(|(last, _)| rank < *last))
+                if (best.len() < most
+                    || best.last_key_value().is_some_and(|(last, _)| rank < *last))
                     && (id.contains(term) || rest.contains(term))
                 {
                     best.insert(rank, room);
@@ -395,8 +396,9 @@ impl Services {
             }
             let changed: Vec<OwnedRoomId> = changed.into_iter().collect();
             for rooms in changed.chunks(BATCH) {
-                let open: HashSet<OwnedRoomId> =
-                    (self.store.open_rooms(Some(rooms)).await?).into_iter().collect();
+                let open: HashSet<OwnedRoomId> = (self.store.open_rooms(Some(rooms)).await?)
+                    .into_iter()
+                    .collect();
                 for room in rooms {
                     if !open.contains(room) {
                         kept.rooms.set(room, None);
@@ -471,7 +473,10 @@ mod tests {
         assert_eq!(found(&open, "!a", &[], 9), [""; 0]);
         let all = ["@ann:x", "@dot:x", "@ann:x", "@cas:y", "@Ben:x"];
         let own = BTreeSet::from([RoomId::parse("!b:x").unwrap()]);
-        let rooms = open.search("ann", &own, 9).into_iter().map(|(_, room)| room);
+        let rooms = open
+            .search("ann", &own, 9)
+            .into_iter()
+            .map(|(_, room)| room);
         assert_eq!(rooms.collect::<Vec<_>>(), ["!b:x", "!a:x"]);
         assert_eq!(found(&open, "", &["!b:x"], 9), all);
         assert_eq!(found(&open, "", &["!b:x"], 3), all[..3]);
