@@ -344,21 +344,9 @@ pub async fn leave(
     req: Ruma<leave_room::v3::Request>,
 ) -> Result<leave_room::v3::Response> {
     let sender = req.sender()?;
-    if services
-        .store
-        .get_membership(&req.body.room_id, &sender.user_id)
-        .await?
-        .is_some_and(|m| m.membership == ruma::events::room::member::MembershipState::Invite)
-        && services
-            .is_server_notice_room(&sender.user_id, &req.body.room_id)
-            .await?
-    {
-        return Err(Error::matrix(
-            ruma::api::error::ErrorKind::CannotLeaveServerNoticeRoom,
-            http::StatusCode::FORBIDDEN,
-            "Your account cannot decline this invitation.",
-        ));
-    }
+    services
+        .require_declinable(&req.body.room_id, &sender.user_id)
+        .await?;
     services
         .leave_room(
             &req.body.room_id,
@@ -1278,21 +1266,21 @@ pub async fn local_directory_page(
         .unwrap_or(0)
         .max(0);
     let wanted = Wanted::from_filter(filter);
-    let (chunk, total) = if let Some(rooms) = chosen_rooms(services, wanted, network).await? {
-        let total = i64::try_from(rooms.len()).unwrap_or(i64::MAX);
-        let mut page = Vec::new();
-        for room_id in rooms
-            .into_iter()
-            .skip(usize::try_from(offset).unwrap_or(usize::MAX))
-            .take(usize::try_from(limit).unwrap_or(0))
-        {
-            page.push(directory_entry(services, &room_id).await?);
-        }
-        (page, total)
-    } else {
-        let total = services.store.public_room_count().await?;
-        (public_rooms_chunk(services, limit, offset).await?, total)
-    };
+    let (rooms, total): (Vec<OwnedRoomId>, i64) =
+        if let Some(rooms) = chosen_rooms(services, wanted, network).await? {
+            let total = i64::try_from(rooms.len()).unwrap_or(i64::MAX);
+            let page = rooms
+                .into_iter()
+                .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+                .take(usize::try_from(limit).unwrap_or(0));
+            (page.collect(), total)
+        } else {
+            let total = services.store.public_room_count().await?;
+            let page = services.store.list_public_rooms(limit, offset).await?;
+            (page.into_iter().map(|room| room.room_id).collect(), total)
+        };
+    let chunk = services.store.directory_rooms(&rooms).await?;
+    let chunk = chunk.into_iter().map(directory_entry).collect();
     let next = offset.saturating_add(limit);
     Ok(RemotePublicRooms {
         chunk,
@@ -1329,57 +1317,22 @@ async fn chosen_rooms(
     Ok(Some(rooms))
 }
 
-pub async fn public_rooms_chunk(
-    services: &AppState,
-    limit: i64,
-    offset: i64,
-) -> Result<Vec<ruma::directory::PublicRoomsChunk>> {
-    let mut out = Vec::new();
-    for room in services.store.list_public_rooms(limit, offset).await? {
-        out.push(directory_entry(services, &room.room_id).await?);
-    }
-    Ok(out)
-}
-
-/// One room's entry in the public room directory, from its current state.
-async fn directory_entry(
-    services: &AppState,
-    room_id: &ruma::RoomId,
-) -> Result<ruma::directory::PublicRoomsChunk> {
-    let ctx = services.room_context(room_id).await?;
-    let get = |ty: ruma::events::StateEventType, field: &str| -> Option<String> {
-        ctx.get(ty, "")
-            .and_then(|p| serde_json::from_str::<Value>(p.content().get()).ok())
-            .and_then(|v| v.get(field).and_then(|f| f.as_str()).map(str::to_owned))
-    };
-    let joined = services.store.joined_member_count(room_id).await?;
-    let join_rule = get(ruma::events::StateEventType::RoomJoinRules, "join_rule")
-        .unwrap_or_else(|| "invite".into());
+/// One room's entry in the public room directory.
+fn directory_entry(room: asaroton_store::DirectoryRoom) -> ruma::directory::PublicRoomsChunk {
     let init = ruma::directory::PublicRoomsChunkInit {
-        num_joined_members: UInt::try_from(u64::try_from(joined).unwrap_or(0)).unwrap_or(UInt::MAX),
-        room_id: room_id.to_owned(),
-        world_readable: get(
-            ruma::events::StateEventType::RoomHistoryVisibility,
-            "history_visibility",
-        )
-        .as_deref()
-            == Some("world_readable"),
-        guest_can_join: get(
-            ruma::events::StateEventType::RoomGuestAccess,
-            "guest_access",
-        )
-        .as_deref()
-            == Some("can_join"),
+        num_joined_members: UInt::try_from(room.joined_members).unwrap_or(UInt::MIN),
+        room_id: room.room_id,
+        world_readable: room.history_visibility.as_deref() == Some("world_readable"),
+        guest_can_join: room.guest_access.as_deref() == Some("can_join"),
     };
     let mut chunk = ruma::directory::PublicRoomsChunk::from(init);
-    chunk.name = get(ruma::events::StateEventType::RoomName, "name");
-    chunk.topic = get(ruma::events::StateEventType::RoomTopic, "topic");
-    chunk.canonical_alias = get(ruma::events::StateEventType::RoomCanonicalAlias, "alias")
-        .and_then(|a| a.try_into().ok());
-    chunk.avatar_url =
-        get(ruma::events::StateEventType::RoomAvatar, "url").map(ruma::OwnedMxcUri::from);
-    chunk.join_rule = join_rule.into();
-    Ok(chunk)
+    chunk.name = room.name;
+    chunk.topic = room.topic;
+    chunk.canonical_alias = room.alias.and_then(|a| a.try_into().ok());
+    chunk.avatar_url = room.avatar_url.map(ruma::OwnedMxcUri::from);
+    chunk.room_type = room.room_type.map(RoomType::from);
+    chunk.join_rule = room.join_rule.unwrap_or_else(|| "invite".into()).into();
+    chunk
 }
 
 /// Silence unused-import lints for module aliases used only in paths.
@@ -1747,7 +1700,7 @@ async fn persist_report(
 
 pub fn search_request(
     req: &Ruma<search::search_events::v3::Request>,
-) -> Result<Option<(asaroton_service::rooms::search::SearchRequest, bool)>> {
+) -> Result<Option<asaroton_service::rooms::search::SearchRequest>> {
     use asaroton_service::rooms::search::{SearchContext, SearchRequest};
     use search::search_events::v3::OrderBy;
     let Some(c) = &req.body.search_categories.room_events else {
@@ -1790,6 +1743,8 @@ pub fn search_request(
             "A search without words needs a filter (senders, types, contains_url or net.oele.*).",
         ));
     }
+    filter.types = filter.types.as_deref().map(searched_types);
+    filter.not_types = searched_types(&filter.not_types);
     // ruma fills in its default (five before, five after) when `event_context` is missing;
     // the spec makes context something the client asks for, so look at the raw body.
     let context = raw
@@ -1799,22 +1754,28 @@ pub fn search_request(
             after_limit: usize::try_from(u64::from(c.event_context.after_limit)).unwrap_or(5),
             include_profile: c.event_context.include_profile,
         });
-    Ok(Some((
-        SearchRequest {
-            term: c.search_term.clone(),
-            rooms: c.filter.rooms.clone(),
-            not_rooms: c.filter.not_rooms.clone(),
-            filter,
-            order_recent: matches!(c.order_by, Some(OrderBy::Recent)),
-            context,
-            offset,
-            limit: c
-                .filter
-                .limit
-                .map_or(10, |l| usize::try_from(u64::from(l)).unwrap_or(10)),
-        },
-        c.include_state.unwrap_or(false),
-    )))
+    Ok(Some(SearchRequest {
+        term: c.search_term.clone(),
+        rooms: c.filter.rooms.clone(),
+        not_rooms: c.filter.not_rooms.clone(),
+        filter,
+        order_recent: matches!(c.order_by, Some(OrderBy::Recent)),
+        context,
+        offset,
+        limit: c
+            .filter
+            .limit
+            .map_or(10, |l| usize::try_from(u64::from(l)).unwrap_or(10)),
+    }))
+}
+
+/// The types that a search looks at, of those that these patterns stand for (`*`: anything).
+fn searched_types(patterns: &[String]) -> Vec<String> {
+    asaroton_store::SEARCHED_TYPES
+        .into_iter()
+        .filter(|ty| patterns.iter().any(|p| asaroton_service::glob_match(p, ty)))
+        .map(str::to_owned)
+        .collect()
 }
 
 fn strings_of<T: std::fmt::Display>(v: &[T]) -> Vec<String> {
@@ -1870,7 +1831,7 @@ pub async fn search(
 ) -> Result<axum::response::Response> {
     use axum::response::IntoResponse;
     let sender = req.sender()?;
-    let Some((request, _include_state)) = search_request(&req)? else {
+    let Some(request) = search_request(&req)? else {
         return Ok(axum::Json(json!({ "search_categories": {} })).into_response());
     };
     let has_context = request.context.is_some();
@@ -1910,7 +1871,7 @@ pub async fn search(
     let mut room_events = json!({
         "count": page.count,
         "results": results,
-        "highlights": [],
+        "highlights": page.highlights,
     });
     if let Some(o) = page.next_offset {
         room_events["next_batch"] = json!(o.to_string());

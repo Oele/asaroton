@@ -197,6 +197,73 @@ pub struct PublicRoomText {
     pub room_type: Option<String>,
 }
 
+/// One erasure of an account (`erase: true` on `/account/deactivate`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Erasure {
+    pub user_id: OwnedUserId,
+    /// The end of the events stream at that moment.
+    pub at: StreamOrdering,
+    pub ts: Ts,
+}
+
+/// What an account sent before it was erased, which a search does not find.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ErasedSender {
+    pub room: String,
+    pub sender: String,
+    pub at: StreamOrdering,
+    pub ts: Ts,
+}
+
+/// Which events of a room are old enough for a purge.
+#[derive(Clone, Copy, Debug)]
+pub struct OldHistory<'a> {
+    /// Those that lie after this stream position,
+    pub after: StreamOrdering,
+    /// and before this one,
+    pub before: StreamOrdering,
+    /// and are older than this: the time in the event and the moment it came here both lie before
+    /// it. The server that sends an event chooses the first.
+    pub older_than: Ts,
+    /// Without those that users of this server sent.
+    pub preserve_server: Option<&'a str>,
+}
+
+impl OldHistory<'_> {
+    /// Everything before a stream position.
+    pub fn before(position: StreamOrdering) -> Self {
+        Self {
+            after: StreamOrdering::MIN,
+            before: position,
+            older_than: Ts::MAX,
+            preserve_server: None,
+        }
+    }
+
+    /// Everything older than this.
+    pub fn older_than(ts: Ts) -> Self {
+        Self {
+            older_than: ts,
+            ..Self::before(StreamOrdering::MAX)
+        }
+    }
+}
+
+/// A room as the public room directory shows it, from its current state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectoryRoom {
+    pub room_id: OwnedRoomId,
+    pub joined_members: i64,
+    pub room_type: Option<String>,
+    pub name: Option<String>,
+    pub topic: Option<String>,
+    pub alias: Option<String>,
+    pub avatar_url: Option<String>,
+    pub join_rule: Option<String>,
+    pub history_visibility: Option<String>,
+    pub guest_access: Option<String>,
+}
+
 /// A member of a room as the user directory shows them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirectoryUser {
@@ -1150,7 +1217,6 @@ pub(crate) const SEARCH_LINK_PATTERN: &str = concat!(
 );
 
 // Unquoted Matrix full-text queries ignore common English words.
-#[cfg(any(feature = "sqlite", feature = "mysql"))]
 pub(crate) const SEARCH_STOP_WORDS: &str = concat!(
     "a about above after again against all am an and any are as at be because been before being below ",
     "between both but by can did do does doing don down during each few for from further had has have ",
@@ -1191,6 +1257,17 @@ pub(crate) fn substring_terms(query: &str, min_length: usize) -> Vec<String> {
         .collect()
 }
 
+/// The types of the events that have a text to search.
+pub const SEARCHED_TYPES: [&str; 3] = ["m.room.message", "m.room.name", "m.room.topic"];
+
+/// A room that is searched from one stream position up to another, both included.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct RoomPart {
+    pub room: String,
+    pub first: StreamOrdering,
+    pub last: StreamOrdering,
+}
+
 /// What `/search` results must also satisfy: the spec's `RoomEventFilter` fields and the
 /// `net.oele.search_filters` extension. `None` and empty `not_` lists leave a field out.
 #[derive(Clone, Debug, Default)]
@@ -1201,9 +1278,11 @@ pub struct SearchFilter {
     pub not_types: Vec<String>,
     /// Non-state events from these senders are left out (the searcher's ignored users).
     pub ignored: Vec<String>,
-    /// `(room, sender)`: events of these senders in these rooms are left out (accounts erased
-    /// before the searcher joined the room).
-    pub erased: Vec<(String, String)>,
+    /// What these senders sent in these rooms before they were erased is left out: the searcher
+    /// joined the room later.
+    pub erased: Vec<ErasedSender>,
+    /// The rooms of which only a part is searched: those that the searcher left.
+    pub parts: Vec<RoomPart>,
     /// `contains_url`: `true` only events whose content has a `url`, `false` only those without.
     pub contains_url: Option<bool>,
     /// Only events with `origin_server_ts >= after` (milliseconds).

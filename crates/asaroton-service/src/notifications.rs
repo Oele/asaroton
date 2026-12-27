@@ -11,9 +11,9 @@ use dashmap::DashMap;
 use ruma::{
     EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
     events::room::member::MembershipState,
-    events::{StateEventType, TimelineEventType},
+    events::{StateEventType, TimelineEventType, room::power_levels::RoomPowerLevelsEventContent},
     push::{Action, HighlightTweakValue, PushConditionPowerLevelsCtx, PushConditionRoomCtx, Tweak},
-    room_version_rules::RoomPowerLevelsRules,
+    room_version_rules::{RoomPowerLevelsRules, RoomVersionRules},
     serde::Raw,
 };
 use serde_json::{Value, json};
@@ -23,6 +23,7 @@ use crate::{
     config::Badge,
     invite_filter::InviteDecision,
     push::{UnreadRoomState, UnreadRules},
+    rooms::power,
     sync::IgnoreList,
 };
 
@@ -715,6 +716,31 @@ impl Services {
     }
 }
 
+/// Who may notify the whole room (`@room`). A room without power levels has the spec's: its
+/// creator 100, everybody else 0, and 50 to notify the room.
+fn push_power_levels(
+    state: &power::StatePdus,
+    rules: &RoomVersionRules,
+) -> Option<PushConditionPowerLevelsCtx> {
+    let creators = power::creators(state, rules);
+    let content = match state.get(&(StateEventType::RoomPowerLevels, String::new())) {
+        Some(pl) => serde_json::from_str(pl.content().get()).ok()?,
+        None => {
+            let mut content = RoomPowerLevelsEventContent::new(&rules.authorization);
+            for creator in &creators {
+                content.users.insert(creator.clone(), power::int(100));
+            }
+            content
+        }
+    };
+    Some(PushConditionPowerLevelsCtx::new(
+        content.users,
+        content.users_default,
+        content.notifications,
+        RoomPowerLevelsRules::new(&rules.authorization, creators),
+    ))
+}
+
 impl Services {
     /// The user's push ruleset and the room context push conditions are evaluated against.
     pub async fn push_rule_context(
@@ -750,7 +776,7 @@ impl Services {
             (StateEventType::RoomPowerLevels, String::new()),
             (StateEventType::RoomMember, user.to_string()),
         ];
-        let mut state: crate::rooms::power::StatePdus = std::collections::HashMap::new();
+        let mut state = power::StatePdus::new();
         for se in self.store.current_state_pdus_for(room_id, &keys).await? {
             if let Some((ty, key)) = se.pdu.state_tuple() {
                 state.insert((ty, key.to_owned()), se.pdu.clone());
@@ -791,21 +817,7 @@ impl Services {
             })
         });
         let power_levels = state.get(&(StateEventType::RoomPowerLevels, String::new()));
-        if let Some(pl) = power_levels
-            && let Ok(content) = serde_json::from_str::<
-                ruma::events::room::power_levels::RoomPowerLevelsEventContent,
-            >(pl.content().get())
-        {
-            push_ctx.power_levels = Some(PushConditionPowerLevelsCtx::new(
-                content.users,
-                content.users_default,
-                content.notifications,
-                RoomPowerLevelsRules::new(
-                    &rules.authorization,
-                    crate::rooms::power::creators(&state, &rules),
-                ),
-            ));
-        }
+        push_ctx.power_levels = push_power_levels(&state, &rules);
         let ruleset = self.push_rules(user).await?;
         Ok((
             ruleset,
@@ -854,6 +866,38 @@ impl Services {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn without_power_levels_the_creator_may_notify_the_room() {
+        use asaroton_core::{SigningKey, builder::PduBuilder, room_version::rules};
+        use ruma::{RoomVersionId, power_levels::NotificationPowerLevelsKey, server_name, user_id};
+
+        let (kiln, ada) = (user_id!("@kiln:example.org"), user_id!("@ada:example.org"));
+        for version in [RoomVersionId::V6, RoomVersionId::V11, RoomVersionId::V12] {
+            let rules = rules(&version).unwrap();
+            let mut create = PduBuilder::new(kiln.to_owned(), TimelineEventType::RoomCreate)
+                .state_key("")
+                .content(&serde_json::json!({"room_version": version, "creator": kiln}))
+                .unwrap();
+            if version != RoomVersionId::V12 {
+                create = create.room_id(ruma::owned_room_id!("!room:example.org"));
+            }
+            let create = create
+                .build(
+                    &rules,
+                    &SigningKey::generate("t").unwrap(),
+                    server_name!("example.org"),
+                )
+                .unwrap();
+            let state =
+                power::StatePdus::from([((StateEventType::RoomCreate, String::new()), create)]);
+            let levels = push_power_levels(&state, &rules).unwrap();
+            let may = |user| {
+                levels.has_sender_notification_permission(user, &NotificationPowerLevelsKey::Room)
+            };
+            assert!(may(kiln) && !may(ada), "{version}");
+        }
+    }
 
     #[test]
     fn only_notifications_use_the_last_highlight_tweak() {

@@ -19,7 +19,11 @@ use std::{
 };
 
 use asaroton_core::{Pdu, auth, redaction, room_version, signing, state};
-use asaroton_service::{Notification, Services, rooms::guests::touches_guest_access};
+use asaroton_service::{
+    Notification, Services,
+    erasure::{Moment, gets_redacted},
+    rooms::guests::touches_guest_access,
+};
 use asaroton_store::{
     CurrentStateDelta, EventState, Membership, PersistEvent, StateGroupId, StoredEvent,
 };
@@ -1386,7 +1390,11 @@ impl Federation {
         {
             Ok(events) => events
                 .into_iter()
-                .filter(|e| !erased.contains_key(e.pdu.sender()))
+                .filter(|e| {
+                    // The server joins after every erasure that there was.
+                    let erasures = erased.get(e.pdu.sender()).map_or(&[][..], Vec::as_slice);
+                    !gets_redacted(None, erasures, Moment::of(e))
+                })
                 .map(|e| e.event_id().to_owned())
                 .collect(),
             Err(e) => {

@@ -244,13 +244,13 @@ pub async fn put_user(
                     services.store.set_admin(&user_id, a).await?;
                     services.auth.forget_user(&user_id);
                 }
-                if let Some(d) = body.get("deactivated").and_then(Value::as_bool) {
-                    if d {
-                        services.services.deactivate(&user_id, false).await?;
-                    } else {
-                        services.store.set_deactivated(&user_id, false).await?;
-                    }
+            }
+            match body.get("deactivated").and_then(Value::as_bool) {
+                Some(true) => services.services.deactivate(&user_id, false).await?,
+                Some(false) if !created => {
+                    services.store.set_deactivated(&user_id, false).await?;
                 }
+                _ => {}
             }
             // Locking (v1.12) and suspension (v1.13), as the spec's admin endpoints set them;
             // here another admin can be reached too.

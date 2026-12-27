@@ -2,7 +2,7 @@
 
 use super::SqliteStore;
 use crate::{
-    DirectoryUser, Error, PublicRoomText, Result, RoomInfo,
+    DirectoryRoom, DirectoryUser, Error, PublicRoomText, Result, RoomInfo, directory_rooms,
     room_rows::{ROOM_COLUMNS, RoomRow},
     user_directory::{self, DirectoryUserRow},
 };
@@ -85,6 +85,31 @@ pub(super) async fn public_rooms_text(
             })
         })
         .collect()
+}
+
+pub(super) async fn directory_rooms(
+    store: &SqliteStore,
+    rooms: &[OwnedRoomId],
+) -> Result<Vec<DirectoryRoom>> {
+    let state: Vec<directory_rooms::ShownRow> = sqlx::query_as(
+        "SELECT c.room_id, c.event_type, e.json
+           FROM current_state_events c JOIN events e ON e.event_id = c.event_id
+          WHERE c.room_id IN (SELECT value FROM json_each(?1))
+            AND c.event_type IN (SELECT value FROM json_each(?2)) AND c.state_key = ''",
+    )
+    .bind(Json(rooms))
+    .bind(Json(directory_rooms::SHOWN))
+    .fetch_all(&store.readers)
+    .await?;
+    let joined: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT room_id, count(*) FROM room_memberships
+          WHERE room_id IN (SELECT value FROM json_each(?)) AND membership = 'join'
+          GROUP BY room_id",
+    )
+    .bind(Json(rooms))
+    .fetch_all(&store.readers)
+    .await?;
+    Ok(directory_rooms::entries(rooms, &state, &joined))
 }
 
 pub(super) async fn open_rooms(

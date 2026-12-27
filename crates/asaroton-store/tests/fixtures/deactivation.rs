@@ -106,7 +106,7 @@ async fn check_departures(db: &dyn asaroton_store::Store) {
     // Asked for once more with an erasure, before the first was finished.
     db.deactivate_account(ann, true).await.unwrap();
     let marked = db.erased_users().await.unwrap();
-    assert_eq!(marked.iter().map(|(user, _)| user).collect::<Vec<_>>(), [ann]);
+    assert_eq!(marked.iter().map(|e| &*e.user_id).collect::<Vec<_>>(), [ann]);
     db.departure_finished(&first[0]).await.unwrap();
     let second = unfinished().await;
     assert!(second[0].erase && second[0].since_ts >= first[0].since_ts);

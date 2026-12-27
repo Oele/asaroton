@@ -3,8 +3,8 @@
 use asaroton_core::{Pdu, SigningKey, builder::PduBuilder, room_version};
 use asaroton_store::{
     CurrentStateDelta, DelayedEvent, Direction, Error, EventState, MediaHold, MediaInfo,
-    PersistEvent, PersistedEvent, RedactedThread, RedactionReach, RedactionRule, RoomInfo, SentAs,
-    Store,
+    OldHistory, PersistEvent, PersistedEvent, RedactedThread, RedactionReach, RedactionRule,
+    RoomInfo, SentAs, Store,
 };
 use ruma::{
     MilliSecondsSinceUnixEpoch, OwnedRoomId, RoomId, RoomVersionId, UInt,
@@ -841,8 +841,26 @@ async fn purged(db: &dyn Store) {
     room.redact(&second, LATER).await;
     assert_eq!(room.redacted_by(&early).await, Some(id(&early_redaction)));
 
-    let purged = db.purge_history(&room.id, between).await.unwrap();
+    // A part of one event at a time: the end is that of one purge.
+    let mut old = OldHistory::before(between);
+    let mut purged = 0;
+    while let Some(end) = db.old_history_end(&room.id, &old, 1).await.unwrap() {
+        assert!(end < between);
+        let part = OldHistory {
+            before: end + 1,
+            ..old
+        };
+        assert_eq!(db.purge_history(&room.id, &part).await.unwrap(), 1);
+        old.after = end;
+        purged += 1;
+    }
     assert_eq!(purged, 5);
+    assert_eq!(
+        db.purge_history(&room.id, &OldHistory::before(between))
+            .await
+            .unwrap(),
+        0
+    );
     for message in redacted.iter().chain([&early, &early_redaction]) {
         assert!((db.get_event(message.pdu.event_id()).await.unwrap()).is_none());
     }

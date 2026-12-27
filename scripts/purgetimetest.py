@@ -6,10 +6,11 @@ before the limit and it also came here before the limit. In a room with a mock s
 
   * an administrator purges up to a time. Old messages go, also one whose time lies before that of
     a message that came earlier. What came after the limit stays, whatever its time, and so does a
-    message dated after the limit. The answer counts what went. Without `delete_local_events` the
+    message dated after the limit. The status counts what went. Without `delete_local_events` the
     messages of this server stay;
   * a purge up to an event goes by the order of the room, as before;
-  * message retention deletes a message that has reached the room's age, and none that has not.
+  * message retention deletes a message that has reached the room's age, and none that has not,
+    also when the policy of another room cannot be read.
 
 Needs what scripts/fedlab.py needs. Takes a bit more than a minute: a server looks for
 what is too old once a minute at most.
@@ -18,7 +19,7 @@ Usage: scripts/purgetimetest.py [--keep]     (--keep leaves the work directory a
 """
 import time
 
-from fedlab import check, run_lab, wait_for
+from fedlab import check, query, run_lab, wait_for
 from redactionordertest import Room, q
 from roomadminfedtest import admin, ok
 
@@ -28,6 +29,17 @@ LIFETIME = 30_000
 
 def now():
     return int(time.time() * 1000)
+
+
+def purge(hs, token, where, body):
+    """Purges, and waits for the end: the status then."""
+    task = ok(hs, "POST", f"{PURGE}/{where}", body, token)["purge_id"]
+
+    def status():
+        return ok(hs, "GET", f"{PURGE}_status/{task}", token=token)
+
+    assert wait_for(lambda: status()["status"] != "active", 60)
+    return status()
 
 
 def scenario(hs, peers):
@@ -51,6 +63,12 @@ def scenario(hs, peers):
     cas = kept_short.join(far, "cas")
     kept_short.ask("PUT", f"{kept_short.path}/state/m.room.retention/", {"max_lifetime": LIFETIME})
     first = {"first": local(kept_short, "first")}
+    # Its turn is before that of the room above.
+    unreadable = Room(hs, "11", a)
+    while unreadable.id > kept_short.id:
+        unreadable = Room(hs, "11", a)
+    policy = unreadable.ask("PUT", f"{unreadable.path}/state/m.room.retention/", {"max_lifetime": LIFETIME})["event_id"]
+    query(f"UPDATE events SET json = '[]' WHERE event_id = '{policy}'")
 
     print("\n== an administrator purges up to a time")
     room = Room(hs, "11", a)
@@ -66,14 +84,14 @@ def scenario(hs, peers):
            "came after the limit, dated before": dated(room, bob, limit - 10, "late")}
     dated(room, bob, now(), "the last one always stays")
 
-    r = ok(hs, "POST", f"{PURGE}/{q(room.id)}", {"purge_up_to_ts": limit}, a)
+    r = purge(hs, a, q(room.id), {"purge_up_to_ts": limit})
     kept = left(room, {**old, **ahead, **new})
     check(kept == ["old of this server", *ahead, *new], f"without delete_local_events the old ones of other servers go ({kept})")
-    check(r["deleted_events"] == 2, f"and the answer says how many ({r['deleted_events']})")
-    r = ok(hs, "POST", f"{PURGE}/{q(room.id)}", {"purge_up_to_ts": limit, "delete_local_events": True}, a)
+    check(r["deleted_events"] == 2, f"and the status says how many ({r['deleted_events']})")
+    r = purge(hs, a, q(room.id), {"purge_up_to_ts": limit, "delete_local_events": True})
     kept = left(room, {**old, **ahead, **new})
     check(kept == [*ahead, *new] and r["deleted_events"] == 1, f"with it, those of this server too ({kept}, {r['deleted_events']})")
-    r = ok(hs, "POST", f"{PURGE}/{q(room.id)}", {"purge_up_to_ts": limit, "delete_local_events": True}, a)
+    r = purge(hs, a, q(room.id), {"purge_up_to_ts": limit, "delete_local_events": True})
     check(r["deleted_events"] == 0, f"a second time there is nothing left to delete ({r['deleted_events']})")
 
     print("\n== and up to an event")
@@ -81,7 +99,7 @@ def scenario(hs, peers):
     bob = room.join(far, "bob")
     events = {"new": dated(room, bob, now(), "new"), "boundary": dated(room, bob, start, "boundary"), "after": dated(room, bob, start - 90_000, "after")}
     dated(room, bob, now(), "the last one always stays")
-    r = ok(hs, "POST", f"{PURGE}/{q(room.id)}/{q(events['boundary'])}", {"delete_local_events": True}, a)
+    r = purge(hs, a, f"{q(room.id)}/{q(events['boundary'])}", {"delete_local_events": True})
     kept = left(room, events)
     check(kept == ["boundary", "after"] and r["deleted_events"] == 1, f"what came before it goes ({kept}, {r['deleted_events']})")
 

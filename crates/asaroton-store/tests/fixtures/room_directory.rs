@@ -25,17 +25,27 @@ async fn check_directory(db: &dyn asaroton_store::RoomStore) {
         db.public_rooms_text(Some(&[])).await.unwrap(),
         Vec::<asaroton_store::PublicRoomText>::new()
     );
+    let entries = db
+        .directory_rooms(&[c.clone(), a.clone(), room_id!("!none:x").to_owned()])
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 1, "a room without a create event has none");
+    assert_eq!(entries[0].room_id, c);
+    assert_eq!(entries[0].room_type.as_deref(), Some("m.space"));
+    assert_eq!(entries[0].name, None, "the state key is not empty");
+    assert_eq!(entries[0].joined_members, 0);
+    assert_eq!(db.directory_rooms(&[]).await.unwrap(), []);
     assert_eq!(
-        db.rooms_with_state_changes(3, 4).await.unwrap(),
-        Vec::<ruma::OwnedRoomId>::new()
+        db.rooms_with_events(3, 4).await.unwrap(),
+        vec![b.clone()]
     );
-    assert_eq!(db.rooms_with_state_changes(4, 5).await.unwrap(), vec![b]);
+    assert_eq!(db.rooms_with_events(4, 5).await.unwrap(), vec![b]);
     assert_eq!(
-        db.rooms_with_state_changes(5, 6).await.unwrap(),
+        db.rooms_with_events(5, 6).await.unwrap(),
         vec![c.clone()]
     );
     assert_eq!(
-        db.rooms_with_state_changes(4, 3).await.unwrap(),
+        db.rooms_with_events(4, 3).await.unwrap(),
         Vec::<ruma::OwnedRoomId>::new()
     );
     assert_eq!(

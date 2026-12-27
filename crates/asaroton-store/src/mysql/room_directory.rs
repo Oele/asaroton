@@ -8,7 +8,7 @@ use sqlx::types::Json;
 
 use super::MySqlStore;
 use crate::{
-    DirectoryUser, Error, PublicRoomText, Result, RoomInfo,
+    DirectoryRoom, DirectoryUser, Error, PublicRoomText, Result, RoomInfo, directory_rooms,
     room_rows::RoomRow,
     user_directory::{self, DirectoryUserRow},
 };
@@ -377,14 +377,32 @@ impl MySqlStore {
         Ok(text.into_values().collect())
     }
 
-    pub async fn rooms_with_state_changes(
-        &self,
-        since: i64,
-        upto: i64,
-    ) -> Result<Vec<OwnedRoomId>> {
+    pub async fn directory_rooms(&self, rooms: &[OwnedRoomId]) -> Result<Vec<DirectoryRoom>> {
+        let state = join_state("JOIN", &directory_rooms::SHOWN);
+        let state: Vec<directory_rooms::ShownRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT CONVERT(r.room_id USING utf8mb4), CONVERT(c.event_type USING utf8mb4), e.json
+             FROM {WANTED_ROOMS}
+             {state}
+             JOIN events e ON e.id=c.event_pk"
+        )))
+        .bind(Json(rooms))
+        .fetch_all(&self.pool)
+        .await?;
+        let joined: Vec<(String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT CONVERT(r.room_id USING utf8mb4),
+                    (SELECT COUNT(*) FROM room_memberships m WHERE m.room_pk=r.id
+                        AND CAST(m.membership AS BINARY)=_binary'join')
+             FROM {WANTED_ROOMS}"
+        )))
+        .bind(Json(rooms))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(directory_rooms::entries(rooms, &state, &joined))
+    }
+
+    pub async fn rooms_with_events(&self, since: i64, upto: i64) -> Result<Vec<OwnedRoomId>> {
         let ids=sqlx::query_scalar("SELECT CONVERT(r.room_id USING utf8mb4) FROM rooms r
-            JOIN (SELECT DISTINCT room_pk FROM events WHERE stream_ordering>? AND stream_ordering<=?
-            AND (state_key IS NOT NULL OR event_type='m.room.redaction')) changed ON changed.room_pk=r.id")
+            JOIN (SELECT DISTINCT room_pk FROM events WHERE stream_ordering>? AND stream_ordering<=?) changed ON changed.room_pk=r.id")
             .bind(since).bind(upto).fetch_all(&self.pool).await?;
         decode_ids(ids)
     }

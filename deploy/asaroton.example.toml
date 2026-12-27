@@ -109,6 +109,7 @@ enabled = true
 # messages = { per_second = 0.2, burst = 10 }
 # calls = { per_second = 0.5, burst = 200 }              # tokens for calls, per user
 # calls_per_origin = { per_second = 2.0, burst = 300 }   # and per other homeserver
+# directory = { per_second = 1.0, burst = 30 }   # the public room list, for who is not signed in
 
 [search]
 # "word" (full-text search on English lexemes; whole words only), "substring" (case-insensitive

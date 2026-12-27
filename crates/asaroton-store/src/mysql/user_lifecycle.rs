@@ -1,10 +1,11 @@
 //! Account deactivation, moderation and the historical account-erasure boundary.
-use ruma::{OwnedUserId, UserId};
+use ruma::UserId;
 use sqlx::{AssertSqlSafe, MySql, Transaction};
 
 use super::{MySqlStore, accounts::lock_account_id, streams};
 use crate::{
-    Error, Result, StreamOrdering, SyncStream, UnfinishedDeparture, account_rows::decode_departure,
+    Erasure, Error, Result, SyncStream, UnfinishedDeparture,
+    account_rows::{decode_departure, erasures},
     now_ts,
 };
 
@@ -148,24 +149,17 @@ impl MySqlStore {
         Ok(())
     }
 
-    pub async fn erased_users(&self) -> Result<Vec<(OwnedUserId, StreamOrdering)>> {
-        let rows: Vec<(String, StreamOrdering)> =
-            sqlx::query_as("SELECT CONVERT(user_id USING utf8mb4),erased_at FROM erased_users")
-                .fetch_all(&self.pool)
-                .await?;
-        let mut users = Vec::with_capacity(rows.len());
-        for (raw, position) in rows {
-            match OwnedUserId::try_from(raw) {
-                Ok(user) => users.push((user, position)),
-                Err(error) => tracing::warn!(%error, "skipping corrupt user ID in erased_users"),
-            }
-        }
-        Ok(users)
+    pub async fn erased_users(&self) -> Result<Vec<Erasure>> {
+        let rows = sqlx::query_as(
+            "SELECT CONVERT(user_id USING utf8mb4),erased_at,erased_ts FROM erased_users",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(erasures(rows))
     }
 }
 
-/// Notes the erasure at the current end of the events stream, whose lock the caller holds. A
-/// repeated erasure keeps the original boundary.
+/// Notes the erasure at the current end of the events stream, whose lock the caller holds.
 async fn mark_erased(tx: &mut Transaction<'_, MySql>, user: &UserId) -> Result<()> {
     let id = user.as_str().as_bytes();
     sqlx::query(
@@ -178,7 +172,7 @@ async fn mark_erased(tx: &mut Transaction<'_, MySql>, user: &UserId) -> Result<(
     .execute(&mut **tx)
     .await?;
     let exact: bool = sqlx::query_scalar(
-        "SELECT user_id=? FROM erased_users WHERE user_hash=UNHEX(SHA2(?,256)) FOR SHARE",
+        "SELECT user_id=? FROM erased_users WHERE user_hash=UNHEX(SHA2(?,256)) LIMIT 1 FOR SHARE",
     )
     .bind(id)
     .bind(id)

@@ -5,8 +5,8 @@ use sqlx::{FromRow, MySql, QueryBuilder, Row, types::Json};
 
 use super::{MySqlStore, events::EVENT_COLUMNS, search_words};
 use crate::{
-    Result, SearchFilter, SearchHit, SearchMode, SearchQuery, postgres::EventRow,
-    types::substring_terms,
+    Result, SearchFilter, SearchHit, SearchMode, SearchQuery, account_rows::SENT_BEFORE_ERASURE,
+    postgres::EventRow, types::substring_terms,
 };
 
 #[cfg(test)]
@@ -158,11 +158,25 @@ fn filters(sql: &mut QueryBuilder<MySql>, f: &SearchFilter) {
     if !f.erased.is_empty() {
         sql.push(" AND NOT EXISTS (SELECT 1 FROM JSON_TABLE(")
             .push_bind(Json(&f.erased))
-            .push(", '$[*]' COLUMNS(room LONGTEXT CHARACTER SET utf8mb4 PATH '$[0]',
-                               sender LONGTEXT CHARACTER SET utf8mb4 PATH '$[1]')) x
+            .push(", '$[*]' COLUMNS(room LONGTEXT CHARACTER SET utf8mb4 PATH '$.room',
+                               sender LONGTEXT CHARACTER SET utf8mb4 PATH '$.sender',
+                               at BIGINT PATH '$.at', ts BIGINT PATH '$.ts')) x
                     JOIN rooms erased_room ON erased_room.room_hash=UNHEX(SHA2(CAST(x.room AS BINARY),256))
                                      AND erased_room.room_id=CAST(x.room AS BINARY)
-                   WHERE e.room_pk=erased_room.id AND e.sender=CAST(x.sender AS BINARY))");
+                   WHERE e.room_pk=erased_room.id AND e.sender=CAST(x.sender AS BINARY) AND ")
+            .push(SENT_BEFORE_ERASURE)
+            .push(")");
+    }
+    if !f.parts.is_empty() {
+        sql.push(" AND NOT EXISTS (SELECT 1 FROM JSON_TABLE(")
+            .push_bind(Json(&f.parts))
+            .push(
+                ", '$[*]' COLUMNS(room LONGTEXT CHARACTER SET utf8mb4 PATH '$.room',
+                               since BIGINT PATH '$.first', until BIGINT PATH '$.last')) x
+                    JOIN rooms part ON part.room_hash=UNHEX(SHA2(CAST(x.room AS BINARY),256))
+                              AND part.room_id=CAST(x.room AS BINARY)
+                   WHERE e.room_pk=part.id AND e.stream_ordering NOT BETWEEN x.since AND x.until)",
+            );
     }
     if let Some(after) = f.after {
         sql.push(" AND e.origin_server_ts>=").push_bind(after);

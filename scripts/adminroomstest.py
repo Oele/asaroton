@@ -98,11 +98,12 @@ def run(host, peer):
     purge="/_synapse/admin/v1/purge_history/"+enc(room)+"/"+enc(boundary)
     task=ok(host,"POST",purge,{},token)["purge_id"]
     status="/_synapse/admin/v1/purge_history_status/"
-    assert ok(host,"GET",status+task,token=token)["status"]=="complete"
+    done=lambda task:wait_for(lambda:ok(host,"GET",status+task,token=token)["status"]=="complete",15)
+    assert done(task)
     assert host.req("GET",status+"invented",None,token)[0]==404
     assert fetch_event(remote_event)==404 and fetch_event(local_event)==200
     task2=ok(host,"POST",purge,{"delete_local_events":True},token)["purge_id"]
-    assert task2!=task and fetch_event(local_event)==404 and fetch_event(boundary)==200
+    assert task2!=task and done(task2) and fetch_event(local_event)==404 and fetch_event(boundary)==200
     host.stop()
     host.start()
     assert ok(host,"GET",status+task,token=token)["status"]=="complete"

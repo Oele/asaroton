@@ -262,6 +262,7 @@ pub struct RateLimits {
     pub previews: Rate,
     pub calls: Rate,
     pub calls_per_origin: Rate,
+    pub directory: Rate,
 }
 
 impl Default for RateLimits {
@@ -300,6 +301,10 @@ impl Default for RateLimits {
             calls_per_origin: Rate {
                 per_second: 2.0,
                 burst: 300,
+            },
+            directory: Rate {
+                per_second: 1.0,
+                burst: 30,
             },
         }
     }

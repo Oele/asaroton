@@ -393,7 +393,7 @@ impl Services {
                 changed.insert(room);
             }
             if now.0 > events {
-                changed.extend(self.store.rooms_with_state_changes(events, now.0).await?);
+                changed.extend(self.store.rooms_with_events(events, now.0).await?);
                 members.extend(self.store.member_changes(events, now.0).await?);
             }
             if now.1 > profiles {

@@ -17,6 +17,10 @@ links, edits, a topic, and two batches some time apart. Alice searches:
   either side at most;
 - `keys` limits the search to message bodies, room names or topics;
 - an edit is not found once its message is redacted;
+- `types` and `not_types` take `*` for any run of characters, and nothing else for a wildcard;
+- `highlights` has the words that were found, in the forms in which the results have them;
+- a room that somebody left is searched from their first join to the leave, by the history
+  visibility that held then, with the names of then; not a room that they forgot;
 - an empty or blank search term with a filter finds everything the filter lets through (also
   messages without the word), newest first, with the count and pages of that set; without a
   filter it is a 400 M_INVALID_PARAM.
@@ -273,6 +277,114 @@ def run(hs, peers):
     for order in ("recent", "rank"):
         ids, count, _, st = all_pages({}, 10, term="spreeuw", order=order)
         check(st == 200 and ids == [theirs] and count == 1, f"by {order}: the message is redacted, and its edits are not found either, count {count}")
+
+    # Wildcards in the types.
+    for flt, expected in (({"types": ["m.room.*"]}, everything), ({"types": ["*"]}, everything), ({"types": ["*.topic", "m.room.name"]}, {topic}),
+                          ({"types": ["m.room.t*c"]}, {topic}), ({"not_types": ["m.room.m*"]}, {topic}), ({"not_types": ["*"]}, set()),
+                          ({"types": ["m_room_topic"]}, set()), ({"types": ["m.room.%"]}, set()), ({"types": ["m.room.*"], "not_types": ["*topic"]}, everything - {topic})):
+        ids, count, _, st = all_pages(flt, 20)
+        check(st == 200 and set(ids) == expected and count == len(expected), f"{flt}: {len(ids)} of {len(expected)}, count {count}")
+
+    highlights(hs, a)
+    left_rooms(hs, a, alice)
+
+
+def find(hs, token, term, rooms=None, **category):
+    """(event IDs, the whole category) of one page of results."""
+    flt = {"limit": 50, **({} if rooms is None else {"rooms": rooms})}
+    st, r = hs.req("POST", "/_matrix/client/v3/search", {"search_categories": {"room_events": {
+        "search_term": term, "order_by": "recent", "filter": flt, **category}}}, token)
+    assert st == 200, r
+    page = r["search_categories"]["room_events"]
+    return [x["result"]["event_id"] for x in page["results"]], page
+
+
+def new_room(hs, token, visibility, **more):
+    st, r = hs.req("POST", "/_matrix/client/v3/createRoom", {"preset": "public_chat", "initial_state": [
+        {"type": "m.room.history_visibility", "state_key": "", "content": {"history_visibility": visibility}}], **more}, token)
+    assert st == 200, r
+    return r["room_id"]
+
+
+def say(hs, token, room, body):
+    st, r = hs.req("PUT", f"/_matrix/client/v3/rooms/{q(room)}/send/m.room.message/{uuid.uuid4().hex}", {"msgtype": "m.text", "body": body}, token)
+    assert st == 200, r
+    return r["event_id"]
+
+
+def highlights(hs, a):
+    room = new_room(hs, a, "shared")
+    for body in ("The foxes were Running", "one fox, two cats", "nothing here"):
+        say(hs, a, room, body)
+    for term, expected in (("cats", ["cats"]), ("fox", ["fox", "foxes"]), ("one OR running", ["one", "running"]),
+                           ('"two cats"', ["cats", "two"]), ("fox -one", ["foxes"]), ("absent", [])):
+        ids, page = find(hs, a, term, [room])
+        check(sorted(page["highlights"]) == expected, f"highlights of {term!r}: {page['highlights']} in {len(ids)} results")
+
+
+def left_rooms(hs, a, alice):
+    dave, d = hs.register("dave")
+
+    def go(action, room, token=d, **body):
+        st, r = hs.req("POST", f"/_matrix/client/v3/rooms/{q(room)}/{action}", body, token)
+        assert st == 200, r
+
+    def rename(name):
+        st, r = hs.req("PUT", f"/_matrix/client/v3/profile/{q(alice)}/displayname", {"displayname": name}, a)
+        assert st == 200, r
+
+    # In each: a word before dave joins, while he is there, and after he went.
+    rename("Alice of then")
+    there, rooms = {}, {}
+    for name, visibility, end in (("left", "shared", lambda room: go("leave", room)),
+                                  ("joined", "joined", lambda room: go("leave", room)),
+                                  ("readable", "world_readable", lambda room: go("leave", room)),
+                                  ("kicked", "shared", lambda room: go("kick", room, a, user_id=dave)),
+                                  ("banned", "shared", lambda room: go("ban", room, a, user_id=dave))):
+        room = rooms[name] = new_room(hs, a, visibility)
+        say(hs, a, room, "zwaluw before")
+        go("join", room)
+        there[name] = [say(hs, a, room, "zwaluw there"), say(hs, d, room, "zwaluw of dave")]
+        end(room)
+        say(hs, a, room, "zwaluw after")
+    rename("Alice of now")
+    for name, room in rooms.items():
+        ids, page = find(hs, d, "zwaluw", [room])
+        check(set(ids) == set(there[name]) and page["count"] == 2,
+              f"{name}: what was said while dave was there, count {page['count']}, {len(set(ids) - set(there[name]))} more")
+    ids, page = find(hs, d, "after", list(rooms.values()))
+    check(ids == [] and page["count"] == 0 and page["highlights"] == [], f"nothing tells what was said later ({len(ids)}, count {page['count']})")
+    ids, page = find(hs, d, "zwaluw", [rooms["left"]], event_context={"before_limit": 5, "after_limit": 5, "include_profile": True})
+    bodies = {e["content"].get("body") for x in page["results"] for e in x["context"]["events_before"] + x["context"]["events_after"]}
+    names = {x["context"]["profile_info"].get(alice, {}).get("displayname") for x in page["results"]}
+    check(ids and not bodies & {"zwaluw before", "zwaluw after"} and names == {"Alice of then"},
+          f"the context is what dave could see, with the names of then ({sorted(filter(None, bodies))}, {names})")
+
+    # A room that he is in goes with them, in pages.
+    room = new_room(hs, a, "shared")
+    earlier = say(hs, a, room, "zwaluw earlier")
+    go("join", room)
+    everything = {earlier, *(i for ids in there.values() for i in ids)}
+    ids, page = find(hs, d, "zwaluw")
+    check(set(ids) == everything, f"without a room filter: the joined room and those left ({len(ids)} of {len(everything)})")
+    got, path = [], "/_matrix/client/v3/search"
+    for _ in range(10):
+        st, r = hs.req("POST", path, {"search_categories": {"room_events": {"search_term": "zwaluw", "order_by": "recent", "filter": {"limit": 3}}}}, d)
+        page = r["search_categories"]["room_events"]
+        got += [x["result"]["event_id"] for x in page["results"]]
+        if not page.get("next_batch"):
+            break
+        path = f"/_matrix/client/v3/search?next_batch={q(page['next_batch'])}"
+    check(len(got) == len(everything) and set(got) == everything, f"in pages of three: each once ({len(got)})")
+
+    ids, _ = find(hs, d, "zwaluw", None, filter={"not_rooms": [rooms["left"]], "limit": 50})
+    check(set(ids) == everything - set(there["left"]), f"not_rooms holds for a room that was left ({len(ids)})")
+    go("forget", rooms["left"])
+    ids, page = find(hs, d, "zwaluw", [rooms["left"]])
+    check(ids == [] and page["count"] == 0, f"a forgotten room is not searched ({len(ids)})")
+    go("join", rooms["left"])
+    ids, page = find(hs, d, "zwaluw", [rooms["left"]])
+    check(len(ids) == 4, f"and all of it is again for who joins it again ({len(ids)} of 4)")
 
 
 if __name__ == "__main__":

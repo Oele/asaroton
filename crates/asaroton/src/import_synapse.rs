@@ -1258,7 +1258,7 @@ impl Importer {
                 "INSERT INTO erased_users (user_id, erased_at, erased_ts)
                  SELECT $1, COALESCE(max(stream_ordering), 0), COALESCE(max(origin_server_ts), 0)
                  FROM events WHERE sender = $1
-                 ON CONFLICT (user_id) DO NOTHING",
+                 ON CONFLICT DO NOTHING",
             )
             .bind(user)
             .execute(&self.dst)

@@ -7,8 +7,8 @@ use ruma::{DeviceId, OwnedUserId, UserId};
 use super::MySqlStore;
 use crate::types::RegisteredAccount;
 use crate::{
-    AccessToken, Device, NewDeviceSession, NewUser, OauthAdminAccessState, RefreshRotation,
-    RefreshToken, RegistrationEmail, Result, StreamOrdering, UnfinishedDeparture, User,
+    AccessToken, Device, Erasure, NewDeviceSession, NewUser, OauthAdminAccessState,
+    RefreshRotation, RefreshToken, RegistrationEmail, Result, UnfinishedDeparture, User,
     UserListQuery, UserStore,
 };
 
@@ -178,7 +178,7 @@ impl UserStore for MySqlStore {
         Self::departure_finished(self, departure).await
     }
 
-    async fn erased_users(&self) -> Result<Vec<(OwnedUserId, StreamOrdering)>> {
+    async fn erased_users(&self) -> Result<Vec<Erasure>> {
         Self::erased_users(self).await
     }
 

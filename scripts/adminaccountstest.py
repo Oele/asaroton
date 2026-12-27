@@ -133,6 +133,13 @@ def verify_account_types(server_name, req, existing):
     assert created["user_type"] == "bot"
     assert req("PUT", typed, {"displayname": "Citrus"})["user_type"] == "bot"
 
+    # A name can be taken out of use before anybody has it.
+    reserved = account_path(server_name, "reserved")
+    assert req("PUT", reserved, {"password": "pwpwpwpw", "deactivated": True}, want=201)["deactivated"]
+    login = {"type": "m.login.password", "identifier": {"type": "m.id.user", "user": "reserved"}, "password": "pwpwpwpw"}
+    req("POST", API + "/login", login, token=None, want=403)
+    assert not req("PUT", account_path(server_name, "inuse"), {"deactivated": False}, want=201)["deactivated"]
+
     missing = account_path(server_name, "untouched")
     req("PUT", missing, {"user_type": "unknown"}, want=400)
     req("GET", missing, want=404)

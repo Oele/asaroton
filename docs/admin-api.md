@@ -62,8 +62,8 @@ The API tables below also cover operations for which Ketesa has no control, incl
 | POST | `join/{roomOrAlias}`, `rooms/{roomOrAlias}/make_room_admin` | Joins a local user or grants room power under that room version's authorization rules. |
 | DELETE | `rooms/{room}`, `v2/rooms/{room}` | The v1 response contains the shutdown result. The v2 response contains the durable job ID. What is still queued for other servers, such as the leaves of the local members, stays queued with its content until it is delivered or given up after a week. A member's device that was away meanwhile is told at its next sync that the user left. For that, the event of the leave is kept for 90 days, and nothing else of the room. With `force_purge`, a member who could not be made to leave has no such event, so the room stays on that member's devices. Neither is one kept for an account without a device: an application service that syncs for a user should give that user a device, and name it with `device_id`. An application service that is behind with its transactions still gets the events of those who left, in order with the others, as far as it is interested in the room and has been away for less than 90 days. The other events of the room that it has not had yet, it does not get any more. The deletion does not wait for it. |
 | GET | `v2/rooms/{room}/delete_status`, `v2/rooms/delete_status/{id}` | Looks up local shutdown work and its recorded outcome. |
-| POST | `purge_history/{room}`, `purge_history/{room}/{event}` | Purges local history up to an event or a time. A time (`purge_up_to_ts`) deletes what came here before it and is dated before it as well. |
-| GET | `purge_history_status/{id}` | Looks up a local purge result. |
+| POST | `purge_history/{room}`, `purge_history/{room}/{event}` | Purges local history up to an event or a time. A time (`purge_up_to_ts`) deletes what came here before it and is dated before it as well. The answer is the durable `purge_id`; the purge itself goes on after it, some hundred events at a time, so that the room and the database stay usable. |
+| GET | `purge_history_status/{id}` | Tells how a purge goes: `status` is `active`, `complete` or `failed`, and `deleted_events` counts what is gone so far. After a failure, submit the purge again to delete the rest. |
 
 ## Media and moderation
 
@@ -84,7 +84,7 @@ The API tables below also cover operations for which Ketesa has no control, incl
 | PUT | `server_announcements/{configId}/send/{txnId}` | Supplies a transaction ID for replay protection. |
 | POST | `user/{user}/redact` | Starts a durable job under the signed-in operator’s room permissions, with inclusive time filters and a per-room event limit. |
 | GET | `user/redact_status/{id}` | Reads the job outcome and the individual events the operator could not redact. |
-| POST | `send_server_notice` | Delivers an operator notice. |
+| POST | `send_server_notice` | Delivers an operator notice, in a room that the notices account makes for the user the first time: only the two of them are in it, and its invitation cannot be declined. |
 | PUT | `send_server_notice/{txnId}` | Delivers a notice using a client-supplied transaction ID. |
 
 Bulk redactions are ordinary Matrix room events. For another local account, submit `use_admin: true` so that redactions carry the actual operator’s identity. Without that option the request is refused. A user can redact their own messages wherever the usual room rules allow it.

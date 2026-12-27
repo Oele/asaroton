@@ -12,6 +12,11 @@
 //! any of its users). Which events they may see at all is still history visibility's business
 //! and decided as before; this only picks the original or the redacted copy of what they get.
 //!
+//! An erasure is about what was sent before it. An account that is given back writes as before,
+//! what was erased stays so, and it can be erased again: an event is a redacted copy for a viewer
+//! if there is an erasure after the event and before their first join or invite
+//! ([`hidden_up_to`]).
+//!
 //! A state event that the room's current state still holds goes out as it is. The current
 //! state is served whole by `/state`, sync's `state` and the like, and a client takes the state
 //! events of a timeline as state too: a redacted create event (before room version 11) would
@@ -27,7 +32,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, PoisonError};
 
-use asaroton_store::{StoredEvent, StreamOrdering};
+use asaroton_store::{ErasedSender, StoredEvent, StreamOrdering, Ts};
 use ruma::{
     OwnedRoomId, OwnedUserId, RoomId, ServerName, UserId, events::StateEventType,
     room_version_rules::RoomVersionRules,
@@ -63,8 +68,34 @@ fn erasure_redaction(pdu: &asaroton_core::Pdu) -> Value {
     })
 }
 
-/// The erased accounts, each with the events stream position of its erasure.
-pub type ErasedUsers = HashMap<OwnedUserId, StreamOrdering>;
+/// A place in the events stream and in time: of an event, or of an erasure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Moment {
+    pub at: StreamOrdering,
+    pub ts: Ts,
+}
+
+impl Moment {
+    /// When an event was sent.
+    #[must_use]
+    pub fn of(ev: &StoredEvent) -> Self {
+        Self {
+            at: ev.stream_ordering,
+            ts: ev.pdu.origin_server_ts().0.into(),
+        }
+    }
+
+    /// Whether an event of this moment was sent before `erasure`. History that was fetched back
+    /// from other servers has a negative position, whenever it was sent. There its time tells,
+    /// which this server gave it: the erased accounts are its own.
+    #[must_use]
+    pub fn is_before(self, erasure: Self) -> bool {
+        self.at <= erasure.at && (self.at >= 0 || self.ts <= erasure.ts)
+    }
+}
+
+/// The erased accounts, each with its erasures.
+pub type ErasedUsers = HashMap<OwnedUserId, Vec<Moment>>;
 
 /// The erased accounts as last read from the store. They are few and looked at for every
 /// timeline that is served, so they are kept in memory; an erasure drops the copy.
@@ -96,12 +127,22 @@ pub enum Viewer<'a> {
     Server(&'a ServerName),
 }
 
-/// Whether a viewer whose first join or invite in a room is at `first` (`None`: there is none)
-/// gets redacted copies of the events of an account erased at `erased_at`: they did not have
-/// visibility on those events before the erasure.
+/// The last of `erasures` that came before a viewer's first join or invite in a room (`None`: there
+/// is none). The viewer gets redacted copies of what the account sent before that erasure: they
+/// did not have visibility on it then.
 #[must_use]
-pub fn sees_redacted(first: Option<StreamOrdering>, erased_at: StreamOrdering) -> bool {
-    first.is_none_or(|f| f > erased_at)
+pub fn hidden_up_to(first: Option<StreamOrdering>, erasures: &[Moment]) -> Option<Moment> {
+    erasures
+        .iter()
+        .filter(|erasure| first.is_none_or(|f| f > erasure.at))
+        .max_by_key(|erasure| erasure.at)
+        .copied()
+}
+
+/// Whether that viewer gets a redacted copy of an event that the account sent then.
+#[must_use]
+pub fn gets_redacted(first: Option<StreamOrdering>, erasures: &[Moment], sent: Moment) -> bool {
+    hidden_up_to(first, erasures).is_some_and(|erasure| sent.is_before(erasure))
 }
 
 /// The erasure rule for one viewer over one response. The common case, nobody erased, costs a
@@ -143,14 +184,15 @@ impl ErasureCheck<'_> {
                 .any(|e| self.erased.contains_key(e.pdu.sender()))
     }
 
-    /// Whether the viewer gets redacted copies of `sender`'s events in `room_id`.
+    /// Whether the viewer gets a redacted copy of an event that `sender` sent in `room_id` then.
     pub async fn hides(
         &mut self,
         services: &Services,
         room_id: &RoomId,
         sender: &UserId,
+        sent: Moment,
     ) -> Result<bool> {
-        let (Some(viewer), Some(&erased_at)) = (self.viewer, self.erased.get(sender)) else {
+        let (Some(viewer), Some(erasures)) = (self.viewer, self.erased.get(sender)) else {
             return Ok(false);
         };
         if matches!(viewer, Viewer::User(u) if u == sender) {
@@ -175,7 +217,7 @@ impl ErasureCheck<'_> {
             self.first.insert(room_id.to_owned(), f);
             f
         };
-        Ok(sees_redacted(first, erased_at))
+        Ok(gets_redacted(first, erasures, sent))
     }
 
     async fn rules(&mut self, services: &Services, room_id: &RoomId) -> Result<&RoomVersionRules> {
@@ -203,7 +245,11 @@ impl ErasureCheck<'_> {
         ev: &StoredEvent,
     ) -> Result<Option<StoredEvent>> {
         let room_id = ev.pdu.room_id();
-        if ev.redacted || !self.hides(services, room_id, ev.pdu.sender()).await? {
+        if ev.redacted
+            || !self
+                .hides(services, room_id, ev.pdu.sender(), Moment::of(ev))
+                .await?
+        {
             return Ok(None);
         }
         if let Some((ty, key)) = ev.pdu.state_tuple()
@@ -251,17 +297,17 @@ impl ErasureCheck<'_> {
         Ok(out)
     }
 
-    /// The content of an earlier `event_type` state event by `sender`, as the viewer is to get
-    /// it in `unsigned.prev_content`: redacted like the event itself would be.
+    /// The content of an earlier `event_type` state event that `sender` sent then, as the viewer
+    /// is to get it in `unsigned.prev_content`: redacted like the event itself would be.
     pub async fn prev_content(
         &mut self,
         services: &Services,
         room_id: &RoomId,
         event_type: &StateEventType,
-        sender: &UserId,
+        (sender, sent): (&UserId, Moment),
         content: Value,
     ) -> Result<Value> {
-        if !self.hides(services, room_id, sender).await? {
+        if !self.hides(services, room_id, sender, sent).await? {
             return Ok(content);
         }
         let rules = self.rules(services, room_id).await?;
@@ -288,8 +334,14 @@ impl Services {
         if let Some(users) = self.erased.get() {
             return Ok(users);
         }
-        let users: Arc<ErasedUsers> =
-            Arc::new(self.store.erased_users().await?.into_iter().collect());
+        let mut users = ErasedUsers::new();
+        for erasure in self.store.erased_users().await? {
+            users.entry(erasure.user_id).or_default().push(Moment {
+                at: erasure.at,
+                ts: erasure.ts,
+            });
+        }
+        let users = Arc::new(users);
         self.erased.set(Some(Arc::clone(&users)));
         Ok(users)
     }
@@ -348,33 +400,36 @@ impl Services {
         }
         let mut out = Vec::with_capacity(events.len());
         for ev in events {
-            if !check.hides(self, ev.pdu.room_id(), ev.pdu.sender()).await? {
+            if !check
+                .hides(self, ev.pdu.room_id(), ev.pdu.sender(), Moment::of(&ev))
+                .await?
+            {
                 out.push(ev);
             }
         }
         Ok(out)
     }
 
-    /// For `/search` by `viewer` in `rooms`: the erased accounts whose events it is not to
-    /// find, per room. A hit would give away what a redacted copy hides.
+    /// For `/search` by `viewer` in `rooms`: what it is not to find of the erased accounts, per
+    /// room. A hit would give away what a redacted copy hides.
     pub(crate) async fn erased_out_of_search(
         &self,
         viewer: &UserId,
         rooms: &[OwnedRoomId],
-    ) -> Result<Vec<(OwnedRoomId, OwnedUserId)>> {
+    ) -> Result<Vec<ErasedSender>> {
         let erased = self.erased_users().await?;
         if erased.is_empty() {
             return Ok(Vec::new());
         }
         // The rooms each erased account was ever in, among those searched.
-        let mut candidates: Vec<(OwnedRoomId, &OwnedUserId, StreamOrdering)> = Vec::new();
-        for (user, &erased_at) in erased.iter() {
+        let mut candidates: Vec<(OwnedRoomId, &OwnedUserId, &[Moment])> = Vec::new();
+        for (user, erasures) in erased.iter() {
             if user == viewer {
                 continue;
             }
             for m in self.store.memberships_for_user(user).await? {
                 if rooms.contains(&m.room_id) {
-                    candidates.push((m.room_id, user, erased_at));
+                    candidates.push((m.room_id, user, erasures));
                 }
             }
         }
@@ -387,8 +442,15 @@ impl Services {
         let first = self.store.first_member_positions(viewer, &in_rooms).await?;
         Ok(candidates
             .into_iter()
-            .filter(|(room, _, erased_at)| sees_redacted(first.get(room).copied(), *erased_at))
-            .map(|(room, user, _)| (room, user.clone()))
+            .filter_map(|(room, user, erasures)| {
+                let erasure = hidden_up_to(first.get(&room).copied(), erasures)?;
+                Some(ErasedSender {
+                    room: room.to_string(),
+                    sender: user.to_string(),
+                    at: erasure.at,
+                    ts: erasure.ts,
+                })
+            })
             .collect())
     }
 
@@ -417,24 +479,61 @@ impl Services {
 
 #[cfg(test)]
 mod tests {
-    use super::sees_redacted;
+    use super::{Moment, gets_redacted};
+
+    const fn at(at: i64) -> Moment {
+        Moment { at, ts: at * 1000 }
+    }
 
     #[test]
     fn who_was_there_before_the_erasure_keeps_the_originals() {
-        // Erased at position 100.
-        assert!(!sees_redacted(Some(40), 100), "joined long before");
-        assert!(
-            !sees_redacted(Some(100), 100),
-            "joined at the last event before"
-        );
-        assert!(
-            !sees_redacted(Some(-7), 100),
-            "joined in backfilled history"
-        );
-        assert!(sees_redacted(Some(101), 100), "joined right after");
-        assert!(
-            sees_redacted(None, 100),
-            "never joined or invited (a peeker)"
-        );
+        let erased = [at(100)];
+        for (first, what) in [
+            (Some(40), "joined long before"),
+            (Some(100), "joined at the last event before"),
+            (Some(-7), "joined in backfilled history"),
+        ] {
+            assert!(!gets_redacted(first, &erased, at(50)), "{what}");
+        }
+        for (first, what) in [
+            (Some(101), "joined right after"),
+            (None, "never joined or invited (a peeker)"),
+        ] {
+            assert!(gets_redacted(first, &erased, at(50)), "{what}");
+            assert!(
+                gets_redacted(first, &erased, at(100)),
+                "the last one: {what}"
+            );
+            assert!(
+                !gets_redacted(first, &erased, at(101)),
+                "sent later: {what}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_account_given_back_can_be_erased_again() {
+        // It wrote at 50, was erased at 100, wrote at 150, was erased at 200 and wrote at 250.
+        for erasures in [[at(100), at(200)], [at(200), at(100)]] {
+            for (first, hidden) in [
+                (Some(40), [false, false, false]),
+                (Some(120), [true, false, false]),
+                (Some(200), [true, false, false]),
+                (Some(220), [true, true, false]),
+                (None, [true, true, false]),
+            ] {
+                let got = [50, 150, 250].map(|sent| gets_redacted(first, &erasures, at(sent)));
+                assert_eq!(got, hidden, "first there at {first:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn history_that_was_fetched_back_goes_by_its_time() {
+        let fetched = |ts| Moment { at: -3, ts };
+        let erased = [at(100)];
+        assert!(gets_redacted(Some(120), &erased, fetched(99_000)));
+        assert!(!gets_redacted(Some(120), &erased, fetched(101_000)));
+        assert!(!gets_redacted(Some(40), &erased, fetched(99_000)));
     }
 }

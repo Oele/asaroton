@@ -1,7 +1,7 @@
 #![cfg(feature = "sqlite")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-use asaroton_store::RoomStore;
 use asaroton_store::sqlite::SqliteStore;
+use asaroton_store::{OldHistory, RoomStore};
 use sqlx::{Connection, SqliteConnection};
 use tempfile::tempdir;
 include!("fixtures/room_directory.rs");
@@ -194,7 +194,12 @@ async fn history_rollback_and_success_keep_state_extremities_cutoff_and_the_othe
     let tokens = store.stream_positions().await.unwrap();
     sqlx::query("CREATE TRIGGER fail_event_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT,'test rollback'); END")
         .execute(&mut conn).await.unwrap();
-    assert!(store.purge_history(a, 9).await.is_err());
+    assert!(
+        store
+            .purge_history(a, &OldHistory::before(9))
+            .await
+            .is_err()
+    );
     assert_eq!(
         store
             .outbox_for(server_name!("remote.test"), 99, 99, &[])
@@ -213,8 +218,20 @@ async fn history_rollback_and_success_keep_state_extremities_cutoff_and_the_othe
         .execute(&mut conn)
         .await
         .unwrap();
-    assert_eq!(store.purge_history(a, 9).await.unwrap(), 1);
-    assert_eq!(store.purge_history(a, 9).await.unwrap(), 0);
+    assert_eq!(
+        store
+            .purge_history(a, &OldHistory::before(9))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store
+            .purge_history(a, &OldHistory::before(9))
+            .await
+            .unwrap(),
+        0
+    );
     assert_eq!(room_counts(&mut conn, b.as_str()).await, before);
     assert_eq!(tokens, store.stream_positions().await.unwrap());
     let ids: Vec<String> = sqlx::query_scalar(

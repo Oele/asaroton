@@ -1,7 +1,7 @@
 //! What a room directory search matches on: name, topic, canonical alias and type of every public
 //! room, kept in memory. Each search first brings it up to date from what changed since the
-//! previous one (rooms with new state events or redactions, rooms that became public or stopped
-//! being public), so a search among thousands of public rooms reads only the changes.
+//! previous one (rooms with new events, rooms that became public or stopped being public), so a
+//! search among thousands of public rooms reads only the changes.
 //!
 //! Filling it the first time reads the name, topic, alias and create events of every public room:
 //! one read per event, under a minute for tens of thousands of rooms on a busy disk (a lab that
@@ -227,7 +227,7 @@ impl Services {
     async fn refresh_directory_text(&self, old: Snapshot, now: i64) -> Result<Snapshot> {
         let changed: HashSet<OwnedRoomId> = if now > old.upto {
             self.store
-                .rooms_with_state_changes(old.upto, now)
+                .rooms_with_events(old.upto, now)
                 .await?
                 .into_iter()
                 .collect()

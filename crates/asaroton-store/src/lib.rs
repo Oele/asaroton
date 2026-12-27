@@ -21,6 +21,7 @@ pub use gone_rooms::GoneRoomStore;
 mod background;
 pub use background::{BackgroundJob, BackgroundStore};
 mod admin_maintenance;
+mod directory_rooms;
 pub use admin_maintenance::*;
 mod admin_federation;
 pub use admin_federation::*;
@@ -37,8 +38,10 @@ pub mod convert;
 mod deadlock;
 mod error;
 mod experimental;
+mod highlights;
 mod history;
 pub use experimental::ExperimentalStore;
+pub use highlights::search_highlights;
 mod renewal;
 pub use renewal::{RenewalMail, RenewalStore};
 mod support;
@@ -67,7 +70,7 @@ use ruma::{
 };
 
 pub use error::{Error, Result};
-pub use postgres::PostgresStore;
+pub use postgres::{PostgresStore, search_text_of};
 pub use types::*;
 
 /// The name in `server_settings` that marks the target of a conversion ([`convert`]) until all
@@ -210,16 +213,15 @@ pub trait UserStore:
     /// atomically. It is an unfinished departure from then on.
     ///
     /// With `erase` it is marked as erased too (`erase: true` on `/account/deactivate`), at the
-    /// current end of the events stream. An account erased before keeps the position of its
-    /// first erasure.
+    /// current end of the events stream. Each erasure is kept: the account can be given back.
     async fn deactivate_account(&self, user_id: &UserId, erase: bool) -> Result<()>;
     /// Lifting a deactivation also drops what was still to be done for it.
     async fn set_deactivated(&self, user_id: &UserId, deactivated: bool) -> Result<()>;
     async fn unfinished_departures(&self) -> Result<Vec<UnfinishedDeparture>>;
     /// All is done for this one. It stays when more was asked for meanwhile.
     async fn departure_finished(&self, departure: &UnfinishedDeparture) -> Result<()>;
-    /// Every erased account with the events stream position of its erasure.
-    async fn erased_users(&self) -> Result<Vec<(OwnedUserId, StreamOrdering)>>;
+    /// Every erasure of an account.
+    async fn erased_users(&self) -> Result<Vec<Erasure>>;
     async fn set_admin(&self, user_id: &UserId, admin: bool) -> Result<()>;
     /// Locks or unlocks an account (Matrix v1.12).
     async fn set_locked(&self, user_id: &UserId, locked: bool) -> Result<()>;
@@ -379,9 +381,13 @@ pub trait RoomStore: GoneRoomStore + Send + Sync {
     /// search matches on.
     async fn public_rooms_text(&self, rooms: Option<&[OwnedRoomId]>)
     -> Result<Vec<PublicRoomText>>;
-    /// Rooms with a state event or a redaction at a stream position after `since` and up to
-    /// `upto`: those whose name, topic or canonical alias may have changed.
-    async fn rooms_with_state_changes(&self, since: i64, upto: i64) -> Result<Vec<OwnedRoomId>>;
+    /// These rooms as the public room directory shows them, in this order, public or not. A room
+    /// that is not there (any more) is left out.
+    async fn directory_rooms(&self, rooms: &[OwnedRoomId]) -> Result<Vec<DirectoryRoom>>;
+    /// Rooms with an event at a stream position after `since` and up to `upto`: those whose
+    /// current state may have changed. A message can do that too: where branches of the room's
+    /// history come together, the state is resolved anew, and an older event can win.
+    async fn rooms_with_events(&self, since: i64, upto: i64) -> Result<Vec<OwnedRoomId>>;
     /// The rooms whose members anyone may know (join rule `public`, or `world_readable`
     /// history) and that a user of this server is in: all of them, or those in `rooms`.
     async fn open_rooms(&self, rooms: Option<&[OwnedRoomId]>) -> Result<Vec<OwnedRoomId>>;
@@ -448,27 +454,19 @@ pub trait RoomStore: GoneRoomStore + Send + Sync {
     /// ([`KEPT_PDU`]): its last ones say that our users left. For our own users the event that
     /// ended their membership is kept ([`GoneRoomStore`]), except for who forgot the room.
     async fn purge_room(&self, room_id: &RoomId) -> Result<()>;
-    /// Delete non-state events of a room with a stream position below `before` (keeping
-    /// forward extremities); returns how many were deleted. Redactions of them that stay are
-    /// applied again if other servers give those events back.
-    async fn purge_history(&self, room_id: &RoomId, before: StreamOrdering) -> Result<u64> {
-        self.purge_history_filtered(room_id, before, None).await
-    }
-    /// Keep events sent by users of this server when `preserve_server` is set.
-    async fn purge_history_filtered(
+    /// Where to stop for `old` to hold no more than `events` that go: at the position of the last
+    /// of them. `None` if nothing in it goes.
+    async fn old_history_end(
         &self,
         room_id: &RoomId,
-        before: StreamOrdering,
-        preserve_server: Option<&str>,
-    ) -> Result<u64>;
-    /// The same for what is older than `ts`: the time in the event and the moment it came here
-    /// both lie before it. The server that sends an event chooses the first.
-    async fn purge_history_older_than(
-        &self,
-        room_id: &RoomId,
-        ts: Ts,
-        preserve_server: Option<&str>,
-    ) -> Result<u64>;
+        old: &OldHistory<'_>,
+        events: i64,
+    ) -> Result<Option<StreamOrdering>>;
+    /// Delete the non-state events of a room that are in `old` (keeping forward extremities);
+    /// returns how many were deleted. Redactions of them that stay are applied again if other
+    /// servers give those events back. Everybody who writes waits for it, so a caller takes a
+    /// large room in parts ([`old_history_end`](Self::old_history_end)).
+    async fn purge_history(&self, room_id: &RoomId, old: &OldHistory<'_>) -> Result<u64>;
 
     async fn create_alias(&self, alias: RoomAlias) -> Result<()>;
     async fn get_alias(&self, alias: &RoomAliasId) -> Result<Option<RoomAlias>>;

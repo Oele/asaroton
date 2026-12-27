@@ -7,7 +7,7 @@ use serde_json::json;
 use sqlx::{Connection, MySqlConnection};
 
 use super::MySqlStore;
-use crate::{AwaitingAuth, EventState, PersistEvent, RoomInfo};
+use crate::{AwaitingAuth, EventState, OldHistory, PersistEvent, RoomInfo};
 
 fn outlier(room: &RoomId, depth: u32) -> Pdu {
     PduBuilder::new(
@@ -113,7 +113,12 @@ async fn write(db: &MySqlStore, peer: &MySqlStore) {
         .await
         .unwrap();
     assert!(db.events_set_aside(unknown).await.unwrap().is_empty());
-    assert_eq!(db.purge_history(other, i64::MAX).await.unwrap(), 2);
+    assert_eq!(
+        db.purge_history(other, &OldHistory::before(i64::MAX))
+            .await
+            .unwrap(),
+        2
+    );
     assert!(
         db.events_awaiting_auth_due(10, 10)
             .await

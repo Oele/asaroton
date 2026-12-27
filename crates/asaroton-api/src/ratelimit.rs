@@ -39,6 +39,8 @@ pub enum Class {
     Call,
     /// The same by where it comes from: another server, or an address.
     CallOrigin,
+    /// The public room list or a room's summary, for somebody who is not signed in.
+    Directory,
 }
 
 #[derive(Debug)]
@@ -113,6 +115,13 @@ fn classify(method: &Method, path: &str) -> Option<Class> {
         _ => rest,
     };
     match *method {
+        Method::GET
+            if rest == "publicRooms"
+                || rest.starts_with("room_summary/")
+                || rest.starts_with("im.nheko.summary/") =>
+        {
+            Some(Class::Directory)
+        }
         Method::POST if rest == "login" => Some(Class::Login),
         Method::POST if rest == "register" => Some(Class::Register),
         Method::GET
@@ -226,6 +235,13 @@ pub async fn middleware(
         }
         masqueraded = user;
     }
+    // Any token at all does not make somebody signed in.
+    if class == Class::Directory
+        && let Some(t) = &token
+        && (masqueraded.is_some() || app.auth.authenticate(t).await.is_ok())
+    {
+        return next.run(req).await;
+    }
     let (mut rate, mut key) = match class {
         // Not told by the path: a preview made before costs nothing.
         Class::Preview | Class::Call | Class::CallOrigin => return next.run(req).await,
@@ -238,6 +254,13 @@ pub async fn middleware(
         ),
         Class::Register => (
             limits.registrations,
+            format!(
+                "ip:{}",
+                client_ip(req.headers(), addr, limits.trust_x_forwarded_for)
+            ),
+        ),
+        Class::Directory => (
+            limits.directory,
             format!(
                 "ip:{}",
                 client_ip(req.headers(), addr, limits.trust_x_forwarded_for)
@@ -260,7 +283,9 @@ pub async fn middleware(
             (rate, key)
         }
     };
-    if !matches!(class, Class::Login | Class::Register) && app.has_account_rates().await {
+    if !matches!(class, Class::Login | Class::Register | Class::Directory)
+        && app.has_account_rates().await
+    {
         let user = match (masqueraded, token) {
             (None, Some(token)) => (app.auth.authenticate(&token).await.ok()).map(|s| s.user_id),
             (user, _) => user,
@@ -470,6 +495,15 @@ mod tests {
         assert_eq!(classify(&Method::DELETE, upload), Some(Class::Message));
         assert_eq!(classify(&Method::GET, upload), None);
         assert_eq!(classify(&Method::GET, "/_matrix/client/v3/sync"), None);
+        for directory in [
+            "/_matrix/client/v3/publicRooms",
+            "/_matrix/client/r0/publicRooms",
+            "/_matrix/client/v1/room_summary/!a:b",
+            "/_matrix/client/unstable/im.nheko.summary/rooms/!a:b/summary",
+        ] {
+            let class = classify(&Method::GET, directory);
+            assert_eq!(class, Some(Class::Directory), "{directory}");
+        }
     }
 
     #[test]

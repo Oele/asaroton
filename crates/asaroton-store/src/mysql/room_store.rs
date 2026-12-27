@@ -10,8 +10,8 @@ use ruma::{
 
 use super::MySqlStore;
 use crate::{
-    DirectoryUser, Membership, PublicRoomText, Receipt, Result, RoomAlias, RoomInfo, RoomStore,
-    StreamOrdering, Ts,
+    DirectoryRoom, DirectoryUser, Membership, OldHistory, PublicRoomText, Receipt, Result,
+    RoomAlias, RoomInfo, RoomStore, StreamOrdering,
 };
 
 #[retry_deadlocks]
@@ -127,6 +127,10 @@ impl RoomStore for MySqlStore {
         Self::public_rooms_text(self, rooms).await
     }
 
+    async fn directory_rooms(&self, rooms: &[OwnedRoomId]) -> Result<Vec<DirectoryRoom>> {
+        Self::directory_rooms(self, rooms).await
+    }
+
     async fn open_rooms(&self, rooms: Option<&[OwnedRoomId]>) -> Result<Vec<OwnedRoomId>> {
         Self::open_rooms(self, rooms).await
     }
@@ -158,8 +162,8 @@ impl RoomStore for MySqlStore {
         Self::member_changes(self, since, upto).await
     }
 
-    async fn rooms_with_state_changes(&self, since: i64, upto: i64) -> Result<Vec<OwnedRoomId>> {
-        Self::rooms_with_state_changes(self, since, upto).await
+    async fn rooms_with_events(&self, since: i64, upto: i64) -> Result<Vec<OwnedRoomId>> {
+        Self::rooms_with_events(self, since, upto).await
     }
 
     async fn list_rooms(
@@ -179,24 +183,17 @@ impl RoomStore for MySqlStore {
         Self::purge_room(self, room_id).await
     }
 
-    async fn purge_history_filtered(
+    async fn old_history_end(
         &self,
         room_id: &RoomId,
-        before: StreamOrdering,
-        preserve_server: Option<&str>,
-    ) -> Result<u64> {
-        self.purge_room_events(room_id, Some(before), Ts::MAX, preserve_server)
-            .await
+        old: &OldHistory<'_>,
+        events: i64,
+    ) -> Result<Option<StreamOrdering>> {
+        Self::old_history_end(self, room_id, old, events).await
     }
 
-    async fn purge_history_older_than(
-        &self,
-        room_id: &RoomId,
-        ts: Ts,
-        preserve_server: Option<&str>,
-    ) -> Result<u64> {
-        self.purge_room_events(room_id, Some(StreamOrdering::MAX), ts, preserve_server)
-            .await
+    async fn purge_history(&self, room_id: &RoomId, old: &OldHistory<'_>) -> Result<u64> {
+        Self::purge_history(self, room_id, old).await
     }
 
     async fn create_alias(&self, alias: RoomAlias) -> Result<()> {

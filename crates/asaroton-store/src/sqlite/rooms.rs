@@ -12,8 +12,8 @@ use sqlx::Row;
 use super::{SqliteStore, room_directory};
 use crate::room_rows::{MEMBERSHIP_COLUMNS, MembershipRow, ROOM_COLUMNS, RoomRow, decode_alias};
 use crate::{
-    DirectoryUser, Error, Membership, PublicRoomText, Receipt, Result, RoomAlias, RoomInfo,
-    RoomStore, StreamOrdering, Ts, now_ts, parse_ids,
+    DirectoryRoom, DirectoryUser, Error, Membership, OldHistory, PublicRoomText, Receipt, Result,
+    RoomAlias, RoomInfo, RoomStore, StreamOrdering, now_ts, parse_ids,
 };
 
 /// Note which event answers a client's transaction ID, and the ID to echo with that event.
@@ -505,10 +505,10 @@ impl RoomStore for SqliteStore {
         .await?;
         Ok(row.get::<i64, _>(0))
     }
-    async fn rooms_with_state_changes(&self, since: i64, upto: i64) -> Result<Vec<OwnedRoomId>> {
+    async fn rooms_with_events(&self, since: i64, upto: i64) -> Result<Vec<OwnedRoomId>> {
         let ids = sqlx::query_scalar(
             "SELECT DISTINCT room_id FROM events WHERE stream_ordering > ? AND stream_ordering <= ?
-               AND (state_key IS NOT NULL OR event_type = 'm.room.redaction') ORDER BY room_id",
+              ORDER BY room_id",
         )
         .bind(since)
         .bind(upto)
@@ -533,6 +533,10 @@ impl RoomStore for SqliteStore {
         rooms: Option<&[OwnedRoomId]>,
     ) -> Result<Vec<PublicRoomText>> {
         room_directory::public_rooms_text(self, rooms).await
+    }
+
+    async fn directory_rooms(&self, rooms: &[OwnedRoomId]) -> Result<Vec<DirectoryRoom>> {
+        room_directory::directory_rooms(self, rooms).await
     }
 
     async fn open_rooms(&self, rooms: Option<&[OwnedRoomId]>) -> Result<Vec<OwnedRoomId>> {
@@ -576,28 +580,21 @@ impl RoomStore for SqliteStore {
     }
 
     async fn purge_room(&self, room: &RoomId) -> Result<()> {
-        self.purge_room_events(room, None, Ts::MAX, None).await?;
+        self.purge_room_events(room, None).await?;
         Ok(())
     }
 
-    async fn purge_history_filtered(
+    async fn old_history_end(
         &self,
         room: &RoomId,
-        before: StreamOrdering,
-        preserve_server: Option<&str>,
-    ) -> Result<u64> {
-        self.purge_room_events(room, Some(before), Ts::MAX, preserve_server)
-            .await
+        old: &OldHistory<'_>,
+        events: i64,
+    ) -> Result<Option<StreamOrdering>> {
+        SqliteStore::old_history_end(self, room, old, events).await
     }
 
-    async fn purge_history_older_than(
-        &self,
-        room: &RoomId,
-        ts: Ts,
-        preserve_server: Option<&str>,
-    ) -> Result<u64> {
-        self.purge_room_events(room, Some(StreamOrdering::MAX), ts, preserve_server)
-            .await
+    async fn purge_history(&self, room: &RoomId, old: &OldHistory<'_>) -> Result<u64> {
+        self.purge_room_events(room, Some(old)).await
     }
 
     async fn set_receipt(&self, receipt: Receipt) -> Result<Option<i64>> {

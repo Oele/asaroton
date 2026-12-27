@@ -91,6 +91,7 @@ mod thread_subscriptions;
 mod threepids;
 mod users;
 
+pub use events::search_text_of;
 #[cfg(any(feature = "sqlite", feature = "mysql"))]
 pub(crate) use events::{MAX_STICKY_PER_SENDER, relation_of_json, search_text_of_json};
 
@@ -732,6 +733,14 @@ mod tests {
             (
                 63,
                 "15cd9e8bf704e206e542ca35b5e42c761283bed52ac3b758cc1fa397b8b2330af8c868ba98c86550dfde35a9f00d481a",
+            ),
+            (
+                64,
+                "3c4784a98be4eeb2e20a27adf73ecfe7f0388595206b3bb920e4318134e1b1f74308f8d8fb217a276544bb94cdb3edaf",
+            ),
+            (
+                65,
+                "45c780b0330667fb477edacc5c1230765d8ff72d917f9d24dc4868ece613db56b997af9e5a3c3421d2ad5e4f9907dd7f",
             ),
             (
                 66,
