@@ -47,6 +47,23 @@ def main():
     run_lab(["mock"], run, federation_extra=OAUTH)
 
 
+def most(begun):
+    """How many wrong ones may have been tried since: ten, and one more for every six seconds."""
+    return 10 + math.ceil((time.monotonic() - begun) / 6)
+
+
+def then(wrong, right, refused):
+    """What `wrong` says, and `right` after it, which is to be refused. A busy machine may take so long
+    that one more could be tried by then. That one clears the count, and they are asked anew. Both
+    are given which time it is."""
+    for n in range(5):
+        begun = time.monotonic()
+        before, after = wrong(n), right(n)
+        if refused(after) or time.monotonic() - begun < 6:
+            break
+    return before, after
+
+
 def run(hs, peers):
     hs.stop()
     hs.start(rate_limits="enabled = false\ntrust_x_forwarded_for = true")
@@ -75,10 +92,10 @@ def run(hs, peers):
         except urllib.error.HTTPError as e:
             return e.code, json.load(e)
 
-    wrong = [delete_devices(f"guess{n}") for n in range(10)]
+    wrong, (st, r) = then(lambda _: [delete_devices(f"guess{n}") for n in range(10)], lambda _: delete_devices("pwpwpwpw"),
+                          lambda answer: answer[0] == 401)
     check(all(st == 401 and r.get("errcode") == "M_FORBIDDEN" for st, r in wrong),
           f"ten wrong passwords are refused as wrong ({sorted({(st, r.get('errcode')) for st, r in wrong})})")
-    st, r = delete_devices("pwpwpwpw")
     check(st == 401 and r.get("errcode") == "M_LIMIT_EXCEEDED",
           f"the eleventh, the right one, is refused as too many ({st} {r.get('errcode')} {r.get('error', '')})")
     st, r = login(alice, "pwpwpwpw")
@@ -113,10 +130,10 @@ def run(hs, peers):
         with ThreadPoolExecutor(len(passwords)) as pool:
             return list(pool.map(attempt, zip(sessions, passwords)))
 
+    begun = time.monotonic()
     answers = together(carol, c, [f"guess{n}" for n in range(40)])
     tried = answers.count("M_FORBIDDEN")
-    # One more may be tried for every six seconds that they take.
-    check(10 <= tried <= 11 and tried + answers.count("M_LIMIT_EXCEEDED") == 40, f"of forty wrong ones at once ten are tried ({tried})")
+    check(10 <= tried <= most(begun) and tried + answers.count("M_LIMIT_EXCEEDED") == 40, f"of forty wrong ones at once ten are tried ({tried})")
     answers = together(dave, d, ["pwpwpwpw"] * 8)
     check(answers == [200] * 8, f"eight right ones at once all pass ({answers})")
 
@@ -125,24 +142,28 @@ def run(hs, peers):
     assert st == 200, st
 
     def wrong_logins(user, client):
+        begun = time.monotonic()
         with ThreadPoolExecutor(14) as pool:
             answers = list(pool.map(lambda n: login(user, f"guess{n}", client), range(14)))
         tried = [r for st, r in answers if (st, r["errcode"]) == (403, "M_FORBIDDEN")]
         waits = [r for st, r in answers if (st, r["errcode"]) == (429, "M_LIMIT_EXCEEDED") and 0 < r["retry_after_ms"] <= 6000]
         said = {r["error"] for r in tried}, {r["error"] for r in waits}
-        return 10 <= len(tried) <= 11 and len(tried) + len(waits) == 14, said
+        return 10 <= len(tried) <= most(begun) and len(tried) + len(waits) == 14, said
 
-    ok, hers = wrong_logins("erin", "203.0.113.9")
+    def told(answer):
+        return answer[0] == 429
+
+    # The address is another each time, since she is known where she signed in.
+    (ok, hers), (st, r) = then(lambda _: wrong_logins("erin", "203.0.113.9"),
+                               lambda n: login("ERIN", "pwpwpwpw", f"198.51.100.{7 + n}"), told)
     check(ok, f"of fourteen wrong logins for erin ten are tried, the others are to wait ({hers})")
+    check(st == 429, f"also from another address, and with the name in capitals ({st} {r.get('errcode')})")
     ok, nobodys = wrong_logins("nobody", "203.0.113.9")
     check(ok and nobodys == hers, f"and so for a name that nobody has ({nobodys})")
-    st, r = login("ERIN", "pwpwpwpw", "198.51.100.7")
-    check(st == 429, f"also from another address, and with the name in capitals ({st} {r.get('errcode')})")
     check(together(erin, e, ["pwpwpwpw"]) == [200], "erin's interactive auth passes")
     st, r = login("erin", "pwpwpwpw", "192.0.2.5")
     check(st == 200, f"and she logs in from where she did before ({st} {r.get('errcode')})")
-    ok, _ = wrong_logins("erin", "192.0.2.5")
-    st, r = login("erin", "pwpwpwpw", "192.0.2.5")
+    (ok, _), (st, r) = then(lambda _: wrong_logins("erin", "192.0.2.5"), lambda _: login("erin", "pwpwpwpw", "192.0.2.5"), told)
     check(ok and st == 429, f"where wrong ones are counted too ({st} {r.get('errcode')})")
 
     on_the_oauth_page(hs, login, wrong_logins)
@@ -177,10 +198,10 @@ def on_the_oauth_page(hs, login, wrong_logins):
     frank, _ = hs.register("frank")
     said = sign_in("frank", "pwpwpwpw", "192.0.2.6")
     check(said is None, f"frank signs in on the OAuth page ({said})")
-    his = wrong_on_page("frank", "203.0.113.9")
-    then = sign_in("frank", "pwpwpwpw", "198.51.100.7")
-    check(len(his) == 1 and "Wrong username or password" in str(his) and his == {then},
-          f"after many wrong ones the right one is refused as wrong from elsewhere ({his}, {then})")
+    his, last = then(lambda _: wrong_on_page("frank", "203.0.113.9"),
+                     lambda n: sign_in("frank", "pwpwpwpw", f"198.51.100.{7 + n}"), bool)
+    check(len(his) == 1 and "Wrong username or password" in str(his) and his == {last},
+          f"after many wrong ones the right one is refused as wrong from elsewhere ({his}, {last})")
     said = sign_in("frank", "pwpwpwpw", "192.0.2.6")
     check(said is None, f"while he signs in from where he did before ({said})")
     nobodys = wrong_on_page("nobody2", "203.0.113.9") | {sign_in("nobody2", "pwpwpwpw", "198.51.100.7")}
@@ -188,9 +209,8 @@ def on_the_oauth_page(hs, login, wrong_logins):
     ok, _ = wrong_logins("frank", "203.0.113.9")
     st, r = login("frank", "pwpwpwpw", "192.0.2.6")
     check(ok and st == 200, f"the address of the page is known at /login ({st} {r.get('errcode')})")
-    wrong_on_page("frank", "192.0.2.6")
-    then = sign_in("frank", "pwpwpwpw", "192.0.2.6")
-    check(his == {then}, f"where wrong ones are counted too ({then})")
+    _, last = then(lambda _: wrong_on_page("frank", "192.0.2.6"), lambda _: sign_in("frank", "pwpwpwpw", "192.0.2.6"), bool)
+    check(his == {last}, f"where wrong ones are counted too ({last})")
 
 
 def with_rate_limits(hs, login):
@@ -222,8 +242,7 @@ def with_rate_limits(hs, login):
     begun = time.monotonic()
     with ThreadPoolExecutor(len(tries)) as pool:
         answers = list(pool.map(attempt, tries))
-    # One more may be tried for every six seconds that they take.
-    most = 10 + math.ceil((time.monotonic() - begun) / 6)
+    at_most = most(begun)
     by_name, by_address, api_address, api_name, nobodys = (
         [answer for way, answer in answers if way == wanted] for wanted in range(len(ways)))
     check(len(set(by_name)) == 1 and set(by_name) == set(nobodys) and "Wrong username or password" in str(by_name[0]),
@@ -234,9 +253,9 @@ def with_rate_limits(hs, login):
     # What is not tried says so only in the log.
     left_out = [line for line in hs.log_lines("too many wrong passwords were tried for this account") if grace in line]
     tried = len(by_name + by_address + api_address) - len(left_out)
-    check(10 <= tried <= most, f"of those {len(by_name + by_address + api_address)} no more than {most} are tried ({tried})")
+    check(10 <= tried <= at_most, f"of those {len(by_name + by_address + api_address)} no more than {at_most} are tried ({tried})")
     tried = [st for st, _ in api_name].count(403)
-    check(10 <= tried <= most and tried + [st for st, _ in api_name].count(429) == len(api_name),
+    check(10 <= tried <= at_most and tried + [st for st, _ in api_name].count(429) == len(api_name),
           f"and as many again of /login with her name ({tried})")
     for name in ("grace", address):
         said = sign_in(name, "pwpwpwpw", "192.0.2.8")
@@ -245,10 +264,10 @@ def with_rate_limits(hs, login):
     begun = time.monotonic()
     with ThreadPoolExecutor(14) as pool:
         answers = list(pool.map(lambda n: sign_in("nobody3", f"guess{n}", "198.51.100.9"), range(14)))
-    most = 10 + math.ceil((time.monotonic() - begun) / 6)
+    at_most = most(begun)
     tried = [answer for answer in answers if answer == nobodys[0]]
     waits = [answer for answer in answers if answer[0] == 429 and "Too many attempts" in answer[1]]
-    check(10 <= len(tried) <= most and len(tried) + len(waits) == 14,
+    check(10 <= len(tried) <= at_most and len(tried) + len(waits) == 14,
           f"the page takes ten sign-ins at once from one address ({len(tried)}, {len(waits)})")
 
 
