@@ -71,6 +71,9 @@ const STATE_FETCH_PARALLEL: usize = 10;
 /// an answer before the state is given up.
 const MAX_STATE_FETCHED: usize = 50_000;
 const MAX_STATE_UNANSWERED: usize = 20;
+/// Through how many events that were refused is looked for a gap before them (`is_beyond_gap`),
+/// and how many changes in a gap an event may rest on (`passes_beyond_gap`).
+const MAX_LOOK_BACK: usize = 50;
 /// How many pushed events of one server in one room are kept in mind that could not be taken in yet.
 /// The newest are: they bring in what came before them.
 const MAX_WAITING: i64 = 20;
@@ -1145,8 +1148,11 @@ impl Federation {
         // Soft fail: passes its own history but not the current state.
         let current = self.current_state_pdus(&room_id).await?;
         // Old history fetched by backfill is not judged against today's state.
-        let mut soft_failed =
-            !backfilled && auth::check_against_state(&pdu, rules, &current).is_err();
+        let mut soft_failed = !backfilled
+            && auth::check_against_state(&pdu, rules, &current).is_err()
+            && !self
+                .passes_beyond_gap(&room_id, &pdu, rules, &state_before, &current)
+                .await?;
 
         // 7. The room's policy server (v1.18): in a room that uses one, an event needs its
         // valid signature, asked for once when missing or invalid; without one it is
@@ -2506,6 +2512,124 @@ impl Federation {
         Ok(out)
     }
 
+    /// Whether an event that the `current` state of the room does not allow is allowed all the
+    /// same, as it comes after events that are missing here: people joined in those.
+    ///
+    /// First our own state has to allow it once the changes that it rests on are added, in the
+    /// order in which they build on one another, as if each came in now. One counts only when it is
+    /// newer than what we have in its place and allowed by the state that it meets. So neither the
+    /// event nor its server can bring back a power level, a join rule, a membership or an
+    /// invitation that was replaced here, nor add one of somebody who may not change it any more.
+    ///
+    /// Then the two states resolved have to allow it, which is what the room's state becomes with
+    /// it. That may not take back anything either: the resolution goes by the power of who wrote an
+    /// event before its age. Who is banned in the current state stays out in any case.
+    async fn passes_beyond_gap(
+        &self,
+        room_id: &RoomId,
+        pdu: &Pdu,
+        rules: &RoomVersionRules,
+        state_before: &HashMap<(StateEventType, String), Pdu>,
+        current: &HashMap<(StateEventType, String), Pdu>,
+    ) -> Result<bool> {
+        let sender = (StateEventType::RoomMember, pdu.sender().to_string());
+        let banned = (current.get(&sender))
+            .and_then(|member| member.content_as::<Value>().ok())
+            .is_some_and(|content| content["membership"] == "ban");
+        if banned || !self.is_beyond_gap(pdu).await? {
+            return Ok(false);
+        }
+        let place = |event: &Pdu| event.state_tuple().map(|(ty, key)| (ty, key.to_owned()));
+        let is_newer = |event: &Pdu| {
+            let held = place(event).map(|key| current.get(&key));
+            !event.rejected()
+                && held.is_some_and(|held| {
+                    held.is_none_or(|held| {
+                        held.event_id() != event.event_id()
+                            && held.origin_server_ts() < event.origin_server_ts()
+                    })
+                })
+        };
+        let mut missed: HashMap<OwnedEventId, Pdu> = HashMap::new();
+        let mut look: Vec<Pdu> = (auth::auth_types(pdu, rules)?.iter())
+            .filter_map(|key| state_before.get(key).cloned())
+            .collect();
+        while !look.is_empty() {
+            look.retain(is_newer);
+            let mut cited: Vec<OwnedEventId> = (look.iter())
+                .flat_map(|event| event.auth_events().iter().cloned())
+                .collect();
+            missed.extend(look.drain(..).map(|p| (p.event_id().to_owned(), p)));
+            if missed.len() > MAX_LOOK_BACK {
+                return Ok(false);
+            }
+            cited.sort_unstable();
+            cited.dedup();
+            cited.retain(|id| !missed.contains_key(id));
+            look = self.events_by_id(&cited).await?.into_values().collect();
+        }
+        let mut added: HashMap<(StateEventType, String), Pdu> = HashMap::new();
+        let allows = |added: &HashMap<(StateEventType, String), Pdu>, event: &Pdu| {
+            let state = |ty: &StateEventType, key: &str| {
+                let key = (ty.clone(), key.to_owned());
+                added.get(&key).or_else(|| current.get(&key)).cloned()
+            };
+            auth::check_state_dependent(event, rules, state).is_ok()
+        };
+        for event in auth_events_first(missed.into_values().collect()) {
+            if let Some(key) = place(&event).filter(|_| allows(&added, &event)) {
+                added.insert(key, event);
+            }
+        }
+        if !allows(&added, pdu) {
+            return Ok(false);
+        }
+
+        let mut states = States::default();
+        for state in [state_before, current] {
+            states.push(None, state::state_map_from_pdus(state.values()));
+        }
+        let resolved = self.resolve_all(room_id, rules, &states, &[]).await?;
+        let ids: Vec<OwnedEventId> = resolved.values().cloned().collect();
+        let mut events = self.events_by_id(&ids).await?;
+        let resolved: HashMap<_, _> = (resolved.into_iter())
+            .filter_map(|(key, id)| Some((key, events.remove(&id)?)))
+            .collect();
+        let goes_back = current.iter().any(|(key, held)| {
+            resolved.get(key).is_none_or(|now| {
+                now.event_id() != held.event_id()
+                    && now.origin_server_ts() <= held.origin_server_ts()
+            })
+        });
+        Ok(!goes_back && auth::check_against_state(pdu, rules, &resolved).is_ok())
+    }
+
+    /// Whether `pdu` comes after events that the room's own state here does not count: they are
+    /// missing, or were fetched as history later. Seen through what was refused in between, up to
+    /// [`MAX_LOOK_BACK`] events.
+    async fn is_beyond_gap(&self, pdu: &Pdu) -> Result<bool> {
+        let mut seen: HashSet<OwnedEventId> = HashSet::new();
+        let mut look = pdu.prev_events().to_vec();
+        while !look.is_empty() && seen.len() < MAX_LOOK_BACK {
+            look.sort_unstable();
+            look.dedup();
+            let stored = self.services.store.get_events(&look).await?;
+            if stored.len() < look.len() {
+                return Ok(true);
+            }
+            seen.extend(look.drain(..));
+            for prev in stored {
+                if prev.pdu.rejected() || prev.soft_failed {
+                    look.extend(prev.pdu.prev_events().iter().cloned());
+                } else if prev.outlier || prev.stream_ordering < 0 {
+                    return Ok(true);
+                }
+            }
+            look.retain(|id| !seen.contains(id));
+        }
+        Ok(false)
+    }
+
     /// New forward extremities and current-state delta after accepting `pdu`, which changes
     /// the state `before` it (with the group that holds it) on its own branch. `current` is the
     /// state of the room.
@@ -2838,6 +2962,9 @@ pub fn room_version_of_create(create: &CanonicalJsonObject) -> Option<RoomVersio
         Some(v) => RoomVersionId::try_from(v.as_str()?).ok(),
     }
 }
+
+#[cfg(test)]
+mod beyond_gap_tests;
 
 #[test]
 fn mismatch_diagnostics_keep_private_fields_out_of_logs() {

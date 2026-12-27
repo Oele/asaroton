@@ -158,7 +158,12 @@ pub(crate) async fn create_room(
         .unwrap()
 }
 
-async fn invite(services: &Services, room_id: &RoomId, inviter: &UserId, invitee: &UserId) {
+pub(crate) async fn invite(
+    services: &Services,
+    room_id: &RoomId,
+    inviter: &UserId,
+    invitee: &UserId,
+) {
     // Built here rather than through `invite_user`, which would ask the invitee's server to
     // sign it: the auth rules do not need that signature.
     services

@@ -1,0 +1,240 @@
+//! Who is heard after a gap that stays, when the room's own state here does not have them
+//! (`passes_beyond_gap`): what is new counts, and nothing that was replaced here comes back.
+
+use std::sync::Arc;
+
+use asaroton_core::{Pdu, auth, builder::PduBuilder, room_version, state::StateMap};
+use asaroton_service::Services;
+use asaroton_store::{EventState, PersistEvent, PostgresStore};
+use ruma::{
+    EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedUserId, RoomVersionId,
+    UInt, UserId, api::client::room::create_room::v3::RoomPreset, event_id, events::StateEventType,
+    room_version_rules::RoomVersionRules, user_id,
+};
+use serde_json::{Value, json, value::to_raw_value};
+
+use super::{Arrival, Outcome};
+use crate::{
+    Federation, FederationConfig,
+    join::resident_tests::{Remote, config, create_room, invite, register},
+    missing::StatesAfter,
+};
+
+/// An event that is missing here.
+const GAP: &EventId = event_id!("$c29tZXRoaW5nLXRoYXQtaXMtbm90LWhlcmUtYXQtYWxsISE");
+const JOIN_RULES: &str = "m.room.join_rules";
+const MEMBER: &str = "m.room.member";
+
+/// A room of alice, who is an admin, with users of another server.
+struct Room {
+    fed: Arc<Federation>,
+    rules: RoomVersionRules,
+    remote: Remote,
+    alice: OwnedUserId,
+    id: OwnedRoomId,
+    /// When the last event was written: no two at the same moment.
+    now: u64,
+}
+
+impl Room {
+    async fn new(pool: sqlx::PgPool, preset: RoomPreset) -> Self {
+        let services = Services::new(config(), Arc::new(PostgresStore::from_pool(pool)))
+            .await
+            .unwrap();
+        let fed = Federation::new(Arc::clone(&services), FederationConfig::default()).unwrap();
+        let alice = register(&services, "alice").await;
+        let version = RoomVersionId::V11;
+        Self {
+            rules: room_version::rules(&version).unwrap(),
+            remote: Remote::new(&services, "remote.test").await,
+            id: create_room(&services, &alice, version, preset).await,
+            now: u64::from(MilliSecondsSinceUnixEpoch::now().get()) + 60_000,
+            alice,
+            fed,
+        }
+    }
+
+    fn next_moment(&mut self) -> MilliSecondsSinceUnixEpoch {
+        self.now += 1_000;
+        MilliSecondsSinceUnixEpoch(UInt::try_from(self.now).unwrap())
+    }
+
+    async fn state(&self) -> StateMap {
+        let current = self.fed.current_state_pdus(&self.id).await.unwrap();
+        asaroton_core::state::state_map_from_pdus(current.values())
+    }
+
+    /// The event that holds in the room now.
+    async fn holds(&self, kind: &str, key: &str) -> Option<OwnedEventId> {
+        let place = (StateEventType::from(kind), key.to_owned());
+        self.state().await.get(&place).cloned()
+    }
+
+    /// Alice changes the state.
+    async fn alice_sets(&mut self, kind: &str, content: Value) -> OwnedEventId {
+        let at = Some(self.next_moment());
+        let services = &self.fed.services;
+        let sent = services.send_state(&self.id, &self.alice, kind, "", content, at);
+        sent.await.unwrap()
+    }
+
+    /// An event of a user of the other server, after `prev`, with its auth events out of `state`.
+    fn event(
+        &mut self,
+        (sender, kind, key): (&UserId, &str, Option<&str>),
+        content: &Value,
+        prev: &EventId,
+        state: &StateMap,
+    ) -> Pdu {
+        let raw = to_raw_value(content).unwrap();
+        let auth = auth::select_auth_events(&kind.into(), sender, key, &raw, state, &self.rules);
+        let event = PduBuilder::new(sender.to_owned(), kind)
+            .room_id(self.id.clone())
+            .content(content)
+            .unwrap()
+            .depth(UInt::from(50_u8))
+            .origin_server_ts(self.next_moment())
+            .prev_events([prev.to_owned()])
+            .auth_events(auth.unwrap());
+        let event = match key {
+            Some(key) => event.state_key(key),
+            None => event,
+        };
+        (event.build(&self.rules, &self.remote.key, &self.remote.name)).unwrap()
+    }
+
+    /// Takes in an event after a gap, `state` being what the other server says of the room there.
+    async fn after_gap(&self, event: &Pdu, state: &StateMap) -> Outcome {
+        let states = StatesAfter::from([(GAP.to_owned(), state.clone())]);
+        let arrival = Arrival::Fetched {
+            states: &states,
+            quiet: true,
+        };
+        let (from, event) = (&self.remote.name, event.clone());
+        let taken = (self.fed).process_pdu_inner(from, event, &self.rules, false, arrival, None);
+        taken.await.unwrap()
+    }
+
+    /// A user of the other server does something in the room as it is now.
+    async fn does(&mut self, user: &UserId, kind: &str, key: &str, content: &Value) -> Pdu {
+        let store = Arc::clone(&self.fed.services.store);
+        let last = store.forward_extremities(&self.id).await.unwrap();
+        let state = self.state().await;
+        let event = self.event((user, kind, Some(key)), content, &last[0], &state);
+        let outcome = self.after_gap(&event, &state).await;
+        assert!(matches!(outcome, Outcome::Accepted), "{kind}: {outcome:?}");
+        event
+    }
+
+    /// Something that happened in the gap, as part of the `state` that the other server gives.
+    async fn in_gap(&self, event: Pdu, state: &mut StateMap) {
+        let (kind, key) = event.state_tuple().unwrap();
+        state.insert((kind, key.to_owned()), event.event_id().to_owned());
+        let event = PersistEvent {
+            pdu: event,
+            state: EventState::Outlier,
+            soft_failed: false,
+            backfilled: false,
+            stream_ordering: None,
+            current_state_delta: None,
+            forward_extremities: None,
+        };
+        (self.fed.services.store.persist_event(event).await).unwrap();
+    }
+}
+
+fn is(membership: &str) -> Value {
+    json!({ "membership": membership })
+}
+
+/// A public room with a moderator of the other server, which that one opened and alice closed
+/// again. Returns the state before she did, and her join rules.
+async fn closed_again(pool: sqlx::PgPool, moderator: &UserId) -> (Room, StateMap, OwnedEventId) {
+    let mut room = Room::new(pool, RoomPreset::PublicChat).await;
+    let name = moderator.as_str();
+    room.does(moderator, MEMBER, name, &is("join")).await;
+    let levels = json!({ "users": { room.alice.as_str(): 100, name: 50 }, "invite": 50 });
+    room.alice_sets("m.room.power_levels", levels).await;
+    (room.alice_sets(JOIN_RULES, json!({ "join_rule": "invite" }))).await;
+    let public = json!({ "join_rule": "public" });
+    room.does(moderator, JOIN_RULES, "", &public).await;
+    let open = room.state().await;
+    let closed = (room.alice_sets(JOIN_RULES, json!({ "join_rule": "invite" }))).await;
+    (room, open, closed)
+}
+
+/// The resolution of two states puts the join rules of the one with the least power last. Those
+/// of an admin still stand when a stranger's join comes from before them.
+#[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+async fn a_room_that_was_closed_stays_closed(pool: sqlx::PgPool) {
+    let (bob, mal, new) = (
+        user_id!("@bob:remote.test"),
+        user_id!("@mal:remote.test"),
+        user_id!("@new:remote.test"),
+    );
+    let (mut room, open, closed) = closed_again(pool, bob).await;
+    let join = room.event((mal, MEMBER, Some(mal.as_str())), &is("join"), GAP, &open);
+    let outcome = room.after_gap(&join, &open).await;
+    assert!(matches!(outcome, Outcome::SoftFailed), "{outcome:?}");
+    assert_eq!(room.holds(MEMBER, mal.as_str()).await, None);
+    assert_eq!(room.holds(JOIN_RULES, "").await, Some(closed.clone()));
+
+    // Who was invited in the gap, and joined, is heard.
+    let mut state = room.state().await;
+    let place = (bob, MEMBER, Some(new.as_str()));
+    let invitation = room.event(place, &is("invite"), GAP, &state);
+    room.in_gap(invitation, &mut state).await;
+    let join = room.event((new, MEMBER, Some(new.as_str())), &is("join"), GAP, &state);
+    let joined = join.event_id().to_owned();
+    room.in_gap(join, &mut state).await;
+    let hello = json!({ "msgtype": "m.text", "body": "hello" });
+    let message = room.event((new, "m.room.message", None), &hello, GAP, &state);
+    let outcome = room.after_gap(&message, &state).await;
+    assert!(matches!(outcome, Outcome::Accepted), "{outcome:?}");
+    assert_eq!(room.holds(MEMBER, new.as_str()).await, Some(joined));
+    assert_eq!(room.holds(JOIN_RULES, "").await, Some(closed));
+}
+
+/// Nor do new join rules count of somebody who is not in the room any more.
+#[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+async fn who_left_does_not_open_the_room(pool: sqlx::PgPool) {
+    let (bob, mal) = (user_id!("@bob:remote.test"), user_id!("@mal:remote.test"));
+    let (mut room, open, closed) = closed_again(pool, bob).await;
+    room.does(bob, MEMBER, bob.as_str(), &is("leave")).await;
+    let mut state = open;
+    let public = json!({ "join_rule": "public", "n": 2 });
+    let rules = room.event((bob, JOIN_RULES, Some("")), &public, GAP, &state);
+    room.in_gap(rules, &mut state).await;
+    let join = room.event((mal, MEMBER, Some(mal.as_str())), &is("join"), GAP, &state);
+    let outcome = room.after_gap(&join, &state).await;
+    assert!(matches!(outcome, Outcome::SoftFailed), "{outcome:?}");
+    assert_eq!(room.holds(MEMBER, mal.as_str()).await, None);
+    assert_eq!(room.holds(JOIN_RULES, "").await, Some(closed));
+}
+
+/// An invitation is good for one stay.
+#[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+async fn who_left_does_not_come_back_on_the_old_invitation(pool: sqlx::PgPool) {
+    let mal = user_id!("@mal:remote.test");
+    let mut room = Room::new(pool, RoomPreset::PrivateChat).await;
+    invite(&room.fed.services, &room.id, &room.alice, mal).await;
+    let mut invited = room.state().await;
+    room.does(mal, MEMBER, mal.as_str(), &is("join")).await;
+    let left = room.does(mal, MEMBER, mal.as_str(), &is("leave")).await;
+    let left = Some(left.event_id().to_owned());
+
+    let place = (mal, MEMBER, Some(mal.as_str()));
+    let join = room.event(place, &is("join"), GAP, &invited);
+    let outcome = room.after_gap(&join, &invited).await;
+    assert!(matches!(outcome, Outcome::SoftFailed), "{outcome:?}");
+    assert_eq!(room.holds(MEMBER, mal.as_str()).await, left);
+    // Nor when such a join is part of the state that the other server gives.
+    let again = json!({ "membership": "join", "displayname": "mal" });
+    let join = room.event(place, &again, GAP, &invited);
+    room.in_gap(join, &mut invited).await;
+    let hello = json!({ "msgtype": "m.text", "body": "hello" });
+    let message = room.event((mal, "m.room.message", None), &hello, GAP, &invited);
+    let outcome = room.after_gap(&message, &invited).await;
+    assert!(matches!(outcome, Outcome::SoftFailed), "{outcome:?}");
+    assert_eq!(room.holds(MEMBER, mal.as_str()).await, left);
+}
