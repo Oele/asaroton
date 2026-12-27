@@ -369,6 +369,20 @@ impl StateStore for PostgresStore {
         rows.into_iter().map(StoredEvent::try_from).collect()
     }
 
+    async fn current_state_pdus_but_members(&self, room_id: &RoomId) -> Result<Vec<StoredEvent>> {
+        // Written as two ranges of the primary key: `<>` would go through every member.
+        let rows: Vec<EventRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {EVENT_COLUMNS} FROM current_state_events c
+             JOIN events e ON e.event_id = c.event_id JOIN rooms r ON r.room_id = e.room_id
+             WHERE c.room_id = $1
+               AND (c.event_type < 'm.room.member' OR c.event_type > 'm.room.member')"
+        )))
+        .bind(room_id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(StoredEvent::try_from).collect()
+    }
+
     async fn current_state_pdus_of_type(
         &self,
         room_id: &RoomId,

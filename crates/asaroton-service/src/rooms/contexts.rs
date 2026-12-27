@@ -108,19 +108,12 @@ mod tests {
     use super::{RoomContext, RoomContexts};
 
     fn read(contexts: &RoomContexts, room_id: &RoomId) -> RoomContext {
-        RoomContext {
-            room_id: room_id.to_owned(),
-            version: RoomVersionId::V11,
-            rules: room_version::rules(&RoomVersionId::V11).unwrap(),
-            state: std::collections::HashMap::new(),
-            state_group: None,
-            extremities: Vec::new(),
-            prev_refs: Vec::new(),
-            next_depth: 1,
-            unreferenced: Vec::new(),
-            brought_in: asaroton_store::StateDelta::new(),
-            forgotten_before: contexts.times_forgotten(room_id),
-        }
+        RoomContext::of_new_room(
+            room_id.to_owned(),
+            RoomVersionId::V11,
+            room_version::rules(&RoomVersionId::V11).unwrap(),
+            contexts.times_forgotten(room_id),
+        )
     }
 
     #[test]

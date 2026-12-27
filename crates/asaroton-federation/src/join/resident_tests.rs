@@ -566,7 +566,7 @@ async fn a_context_read_while_the_room_changes_is_not_kept(pool: sqlx::PgPool) {
         place(&closed).execute(&mut *change).await.unwrap();
         let reader = tokio::spawn({
             let (services, room_id) = (Arc::clone(&services), room_id.clone());
-            async move { services.room_context(&room_id).await.map(drop) }
+            async move { services.room_context(&room_id, &[]).await.map(drop) }
         });
         let waits = async {
             while !sqlx::query_scalar::<_, bool>(WAITING)
@@ -584,8 +584,8 @@ async fn a_context_read_while_the_room_changes_is_not_kept(pool: sqlx::PgPool) {
         change.commit().await.unwrap();
         reader.await.unwrap().unwrap();
 
-        let now = services.room_context(&room_id).await.unwrap();
-        let rules = now.get(StateEventType::RoomJoinRules, "").unwrap();
+        let now = services.room_context(&room_id, &[]).await.unwrap();
+        let rules = now.get(StateEventType::RoomJoinRules, "").unwrap().unwrap();
         assert_eq!(
             rules.event_id(),
             &*closed.0,
@@ -629,8 +629,8 @@ async fn the_context_has_a_membership_that_leaves_the_tips_alone(pool: sqlx::PgP
             .unwrap();
     };
     let in_context = async || {
-        let ctx = services.room_context(&room_id).await.unwrap();
-        ctx.membership(&alice).unwrap()
+        let ctx = services.room_context(&room_id, &[&alice]).await.unwrap();
+        ctx.membership(&alice).unwrap().unwrap()
     };
 
     services.leave_room(&room_id, &alice, None).await.unwrap();
@@ -668,6 +668,10 @@ async fn the_context_of_a_new_room_is_kept(pool: sqlx::PgPool) {
         .execute(&pool)
         .await
         .unwrap();
-    let ctx = services.room_context(&room_id).await.unwrap();
-    assert!(ctx.get(StateEventType::RoomJoinRules, "").is_some());
+    let ctx = services.room_context(&room_id, &[]).await.unwrap();
+    assert!(
+        ctx.get(StateEventType::RoomJoinRules, "")
+            .unwrap()
+            .is_some()
+    );
 }

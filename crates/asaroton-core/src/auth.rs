@@ -97,6 +97,18 @@ pub fn auth_types(pdu: &Pdu, rules: &RoomVersionRules) -> Result<Vec<(StateEvent
     .map_err(Error::Auth)
 }
 
+/// The same for an event that is still to be made.
+pub fn auth_types_for_new(
+    event_type: &ruma::events::TimelineEventType,
+    sender: &ruma::UserId,
+    state_key: Option<&str>,
+    content: &serde_json::value::RawValue,
+    rules: &RoomVersionRules,
+) -> Result<Vec<(StateEventType, String)>> {
+    auth_types_for_event(event_type, sender, state_key, content, &rules.authorization)
+        .map_err(Error::Auth)
+}
+
 /// Pick the auth events for a *new* event out of the current room state.
 ///
 /// Returns the event IDs for every auth type present in `state`; missing entries are skipped
@@ -109,8 +121,7 @@ pub fn select_auth_events(
     state: &StateMap,
     rules: &RoomVersionRules,
 ) -> Result<Vec<OwnedEventId>> {
-    let types = auth_types_for_event(event_type, sender, state_key, content, &rules.authorization)
-        .map_err(Error::Auth)?;
+    let types = auth_types_for_new(event_type, sender, state_key, content, rules)?;
     Ok(types
         .into_iter()
         .filter_map(|key| state.get(&key).cloned())

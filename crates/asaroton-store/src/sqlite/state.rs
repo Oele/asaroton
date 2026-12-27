@@ -355,6 +355,13 @@ impl StateStore for SqliteStore {
         read_current_pdus(&self.readers, room, None).await
     }
 
+    async fn current_state_pdus_but_members(&self, room: &RoomId) -> Result<Vec<StoredEvent>> {
+        // Written as two ranges of the primary key: `<>` would go through every member.
+        let but = "AND (c.event_type < ?2 OR c.event_type > ?2)";
+        let filter = (but, StateEventType::RoomMember.to_string());
+        read_current_pdus(&self.readers, room, Some(filter)).await
+    }
+
     async fn current_state_pdus_of_type(
         &self,
         room: &RoomId,

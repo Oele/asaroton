@@ -349,7 +349,7 @@ impl Services {
         target: &EventId,
         content: Value,
     ) -> Result<LocalEvent> {
-        let ctx = self.room_context(room_id).await?;
+        let ctx = self.room_context(room_id, &[]).await?;
         let target_ev = self.store.get_event(target).await?;
         let own = target_ev.as_ref().is_some_and(|t| t.pdu.sender() == sender);
         if !own && !power::can(&ctx.state, sender, "redact", &ctx.rules) {
@@ -413,9 +413,9 @@ impl Services {
 
     /// The room's current `history_visibility`, if it has one.
     async fn history_visibility(&self, room_id: &RoomId) -> Result<Option<String>> {
-        let ctx = self.room_context(room_id).await?;
+        let ctx = self.room_context(room_id, &[]).await?;
         Ok(ctx
-            .get(StateEventType::RoomHistoryVisibility, "")
+            .get(StateEventType::RoomHistoryVisibility, "")?
             .and_then(|p| serde_json::from_str::<Value>(p.content().get()).ok())
             .and_then(|v| {
                 v.get("history_visibility")

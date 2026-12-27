@@ -94,6 +94,7 @@ async fn read_group(
 
 enum PduFilter<'a> {
     All,
+    ButMembers,
     Type(&'a StateEventType),
     Keys(&'a [(StateEventType, String)]),
 }
@@ -105,6 +106,11 @@ async fn read_pdus(
 ) -> Result<Vec<StoredEvent>> {
     let restriction = match filter {
         PduFilter::All => "",
+        // Written as two ranges of the unique key: `<>` would go through every member.
+        PduFilter::ButMembers => {
+            "AND (s.type_hash < UNHEX(SHA2('m.room.member',256))
+                  OR s.type_hash > UNHEX(SHA2('m.room.member',256)))"
+        }
         PduFilter::Type(_) => "AND s.type_hash = UNHEX(SHA2(?,256)) AND s.event_type = ?",
         PduFilter::Keys(_) => KEY_FILTER,
     };
@@ -117,7 +123,7 @@ async fn read_pdus(
     .bind(room)
     .bind(room);
     match filter {
-        PduFilter::All => (),
+        PduFilter::All | PduFilter::ButMembers => (),
         PduFilter::Type(ty) => {
             let ty = ty.to_string().into_bytes();
             query = query.bind(ty.clone()).bind(ty);
@@ -253,6 +259,10 @@ impl StateStore for MySqlStore {
 
     async fn current_state_pdus(&self, room: &RoomId) -> Result<Vec<StoredEvent>> {
         read_pdus(self, room, PduFilter::All).await
+    }
+
+    async fn current_state_pdus_but_members(&self, room: &RoomId) -> Result<Vec<StoredEvent>> {
+        read_pdus(self, room, PduFilter::ButMembers).await
     }
 
     async fn current_state_pdus_of_type(

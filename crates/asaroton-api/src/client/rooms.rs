@@ -1000,7 +1000,7 @@ async fn may_name_room(
     user: &ruma::UserId,
 ) -> Result<bool> {
     use asaroton_service::rooms::power;
-    let ctx = services.room_context(room_id).await?;
+    let ctx = services.room_context(room_id, &[]).await?;
     let alias = ruma::events::TimelineEventType::RoomCanonicalAlias;
     Ok(power::user_power_level(&ctx.state, user, &ctx.rules)
         >= power::event_level(&ctx.state, &alias, true))

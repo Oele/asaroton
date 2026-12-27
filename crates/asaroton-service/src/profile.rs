@@ -85,9 +85,9 @@ impl Services {
             let result = async {
                 let content = self.member_content_for(user_id, "join", None).await?;
                 let _guard = self.lock_room(&room_id).await;
-                let mut ctx = self.room_context(&room_id).await?;
+                let mut ctx = self.room_context(&room_id, &[user_id]).await?;
                 // They may have left since the rooms were read, and a join would put them back.
-                if ctx.membership(user_id) != Some(MembershipState::Join) {
+                if ctx.membership(user_id)? != Some(MembershipState::Join) {
                     return Ok(());
                 }
                 let ev = crate::rooms::LocalEvent::new(

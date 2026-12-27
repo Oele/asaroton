@@ -130,6 +130,9 @@ pub(crate) async fn check(db: &dyn Store) {
     }
     room.member(user_id!("@guest:invited.test"), "invite").await;
     room.member(user_id!("@gone:left.test"), "leave").await;
+    room.set(ben, "a.before", "@ben:b.test", &json!({})).await;
+    room.set(ben, "m.room.topic", "", &json!({ "topic": "t" }))
+        .await;
     other.member(user_id!("@ann:other.test"), "join").await;
 
     let all = [address, large, small, port, long].map(ToString::to_string);
@@ -172,6 +175,16 @@ pub(crate) async fn check(db: &dyn Store) {
             "{server}"
         );
     }
+
+    // What there is of the state without its members, a state key that looks like one or not.
+    let rest = db.current_state_pdus_but_members(room.id).await.unwrap();
+    let mut rest: Vec<_> = (rest.iter())
+        .map(|e| e.pdu.event_type().to_string())
+        .collect();
+    rest.sort_unstable();
+    assert_eq!(rest, ["a.before", "m.room.topic"]);
+    let rest = db.current_state_pdus_but_members(other.id).await.unwrap();
+    assert!(rest.is_empty());
 
     // The last of a server goes, by an event of their own or with the state of the room.
     room.member(ben, "leave").await;

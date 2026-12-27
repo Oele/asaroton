@@ -5,7 +5,7 @@
 //! they need state resolution across forward extremities; local sends always build on the
 //! room's current state, which keeps this path simple and fast.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashSet, sync::Arc};
 
 use asaroton_core::{
     Pdu, auth,
@@ -13,14 +13,14 @@ use asaroton_core::{
     room_version,
 };
 use asaroton_store::{
-    CurrentStateDelta, EventState, PersistEvent, PersistedEvent, RedactionReach, RedactionRule,
-    StateDelta, StoredEvent,
+    CurrentStateDelta, CurrentStateEntry, EventState, PersistEvent, PersistedEvent, RedactionReach,
+    RedactionRule, StateDelta, StoredEvent,
 };
 use ruma::{
     CanonicalJsonObject, EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId,
     OwnedUserId, RoomId, UInt, UserId,
-    events::{StateEventType, TimelineEventType},
-    room_version_rules::{EventsReferenceFormatVersion, RoomVersionRules},
+    events::{StateEventType, TimelineEventType, room::member::MembershipState},
+    room_version_rules::RoomVersionRules,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -81,12 +81,16 @@ impl LocalEvent {
 }
 
 /// The room's current state loaded as PDUs, plus the room version rules.
+///
+/// Of the member events only those that were looked up: a room can have a hundred thousand, and
+/// an event is about one or two of them. See [`Services::look_up_members`].
 #[derive(Clone, Debug)]
 pub struct RoomContext {
     pub room_id: OwnedRoomId,
     pub version: ruma::RoomVersionId,
     pub rules: RoomVersionRules,
     pub state: StatePdus,
+    looked_up: LookedUp,
     pub state_group: Option<i64>,
     pub extremities: Vec<OwnedEventId>,
     /// The extremities as `prev_events` references, and the depth the next event gets: kept
@@ -101,6 +105,15 @@ pub struct RoomContext {
     pub brought_in: StateDelta,
     /// What `RoomContexts::times_forgotten` gave before this one was read.
     pub(crate) forgotten_before: u64,
+}
+
+/// Whose member events the state of a [`RoomContext`] has.
+#[derive(Clone, Debug)]
+enum LookedUp {
+    /// The room is being made, and all of its state is at hand.
+    Everybody,
+    /// These, also when there is none of them.
+    Users(HashSet<OwnedUserId>),
 }
 
 /// The largest content of an event of ours.
@@ -124,40 +137,96 @@ fn choose_prev_events<T>(mut deepest_first: Vec<T>) -> (Vec<T>, Vec<T>) {
 }
 
 impl RoomContext {
-    pub fn state_map(&self) -> asaroton_core::state::StateMap {
-        asaroton_core::state::state_map_from_pdus(self.state.values())
+    /// The context for the first event of a new room. Of how often it was forgotten, see
+    /// [`RoomContext::forgotten_before`].
+    pub(super) fn of_new_room(
+        room_id: OwnedRoomId,
+        version: ruma::RoomVersionId,
+        rules: RoomVersionRules,
+        forgotten_before: u64,
+    ) -> Self {
+        Self {
+            room_id,
+            version,
+            rules,
+            state: StatePdus::new(),
+            looked_up: LookedUp::Everybody,
+            state_group: None,
+            extremities: Vec::new(),
+            unreferenced: Vec::new(),
+            brought_in: StateDelta::new(),
+            prev_refs: Vec::new(),
+            next_depth: 1,
+            forgotten_before,
+        }
     }
 
-    pub fn get(&self, ty: StateEventType, key: &str) -> Option<&Pdu> {
-        self.state.get(&(ty, key.to_owned()))
+    /// A state event. For somebody's membership it is an error to ask when that user was not looked
+    /// up, as for [`Self::member`].
+    pub fn get(&self, ty: StateEventType, key: &str) -> Result<Option<&Pdu>> {
+        if ty == StateEventType::RoomMember {
+            let user = UserId::parse(key).map_err(|_| {
+                Error::internal(format!("the membership of {key}, which is no user ID"))
+            })?;
+            return self.member(&user);
+        }
+        Ok(self.state.get(&(ty, key.to_owned())))
     }
 
-    /// Events of the current state as `auth_events` references.
-    pub fn state_refs(&self, ids: &[OwnedEventId]) -> Vec<EventRef> {
-        let hashed = self.rules.events_reference_format == EventsReferenceFormatVersion::V1;
-        ids.iter()
-            .map(|id| {
-                hashed
-                    .then(|| self.state.values().find(|p| p.event_id() == id))
-                    .flatten()
-                    .map_or_else(
-                        || EventRef::from(id.clone()),
-                        |p| EventRef::to(p, &self.rules),
-                    )
-            })
-            .collect()
+    /// Whether the member event of `user`, or that there is none, is known here.
+    fn knows(&self, user: &UserId) -> bool {
+        match &self.looked_up {
+            LookedUp::Everybody => true,
+            LookedUp::Users(users) => users.contains(user),
+        }
     }
 
-    pub fn membership(
-        &self,
-        user: &ruma::UserId,
-    ) -> Option<ruma::events::room::member::MembershipState> {
-        let pdu = self.get(StateEventType::RoomMember, user.as_str())?;
-        let v: serde_json::Value = serde_json::from_str(pdu.content().get()).ok()?;
-        v.get("membership")
-            .and_then(|m| m.as_str())
-            .map(|m| m.to_owned().into())
+    /// The member event of a user who was looked up. It is an error to ask for another: they
+    /// would seem to have no membership, and somebody who is banned not to be.
+    pub fn member(&self, user: &UserId) -> Result<Option<&Pdu>> {
+        if !self.knows(user) {
+            return Err(Error::internal(format!(
+                "the membership of {user} in {} was not looked up",
+                self.room_id
+            )));
+        }
+        let key = (StateEventType::RoomMember, user.to_string());
+        Ok(self.state.get(&key))
     }
+
+    /// The membership of a user who was looked up.
+    pub fn membership(&self, user: &UserId) -> Result<Option<MembershipState>> {
+        let Some(pdu) = self.member(user)? else {
+            return Ok(None);
+        };
+        let content: Option<serde_json::Value> = serde_json::from_str(pdu.content().get()).ok();
+        Ok(content
+            .as_ref()
+            .and_then(|content| content.get("membership")?.as_str())
+            .map(|membership| membership.to_owned().into()))
+    }
+
+    /// Whether the room's state allows the event. Everybody whose membership counts for that has
+    /// to have been looked up.
+    pub fn check_allowed(&self, pdu: &Pdu) -> Result<()> {
+        for user in members_among(&auth::auth_types(pdu, &self.rules)?) {
+            self.member(&user)?;
+        }
+        auth::check_against_state(pdu, &self.rules, &self.state).map_err(|e| match e {
+            asaroton_core::Error::Auth(msg) => Error::forbidden(msg),
+            other => other.into(),
+        })
+    }
+}
+
+/// The users whose member events are among these state events.
+fn members_among(keys: &[(StateEventType, String)]) -> Vec<OwnedUserId> {
+    let members = keys
+        .iter()
+        .filter(|(ty, _)| *ty == StateEventType::RoomMember);
+    members
+        .filter_map(|(_, user)| UserId::parse(user).ok())
+        .collect()
 }
 
 impl Services {
@@ -211,13 +280,45 @@ impl Services {
         guard
     }
 
-    /// Load the room's version, rules and current state as PDUs.
+    /// Load the room's version, rules and current state as PDUs, with the memberships of `users`.
     ///
     /// Hot rooms: the context left behind by the last local write is reused as long as the
     /// room's forward extremities have not moved since. Every event that is taken into the room
     /// moves them, local or over federation; what else changes the room calls
     /// [`forget_room_context`](Self::forget_room_context).
-    pub async fn room_context(&self, room_id: &RoomId) -> Result<RoomContext> {
+    pub async fn room_context(&self, room_id: &RoomId, users: &[&UserId]) -> Result<RoomContext> {
+        let mut ctx = self.room_context_without_members(room_id).await?;
+        self.look_up_members(&mut ctx, users).await?;
+        Ok(ctx)
+    }
+
+    /// Adds the member events of `users` to the context. The caller holds the room lock, or
+    /// does not mind that the room goes on.
+    pub async fn look_up_members(&self, ctx: &mut RoomContext, users: &[&UserId]) -> Result<()> {
+        let mut wanted: Vec<_> = (users.iter())
+            .filter(|user| !ctx.knows(user))
+            .map(|user| (StateEventType::RoomMember, user.to_string()))
+            .collect();
+        wanted.sort_unstable_by(|a, b| a.1.cmp(&b.1));
+        wanted.dedup();
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let found = (self.store)
+            .current_state_pdus_for(&ctx.room_id, &wanted)
+            .await?;
+        for member in found {
+            if let Some((ty, key)) = member.pdu.state_tuple() {
+                ctx.state.insert((ty, key.to_owned()), member.pdu.clone());
+            }
+        }
+        if let LookedUp::Users(known) = &mut ctx.looked_up {
+            known.extend(users.iter().map(|user| (*user).to_owned()));
+        }
+        Ok(())
+    }
+
+    async fn room_context_without_members(&self, room_id: &RoomId) -> Result<RoomContext> {
         let cached = self.room_contexts.get(room_id);
         // A context that left extremities unreferenced is not reused: the next event has to
         // pick up some of those, which takes loading them.
@@ -253,8 +354,8 @@ impl Services {
             .ok_or_else(|| Error::not_found("This room is not known to this server."))?;
         let rules = room_version::rules(&info.room_version)?;
         let extremities = self.store.forward_extremities(room_id).await?;
-        let pdus = self.store.current_state_pdus(room_id).await?;
-        let mut state: StatePdus = HashMap::new();
+        let pdus = self.store.current_state_pdus_but_members(room_id).await?;
+        let mut state = StatePdus::new();
         for se in pdus {
             if let Some((ty, key)) = se.pdu.state_tuple() {
                 state.insert((ty, key.to_owned()), se.pdu.clone());
@@ -262,7 +363,7 @@ impl Services {
         }
         let mut prev_pdus = self.store.get_events(&extremities).await?;
         prev_pdus.sort_by_key(|e| std::cmp::Reverse(u64::from(e.pdu.depth())));
-        let state_group = self.group_of_state(&prev_pdus, &state).await?;
+        let state_group = self.group_of_state(&prev_pdus, room_id).await?;
         let (prev_pdus, left) = choose_prev_events(prev_pdus);
         let unreferenced: Vec<OwnedEventId> =
             left.iter().map(|e| e.pdu.event_id().to_owned()).collect();
@@ -283,6 +384,7 @@ impl Services {
             version: info.room_version,
             rules,
             state,
+            looked_up: LookedUp::Users(HashSet::new()),
             state_group,
             extremities,
             prev_refs,
@@ -293,9 +395,9 @@ impl Services {
         })
     }
 
-    /// The state group that holds the room's `state`, if one of its `tips` has it. Otherwise the
+    /// The state group that holds the room's state, if one of its `tips` has it. Otherwise the
     /// next event gets a new one, with a copy of the whole state.
-    async fn group_of_state(&self, tips: &[StoredEvent], state: &StatePdus) -> Result<Option<i64>> {
+    async fn group_of_state(&self, tips: &[StoredEvent], room_id: &RoomId) -> Result<Option<i64>> {
         /// How many different states are looked at.
         const LOOKED_AT: usize = 4;
         let mut groups: Vec<i64> = Vec::new();
@@ -310,12 +412,13 @@ impl Services {
         if let [only] = groups[..] {
             return Ok(Some(only));
         }
+        let state = event_ids(self.store.current_state(room_id).await?);
         for group in groups.into_iter().take(LOOKED_AT) {
             let entries = self.store.state_at_group(group).await?;
             let same = entries.len() == state.len()
                 && entries.into_iter().all(|entry| {
                     let event = state.get(&(entry.event_type, entry.state_key));
-                    event.map(Pdu::event_id) == Some(&*entry.event_id)
+                    event == Some(&entry.event_id)
                 });
             if same {
                 return Ok(Some(group));
@@ -324,10 +427,40 @@ impl Services {
         Ok(None)
     }
 
+    /// All of the state that the next event comes after, for a group of its own.
+    async fn whole_state(&self, ctx: &RoomContext) -> Result<StateDelta> {
+        if matches!(ctx.looked_up, LookedUp::Everybody) {
+            let state = asaroton_core::state::state_map_from_pdus(ctx.state.values());
+            return Ok(state.into_iter().collect());
+        }
+        let mut state = event_ids(self.store.current_state(&ctx.room_id).await?);
+        state.extend(ctx.brought_in.iter().cloned());
+        Ok(state.into_iter().collect())
+    }
+
+    /// The events of the room's state that authorise an event that is still to be made.
+    pub async fn select_auth_events(
+        &self,
+        ctx: &mut RoomContext,
+        event_type: &TimelineEventType,
+        sender: &UserId,
+        state_key: Option<&str>,
+        content: &CanonicalJsonObject,
+    ) -> Result<Vec<EventRef>> {
+        let content =
+            serde_json::value::RawValue::from_string(asaroton_core::canonical::to_string(content))?;
+        let keys = auth::auth_types_for_new(event_type, sender, state_key, &content, &ctx.rules)?;
+        let members = members_among(&keys);
+        self.look_up_members(ctx, &members.iter().map(|user| &**user).collect::<Vec<_>>())
+            .await?;
+        let events = keys.iter().filter_map(|key| ctx.state.get(key));
+        Ok(events.map(|pdu| EventRef::to(pdu, &ctx.rules)).collect())
+    }
+
     /// Build, authorise and persist a local event. Takes the room lock.
     pub async fn send_local_event(&self, ev: LocalEvent) -> Result<StoredEvent> {
         let _guard = self.lock_room(&ev.room_id).await;
-        let mut ctx = self.room_context(&ev.room_id).await?;
+        let mut ctx = self.room_context(&ev.room_id, &[&ev.sender]).await?;
         self.send_local_event_locked(&mut ctx, ev).await
     }
 
@@ -339,13 +472,17 @@ impl Services {
         mut ev: LocalEvent,
     ) -> Result<StoredEvent> {
         let sent = ev.sent_as.take();
-        let pdu = self.build_local_event_locked(ctx, ev)?;
+        let pdu = self.build_local_event_locked(ctx, ev).await?;
         self.refuse_second_annotation(&pdu).await?;
         self.persist_own_event_locked(ctx, pdu, sent, false).await
     }
 
     /// Build and authorise an event against the context without persisting it.
-    pub fn build_local_event_locked(&self, ctx: &RoomContext, ev: LocalEvent) -> Result<Pdu> {
+    pub async fn build_local_event_locked(
+        &self,
+        ctx: &mut RoomContext,
+        ev: LocalEvent,
+    ) -> Result<Pdu> {
         let rules = ctx.rules.clone();
         // Spec: events are at most 65536 bytes; leave headroom for hashes, signatures, ids.
         let content = asaroton_core::canonical::to_string(&ev.content);
@@ -362,17 +499,10 @@ impl Services {
         let depth = ctx.next_depth;
         let prev_refs = ctx.prev_refs.clone();
 
-        // auth events from current state
-        let content_raw = serde_json::value::RawValue::from_string(content)?;
-        let auth_ids = auth::select_auth_events(
-            &ev.event_type,
-            &ev.sender,
-            ev.state_key.as_deref(),
-            &content_raw,
-            &ctx.state_map(),
-            &rules,
-        )?;
-        let auth_refs = ctx.state_refs(&auth_ids);
+        let key = ev.state_key.as_deref();
+        let auth_refs = self
+            .select_auth_events(ctx, &ev.event_type, &ev.sender, key, &ev.content)
+            .await?;
 
         let mut builder = PduBuilder::new(ev.sender.clone(), ev.event_type.clone())
             .content_object(ev.content)
@@ -416,10 +546,7 @@ impl Services {
                     e.to_string(),
                 )
             })?;
-        auth::check_against_state(&pdu, &rules, &ctx.state).map_err(|e| match e {
-            asaroton_core::Error::Auth(msg) => Error::forbidden(msg),
-            other => other.into(),
-        })?;
+        ctx.check_allowed(&pdu)?;
         Ok(pdu)
     }
 
@@ -455,11 +582,14 @@ impl Services {
                 // replaces, and who may see it, is asked of the state before it.
                 let prev = match ctx.state_group {
                     Some(group) => Some(group),
-                    None if ctx.state.is_empty() => None,
                     None => {
-                        let before = ctx.state_map().into_iter().collect();
+                        let before = self.whole_state(ctx).await?;
                         let room = pdu.room_id();
-                        Some(self.store.create_state_group(room, None, &before).await?)
+                        if before.is_empty() {
+                            None
+                        } else {
+                            Some(self.store.create_state_group(room, None, &before).await?)
+                        }
                     }
                 };
                 (
@@ -479,7 +609,7 @@ impl Services {
                 None => (
                     EventState::New {
                         prev: None,
-                        delta: ctx.state_map().into_iter().collect(),
+                        delta: self.whole_state(ctx).await?,
                     },
                     None,
                 ),
@@ -518,6 +648,12 @@ impl Services {
 
         // update the in-memory context for the next event in this batch
         if let Some((ty, key)) = pdu.state_tuple() {
+            if ty == StateEventType::RoomMember
+                && let LookedUp::Users(known) = &mut ctx.looked_up
+                && let Ok(user) = UserId::parse(key)
+            {
+                known.insert(user);
+            }
             ctx.state.insert((ty, key.to_owned()), pdu.clone());
         }
         ctx.state_group = persisted.state_group;
@@ -614,6 +750,14 @@ impl Services {
     }
 }
 
+/// A state as the events that it has in each place.
+fn event_ids(entries: Vec<CurrentStateEntry>) -> asaroton_core::state::StateMap {
+    let entries = entries.into_iter();
+    entries
+        .map(|entry| ((entry.event_type, entry.state_key), entry.event_id))
+        .collect()
+}
+
 /// Whether the state changes in more than the event itself, as where branches of the history come
 /// together: then the users whose membership does.
 fn others_changed(delta: &CurrentStateDelta, event: &EventId) -> Option<Vec<OwnedUserId>> {
@@ -665,13 +809,29 @@ mod tests {
     use ruma::{
         RoomVersionId, event_id,
         events::{StateEventType, TimelineEventType},
-        room_id, server_name,
+        room_id, server_name, user_id,
     };
     use serde_json::json;
 
     use super::{
-        CurrentStateDelta, MAX_PREV_EVENTS, choose_prev_events, others_changed, redaction_rule,
+        CurrentStateDelta, LookedUp, MAX_PREV_EVENTS, RoomContext, choose_prev_events,
+        others_changed, redaction_rule,
     };
+
+    #[test]
+    fn who_was_not_looked_up_is_not_said_to_be_absent() {
+        let (known, other) = (user_id!("@known:x"), user_id!("@other:x"));
+        let version = RoomVersionId::V11;
+        let rules = room_version::rules(&version).unwrap();
+        let mut ctx = RoomContext::of_new_room(room_id!("!r:x").to_owned(), version, rules, 0);
+        ctx.looked_up = LookedUp::Users([known.to_owned()].into());
+        assert!(ctx.member(known).unwrap().is_none());
+        assert!(ctx.member(other).is_err() && ctx.membership(other).is_err());
+        let get = |user: &str| ctx.get(StateEventType::RoomMember, user);
+        assert!(get(known.as_str()).unwrap().is_none());
+        assert!(get(other.as_str()).is_err() && get("nobody").is_err());
+        assert!(ctx.get(StateEventType::RoomTopic, "").unwrap().is_none());
+    }
 
     #[test]
     fn a_state_event_changes_only_itself_unless_branches_come_together() {

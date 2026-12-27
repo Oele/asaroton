@@ -1045,8 +1045,10 @@ pub trait StateStore: Send + Sync {
         event_type: &StateEventType,
         state_key: &str,
     ) -> Result<Option<OwnedEventId>>;
-    /// Current state as full PDUs.
+    /// Current state as full PDUs. That is an event for everybody who ever was in the room.
     async fn current_state_pdus(&self, room_id: &RoomId) -> Result<Vec<StoredEvent>>;
+    /// The current state events but for the memberships (`m.room.member`).
+    async fn current_state_pdus_but_members(&self, room_id: &RoomId) -> Result<Vec<StoredEvent>>;
     /// The current state events of one type.
     async fn current_state_pdus_of_type(
         &self,

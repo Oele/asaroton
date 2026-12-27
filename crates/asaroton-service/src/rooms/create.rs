@@ -254,19 +254,12 @@ impl Services {
             OwnedRoomId::try_from("!pending").map_err(|e| Error::internal(e.to_string()))?
         };
 
-        let mut ctx = RoomContext {
-            room_id: provisional_room_id.clone(),
-            version: version.clone(),
-            rules: rules.clone(),
-            state: std::collections::HashMap::default(),
-            state_group: None,
-            extremities: Vec::new(),
-            unreferenced: Vec::new(),
-            brought_in: Vec::new(),
-            prev_refs: Vec::new(),
-            next_depth: 1,
-            forgotten_before: self.room_contexts.times_forgotten(&provisional_room_id),
-        };
+        let mut ctx = RoomContext::of_new_room(
+            provisional_room_id.clone(),
+            version.clone(),
+            rules.clone(),
+            self.room_contexts.times_forgotten(&provisional_room_id),
+        );
 
         // The create event needs the room row to exist for the store's version lookup. For v12
         // we only know the ID after building, so build first (no persistence), then register.
