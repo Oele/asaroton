@@ -249,9 +249,9 @@ IDs. For active users the importer copies the display name, avatar and any custo
 profile fields, including `m.tz`. It also copies sessions, keys, pushers, email addresses,
 dehydrated devices and thread subscriptions. Messages between devices that wait for another server,
 such as room keys, are sent by Asaroton in the same order. Events that a client scheduled come
-along; one whose time has passed is sent when Asaroton starts. An email address signs in when `asaroton.toml` has an
-`[email]` section. Uploads come along whoever made them, since a
-picture stays in its room when the account that sent it is deactivated. Clients
+along; one whose time has passed is sent when Asaroton starts. An email address signs in when
+`asaroton.toml` has an `[email]` section. Uploads come along whoever made them, since a picture
+stays in its room when the account that sent it is deactivated. Clients
 can finish a pending upload at its original MXC URI within Asaroton's 24-hour
 window, measured from the time the client reserved the ID on Synapse. The
 comparison script checks each user's counts of pending and completed uploads.
@@ -293,10 +293,12 @@ The import counts these at the end, if there are any:
   running until the queue is empty, if you can;
 - scheduled events that an application service gave a time of their own.
 
-Not counted: presence, typing notifications, unread counts (they are made anew from the read
-receipts), and statistics such as the daily active users. Settings in `homeserver.yaml` do not come
-along either; set what you need in `asaroton.toml`. When Synapse has a `pepper` in its
-`password_config`, the imported passwords do not work, and everybody needs a new one: sessions go on.
+Not counted: which experimental features Synapse switched on for single accounts, and which events
+other servers had missed: they fetch those when the next event in the room reaches them. Nor
+presence, typing notifications, unread counts (they are made anew from the read receipts), and
+statistics such as the daily active users. Settings in `homeserver.yaml` do not come along either;
+set what you need in `asaroton.toml`. When Synapse has a `pepper` in its `password_config`, the
+imported passwords do not work, and everybody needs a new one: sessions go on.
 
 ## Federation
 
