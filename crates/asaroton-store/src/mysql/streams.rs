@@ -64,7 +64,7 @@ impl MySqlStore {
         })
     }
 
-    pub async fn appservice_position(&self, appservice_id: &str) -> Result<i64> {
+    pub async fn appservice_position(&self, appservice_id: &str) -> Result<Option<i64>> {
         let service = appservice_id.as_bytes();
         Ok(sqlx::query_scalar(
             "SELECT stream_ordering FROM appservice_positions
@@ -73,8 +73,7 @@ impl MySqlStore {
         .bind(service)
         .bind(service)
         .fetch_optional(&self.pool)
-        .await?
-        .unwrap_or(0))
+        .await?)
     }
 
     pub async fn set_appservice_position(&self, appservice_id: &str, position: i64) -> Result<()> {

@@ -659,8 +659,8 @@ pub trait EventStore: Send + Sync {
         room_ids: &[OwnedRoomId],
         event_types: Option<&[String]>,
     ) -> Result<std::collections::HashMap<OwnedRoomId, StreamOrdering>>;
-    /// The last stream position delivered to an appservice (0 if none).
-    async fn appservice_position(&self, appservice_id: &str) -> Result<StreamOrdering>;
+    /// The last stream position delivered to an appservice; `None` for one that is new here.
+    async fn appservice_position(&self, appservice_id: &str) -> Result<Option<StreamOrdering>>;
     async fn set_appservice_position(
         &self,
         appservice_id: &str,

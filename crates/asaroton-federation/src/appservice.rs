@@ -198,6 +198,10 @@ async fn worker(services: Arc<Services>, a: Arc<Appservice>) {
     let services: &Services = &services;
     let mut rx = services.notifier.subscribe();
     let mut retry = MIN_RETRY;
+    while let Err(e) = start_at_now(services, &a).await {
+        tracing::warn!(appservice = %a.id, error = %e, "cannot tell where an appservice is in the event stream");
+        tokio::time::sleep(MIN_RETRY).await;
+    }
     let mut ephemeral = EphemeralCursor {
         typing: services.typing.position(),
         receipts: services
@@ -229,6 +233,16 @@ async fn worker(services: Arc<Services>, a: Arc<Appservice>) {
             }
         }
     }
+}
+
+/// An appservice that is new here is told what happens from now on, not what was here before.
+async fn start_at_now(services: &Services, a: &Appservice) -> ServiceResult<()> {
+    let store = &services.store;
+    if store.appservice_position(&a.id).await?.is_none() {
+        let now = store.stream_positions().await?.events;
+        store.set_appservice_position(&a.id, now).await?;
+    }
+    Ok(())
 }
 
 /// Send the next batch of interesting events; `Ok(true)` if there may be more.
@@ -290,9 +304,10 @@ async fn next_batch(
     cursor: EphemeralCursor,
 ) -> ServiceResult<Batch> {
     let position = services.store.appservice_position(&a.id).await?;
+    let position = position.unwrap_or_default();
     let open_key = open_transaction_key(a);
     let open_upto = services.store.appservice_position(&open_key).await?;
-    let open_upto = (open_upto > position).then_some(open_upto);
+    let open_upto = open_upto.filter(|upto| *upto > position);
     let events = services
         .store
         .events_for_appservices(position, open_upto, BATCH, &services.config.server_name)

@@ -117,7 +117,7 @@ impl EventStore for MySqlStore {
         Self::latest_stream_orderings(self, room_ids, event_types).await
     }
 
-    async fn appservice_position(&self, appservice_id: &str) -> Result<StreamOrdering> {
+    async fn appservice_position(&self, appservice_id: &str) -> Result<Option<StreamOrdering>> {
         Self::appservice_position(self, appservice_id).await
     }
 

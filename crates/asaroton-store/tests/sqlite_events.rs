@@ -122,7 +122,10 @@ impl Fixture {
 #[tokio::test]
 async fn appservice_cursors_survive_restart_independently() {
     let room = Fixture::open().await;
-    assert_eq!(room.store.appservice_position("bridge").await.unwrap(), 0);
+    assert_eq!(
+        room.store.appservice_position("bridge").await.unwrap(),
+        None
+    );
     room.store
         .set_appservice_position("bridge", 21)
         .await
@@ -137,8 +140,8 @@ async fn appservice_cursors_survive_restart_independently() {
         .unwrap();
     room.store.close().await;
     let db = SqliteStore::connect(&room.url).await.unwrap();
-    assert_eq!(db.appservice_position("bridge").await.unwrap(), 37);
-    assert_eq!(db.appservice_position("Bridge").await.unwrap(), 9);
+    assert_eq!(db.appservice_position("bridge").await.unwrap(), Some(37));
+    assert_eq!(db.appservice_position("Bridge").await.unwrap(), Some(9));
     assert_eq!(db.event_position().await.unwrap(), 1);
 }
 

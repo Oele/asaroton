@@ -172,7 +172,12 @@ async fn verify(db: &MySqlStore) {
         events[0].pdu.to_federation_json(),
         pending.to_federation_json()
     );
-    for (suffix, position) in [("A", -4), ("a", 43), ("A ", 19), ("a ", 0)] {
+    for (suffix, position) in [
+        ("A", Some(-4)),
+        ("a", Some(43)),
+        ("A ", Some(19)),
+        ("a ", None),
+    ] {
         assert_eq!(
             db.appservice_position(&service_id(suffix)).await.unwrap(),
             position

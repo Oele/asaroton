@@ -6,7 +6,8 @@ while; then it stops and its database is imported three times: straight into Pos
 SQLite and MySQL by way of a staging database. Checked for each: `compare-synapse.py` finds no
 differences, and the clients go on with the sessions they had on Synapse: rooms, messages, thread,
 redaction, search, alias, filter, account data, upload, keys, password and signing key. The room
-directory of an application service comes along when the configuration has its registration.
+directory of an application service comes along when the configuration has its registration, and
+the service goes on after the events that were imported.
 
 Needs a binary with both backends and Docker. SYNAPSE_IMAGE names another Synapse.
 """
@@ -233,6 +234,9 @@ def bring_over(source, data, kind, work, storages, left, key):
     check(done.returncode == 0 and "OK" in done.stdout, f"{kind}: compare-synapse.py finds no differences")
     if done.returncode:
         print(done.stdout[-3000:])
+    rows = subprocess.check_output(["psql", "-qXAt", compared.url, "-c", '''SELECT appservice_id, stream_ordering =
+        (SELECT max(stream_ordering) FROM events) FROM appservice_positions'''], text=True).split()
+    check(rows == ["bridge|t"], f"{kind}: the application service goes on after the events that came along ({rows})")
     hs = fedlab.Homeserver(work, [fedlab.Peer("unused")], server_name=NAME, extra_config=services)
     hs.storage_url = target.url
     try:

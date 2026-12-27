@@ -1165,14 +1165,14 @@ impl EventStore for PostgresStore {
         Ok(out)
     }
 
-    async fn appservice_position(&self, appservice_id: &str) -> Result<StreamOrdering> {
-        let row = sqlx::query(
+    async fn appservice_position(&self, appservice_id: &str) -> Result<Option<StreamOrdering>> {
+        let position = sqlx::query_scalar(
             "SELECT stream_ordering FROM appservice_positions WHERE appservice_id = $1",
-        )
-        .bind(appservice_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.map_or(0, |r| r.get::<i64, _>(0)))
+        );
+        Ok(position
+            .bind(appservice_id)
+            .fetch_optional(&self.pool)
+            .await?)
     }
 
     async fn set_appservice_position(
