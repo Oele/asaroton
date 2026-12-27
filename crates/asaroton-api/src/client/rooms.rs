@@ -1,6 +1,6 @@
 //! Room creation, membership, state and timeline endpoints.
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use asaroton_service::appservice::Appservice;
 use asaroton_service::directory::Wanted;
@@ -26,7 +26,7 @@ use ruma::{
     },
     api::client::{relations, search, threads},
     directory::RoomNetwork,
-    events::room::member::MembershipState,
+    events::{StateEventType, room::member::MembershipState},
     room::RoomType,
     serde::Raw,
 };
@@ -872,8 +872,12 @@ pub async fn event_context(
     if !services.event_visible_to(&ev, &sender.user_id).await? {
         return Err(Error::not_found("This event is unavailable."));
     }
-    let before = services.filter_visible(&sender.user_id, before).await?;
-    let after = services.filter_visible(&sender.user_id, after).await?;
+    let mut before = services.filter_visible(&sender.user_id, before).await?;
+    let mut after = services.filter_visible(&sender.user_id, after).await?;
+    // The filter is for what is around the event and for the state, not for the event itself.
+    let filter = super::sync::room_event_filter(&req.body.filter);
+    before.retain(|e| filter.allows(e));
+    after.retain(|e| filter.allows(e));
     let mut resp = get_context::v3::Response::new();
     resp.start = Some(start.to_string());
     resp.end = Some(end.to_string());
@@ -899,14 +903,22 @@ pub async fn event_context(
         .iter()
         .map(raw)
         .collect::<Result<Vec<_>>>()?;
-    let state = services
-        .room_state_beside_events(&req.body.room_id, &sender.user_id)
-        .await?;
+    // The state is that of the last event that is shown.
+    let last = StreamToken(after.last().unwrap_or(&ev).stream_ordering);
     let lazily = loads_members_lazily(&req.body.filter);
-    let shown = || before.iter().chain(std::iter::once(&ev)).chain(&after);
-    resp.state = state
+    let shown = before.iter().chain([&ev]).chain(&after);
+    let senders: HashSet<&str> = shown.map(|e| e.pdu.sender().as_str()).collect();
+    let state = services
+        .room_state_beside_events_at(&req.body.room_id, &sender.user_id, last, &|kind, key| {
+            !lazily || *kind != StateEventType::RoomMember || senders.contains(key)
+        })
+        .await?;
+    // It can be superseded: an erased account's goes out as its redacted copy.
+    let copies = services.state_copies_for(&sender.user_id, &state).await?;
+    resp.state = copies
+        .unwrap_or(state)
         .iter()
-        .filter(|e| !lazily || !is_member(e) || is_member_of_senders(e, shown()))
+        .filter(|e| filter.allows(e))
         .map(|e| raw(&client_event(e)))
         .collect::<Result<Vec<_>>>()?;
     Ok(resp)
@@ -2022,47 +2034,41 @@ pub async fn timestamp_to_event(
         ruma::api::Direction::Backward => Direction::Backwards,
     };
     let ts = i64::try_from(u64::from(req.body.ts.0)).unwrap_or(i64::MAX);
-    let local = services
-        .store
-        .event_at_timestamp(&req.body.room_id, ts, dir)
-        .await?
-        .map(|ev| {
-            (
-                ev.pdu.event_id().to_owned(),
-                u64::from(ev.pdu.origin_server_ts().0),
-            )
-        });
+    let time = |ev: &StoredEvent| i64::from(ev.pdu.origin_server_ts().0);
+    let (room_id, user) = (&req.body.room_id, &sender.user_id);
+    let local = services.event_near(room_id, user, ts, dir).await?;
     // Other servers may know history we never fetched; take their answer when it is
-    // closer to the requested time than ours.
-    let wanted = u64::from(req.body.ts.0);
-    let exact = local.as_ref().is_some_and(|(_, t)| *t == wanted);
-    let best = if exact {
-        local
-    } else {
-        let remote = (services.federation())
-            .remote_timestamp_to_event(&sender.user_id, &req.body.room_id, wanted, dir)
+    // closer to the requested time than ours, and an event that the user may see.
+    let mut remote = None;
+    if local.as_ref().is_none_or(|ev| time(ev) != ts) {
+        let told = (services.federation())
+            .remote_timestamp_to_event(user, room_id, u64::from(req.body.ts.0), dir)
             .await
             .ok()
             .flatten();
-        match (local, remote) {
-            (Some(l), Some(r)) => {
-                let closer = match dir {
-                    Direction::Forwards => r.1 < l.1,
-                    Direction::Backwards => r.1 > l.1,
-                };
-                Some(if closer { r } else { l })
-            }
-            (l, r) => l.or(r),
+        if let Some((event_id, _)) = told
+            && let Some(ev) = services.store.get_event(&event_id).await?
+            && ev.pdu.room_id() == room_id
+            && !(ev.outlier || ev.soft_failed || ev.pdu.rejected())
+            && services.event_visible_to(&ev, user).await?
+        {
+            remote = Some(ev);
         }
+    }
+    let nearest = match dir {
+        Direction::Forwards => (local.into_iter().chain(remote))
+            .filter(|ev| time(ev) >= ts)
+            .min_by_key(time),
+        // Of two at the same time, our own.
+        Direction::Backwards => (remote.into_iter().chain(local))
+            .filter(|ev| time(ev) <= ts)
+            .max_by_key(time),
     };
-    let (event_id, origin_server_ts) =
-        best.ok_or_else(|| Error::not_found("No event found in that direction."))?;
+    let ev = nearest.ok_or_else(|| Error::not_found("No event found in that direction."))?;
     Ok(
         ruma::api::client::room::get_event_by_timestamp::v1::Response::new(
-            event_id,
-            ruma::MilliSecondsSinceUnixEpoch(
-                ruma::UInt::try_from(origin_server_ts).unwrap_or(ruma::UInt::MAX),
-            ),
+            ev.pdu.event_id().to_owned(),
+            ev.pdu.origin_server_ts(),
         ),
     )
 }

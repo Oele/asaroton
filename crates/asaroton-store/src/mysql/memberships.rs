@@ -75,6 +75,45 @@ impl MySqlStore {
         ).bind(room).bind(room).fetch_one(&self.pool).await?)
     }
 
+    pub async fn member_counts(&self, room: &RoomId) -> Result<(i64, i64)> {
+        let room = room.as_str().as_bytes();
+        Ok(sqlx::query_as(
+            "SELECT COUNT(CASE WHEN CAST(m.membership AS BINARY)=_binary'join' THEN 1 END),
+                    COUNT(CASE WHEN CAST(m.membership AS BINARY)=_binary'invite' THEN 1 END)
+             FROM rooms r JOIN room_memberships m ON m.room_pk=r.id
+             WHERE r.room_hash=UNHEX(SHA2(?,256)) AND r.room_id=?",
+        )
+        .bind(room)
+        .bind(room)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    pub async fn first_members(
+        &self,
+        room: &RoomId,
+        memberships: &[&str],
+        except: &UserId,
+        limit: i64,
+    ) -> Result<Vec<Membership>> {
+        let room = room.as_str().as_bytes();
+        let wanted = vec!["CAST(? AS BINARY)"; memberships.len()].join(",");
+        let sql = format!(
+            "{MEMBERSHIPS} WHERE r.room_hash=UNHEX(SHA2(?,256)) AND r.room_id=? AND m.user_id<>?
+               AND CAST(m.membership AS BINARY) IN ({wanted})
+             ORDER BY m.stream_ordering, m.user_id LIMIT ?"
+        );
+        let mut query = sqlx::query_as::<_, MembershipRow>(sqlx::AssertSqlSafe(sql))
+            .bind(room)
+            .bind(room)
+            .bind(except.as_str().as_bytes());
+        for membership in memberships {
+            query = query.bind(*membership);
+        }
+        let rows = query.bind(limit).fetch_all(&self.pool).await?;
+        rows.into_iter().map(Membership::try_from).collect()
+    }
+
     pub async fn users_sharing_rooms_with(&self, user: &UserId) -> Result<Vec<OwnedUserId>> {
         let user = user.as_str().as_bytes();
         let ids: Vec<String> = sqlx::query_scalar(

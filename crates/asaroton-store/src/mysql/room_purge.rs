@@ -17,7 +17,9 @@ const SELECTED: &str = "e.room_pk=? AND (? IS NULL OR
 
 impl MySqlStore {
     pub async fn purge_room(&self, room: &RoomId) -> Result<()> {
+        let noted = self.state_changes.write_all(room);
         self.purge_room_events(room, None).await?;
+        noted.done(0);
         Ok(())
     }
 

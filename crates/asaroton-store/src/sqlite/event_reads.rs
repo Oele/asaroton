@@ -156,31 +156,37 @@ impl SqliteStore {
         )
     }
 
-    pub async fn event_at_timestamp(
+    pub async fn events_by_time(
         &self,
         room: &RoomId,
-        ts: i64,
+        from: (i64, StreamOrdering),
         direction: Direction,
-    ) -> Result<Option<StoredEvent>> {
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>> {
+        // The time stands by itself too: that is where reading the index begins.
         let clause = match direction {
             Direction::Forwards => {
-                "WHERE e.room_id = ? AND e.origin_server_ts >= ?
-                AND NOT e.rejected AND NOT e.outlier AND NOT e.soft_failed
-                ORDER BY e.origin_server_ts ASC, e.stream_ordering ASC LIMIT 1"
+                "e.origin_server_ts >= ?2 AND (e.origin_server_ts > ?2 OR e.stream_ordering >= ?3)
+                ORDER BY e.origin_server_ts, e.stream_ordering"
             }
             Direction::Backwards => {
-                "WHERE e.room_id = ? AND e.origin_server_ts <= ?
-                AND NOT e.rejected AND NOT e.outlier AND NOT e.soft_failed
-                ORDER BY e.origin_server_ts DESC, e.stream_ordering DESC LIMIT 1"
+                "e.origin_server_ts <= ?2 AND (e.origin_server_ts < ?2 OR e.stream_ordering <= ?3)
+                ORDER BY e.origin_server_ts DESC, e.stream_ordering DESC"
             }
         };
-        sqlx::query_as::<_, EventRow>(event_select(clause))
-            .bind(room.as_str())
-            .bind(ts)
-            .fetch_optional(&self.readers)
-            .await?
-            .map(StoredEvent::try_from)
-            .transpose()
+        let rows = sqlx::query_as::<_, EventRow>(AssertSqlSafe(format!(
+            "SELECT {EVENT_COLUMNS} FROM events e INDEXED BY events_room_time_idx
+             JOIN rooms r USING (room_id)
+             WHERE e.room_id = ?1 AND NOT e.rejected AND NOT e.outlier AND NOT e.soft_failed
+             AND {clause} LIMIT ?4"
+        )))
+        .bind(room.as_str())
+        .bind(from.0)
+        .bind(from.1)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.readers)
+        .await?;
+        decoded(rows)
     }
 
     pub async fn rejected_timeline_events(

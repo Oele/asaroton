@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, HashMap};
 use ruma::{OwnedRoomId, RoomId};
 use sqlx::{AssertSqlSafe, types::Json};
 
-use super::{EVENTS, MySqlStore, ROOM, VISIBLE, decoded, event_query, room_id};
+use super::{EVENT_COLUMNS, EVENTS, MySqlStore, ROOM, VISIBLE, decoded, event_query, room_id};
 use crate::{Direction, Result, StoredEvent, StreamOrdering, history, postgres::EventRow};
 
 const REQUESTED_ROOMS: &str =
@@ -76,31 +76,39 @@ impl MySqlStore {
         ))).bind(room).bind(room).bind(from).bind(to).fetch_one(&self.pool).await?)
     }
 
-    pub async fn event_at_timestamp(
+    pub async fn events_by_time(
         &self,
         room: &RoomId,
-        ts: i64,
+        from: (i64, StreamOrdering),
         direction: Direction,
-    ) -> Result<Option<StoredEvent>> {
-        let order = match direction {
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>> {
+        // The time stands by itself too: that is where reading the index begins.
+        let clause = match direction {
             Direction::Forwards => {
-                "e.origin_server_ts >= ? ORDER BY e.origin_server_ts, e.stream_ordering"
+                "e.origin_server_ts >= ? AND (e.origin_server_ts > ? OR e.stream_ordering >= ?)
+                ORDER BY e.origin_server_ts, e.stream_ordering"
             }
             Direction::Backwards => {
-                "e.origin_server_ts <= ? ORDER BY e.origin_server_ts DESC, e.stream_ordering DESC"
+                "e.origin_server_ts <= ? AND (e.origin_server_ts < ? OR e.stream_ordering <= ?)
+                ORDER BY e.origin_server_ts DESC, e.stream_ordering DESC"
             }
         };
         let room = room.as_str().as_bytes();
-        sqlx::query_as::<_, EventRow>(event_query(&format!(
-            "WHERE {ROOM} AND {VISIBLE} AND {order} LIMIT 1"
+        let rows = sqlx::query_as::<_, EventRow>(AssertSqlSafe(format!(
+            "SELECT STRAIGHT_JOIN {EVENT_COLUMNS}
+             FROM rooms r JOIN events e FORCE INDEX (room_time) ON e.room_pk = r.id
+             WHERE {ROOM} AND {VISIBLE} AND {clause} LIMIT ?"
         )))
         .bind(room)
         .bind(room)
-        .bind(ts)
-        .fetch_optional(&self.pool)
-        .await?
-        .map(StoredEvent::try_from)
-        .transpose()
+        .bind(from.0)
+        .bind(from.0)
+        .bind(from.1)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await?;
+        decoded(rows)
     }
 
     pub async fn rooms_once_closed(&self, rooms: &[OwnedRoomId]) -> Result<Vec<OwnedRoomId>> {

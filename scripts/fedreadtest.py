@@ -7,11 +7,14 @@ see (tracker #98).
   redacted, one sent after in full.
 - `/event_auth/{roomId}/{eventId}` answers only for an event in `roomId`: the mock server, a
   member of one room, cannot read the auth chain of an event in another room it is not in.
+- `/timestamp_to_event/{roomId}` passes over what the mock server may not see, up to a number of
+  events, and a user here does not get what another server names if they may not see it.
 
 Needs what scripts/fedlab.py needs. Takes a few seconds.
 
 Usage: scripts/fedreadtest.py [--keep]
 """
+import re
 import urllib.parse
 import uuid
 
@@ -63,6 +66,61 @@ def run(hs, peers):
     st, r = mock.fed(hs.fed, "GET", f"/_matrix/federation/v1/event_auth/{q(shared)}/{q(elsewhere)}", None)
     check(st == 404 and not r.get("auth_chain"),
           f"/event_auth naming the shared room but an event of another room: 404, no auth chain ({st}, {len(r.get('auth_chain', []))} events)")
+
+    def told(who, event):
+        st, r = hs.req("GET", f"/_matrix/client/v3/rooms/{q(shared)}/event/{q(event)}", None, who)
+        return r["origin_server_ts"]
+
+    def near(ts, direction):
+        st, r = mock.fed(hs.fed, "GET", f"/_matrix/federation/v1/timestamp_to_event/{q(shared)}?ts={ts}&dir={direction}", None)
+        return st, r.get("event_id")
+
+    state = {(e["type"], e["state_key"]): e["event_id"] for e in hs.req("GET", f"/_matrix/client/v3/rooms/{q(shared)}/state", None, token)[1]}
+    joined, closed = state["m.room.member", f"@bob:{mock.name}"], state["m.room.history_visibility", ""]
+    check(near(told(token, after), "f") == (200, after), "/timestamp_to_event: a message after the join is found")
+    st, found = near(told(token, before), "f")
+    check((st, found) == (200, joined), f"one from before it is not, but the join ({st}, {found == joined})")
+    st, found = near(told(token, before), "b")
+    check((st, found) == (200, closed), f"nor going back, but the event that closed the room ({st}, {found == closed})")
+
+    carol, c = hs.register("carol")
+    st, r = hs.req("POST", f"/_matrix/client/v3/join/{q(shared)}", {}, c)
+    assert st == 200, r
+    said = say(shared, "for carol too")
+    asked = []
+
+    def moment(handler, m):
+        asked.append(m)
+        handler.answer(200, {"event_id": after, "origin_server_ts": told(token, after)})
+
+    mock.routes.append((re.compile(r"/_matrix/federation/v1/timestamp_to_event/"), moment))
+    ts = told(token, after) - 1
+    find = lambda who: hs.req("GET", f"/_matrix/client/v1/rooms/{q(shared)}/timestamp_to_event?ts={ts}&dir=f", None, who)[1].get("event_id")
+    here = {e["state_key"]: e["event_id"] for e in hs.req("GET", f"/_matrix/client/v3/rooms/{q(shared)}/state", None, token)[1] if e["type"] == "m.room.member"}
+    check(find(token) in (after, joined) and find(c) == here[carol] and asked, f"who joined later does not get the event that another server names, but their own join ({len(asked)} asked)")
+
+    # The other way round: what another server names is nearer, and by somebody she ignores.
+    dave, d = hs.register("dave")
+    st, r = hs.req("POST", f"/_matrix/client/v3/join/{q(shared)}", {}, d)
+    assert st == 200, r
+    st, r = hs.req("PUT", f"/_matrix/client/v3/rooms/{q(shared)}/send/m.room.message/d", {"msgtype": "m.text", "body": "noise"}, d)
+    after, wanted = r["event_id"], say(shared, "after the noise")
+    ts = told(token, after) - 1
+    named = len(asked)
+    check(find(c) == after and len(asked) > named, "she gets the event of somebody that another server names")
+    st, r = hs.req("PUT", f"/_matrix/client/v3/user/{q(carol)}/account_data/m.ignored_user_list", {"ignored_users": {dave: {}}}, c)
+    assert st == 200, r
+    named = len(asked)
+    check(find(c) == wanted and len(asked) > named, "and once she ignores them the one after it, also if another server names theirs")
+
+    crowd = room("joined")
+    many = [say(crowd, str(n)) for n in range(110)]
+    mock.join(hs.fed, crowd, "bob")
+    shared = crowd
+    st, found = near(told(token, many[50]), "f")
+    check(st == 200 and found not in many, f"sixty hidden messages are passed over ({st})")
+    st, found = near(told(token, many[0]), "f")
+    check(st == 404, f"and after a hundred the search ends ({st})")
 
 
 if __name__ == "__main__":

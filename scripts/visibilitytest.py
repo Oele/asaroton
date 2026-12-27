@@ -19,6 +19,9 @@ one that shows its members who is invited:
   * `/search` finds nothing in what is hidden, and neither its count nor its pages say that there
     was something; the events around a result are those that the searcher may see;
   * a member sees all of this, as before;
+  * who knocks on a room that anybody may read, reads on;
+  * `/timestamp_to_event` names the nearest event that the user may see, and not by a user that
+    they ignore;
   * a message counts as a reply, an edit or a reference only in the room of what it answers, and
     a deletion works only there.
 
@@ -300,6 +303,60 @@ def run(hs, peers):
                   f"{name} has nothing of a room that is {visibility} ({ {k: v.get('count', '') for k, v in found.items()} })")
         st, found = threads(elsewhere, a)
         check(st == 200 and not found, f"and that room has no thread of this one ({st}, {len(found)})")
+
+    print("-- knocking on a room")
+    for visibility, readable in (("world_readable", True), ("shared", False)):
+        there, path = create(initial_state=[
+            {"type": "m.room.join_rules", "state_key": "", "content": {"join_rule": "knock"}},
+            {"type": "m.room.history_visibility", "state_key": "", "content": {"history_visibility": visibility}}])
+        said = say(path, "hello outside")
+        reads = {what: f"{path}/{what}" for what in ("messages?dir=b", "state", "members", f"event/{quote(said)}", f"context/{quote(said)}")}
+        look = lambda: {what.split("/")[0].split("?")[0]: hs.req("GET", read, None, f)[0] for what, read in reads.items()}
+        before = look()
+        call("POST", f"{API}/knock/{quote(there)}", {}, f)
+        during = look()
+        call("POST", f"{path}/leave", {}, f)
+        withdrawn = look()
+        call("POST", f"{path}/forget", {}, f)
+        forgotten = look()
+        check({status == 200 for status in before.values()} == {readable} and during == before, f"{visibility}: a knock changes nothing about what Frank may read ({before}, then {during})")
+        if readable:
+            check(withdrawn == before and 200 not in forgotten.values(), f"nor does taking it back, until he forgets the room ({withdrawn}, {forgotten})")
+
+    print("-- the event of a moment")
+    room, here = create(preset="public_chat", initial_state=[
+        {"type": "m.room.history_visibility", "state_key": "", "content": {"history_visibility": "joined"}}])
+    when = lambda event: call("GET", f"{here}/event/{quote(event)}", None, a)["origin_server_ts"]
+
+    def near(ts, direction, token):
+        st, r = hs.req("GET", f"{here.replace('/v3/', '/v1/')}/timestamp_to_event?ts={ts}&dir={direction}", None, token)
+        if st == 200:
+            check(r["origin_server_ts"] == when(r["event_id"]), "the time is that of the event")
+        return r.get("event_id", st)
+
+    def membership(what, token):
+        call("POST", f"{here}/{what}", {}, token)
+        return call("GET", f"{here}/state/m.room.member/{quote(bob)}?format=event", None, a)["event_id"]
+
+    early = [say(here, str(n)) for n in range(30)]
+    closed = call("GET", f"{here}/state/m.room.history_visibility/?format=event", None, a)["event_id"]
+    came = membership("join", b)
+    heard = say(here, "Bob is here")
+    left = membership("leave", b)
+    missed = [say(here, str(n)) for n in range(3)]
+    again = membership("join", b)
+    late = say(here, "Bob is back")
+    for what, ts, direction, for_alice, for_bob in (
+            ("before he came, on", when(early[0]), "f", early[0], came), ("before he came, back", when(early[-1]), "b", early[-1], closed),
+            ("when he was there", when(heard), "f", heard, heard), ("when he was gone, on", when(missed[1]), "f", missed[1], again),
+            ("when he was gone, back", when(missed[1]), "b", missed[1], left), ("later", when(late) + 5000, "b", late, late), ("later, on", when(late) + 5000, "f", 404, 404)):
+        got = near(ts, direction, a), near(ts, direction, b)
+        check(got == (for_alice, for_bob), f"{what}: the nearest event for each of them ({got[0] == for_alice}, {got[1] == for_bob})")
+    call("POST", f"{here}/join", {}, d)
+    noise = say(here, "noise", d)
+    after = say(here, "after the noise")
+    call("PUT", f"{API}/user/{quote(bob)}/account_data/m.ignored_user_list", {"ignored_users": {dave: {}}}, b)
+    check(near(when(noise), "f", b) == after and near(when(noise), "f", a) == noise, "a message by an ignored user is passed over")
 
 
 if __name__ == "__main__":

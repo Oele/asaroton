@@ -240,6 +240,20 @@ impl RoomStore for MySqlStore {
         Self::joined_member_count(self, room_id).await
     }
 
+    async fn member_counts(&self, room_id: &RoomId) -> Result<(i64, i64)> {
+        Self::member_counts(self, room_id).await
+    }
+
+    async fn first_members(
+        &self,
+        room_id: &RoomId,
+        memberships: &[&str],
+        except: &UserId,
+        limit: i64,
+    ) -> Result<Vec<Membership>> {
+        Self::first_members(self, room_id, memberships, except, limit).await
+    }
+
     async fn users_sharing_rooms_with(&self, user_id: &UserId) -> Result<Vec<OwnedUserId>> {
         Self::users_sharing_rooms_with(self, user_id).await
     }

@@ -397,15 +397,17 @@ impl Services {
             if m.forgotten {
                 return Ok(false);
             }
-            return Ok(matches!(
+            if matches!(
                 m.membership,
                 MembershipState::Join
                     | MembershipState::Leave
                     | MembershipState::Invite
                     | MembershipState::Ban
-            ));
+            ) {
+                return Ok(true);
+            }
         }
-        // World-readable rooms.
+        // World-readable rooms: also for who knocks on one, as for who never did.
         Ok(self.history_visibility(room_id).await?.as_deref() == Some("world_readable"))
     }
 
@@ -539,7 +541,7 @@ impl Services {
         })
     }
 
-    /// `/context`: events around one event.
+    /// `/context`: up to `limit` events around one event, half of them on each side.
     pub async fn context(
         &self,
         room_id: &RoomId,
@@ -562,13 +564,14 @@ impl Services {
             .await?
             .filter(|e| e.pdu.room_id() == room_id && !e.outlier && !e.soft_failed)
             .ok_or_else(|| Error::not_found("This event is unavailable."))?;
-        let half = limit.clamp(1, 1000).div_ceil(2);
+        let limit = limit.min(1000);
+        let half = limit / 2;
         let at = ev.stream_ordering;
         let before = self
             .page_without_holes(room_id, at, None, Direction::Backwards, half)
             .await?;
         let after = self
-            .page_without_holes(room_id, at, None, Direction::Forwards, half)
+            .page_without_holes(room_id, at, None, Direction::Forwards, limit - half)
             .await?;
         let start = StreamToken(
             before
@@ -627,6 +630,39 @@ impl Services {
             }) => Ok(Vec::new()),
             state => state,
         }
+    }
+
+    /// The same as of `at`, the position of the last of those events (see `room_state_at`), and
+    /// of that state only what `wanted` picks by its type and state key.
+    pub async fn room_state_beside_events_at(
+        &self,
+        room_id: &RoomId,
+        user: &UserId,
+        at: StreamToken,
+        wanted: &(dyn Fn(&StateEventType, &str) -> bool + Sync),
+    ) -> Result<Vec<StoredEvent>> {
+        let group = match self.readable_state_group(room_id, user, at).await {
+            Err(Error::Matrix {
+                status: http::StatusCode::FORBIDDEN,
+                ..
+            }) => return Ok(Vec::new()),
+            group => group?,
+        };
+        let Some(group) = group else {
+            let mut state = self.room_state_beside_events(room_id, user).await?;
+            state.retain(|e| {
+                let key = e.pdu.state_key().unwrap_or_default();
+                wanted(&e.pdu.event_type().to_string().into(), key)
+            });
+            return Ok(state);
+        };
+        // By their IDs first: the members of a large room are not read to be left out.
+        let ids: Vec<_> = (self.store.state_at_group(group).await?)
+            .into_iter()
+            .filter(|e| wanted(&e.event_type, &e.state_key))
+            .map(|e| e.event_id)
+            .collect();
+        Ok(self.store.get_events(&ids).await?)
     }
 
     /// Which state of a room `user` may read, going by their membership in it.
@@ -795,6 +831,51 @@ impl Sight {
     }
 }
 
+/// How many events [`Services::event_near`] looks at.
+const MOST_LOOKED_AT: usize = 500;
+
+/// The events of a room's timeline by the time that they say, from a moment on and page by page,
+/// for who looks for the nearest one that somebody may see. It ends after a number of events:
+/// whether each may be seen can take a look at the state of the room then.
+#[derive(Debug)]
+pub struct NearestFirst<'a> {
+    room_id: &'a RoomId,
+    from: (i64, asaroton_store::StreamOrdering),
+    direction: Direction,
+    left: usize,
+}
+
+impl<'a> NearestFirst<'a> {
+    pub fn new(room_id: &'a RoomId, ts: i64, direction: Direction, most: usize) -> Self {
+        Self {
+            room_id,
+            from: (ts, direction.first_position()),
+            direction,
+            left: most,
+        }
+    }
+
+    /// The next page; empty at the end.
+    pub async fn next(&mut self, services: &Services) -> Result<Vec<StoredEvent>> {
+        let limit = self.left.min(20);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let page = (services.store)
+            .events_by_time(self.room_id, self.from, self.direction, limit)
+            .await?;
+        self.left -= limit;
+        if let Some(last) = page.last() {
+            let next = match self.direction {
+                Direction::Forwards => last.stream_ordering.saturating_add(1),
+                Direction::Backwards => last.stream_ordering.saturating_sub(1),
+            };
+            self.from = (last.pdu.origin_server_ts().0.into(), next);
+        }
+        Ok(page)
+    }
+}
+
 /// What one user may see of a room.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RoomSight {
@@ -874,10 +955,46 @@ impl Services {
     /// Whether `user` may see `ev` under the room's history visibility rules, and does not
     /// ignore its sender (see `sent_by_ignored`).
     pub async fn event_visible_to(&self, ev: &StoredEvent, user: &UserId) -> Result<bool> {
-        if sent_by_ignored(ev, &self.ignored_users(user).await?) {
-            return Ok(false);
+        let ignored = self.ignored_users(user).await?;
+        self.shown_to(ev, user, &ignored, &mut Sight::default())
+            .await
+    }
+
+    /// What [`Self::event_visible_to`] says, for one of several events.
+    async fn shown_to(
+        &self,
+        ev: &StoredEvent,
+        user: &UserId,
+        ignored: &std::collections::HashSet<ruma::OwnedUserId>,
+        sight: &mut Sight,
+    ) -> Result<bool> {
+        Ok(!sent_by_ignored(ev, ignored) && self.in_sight(ev, user, sight).await?)
+    }
+
+    /// The event of the room's timeline nearest to `ts` in this direction, of those that `user`
+    /// may see. Those that they may not see are passed over, but no more than a number of them:
+    /// then there is no answer.
+    pub async fn event_near(
+        &self,
+        room_id: &RoomId,
+        user: &UserId,
+        ts: i64,
+        direction: Direction,
+    ) -> Result<Option<StoredEvent>> {
+        let ignored = self.ignored_users(user).await?;
+        let mut sight = Sight::default();
+        let mut nearest = NearestFirst::new(room_id, ts, direction, MOST_LOOKED_AT);
+        loop {
+            let page = nearest.next(self).await?;
+            if page.is_empty() {
+                return Ok(None);
+            }
+            for ev in page {
+                if self.shown_to(&ev, user, &ignored, &mut sight).await? {
+                    return Ok(Some(ev));
+                }
+            }
         }
-        self.in_sight(ev, user, &mut Sight::default()).await
     }
 
     /// What `user` may see of the room by being in it.
@@ -1191,6 +1308,19 @@ impl Services {
         user: &UserId,
         at: StreamToken,
     ) -> Result<Vec<StoredEvent>> {
+        match self.readable_state_group(room_id, user, at).await? {
+            Some(group) => self.state_events_at(group).await,
+            None => self.room_state(room_id, user).await,
+        }
+    }
+
+    /// The state of [`Self::room_state_at`]; `None` if it is that of `room_state`.
+    async fn readable_state_group(
+        &self,
+        room_id: &RoomId,
+        user: &UserId,
+        at: StreamToken,
+    ) -> Result<Option<asaroton_store::StateGroupId>> {
         self.require_state_readable(room_id, user).await?;
         let bound = match self.state_after_leaving(room_id, user).await? {
             StateAfterLeaving::Current => at.0,
@@ -1224,10 +1354,7 @@ impl Services {
             };
             group = joined.and_then(|join| join.state_group);
         }
-        let Some(group) = group else {
-            return self.room_state(room_id, user).await;
-        };
-        self.state_events_at(group).await
+        Ok(group)
     }
 }
 

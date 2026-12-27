@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap};
 use asaroton_core::{Pdu, SigningKey, builder::PduBuilder, room_version};
 use asaroton_store::{
     Direction::{Backwards, Forwards},
-    EventState, PersistEvent, RoomInfo, StoredEvent,
+    EventState, EventStore, PersistEvent, RoomInfo, StoredEvent,
     sqlite::SqliteStore,
 };
 use ruma::{
@@ -412,6 +412,16 @@ async fn sync_push_topological_and_timestamp_ranges_observe_their_own_visibility
             .unwrap()
             .is_none()
     );
+    for (from, direction, limit, found) in [
+        ((100, 1), Forwards, 10, vec![1, 6]),
+        ((100, 1), Backwards, 10, vec![1, -1]),
+        ((100, 1), Backwards, 1, vec![1]),
+        ((99, 7), Forwards, 10, vec![-1, 1, 6]),
+        ((100, 7), Forwards, 10, vec![]),
+    ] {
+        let page = store.events_by_time(room, from, direction, limit).await;
+        assert_eq!(positions(page.unwrap()), found, "{from:?} {direction:?}");
+    }
     assert_eq!(
         store.stream_to_topological(first.event_id()).await.unwrap(),
         Some((8, 1))

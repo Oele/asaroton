@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-use asaroton_store::{Direction, Membership, StateGroupId, StoredEvent};
+use asaroton_store::{CurrentStateEntry, Direction, Membership, StateGroupId, StoredEvent};
 use dashmap::DashMap;
 use ruma::{
     OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
@@ -461,13 +461,11 @@ impl StateGiven {
     }
 
     /// Whether the connection has an event for this state key, and it is another one.
-    fn has_another(&self, ev: &StoredEvent) -> bool {
-        ev.pdu.state_tuple().is_some_and(|(ty, key)| {
-            self.0
-                .get(ty.to_string().as_str())
-                .and_then(|keys| keys.get(key))
-                .is_some_and(|id| id != ev.pdu.event_id())
-        })
+    fn has_another(&self, entry: &CurrentStateEntry) -> bool {
+        self.0
+            .get(entry.event_type.to_string().as_str())
+            .and_then(|keys| keys.get(&entry.state_key))
+            .is_some_and(|id| *id != entry.event_id)
     }
 
     fn len(&self) -> usize {
@@ -1101,33 +1099,25 @@ fn left_behind<'a>(
 /// How many heroes a room without a name gets.
 const MAX_HEROES: usize = 5;
 
-/// A room's heroes, from its members in the order of their memberships, the user left out. On
-/// `/v4/sync` (MSC4186): the joined members first, then the invited, then those who left or
-/// were banned, as for `m.heroes` in `/v3/sync`. The unstable endpoint takes joined and invited
-/// members alike, in the order they came, and nobody who left.
-fn heroes(members: &[Membership], user: &UserId, dialect: Dialect) -> Vec<Hero> {
-    let tier = |m: &MembershipState| match (m, dialect) {
-        (MembershipState::Join, _) | (MembershipState::Invite, Dialect::Unstable) => Some(0),
-        (MembershipState::Invite, Dialect::V4) => Some(1),
-        (MembershipState::Leave | MembershipState::Ban, Dialect::V4) => Some(2),
-        _ => None,
-    };
-    let mut picked: Vec<(u8, &Membership)> = members
-        .iter()
-        .filter(|m| m.user_id != *user)
-        .filter_map(|m| tier(&m.membership).map(|t| (t, m)))
-        .collect();
-    // Stable: within a tier the members stay in the order of their memberships.
-    picked.sort_by_key(|(t, _)| *t);
-    picked
-        .into_iter()
-        .take(MAX_HEROES)
-        .map(|(_, m)| Hero {
-            user_id: m.user_id.clone(),
-            name: m.display_name.clone(),
-            avatar: m.avatar_url.clone(),
-        })
-        .collect()
+/// Which memberships make a hero, those that go first before the others. On `/v4/sync`
+/// (MSC4186): the joined members first, then the invited, then those who left or were banned, as
+/// for `m.heroes` in `/v3/sync`. The unstable endpoint takes joined and invited members alike,
+/// in the order they came, and nobody who left.
+fn hero_tiers(dialect: Dialect) -> &'static [&'static [&'static str]] {
+    match dialect {
+        Dialect::Unstable => &[&["join", "invite"]],
+        Dialect::V4 => &[&["join"], &["invite"], &["leave", "ban"]],
+    }
+}
+
+/// A state event as an entry of the state.
+fn state_entry(ev: &StoredEvent) -> Option<CurrentStateEntry> {
+    let (event_type, state_key) = ev.pdu.state_tuple()?;
+    Some(CurrentStateEntry {
+        event_type,
+        state_key: state_key.to_owned(),
+        event_id: ev.pdu.event_id().to_owned(),
+    })
 }
 
 /// Whether lazy loading sends every membership that changed since the last answer, beside
@@ -2618,7 +2608,9 @@ impl Services {
             // Sent in full again (more state asked for): what the connection has and the
             // room lost goes as stubs here too, or it would stay with the client for good.
             if let Some(g) = stub_given {
-                gone = self.gone_keys(room_id, g, &current).await?;
+                let there: Vec<CurrentStateEntry> =
+                    current.iter().filter_map(state_entry).collect();
+                gone = self.gone_keys(room_id, g, None, &there).await?;
             }
             self.state_as_of(room_id, upper, current).await?
         } else if let Some(l) = lower {
@@ -2627,12 +2619,16 @@ impl Services {
             // in a room with two loose ends the connection may have been given the outcome
             // of one resolution, and a later event tips it back to what the room's newest
             // event already had, so that "then" and "now" look the same.
+            // Each answer reads every room it has up to `read_upto`, so only what was written
+            // to the state after that can differ, whatever the state groups say.
+            let noted = self.store.state_changed_since(room_id, l);
             let (changed, removed) = self
                 .state_changes_and_removed(
                     room_id,
                     l,
-                    |e| given.is_some_and(|g| g.has_another(e)),
-                    stub_given.map(|g| &**g),
+                    noted.as_deref(),
+                    given.map(|g| &**g),
+                    stub_given.is_some(),
                 )
                 .await?;
             gone = removed;
@@ -2743,15 +2739,7 @@ impl Services {
             .await?
             .and_then(|c| c.get("url").and_then(Value::as_str).map(str::to_owned));
         (out.name_cleared, out.avatar_cleared) = cleared(shown_before, &out);
-        let members = self.store.members(room_id, None).await?;
-        out.joined_count = members
-            .iter()
-            .filter(|x| x.membership == MembershipState::Join)
-            .count() as u64;
-        out.invited_count = members
-            .iter()
-            .filter(|x| x.membership == MembershipState::Invite)
-            .count() as u64;
+        (out.joined_count, out.invited_count) = self.member_counts(room_id).await?;
         // Heroes for a room without a name. The unstable endpoint leaves them out for a room
         // with an alias too; MSC4186 only asks whether there is a name.
         let wants_heroes = out.name.is_none()
@@ -2764,7 +2752,7 @@ impl Services {
                     .is_none(),
             };
         if wants_heroes {
-            out.heroes = heroes(&members, user, req.dialect);
+            out.heroes = self.heroes(room_id, user, req.dialect).await?;
         }
         // `/v4/sync` sends no notification counts (open question 9 of the v4 plan).
         if req.dialect == Dialect::Unstable {
@@ -2781,6 +2769,36 @@ impl Services {
         }
         out.timeline = events;
         Ok(out)
+    }
+
+    /// How many are joined to the room, and how many are invited.
+    pub(crate) async fn member_counts(&self, room_id: &RoomId) -> Result<(u64, u64)> {
+        let (joined, invited) = self.store.member_counts(room_id).await?;
+        let count = |n: i64| u64::try_from(n).unwrap_or(0);
+        Ok((count(joined), count(invited)))
+    }
+
+    /// A room's heroes (see [`hero_tiers`]), each tier in the order of the memberships, the user
+    /// left out.
+    async fn heroes(&self, room_id: &RoomId, user: &UserId, dialect: Dialect) -> Result<Vec<Hero>> {
+        let mut heroes = Vec::new();
+        for tier in hero_tiers(dialect) {
+            let left = MAX_HEROES - heroes.len();
+            if left == 0 {
+                break;
+            }
+            let members = self
+                .store
+                .first_members(room_id, tier, user, i64::try_from(left).unwrap_or(i64::MAX))
+                .await?;
+            heroes.extend(members.into_iter().map(|m| Hero {
+                user_id: m.user_id,
+                name: m.display_name,
+                avatar: m.avatar_url,
+            }));
+        }
+        heroes.truncate(MAX_HEROES);
+        Ok(heroes)
     }
 
     /// State events read from the current state, as they were at stream position `upper`: an
@@ -2901,94 +2919,113 @@ impl Services {
         room_id: &RoomId,
         since: i64,
     ) -> Result<Vec<StoredEvent>> {
-        self.state_changes_and(room_id, since, |_| false).await
-    }
-
-    /// Current state events that differ from the state as of stream position `since`, and
-    /// those that `also` picks.
-    async fn state_changes_and(
-        &self,
-        room_id: &RoomId,
-        since: i64,
-        also: impl Fn(&StoredEvent) -> bool,
-    ) -> Result<Vec<StoredEvent>> {
         Ok(self
-            .state_changes_and_removed(room_id, since, also, None)
+            .state_changes_and_removed(room_id, since, None, None, false)
             .await?
             .0)
     }
 
-    /// [`Services::state_changes_and`], and, given what a connection has (`gone_of`), the
-    /// state keys of it that the current state no longer has (see [`Services::gone_keys`]).
+    /// Current state events that differ from the state as of stream position `since`, and those
+    /// that differ from what a connection has (`given`). With `stubs`, also the state keys that
+    /// the connection has and the current state no longer has. `noted` is what may have changed
+    /// (`state_changed_since`): only that is read then, and not the whole state.
     async fn state_changes_and_removed(
         &self,
         room_id: &RoomId,
         since: i64,
-        also: impl Fn(&StoredEvent) -> bool,
-        gone_of: Option<&StateGiven>,
+        noted: Option<&[(StateEventType, String)]>,
+        given: Option<&StateGiven>,
+        stubs: bool,
     ) -> Result<(Vec<StoredEvent>, Vec<(String, String)>)> {
-        let at = self
+        if noted.is_some_and(<[_]>::is_empty) {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let group = self
             .store
             .room_events_in_range(room_id, since + 1, None, Direction::Backwards, 1)
-            .await?;
-        let current = self.store.current_state_pdus(room_id).await?;
-        let gone = match gone_of {
-            Some(given) => self.gone_keys(room_id, given, &current).await?,
+            .await?
+            .first()
+            .and_then(|e| e.state_group);
+        let read = match noted {
+            Some(keys) => Some(self.store.current_state_pdus_for(room_id, keys).await?),
+            None => None,
+        };
+        let current: Vec<CurrentStateEntry> = match &read {
+            Some(events) => events.iter().filter_map(state_entry).collect(),
+            None => self.store.current_state(room_id).await?,
+        };
+        let gone = match given.filter(|_| stubs) {
+            Some(given) => self.gone_keys(room_id, given, noted, &current).await?,
             None => Vec::new(),
         };
-        let Some(group) = at.first().and_then(|e| e.state_group) else {
-            return Ok((current, gone));
+        let before = match (group, noted) {
+            (Some(group), Some(keys)) => self.store.state_at_group_filtered(group, keys).await?,
+            (Some(group), None) => self.store.state_at_group(group).await?,
+            (None, _) => Vec::new(),
         };
-        let before: HashMap<(StateEventType, String), String> = self
-            .store
-            .state_at_group(group)
-            .await?
+        let before: HashMap<(StateEventType, String), OwnedEventId> = before
             .into_iter()
-            .map(|e| ((e.event_type, e.state_key), e.event_id.to_string()))
+            .map(|e| ((e.event_type, e.state_key), e.event_id))
             .collect();
-        let changed = current
+        let changed: Vec<OwnedEventId> = current
             .into_iter()
             .filter(|e| {
-                also(e)
-                    || e.pdu.state_tuple().is_none_or(|(t, k)| {
-                        before.get(&(t, k.to_owned())).map(String::as_str)
-                            != Some(e.pdu.event_id().as_str())
-                    })
+                given.is_some_and(|g| g.has_another(e))
+                    || before.get(&(e.event_type.clone(), e.state_key.clone())) != Some(&e.event_id)
             })
+            .map(|e| e.event_id)
             .collect();
-        Ok((changed, gone))
+        let events = match read {
+            Some(mut events) => {
+                events.retain(|e| changed.iter().any(|id| id == e.pdu.event_id()));
+                events
+            }
+            None => self.store.get_events(&changed).await?,
+        };
+        Ok((events, gone))
     }
 
     /// The state keys a connection has (`given`) that the room's current state (`current`, as
-    /// read) no longer has: state a state reset took away. Each is read once more by itself:
-    /// `current` is joined with the events table, and an entry missing there is no reason to
-    /// tell a client that the state is gone.
+    /// read) no longer has: state a state reset took away. Only `among` is looked at, if that is
+    /// given. Each is read once more by itself: `current` can be joined with the events table,
+    /// and an entry missing there is no reason to tell a client that the state is gone.
     async fn gone_keys(
         &self,
         room_id: &RoomId,
         given: &StateGiven,
-        current: &[StoredEvent],
+        among: Option<&[(StateEventType, String)]>,
+        current: &[CurrentStateEntry],
     ) -> Result<Vec<(String, String)>> {
         let mut now: HashMap<String, HashSet<&str>> = HashMap::new();
         for e in current {
-            if let Some((ty, key)) = e.pdu.state_tuple() {
-                now.entry(ty.to_string()).or_default().insert(key);
-            }
+            now.entry(e.event_type.to_string())
+                .or_default()
+                .insert(&e.state_key);
         }
+        let had: Vec<(String, String)> = match among {
+            Some(keys) => keys
+                .iter()
+                .map(|(ty, key)| (ty.to_string(), key.clone()))
+                .filter(|(ty, key)| given.has_key(ty, key))
+                .collect(),
+            None => given
+                .0
+                .iter()
+                .flat_map(|(ty, keys)| keys.keys().map(|key| (ty.clone(), key.clone())))
+                .collect(),
+        };
         let mut gone = Vec::new();
-        for (ty, keys) in &given.0 {
-            for key in keys.keys() {
-                if now.get(ty).is_some_and(|k| k.contains(key.as_str())) {
-                    continue;
-                }
-                if self
-                    .store
-                    .current_state_event(room_id, &StateEventType::from(ty.as_str()), key)
-                    .await?
-                    .is_none()
-                {
-                    gone.push((ty.clone(), key.clone()));
-                }
+        for (ty, key) in had {
+            if now.get(&ty).is_some_and(|k| k.contains(key.as_str())) {
+                continue;
+            }
+            if self
+                .store
+                .current_state_event(room_id, &StateEventType::from(ty.as_str()), &key)
+                .await?
+                .is_none()
+            {
+                gone.push((ty, key));
             }
         }
         Ok(gone)
@@ -3187,17 +3224,18 @@ mod tests {
         );
         let topic = state_event("m.room.topic", "", 3);
         let given = StateGiven::with(None, std::slice::from_ref(&name), &HashSet::new(), &user);
+        let another = |given: &StateGiven, ev| given.has_another(&state_entry(ev).unwrap());
         assert!(given.has(&name) && !given.has(&renamed) && !given.has(&topic));
         // Another event for a key it holds, as against a key it holds nothing for.
-        assert!(given.has_another(&renamed) && !given.has_another(&name));
-        assert!(!given.has_another(&topic));
+        assert!(another(&given, &renamed) && !another(&given, &name));
+        assert!(!another(&given, &topic));
         let given = StateGiven::with(
             Some(&given),
             std::slice::from_ref(&renamed),
             &HashSet::new(),
             &user,
         );
-        assert!(given.has(&renamed) && given.has_another(&name));
+        assert!(given.has(&renamed) && another(&given, &name));
     }
 
     #[test]
@@ -3666,56 +3704,6 @@ mod tests {
         state.seq = 1;
         conns.store_pending(&key, state, again, &nonce);
         assert!(conns.resolve(&key, Some(&pos)).is_err());
-    }
-
-    #[test]
-    fn v4_heroes_are_joined_then_invited_then_gone() {
-        let me = OwnedUserId::try_from("@me:x.test").unwrap();
-        let m = |user: &str, membership: MembershipState| Membership {
-            room_id: OwnedRoomId::try_from("!r:x.test").unwrap(),
-            user_id: OwnedUserId::try_from(user).unwrap(),
-            membership,
-            event_id: OwnedEventId::try_from("$e").unwrap(),
-            sender: OwnedUserId::try_from(user).unwrap(),
-            display_name: None,
-            avatar_url: None,
-            stream_ordering: 1,
-            forgotten: false,
-        };
-        let members = vec![
-            m("@gone:x.test", MembershipState::Leave),
-            m("@me:x.test", MembershipState::Join),
-            m("@invited:x.test", MembershipState::Invite),
-            m("@a:x.test", MembershipState::Join),
-            m("@banned:x.test", MembershipState::Ban),
-            m("@b:x.test", MembershipState::Join),
-            m("@knocking:x.test", MembershipState::Knock),
-        ];
-        let ids = |dialect| -> Vec<String> {
-            heroes(&members, &me, dialect)
-                .into_iter()
-                .map(|h| h.user_id.to_string())
-                .collect()
-        };
-        assert_eq!(
-            ids(Dialect::V4),
-            [
-                "@a:x.test",
-                "@b:x.test",
-                "@invited:x.test",
-                "@gone:x.test",
-                "@banned:x.test"
-            ]
-        );
-        assert_eq!(
-            ids(Dialect::Unstable),
-            ["@invited:x.test", "@a:x.test", "@b:x.test"],
-            "the unstable endpoint as before"
-        );
-        let crowd: Vec<Membership> = (0..8)
-            .map(|i| m(&format!("@u{i}:x.test"), MembershipState::Join))
-            .collect();
-        assert_eq!(heroes(&crowd, &me, Dialect::V4).len(), MAX_HEROES);
     }
 
     #[test]

@@ -160,10 +160,12 @@ impl StateStore for MySqlStore {
         room: &RoomId,
         delta: &CurrentStateDelta,
     ) -> Result<()> {
+        let noted = self.state_changes.write_all(room);
         let mut tx = self.pool.begin().await?;
         let room = lock_room(&mut tx, room).await?;
         apply_state_delta(&mut tx, room, delta, None).await?;
         tx.commit().await?;
+        noted.done(0);
         Ok(())
     }
     async fn state_at_group(&self, group: StateGroupId) -> Result<Vec<CurrentStateEntry>> {
@@ -193,6 +195,14 @@ impl StateStore for MySqlStore {
         .fetch_optional(&self.pool)
         .await?;
         Ok(before.flatten())
+    }
+
+    fn state_changed_since(
+        &self,
+        room: &RoomId,
+        since: crate::StreamOrdering,
+    ) -> Option<Vec<(StateEventType, String)>> {
+        self.state_changes.since(room, since)
     }
 
     async fn current_state(&self, room: &RoomId) -> Result<Vec<CurrentStateEntry>> {

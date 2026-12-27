@@ -122,6 +122,7 @@ pub struct PostgresStore {
     /// Which stream positions can be handed out (see [`streams`]); set up at first use.
     streams: std::sync::Arc<tokio::sync::OnceCell<streams::Streams>>,
     room_turns: std::sync::Arc<room_turns::RoomTurns>,
+    state_changes: crate::state_changes::StateChanges,
     own_name: crate::event_media::OwnName,
 }
 
@@ -138,6 +139,7 @@ impl PostgresStore {
             search_plaintext: std::sync::Arc::default(),
             streams: std::sync::Arc::default(),
             room_turns: std::sync::Arc::default(),
+            state_changes: crate::state_changes::StateChanges::default(),
             own_name: crate::event_media::OwnName::default(),
         })
     }
@@ -149,6 +151,7 @@ impl PostgresStore {
             search_plaintext: std::sync::Arc::default(),
             streams: std::sync::Arc::default(),
             room_turns: std::sync::Arc::default(),
+            state_changes: crate::state_changes::StateChanges::default(),
             own_name: crate::event_media::OwnName::default(),
         }
     }
@@ -756,6 +759,10 @@ mod tests {
             (
                 68,
                 "0e42d01be87fa06b4a905beda5f7b978fa0fa965ebda833bb3161d76775eeef8affaea390f8e2c3eed8eabe594f89896",
+            ),
+            (
+                69,
+                "6159f059c62b8d299f20fce726b9059551d0db240fdb638925315a78240a95b95110de1f660d4649ec23c15b1f1c0660",
             ),
         ];
         let actual: Vec<(i64, String)> = MIGRATOR

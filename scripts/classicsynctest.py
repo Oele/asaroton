@@ -16,7 +16,7 @@ Bo's mention and Ada's own message do, a silent message and one more of her own 
 the wait goes on.
 
 Ada comes into a room, for the first time or again: what she stored for it before, or while
-she was away, comes with it.
+she was away, comes with it, and so does what the others have read there and who is typing.
 
 Needs what scripts/fedlab.py needs. Takes about half a minute.
 
@@ -243,12 +243,40 @@ def room_data(hs, users):
     check(changed == {"test.color": {"color": "red"}}, f"after that, only what changes ({changed})")
 
 
+def there_already(hs, users):
+    print("-- what the others have read, and who is typing")
+    (_, a), (bo, b) = users["ada"], users["bo"]
+    room = new_room(hs, b)
+    path = f"{API}/rooms/{quote(room)}"
+    said, later = say(hs, b, room, "welcome"), say(hs, b, room, "sit down")
+    request(hs, "POST", f"{path}/receipt/m.read/{quote(said)}", {}, b)
+    request(hs, "POST", f"{path}/receipt/m.read.private/{quote(later)}", {}, b)
+    request(hs, "PUT", f"{path}/typing/{quote(bo)}", {"typing": True, "timeout": 30000}, b)
+
+    def ephemeral(since):
+        answer = sync(hs, a, since)
+        part = joined(answer, room) or {"ephemeral": {"events": []}}
+        return {e["type"]: e["content"] for e in part["ephemeral"]["events"]}, answer["next_batch"]
+
+    for when in ("comes in", "is back"):
+        since = sync(hs, a)["next_batch"]
+        request(hs, "POST", path + "/join", {}, a)
+        has, since = ephemeral(since)
+        read = {event: {kind: list(by) for kind, by in kinds.items()} for event, kinds in has.get("m.receipt", {}).items()}
+        check(read == {said: {"m.read": [bo]}}, f"Ada {when}: she is told what Bo has read, and not what he read in private ({read})")
+        check(has.get("m.typing") == {"user_ids": [bo]}, f"and that he is typing ({has.get('m.typing')})")
+        has, since = ephemeral(since)
+        check(has == {}, f"once ({has})")
+        request(hs, "POST", path + "/leave", {}, a)
+
+
 def scenario(hs, peers):
     users = {name: hs.register(name) for name in ("ada", "bo")}
     private_receipts(hs, users)
     late_messages(hs, users, peers["mock"])
     hidden_events(hs, users)
     room_data(hs, users)
+    there_already(hs, users)
 
 
 if __name__ == "__main__":

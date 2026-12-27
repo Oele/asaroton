@@ -1356,7 +1356,10 @@ impl Services {
         let cut_short = room.limited && limit > 0;
         // Ephemeral: receipts and typing (joined rooms only).
         if leave_at.is_none() {
-            let rc_since = since.map_or(0, |s| s.receipts);
+            // A room that the client had not (the user has just joined) comes with all that is
+            // there now, as in a first sync.
+            let had = since.filter(|_| !newly_joined);
+            let rc_since = had.map_or(0, |s| s.receipts);
             // Up to this answer's position and no further: what lies above it comes with
             // the next answer, and would come twice otherwise.
             let mut receipts = self.store.receipts_for_room(room_id, rc_since).await?;
@@ -1378,14 +1381,13 @@ impl Services {
                 room.ephemeral
                     .push(json!({ "type": "m.receipt", "content": content }));
             }
-            let typing_since = since.map_or(-1, |s| s.typing);
             if here
                 && wanted.type_allowed("m.typing")
-                && (since.is_none() || self.typing.changed_since(room_id, typing_since))
+                && had.is_none_or(|s| self.typing.changed_since(room_id, s.typing))
             {
                 let mut users = self.typing.typing_users(room_id);
                 users.retain(|u| wanted.sender_allowed(u));
-                if since.is_some() || !users.is_empty() {
+                if had.is_some() || !users.is_empty() {
                     room.ephemeral
                         .push(json!({ "type": "m.typing", "content": { "user_ids": users } }));
                 }
@@ -1434,15 +1436,7 @@ impl Services {
                 return Ok(None);
             }
             // Summary.
-            let members = self.store.members(room_id, None).await?;
-            room.joined_count = members
-                .iter()
-                .filter(|m| m.membership == MembershipState::Join)
-                .count() as u64;
-            room.invited_count = members
-                .iter()
-                .filter(|m| m.membership == MembershipState::Invite)
-                .count() as u64;
+            (room.joined_count, room.invited_count) = self.member_counts(room_id).await?;
             let has_name = self
                 .store
                 .current_state_event(room_id, &StateEventType::RoomName, "")
@@ -1454,18 +1448,11 @@ impl Services {
                     .await?
                     .is_some();
             if !has_name {
-                room.heroes = members
-                    .iter()
-                    .filter(|m| {
-                        m.user_id != *user
-                            && matches!(
-                                m.membership,
-                                MembershipState::Join | MembershipState::Invite
-                            )
-                    })
-                    .take(5)
-                    .map(|m| m.user_id.clone())
-                    .collect();
+                let first = self
+                    .store
+                    .first_members(room_id, &["join", "invite"], user, 5)
+                    .await?;
+                room.heroes = first.into_iter().map(|m| m.user_id).collect();
             }
             // The client names the room after them.
             if filter.lazy_members() && !room.heroes.is_empty() {

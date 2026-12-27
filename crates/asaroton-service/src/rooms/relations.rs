@@ -668,17 +668,13 @@ impl Services {
         let Some(group) = self.store.state_group_before(ev.event_id()).await? else {
             return Ok(None);
         };
-        let prev_id = self
-            .store
-            .state_at_group(group)
-            .await?
-            .into_iter()
-            .find(|e| e.event_type == *ty && e.state_key == key)
-            .map(|e| e.event_id);
-        let Some(prev_id) = prev_id else {
+        // Not the whole state: that of a large room holds every member.
+        let slot = [(ty.clone(), key.to_owned())];
+        let found = self.store.state_at_group_filtered(group, &slot).await?;
+        let Some(before) = found.first() else {
             return Ok(None);
         };
-        let prev = self.store.get_event(&prev_id).await?;
+        let prev = self.store.get_event(&before.event_id).await?;
         Ok(prev.as_ref().and_then(PrevState::of))
     }
 }

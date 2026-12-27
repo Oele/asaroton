@@ -751,6 +751,14 @@ def set_current_state(room_id, event_type, state_key, event_id):
     assert count == 1, f"{count} rows for {event_type} {state_key!r} in the current state of {room_id}"
 
 
+def turn_state_back(hs, *entry):
+    """`set_current_state` while the server is stopped. A running one knows in memory which state
+    changed lately, and does not look for changes that it did not write itself."""
+    hs.stop()
+    set_current_state(*entry)
+    hs.start()
+
+
 # The text `query` gives for a boolean: psql writes "t" and "f"; SQLite and MySQL keep booleans
 # as the integers 1 and 0. NULL is "" on every backend.
 SQL_TRUE, SQL_FALSE = ("t", "f") if BACKEND == "postgres" else ("1", "0")

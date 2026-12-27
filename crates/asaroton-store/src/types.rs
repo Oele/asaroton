@@ -777,6 +777,16 @@ pub enum Direction {
     Backwards,
 }
 
+impl Direction {
+    /// The stream position that comes before all others in this direction.
+    pub fn first_position(self) -> StreamOrdering {
+        match self {
+            Self::Forwards => StreamOrdering::MIN,
+            Self::Backwards => StreamOrdering::MAX,
+        }
+    }
+}
+
 // ------------------------------------------------------------------ account data
 
 /// One account data entry.
