@@ -95,6 +95,7 @@ impl PostgresStore {
             "event_search WHERE event_id",
             // Found by their room: no index has their event.
             "receipts WHERE room_id = $1 AND event_id",
+            "receipts WHERE room_id = $1 AND thread_id",
             "thread_subscriptions WHERE room_id = $1 AND thread_root",
             "waiting_redactions WHERE event_id",
             "event_media WHERE event_id",
