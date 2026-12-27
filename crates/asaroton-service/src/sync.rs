@@ -810,6 +810,9 @@ impl Services {
                         && !active_events.contains(&m.room_id)
                         && !active_receipts.contains(&m.room_id)
                         && !self.typing.changed_since(&m.room_id, s.typing)
+                        && self
+                            .state_came_late(&m.room_id, s.events, now.events)
+                            .is_none()
                     {
                         continue;
                     }
@@ -1272,7 +1275,7 @@ impl Services {
                 (Some(s), Some(_), Some(g)) => {
                     self.state_changes_until(room_id, s.events, g).await?
                 }
-                (Some(s), None, _) if scanned > 0 => {
+                (Some(s), None, _) if scanned > 0 || limited => {
                     self.state_changes_since(room_id, s.events).await?
                 }
                 _ => Vec::new(),

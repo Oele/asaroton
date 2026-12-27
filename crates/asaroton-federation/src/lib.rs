@@ -26,6 +26,7 @@ mod housekeeping;
 pub mod inbound;
 pub mod join;
 pub mod keys;
+mod left_out;
 mod missing;
 pub mod notary;
 pub mod outbound;
@@ -139,6 +140,13 @@ pub struct Federation {
     key_misses: dashmap::DashMap<(ruma::OwnedServerName, String), std::time::Instant>,
     /// Servers of which no keys are looked for now, after a search that did not find them all.
     search_pauses: dashmap::DashMap<ruma::OwnedServerName, keys::SearchPause>,
+    /// Servers that did not answer when they were last asked for their keys, and when that was.
+    silent_servers: dashmap::DashMap<ruma::OwnedServerName, std::time::Instant>,
+    /// What was left out of rooms that this server joined, as it could not be checked then, whose
+    /// turn it is to be looked at again, and what came of it (see `left_out`).
+    left_out: dashmap::DashMap<ruma::OwnedRoomId, left_out::LeftOut>,
+    left_out_turn: tokio::sync::Mutex<()>,
+    late_state: dashmap::DashMap<ruma::OwnedRoomId, left_out::LateState>,
     /// The keys of servers that sent a request and are not known otherwise.
     visitors: visitors::Visitors,
     /// Servers that were asked for their keys on behalf of others.
@@ -211,6 +219,10 @@ impl Federation {
             foreign_room_events: dashmap::DashMap::new(),
             key_misses: dashmap::DashMap::new(),
             search_pauses: dashmap::DashMap::new(),
+            silent_servers: dashmap::DashMap::new(),
+            left_out: dashmap::DashMap::new(),
+            left_out_turn: tokio::sync::Mutex::default(),
+            late_state: dashmap::DashMap::new(),
             visitors: visitors::Visitors::default(),
             notary: notary::Notary::default(),
             asked_about: pending::AskedAbout::default(),
@@ -255,6 +267,12 @@ impl Federation {
                 cache_owner
                     .search_pauses
                     .retain(|_, pause| pause.until > std::time::Instant::now());
+                cache_owner
+                    .silent_servers
+                    .retain(|_, at| at.elapsed() < keys::SILENT_TTL);
+                cache_owner
+                    .late_state
+                    .retain(|_, late| late.since.elapsed() < std::time::Duration::from_hours(24));
                 cache_owner.visitors.prune();
                 cache_owner.discovery.prune();
                 cache_owner.notary.prune();

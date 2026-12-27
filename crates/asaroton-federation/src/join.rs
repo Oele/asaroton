@@ -37,9 +37,14 @@ use crate::{
     ask::{NEXT_SERVER_AFTER, first_answer, most_telling},
     departures::leave_content,
     keys::{GatheredKeys, KeySource},
+    left_out::LeftOutEvent,
     missing::{Allowance, Prepared, StatesAfter},
     receive::Outcome,
 };
+
+/// The events of a join response that did not check out. With what is needed for those that may do
+/// so later.
+type LeftOutOfJoin = HashMap<OwnedEventId, Option<LeftOutEvent>>;
 
 /// How a user may join a room this server is in (see `Federation::join_admission`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,7 +121,7 @@ fn private_join_members(
     Ok(joined)
 }
 
-fn is_join(pdu: &Pdu) -> bool {
+pub(crate) fn is_join(pdu: &Pdu) -> bool {
     pdu.event_type() == &TimelineEventType::RoomMember
         && pdu
             .raw()
@@ -409,7 +414,8 @@ impl Federation {
     }
 
     /// Validate the state returned by a resident before writing anything to the room. Gives our
-    /// join, the auth chain, the state, and which of their events did not check out.
+    /// join, the auth chain, the state, and which of their events did not check out: those that
+    /// could not be checked now, for want of an answer, come with what a later look needs.
     async fn check_join_response(
         &self,
         server: &ServerName,
@@ -418,7 +424,7 @@ impl Federation {
         version: &RoomVersionId,
         rules: &RoomVersionRules,
         room_state: &create_join_event::v2::RoomState,
-    ) -> Result<(Pdu, Vec<Pdu>, Vec<Pdu>, HashSet<OwnedEventId>)> {
+    ) -> Result<(Pdu, Vec<Pdu>, Vec<Pdu>, LeftOutOfJoin)> {
         let config = &self.services.config;
         let expected_joins = if config.allowed_servers.is_some() {
             Some(
@@ -454,13 +460,16 @@ impl Federation {
 
         // Parse and verify everything we were given, with the keys for all of it at hand.
         let events = room_state.auth_chain.iter().chain(&room_state.state);
-        let mut left_out = HashSet::new();
+        let mut places = HashMap::new();
+        let read = |raw: &str| {
+            let event = crate::receive::event_object(raw).ok()?;
+            Pdu::from_canonical(event, rules).ok()
+        };
         let keys = self
             .gather_keys(
-                events.filter_map(|raw| {
-                    let event = crate::receive::event_object(raw.get()).ok()?;
-                    let event = Pdu::from_canonical(event, rules).ok()?;
-                    left_out.insert(event.event_id().to_owned());
+                events.clone().enumerate().filter_map(|(place, raw)| {
+                    let event = read(raw.get())?;
+                    places.insert(event.event_id().to_owned(), place);
                     Some(event)
                 }),
                 rules,
@@ -525,7 +534,21 @@ impl Federation {
         }
 
         for event in auth_chain.iter().chain(&state_events) {
-            left_out.remove(event.event_id());
+            places.remove(event.event_id());
+        }
+        let mut left_out = LeftOutOfJoin::new();
+        let places: HashMap<usize, OwnedEventId> =
+            places.into_iter().map(|(id, place)| (place, id)).collect();
+        for (place, raw) in events.enumerate() {
+            if let Some(id) = places.get(&place) {
+                let event = read(raw.get());
+                let later = event.and_then(|event| {
+                    let silent = self.gave_no_answer(&keys, &event, rules);
+                    let in_state = place >= room_state.auth_chain.len();
+                    (!silent.is_empty()).then(|| LeftOutEvent::new(&event, in_state, silent))
+                });
+                left_out.insert(id.clone(), later);
+            }
         }
         Ok((join, auth_chain, state_events, left_out))
     }
@@ -666,7 +689,7 @@ impl Federation {
         rules: &RoomVersionRules,
         auth_chain: Vec<Pdu>,
         state_events: Vec<Pdu>,
-        left_out: HashSet<OwnedEventId>,
+        left_out: LeftOutOfJoin,
         join: Pdu,
         via: &ServerName,
     ) -> Result<()> {
@@ -704,6 +727,8 @@ impl Federation {
             ids
         };
         let mut unobtainable: HashSet<OwnedEventId> = HashSet::new();
+        // What may be had later.
+        let mut later: HashSet<OwnedEventId> = HashSet::new();
         for _ in 0..8 {
             let mut wanted = missing_from(&all);
             wanted.retain(|id| !unobtainable.contains(id));
@@ -720,7 +745,7 @@ impl Federation {
                     continue;
                 }
                 // It did not check out a moment ago, and would be the same event again.
-                if left_out.contains(&id) {
+                if left_out.contains_key(&id) {
                     unobtainable.insert(id);
                     continue;
                 }
@@ -734,6 +759,9 @@ impl Federation {
                     }
                     Err(e) => {
                         tracing::warn!(%room_id, event_id = %id, %via, error = %e, "an auth event that the join response lacks could not be obtained");
+                        if e.may_pass() {
+                            later.insert(id.clone());
+                        }
                         unobtainable.insert(id);
                     }
                 }
@@ -744,6 +772,13 @@ impl Federation {
         // depth, which the sending server chose (tracker #99).
         let ordered = to_check.iter().filter_map(|id| all.get(id).cloned());
         let ordered = auth_events_first(ordered.collect());
+
+        let mut left_out: HashMap<OwnedEventId, LeftOutEvent> = left_out
+            .into_iter()
+            .filter_map(|(id, event)| Some((id, event?)))
+            .collect();
+        later.extend(left_out.keys().cloned());
+        let in_state: HashSet<&ruma::EventId> = state_events.iter().map(Pdu::event_id).collect();
 
         let mut rejected: HashSet<OwnedEventId> = HashSet::new();
         let mut unchecked: HashSet<OwnedEventId> = HashSet::new();
@@ -769,15 +804,21 @@ impl Federation {
                 unchecked.insert(p.event_id().to_owned());
                 continue;
             }
-            if let Some(lacking) = p
+            let mut lacking = p
                 .auth_events()
                 .iter()
-                .find(|a| !all.contains_key(*a) || unchecked.contains(*a))
-            {
+                .filter(|a| !all.contains_key(*a) || unchecked.contains(*a))
+                .peekable();
+            if let Some(&lacking_one) = lacking.peek() {
                 tracing::warn!(
-                    %room_id, event_id = %p.event_id(), sender = %p.sender(), auth_event = %lacking,
+                    %room_id, event_id = %p.event_id(), sender = %p.sender(), auth_event = %lacking_one,
                     "not storing an event of the join response: an auth event it cites is unavailable, so it cannot be checked"
                 );
+                if lacking.all(|id| later.contains(id)) {
+                    let event = LeftOutEvent::new(p, in_state.contains(p.event_id()), Vec::new());
+                    left_out.insert(p.event_id().to_owned(), event);
+                    later.insert(p.event_id().to_owned());
+                }
                 unchecked.insert(p.event_id().to_owned());
                 continue;
             }
@@ -893,6 +934,9 @@ impl Federation {
         }
         // The resident's state replaces what this server had of the room, if it was in it.
         services.recheck_guest_access(room_id);
+        if let Err(e) = self.keep_left_out(room_id, &join, via, left_out).await {
+            tracing::warn!(%room_id, error = %e, "could not note what was left out of a joined room");
+        }
         Ok(())
     }
 

@@ -14,6 +14,8 @@
 //! A pushed event of which the events or the state before it could not be had is listed as well
 //! (`Federation::come_back_to`). It is not stored, as it could not be judged: the server that
 //! pushed it is asked for it again, and it goes through everything as if it was pushed then.
+//!
+//! A join of ours on the list stands for what was left out of the room then (see `left_out`).
 
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
@@ -123,11 +125,15 @@ impl Federation {
         let room_id = &row.room_id;
         let Some(room) = store.get_room(room_id).await? else {
             // The room has been purged.
+            self.left_out.remove(room_id);
             return Ok(store.forget_awaiting_auth(&row.event_id).await?);
         };
         let Some(stored) = store.get_event(&row.event_id).await? else {
             return self.take_in_again(row, slow).await;
         };
+        if self.is_join_of_ours(&stored) {
+            return self.look_again_at_left_out(row, stored).await;
+        }
         // A restart may have taken the sender out of the private federation.
         if !services
             .config
@@ -302,7 +308,7 @@ impl Federation {
     /// more, oldest first: the ones rejected only for citing an event that could not be
     /// checked then pass now. An event that is rejected for a reason of its own is rejected
     /// again. The caller holds the room's lock. Returns how many events are accepted now.
-    async fn recheck_rejected(
+    pub(crate) async fn recheck_rejected(
         &self,
         room_id: &RoomId,
         rules: &RoomVersionRules,
