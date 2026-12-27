@@ -119,6 +119,7 @@ pub struct PostgresStore {
     /// Which stream positions can be handed out (see [`streams`]); set up at first use.
     streams: std::sync::Arc<tokio::sync::OnceCell<streams::Streams>>,
     room_turns: std::sync::Arc<room_turns::RoomTurns>,
+    state_changes: crate::state_changes::StateChanges,
     own_name: crate::event_media::OwnName,
 }
 
@@ -135,6 +136,7 @@ impl PostgresStore {
             search_plaintext: std::sync::Arc::default(),
             streams: std::sync::Arc::default(),
             room_turns: std::sync::Arc::default(),
+            state_changes: crate::state_changes::StateChanges::default(),
             own_name: crate::event_media::OwnName::default(),
         })
     }
@@ -146,6 +148,7 @@ impl PostgresStore {
             search_plaintext: std::sync::Arc::default(),
             streams: std::sync::Arc::default(),
             room_turns: std::sync::Arc::default(),
+            state_changes: crate::state_changes::StateChanges::default(),
             own_name: crate::event_media::OwnName::default(),
         }
     }

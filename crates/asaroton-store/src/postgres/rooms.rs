@@ -537,6 +537,7 @@ impl RoomStore for PostgresStore {
     }
 
     async fn purge_room(&self, room_id: &RoomId) -> Result<()> {
+        let noted = self.state_changes.write_all(room_id);
         let mut tx = self.begin().await?;
         let r = room_id.as_str();
         // Events that are being written are waited for, and later ones find no room (`hold_rooms`).
@@ -590,6 +591,7 @@ impl RoomStore for PostgresStore {
             sqlx::query(sql).bind(r).execute(&mut *tx).await?;
         }
         tx.commit().await?;
+        noted.done(0);
         Ok(())
     }
 
@@ -1103,6 +1105,38 @@ impl RoomStore for PostgresStore {
         .fetch_one(&self.pool)
         .await?;
         Ok(row.get::<i64, _>(0))
+    }
+
+    async fn member_counts(&self, room_id: &RoomId) -> Result<(i64, i64)> {
+        Ok(sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE membership = 'join'),
+                    count(*) FILTER (WHERE membership = 'invite')
+               FROM room_memberships WHERE room_id = $1",
+        )
+        .bind(room_id.as_str())
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    async fn first_members(
+        &self,
+        room_id: &RoomId,
+        memberships: &[&str],
+        except: &UserId,
+        limit: i64,
+    ) -> Result<Vec<Membership>> {
+        let rows: Vec<MembershipRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships
+             WHERE room_id = $1 AND membership = ANY($2) AND user_id <> $3
+             ORDER BY stream_ordering, user_id LIMIT $4"
+        )))
+        .bind(room_id.as_str())
+        .bind(memberships)
+        .bind(except.as_str())
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(Membership::try_from).collect()
     }
 }
 

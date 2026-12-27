@@ -81,6 +81,7 @@ impl MySqlStore {
         redaction: Option<RedactionRule>,
         sent: Option<SentAs>,
     ) -> Result<PersistedEvent> {
+        let noted = self.state_changes.write(std::slice::from_ref(ev));
         let mut tx = crate::begin_event_transaction(self.pool.begin()).await?;
         let retain = self.retain_search_plaintext();
         let own = self.own_name.get();
@@ -100,6 +101,7 @@ impl MySqlStore {
             super::settle_sent(&mut tx, &sent, &stored.event_id).await?;
         }
         tx.commit().await?;
+        noted.done(stored.stream_ordering);
         Ok(stored)
     }
 
@@ -108,6 +110,7 @@ impl MySqlStore {
         events: &[PersistEvent],
         scope: WriteScope,
     ) -> Result<Vec<PersistedEvent>> {
+        let noted = self.state_changes.write(events);
         let mut tx = crate::begin_event_transaction(self.pool.begin()).await?;
         let mut stored = Vec::with_capacity(events.len());
         let retain = self.retain_search_plaintext();
@@ -127,6 +130,7 @@ impl MySqlStore {
             stored.push(write_event(&mut tx, event, scope, None, retain, own).await?);
         }
         tx.commit().await?;
+        noted.done(crate::state_changes::highest(&stored));
         Ok(stored)
     }
 

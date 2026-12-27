@@ -72,6 +72,7 @@ impl SqliteStore {
 
     /// Events later in the batch can reference earlier writes, including state groups.
     pub async fn persist_events(&self, events: Vec<PersistEvent>) -> Result<Vec<PersistedEvent>> {
+        let noted = self.state_changes.write(&events);
         let mut tx =
             crate::begin_event_transaction(self.writer.begin_with("BEGIN IMMEDIATE")).await?;
         let mut stored = Vec::with_capacity(events.len());
@@ -84,6 +85,7 @@ impl SqliteStore {
             stored.push(persist_one(&mut tx, event, None, keep_plaintext, own).await?);
         }
         tx.commit().await?;
+        noted.done(crate::state_changes::highest(&stored));
         Ok(stored)
     }
 
@@ -107,6 +109,7 @@ impl SqliteStore {
         redaction: Option<RedactionRule>,
         sent: Option<SentAs>,
     ) -> Result<PersistedEvent> {
+        let noted = self.state_changes.write(std::slice::from_ref(event));
         let mut tx =
             crate::begin_event_transaction(self.writer.begin_with("BEGIN IMMEDIATE")).await?;
         let keep_plaintext = self.search_plaintext.load(Ordering::Relaxed);
@@ -119,6 +122,7 @@ impl SqliteStore {
             super::settle_sent(&mut tx, &sent, &stored.event_id).await?;
         }
         tx.commit().await?;
+        noted.done(stored.stream_ordering);
         Ok(stored)
     }
 

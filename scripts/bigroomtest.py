@@ -7,6 +7,8 @@ longer than the one for the small room: nothing reads every member to say someth
 
 - `/messages` with a filter that leaves events out, so that each member event on the page is looked
   up on its own: `prev_content` and `replaces_state` name the membership before it.
+- Sliding sync, on `/v4/sync` and the unstable endpoint: an answer with one message, with a new
+  display name, and with nothing; the number of members is right.
 
 Needs what scripts/fedlab.py needs. Takes about a minute.
 
@@ -18,6 +20,7 @@ from urllib.parse import quote
 from fedlab import check, run_lab, signed_event
 
 API, FED = "/_matrix/client/v3", "/_matrix/federation"
+V4, UNSTABLE = "/_matrix/client/v4/sync", "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"
 MEMBERS = int(sys.argv[sys.argv.index("--members") + 1]) if "--members" in sys.argv else 3000
 
 
@@ -73,16 +76,54 @@ def run(hs, peers):
     check(len(here) == MEMBERS + 1, f"a room with {len(here)} members, joined in {time.time() - began:.0f} s")
     rooms = {"small": f"/rooms/{quote(small, safe='')}", "large": f"/rooms/{quote(large, safe='')}"}
 
-    def quick(what, ask):
-        """Asks the same of both rooms in turns; the best of each is what counts."""
+    def quick(what, ask, first=lambda path: None):
+        """Asks the same of both rooms in turns; the best of each is what counts. `first` is done
+        before that each time, and does not count."""
         took = {name: [] for name in rooms}
         for _ in range(6):
             for name, path in rooms.items():
+                first(path)
                 began = time.time()
                 ask(path)
                 took[name].append(time.time() - began)
         best = {name: min(times) for name, times in took.items()}
         check(best["large"] < 2 * best["small"] + 0.05, f"{what}: {best['large'] * 1000:.0f} ms in the large room, {best['small'] * 1000:.0f} ms in the small one")
+
+    # -- sliding sync
+    ids, said = {rooms["small"]: small, rooms["large"]: large}, itertools.count(1)
+    for endpoint in ("v4", "unstable"):
+        at, names = {}, {}
+
+        def sync(path):
+            v4, room = endpoint == "v4", ids[path]
+            state = {"include": [{"type": "m.room.name"}], "lazy_members": True} if v4 else [["m.room.name", ""], ["m.room.member", "$LAZY"]]
+            body = {"conn_id": room, "room_subscriptions": {room: {"timeline_limit": 5, "required_state": state}}, **(at.get(path, {}) if v4 else {})}
+            query = "" if v4 or path not in at else f"?timeout=0&pos={quote(at[path]['pos'])}"
+            st, r = hs.req("POST", (V4 if v4 else UNSTABLE) + query, body, a)
+            assert st == 200, (st, r)
+            at[path] = {"pos": r["pos"], "timeout": 0}
+            return r["rooms"].get(room, {})
+
+        for path in rooms.values():
+            sync(path)
+        talk = lambda path: ok("PUT", f"{path}/send/m.room.message/s{next(said)}", {"msgtype": "m.text", "body": "hello"})
+        quick(f"{endpoint}: an answer with a message", lambda path: sync(path)["timeline"][-1]["content"]["body"] == "hello" or 1 / 0, talk)
+        quick(f"{endpoint}: an answer with nothing new", sync)
+
+        def rename(path):
+            names[path] = f"Ann {next(said)}"
+            ok("PUT", f"{path}/state/m.room.member/{quote(ann)}", {"membership": "join", "displayname": names[path]})
+
+        def renamed(path):
+            (event,) = sync(path)["timeline"]
+            assert event["content"]["displayname"] == names[path], (event, names)
+
+        quick(f"{endpoint}: an answer with a new display name", renamed, rename)
+        for name, path in rooms.items():
+            count = len(ok("GET", f"{path}/joined_members")["joined"])
+            talk(path)
+            got = sync(path)
+            check(got["joined_count"] == count, f"{endpoint}: the {name} room has {got['joined_count']} members")
 
     # -- /messages with a filter
     for path in rooms.values():

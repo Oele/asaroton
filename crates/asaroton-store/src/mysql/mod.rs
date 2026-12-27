@@ -141,6 +141,7 @@ const RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct MySqlStore {
     pub(super) pool: MySqlPool,
     search_plaintext: Arc<AtomicBool>,
+    state_changes: crate::state_changes::StateChanges,
     own_name: crate::event_media::OwnName,
 }
 
@@ -206,6 +207,7 @@ impl MySqlStore {
         Self {
             pool,
             search_plaintext: Arc::default(),
+            state_changes: crate::state_changes::StateChanges::default(),
             own_name: crate::event_media::OwnName::default(),
         }
     }

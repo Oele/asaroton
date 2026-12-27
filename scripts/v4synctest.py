@@ -40,7 +40,7 @@ Usage: scripts/v4synctest.py [--keep]
 """
 import threading, time, urllib.parse
 
-from fedlab import check, query, run_lab, set_current_state
+from fedlab import check, query, run_lab, turn_state_back
 
 V4 = "/_matrix/client/v4/sync"
 UNSTABLE = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"
@@ -262,7 +262,7 @@ def run(hs, peers):
     check(members(r1.get("rooms", {}).get(crowd, {})) == [carol], f"with a limit of 1 it comes, as its timeline is about her ({members(r1.get('rooms', {}).get(crowd, {}))})")
     # A membership that changes outside any timeline, as state resolution can make it: Dave's
     # goes back to his join, done by hand in the table of current state.
-    set_current_state(crowd, "m.room.member", dave, dave_joined)
+    turn_state_back(hs, crowd, "m.room.member", dave, dave_joined)
     r0, r1 = ok(a, zero, r0["pos"]), ok(a, one, r1["pos"])
     room = r1.get("rooms", {}).get(crowd, {})
     held = {ev["state_key"]: ev["event_id"] for ev in room.get("required_state", []) if ev["type"] == "m.room.member"}
@@ -270,7 +270,7 @@ def run(hs, peers):
           f"without a gap, every membership change comes, also one no timeline shows ({'his join' if held.get(dave) == dave_joined else held}, limited {room.get('limited')})")
     check(dave not in members(r0.get("rooms", {}).get(crowd, {})), "not with a timeline limit of 0")
     check(members(unstable_next()) == [], "and the unstable endpoint keeps its rule: no change of someone it was not given")
-    set_current_state(crowd, "m.room.member", dave, dave_renamed)
+    turn_state_back(hs, crowd, "m.room.member", dave, dave_renamed)
     r1 = ok(a, one, r1["pos"])
     act(e, crowd, "join")
     hs.message(b, crowd, "one")
@@ -356,7 +356,7 @@ def run(hs, peers):
     st, u = hs.req("POST", UNSTABLE, unstable_stub, a)
     assert st == 200, u
     # A state reset that takes the topic away, done by hand in the table of current state.
-    set_current_state(reset, "m.room.topic", "", None)
+    turn_state_back(hs, reset, "m.room.topic", "", None)
     r = ok(a, stub_body, r["pos"])
     state = r.get("rooms", {}).get(reset, {}).get("required_state", [])
     check(state == [{"type": "m.room.topic", "state_key": ""}], f"state that is gone comes as a stub without content ({state})")
@@ -369,7 +369,7 @@ def run(hs, peers):
     grow = {"conn_id": "stub2", "room_subscriptions": {again: {"timeline_limit": 1, "required_state": {"include": [{"type": "m.room.topic"}]}}}}
     r = ok(a, grow)
     check(kinds(r["rooms"][again]) == ["m.room.topic"], f"another room comes with its topic ({kinds(r['rooms'][again])})")
-    set_current_state(again, "m.room.topic", "", None)
+    turn_state_back(hs, again, "m.room.topic", "", None)
     grow["room_subscriptions"][again]["required_state"]["include"].append({"type": "m.room.name"})
     r = ok(a, grow, r["pos"])
     state = r.get("rooms", {}).get(again, {}).get("required_state", [])

@@ -1434,15 +1434,7 @@ impl Services {
                 return Ok(None);
             }
             // Summary.
-            let members = self.store.members(room_id, None).await?;
-            room.joined_count = members
-                .iter()
-                .filter(|m| m.membership == MembershipState::Join)
-                .count() as u64;
-            room.invited_count = members
-                .iter()
-                .filter(|m| m.membership == MembershipState::Invite)
-                .count() as u64;
+            (room.joined_count, room.invited_count) = self.member_counts(room_id).await?;
             let has_name = self
                 .store
                 .current_state_event(room_id, &StateEventType::RoomName, "")
@@ -1454,18 +1446,11 @@ impl Services {
                     .await?
                     .is_some();
             if !has_name {
-                room.heroes = members
-                    .iter()
-                    .filter(|m| {
-                        m.user_id != *user
-                            && matches!(
-                                m.membership,
-                                MembershipState::Join | MembershipState::Invite
-                            )
-                    })
-                    .take(5)
-                    .map(|m| m.user_id.clone())
-                    .collect();
+                let first = self
+                    .store
+                    .first_members(room_id, &["join", "invite"], user, 5)
+                    .await?;
+                room.heroes = first.into_iter().map(|m| m.user_id).collect();
             }
             // The client names the room after them.
             if filter.lazy_members() && !room.heroes.is_empty() {

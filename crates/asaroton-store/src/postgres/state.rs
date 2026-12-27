@@ -319,6 +319,14 @@ impl StateStore for PostgresStore {
             .collect()
     }
 
+    fn state_changed_since(
+        &self,
+        room_id: &RoomId,
+        since: crate::StreamOrdering,
+    ) -> Option<Vec<(StateEventType, String)>> {
+        self.state_changes.since(room_id, since)
+    }
+
     async fn current_state(&self, room_id: &RoomId) -> Result<Vec<CurrentStateEntry>> {
         let rows = sqlx::query(
             "SELECT event_type, state_key, event_id FROM current_state_events WHERE room_id = $1",
@@ -404,9 +412,11 @@ impl StateStore for PostgresStore {
         room_id: &RoomId,
         delta: &CurrentStateDelta,
     ) -> Result<()> {
+        let noted = self.state_changes.write_all(room_id);
         let mut tx = self.begin().await?;
         apply_current_state_delta(&mut tx, room_id, delta, None).await?;
         tx.commit().await?;
+        noted.done(0);
         Ok(())
     }
 }

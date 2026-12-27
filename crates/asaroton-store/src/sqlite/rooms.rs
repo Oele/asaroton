@@ -505,6 +505,39 @@ impl RoomStore for SqliteStore {
         .await?;
         Ok(row.get::<i64, _>(0))
     }
+
+    async fn member_counts(&self, room_id: &RoomId) -> Result<(i64, i64)> {
+        Ok(sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE membership = 'join'),
+                    count(*) FILTER (WHERE membership = 'invite')
+               FROM room_memberships WHERE room_id = ?",
+        )
+        .bind(room_id.as_str())
+        .fetch_one(&self.readers)
+        .await?)
+    }
+
+    async fn first_members(
+        &self,
+        room_id: &RoomId,
+        memberships: &[&str],
+        except: &UserId,
+        limit: i64,
+    ) -> Result<Vec<Membership>> {
+        let rows: Vec<MembershipRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships
+             WHERE room_id = ?1 AND membership IN (SELECT value FROM json_each(?2)) AND user_id <> ?3
+             ORDER BY stream_ordering, user_id LIMIT ?4"
+        )))
+        .bind(room_id.as_str())
+        .bind(serde_json::to_string(memberships)?)
+        .bind(except.as_str())
+        .bind(limit)
+        .fetch_all(&self.readers)
+        .await?;
+        rows.into_iter().map(Membership::try_from).collect()
+    }
+
     async fn rooms_with_events(&self, since: i64, upto: i64) -> Result<Vec<OwnedRoomId>> {
         let ids = sqlx::query_scalar(
             "SELECT DISTINCT room_id FROM events WHERE stream_ordering > ? AND stream_ordering <= ?
@@ -580,7 +613,9 @@ impl RoomStore for SqliteStore {
     }
 
     async fn purge_room(&self, room: &RoomId) -> Result<()> {
+        let noted = self.state_changes.write_all(room);
         self.purge_room_events(room, None).await?;
+        noted.done(0);
         Ok(())
     }
 

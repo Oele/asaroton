@@ -52,6 +52,7 @@ impl PostgresStore {
             .search_plaintext
             .load(std::sync::atomic::Ordering::Relaxed);
         let own = self.own_name.get();
+        let noted = self.state_changes.write(&events);
         // An event and its redaction written at the same time would not see each other. The
         // turns come before the connection: whoever has a turn may still need one.
         let _turns = self.room_turns.take(&events).await;
@@ -88,6 +89,8 @@ impl PostgresStore {
                 }
             }
         }
+        // Before the write is over (`writing`), so that no reader has its position yet.
+        noted.done(crate::state_changes::highest(&out));
         Ok(out)
     }
 }
@@ -981,7 +984,9 @@ impl EventStore for PostgresStore {
     }
 
     async fn stream_positions(&self) -> Result<crate::StreamPositions> {
-        self.settled_positions().await
+        let positions = self.settled_positions().await?;
+        self.state_changes.handed_out(positions.events);
+        Ok(positions)
     }
 
     async fn persist_event(&self, event: PersistEvent) -> Result<PersistedEvent> {

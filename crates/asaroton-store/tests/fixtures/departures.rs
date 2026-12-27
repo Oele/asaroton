@@ -54,6 +54,122 @@ fn sets(pdu: &Pdu) -> CurrentStateDelta {
 pub(crate) async fn check(db: &dyn Store) {
     take_out(db, room_id!("!one:example.org"), false).await;
     take_out(db, room_id!("!several:example.org"), true).await;
+    what_changed(db, room_id!("!noted:example.org")).await;
+}
+
+/// Each write of a room's state is noted with the keys that it writes, whatever the state groups
+/// say (they are all the same here); and who is in the room is counted without reading everybody.
+async fn what_changed(db: &dyn Store, room: &RoomId) {
+    let alice = user_id!("@alice:remote.test");
+    let info = RoomInfo {
+        room_id: room.to_owned(),
+        room_version: RoomVersionId::V10,
+        creator: Some(alice.to_owned()),
+        is_public: false,
+        created_ts: 1,
+    };
+    assert!(db.create_room(info).await.unwrap());
+    let group = db
+        .create_state_group(room, None, &Vec::new())
+        .await
+        .unwrap();
+    let changed = |since| {
+        let mut keys = db.state_changed_since(room, since)?;
+        keys.sort_unstable();
+        Some(keys)
+    };
+    let key = |kind: StateEventType, key: &str| (kind, key.to_owned());
+    let started = db.stream_positions().await.unwrap().events;
+    assert_eq!(changed(started), Some(vec![]));
+    assert_eq!(changed(0), None, "before what this process knows of");
+
+    let users = [
+        ("@gone:remote.test", "leave"),
+        (alice.as_str(), "join"),
+        ("@asked:remote.test", "invite"),
+        ("@bob:remote.test", "join"),
+        ("@out:remote.test", "ban"),
+        ("@knocks:remote.test", "knock"),
+    ];
+    let mut at = Vec::new();
+    for (depth, (user, membership)) in (1..).zip(users) {
+        let content = json!({ "membership": membership });
+        let pdu = state(room, alice, "m.room.member", user, &content, depth);
+        let stored = db.persist_event(write(&pdu, group, sets(&pdu))).await;
+        at.push(stored.unwrap().stream_ordering);
+        let now = db.stream_positions().await.unwrap().events;
+        let before = at[at.len().saturating_sub(2)].min(now - 1);
+        assert_eq!(
+            changed(before),
+            Some(vec![key(StateEventType::RoomMember, user)])
+        );
+        assert_eq!(changed(now), Some(vec![]));
+    }
+    assert_eq!(db.member_counts(room).await.unwrap(), (2, 1));
+    let elsewhere = room_id!("!nowhere:example.org");
+    assert_eq!(db.member_counts(elsewhere).await.unwrap(), (0, 0));
+    let first = async |memberships: &[&str], except: &UserId, limit| {
+        let found = db.first_members(room, memberships, except, limit).await;
+        let users = found.unwrap().into_iter().map(|m| m.user_id.to_string());
+        users.collect::<Vec<_>>()
+    };
+    let nobody = user_id!("@nobody:remote.test");
+    assert_eq!(
+        first(&["join", "invite"], nobody, 2).await,
+        [alice.as_str(), "@asked:remote.test"]
+    );
+    assert_eq!(
+        first(&["join", "invite"], alice, 5).await,
+        ["@asked:remote.test", "@bob:remote.test"]
+    );
+    assert_eq!(
+        first(&["leave", "ban"], alice, 5).await,
+        ["@gone:remote.test", "@out:remote.test"]
+    );
+
+    // State resolution sets one key and takes another away, with an event that is no state.
+    let now = db.stream_positions().await.unwrap().events;
+    let topic = state(room, alice, "m.room.topic", "", &json!({ "topic": "a" }), 8);
+    let delta = CurrentStateDelta {
+        remove: vec![key(StateEventType::RoomMember, "@bob:remote.test")],
+        ..sets(&topic)
+    };
+    let said = PduBuilder::new(alice.to_owned(), TimelineEventType::RoomMessage)
+        .room_id(room.to_owned())
+        .content(&json!({ "body": "a" }))
+        .unwrap()
+        .depth(9u32.into())
+        .build(
+            &room_version::rules(&RoomVersionId::V10).unwrap(),
+            &SigningKey::from_seed(&[0x53; 32], "departures").unwrap(),
+            server_name!("example.org"),
+        )
+        .unwrap();
+    let outlier = PersistEvent {
+        state: EventState::Outlier,
+        current_state_delta: None,
+        ..write(&topic, group, CurrentStateDelta::default())
+    };
+    db.persist_event(outlier).await.unwrap();
+    assert_eq!(changed(now), Some(vec![]), "it is no part of the state yet");
+    let stored = db.persist_event(write(&said, group, delta)).await.unwrap();
+    let mut both = vec![
+        key(StateEventType::RoomMember, "@bob:remote.test"),
+        key(StateEventType::RoomTopic, ""),
+    ];
+    both.sort_unstable();
+    assert_eq!(changed(now), Some(both));
+    assert_eq!(changed(stored.stream_ordering), Some(vec![]));
+
+    // What gives no event a position counts for who has the newest one.
+    let now = db.stream_positions().await.unwrap().events;
+    let delta = CurrentStateDelta {
+        remove: vec![key(StateEventType::RoomTopic, "")],
+        ..CurrentStateDelta::default()
+    };
+    db.apply_current_state_delta(room, &delta).await.unwrap();
+    assert_eq!(changed(now), None);
+    assert_eq!(changed(now + 1), Some(vec![]));
 }
 
 /// `together`: the event is stored as one of several.

@@ -56,6 +56,7 @@ mod room_receipts;
 mod room_rows;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
+mod state_changes;
 pub mod types;
 mod user_directory;
 
@@ -491,6 +492,17 @@ pub trait RoomStore: GoneRoomStore + Send + Sync {
     /// Servers with at least one joined user in the room.
     async fn servers_in_room(&self, room_id: &RoomId) -> Result<Vec<ruma::OwnedServerName>>;
     async fn joined_member_count(&self, room_id: &RoomId) -> Result<i64>;
+    /// How many are joined to the room, and how many are invited to it.
+    async fn member_counts(&self, room_id: &RoomId) -> Result<(i64, i64)>;
+    /// The first `limit` members with one of these memberships, `except` left out, in the order
+    /// of their memberships.
+    async fn first_members(
+        &self,
+        room_id: &RoomId,
+        memberships: &[&str],
+        except: &UserId,
+        limit: i64,
+    ) -> Result<Vec<Membership>>;
     /// Everyone joined to a room the user is joined to (the user included).
     async fn users_sharing_rooms_with(&self, user_id: &UserId) -> Result<Vec<OwnedUserId>>;
     /// All memberships of a user (any state), for sync.
@@ -976,6 +988,14 @@ pub trait StateStore: Send + Sync {
     }
 
     async fn current_state(&self, room_id: &RoomId) -> Result<Vec<CurrentStateEntry>>;
+    /// The keys of the current state that may have changed for who read it as of position
+    /// `since`; `None` if that is not known, and everything has to be compared. No change is
+    /// missing: a key too many can be among them.
+    fn state_changed_since(
+        &self,
+        room_id: &RoomId,
+        since: StreamOrdering,
+    ) -> Option<Vec<(StateEventType, String)>>;
     async fn current_state_event(
         &self,
         room_id: &RoomId,

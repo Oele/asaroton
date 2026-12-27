@@ -311,6 +311,14 @@ impl StateStore for SqliteStore {
         Ok(group)
     }
 
+    fn state_changed_since(
+        &self,
+        room: &RoomId,
+        since: crate::StreamOrdering,
+    ) -> Option<Vec<(StateEventType, String)>> {
+        self.state_changes.since(room, since)
+    }
+
     async fn current_state(&self, room: &RoomId) -> Result<Vec<CurrentStateEntry>> {
         entries(
             sqlx::query_as::<_, EntryRow>(
@@ -379,9 +387,11 @@ impl StateStore for SqliteStore {
         room: &RoomId,
         delta: &CurrentStateDelta,
     ) -> Result<()> {
+        let noted = self.state_changes.write_all(room);
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         apply_state_delta(&mut tx, room.as_str(), delta, None).await?;
         tx.commit().await?;
+        noted.done(0);
         Ok(())
     }
 }

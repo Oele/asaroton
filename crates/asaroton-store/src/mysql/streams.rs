@@ -53,8 +53,10 @@ impl MySqlStore {
                     MAX(CASE WHEN name='profile_updates' THEN position END) AS profile_updates
              FROM sync_stream_positions",
         ).fetch_one(&self.pool).await?;
+        let events = row.try_get("events")?;
+        self.state_changes.handed_out(events);
         Ok(StreamPositions {
-            events: row.try_get("events")?,
+            events,
             account_data: row.try_get("account_data")?,
             receipts: row.try_get("receipts")?,
             to_device: row.try_get("to_device")?,

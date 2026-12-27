@@ -142,6 +142,7 @@ pub struct SqliteStore {
     pub(super) writer: SqlitePool,
     pub(super) readers: SqlitePool,
     search_plaintext: Arc<AtomicBool>,
+    state_changes: crate::state_changes::StateChanges,
     own_name: crate::event_media::OwnName,
 }
 
@@ -172,6 +173,7 @@ impl SqliteStore {
                 .max_connections(4)
                 .connect_lazy_with(options.pragma("query_only", "ON")),
             search_plaintext: Arc::default(),
+            state_changes: crate::state_changes::StateChanges::default(),
             own_name: crate::event_media::OwnName::default(),
         };
         store.migrate_schema().await?;
