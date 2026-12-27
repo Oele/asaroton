@@ -1656,11 +1656,14 @@ impl Services {
             .unwrap_or_default();
         if let (Some(td), Some(device_id)) = (&req.extensions.to_device, &req.device_id) {
             let since_td: i64 = match req.dialect {
-                // The unstable endpoint reads a `since` it cannot use as nothing delivered.
+                // The unstable endpoint reads a `since` it cannot use as nothing delivered. One
+                // that is ahead of this server, from before its database was put back or moved,
+                // says nothing about the messages that wait here.
                 Dialect::Unstable => td
                     .since
                     .as_deref()
                     .and_then(|s| s.parse().ok())
+                    .filter(|n| *n <= now.to_device)
                     .unwrap_or(0),
                 Dialect::V4 => to_device_since(td.since.as_deref(), now.to_device)?,
             };

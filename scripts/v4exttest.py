@@ -7,7 +7,8 @@ Alice syncs over `POST /_matrix/client/v4/sync`; Bob and Carol act. What is chec
      `since` the server cannot have given out (not a number, negative, ahead) is
      `M_INVALID_PARAM`; the queue is the device's, so a `since` sent on one connection
      acknowledges for the others; 250 waiting messages come in pages without waiting, and
-     after that the request waits again.
+     after that the request waits again. The unstable endpoint has no error for a `since` ahead
+     of the server: that acknowledges nothing.
   2. e2ee (MSC4543): no `device_lists` without a `pos` or when nothing changed; someone who
      comes to share an encrypted room is in `changed`, and `/keys/changes` between two `pos`
      says so too.
@@ -138,6 +139,14 @@ def run(hs, peers):
     started = time.monotonic()
     r = ok(td, r["pos"], timeout=1500)
     check(time.monotonic() - started >= 1.2 and ext(r, "to_device").get("messages", []) == [], "and then the request waits again")
+    to_alice(1)
+    unstable = {"conn_id": "td4", "extensions": {"to_device": {"enabled": True, "since": "99999999"}}}
+    for events, what in (([0], "a since ahead of the server acknowledges nothing there"), ([], "and the one it gives back does")):
+        st, r = hs.req("POST", UNSTABLE, unstable, a)
+        assert st == 200, r
+        got = [m["content"]["n"] for m in ext(r, "to_device")["events"]]
+        check(got == events, f"unstable endpoint: {what} ({got})")
+        unstable["extensions"]["to_device"]["since"] = ext(r, "to_device")["next_batch"]
 
     # ------------------------------------------------------------------ e2ee
     print("-- e2ee")
