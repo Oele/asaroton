@@ -2,10 +2,12 @@
 //! side.
 //!
 //! Without the room's state this server cannot tell who may kick there. It believes the user
-//! themself and who invited them; anyone else has to name the invitation or the knock as it is
-//! stored here, so that nothing older can undo a newer one, and is believed when they are on the
-//! server that sent the invitation or took the knock, which is in the room and does know. For
-//! users of other servers that one is asked: it gives no way to leave to who is out already.
+//! themself and who invited them. Anyone else can refuse a knock or ban the user, but not take an
+//! invitation back (see `invited_local_user_leaving`). They have to name the invitation or the
+//! knock as it is stored here, so that nothing older can undo a newer one, and are believed when
+//! they are on the server that sent the invitation or took the knock, which is in the room and
+//! does know. For users of other servers that one is asked: it gives no way to leave to who is out
+//! already.
 
 use std::time::Duration;
 

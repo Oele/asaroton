@@ -187,6 +187,7 @@ async fn try_to_join(
             .await?
             .iter()
             .any(|m| services.is_local(&m.user_id));
+    let named = !via.is_empty();
     let mut via: Vec<ruma::OwnedServerName> = via.to_vec();
     if local {
         match services
@@ -232,7 +233,7 @@ async fn try_to_join(
     {
         via.push(server.to_owned());
     }
-    if !local {
+    if !local && !named {
         add_former_servers(services, room_id, &mut via).await?;
     }
     Ok(services
@@ -242,7 +243,8 @@ async fn try_to_join(
 }
 
 /// Adds servers for a room that lives on elsewhere after everybody here left it: those that were
-/// in it then, as the last to try.
+/// in it then, as the last to try. Not when the client named servers or an alias did: the
+/// specification calls those the servers to attempt it through.
 async fn add_former_servers(
     services: &AppState,
     room_id: &ruma::RoomId,
@@ -323,12 +325,10 @@ pub async fn knock(
             .knock_room(&room_id, &sender.user_id, req.body.reason.as_deref())
             .await?;
     } else {
-        if via.is_empty()
-            && let Some(server) = room_id.server_name()
-        {
-            via.push(server.to_owned());
+        if via.is_empty() {
+            via.extend(room_id.server_name().map(ToOwned::to_owned));
+            add_former_servers(&services, &room_id, &mut via).await?;
         }
-        add_former_servers(&services, &room_id, &mut via).await?;
         services
             .federation()
             .remote_knock(&sender.user_id, &room_id, &via, req.body.reason.as_deref())
