@@ -111,15 +111,24 @@ the number of members.
 
 The process grew by 9 MB with 7,221 open rooms and by 31 MB with 72,201 (120,001 memberships). That
 is about 150 MB for 361,000 rooms. That was measured while the first read still asked for 20 rooms at
-a time. It now asks for up to 10,000, and right after it the process is about 12 MB larger than it was
-then with 72,201 rooms.
+a time. It now asks for up to 10,000, and right after it the process is about 25 MB larger than it was
+then, with 72,201 rooms.
 
-| First read, `dev` build, load average 44-70 | 20 rooms at a time | now |
-|---|---|---|
-| 7,221 rooms, median of 16 starts | 1.6 s (1.5-1.9) | 0.6 s (0.5-1.3) |
-| 72,201 rooms, each start | 14.3, 14.9 and 16.7 s | 6.5 and 8.2 s |
+The two builds in turns, each time on a new database, load average 59-77:
 
-A search that comes before the first read is done waits for it.
+| First read, `dev` build, median (range) | Starts | 20 rooms at a time | now |
+|---|---|---|---|
+| 7,221 rooms | 8 | 2.4 s (2.0-3.0) | 0.9 s (0.8-1.6) |
+| 72,201 rooms | 6 | 25.4 s (17.3-32.9) | 14.3 s (11.2-18.4) |
+
+With 72,201 rooms PostgreSQL took 2.7 s of that to find the open rooms, for which it looks up 184,404
+events, and 0.17 s for the members of 10,000 rooms. A search that comes before the first read is done
+waits for it.
+
+After that, only a room that opens is read as a whole. A search waits for that for a tenth of a second
+at most. While a room of 130,000 members was being read in, beside 7,221 others, a search by somebody
+who is not in it took 138-141 ms, and nine in ten took no more than 243 ms (medians of three runs of
+40 seconds, load average 63-67). Without that it took 54-71 ms.
 
 ## Follow-up ideas from the benchmark runs
 
