@@ -93,6 +93,11 @@ impl Participant {
     pub fn is_connected(&self) -> bool {
         self.state != "DISCONNECTED"
     }
+
+    /// Whether its connection to the SFU came about: `participant_joined` is about that.
+    pub fn is_active(&self) -> bool {
+        self.state == "ACTIVE"
+    }
 }
 
 /// What went wrong talking to the SFU.

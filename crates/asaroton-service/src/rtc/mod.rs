@@ -14,7 +14,7 @@ pub mod jwt;
 pub mod livekit;
 pub mod signal;
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use asaroton_core::Pdu;
 use asaroton_store::{DelegatedLeave, RtcParticipant, now_ts};
@@ -77,6 +77,10 @@ pub const FEDERATION_GET_TOKEN_STABLE_PATH: &str = "/_matrix/federation/v1/rtc/l
 /// How long an SFU access token stays valid for joining.
 const TOKEN_TTL_SECS: i64 = 60 * 60;
 
+/// How long a participant is waited for that got a token, or that the SFU told to join again,
+/// before the end of its previous session counts as leaving. Clients do that within seconds.
+const EXPECTED_FOR_MS: i64 = 30 * 1000;
+
 /// Runtime state for the `LiveKit` integration.
 #[derive(Debug, Default)]
 pub struct RtcState {
@@ -88,6 +92,9 @@ pub struct RtcState {
     in_process: std::sync::OnceLock<Arc<dyn livekit::SfuRooms>>,
     /// Wakes the delegation worker after a delegation is added.
     pub wake: tokio::sync::Notify,
+    /// The participants (`LiveKit` room and identity) that are to connect in a moment, and until
+    /// when they are waited for (ms since the epoch).
+    expected: parking_lot::Mutex<HashMap<(String, String), i64>>,
 }
 
 impl RtcState {
@@ -103,7 +110,33 @@ impl RtcState {
             }),
             in_process: std::sync::OnceLock::new(),
             wake: tokio::sync::Notify::new(),
+            expected: parking_lot::Mutex::default(),
         }
+    }
+
+    /// A new session of this participant is on its way.
+    fn expect(&self, lk_room: &str, identity: &str) {
+        let now = now_ts();
+        let mut expected = self.expected.lock();
+        expected.retain(|_, until| *until > now);
+        expected.insert(
+            (lk_room.to_owned(), identity.to_owned()),
+            now + EXPECTED_FOR_MS,
+        );
+    }
+
+    /// It is there, or it did not come about.
+    fn expect_no_more(&self, lk_room: &str, identity: &str) {
+        let key = (lk_room.to_owned(), identity.to_owned());
+        self.expected.lock().remove(&key);
+    }
+
+    fn is_expected(&self, lk_room: &str, identity: &str, now: i64) -> bool {
+        let key = (lk_room.to_owned(), identity.to_owned());
+        self.expected
+            .lock()
+            .get(&key)
+            .is_some_and(|until| *until > now)
     }
 
     /// The SFU's rooms: the one in this process when there is one, else the HTTP API.
@@ -237,6 +270,21 @@ fn same_address(a: &str, b: &str) -> bool {
     a == b || matches!((Url::parse(a), Url::parse(b)), (Ok(a), Ok(b)) if a == b)
 }
 
+/// An event of the SFU, as its webhooks have it: the parts that are used here. What an event does
+/// not have is empty.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SfuEvent<'a> {
+    /// `participant_joined`, `participant_left`, `participant_connection_aborted` (it left without
+    /// having connected), `room_finished`, ...
+    pub kind: &'a str,
+    pub lk_room: &'a str,
+    pub identity: &'a str,
+    /// Why the participant left: the name of a `DisconnectReason` of `LiveKit`'s protocol.
+    pub disconnect_reason: &'a str,
+    /// Why the room ended: the name of a `RoomEndReason`.
+    pub room_end_reason: &'a str,
+}
+
 /// The part of a member event's content the SFU integration looks at.
 #[derive(Deserialize)]
 struct MemberContent {
@@ -248,6 +296,18 @@ struct MemberContent {
 pub struct SfuToken {
     pub url: String,
     pub jwt: String,
+}
+
+/// Where the participant is that a delegated leave is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// In the SFU's room; `active` once it is connected, and not only on its way in.
+    There {
+        active: bool,
+    },
+    /// Not there, but it is to come (back) in a moment.
+    Expected,
+    Gone,
 }
 
 fn not_configured() -> Error {
@@ -395,6 +455,7 @@ impl Services {
                 issued_ts: now_ts(),
             })
             .await?;
+        self.rtc.expect(lk_room, identity);
         tracing::info!(%user_id, %room_id, lk_room, identity, can_publish, "issued SFU token");
         Ok(jwt)
     }
@@ -498,6 +559,7 @@ impl Services {
         if ev.user_id != user_id || ev.room_id != room_id {
             return Err(Error::invalid_param("No such delayed event."));
         }
+        let earlier = self.store.delegated_leave_for(lk_room, identity).await?;
         let added = self
             .store
             .add_delegated_leave(&DelegatedLeave {
@@ -512,6 +574,16 @@ impl Services {
             .await?;
         if !added {
             return Err(Error::invalid_param("No such delayed event."));
+        }
+        // The leave of the participant's previous session, which nobody restarts any more, would
+        // go out at its own time and end this one. The new leave does its work.
+        if let Some(earlier) = earlier.filter(|earlier| earlier.delay_id != delay_id)
+            && let Some(old) = self.store.get_delayed_event(&earlier.delay_id).await?
+            && (&old.event_type, &old.state_key) == (&ev.event_type, &ev.state_key)
+        {
+            self.store
+                .finalise_delayed_event(&old.delay_id, now_ts())
+                .await?;
         }
         self.rtc.wake.notify_one();
         tracing::info!(%user_id, %room_id, delay_id, lk_room, identity, "delayed leave delegated");
@@ -679,27 +751,25 @@ impl Services {
         }
         let event: Value =
             serde_json::from_slice(body).map_err(|e| Error::bad_json(e.to_string()))?;
-        let kind = event.get("event").and_then(Value::as_str).unwrap_or("");
-        let lk_room = event
-            .get("room")
-            .and_then(|r| r.get("name"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let identity = event
-            .get("participant")
-            .and_then(|p| p.get("identity"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        tracing::debug!(kind, lk_room, identity, "SFU webhook");
-        self.rtc_sfu_event(kind, lk_room, identity).await
+        let text = |pointer| event.pointer(pointer).and_then(Value::as_str).unwrap_or("");
+        let event = SfuEvent {
+            kind: text("/event"),
+            lk_room: text("/room/name"),
+            identity: text("/participant/identity"),
+            disconnect_reason: text("/participant/disconnectReason"),
+            room_end_reason: text("/roomEndReason"),
+        };
+        tracing::debug!(?event, "SFU webhook");
+        self.rtc_sfu_event(event).await
     }
 
     /// An event of the SFU, whichever way it came (a webhook, or an SFU in this process):
-    /// reacts to participants connecting and disconnecting and to rooms that close. `kind` is
-    /// the webhook event's name (`participant_joined`, `participant_left`, ...).
-    pub async fn rtc_sfu_event(&self, kind: &str, lk_room: &str, identity: &str) -> Result<()> {
-        match kind {
+    /// reacts to participants connecting and disconnecting and to rooms that close.
+    pub async fn rtc_sfu_event(&self, event: SfuEvent<'_>) -> Result<()> {
+        let (lk_room, identity) = (event.lk_room, event.identity);
+        match event.kind {
             "participant_joined" => {
+                self.rtc.expect_no_more(lk_room, identity);
                 if let Some(leave) = self.store.delegated_leave_for(lk_room, identity).await? {
                     self.store
                         .mark_delegated_leave_connected(&leave.delay_id, now_ts())
@@ -722,43 +792,120 @@ impl Services {
                 }
             }
             "participant_left" | "participant_connection_aborted" => {
-                if let Some(leave) = self.store.delegated_leave_for(lk_room, identity).await? {
-                    self.send_delegated_leave(&leave).await;
+                // Not the end of the call for the participant: another session of it took the
+                // place of this one, or the SFU sent it to join again (at another node, after a
+                // restart, or because this session no longer worked).
+                if matches!(
+                    event.disconnect_reason,
+                    "DUPLICATE_IDENTITY" | "MIGRATION" | "STATE_MISMATCH"
+                ) {
+                    self.rtc.expect(lk_room, identity);
+                    return Ok(());
                 }
-            }
-            "room_finished" => {
-                for leave in self.store.delegated_leaves().await? {
-                    if leave.lk_room == lk_room {
-                        self.send_delegated_leave(&leave).await;
+                let was_connected = event.kind == "participant_left";
+                if !was_connected {
+                    self.rtc.expect_no_more(lk_room, identity);
+                }
+                let Some(leave) = self.store.delegated_leave_for(lk_room, identity).await? else {
+                    return Ok(());
+                };
+                if leave.connected_ts.is_none() {
+                    if !was_connected {
+                        // Its client may be trying again: the worker waits for it.
+                        return Ok(());
                     }
+                    self.store
+                        .mark_delegated_leave_connected(&leave.delay_id, now_ts())
+                        .await?;
                 }
+                self.send_leaves_of_gone(lk_room, vec![leave]).await;
+            }
+            // Superseded: the participants go to the room that takes its place.
+            "room_finished" if event.room_end_reason != "ROOM_END_SUPERSEDED" => {
+                let mut leaves = self.store.delegated_leaves().await?;
+                leaves.retain(|leave| leave.lk_room == lk_room && leave.connected_ts.is_some());
+                self.send_leaves_of_gone(lk_room, leaves).await;
             }
             _ => {}
         }
         Ok(())
     }
 
-    /// Sends a delegated leave now and forgets the delegation.
+    /// Sends those of `leaves`, of participants that were in this room of the SFU, whose
+    /// participant is there no more. The room may have another session of it by now.
+    async fn send_leaves_of_gone(&self, lk_room: &str, leaves: Vec<DelegatedLeave>) {
+        let (Some(rooms), false) = (self.rtc.rooms(), leaves.is_empty()) else {
+            return;
+        };
+        match rooms.list_participants(lk_room).await {
+            Ok(participants) => {
+                for leave in leaves {
+                    if self.place_in_call(&leave, &participants) == Place::Gone {
+                        self.send_delegated_leave(&leave).await;
+                    }
+                }
+            }
+            // The worker asks again.
+            Err(e) => tracing::warn!(lk_room, error = %e, "listing SFU participants failed"),
+        }
+    }
+
+    /// Where the participant of a delegated leave is, given who is in its room of the SFU.
+    fn place_in_call(
+        &self,
+        leave: &DelegatedLeave,
+        participants: &[livekit::Participant],
+    ) -> Place {
+        let now = now_ts();
+        let is_in = |p: &&livekit::Participant| p.identity == leave.lk_identity && p.is_connected();
+        if let Some(p) = participants.iter().find(is_in) {
+            return Place::There {
+                active: p.is_active(),
+            };
+        }
+        let sfu_started = self.rtc.rooms().and_then(|rooms| rooms.started_at());
+        let reconnecting =
+            |connected_ts| delegation::may_be_reconnecting(connected_ts, sfu_started, now);
+        if self
+            .rtc
+            .is_expected(&leave.lk_room, &leave.lk_identity, now)
+            || leave.connected_ts.is_some_and(reconnecting)
+        {
+            Place::Expected
+        } else {
+            Place::Gone
+        }
+    }
+
+    /// Sends a delegated leave now. The delegation is forgotten when that is done, or when it
+    /// cannot be; otherwise the worker tries again, that of the next process if need be.
     pub(crate) async fn send_delegated_leave(&self, leave: &DelegatedLeave) {
         let Some(_write) = self.closing.own_write() else {
             // The next process finds the delegation and that the participant is gone.
             return;
         };
         tracing::info!(user_id = %leave.user_id, room_id = %leave.room_id, delay_id = %leave.delay_id, "participant disconnected: sending delegated leave");
-        let _ = self.store.remove_delegated_leave(&leave.delay_id).await;
-        match self
+        let sent = self
             .update_delayed_event(
                 &leave.user_id,
                 &leave.delay_id,
                 UpdateAction::Send,
                 crate::delayed_events::DelayedApi::Unstable,
             )
-            .await
-        {
-            Ok(()) => {}
-            // Already sent or cancelled by the client.
-            Err(Error::Matrix { status, .. }) if status == http::StatusCode::NOT_FOUND => {}
-            Err(e) => tracing::warn!(error = %e, "sending delegated leave failed"),
+            .await;
+        if let Err(e) = sent {
+            // Not found: already sent or cancelled by the client.
+            if !matches!(&e, Error::Matrix { status, .. } if *status == http::StatusCode::NOT_FOUND)
+            {
+                tracing::warn!(delay_id = %leave.delay_id, error = %e, "sending delegated leave failed");
+            }
+            if !e.is_refusal() {
+                return;
+            }
+        }
+        if let Err(e) = self.store.remove_delegated_leave(&leave.delay_id).await {
+            // The worker finds that the event is not scheduled any more.
+            tracing::warn!(delay_id = %leave.delay_id, error = %e, "forgetting a delegated leave failed");
         }
     }
 

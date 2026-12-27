@@ -7,6 +7,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use asaroton_store::now_ts;
 
+use super::Place;
 use crate::Services;
 
 /// How often the SFU is asked who is connected.
@@ -76,15 +77,9 @@ async fn poll(services: &Services) -> crate::Result<()> {
         by_room.entry(&leave.lk_room).or_default().push(leave);
     }
     let now = now_ts();
-    let sfu_started = rooms.started_at();
-    let reconnecting = |connected_ts: i64| may_be_reconnecting(connected_ts, sfu_started, now);
     for (lk_room, leaves) in by_room {
-        let connected: Vec<String> = match rooms.list_participants(lk_room).await {
-            Ok(list) => list
-                .into_iter()
-                .filter(super::livekit::Participant::is_connected)
-                .map(|p| p.identity)
-                .collect(),
+        let participants = match rooms.list_participants(lk_room).await {
+            Ok(list) => list,
             Err(e) => {
                 tracing::warn!(lk_room, error = %e, "listing SFU participants failed");
                 continue;
@@ -99,29 +94,35 @@ async fn poll(services: &Services) -> crate::Result<()> {
                     .await?;
                 continue;
             };
-            if connected.iter().any(|id| id == &leave.lk_identity) {
-                services
-                    .store
-                    .mark_delegated_leave_connected(&leave.delay_id, now)
-                    .await?;
-                // Restart with headroom: the event never gets closer than half its delay.
-                if now - ev.running_since > ev.delay_ms / 2 {
+            match services.place_in_call(leave, &participants) {
+                Place::There { active } => {
+                    if active {
+                        services
+                            .store
+                            .mark_delegated_leave_connected(&leave.delay_id, now)
+                            .await?;
+                    }
+                    // Restart with headroom: the event never gets closer than half its delay.
+                    if now - ev.running_since > ev.delay_ms / 2 {
+                        services
+                            .store
+                            .restart_delayed_event(&leave.delay_id, now)
+                            .await?;
+                        services.delayed.wake.notify_one();
+                    }
+                }
+                Place::Expected => {}
+                Place::Gone if leave.connected_ts.is_some() => {
+                    services.send_delegated_leave(leave).await;
+                }
+                Place::Gone if now - leave.created_ts > CONNECT_WAIT_MS.min(ev.delay_ms) => {
+                    tracing::info!(delay_id = %leave.delay_id, "participant never connected: dropping delegation");
                     services
                         .store
-                        .restart_delayed_event(&leave.delay_id, now)
+                        .remove_delegated_leave(&leave.delay_id)
                         .await?;
-                    services.delayed.wake.notify_one();
                 }
-            } else if leave.connected_ts.is_some_and(reconnecting) {
-                // Not gone: the server restarted under it.
-            } else if leave.connected_ts.is_some() {
-                services.send_delegated_leave(leave).await;
-            } else if now - leave.created_ts > CONNECT_WAIT_MS.min(ev.delay_ms) {
-                tracing::info!(delay_id = %leave.delay_id, "participant never connected: dropping delegation");
-                services
-                    .store
-                    .remove_delegated_leave(&leave.delay_id)
-                    .await?;
+                Place::Gone => {}
             }
         }
     }
@@ -131,7 +132,7 @@ async fn poll(services: &Services) -> crate::Result<()> {
 /// Whether a participant that connected at `connected_ts` and is not in the SFU now may still
 /// come back to it: the SFU started (with this server) after the participant connected, and
 /// not long ago.
-fn may_be_reconnecting(connected_ts: i64, sfu_started: Option<i64>, now: i64) -> bool {
+pub(super) fn may_be_reconnecting(connected_ts: i64, sfu_started: Option<i64>, now: i64) -> bool {
     sfu_started.is_some_and(|started| connected_ts < started && now - started < RECONNECT_GRACE_MS)
 }
 
