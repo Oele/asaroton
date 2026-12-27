@@ -197,6 +197,24 @@ pub struct PublicRoomText {
     pub room_type: Option<String>,
 }
 
+/// One erasure of an account (`erase: true` on `/account/deactivate`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Erasure {
+    pub user_id: OwnedUserId,
+    /// The end of the events stream at that moment.
+    pub at: StreamOrdering,
+    pub ts: Ts,
+}
+
+/// What an account sent before it was erased, which a search does not find.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ErasedSender {
+    pub room: String,
+    pub sender: String,
+    pub at: StreamOrdering,
+    pub ts: Ts,
+}
+
 /// Which events of a room are old enough for a purge.
 #[derive(Clone, Copy, Debug)]
 pub struct OldHistory<'a> {
@@ -1229,9 +1247,9 @@ pub struct SearchFilter {
     pub not_types: Vec<String>,
     /// Non-state events from these senders are left out (the searcher's ignored users).
     pub ignored: Vec<String>,
-    /// `(room, sender)`: events of these senders in these rooms are left out (accounts erased
-    /// before the searcher joined the room).
-    pub erased: Vec<(String, String)>,
+    /// What these senders sent in these rooms before they were erased is left out: the searcher
+    /// joined the room later.
+    pub erased: Vec<ErasedSender>,
     /// `contains_url`: `true` only events whose content has a `url`, `false` only those without.
     pub contains_url: Option<bool>,
     /// Only events with `origin_server_ts >= after` (milliseconds).

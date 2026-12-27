@@ -7,14 +7,15 @@ use super::{
 };
 use crate::types::RegisteredAccount;
 use crate::{
-    AccessToken, Device, Error, NewDeviceSession, NewUser, OauthAdminAccessState, RefreshRotation,
-    RefreshToken, RegistrationEmail, Result, RotatedTokens, StreamOrdering, TokenGrant, Ts,
+    AccessToken, Device, Erasure, Error, NewDeviceSession, NewUser, OauthAdminAccessState,
+    RefreshRotation, RefreshToken, RegistrationEmail, Result, RotatedTokens, TokenGrant, Ts,
     UnfinishedDeparture, User, UserListQuery, UserStore, now_ts,
 };
 use crate::{OAUTH_ADMIN_SCOPE, SyncStream as Stream, has_oauth_admin_scope};
 
 use crate::account_rows::{
     DEVICE_COLUMNS, DeviceRow, TOKEN_COLUMNS, TokenRow, USER_COLUMNS, UserRow, decode_departure,
+    erasures,
 };
 
 fn trusted_oauth_client(client_id: &str, trusted_clients: &[String]) -> bool {
@@ -783,7 +784,7 @@ impl UserStore for PostgresStore {
                 "INSERT INTO erased_users (user_id, erased_at, erased_ts)
                  SELECT user_id, (SELECT COALESCE(MAX(stream_ordering), 0) FROM events), $2
                    FROM users WHERE user_id = $1
-                 ON CONFLICT (user_id) DO NOTHING",
+                 ON CONFLICT DO NOTHING",
             )
             .bind(user_id.as_str())
             .bind(now_ts())
@@ -845,19 +846,11 @@ impl UserStore for PostgresStore {
         Ok(())
     }
 
-    async fn erased_users(&self) -> Result<Vec<(OwnedUserId, StreamOrdering)>> {
-        let rows = sqlx::query("SELECT user_id, erased_at FROM erased_users")
+    async fn erased_users(&self) -> Result<Vec<Erasure>> {
+        let rows = sqlx::query_as("SELECT user_id, erased_at, erased_ts FROM erased_users")
             .fetch_all(&self.pool)
             .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            let user: String = r.get(0);
-            match OwnedUserId::try_from(user) {
-                Ok(u) => out.push((u, r.get::<i64, _>(1))),
-                Err(e) => tracing::warn!(error = %e, "skipping corrupt user ID in erased_users"),
-            }
-        }
-        Ok(out)
+        Ok(erasures(rows))
     }
 
     async fn set_admin(&self, user_id: &UserId, admin: bool) -> Result<()> {

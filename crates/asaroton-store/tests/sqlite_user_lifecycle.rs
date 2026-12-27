@@ -253,7 +253,7 @@ async fn deactivation_revokes_all_addresses_sessions_and_messages_or_rolls_back(
 }
 
 #[tokio::test]
-async fn erasure_keeps_each_users_first_event_position_and_timestamp() {
+async fn each_erasure_keeps_its_event_position_and_timestamp() {
     let (_dir, url, db) = fixture().await;
     let alice = user_id!("@alice:x");
     let bob = user_id!("@bob:x");
@@ -280,13 +280,16 @@ async fn erasure_keeps_each_users_first_event_position_and_timestamp() {
     db.deactivate_account(bob, true).await.unwrap();
     db.close().await;
     let reopened = SqliteStore::connect(&url).await.unwrap();
-    let mut erased = reopened.erased_users().await.unwrap();
+    let erased = reopened.erased_users().await.unwrap();
+    assert_eq!(erased[0].ts, 55);
+    let mut erased: Vec<_> = erased.into_iter().map(|e| (e.user_id, e.at)).collect();
     erased.sort();
-    assert_eq!(erased, [(alice.to_owned(), 0), (bob.to_owned(), 12)]);
-    let first: i64 = sqlx::query_scalar("SELECT erased_ts FROM erased_users WHERE user_id = ?")
-        .bind(alice.as_str())
-        .fetch_one(&mut conn)
-        .await
-        .unwrap();
-    assert_eq!(first, 55);
+    assert_eq!(
+        erased,
+        [
+            (alice.to_owned(), 0),
+            (alice.to_owned(), 12),
+            (bob.to_owned(), 12)
+        ]
+    );
 }

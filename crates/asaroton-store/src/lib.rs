@@ -209,16 +209,15 @@ pub trait UserStore:
     /// atomically. It is an unfinished departure from then on.
     ///
     /// With `erase` it is marked as erased too (`erase: true` on `/account/deactivate`), at the
-    /// current end of the events stream. An account erased before keeps the position of its
-    /// first erasure.
+    /// current end of the events stream. Each erasure is kept: the account can be given back.
     async fn deactivate_account(&self, user_id: &UserId, erase: bool) -> Result<()>;
     /// Lifting a deactivation also drops what was still to be done for it.
     async fn set_deactivated(&self, user_id: &UserId, deactivated: bool) -> Result<()>;
     async fn unfinished_departures(&self) -> Result<Vec<UnfinishedDeparture>>;
     /// All is done for this one. It stays when more was asked for meanwhile.
     async fn departure_finished(&self, departure: &UnfinishedDeparture) -> Result<()>;
-    /// Every erased account with the events stream position of its erasure.
-    async fn erased_users(&self) -> Result<Vec<(OwnedUserId, StreamOrdering)>>;
+    /// Every erasure of an account.
+    async fn erased_users(&self) -> Result<Vec<Erasure>>;
     async fn set_admin(&self, user_id: &UserId, admin: bool) -> Result<()>;
     /// Locks or unlocks an account (Matrix v1.12).
     async fn set_locked(&self, user_id: &UserId, locked: bool) -> Result<()>;

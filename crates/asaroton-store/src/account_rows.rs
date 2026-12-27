@@ -2,7 +2,10 @@
 
 use ruma::{OwnedDeviceId, OwnedUserId};
 
-use crate::{AccessToken, Device, Error, Result, TokenGrant, Ts, UnfinishedDeparture, User};
+use crate::{
+    AccessToken, Device, Erasure, Error, Result, StreamOrdering, TokenGrant, Ts,
+    UnfinishedDeparture, User,
+};
 
 #[derive(sqlx::FromRow)]
 pub(crate) struct UserRow {
@@ -127,6 +130,24 @@ impl TryFrom<TokenRow> for AccessToken {
 pub(crate) const USER_COLUMNS: &str = "user_id, display_name, avatar_url, is_admin, is_guest, is_deactivated, is_locked, is_suspended, appservice_id, created_ts, profile_fields";
 pub(crate) const DEVICE_COLUMNS: &str = "user_id, device_id, display_name, created_ts, last_seen_ts, last_seen_ip, last_seen_user_agent";
 pub(crate) const TOKEN_COLUMNS: &str = "token, user_id, device_id, created_ts, expires_ts, refresh_token, puppets_user_id, oauth_client_id, oauth_scope, legacy_oauth";
+
+/// Whether an event `e` was sent before the erasure `x`, as the service has it for what it reads
+/// (`Moment::is_before`).
+pub(crate) const SENT_BEFORE_ERASURE: &str =
+    "e.stream_ordering <= x.at AND (e.stream_ordering >= 0 OR e.origin_server_ts <= x.ts)";
+
+/// Rows of `erased_users`: the account, the position and the time.
+pub(crate) fn erasures(rows: Vec<(String, StreamOrdering, Ts)>) -> Vec<Erasure> {
+    rows.into_iter()
+        .filter_map(|(id, at, ts)| match OwnedUserId::try_from(id) {
+            Ok(user_id) => Some(Erasure { user_id, at, ts }),
+            Err(e) => {
+                tracing::warn!(error = %e, "skipping corrupt user ID in erased_users");
+                None
+            }
+        })
+        .collect()
+}
 
 /// A row of `unfinished_departures`: user, erase, since when.
 pub(crate) fn decode_departure(

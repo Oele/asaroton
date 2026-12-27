@@ -5,13 +5,14 @@ use sqlx::{FromRow, PgConnection, Row};
 use std::time::{Duration, Instant};
 
 use super::{EVENT_COLUMNS, EventRow, PostgresStore, streams, strings};
+use crate::account_rows::SENT_BEFORE_ERASURE;
 use crate::event_media::files_named_in;
 use crate::history;
 use crate::redactions::{
     Settled, WaitingReach, WaitingRow, can_be_filed, is_waited_for_already, judge,
 };
 use crate::{
-    AuthCiter, AwaitingAuth, Direction, Error, EventState, EventStore, PersistEvent,
+    AuthCiter, AwaitingAuth, Direction, ErasedSender, Error, EventState, EventStore, PersistEvent,
     PersistedEvent, RedactionRule, RelationRow, Result, SearchHit, SearchMode, SearchQuery, SentAs,
     StoredEvent, StreamOrdering, ThreadSummary, now_ts, parse_ids, uint_to_i64,
 };
@@ -1711,12 +1712,16 @@ impl EventStore for PostgresStore {
             ));
         }
         if !filter.erased.is_empty() {
-            let (rooms, senders): (Vec<String>, Vec<String>) =
-                filter.erased.iter().cloned().unzip();
+            let texts = |of: fn(&ErasedSender) -> String| filter.erased.iter().map(of).collect();
             conds.push(format!(
-                "NOT ((e.room_id, e.sender) IN (SELECT * FROM unnest({}::text[], {}::text[])))",
-                args.texts(rooms),
-                args.texts(senders)
+                "NOT EXISTS (SELECT 1 FROM unnest({}::text[], {}::text[], {}::text[]::bigint[],
+                        {}::text[]::bigint[]) AS x(room, sender, at, ts)
+                     WHERE x.room = e.room_id AND x.sender = e.sender AND {})",
+                args.texts(texts(|x| x.room.clone())),
+                args.texts(texts(|x| x.sender.clone())),
+                args.texts(texts(|x| x.at.to_string())),
+                args.texts(texts(|x| x.ts.to_string())),
+                SENT_BEFORE_ERASURE
             ));
         }
         if let Some(types) = &filter.types {

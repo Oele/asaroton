@@ -184,6 +184,8 @@ fn value(table: &str, column: Column, n: i64, nullable: bool) -> Value {
         ("invite_state", "state") => Value::Json(json!([{"type": "m.room.name", "n": n}]).to_string()),
         (_, "tries" | "failures" | "width" | "height") => Value::Int(n + 1),
         ("admin_account_types", "kind") => text("bot"),
+        // An account can be erased more than once.
+        ("erased_users", "user_id") => Value::Text(format!("@user{}:example.org", n / 2)),
         ("federation_outbox", "kind") => text(if n % 2 == 0 { "edu" } else { "pdu" }),
         ("federation_outbox", "event_id") if n % 2 == 1 => numbered("$event"),
         ("federation_outbox", "edu_json") => match n {

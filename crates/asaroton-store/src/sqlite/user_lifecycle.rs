@@ -6,8 +6,8 @@ use sqlx::{AssertSqlSafe, types::Json};
 
 use super::{SqliteStore, room_directory::search_pattern, streams::advance};
 use crate::{
-    Error, Result, StreamOrdering, SyncStream, UnfinishedDeparture, User, UserListQuery,
-    account_rows::{USER_COLUMNS, UserRow, decode_departure},
+    Erasure, Error, Result, SyncStream, UnfinishedDeparture, User, UserListQuery,
+    account_rows::{USER_COLUMNS, UserRow, decode_departure, erasures},
     now_ts,
 };
 
@@ -132,7 +132,7 @@ impl SqliteStore {
                 "INSERT INTO erased_users (user_id, erased_at, erased_ts)
                  SELECT user_id, (SELECT COALESCE(MAX(stream_ordering), 0) FROM events), ?2
                    FROM users WHERE user_id = ?1
-                 ON CONFLICT (user_id) DO NOTHING",
+                 ON CONFLICT DO NOTHING",
             )
             .bind(user.as_str())
             .bind(now_ts())
@@ -193,21 +193,11 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub async fn erased_users(&self) -> Result<Vec<(OwnedUserId, StreamOrdering)>> {
-        let rows: Vec<(String, StreamOrdering)> =
-            sqlx::query_as("SELECT user_id, erased_at FROM erased_users")
-                .fetch_all(&self.readers)
-                .await?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|(id, at)| match OwnedUserId::try_from(id) {
-                Ok(user) => Some((user, at)),
-                Err(e) => {
-                    tracing::warn!(error = %e, "skipping corrupt user ID in erased_users");
-                    None
-                }
-            })
-            .collect())
+    pub async fn erased_users(&self) -> Result<Vec<Erasure>> {
+        let rows = sqlx::query_as("SELECT user_id, erased_at, erased_ts FROM erased_users")
+            .fetch_all(&self.readers)
+            .await?;
+        Ok(erasures(rows))
     }
 
     pub async fn set_admin(&self, user: &UserId, admin: bool) -> Result<()> {

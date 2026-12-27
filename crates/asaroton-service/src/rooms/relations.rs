@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use super::timeline::{Sight, StreamToken};
 use crate::{
     Error, Result, Services,
-    erasure::{ErasureCheck, Viewer},
+    erasure::{ErasureCheck, Moment, Viewer},
 };
 
 /// A page of related events.
@@ -51,8 +51,27 @@ pub fn sticky_left(ev: &StoredEvent, now: i64) -> Option<(asaroton_core::sticky:
     (left > 0).then_some((sticky, left))
 }
 
-/// The state event a state event replaced: its content, sender and event ID.
-type PrevState = (Value, ruma::OwnedUserId, ruma::OwnedEventId);
+/// The state event that a state event replaced.
+#[derive(Clone)]
+struct PrevState {
+    content: Value,
+    sender: ruma::OwnedUserId,
+    sent: Moment,
+    event_id: ruma::OwnedEventId,
+}
+
+impl PrevState {
+    /// `None` if the content cannot be read.
+    fn of(ev: &StoredEvent) -> Option<Self> {
+        Some(Self {
+            content: serde_json::from_str(ev.pdu.content().get()).ok()?,
+            sender: ev.pdu.sender().to_owned(),
+            sent: Moment::of(ev),
+            event_id: ev.event_id().to_owned(),
+        })
+    }
+}
+
 impl Services {
     /// Events relating to `event_id`, paged by stream token.
     #[allow(clippy::too_many_arguments)]
@@ -480,25 +499,23 @@ impl Services {
                 Some(before) => last_seen.get(&slot).or_else(|| before.get(&slot)).cloned(),
                 None => self.previous_state_content(e, &ty, key).await?,
             };
-            if let Some((prev, sender, prev_id)) = prev
+            if let Some(prev) = prev
                 && let Some(u) = out[i]
                     .as_object_mut()
                     .and_then(|o| o.get_mut("unsigned"))
                     .and_then(Value::as_object_mut)
             {
-                let prev = erasure
-                    .prev_content(self, e.pdu.room_id(), &ty, &sender, prev)
+                let by = (&*prev.sender, prev.sent);
+                let content = erasure
+                    .prev_content(self, e.pdu.room_id(), &ty, by, prev.content)
                     .await?;
-                u.insert("prev_content".into(), prev);
-                u.insert("prev_sender".into(), json!(sender));
+                u.insert("prev_content".into(), content);
+                u.insert("prev_sender".into(), json!(prev.sender));
                 // v1.19: which state event this one replaced.
-                u.insert("replaces_state".into(), json!(prev_id));
+                u.insert("replaces_state".into(), json!(prev.event_id));
             }
-            if let Ok(content) = serde_json::from_str::<Value>(e.pdu.content().get()) {
-                last_seen.insert(
-                    slot,
-                    (content, e.pdu.sender().to_owned(), e.event_id().to_owned()),
-                );
+            if let Some(this) = PrevState::of(e) {
+                last_seen.insert(slot, this);
             }
         }
         if let Some(user) = user {
@@ -554,13 +571,8 @@ impl Services {
             .map(|e| (e.event_id().to_owned(), e))
             .collect();
         for e in entries {
-            if let Some(p) = prev.get(&e.event_id)
-                && let Ok(c) = serde_json::from_str::<Value>(p.pdu.content().get())
-            {
-                out.insert(
-                    (e.event_type, e.state_key),
-                    (c, p.pdu.sender().to_owned(), p.event_id().to_owned()),
-                );
+            if let Some(p) = prev.get(&e.event_id).and_then(PrevState::of) {
+                out.insert((e.event_type, e.state_key), p);
             }
         }
         Ok(Some(out))
@@ -587,10 +599,7 @@ impl Services {
         let Some(prev_id) = prev_id else {
             return Ok(None);
         };
-        Ok(self.store.get_event(&prev_id).await?.and_then(|p| {
-            serde_json::from_str(p.pdu.content().get())
-                .ok()
-                .map(|c| (c, p.pdu.sender().to_owned(), p.event_id().to_owned()))
-        }))
+        let prev = self.store.get_event(&prev_id).await?;
+        Ok(prev.as_ref().and_then(PrevState::of))
     }
 }

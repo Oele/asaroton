@@ -5689,13 +5689,18 @@ async fn erased_accounts_and_first_memberships(pool: PgPool) {
         );
     }
 
-    // Marking: at the end of the events stream, and only once.
+    // Marking: at the end of the events stream, each time.
     store.create_user(account(alice)).await.unwrap();
     assert!(store.erased_users().await.unwrap().is_empty());
     let end = store.max_stream_ordering().await.unwrap();
     store.deactivate_account(alice, true).await.unwrap();
-    let marked = vec![(alice.to_owned(), end)];
-    assert_eq!(store.erased_users().await.unwrap(), marked);
+    let marked = async || -> Vec<_> {
+        let all = store.erased_users().await.unwrap();
+        let mut all: Vec<_> = all.into_iter().map(|e| (e.user_id, e.at)).collect();
+        all.sort();
+        all
+    };
+    assert_eq!(marked().await, [(alice.to_owned(), end)]);
     d.send(
         bob,
         TimelineEventType::RoomMessage,
@@ -5703,8 +5708,14 @@ async fn erased_accounts_and_first_memberships(pool: PgPool) {
         json!({ "msgtype": "m.text", "body": "later" }),
     )
     .await;
-    store.deactivate_account(alice, true).await.unwrap();
-    assert_eq!(store.erased_users().await.unwrap(), marked);
+    let later = store.max_stream_ordering().await.unwrap();
+    for _ in 0..2 {
+        store.deactivate_account(alice, true).await.unwrap();
+        assert_eq!(
+            marked().await,
+            [(alice.to_owned(), end), (alice.to_owned(), later)]
+        );
+    }
 
     // Account data, push rules and filters go; somebody else's stay.
     for user in [alice, bob] {

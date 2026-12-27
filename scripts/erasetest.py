@@ -27,6 +27,11 @@ Then she deactivates with `erase: true`, and:
 - Deactivation itself (tracker #107, #108): Alice and Dave leave their rooms, Dave's open
   invite is rejected, and the delayed message he scheduled before is cancelled, never sent.
 
+- An administrator gives Alice her account back. What she writes then goes out as it is, also to
+  who joined after the erasure and to their servers, and is found; what was erased stays
+  redacted for them, also as history that was fetched back. After a second erasure whoever
+  joins gets all of it redacted, and Carol, who was there before that, only the older part.
+
 Needs what scripts/fedlab.py needs. Takes a few seconds.
 
 Usage: scripts/erasetest.py [--keep]
@@ -34,6 +39,7 @@ Usage: scripts/erasetest.py [--keep]
 import json, time, urllib.parse, uuid
 
 from fedlab import BACKEND, base, check, query, run_lab
+from roomadminfedtest import admin
 
 q = urllib.parse.quote
 SLIDING = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"
@@ -89,6 +95,9 @@ def run(hs, peers):
     bob, b = hs.register("bob")
     carol, c = hs.register("carol")
     dave, d = hs.register("dave")
+    _, d2 = hs.register("dora")
+    _, f = hs.register("fay")
+    _, operator = admin(hs)
 
     def ok(st, r, what):
         assert st == 200, (what, st, r)
@@ -376,8 +385,7 @@ def run(hs, peers):
     # ---------------------------------------------------------------- a room left
     # Carol joins Bob's room after the erasure and leaves; then Bob bans Alice, which
     # supersedes her leave. Carol's sync of the left room has the state at her leave: Alice's
-    # leave, no longer current, so the redacted copy (it keeps `membership`, and carries the
-    # redaction clients tell a copy by).
+    # leave, which the deactivation sent after the erasure.
     print("-- the state of a room Carol left")
     join(c, third)
     ok(*hs.req("POST", f"/_matrix/client/v3/rooms/{q(third)}/leave", {}, c), "Carol leaves")
@@ -386,9 +394,74 @@ def run(hs, peers):
     st, r = hs.req("GET", "/_matrix/client/v3/sync?timeout=0&filter=" + q(json.dumps(flt)), None, c)
     left = r.get("rooms", {}).get("leave", {}).get(third, {})
     hers = [e for e in left.get("state", {}).get("events", []) if e.get("type") == "m.room.member" and e.get("state_key") == alice]
-    check(st == 200 and len(hers) == 1 and hers[0].get("content", {}).get("membership") == "leave"
-          and hers[0].get("unsigned", {}).get("redacted_because", {}).get("sender") == alice,
-          f"sync's `state` of the left room: Alice's superseded leave as its redacted copy ({hers})")
+    check(st == 200 and len(hers) == 1 and hers[0].get("content") == {"membership": "leave"},
+          f"sync's `state` of the left room: Alice's superseded leave, which came after the erasure, as it is ({hers})")
+
+    # ---------------------------------------------------------------- an account given back
+    print("-- Alice gets her account back")
+    account = f"/_synapse/admin/v2/users/{q(alice)}"
+    ok(*hs.req("PUT", account, {"deactivated": False, "password": "pwpwpwpw"}, operator), "reactivation")
+
+    def back():
+        st, r = hs.req("POST", "/_matrix/client/v3/login", {
+            "type": "m.login.password", "identifier": {"type": "m.id.user", "user": alice}, "password": "pwpwpwpw"})
+        token = ok(st, r, "login")["access_token"]
+        join(token, room)
+        return token
+
+    a = back()
+    again = text(a, room, "alice again, no secret")
+    again_edit = send(a, room, {"msgtype": "m.text", "body": "* alice edited again",
+                                "m.new_content": {"msgtype": "m.text", "body": "alice edited again"},
+                                "m.relates_to": {"rel_type": "m.replace", "event_id": again}})
+    join(d2, room)
+
+    def looks(token, room_id=room):
+        """What this user gets as the bodies of the old and of the new message, everywhere."""
+        flt = q(json.dumps({"room": {"timeline": {"limit": 100}, "rooms": [room_id]}}))
+        st, r = hs.req("GET", f"/_matrix/client/v3/sync?timeout=0&filter={flt}", None, token)
+        in_sync = {e["event_id"]: e for e in r["rooms"]["join"][room_id]["timeline"]["events"]}
+        body = {"conn_id": uuid.uuid4().hex, "lists": {"all": {"ranges": [[0, 9]], "timeline_limit": 100, "required_state": []}}}
+        st, r = hs.req("POST", f"{SLIDING}?timeout=0", body, token)
+        sliding = {e["event_id"]: e for e in r["rooms"][room_id]["timeline"]}
+        places = {"messages": messages(token, room_id), "sync": in_sync, "sliding sync": sliding,
+                  "event": {i: event(token, room_id, i) for i in (second, again)}}
+        found = search(token)
+        return {**{where: [body_of(seen.get(i, {})) for i in (second, again)] for where, seen in places.items()},
+                "search": [second in found, again in found]}
+
+    old, new = "alice secret two", "alice again, no secret"
+    everywhere = ("messages", "sync", "sliding sync", "event")
+    whole = {**dict.fromkeys(everywhere, [old, new]), "search": [True, True]}
+    part = {**dict.fromkeys(everywhere, [None, new]), "search": [False, True]}
+    none = {**dict.fromkeys(everywhere, [None, None]), "search": [False, False]}
+    check(looks(b) == whole, f"Bob gets both her old message and her new one ({looks(b)})")
+    check(looks(c) == part, f"Carol, there since the erasure, gets the new one as it is and the old one redacted ({looks(c)})")
+    check(looks(d2) == part, f"and so does who joins now ({looks(d2)})")
+    check(looks(a) == whole, f"Alice herself gets both ({looks(a)})")
+    bundle = event(c, room, again).get("unsigned", {}).get("m.relations", {}).get("m.replace", {}).get("event_id")
+    check(bundle == again_edit, f"the edit of the new one comes with it ({bundle})")
+    both = [body_of(fed_event(mock, i)[1]) for i in (second, again)]
+    check(both == [None, new], f"/event: the server that joined after the erasure gets the same ({both})")
+
+    print("-- history that was fetched back")
+    places = {i: query(f"SELECT stream_ordering FROM events WHERE event_id = '{i}'")[0][0] for i in (second, again)}
+    for position, event_id in enumerate(places, -2_000_000):
+        query(f"UPDATE events SET stream_ordering = {position} WHERE event_id = '{event_id}'")
+    got = {who: [body_of(event(token, room, i)) for i in (second, again)] for who, token in (("bob", b), ("carol", c))}
+    check(got == {"bob": [old, new], "carol": [None, new]}, f"/event goes by when it was sent ({got})")
+    found = search(c)
+    check(second not in found and again in found, "and so does /search")
+    for event_id, position in places.items():
+        query(f"UPDATE events SET stream_ordering = {position} WHERE event_id = '{event_id}'")
+
+    print("-- Alice is erased again")
+    st, r = deactivate(a, "alice", erase=True)
+    check(st == 200, f"a second erasure succeeds ({st}, {r})")
+    join(f, room)
+    check(looks(f) == none, f"who joins after it gets both redacted ({looks(f)})")
+    check(looks(c) == part, f"Carol, who was there, still gets only the older one redacted ({looks(c)})")
+    check(looks(b) == whole, f"and Bob none ({looks(b)})")
 
 
 if __name__ == "__main__":

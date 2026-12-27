@@ -3,8 +3,8 @@
 
 use asaroton_core::{SigningKey, builder::PduBuilder, room_version};
 use asaroton_store::{
-    EventState, PersistEvent, RoomInfo, SearchFilter, SearchHit, SearchMode, SearchQuery,
-    sqlite::SqliteStore,
+    ErasedSender, EventState, PersistEvent, RoomInfo, SearchFilter, SearchHit, SearchMode,
+    SearchQuery, sqlite::SqliteStore,
 };
 use ruma::{
     MilliSecondsSinceUnixEpoch, RoomId, RoomVersionId, UserId, events::TimelineEventType, room_id,
@@ -245,6 +245,12 @@ async fn room_sender_content_and_closed_time_filters_precede_count_and_limit() {
         json!({"body":"search mail@www.site.test","msgtype":"m.text"}),
     )
     .await;
+    let erased = |at| ErasedSender {
+        room: room.to_string(),
+        sender: bob.to_string(),
+        at,
+        ts: at,
+    };
     let filter = SearchFilter::default();
     let base = SearchQuery {
         term: "",
@@ -275,10 +281,18 @@ async fn room_sender_content_and_closed_time_filters_precede_count_and_limit() {
         ),
         (
             SearchFilter {
-                erased: vec![(room.to_string(), bob.to_string())],
+                erased: vec![erased(i64::MAX)],
                 ..Default::default()
             },
             vec![14, 13, 10],
+        ),
+        // Only what was sent before the erasure is left out.
+        (
+            SearchFilter {
+                erased: vec![erased(2)],
+                ..Default::default()
+            },
+            vec![14, 13, 12, 10],
         ),
         (
             SearchFilter {

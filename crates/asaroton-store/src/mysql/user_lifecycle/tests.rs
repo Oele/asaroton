@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use asaroton_core::{SigningKey, builder::PduBuilder, room_version};
 use ruma::{
     OwnedUserId, RoomVersionId, UserId, device_id, events::TimelineEventType, room_id, server_name,
@@ -228,7 +226,8 @@ async fn erasings(db: &MySqlStore) {
         assert_eq!(published.stream_ordering, position);
         db.deactivate_account(retired, true).await.unwrap();
         let marked = db.erased_users().await.unwrap();
-        assert_eq!(marked, [(retired.to_owned(), 1)]);
+        assert_eq!(marked.len(), 1);
+        assert_eq!((&*marked[0].user_id, marked[0].at), (retired, 1));
     }
 }
 
@@ -243,8 +242,9 @@ async fn check(db: &MySqlStore) {
         .await
         .unwrap()
         .into_iter()
-        .collect::<BTreeMap<_, _>>();
-    assert_eq!(records, BTreeMap::from([(retired.to_owned(), 1)]));
+        .map(|e| (e.user_id, e.at))
+        .collect::<Vec<_>>();
+    assert_eq!(records, [(retired.to_owned(), 1)]);
     assert_eq!(counts(db, retired).await, (0, 0, 0, 0, 0));
     assert_eq!(counts(db, &lower).await, (1, 1, 1, 1, 1));
     let inbox: &dyn crate::E2eeStore = db;

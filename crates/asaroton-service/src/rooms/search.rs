@@ -74,12 +74,7 @@ impl Services {
         let mut filter = req.filter;
         let ignored = self.ignored_users(user).await?;
         filter.ignored = ignored.iter().map(ToString::to_string).collect();
-        filter.erased = self
-            .erased_out_of_search(user, &rooms)
-            .await?
-            .into_iter()
-            .map(|(room, sender)| (room.to_string(), sender.to_string()))
-            .collect();
+        filter.erased = self.erased_out_of_search(user, &rooms).await?;
         let query = asaroton_store::SearchQuery {
             term: &req.term,
             mode: self.config.search.mode,

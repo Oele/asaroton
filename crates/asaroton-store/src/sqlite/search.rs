@@ -7,6 +7,7 @@ use super::SqliteStore;
 use crate::postgres::{EVENT_COLUMNS, EventRow};
 use crate::{
     Result, SearchHit, SearchMode, SearchQuery, StoredEvent,
+    account_rows::SENT_BEFORE_ERASURE,
     types::{SEARCH_LINK_PATTERN, SEARCH_STOP_WORDS, substring_terms},
 };
 
@@ -234,8 +235,15 @@ impl SqliteStore {
             .push(")))");
         }
         if !f.erased.is_empty() {
-            sql.push(" AND (e.room_id, e.sender) NOT IN (SELECT json_extract(value,'$[0]'), json_extract(value,'$[1]') FROM json_each(")
-                .push_bind(Json(&f.erased)).push("))");
+            sql.push(
+                " AND NOT EXISTS (SELECT 1 FROM (SELECT value->>'room' AS room,
+                        value->>'sender' AS sender, value->>'at' AS at, value->>'ts' AS ts
+                    FROM json_each(",
+            )
+            .push_bind(Json(&f.erased))
+            .push(")) x WHERE x.room = e.room_id AND x.sender = e.sender AND ")
+            .push(SENT_BEFORE_ERASURE)
+            .push(")");
         }
         if let Some(after) = f.after {
             sql.push(" AND s.origin_server_ts >= ").push_bind(after);

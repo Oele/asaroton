@@ -1,7 +1,7 @@
 use super::fixture::{alice, bob, id, legacy_pdu, main_room, other_room};
 use crate::mysql::MySqlStore;
-use crate::{EventStore, SearchFilter, SearchMode, SearchQuery};
-use ruma::OwnedRoomId;
+use crate::{ErasedSender, EventStore, SearchFilter, SearchMode, SearchQuery};
+use ruma::{OwnedRoomId, RoomId};
 
 pub(super) fn word<'a>(term: &'a str, filter: &'a SearchFilter) -> SearchQuery<'a> {
     SearchQuery {
@@ -141,6 +141,14 @@ async fn check_matches(events: &dyn EventStore) {
 
 async fn check_filters(events: &dyn EventStore) {
     let rooms = [main_room().to_owned()];
+    let erased = |room: &RoomId, at| ErasedSender {
+        room: room.to_string(),
+        sender: bob().to_string(),
+        at,
+        ts: at,
+    };
+    let second = events.get_event(&id(11)).await.unwrap().unwrap();
+    let second = second.stream_ordering;
     let bounded = SearchFilter {
         after: Some(10),
         before: Some(17),
@@ -171,14 +179,22 @@ async fn check_filters(events: &dyn EventStore) {
         ),
         (
             SearchFilter {
-                erased: vec![(main_room().to_string(), bob().to_string())],
+                erased: vec![erased(main_room(), i64::MAX)],
                 ..bounded.clone()
             },
             vec![16, 15, 12, 10],
         ),
+        // Only what was sent before the erasure is left out.
         (
             SearchFilter {
-                erased: vec![(other_room().to_string(), bob().to_string())],
+                erased: vec![erased(main_room(), second)],
+                ..bounded.clone()
+            },
+            vec![16, 15, 14, 13, 12, 10],
+        ),
+        (
+            SearchFilter {
+                erased: vec![erased(other_room(), i64::MAX)],
                 ..bounded.clone()
             },
             vec![16, 15, 14, 13, 12, 11, 10],
