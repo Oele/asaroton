@@ -44,15 +44,49 @@ impl TryFrom<ReceiptRow> for Receipt {
     }
 }
 
-async fn write_receipt(tx: &mut Transaction<'_, MySql>, receipt: &Receipt) -> Result<i64> {
-    let pos = streams::advance(tx, SyncStream::Receipts).await?;
+/// `None` when the receipt is at this event already, or at one that has a later place here.
+async fn write_receipt(tx: &mut Transaction<'_, MySql>, receipt: &Receipt) -> Result<Option<i64>> {
+    // The stream lock serializes submissions. It comes before the first read, which fixes what
+    // this transaction sees.
+    streams::lock(tx, SyncStream::Receipts).await?;
     let room = receipt.room_id.as_str().as_bytes();
     let user = receipt.user_id.as_str().as_bytes();
     let ty = receipt.receipt_type.as_bytes();
     let thread = receipt.thread_id.as_deref().unwrap_or("").as_bytes();
     let event = receipt.event_id.as_str().as_bytes();
-    // The stream lock serializes submissions. Compare all four full values before
-    // replacing a row. A digest collision on insert fails the whole transaction.
+    let far_enough: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM receipts r
+         WHERE r.room_hash = UNHEX(SHA2(?,256)) AND r.room_id = ?
+           AND r.user_hash = UNHEX(SHA2(?,256)) AND r.user_id = ?
+           AND r.type_hash = UNHEX(SHA2(?,256)) AND r.receipt_type = ?
+           AND r.thread_hash = UNHEX(SHA2(?,256)) AND r.thread_id = ?
+           AND (r.event_id = ? OR EXISTS (
+             SELECT 1 FROM events here
+             JOIN events later ON later.room_pk = here.room_pk AND later.stream_ordering > here.stream_ordering
+             JOIN rooms k ON k.id = here.room_pk
+             WHERE here.event_hash = UNHEX(SHA2(?,256)) AND here.event_id = ? AND NOT here.outlier
+               AND later.event_hash = UNHEX(SHA2(r.event_id,256)) AND later.event_id = r.event_id AND NOT later.outlier
+               AND k.room_id = r.room_id)))",
+    )
+    .bind(room)
+    .bind(room)
+    .bind(user)
+    .bind(user)
+    .bind(ty)
+    .bind(ty)
+    .bind(thread)
+    .bind(thread)
+    .bind(event)
+    .bind(event)
+    .bind(event)
+    .fetch_one(&mut **tx)
+    .await?;
+    if far_enough {
+        return Ok(None);
+    }
+    let pos = streams::advance(tx, SyncStream::Receipts).await?;
+    // Compare all four full values before replacing a row. A digest collision on insert fails
+    // the whole transaction.
     let updated = sqlx::query(
         "UPDATE receipts SET event_id = ?, data = ?, stream_id = ?
          WHERE room_hash = UNHEX(SHA2(?,256)) AND room_id = ?
@@ -88,12 +122,12 @@ async fn write_receipt(tx: &mut Transaction<'_, MySql>, receipt: &Receipt) -> Re
         .execute(&mut **tx)
         .await?;
     }
-    Ok(pos)
+    Ok(Some(pos))
 }
 
 impl MySqlStore {
-    /// Replace this user's receipt for exactly this room, type and thread.
-    pub async fn set_receipt(&self, receipt: Receipt) -> Result<i64> {
+    /// Move this user's receipt for exactly this room, type and thread forward.
+    pub async fn set_receipt(&self, receipt: Receipt) -> Result<Option<i64>> {
         let mut tx = self.pool.begin().await?;
         let pos = write_receipt(&mut tx, &receipt).await?;
         tx.commit().await?;

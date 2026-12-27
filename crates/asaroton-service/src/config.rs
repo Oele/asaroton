@@ -43,6 +43,8 @@ pub struct Config {
     pub software_version: String,
     /// Directory for media files.
     pub media_dir: std::path::PathBuf,
+    /// What the number that a push brings for the app's icon counts.
+    pub badge: Badge,
     /// Whether link previews are offered (MSC4452).
     pub url_previews: bool,
     /// Whether the request log names each client's address (`logging.request_client_address`).
@@ -80,6 +82,17 @@ impl Config {
                     .as_ref()
                     .is_none_or(|names| names.contains(server)))
     }
+}
+
+/// What the number that a push brings for the app's icon (`counts.unread`) counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Badge {
+    /// The rooms with something unread that notifies.
+    #[default]
+    Rooms,
+    /// All unread messages that notify.
+    Messages,
 }
 
 /// What the deprecated unauthenticated media endpoints serve: `/_matrix/media/{r0,v3}/download`

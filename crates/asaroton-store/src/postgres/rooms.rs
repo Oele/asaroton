@@ -858,30 +858,31 @@ impl RoomStore for PostgresStore {
         Ok(out)
     }
 
-    async fn set_receipt(&self, receipt: crate::Receipt) -> Result<i64> {
-        let position = self
-            .write_to_stream(Stream::Receipts, move |conn| {
-                Box::pin(async move {
-                    let row = sqlx::query(
-                        "INSERT INTO receipts (room_id, user_id, receipt_type, thread_id, event_id, data, stream_id)
-                         VALUES ($1, $2, $3, $4, $5, $6, nextval('receipts_seq'))
-                         ON CONFLICT (room_id, user_id, receipt_type, thread_id) DO UPDATE SET event_id = EXCLUDED.event_id,
-                            data = EXCLUDED.data, stream_id = EXCLUDED.stream_id
-                         RETURNING stream_id",
-                    )
-                    .bind(receipt.room_id.as_str())
-                    .bind(receipt.user_id.as_str())
-                    .bind(&receipt.receipt_type)
-                    .bind(receipt.thread_id.as_deref().unwrap_or(""))
-                    .bind(receipt.event_id.as_str())
-                    .bind(&receipt.data)
-                    .fetch_one(conn)
-                    .await?;
-                    Ok(Some(row.get::<i64, _>(0)))
-                })
+    async fn set_receipt(&self, receipt: crate::Receipt) -> Result<Option<i64>> {
+        self.write_to_stream(Stream::Receipts, move |conn| {
+            Box::pin(async move {
+                Ok(sqlx::query_scalar(
+                    "INSERT INTO receipts (room_id, user_id, receipt_type, thread_id, event_id, data, stream_id)
+                     VALUES ($1, $2, $3, $4, $5, $6, nextval('receipts_seq'))
+                     ON CONFLICT (room_id, user_id, receipt_type, thread_id) DO UPDATE SET event_id = EXCLUDED.event_id,
+                        data = EXCLUDED.data, stream_id = EXCLUDED.stream_id
+                     WHERE receipts.event_id <> EXCLUDED.event_id AND NOT EXISTS (
+                        SELECT 1 FROM events here JOIN events later ON later.stream_ordering > here.stream_ordering
+                         WHERE here.event_id = EXCLUDED.event_id AND here.room_id = EXCLUDED.room_id AND NOT here.outlier
+                           AND later.event_id = receipts.event_id AND later.room_id = receipts.room_id AND NOT later.outlier)
+                     RETURNING stream_id",
+                )
+                .bind(receipt.room_id.as_str())
+                .bind(receipt.user_id.as_str())
+                .bind(&receipt.receipt_type)
+                .bind(receipt.thread_id.as_deref().unwrap_or(""))
+                .bind(receipt.event_id.as_str())
+                .bind(&receipt.data)
+                .fetch_optional(conn)
+                .await?)
             })
-            .await?;
-        Ok(position.unwrap_or_default())
+        })
+        .await
     }
 
     async fn receipts_since(&self, since: i64, limit: usize) -> Result<Vec<crate::Receipt>> {

@@ -305,7 +305,7 @@ impl RoomStore for MySqlStore {
         Self::get_event_txn_id(self, event_id, user_id, device_id).await
     }
 
-    async fn set_receipt(&self, receipt: Receipt) -> Result<i64> {
+    async fn set_receipt(&self, receipt: Receipt) -> Result<Option<i64>> {
         Self::set_receipt(self, receipt).await
     }
 

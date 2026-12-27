@@ -285,6 +285,15 @@ pub async fn middleware(
     }
 }
 
+/// Whether nothing is counted for this sender: an application service that opted out, or an account
+/// that an administrator freed.
+pub(crate) async fn is_exempt(app: &AppState, sender: &asaroton_auth::Sender) -> bool {
+    app.appservices
+        .by_token(&sender.token)
+        .is_some_and(|a| !a.rate_limited)
+        || matches!(app.account_rate(&sender.user_id).await, Some((0, _)))
+}
+
 /// What counts a preview that this server has to make for `sender`, or refuses it. It is counted
 /// per user, so that logging in more often gives no more.
 pub(crate) async fn preview_counter<'a>(
@@ -292,12 +301,7 @@ pub(crate) async fn preview_counter<'a>(
     sender: &'a asaroton_auth::Sender,
 ) -> impl Fn() -> asaroton_service::Result<()> + Send + Sync + 'a {
     let limits = &app.config.rate_limits;
-    let free = !limits.enabled
-        || app
-            .appservices
-            .by_token(&sender.token)
-            .is_some_and(|a| !a.rate_limited)
-        || matches!(app.account_rate(&sender.user_id).await, Some((0, _)));
+    let free = !limits.enabled || is_exempt(app, sender).await;
     let key = format!("user:{}", sender.user_id);
     move || {
         if free {

@@ -330,4 +330,5 @@ def exercise(hs, change, author, member, *, operator=None):
 
 
 if __name__ == "__main__":
-    run_lab(["mock"], run, federation_extra='disabled = true\nallowed_internal_ranges = ["127.0.0.1/32"]\n')
+    run_lab(["mock"], run, federation_extra='disabled = true\nallowed_internal_ranges = ["127.0.0.1/32"]\n',
+            extra_config='[push]\nbadge = "messages"\n')

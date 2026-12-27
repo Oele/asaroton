@@ -49,6 +49,9 @@ pub async fn set_global_account_data(
         .await?;
     // Settles whether a sync that should carry it was too early (tracker issue 56).
     tracing::debug!(user = %sender.user_id, %ty, stream = at, "global account data set");
+    if ty == "m.ignored_user_list" {
+        services.unread_may_be_lower(&sender.user_id);
+    }
     services.wake_when_reportable(
         SyncStream::AccountData,
         at,
@@ -73,6 +76,15 @@ pub async fn set_room_account_data(
     }
     let content: Value = serde_json::from_str(req.body.data.json().get())
         .map_err(|e| Error::bad_json(e.to_string()))?;
+    let _turn = if ty == "m.tag" {
+        Some(
+            services
+                .room_tags_turn(&sender.user_id, &req.body.room_id)
+                .await,
+        )
+    } else {
+        None
+    };
     let at = services
         .store
         .set_account_data(&sender.user_id, Some(&req.body.room_id), &ty, &content)
@@ -193,6 +205,9 @@ pub async fn create_tag(
     }
     let info =
         serde_json::to_value(&req.body.tag_info).map_err(|e| Error::bad_json(e.to_string()))?;
+    let _turn = services
+        .room_tags_turn(&sender.user_id, &req.body.room_id)
+        .await;
     let mut tags = room_tags(&services, &sender.user_id, &req.body.room_id).await?;
     tags.insert(req.body.tag.clone(), info);
     store_room_tags(&services, &sender.user_id, &req.body.room_id, tags).await?;
@@ -208,6 +223,9 @@ pub async fn delete_tag(
     if sender.user_id != req.body.user_id {
         return Err(Error::forbidden("Cannot remove another user's tags."));
     }
+    let _turn = services
+        .room_tags_turn(&sender.user_id, &req.body.room_id)
+        .await;
     let mut tags = room_tags(&services, &sender.user_id, &req.body.room_id).await?;
     if tags.remove(&req.body.tag).is_some() {
         store_room_tags(&services, &sender.user_id, &req.body.room_id, tags).await?;
@@ -277,6 +295,12 @@ async fn delete_account_data_inner(
         .map(ruma::OwnedRoomId::try_from)
         .transpose()
         .map_err(|_| Error::invalid_param("Invalid room ID."))?;
+    let _turn = match &room_id {
+        Some(room_id) if data_type == "m.tag" => {
+            Some(services.room_tags_turn(&sender.user_id, room_id).await)
+        }
+        _ => None,
+    };
     if let Some(at) = services
         .store
         .delete_account_data(&sender.user_id, room_id.as_deref(), data_type)
@@ -385,7 +409,7 @@ async fn store_receipt(
     event_id: &ruma::EventId,
 ) -> Result<()> {
     require_place_for_receipt(services, room_id, event_id, thread.as_deref()).await?;
-    let at = services
+    let stored = services
         .store
         .set_receipt(Receipt {
             room_id: room_id.to_owned(),
@@ -397,6 +421,11 @@ async fn store_receipt(
             stream_id: 0,
         })
         .await?;
+    // A device that was offline can send the receipt of long ago: another has read further.
+    let Some(at) = stored else {
+        return Ok(());
+    };
+    services.unread_may_be_lower(user_id);
     // A private receipt is news for the user alone.
     let private = receipt_type == "m.read.private";
     let news = if private {

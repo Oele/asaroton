@@ -57,6 +57,7 @@ pub(crate) fn config() -> asaroton_service::Config {
         well_known_server: None,
         software_version: "test".into(),
         media_dir: "/nonexistent/asaroton-resident-tests".into(),
+        badge: asaroton_service::config::Badge::default(),
         url_previews: false,
         request_log_client_address: false,
         remote_media_cache_max_bytes: None,

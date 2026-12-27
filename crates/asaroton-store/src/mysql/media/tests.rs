@@ -58,6 +58,13 @@ fn thumbnail(method: &str, size: i64) -> ThumbnailInfo {
     }
 }
 
+fn made_again() -> ThumbnailInfo {
+    ThumbnailInfo {
+        content_type: "image/webp".into(),
+        ..thumbnail("scale", 200)
+    }
+}
+
 fn quarantined_upload() -> MediaInfo {
     MediaInfo {
         user_id: Some(user_id!("@uploader:b.test").to_owned()),
@@ -208,12 +215,8 @@ async fn populate(store: &dyn MediaStore) -> Result<()> {
             .add_thumbnail(server, id, &thumbnail(method, size))
             .await?;
     }
-    // A repeat keeps the first content type and size for this geometry and method.
-    let duplicate = ThumbnailInfo {
-        content_type: "image/webp".into(),
-        ..thumbnail("scale", 200)
-    };
-    store.add_thumbnail(a(), &id, &duplicate).await?;
+    // One that is made again takes the place of the first for this geometry and method.
+    store.add_thumbnail(a(), &id, &made_again()).await?;
     assert_eq!(
         store
             .copied_media_bytes(local(), MediaCopies::OtherServers)
@@ -291,7 +294,7 @@ async fn verify(db: &MySqlStore) -> Result<()> {
     assert_eq!(store.thumbnails(b(), &id).await?, [thumbnail("scale", 3)]);
     assert_eq!(
         store.thumbnails(a(), &id).await?,
-        [thumbnail("Scale", 5), thumbnail("scale", 7)]
+        [thumbnail("Scale", 5), made_again()]
     );
     let counts: (i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT COUNT(*) FROM media), (SELECT COUNT(*) FROM media_thumbnails),

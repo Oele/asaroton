@@ -122,7 +122,10 @@ async fn check_publication(writer: &MySqlStore, peer: &MySqlStore, reader: &MySq
         let start = reader.stream_positions().await.unwrap().receipts;
         let pending = receipt(room, user, held, None, event, 1);
         let mut tx = writer.pool.begin().await.unwrap();
-        assert_eq!(write_receipt(&mut tx, &pending).await.unwrap(), start + 1);
+        assert_eq!(
+            write_receipt(&mut tx, &pending).await.unwrap(),
+            Some(start + 1)
+        );
         let waiting = peer.set_receipt(receipt(room, user, later, None, event, 2));
         tokio::pin!(waiting);
         assert!(
@@ -141,7 +144,7 @@ async fn check_publication(writer: &MySqlStore, peer: &MySqlStore, reader: &MySq
         } else {
             tx.rollback().await.unwrap();
         }
-        let last = waiting.await.unwrap();
+        let last = waiting.await.unwrap().unwrap();
         assert_eq!(last, start + 1 + i64::from(commit));
         let receipts = reader.receipts_since(start, 10).await.unwrap();
         let types: Vec<_> = receipts.iter().map(|r| r.receipt_type.as_str()).collect();
@@ -169,7 +172,7 @@ async fn check_rollback(
     .await
     .unwrap();
     let mut attempted = previous.clone();
-    attempted.data = json!({"ts":999});
+    attempted.event_id = event_id!("$next").to_owned();
     assert!(store.set_receipt(attempted).await.is_err());
     sqlx::raw_sql("DROP TRIGGER reject_receipt")
         .execute(raw)
@@ -222,7 +225,7 @@ impl Fixture {
             receipt(&room, &bob, "m.read", None, early, 105),
             receipt(&room, &alice, &upper, None, early, 106),
             receipt(&room, &alice, &lower, None, early, 107),
-            // The last submission replaces the unthreaded public one, including when moving backwards.
+            // The last submission replaces the unthreaded public one, as the events are not known yet.
             receipt(&room, &alice, "m.read", None, early, 1),
         ];
         let extension = (0..105).fold(json!("retained"), |value, _| {
@@ -254,7 +257,7 @@ impl Fixture {
             }
             assert_eq!(
                 writer.set_receipt(receipt).await.unwrap(),
-                expected.stream_id
+                Some(expected.stream_id)
             );
         }
         assert_eq!(
@@ -382,4 +385,16 @@ async fn receipt_publication_and_reads_survive_reopen() {
     raw.close().await.unwrap();
     fixture.verify(&reader).await;
     reader.close().await;
+}
+
+#[path = "../../../tests/fixtures/receipts_forward.rs"]
+mod receipts_forward;
+
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_receipts_forward_test"]
+async fn a_receipt_only_goes_forward() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    let db = MySqlStore::connect(&url, 4).await.unwrap();
+    receipts_forward::check(&db).await;
+    db.close().await;
 }

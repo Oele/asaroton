@@ -79,4 +79,11 @@ pub(super) async fn check(db: &impl MediaStore) {
     db.delete_media(local, "old-picture").await.unwrap();
     assert_eq!(bytes(MediaCopies::Previews).await, 20_000);
     assert_eq!(oldest(MediaCopies::Previews, 10).await, [new_picture]);
+
+    // A reservation of which the time is over goes, and nothing else.
+    let kept = async |id| db.get_media(local, id).await.unwrap().is_some();
+    assert_eq!(db.delete_unused_media_ids(2).await.unwrap(), 0);
+    assert!(kept("reserved").await);
+    assert_eq!(db.delete_unused_media_ids(100).await.unwrap(), 1);
+    assert!(!kept("reserved").await && kept("upload").await && kept("quarantined").await);
 }

@@ -20,6 +20,7 @@ use serde_json::Value;
 
 use crate::{
     Result, Services,
+    config::Badge,
     push::{UnreadRoomState, UnreadRules},
     sync::IgnoreList,
 };
@@ -298,7 +299,8 @@ impl Services {
         .await
     }
 
-    /// The unread notifications across every room the user is in: the badge count of a push.
+    /// The number of a push for the app's icon: the rooms with unread notifications, or all of
+    /// those notifications (`push.badge`).
     /// The read positions, the memberships and each room's newest event are read once for
     /// all rooms, and a room whose counts were worked out before and that has had no event
     /// since costs no query (where each room on its own costs several: tracker #100).
@@ -343,7 +345,12 @@ impl Services {
                 )
                 .await
             {
-                Ok(c) => total += c.total.notification_count,
+                Ok(c) => {
+                    total += match self.config.badge {
+                        Badge::Rooms => c.total.notification_count.min(1),
+                        Badge::Messages => c.total.notification_count,
+                    }
+                }
                 Err(e) => self.unread_counts_failed(&room_id, &e),
             }
         }

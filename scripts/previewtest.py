@@ -9,6 +9,8 @@ A page larger than the server reads (1 MB of HTML) is previewed from its beginni
 title and the og: tags are, not refused. A page that cannot be fetched is a 502, and the log
 names the site's host and the reason, not the URL.
 
+A page is read in the encoding that it names, in its header or in its first tags.
+
 What a preview may take is limited (tracker #524): a page with thousands of og: properties gives a
 small preview that still has its title, and a picture's type is not kept when it is long; ten
 requests at once for one address fetch it once; eight pages at a time are fetched for one user, and
@@ -65,6 +67,11 @@ class Site(BaseHTTPRequestHandler):
             AGENTS.add(self.headers.get("User-Agent", ""))
         if self.path == "/kiln":
             self.answer(200, article("Kiln opening on Saturday", "/kiln.png"))
+        elif self.path == "/latin":
+            self.answer(200, article("Caf\u00e9 Zo\u00eb", "/kiln.png").decode().encode("windows-1252"), "text/html; charset=ISO-8859-1")
+        elif self.path == "/cyrillic":
+            page = article("\u041c\u0438\u0440", "/kiln.png").decode().replace("<head>", '<head><meta http-equiv="Content-Type" content="text/html; charset=windows-1251">')
+            self.answer(200, page.encode("windows-1251"), "text/html")
         elif self.path == "/kiln.png":
             self.answer(200, PNG, "image/png")
         elif self.path == "/waf":
@@ -143,6 +150,9 @@ def run(hs, peers):
     check(len(agents) == 1 and agents[0].startswith("Mozilla/5.0 (compatible; asaroton-url-preview-bot/")
           and agents[0].endswith("; +https://asaroton.org/preview-fetcher/)"),
           f"the page and its image are fetched under the fetcher's own name, with the page about it ({agents})")
+    for path, title in [("/latin", "Caf\u00e9 Zo\u00eb"), ("/cyrillic", "\u041c\u0438\u0440")]:
+        st, r = preview(path)
+        check(st == 200 and r.get("og:title") == title, f"a page that is not UTF-8 has its title as the page shows it ({st}, {r.get('og:title')})")
     st, r = preview("/waf")
     check(st == 200 and "og:title" not in r, f"a page the site refuses with 406 has no preview, not one titled after the refusal ({st}, {r})")
     lines = hs.log_lines("URL preview: none, the site answered with an error")

@@ -237,6 +237,7 @@ impl Services {
                 })
             })
         };
+        let _turn = self.room_tags_turn(user, new_room).await;
         if let Some(old) = tags(old_room).await?
             && tags(new_room).await?.is_none()
         {

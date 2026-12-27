@@ -64,6 +64,9 @@ pub struct Config {
     /// Media: whether link previews are offered.
     #[serde(default)]
     pub media: MediaConfig,
+    /// Push notifications: what the number on the app's icon counts.
+    #[serde(default)]
+    pub push: PushConfig,
     /// Voice and video calls (`MatrixRTC` over `LiveKit`).
     #[serde(default)]
     pub rtc: RtcConfig,
@@ -386,6 +389,16 @@ impl Default for RateLimitingConfig {
             previews: default_rate_previews(),
         }
     }
+}
+
+/// `[push]`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PushConfig {
+    /// `rooms`, the default: the rooms with something unread, which is what most clients show on
+    /// their icon. `messages`: all unread messages, as the specification describes the number.
+    #[serde(default)]
+    pub badge: asaroton_service::config::Badge,
 }
 
 /// `[media]`.

@@ -21,10 +21,27 @@ fn receipt_from_row(row: &SqliteRow) -> Result<Receipt> {
 }
 
 impl SqliteStore {
-    /// Replace the current receipt and publish the update at its own stream position.
-    /// The latest submission wins for a tuple even if its event or timestamp is older.
-    pub async fn set_receipt(&self, receipt: Receipt) -> Result<i64> {
+    /// Move the current receipt forward and publish the update at its own stream position.
+    pub async fn set_receipt(&self, receipt: Receipt) -> Result<Option<i64>> {
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
+        let far_enough: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM receipts r
+             WHERE r.room_id = ?1 AND r.user_id = ?2 AND r.receipt_type = ?3 AND r.thread_id = ?4
+               AND (r.event_id = ?5 OR EXISTS (
+                 SELECT 1 FROM events here JOIN events later ON later.stream_ordering > here.stream_ordering
+                 WHERE here.event_id = ?5 AND here.room_id = ?1 AND NOT here.outlier
+                   AND later.event_id = r.event_id AND later.room_id = ?1 AND NOT later.outlier)))",
+        )
+        .bind(receipt.room_id.as_str())
+        .bind(receipt.user_id.as_str())
+        .bind(&receipt.receipt_type)
+        .bind(receipt.thread_id.as_deref().unwrap_or(""))
+        .bind(receipt.event_id.as_str())
+        .fetch_one(&mut *tx)
+        .await?;
+        if far_enough {
+            return Ok(None);
+        }
         let position = streams::advance(&mut tx, SyncStream::Receipts).await?;
         sqlx::query(
             "INSERT INTO receipts (room_id, user_id, receipt_type, thread_id, event_id, data, stream_id)
@@ -42,7 +59,7 @@ impl SqliteStore {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(position)
+        Ok(Some(position))
     }
 
     pub async fn receipts_for_room(&self, room_id: &RoomId, since: i64) -> Result<Vec<Receipt>> {

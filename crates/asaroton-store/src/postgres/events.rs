@@ -1620,7 +1620,9 @@ impl EventStore for PostgresStore {
         let rows = sqlx::query(
             "SELECT r.relates_to, MAX(r.stream_ordering) AS latest
                FROM event_relations r JOIN events root ON root.event_id = r.relates_to AND root.room_id = r.room_id
-              WHERE r.room_id = $1 AND r.rel_type = 'm.thread' AND NOT root.rejected
+               JOIN events reply ON reply.event_id = r.event_id
+              WHERE r.room_id = $1 AND r.rel_type = 'm.thread' AND NOT reply.rejected AND NOT reply.soft_failed
+                AND NOT root.rejected AND NOT root.soft_failed
               GROUP BY r.relates_to
              HAVING ($2::bigint IS NULL OR MAX(r.stream_ordering) < $2)
                 AND ($3::text IS NULL OR MAX(root.sender) = $3

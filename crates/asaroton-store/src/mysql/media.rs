@@ -166,7 +166,7 @@ impl MediaStore for MySqlStore {
                 let exact: bool = sqlx::query_scalar(
                     "SELECT server_name=? AND media_id=? AND method=? FROM media_thumbnails
                      WHERE server_hash=UNHEX(SHA2(?,256)) AND media_hash=UNHEX(SHA2(?,256))
-                       AND width=? AND height=? AND method_hash=UNHEX(SHA2(?,256)) FOR SHARE",
+                       AND width=? AND height=? AND method_hash=UNHEX(SHA2(?,256)) FOR UPDATE",
                 )
                 .bind(server)
                 .bind(media_id)
@@ -181,6 +181,20 @@ impl MediaStore for MySqlStore {
                 if !exact {
                     return Err(Error::Refused("thumbnail identity digest collision".into()));
                 }
+                sqlx::query(
+                    "UPDATE media_thumbnails SET content_type=?, size=?
+                     WHERE server_hash=UNHEX(SHA2(?,256)) AND media_hash=UNHEX(SHA2(?,256))
+                       AND width=? AND height=? AND method_hash=UNHEX(SHA2(?,256))",
+                )
+                .bind(&thumb.content_type)
+                .bind(thumb.size)
+                .bind(server)
+                .bind(media_id)
+                .bind(width)
+                .bind(height)
+                .bind(method)
+                .execute(&mut *tx)
+                .await?;
             }
             Err(err) => return Err(err.into()),
         }
@@ -304,6 +318,24 @@ impl MediaStore for MySqlStore {
                 .await?;
         }
         tx.commit().await?;
+        Ok(removed)
+    }
+
+    async fn delete_unused_media_ids(&self, before: Ts) -> Result<u64> {
+        // Found first: a DELETE locks every row that it looks at.
+        let unused: Vec<i64> =
+            sqlx::query_scalar("SELECT id FROM media WHERE uploaded_ts IS NULL AND created_ts < ?")
+                .bind(before)
+                .fetch_all(&self.pool)
+                .await?;
+        let mut removed = 0;
+        for id in unused {
+            let result = sqlx::query("DELETE FROM media WHERE id = ? AND uploaded_ts IS NULL")
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+            removed += result.rows_affected();
+        }
         Ok(removed)
     }
 

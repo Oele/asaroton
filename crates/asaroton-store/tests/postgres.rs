@@ -5924,6 +5924,14 @@ async fn no_room_or_server_takes_the_whole_list(pool: PgPool) {
     awaiting::check(&PostgresStore::from_pool(pool)).await;
 }
 
+#[path = "fixtures/receipts_forward.rs"]
+mod receipts_forward;
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_receipt_only_goes_forward(pool: PgPool) {
+    receipts_forward::check(&PostgresStore::from_pool(pool)).await;
+}
+
 #[path = "fixtures/own_events.rs"]
 mod own_events;
 

@@ -137,15 +137,13 @@ async fn eviction_orders_completed_remote_uploads_and_deletes_only_the_selected_
     ] {
         store.add_thumbnail(server, id, &thumbnail).await.unwrap();
     }
-    let duplicate = ThumbnailInfo {
+    // One that is made again takes the place of the first.
+    let again = ThumbnailInfo {
         size: 99,
         ..thumbnail.clone()
     };
-    store.add_thumbnail(a, "shared", &duplicate).await.unwrap();
-    assert_eq!(
-        store.thumbnails(a, "shared").await.unwrap().as_slice(),
-        std::slice::from_ref(&thumbnail)
-    );
+    store.add_thumbnail(a, "shared", &again).await.unwrap();
+    assert_eq!(store.thumbnails(a, "shared").await.unwrap(), [again]);
     assert_eq!(
         store
             .copied_media_bytes(local, MediaCopies::OtherServers)

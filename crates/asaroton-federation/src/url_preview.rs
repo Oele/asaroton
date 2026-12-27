@@ -13,6 +13,8 @@ use crate::{Error, Federation, Result};
 
 /// Bytes of HTML we are willing to read.
 const MAX_HTML_BYTES: usize = 1024 * 1024;
+/// Where in a page the tag has to be that names its encoding, in bytes.
+const MAX_BEFORE_CHARSET: usize = 4 * 1024;
 /// Bytes of an oEmbed answer we are willing to read.
 const MAX_OEMBED_BYTES: usize = 64 * 1024;
 /// Bytes of image we are willing to cache.
@@ -243,7 +245,8 @@ impl Federation {
         // What a preview needs sits in the page's head: a page larger than the limit is read
         // up to it, not refused.
         let bytes = read_prefix(resp, MAX_HTML_BYTES).await?;
-        let html = String::from_utf8_lossy(&bytes);
+        let size = bytes.len();
+        let html = page_text(&content_type, bytes).await?;
         let tags = meta_tags(&html);
         for (prop, content) in &tags {
             if prop.starts_with("og:") && !og.contains_key(prop) {
@@ -327,7 +330,7 @@ impl Federation {
             // 200: a client shows no card for it.
             tracing::warn!(
                 host = %host_of(&parsed),
-                bytes = bytes.len(),
+                bytes = size,
                 "URL preview: none, the page has no title, description or picture"
             );
         }
@@ -531,6 +534,31 @@ async fn read_limited(resp: reqwest::Response, max: usize) -> Result<Vec<u8>> {
         out.extend_from_slice(&chunk);
     }
     Ok(out)
+}
+
+/// The text of a page in the encoding that it names: in the header, or else in one of its first
+/// tags (`<meta charset="...">`, or a `content` that ends in `charset=...`). UTF-8 when it names
+/// none, and always what a byte order mark says.
+async fn page_text(content_type: &str, page: Vec<u8>) -> Result<String> {
+    let beginning = String::from_utf8_lossy(&page[..page.len().min(MAX_BEFORE_CHARSET)]);
+    let named = |text: &str| {
+        let name = attr(text, "charset")?;
+        let name = name.split(['"', '\'', ';']).next()?.trim();
+        (!name.is_empty()).then(|| name.to_owned())
+    };
+    let in_tags = || {
+        let lower = beginning.to_ascii_lowercase();
+        let mut tags = lower.match_indices("<meta");
+        tags.find_map(|(at, _)| named(beginning[at..].split('>').next()?))
+            // It could not have been read here if that were so.
+            .filter(|name| !name.to_ascii_lowercase().starts_with("utf-16"))
+    };
+    let charset = named(content_type).or_else(in_tags);
+    let response = reqwest::Response::from(http::Response::new(page));
+    (response
+        .text_with_charset(charset.as_deref().unwrap_or("utf-8"))
+        .await)
+        .map_err(|e| Error::Protocol(format!("reading the page: {e}")))
 }
 
 /// `(property-or-name, content)` pairs of `<meta>` tags, in document order.
@@ -754,6 +782,36 @@ mod tests {
         assert!(preview.text.get().len() <= MAX_PREVIEW_BYTES);
         // What was there besides is kept as far as it fits.
         assert!(value.as_object().unwrap().len() > 40);
+    }
+
+    #[tokio::test]
+    async fn a_page_is_read_in_the_encoding_that_it_names() {
+        let text =
+            async |content_type, page: &[u8]| page_text(content_type, page.to_vec()).await.unwrap();
+        for content_type in [
+            "text/html; charset=windows-1252",
+            "text/html;charset=\"ISO-8859-1\"; x=y",
+            "text/html;charset=latin1;x=y",
+        ] {
+            assert_eq!(text(content_type, b"Caf\xe9").await, "Caf\u{e9}");
+        }
+        for tag in [
+            &br#"<META CharSet="windows-1251">"#[..],
+            br#"<meta name="a" content="b"><meta http-equiv="Content-Type" content="text/html; charset=windows-1251">"#,
+            b"<meta charset=windows-1251 />",
+        ] {
+            let page = [tag, b"\xcc\xe8\xf0"].concat();
+            assert!(text("text/html", &page).await.ends_with("\u{41c}\u{438}\u{440}"));
+            // The header goes before the page.
+            assert!(!text("text/html; charset=utf-8", &page).await.contains('\u{41c}'));
+        }
+        let plain = "Caf\u{e9}".as_bytes();
+        assert_eq!(text("text/html", plain).await, "Caf\u{e9}");
+        assert_eq!(text("text/html; charset=no-such", plain).await, "Caf\u{e9}");
+        let wrong = [b"<meta charset=utf-16>", plain].concat();
+        assert!(text("text/html", &wrong).await.ends_with("Caf\u{e9}"));
+        let marked = b"\xff\xfeC\0a\0f\0\xe9\0";
+        assert_eq!(text("text/html; charset=utf-8", marked).await, "Caf\u{e9}");
     }
 
     #[test]

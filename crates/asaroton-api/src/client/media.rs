@@ -176,7 +176,8 @@ pub async fn create(
     req: Ruma<create_mxc_uri::v1::Request>,
 ) -> Result<create_mxc_uri::v1::Response> {
     let sender = req.sender()?;
-    let (uri, expires) = app.create_media_id(&sender.user_id).await?;
+    let limited = !crate::ratelimit::is_exempt(&app, sender).await;
+    let (uri, expires) = app.create_media_id(&sender.user_id, limited).await?;
     let mut resp = create_mxc_uri::v1::Response::new(uri);
     resp.unused_expires_at = Some(ruma::MilliSecondsSinceUnixEpoch(
         UInt::try_from(expires.max(0)).unwrap_or(UInt::MAX),
@@ -218,7 +219,11 @@ pub async fn download_v1(
 ) -> Result<axum::response::Response> {
     let _ = req.sender()?;
     let media = app
-        .serve_media(&req.body.server_name, &req.body.media_id)
+        .serve_media(
+            &req.body.server_name,
+            &req.body.media_id,
+            req.body.timeout_ms,
+        )
         .await?;
     Ok(download_response(media, None, false))
 }
@@ -229,7 +234,11 @@ pub async fn download_v1_named(
 ) -> Result<axum::response::Response> {
     let _ = req.sender()?;
     let media = app
-        .serve_media(&req.body.server_name, &req.body.media_id)
+        .serve_media(
+            &req.body.server_name,
+            &req.body.media_id,
+            req.body.timeout_ms,
+        )
         .await?;
     Ok(download_response(
         media,
@@ -261,6 +270,7 @@ pub async fn thumbnail_v1(
             width,
             height,
             &method,
+            req.body.timeout_ms,
         )
         .await?;
     let resp = am::get_content_thumbnail::v1::Response::new(
@@ -283,7 +293,11 @@ pub async fn download_legacy(
     req: Ruma<media::get_content::v3::Request>,
 ) -> Result<axum::response::Response> {
     let media = app
-        .serve_media_unauthenticated(&req.body.server_name, &req.body.media_id)
+        .serve_media_unauthenticated(
+            &req.body.server_name,
+            &req.body.media_id,
+            req.body.timeout_ms,
+        )
         .await?;
     Ok(download_response(media, None, true))
 }
@@ -294,7 +308,11 @@ pub async fn download_legacy_named(
     req: Ruma<media::get_content_as_filename::v3::Request>,
 ) -> Result<axum::response::Response> {
     let media = app
-        .serve_media_unauthenticated(&req.body.server_name, &req.body.media_id)
+        .serve_media_unauthenticated(
+            &req.body.server_name,
+            &req.body.media_id,
+            req.body.timeout_ms,
+        )
         .await?;
     Ok(download_response(
         media,
@@ -326,6 +344,7 @@ pub async fn thumbnail_legacy(
             width,
             height,
             &method,
+            req.body.timeout_ms,
         )
         .await?;
     let mut resp = media::get_content_thumbnail::v3::Response::new(

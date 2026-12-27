@@ -544,8 +544,11 @@ pub trait RoomStore: Send + Sync {
         Ok(out)
     }
 
-    /// Receipts.
-    async fn set_receipt(&self, receipt: Receipt) -> Result<i64>;
+    /// Moves a user's receipt of this room, type and thread forward: the new position of the
+    /// stream, or `None` when nothing changed. That is when it was at this event already, or at
+    /// one that has a later place here. An event that has no place here (yet) says nothing about
+    /// which of the two is later: then the receipt that comes last counts.
+    async fn set_receipt(&self, receipt: Receipt) -> Result<Option<i64>>;
     async fn receipts_for_room(&self, room_id: &RoomId, since: i64) -> Result<Vec<Receipt>>;
     /// Receipts in any room newer than `since`, oldest first (bounded by `limit`).
     async fn receipts_since(&self, since: i64, limit: usize) -> Result<Vec<Receipt>>;
@@ -1578,6 +1581,7 @@ pub trait MediaStore: AdminMediaStore + EventMediaStore + Send + Sync {
         server_name: &ServerName,
         media_id: &str,
     ) -> Result<Option<MediaInfo>>;
+    /// Record a thumbnail, in place of what was recorded for its size and method.
     async fn add_thumbnail(
         &self,
         server_name: &ServerName,
@@ -1608,6 +1612,8 @@ pub trait MediaStore: AdminMediaStore + EventMediaStore + Send + Sync {
     }
     /// Return whether an original record was removed in the same transaction as its thumbnails.
     async fn delete_media_record(&self, server_name: &ServerName, media_id: &str) -> Result<bool>;
+    /// Remove the reservations made before `before` that no file came for; how many.
+    async fn delete_unused_media_ids(&self, before: Ts) -> Result<u64>;
     /// When the deprecated unauthenticated download and thumbnail endpoints were frozen (ms
     /// since the epoch): the time recorded before, or else `now`, which is recorded and kept.
     async fn legacy_media_frozen_since(&self, now: Ts) -> Result<Ts>;

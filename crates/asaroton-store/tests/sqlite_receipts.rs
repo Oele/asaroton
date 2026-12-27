@@ -47,6 +47,7 @@ async fn latest_submission_replaces_only_its_user_type_and_thread_and_survives_r
     let first = store
         .set_receipt(receipt(room, alice, "m.read", None, later, 99))
         .await
+        .unwrap()
         .unwrap();
     let mut expected = Vec::new();
     for mut r in [
@@ -55,10 +56,10 @@ async fn latest_submission_replaces_only_its_user_type_and_thread_and_survives_r
         receipt(room, alice, "m.read", Some("$thread"), later, 102),
         receipt(room, bob, "m.read", None, later, 103),
         receipt(other_room, alice, "m.read", None, earlier, 104),
-        // A later submission can legitimately move back to an older event.
+        // Neither event is known here: the later submission counts.
         receipt(room, alice, "m.read", None, earlier, 1),
     ] {
-        r.stream_id = store.set_receipt(r.clone()).await.unwrap();
+        r.stream_id = store.set_receipt(r.clone()).await.unwrap().unwrap();
         expected.push(r);
     }
     let latest = expected.last().unwrap().stream_id;
@@ -162,7 +163,7 @@ async fn two_writers_publish_distinct_committed_positions_and_failed_write_reuse
         a.set_receipt(public.clone()),
         b.set_receipt(private.clone())
     );
-    let mut committed = [a_pos.unwrap(), b_pos.unwrap()];
+    let mut committed = [a_pos.unwrap().unwrap(), b_pos.unwrap().unwrap()];
     committed.sort_unstable();
     assert_eq!(committed, [1, 2]);
     assert_eq!(a.stream_positions().await.unwrap().receipts, 2);
@@ -189,7 +190,8 @@ async fn two_writers_publish_distinct_committed_positions_and_failed_write_reuse
     .execute(&mut conn)
     .await
     .unwrap();
-    assert!(a.set_receipt(public.clone()).await.is_err());
+    let next = receipt(room, user, "m.read", None, event_id!("$next"), 3);
+    assert!(a.set_receipt(next).await.is_err());
     assert_eq!(b.stream_positions().await.unwrap().receipts, 2);
     assert_eq!(b.max_receipt_stream_id().await.unwrap(), 2);
     sqlx::query("DELETE FROM receipts")
@@ -203,7 +205,16 @@ async fn two_writers_publish_distinct_committed_positions_and_failed_write_reuse
     let reopened = SqliteStore::connect(&url).await.unwrap();
     assert_eq!(reopened.stream_positions().await.unwrap().receipts, 2);
     let mut next = public;
-    next.stream_id = reopened.set_receipt(next.clone()).await.unwrap();
+    next.stream_id = reopened.set_receipt(next.clone()).await.unwrap().unwrap();
     assert_eq!(next.stream_id, 3);
     assert_eq!(reopened.receipts_since(2, 1).await.unwrap(), [next]);
+}
+
+#[path = "fixtures/receipts_forward.rs"]
+mod receipts_forward;
+
+#[tokio::test]
+async fn a_receipt_only_goes_forward() {
+    let (_dir, _, store) = open().await;
+    receipts_forward::check(&store).await;
 }
