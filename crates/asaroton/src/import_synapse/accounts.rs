@@ -142,3 +142,78 @@ impl Importer {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashMap, path::PathBuf};
+
+    use sqlx::{PgPool, postgres::PgPoolOptions};
+
+    use super::{super::Importer, synapse_names};
+    use crate::config::OauthConfig;
+
+    #[test]
+    fn a_provider_has_the_name_that_synapse_gives_it() {
+        let config: OauthConfig = toml::from_str(
+            "[[oidc_providers]]\nid = 'work'\nlabel = 'Work'\nissuer = 'https://id.example.org'\nclient_id = 'matrix'
+             [[oidc_providers]]\nid = 'oidc'\nlabel = 'Old'\nissuer = 'https://old.example.org'\nclient_id = 'matrix'",
+        )
+        .unwrap();
+        let names: Vec<_> = synapse_names(&config.oidc_providers).into_iter().collect();
+        assert_eq!(
+            names,
+            [
+                ("oidc".to_owned(), "https://old.example.org"),
+                ("oidc-work".to_owned(), "https://id.example.org")
+            ]
+        );
+    }
+
+    #[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+    async fn an_address_has_one_owner_whatever_the_case_of_its_domain(
+        pool: PgPool,
+    ) -> anyhow::Result<()> {
+        sqlx::raw_sql(
+            "INSERT INTO users (user_id, created_ts) VALUES ('@one:test', 0), ('@two:test', 0), ('@gone:test', 0);
+             CREATE SCHEMA synapse;
+             CREATE TABLE synapse.user_threepids
+                 (user_id text, medium text, address text, validated_at bigint, added_at bigint);
+             INSERT INTO synapse.user_threepids VALUES
+                 ('@two:test', 'email', 'Box@example.org', 5, 6),
+                 ('@one:test', 'email', 'Box@Example.ORG', 3, 4),
+                 ('@one:test', 'msisdn', '31600000000', 1, 2),
+                 ('@gone:test', 'email', 'gone@example.org', 1, 2);",
+        )
+        .execute(&pool)
+        .await?;
+        let src_options = (*pool.connect_options())
+            .clone()
+            .options([("search_path", "synapse")]);
+        let importer = Importer {
+            src: PgPoolOptions::new()
+                .max_connections(1)
+                .connect_with(src_options)
+                .await?,
+            dst: pool.clone(),
+            server_name: "test".into(),
+            media_dir: PathBuf::new(),
+            now: 0,
+            active_users: vec!["@one:test".into(), "@two:test".into()],
+            rooms: Vec::new(),
+            rules: HashMap::new(),
+        };
+        for _ in 0..2 {
+            importer.email_addresses().await?;
+            let stored: Vec<(String, String, String, i64, i64)> = sqlx::query_as(
+                "SELECT user_id, medium, address, validated_at, added_at FROM user_threepids",
+            )
+            .fetch_all(&pool)
+            .await?;
+            let [one, email, address] =
+                ["@one:test", "email", "Box@example.org"].map(ToOwned::to_owned);
+            assert_eq!(stored, [(one, email, address, 3, 4)]);
+        }
+        importer.src.close().await;
+        Ok(())
+    }
+}
