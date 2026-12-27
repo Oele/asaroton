@@ -2,9 +2,11 @@
 //!
 //! What is taken along: every user row (deactivated accounts as
 //! names only), the rooms a non-deactivated local account is or was a member of, every event of
-//! those rooms, and the sessions, keys, account data, pushers and media of the active accounts.
+//! those rooms, and the sessions, keys, account data, pushers, email addresses and sign-in links
+//! of the active accounts. All uploads, since the rooms that show them go on without whoever put
+//! them there. What administrators set and the reports that wait for them.
 //! The room directories of application services come along for the services that the
-//! configuration has a registration of.
+//! configuration has a registration of. The import ends with a count of what stays behind.
 //! Stream orderings and state group ids are kept, so the imported history keeps its order and
 //! the sequences continue past the Synapse maxima.
 
@@ -41,6 +43,7 @@ mod accounts;
 mod administration;
 #[cfg(test)]
 mod current_state_tests;
+mod left_behind;
 #[cfg(test)]
 mod media_tests;
 mod outside;
@@ -183,6 +186,7 @@ async fn import(config: &Config, args: &ImportArgs) -> anyhow::Result<()> {
     }
     imp.appservice_positions(&appservices).await?;
     imp.sequences().await?;
+    imp.left_behind(&config.oauth.oidc_providers).await?;
     println!("import finished");
     imp.src.close().await;
     imp.dst.close().await;

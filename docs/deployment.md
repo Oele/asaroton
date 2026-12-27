@@ -208,8 +208,10 @@ client traffic, federation and outbound push traffic isolated during the rehears
    remove it when you are done.
 
    Look for `import finished` and review any skipped events and missing media files in
-   the import output. The comparison checks deactivation, administrator privileges and
-   guest status for each Matrix user ID. For active accounts it compares the display name,
+   the import output. Under `left behind in Synapse` it counts what did not come along; see
+   [What stays behind](#what-stays-behind). The comparison checks deactivation, administrator
+   privileges, guest status, lock, suspension, shadow ban, account type and rate limit for each
+   Matrix user ID. For active accounts it compares the display name,
    avatar URL and custom profile fields, along with each saved filter ID and its JSON
    definition. It expects deactivated accounts to have empty profiles. The report
    identifies profile mismatches by Matrix user ID.
@@ -219,9 +221,11 @@ client traffic, federation and outbound push traffic isolated during the rehears
    parent group. If the source parent is missing or belongs to an excluded room, the
    imported group must have no parent. For each event type and state key in a selected
    room, the script compares the current event ID and membership value. It reports
-   current-state differences by room. The script also checks record counts,
-   latest stream positions and forward extremities. It prints `OK` when all comparisons
-   agree. Investigate any differences before proceeding.
+   current-state differences by room. It compares what each active account is in every room,
+   also in those that it left, was invited to or knocked on, and whether it forgot the room.
+   The script also checks email addresses, blocked rooms, registration tokens, quarantined
+   media, record counts, latest stream positions and forward extremities. It prints `OK` when
+   all comparisons agree. Investigate any differences before proceeding.
 
    Check the key ID and public key from `show-key` against the recorded Synapse key, then start
    Asaroton in isolation. Use the existing session to read the chosen message and
@@ -229,8 +233,8 @@ client traffic, federation and outbound push traffic isolated during the rehears
    account with custom notification rules, compare their order, enabled settings and
    actions with Synapse. The importer reports any rule setting it could not apply.
 4. **Switch traffic.** Repeat the verified procedure on the final, frozen source.
-   Before opening client or federation traffic, restore any account restrictions the
-   importer omits and check the settings for any external authentication service,
+   Before opening client or federation traffic, go through what stayed behind
+   and check the settings for any external authentication service,
    application services and push delivery you use. Keep the original database, key
    and media together. Until Asaroton accepts live writes, you can route traffic back
    to Synapse and restart it. After live writes begin, reverting to the old copy would
@@ -238,15 +242,55 @@ client traffic, federation and outbound push traffic isolated during the rehears
 
 The importer selects rooms with a membership record for an active local user and skips
 rooms still listed in Synapse's `partial_state_rooms`. Let Synapse finish joining any
-such rooms you need before taking the final copy. Deactivated accounts retain their
+such rooms you need before taking the final copy. Rooms that everybody on this server has left
+come along too, so that they can be read back, and so do open invitations and knocks in rooms on
+other servers. Deactivated accounts retain their
 IDs. For active users the importer copies the display name, avatar and any custom
-profile fields, including `m.tz`. It also copies sessions, keys and local uploads. Clients
+profile fields, including `m.tz`. It also copies sessions, keys, pushers, email addresses,
+dehydrated devices and thread subscriptions. An email address signs in when `asaroton.toml` has an
+`[email]` section. Uploads come along whoever made them, since a
+picture stays in its room when the account that sent it is deactivated. Clients
 can finish a pending upload at its original MXC URI within Asaroton's 24-hour
 window, measured from the time the client reserved the ID on Synapse. The
-comparison script checks each active user's counts of pending and completed uploads.
+comparison script checks each user's counts of pending and completed uploads.
 The rooms that an application service lists in a directory of its own come along when
 `asaroton.toml` names its registration; the importer reports the services it does not know.
-Synapse's account lock and suspension flags need to be reapplied separately.
+
+What administrators set comes along: locked, suspended and shadow-banned accounts, the
+account types `bot` and `support`, rate limits per account, blocked rooms, registration tokens,
+quarantined and protected media, and the reports that users made.
+
+Links to an OpenID Connect provider come along when `asaroton.toml` names that provider under
+[`[[oauth.oidc_providers]]`](#link-an-external-openid-connect-account) during the import. Give it
+the `id` that is its `idp_id` in Synapse's `oidc_providers`, or `oidc` when Synapse has it under
+the older `oidc_config`. The link is made with the subject that Synapse stored, so this works when
+Synapse identified accounts by the `sub` claim, as it does unless `subject_claim` or
+`subject_template` says otherwise. People whose link does not come along can sign in with their
+password and link the accounts again.
+
+### What stays behind
+
+The import counts these at the end, if there are any:
+
+- rooms that Synapse had not finished joining, and rooms that no active account is or was in, with
+  their addresses;
+- phone numbers, since nothing here uses one;
+- links to sign-in providers that `asaroton.toml` does not name;
+- that an account waits for approval: here it can sign in, so lock the accounts that should not;
+- end dates of accounts, the version of the terms that an account agreed to, and account types
+  other than `bot` and `support`;
+- bans that also hid everything the user had said in the room (Synapse's experimental MSC4293):
+  the messages are shown here, so redact those that should stay away;
+- the pictures of link previews and the copies of files on other servers. Both are fetched again
+  when somebody needs them, so a file is lost when its server no longer has it;
+- events that a client had scheduled for later, messages between devices that wait for another
+  server, and events that an application service has not taken yet. Synapse sends these while it
+  runs: leave it running until the queues are empty, if you can.
+
+Not counted: presence, typing notifications, unread counts (they are made anew from the read
+receipts), and statistics such as the daily active users. Settings in `homeserver.yaml` do not come
+along either; set what you need in `asaroton.toml`. When Synapse has a `pepper` in its
+`password_config`, the imported passwords do not work, and everybody needs a new one: sessions go on.
 
 ## Federation
 
