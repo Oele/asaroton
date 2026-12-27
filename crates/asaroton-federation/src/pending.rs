@@ -134,6 +134,7 @@ impl Federation {
             })
             .await?;
         let _ = services.store.delete_invite_state(room_id, user_id).await;
+        services.unread_may_be_lower(user_id);
         let wake = vec![Notification::User {
             user_id: user_id.to_owned(),
         }];

@@ -349,6 +349,10 @@ impl Services {
             self.store.purge_room(room_id).await?;
             self.forget_room_context(room_id);
             self.people.read_again(room_id);
+            // Their memberships went with the room.
+            for user in &out.failed_to_kick_users {
+                self.unread_may_be_lower(user);
+            }
         }
         Ok(out)
     }

@@ -138,7 +138,7 @@ mode = "word"
 [push]
 # What the number that a push brings for the app's icon counts: "rooms" (the default), the rooms
 # with something unread, as most clients show it, or "messages", all unread messages, of which the
-# specification speaks.
+# specification speaks. An open invitation adds one to either.
 # badge = "rooms"
 
 # Voice and video calls: the LiveKit SFU this server offers (MSC4195). Asaroton signs the SFU

@@ -1,6 +1,7 @@
 //! The number on an app's icon goes down when its user reads on another device. Here is whose
 //! number may have gone down; the push worker tells the pushers, once it has been quiet for a
-//! moment. A number that goes up needs none of this: the message that raises it brings it.
+//! moment. A number that goes up needs none of this: the message or the invitation that raises it
+//! brings it.
 
 use std::{
     collections::HashMap,

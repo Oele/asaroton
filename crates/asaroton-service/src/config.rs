@@ -84,7 +84,8 @@ impl Config {
     }
 }
 
-/// What the number that a push brings for the app's icon (`counts.unread`) counts.
+/// What the number that a push brings for the app's icon (`counts.unread`) counts, besides the
+/// open invitations.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Badge {

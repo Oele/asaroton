@@ -26,13 +26,12 @@ use std::{
 
 use asaroton_service::{
     Notification, Result as ServiceResult, Services,
+    invite_filter::InviteDecision,
     push_progress::{PusherKey, Resume, too_old},
 };
 use asaroton_store::{PushRecipient, Pusher, StoredEvent};
 use futures::StreamExt;
-use ruma::{
-    EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId, events::StateEventType,
-};
+use ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, events::StateEventType};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 
@@ -313,7 +312,7 @@ impl Pushing {
         if !pusher.enabled || user.is_none_or(|u| u.is_locked || u.is_deactivated) {
             return Ok(());
         }
-        let unread = services.badge_count(&key.0).await?;
+        let unread = services.badge_count(&key.0, None).await?;
         if unread < last {
             // Also when it is zero, which the specification would leave out: without it there is
             // nothing in the notification that a gateway could act on.
@@ -678,13 +677,8 @@ async fn pushes_for_event(
         Invitee,
     }
 
-    // Who writes has read what came before, and in a room that one left nothing is unread.
+    // Who writes has read what came before.
     services.unread_may_be_lower(ev.pdu.sender());
-    if ev.pdu.event_type() == &ruma::events::TimelineEventType::RoomMember
-        && let Some(member) = ev.pdu.state_key().and_then(|k| <&UserId>::try_from(k).ok())
-    {
-        services.unread_may_be_lower(member);
-    }
     // A redaction can land before either worker reads the original event.
     // A rule matching only its type would still wake the device for it.
     if ev.redacted {
@@ -711,7 +705,9 @@ async fn pushes_for_event(
                 current
                     .as_ref()
                     .map(|m| (m.event_id.as_ref(), m.stream_ordering)),
-            ) {
+            ) && services.invite_decision(&invitee, ev.pdu.sender()).await?
+                == InviteDecision::Allow
+            {
                 recipients.push((invitee, Recipient::Invitee));
             }
         }
@@ -777,7 +773,8 @@ async fn pushes_for_event(
         {
             continue;
         }
-        let unread = unread_total(services, &user_id).await;
+        let invited_to = matches!(recipient, Recipient::Invitee).then_some(room_id);
+        let unread = (services.badge_count(&user_id, invited_to).await).unwrap_or(0);
         let notification = Arc::new(QueuedNotification {
             event_id: ev.event_id().to_owned(),
             at: ev.stream_ordering,
@@ -821,11 +818,6 @@ fn invitee_of(pdu: &asaroton_core::Pdu) -> Option<OwnedUserId> {
         return None;
     }
     OwnedUserId::try_from(pdu.state_key()?).ok()
-}
-
-/// The number on the app's icon.
-async fn unread_total(services: &Services, user: &ruma::UserId) -> u64 {
-    services.badge_count(user).await.unwrap_or(0)
 }
 
 async fn build_notification(

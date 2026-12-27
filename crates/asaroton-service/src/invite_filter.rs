@@ -91,6 +91,23 @@ impl Config {
     }
 }
 
+/// What a user has set about invites.
+#[derive(Debug, Default)]
+pub(crate) struct InviteFilter {
+    blocks_all: bool,
+    rules: Config,
+}
+
+impl InviteFilter {
+    pub(crate) fn decide(&self, inviter: &UserId) -> InviteDecision {
+        if self.blocks_all {
+            InviteDecision::BlockAll
+        } else {
+            self.rules.decide(inviter)
+        }
+    }
+}
+
 impl Services {
     /// Whether `invitee` (a local user) accepts an invite from `inviter`.
     pub async fn invite_decision(
@@ -98,18 +115,26 @@ impl Services {
         invitee: &UserId,
         inviter: &UserId,
     ) -> Result<InviteDecision> {
-        if self.invites_blocked(invitee).await? {
-            return Ok(InviteDecision::BlockAll);
+        Ok(self.invite_filter(invitee).await?.decide(inviter))
+    }
+
+    pub(crate) async fn invite_filter(&self, user: &UserId) -> Result<InviteFilter> {
+        if self.invites_blocked(user).await? {
+            return Ok(InviteFilter {
+                blocks_all: true,
+                ..InviteFilter::default()
+            });
         }
-        let Some(ad) = self
+        let set = self
             .store
-            .get_account_data(invitee, None, INVITE_PERMISSION_CONFIG)
-            .await?
-        else {
-            return Ok(InviteDecision::Allow);
-        };
-        let cfg: Config = serde_json::from_value(ad.content).unwrap_or_default();
-        Ok(cfg.decide(inviter))
+            .get_account_data(user, None, INVITE_PERMISSION_CONFIG)
+            .await?;
+        Ok(InviteFilter {
+            blocks_all: false,
+            rules: set
+                .and_then(|ad| serde_json::from_value(ad.content).ok())
+                .unwrap_or_default(),
+        })
     }
 
     /// Whether the user has switched all invites off. While that is so, invites they still

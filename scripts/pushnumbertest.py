@@ -13,10 +13,14 @@ what it gets for Alice's pushers (one that wants all of an event, one that wants
   * a message that comes meanwhile brings the right number, and nothing comes after it;
   * an answer of her own, a message that is removed and a room that she leaves lower it too;
   * it comes after the message that it is about, also when the gateway takes its time over that;
+  * an open invitation counts as well, from the push about it on, until it is accepted, declined or
+    withdrawn, or its room is deleted; from this server and from another. Not one that she would
+    not be notified of (she ignores who sent it, or her invitation settings or push rules hold it
+    back), and not a knock (#617);
   * a pusher that was told nothing gets nothing: one that is new, or that is switched off, that of an
     account that is locked, and each of them right after a restart.
 
-Needs what scripts/fedlab.py needs. Takes about two minutes, as each of these waits for its pause.
+Needs what scripts/fedlab.py needs. Takes about four minutes, as each of these waits for its pause.
 
 Usage: scripts/pushnumbertest.py [--keep]
 """
@@ -24,8 +28,9 @@ import hashlib, hmac, json, threading, time, uuid
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import quote as q
 
-from fedlab import SHARED_SECRET, check, lab_http_server, run_lab
+from fedlab import SHARED_SECRET, check, lab_http_server, run_lab, signed_event
 from ownsendreadtest import request
+from pendingleavetest import Resident
 
 API = "/_matrix/client/v3"
 # The pause is five seconds, and is looked at twice a second.
@@ -63,9 +68,11 @@ def numbers(key, since=0):
     return [("event" if "event_id" in n else "number", n["counts"].get("unread")) for n in for_pusher(key, since)]
 
 
-def scenario(hs, port):
+def scenario(hs, port, peer):
+    there = Resident(hs, peer)
     alice, phone = hs.register("alice")
     bob, b = hs.register("bob")
+    carol, c = hs.register("carol")
     desktop = request(hs, "POST", API + "/login", {"type": "m.login.password", "identifier": {"type": "m.id.user", "user": "alice"},
                                                    "password": "pwpwpwpw"})["access_token"]
     nonce = request(hs, "GET", "/_synapse/admin/v1/register")["nonce"]
@@ -93,11 +100,12 @@ def scenario(hs, port):
         event = request(hs, "PUT", f"{API}/rooms/{q(room)}/send/m.room.message/{uuid.uuid4().hex}", {"msgtype": "m.text", "body": body}, token)["event_id"]
         return event
 
-    def pushed(event, key="full", timeout=20):
+    def pushed(about, key="full", timeout=20):
+        """The number of the first push for this event, or for this room."""
         with arrived:
-            there = lambda: next((n for n in got if n.get("event_id") == event and n["devices"][0]["pushkey"] == key), None)
-            arrived.wait_for(there, timeout)
-            return (there() or {"counts": {}})["counts"].get("unread")
+            first = lambda: next((n for n in got if about in (n.get("event_id"), n.get("room_id")) and n["devices"][0]["pushkey"] == key), None)
+            arrived.wait_for(first, timeout)
+            return (first() or {"counts": {}})["counts"].get("unread")
 
     def message(room):
         """A message of which both pushers have been told, with the number that it brought."""
@@ -176,6 +184,87 @@ def scenario(hs, port):
     hold.clear()
     check(seen == ([("event", 1), ("number", 0)],) * 2, f"the number comes after the message ({seen})")
 
+    print("-- invitations")
+
+    def invite(token=b):
+        room = request(hs, "POST", API + "/createRoom", {"preset": "private_chat"}, token)["room_id"]
+        request(hs, "POST", f"{API}/rooms/{q(room)}/invite", {"user_id": alice}, token)
+        return room
+
+    def lowered(what, expected, act):
+        since = len(got)
+        act()
+        seen = after(since)
+        check(seen == ([("number", expected)],) * 2, f"{what}: {expected} ({seen})")
+
+    def change(what, room, token=desktop, **body):
+        request(hs, "POST", f"{API}/rooms/{q(room)}/{what}", body, token)
+
+    invitations, brought = [], []
+    for token in (b, b, b, b, c):
+        invitations.append(invite(token))
+        brought.append((pushed(invitations[-1]), pushed(invitations[-1], "ids")))
+    accepted, declined, withdrawn, deleted, _ = invitations
+    check(brought == [(n, n) for n in range(1, 6)], f"each counts in the push that tells of it, and in the next ({brought})")
+    unread, number = message(rooms[5])
+    joined = request(hs, "GET", API + "/sync?timeout=0", None, desktop)["rooms"]["join"].values()
+    counts = sum(room["unread_notifications"]["notification_count"] for room in joined)
+    check(number == (6, 6) and counts == 1, f"so they do in that of a message, and not in the counts of a sync ({number}, {counts})")
+    lowered("one is accepted", 5, lambda: change("join", accepted))
+    unread_there, number = message(accepted)
+    check(number == (6, 6), f"what is unread in that room counts ({number})")
+    lowered("one is declined", 5, lambda: change("leave", declined))
+    lowered("one is withdrawn", 4, lambda: change("kick", withdrawn, b, user_id=alice))
+    lowered("the room of one is deleted", 3, lambda: request(hs, "DELETE", f"/_synapse/admin/v1/rooms/{q(deleted)}", {"purge": True}, admin))
+
+    data = f"{API}/user/{q(alice)}/account_data/"
+    rule = API + "/pushrules/global/override/.m.rule.invite_for_me/enabled"
+    for what, path, held, free in [
+            ("her push rules do not notify of invitations", rule, {"enabled": False}, {"enabled": True}),
+            ("she takes no invitations", data + "m.invite_permission_config", {"default_action": "block"}, {}),
+            ("she takes none from who sent it", data + "org.matrix.msc4155.invite_permission_config", {"ignored_users": [carol]}, {}),
+            ("she ignores who sent it", data + "m.ignored_user_list", {"ignored_users": {carol: {}}}, None)]:
+        lowered(what, 2, lambda: request(hs, "PUT", path, held, desktop))
+        if free is not None:
+            request(hs, "PUT", path, free, desktop)
+            unread, number = message(rooms[5])
+            check(number == (3, 3), f"and no longer, it counts again ({number})")
+    ignored = invite(c)
+    knocked = request(hs, "POST", API + "/createRoom", {"preset": "private_chat", "initial_state": [
+        {"type": "m.room.join_rules", "state_key": "", "content": {"join_rule": "knock"}}]}, b)["room_id"]
+    request(hs, "POST", f"{API}/knock/{q(knocked)}", {}, desktop)
+    unread, number = message(rooms[5])
+    check(number == (2, 2) and pushed(ignored, timeout=0) is None, f"neither another of hers counts, nor a knock ({number})")
+
+    far = [f"!{name}:{peer.name}" for name in ("declined", "withdrawn")]
+    sent, brought = [], []
+    for room in far:
+        sent.append(there.invite(room, "mod", alice))
+        brought.append((pushed(room), pushed(room, "ids")))
+    check(brought == [(3, 3), (4, 4)], f"those from another server count ({brought})")
+    lowered("one of them is declined", 3, lambda: change("leave", far[0]))
+    lowered("one is withdrawn there", 2, lambda: there.push(far[1], "mod", alice, "leave", [sent[1]]))
+    # This server is in the room: the invitation comes over /invite, and as an event of the room.
+    shared = request(hs, "POST", API + "/createRoom", {"preset": "public_chat", "room_version": "11"}, b)["room_id"]
+    mod = peer.join(hs.fed, shared, "mod")
+    state = {(e["type"], e["state_key"]): e["event_id"] for e in request(hs, "GET", f"{API}/rooms/{q(shared)}/state", None, b)}
+    joined = state["m.room.member", mod]
+    event_id, event = signed_event(peer.name, peer.key, "ed25519:k1", {
+        "type": "m.room.member", "room_id": shared, "sender": mod, "state_key": alice, "content": {"membership": "invite"},
+        "auth_events": [state["m.room.create", ""], state["m.room.power_levels", ""], state["m.room.join_rules", ""], joined],
+        "prev_events": [joined], "depth": 30, "origin_server_ts": int(time.time() * 1000)})
+    st, r = peer.fed(hs.fed, "PUT", f"/_matrix/federation/v2/invite/{q(shared)}/{q(event_id)}", {"room_version": "11", "event": event, "invite_room_state": []})
+    assert st == 200, (st, r)
+    brought = pushed(shared), pushed(shared, "ids")
+    check(brought == (3, 3), f"so does one to a room that this server is in, at once ({brought})")
+    st, r = peer.fed(hs.fed, "PUT", f"/_matrix/federation/v1/send/{uuid.uuid4().hex}",
+                     {"origin": peer.name, "origin_server_ts": int(time.time() * 1000), "pdus": [event]})
+    assert st == 200 and r["pdus"] == {event_id: {}}, (st, r)
+    unread, number = message(rooms[5])
+    check(number == (3, 3), f"and once, when it is an event of the room as well ({number})")
+    lowered("all is read", 1, lambda: (read(rooms[5], unread), read(accepted, unread_there)))
+    lowered("and that one is declined", 0, lambda: change("leave", shared))
+
     print("-- who is told nothing")
     event, _ = message(rooms[5])
     set_pusher("new")
@@ -221,13 +310,15 @@ def scenario(hs, port):
     read(rooms[7], events[1])
     seen = after(since)
     check(number == 3 and seen[0] == [("number", 1)], f"three messages in two rooms are the number 3, and 1 when the first room was read ({number}, {seen})")
+    number = pushed(invite())
+    check(number == 2, f"an invitation adds one ({number})")
 
 
 if __name__ == "__main__":
     with lab_http_server(Gateway) as gateway:
         threading.Thread(target=gateway.serve_forever, daemon=True).start()
         try:
-            run_lab([], lambda hs, _: scenario(hs, gateway.server_port),
-                    federation_extra='disabled = true\nallowed_internal_ranges = ["127.0.0.1/32"]\n')
+            run_lab(["there"], lambda hs, peers: scenario(hs, gateway.server_port, peers["there"]),
+                    federation_extra='allowed_internal_ranges = ["127.0.0.1/32"]\n')
         finally:
             gateway.shutdown()
