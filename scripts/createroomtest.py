@@ -15,6 +15,9 @@ device creates encrypted rooms as fast as it can, one after the other and four a
 while another device of the same user long-polls. For every room, the first answer that
 mentions it has to hold the whole room. Both sync flavours.
 
+A sync from scratch at such a moment waits for the room, and shows all that an earlier one had
+shown: what happened in other rooms after the new one was begun is in it as well.
+
 A room exists whole or not at all. A `createRoom` that fails halfway takes away what it
 wrote, and one whose client hangs up halfway goes on to the end.
 
@@ -203,6 +206,39 @@ def busy_sync(hs):
     check(sent > 5 and bodies == [f"message {n}" for n in range(sent)], f"the messages of another room arrive once and in order meanwhile ({len(bodies)} of {sent}, {len(set(bodies))} different)")
 
 
+def from_scratch(hs):
+    print("-- a sync from scratch while a room is being created (classic sync)")
+    user, creator = hs.register("scratch")
+    st, r = create(hs, creator, {"preset": "private_chat", "name": "Old room"})
+    assert st == 200, r
+    old_room = r["room_id"]
+    # Enough events that a sync falls within the creation of the room.
+    large = [ENCRYPTION, *({"type": "org.example.state", "state_key": str(n), "content": {"n": n}} for n in range(60))]
+    during, lacking, partial = 0, [], []
+    with ThreadPoolExecutor(1) as pool:
+        for n in range(15):
+            making = pool.submit(create, hs, creator, encrypted(n, initial_state=large))
+            time.sleep(0.02)
+            hs.message(creator, old_room, f"message {n}")
+            under_way = not making.done()
+            st, r = hs.req("GET", "/_matrix/client/v3/sync?timeout=0", None, creator)
+            assert st == 200, r
+            joined = r["rooms"]["join"]
+            if f"message {n}" not in {e["content"].get("body") for e in joined[old_room]["timeline"]["events"]}:
+                lacking.append(n)
+            st, made = making.result()
+            assert st == 200, made
+            during += under_way
+            new = joined.get(made["room_id"])
+            if new is not None:
+                there = {e["type"] for e in new.get("state", {}).get("events", []) + new["timeline"]["events"]}
+                if not WHOLE <= there:
+                    partial.append(n)
+    check(during > 5, f"rooms were being created at the time ({during} of 15)")
+    check(not lacking, f"the message that was sent just before is in every answer (not in {lacking})")
+    check(not partial, f"and a new room that is in the answer is whole (not in {partial})")
+
+
 def failed_creation(hs):
     print("-- a createRoom that fails halfway")
     user, creator = hs.register("failing")
@@ -295,6 +331,7 @@ def run(hs, peers):
     simultaneous_rooms(hs)
     first_sync(hs)
     busy_sync(hs)
+    from_scratch(hs)
     failed_creation(hs)
     interrupted_creation(hs)
 
