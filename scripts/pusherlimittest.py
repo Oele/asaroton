@@ -88,6 +88,15 @@ def run(hs, peers):
     request(hs, "POST", API + "/pushers/set", {"app_id": "a" * 64, "pushkey": "k" * 512, "kind": None}, b)
     check(pushers(b) == {}, "and all can be removed")
 
+    print("-- a pusher of another kind from before")
+    assert pusher(b, "mail", far)[0] == 200
+    assert changed(f"UPDATE {base('pushers')} SET kind = 'email', data = '{{}}' WHERE pushkey = 'mail'") == 1
+    st, r = pusher(b, "other", far)
+    check(st == 200 and set(pushers(b)) == {"mail", "other"}, f"stays, and does not hinder another ({st} {r})")
+    remove(b, "mail")
+    remove(b, "other")
+    check(pushers(b) == {}, "and can be removed")
+
     lock = threading.Condition()
     carols, bobs, most = [], [], 0
     under_way = 0
