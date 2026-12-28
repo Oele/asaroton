@@ -4,7 +4,7 @@
 //!
 //! It takes the three places where Asaroton otherwise reaches an external SFU:
 //!
-//! - the room calls (create a room, list and remove participants) go to it directly
+//! - the room calls (create and list rooms, list and remove participants) go to it directly
 //!   ([`SfuRooms`]) instead of to `LiveKit`'s API over HTTP;
 //! - its signalling routes are served under Asaroton's signalling path, instead of the relay
 //!   to an external SFU, and it names the real TURN port itself, which the relay corrects
@@ -34,7 +34,7 @@ use asaroton_service::{
     },
 };
 use musivum::protocol::livekit;
-use musivum_server::embed::{EmbedOptions, Embedded, twirp_code};
+use musivum_server::embed::{EmbedOptions, Embedded, call_context, twirp_code};
 use tokio::sync::{RwLock, broadcast};
 
 use crate::config::Config;
@@ -207,6 +207,22 @@ impl SfuRooms for InProcessSfu {
             .await
             .map(|_| ())
             .map_err(|e| api_error(&e))
+    }
+
+    async fn list_rooms(&self) -> Result<Vec<String>, ApiError> {
+        let service = {
+            let guard = self.embedded.read().await;
+            Arc::clone(&guard.as_ref().ok_or_else(stopped)?.state().room_service)
+        };
+        // Musivum wants its room service called where blocking is allowed.
+        let listed = tokio::task::spawn_blocking(move || {
+            service.list_rooms(&call_context(""), &livekit::ListRoomsRequest::default())
+        });
+        match listed.await {
+            Ok(Ok(response)) => Ok(response.rooms.into_iter().map(|room| room.name).collect()),
+            Ok(Err(e)) => Err(api_error(&e)),
+            Err(e) => Err(ApiError::Transport(e.to_string())),
+        }
     }
 
     async fn list_participants(&self, room: &str) -> Result<Vec<Participant>, ApiError> {

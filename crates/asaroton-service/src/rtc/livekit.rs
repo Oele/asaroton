@@ -51,6 +51,8 @@ pub trait SfuRooms: Send + Sync + std::fmt::Debug {
     /// minutes while empty and twenty seconds after the last participant leaves, as the
     /// reference service does.
     async fn create_room(&self, name: &str) -> Result<(), ApiError>;
+    /// The names of the rooms that are open, also of those that others made in this SFU.
+    async fn list_rooms(&self) -> Result<Vec<String>, ApiError>;
     /// The participants of a room. An unknown room is reported as empty.
     async fn list_participants(&self, room: &str) -> Result<Vec<Participant>, ApiError>;
     /// Removes a participant that may not be there any more; an absent participant is not an
@@ -208,6 +210,16 @@ impl LivekitApi {
         .map(|_| ())
     }
 
+    /// The names of the rooms that are open.
+    async fn http_list_rooms(&self) -> Result<Vec<String>, ApiError> {
+        let value = self
+            .call("ListRooms", json!({ "roomList": true }), json!({}))
+            .await?;
+        let rooms = value.get("rooms").and_then(Value::as_array);
+        let name = |room: &Value| Some(room.get("name")?.as_str()?.to_owned());
+        Ok(rooms.into_iter().flatten().filter_map(name).collect())
+    }
+
     /// The participants of a room. An unknown room is reported as empty.
     async fn http_list_participants(&self, room: &str) -> Result<Vec<Participant>, ApiError> {
         let value = match self
@@ -271,6 +283,10 @@ impl LivekitApi {
 impl SfuRooms for LivekitApi {
     async fn create_room(&self, name: &str) -> Result<(), ApiError> {
         self.http_create_room(name).await
+    }
+
+    async fn list_rooms(&self) -> Result<Vec<String>, ApiError> {
+        self.http_list_rooms().await
     }
 
     async fn list_participants(&self, room: &str) -> Result<Vec<Participant>, ApiError> {

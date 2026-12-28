@@ -1272,6 +1272,11 @@ may have to join once more.
 Deleting a room as an administrator, with `purge` or without, ends its calls for everybody, also for
 the users of other servers. In a room that this server has left nobody gets into a call on its SFU.
 
+Every ten minutes the server asks the SFU who is in which call, and takes out whoever may not be
+there: a removal can fail while the SFU is away, and somebody can lose their place in a room without
+an event that says so. This asks a `livekit-server` for its rooms (`ListRooms`), once, and for the
+participants of each. Calls of other services in the same SFU are left alone.
+
 With a `url` of its own, clients reach `livekit-server` without Asaroton in between. Asaroton then
 takes out whoever may not be there as soon as `livekit-server` says that they connected. From version
 1.14 on, `livekit-server` can also refuse the tokens that somebody had before being taken out: set

@@ -1177,11 +1177,18 @@ async fn remove_participants(
     why: &str,
 ) {
     for p in participants {
-        tracing::info!(user_id = %p.user_id, room_id = %p.room_id, lk_room = %p.lk_room, why, "removing SFU participant");
-        if let Err(e) = rooms.remove_participant(&p.lk_room, &p.lk_identity).await {
-            tracing::warn!(error = %e, "removing SFU participant failed");
-        }
+        take_out(rooms, p, why).await;
     }
+}
+
+/// Takes a participant out of the SFU. False when that failed: the clean-up finds them there.
+async fn take_out(rooms: &dyn livekit::SfuRooms, p: &RtcParticipant, why: &str) -> bool {
+    tracing::info!(user_id = %p.user_id, room_id = %p.room_id, lk_room = %p.lk_room, why, "removing SFU participant");
+    let removed = rooms.remove_participant(&p.lk_room, &p.lk_identity).await;
+    if let Err(e) = &removed {
+        tracing::warn!(error = %e, "removing SFU participant failed");
+    }
+    removed.is_ok()
 }
 
 #[cfg(test)]

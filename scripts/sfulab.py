@@ -281,6 +281,8 @@ class Sfu:
         if method == "CreateRoom":
             self.rooms.setdefault(body["name"], {})
             return 200, {"name": body["name"]}
+        if method == "ListRooms":
+            return 200, {"rooms": [{"sid": "RM_" + name, "name": name} for name in self.rooms]}
         if method == "ListParticipants":
             if body["room"] in self.broken:
                 return 500, {"code": "internal", "msg": "mock"}

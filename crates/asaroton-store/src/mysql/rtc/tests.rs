@@ -88,11 +88,20 @@ async fn tokens_and_participants(store: &dyn RtcStore) -> Result<()> {
     assert_eq!(slots, [(long("Room"), 10), (long("room"), 10)]);
     let slots = store.rtc_slots_since(&refreshed.room_id, 12).await?;
     assert_eq!(slots, [(long("Room"), 12)]);
-    assert_eq!(
-        store.rtc_participants_before(10).await?,
-        [participant("other", "A", 9)]
+    let other = participant("other", "A", 9);
+    assert!(
+        store
+            .rtc_participant(&other.lk_room, &other.lk_identity)
+            .await?
+            .is_some()
     );
     assert_eq!(store.purge_rtc_participants_before(10).await?, 1);
+    assert_eq!(
+        store
+            .rtc_participant(&other.lk_room, &other.lk_identity)
+            .await?,
+        None
+    );
     store
         .remove_rtc_participant(&long("room"), &long("A"))
         .await?;
