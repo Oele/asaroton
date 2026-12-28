@@ -365,7 +365,7 @@ impl Services {
             let push_rules = self.push_rules(user).await?;
             for invitation in &invitations {
                 let from = &invitation.sender;
-                if (self.invites_for_the_server(from)
+                if (self.speaks_for_the_server(from)
                     || filter.decide(from) == InviteDecision::Allow)
                     && notifies_of_invitation(&push_rules, invitation).await
                 {

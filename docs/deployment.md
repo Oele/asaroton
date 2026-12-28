@@ -430,9 +430,10 @@ notice says how many were held back. All reports stay listed in the
 With `[server_notices] enabled = true` an administrator can write to a user in the name of the
 server (`POST /_synapse/admin/v1/send_server_notice`). The notices come from an account of the
 server itself, `@server:example.org`, or the name in `user_localpart`, and reach users whatever
-they have set about invitations. The server makes the account when it
-starts, and nobody can sign in to it: registration, application services and administrators cannot
-have it.
+they have set about invitations, also when they ignore that account. The server makes the account
+when it starts, and nobody can sign in to it: registration, application services and administrators
+cannot have it. After a change of `user_localpart` the former account speaks for the server no
+more: who ignores it does not see its old notices.
 
 If the name belongs to somebody, that account stays as it is, no notices are sent, and the log has
 an `ERROR` line at each start (`no server notices are sent`). Set another `user_localpart` then. An

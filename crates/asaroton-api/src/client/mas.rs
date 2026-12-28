@@ -445,15 +445,10 @@ pub async fn sync_devices(
                 .filter(|id| !wanted.contains(id))
                 .collect();
             services.delete_devices(&u.user_id, &unwanted).await?;
-            let mut created = false;
             for d in &wanted {
                 if !existing.iter().any(|e| e.device_id == *d) {
-                    services.store.create_device(&u.user_id, d, None).await?;
-                    created = true;
+                    services.make_device(&u.user_id, d, None).await?;
                 }
-            }
-            if created {
-                services.notify_device_list_change(&u.user_id, None).await?;
             }
             Ok((StatusCode::OK, json!({})))
         }

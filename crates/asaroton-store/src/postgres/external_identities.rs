@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use ruma::{OwnedUserId, UserId};
 
 use super::{PostgresStore, users::lock_active_version};
-use crate::{Error, ExternalIdentityStore, Result};
+use crate::{Error, ExternalIdentityStore, Result, account_rows::name_sql};
 
 #[async_trait]
 impl ExternalIdentityStore for PostgresStore {
@@ -15,10 +15,13 @@ impl ExternalIdentityStore for PostgresStore {
         subject: &str,
         active_only: bool,
     ) -> Result<Option<(OwnedUserId, Option<String>)>> {
-        let row: Option<(String, Option<String>)> = sqlx::query_as(
-            "SELECT u.user_id, u.display_name FROM external_oidc_identities i JOIN users u USING (user_id)
-             WHERE i.issuer = $1 AND i.subject = $2 AND (NOT $3 OR (NOT u.is_deactivated AND NOT u.is_locked))",
-        )
+        let row: Option<(String, Option<String>)> = sqlx::query_as(concat!(
+            "SELECT u.user_id, ",
+            name_sql!("u.display_name"),
+            " FROM external_oidc_identities i JOIN users u USING (user_id)
+             WHERE i.issuer = $1 AND i.subject = $2
+               AND (NOT $3 OR (NOT u.is_deactivated AND NOT u.is_locked))"
+        ))
         .bind(issuer)
         .bind(subject)
         .bind(active_only)

@@ -383,7 +383,7 @@ async fn create_device(
                 .ok_or_else(|| Error::invalid_param("A device_id string is required."))?;
             s.active_account(&id).await?;
             s.refuse_servers_own(&id).await?;
-            s.store.create_device(&id, device.into(), None).await?;
+            s.make_device(&id, device.into(), None).await?;
             Ok((StatusCode::CREATED, json!({})))
         }
         .await,

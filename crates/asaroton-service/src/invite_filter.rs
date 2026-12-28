@@ -109,11 +109,11 @@ impl InviteFilter {
 }
 
 impl Services {
-    /// Whether this is an account with which the server itself invites people. What a user has set
-    /// about invites is not about those.
-    pub(crate) fn invites_for_the_server(&self, inviter: &UserId) -> bool {
+    /// Whether this is an account with which the server itself invites people and tells them things.
+    /// What a user has set about invites is not about those, nor is the list of whom they ignore.
+    pub(crate) fn speaks_for_the_server(&self, user: &UserId) -> bool {
         let own = [&self.notices_sender, &self.announcer];
-        (own.iter().filter_map(|account| account.get())).any(|user| user == inviter)
+        (own.iter().filter_map(|account| account.get())).any(|account| account == user)
     }
 
     /// Whether `invitee` (a local user) accepts an invite from `inviter`.
@@ -122,7 +122,7 @@ impl Services {
         invitee: &UserId,
         inviter: &UserId,
     ) -> Result<InviteDecision> {
-        if self.invites_for_the_server(inviter) {
+        if self.speaks_for_the_server(inviter) {
             return Ok(InviteDecision::Allow);
         }
         Ok(self.invite_filter(invitee).await?.decide(inviter))

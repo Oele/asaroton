@@ -374,6 +374,9 @@ impl MySqlStore {
                      AND a.data_type=_binary'm.ignored_user_list'
                      AND JSON_CONTAINS(JSON_KEYS(a.content, '$.ignored_users'),
                                        JSON_QUOTE(CONVERT(e.sender USING utf8mb4)))
+                     AND NOT EXISTS (SELECT 1 FROM users own WHERE own.user_hash=UNHEX(SHA2(e.sender,256))
+                                     AND own.user_id=e.sender
+                                     AND own.appservice_id LIKE _binary'io.asaroton.internal.%')
                  )
                  AND CASE WHEN ? THEN CAST(m.membership AS BINARY)=_binary'join'
                           ELSE m.event_pk=e.id OR

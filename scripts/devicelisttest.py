@@ -12,6 +12,7 @@
     whole list. An empty `prev_id` makes the receiver fetch the whole list every time.
   - When a user comes to share a room with a server, each of their devices is announced with a
     stream ID of its own, also a device that never changed since it was imported.
+  - A device that an administrator or an external authentication service makes is announced as well.
   - What a device is called stays on this server, unless it is set to tell others
     (`share_device_names`): other servers get the name nowhere, users of this server do.
   - Devices that carry their owner's signature are sent once more at the first start of a build
@@ -27,6 +28,7 @@ from nacl.signing import SigningKey
 
 import fedlab
 from fedlab import b64, canonical, check, query, run_lab, wait_for
+from roomadminfedtest import admin
 
 q = lambda s: urllib.parse.quote(s, safe="")
 
@@ -218,6 +220,27 @@ def run(hs, peers):
     check(not sent, f"no server hears of it ({len(sent)} updates for carol)")
     st, r = mock.fed(hs.fed, "GET", f"/_matrix/federation/v1/user/devices/{q(carol)}")
     check(alice not in r.get("master_key", {}).get("signatures", {}), "nor sees it on the key")
+
+    print("-- a device that somebody else makes for the user")
+
+    _, access = admin(hs)
+    before, mark = sync(d_token)[0], mock.count()
+    st, _ = hs.req("POST", f"/_synapse/admin/v2/users/{q(alice)}/devices", {"device_id": "BYADMIN"}, access)
+    told = wait_for(lambda: edus(mark, "m.device_list_update", alice, "BYADMIN"), 10)
+    check(st == 201 and told, f"other servers hear of one by an administrator ({st})")
+    changed = sync(d_token, before)[1]
+    check(changed == [alice], f"and so do users of this server ({changed})")
+    plain = hs.extra_config
+    hs.stop()
+    hs.extra_config += '[mas]\nenabled = true\nendpoint = "http://127.0.0.1:9"\nsecret = "provisioning"\n'
+    hs.start()
+    mark = mock.count()
+    st, _ = hs.req("POST", "/_synapse/mas/sync_devices", {"localpart": "alice", "devices": [a_dev, "BYADMIN", "BYMAS"]}, "provisioning")
+    told = wait_for(lambda: edus(mark, "m.device_list_update", alice, "BYMAS"), 10)
+    check(st == 200 and told and not edus(mark, "m.device_list_update", alice, a_dev), f"and of one by the authentication service, and of no other ({st})")
+    hs.stop()
+    hs.extra_config = plain
+    hs.start()
 
     print("-- signed devices are sent once more, once")
     marker = os.path.join(hs.work, "data", "done-reannounce-signed-devices")

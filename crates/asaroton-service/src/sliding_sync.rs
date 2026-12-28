@@ -1351,7 +1351,7 @@ impl Services {
             .filter(|m| {
                 !(invites_blocked
                     && m.membership == MembershipState::Invite
-                    && !self.invites_for_the_server(&m.sender))
+                    && !self.speaks_for_the_server(&m.sender))
             })
             .collect();
         // A room that `createRoom` is still writing is not shown yet: asked after the

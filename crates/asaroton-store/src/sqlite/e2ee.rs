@@ -617,6 +617,8 @@ impl E2eeStore for SqliteStore {
                      SELECT 1 FROM account_data a, json_each(a.content, '$.ignored_users') ignored
                      WHERE a.user_id = ?1 AND a.room_id = '' AND a.data_type = 'm.ignored_user_list'
                      AND json_type(a.content, '$.ignored_users') = 'object' AND ignored.key = e.sender
+                     AND NOT EXISTS (SELECT 1 FROM users own WHERE own.user_id = e.sender
+                                     AND own.appservice_id LIKE 'io.asaroton.internal.%')
                  )
                  AND CASE WHEN ?5 THEN m.membership = 'join'
                           ELSE m.event_id = e.event_id OR

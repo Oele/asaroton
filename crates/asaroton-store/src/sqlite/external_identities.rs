@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use ruma::{OwnedUserId, UserId};
 
 use super::SqliteStore;
-use crate::{Error, ExternalIdentityStore, Result};
+use crate::{Error, ExternalIdentityStore, Result, account_rows::name_sql};
 
 #[async_trait]
 impl ExternalIdentityStore for SqliteStore {
@@ -14,10 +14,13 @@ impl ExternalIdentityStore for SqliteStore {
         subject: &str,
         active_only: bool,
     ) -> Result<Option<(OwnedUserId, Option<String>)>> {
-        let row: Option<(String, Option<String>)> = sqlx::query_as(
-            "SELECT u.user_id, u.display_name FROM external_oidc_identities i JOIN users u USING (user_id)
-             WHERE i.issuer = ? AND i.subject = ? AND (NOT ? OR (NOT u.is_deactivated AND NOT u.is_locked))",
-        )
+        let row: Option<(String, Option<String>)> = sqlx::query_as(concat!(
+            "SELECT u.user_id, ",
+            name_sql!("u.display_name"),
+            " FROM external_oidc_identities i JOIN users u USING (user_id)
+             WHERE i.issuer = ? AND i.subject = ?
+               AND (NOT ? OR (NOT u.is_deactivated AND NOT u.is_locked))"
+        ))
         .bind(issuer)
         .bind(subject)
         .bind(active_only)

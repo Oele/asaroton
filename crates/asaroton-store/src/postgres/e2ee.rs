@@ -1171,6 +1171,8 @@ impl E2eeStore for PostgresStore {
                      WHERE a.user_id = $1 AND a.room_id = '' AND a.data_type = 'm.ignored_user_list'
                      AND jsonb_typeof(a.content -> 'ignored_users') = 'object'
                      AND (a.content -> 'ignored_users') ? e.sender
+                     AND NOT EXISTS (SELECT 1 FROM users own WHERE own.user_id = e.sender
+                                     AND own.appservice_id LIKE 'io.asaroton.internal.%')
                  )
                  AND CASE WHEN $5 THEN m.membership = 'join'
                           ELSE m.event_id = e.event_id OR

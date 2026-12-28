@@ -3,7 +3,7 @@
 
 Asaroton read the answers to most of its federation requests whole, with no limit, so a server
 could stream for as long as the timeout allowed and fill memory (tracker #139). On a throwaway
-server, with a mock server answering profile queries (an ordinary request, limited to 64 MiB):
+server, with a mock server answering profile queries (an ordinary request, limited to 1 MiB):
 
   * an answer that announces 80 MiB is refused without being read;
   * one streamed without a length is cut off after the limit: the mock cannot write all

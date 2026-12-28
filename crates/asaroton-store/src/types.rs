@@ -54,6 +54,7 @@ pub struct User {
 }
 
 /// What stands before the purpose in the `appservice_id` of an account that the server uses itself.
+/// The queries of `push_is_current` have it too.
 pub const SERVERS_OWN: &str = "io.asaroton.internal.";
 
 impl User {

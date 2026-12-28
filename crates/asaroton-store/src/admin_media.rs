@@ -169,7 +169,9 @@ macro_rules! impl_admin_media {
                     .fetch_one(&self.$read)
                     .await?;
                 let mut q = make(concat!(
-                    "SELECT m.user_id AS uid,u.display_name AS dn,count(*) AS num,CAST(COALESCE(SUM(m.size),0) AS ",
+                    "SELECT m.user_id AS uid,",
+                    $crate::account_rows::name_sql!("u.display_name"),
+                    " AS dn,count(*) AS num,CAST(COALESCE(SUM(m.size),0) AS ",
                     $cast,
                     ") AS bytes"
                 ));

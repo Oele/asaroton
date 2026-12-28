@@ -646,7 +646,7 @@ impl Services {
             .filter(|m| {
                 !(invites_blocked
                     && m.membership == MembershipState::Invite
-                    && !self.invites_for_the_server(&m.sender))
+                    && !self.speaks_for_the_server(&m.sender))
             })
             .collect();
         // A membership that changed after this answer's position belongs to the next answer,
@@ -1792,7 +1792,8 @@ pub(crate) struct IgnoreList {
 }
 
 impl Services {
-    /// The users listed in the user's `m.ignored_user_list` account data.
+    /// The users listed in the user's `m.ignored_user_list` account data, but for the accounts with
+    /// which the server itself speaks: what it has to say reaches everybody.
     pub async fn ignored_users(&self, user: &UserId) -> Result<HashSet<OwnedUserId>> {
         Ok(self.ignore_list(user).await?.users)
     }
@@ -1812,6 +1813,7 @@ impl Services {
             .map(|m| {
                 m.keys()
                     .filter_map(|k| OwnedUserId::try_from(k.as_str()).ok())
+                    .filter(|ignored| !self.speaks_for_the_server(ignored))
                     .collect()
             })
             .unwrap_or_default();

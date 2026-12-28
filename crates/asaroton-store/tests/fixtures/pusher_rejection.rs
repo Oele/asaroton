@@ -317,6 +317,27 @@ async fn check_pusher_rejection(store: &dyn asaroton_store::Store) -> asaroton_s
     }
     check_push_lock(store, &sent, id, Joined).await?;
     check_push_ignore(store, &sent, id, Joined, sender).await?;
+    // An account of the server itself does not count there.
+    store
+        .create_user(asaroton_store::NewUser {
+            user_id: sender.to_owned(),
+            password_hash: None,
+            display_name: None,
+            is_admin: false,
+            is_guest: false,
+            appservice_id: None,
+        })
+        .await?;
+    store
+        .set_account_data(user, None, "m.ignored_user_list", &ignored)
+        .await?;
+    assert!(!store.push_is_current(&sent, id, Joined).await?);
+    let mark = format!("{}test", asaroton_store::SERVERS_OWN);
+    assert!(store.mark_servers_own(sender, &mark).await?);
+    assert!(store.push_is_current(&sent, id, Joined).await?);
+    store
+        .delete_account_data(user, None, "m.ignored_user_list")
+        .await?;
     assert!(store.delete_pusher_if_unchanged(&sent).await?);
 
     store
