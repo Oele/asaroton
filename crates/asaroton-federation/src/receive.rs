@@ -9,7 +9,7 @@
 //! 5. authorise against the auth events, then against that state; soft-fail against the
 //!    current state;
 //! 6. in a room that uses a policy server (v1.18): soft-fail without its valid signature,
-//!    asking it once for one that is missing (spec step 7);
+//!    asking it once for one that is missing (spec step 7), if possible before step 3;
 //! 7. persist with its state group, update forward extremities and the current state.
 
 use std::{
@@ -53,6 +53,7 @@ use crate::{
     keys::{KeySource, named_keys, signed_at},
     meetings::Met,
     missing::{Allowance, Prepared, StatesAfter},
+    policy::AskedAhead,
     tips::{MAX_TIPS, States},
 };
 
@@ -145,8 +146,9 @@ pub enum Outcome {
 pub(crate) enum Arrival<'a> {
     /// Another server pushed it. What it lacked has been asked for before the room was locked
     /// (see `missing`), and nothing is asked for now. Without its prev events it is refused.
-    /// The states are those after prev events that are here without.
-    Pushed(&'a StatesAfter),
+    /// The states are those after prev events that are here without. The policy server can have been
+    /// asked about it too.
+    Pushed(&'a StatesAfter, Option<&'a AskedAhead>),
     /// It was fetched because a pushed event builds on it, or is looked at again. Again nothing is
     /// asked for now, but it may come after a gap, with one of the states. `quiet`: no device is
     /// notified of it.
@@ -264,7 +266,7 @@ impl LeftOut {
 /// What became of each PDU of a transaction, as the answer to it reports it.
 type PduResults = BTreeMap<OwnedEventId, std::result::Result<(), String>>;
 
-type RoomPdus = BTreeMap<OwnedRoomId, Vec<Box<serde_json::value::RawValue>>>;
+pub(crate) type RoomPdus = BTreeMap<OwnedRoomId, Vec<Box<serde_json::value::RawValue>>>;
 
 /// The JSON text of an event may be this long at most. The event itself is up to 64 KiB; its text
 /// can be longer through escapes, and through what its server says beside it in `unsigned`.
@@ -492,6 +494,7 @@ impl Federation {
     ) -> std::result::Result<PduResults, LocalFailure> {
         let mut results = PduResults::new();
         let mut allowance = Allowance::default();
+        allowance.asked_ahead = self.ask_policy_servers_ahead(origin, &by_room).await;
         for (room_id, pdus) in by_room {
             allowance.next_room();
             // Failures are reported per event; older room versions carry no `event_id`
@@ -718,10 +721,8 @@ impl Federation {
         if pdu.room_id() != room_id {
             return Err(Error::Rejected("event room_id does not match".into()));
         }
-        if !services
-            .server_acl_allows(room_id, pdu.sender().server_name())
-            .await?
-        {
+        let sent_from = pdu.sender().server_name();
+        if sent_from != origin && !services.server_acl_allows(room_id, sent_from).await? {
             return Err(Error::Rejected(
                 "sender's server is denied by the room's server ACL".into(),
             ));
@@ -787,7 +788,8 @@ impl Federation {
             ));
         }
 
-        let prepared = self.fetch_missing(origin, &pdu, &rules, allowance).await?;
+        let mut prepared = self.fetch_missing(origin, &pdu, &rules, allowance).await?;
+        prepared.asked_ahead = allowance.asked_ahead.remove(pdu.event_id());
         Ok(Incoming::Ready(Box::new((pdu, rules, prepared))))
     }
 
@@ -806,8 +808,9 @@ impl Federation {
         if prepared.asked && self.is_placed(&pdu).await? {
             return Ok((pdu.event_id().to_owned(), Outcome::AlreadyKnown));
         }
+        let arrival = Arrival::Pushed(&prepared.states, prepared.asked_ahead.as_ref());
         let outcome = self
-            .process_pdu(origin, pdu.clone(), &rules, &prepared.states)
+            .process_pdu_inner(origin, pdu.clone(), &rules, false, arrival, None)
             .await;
         self.heard_from(room_id, pdu.sender().server_name());
         match (outcome, prepared.waits) {
@@ -1022,7 +1025,8 @@ impl Federation {
         rules: &RoomVersionRules,
         states: &StatesAfter,
     ) -> Result<Outcome> {
-        self.process_pdu_inner(origin, pdu, rules, false, Arrival::Pushed(states), None)
+        let arrival = Arrival::Pushed(states, None);
+        self.process_pdu_inner(origin, pdu, rules, false, arrival, None)
             .await
     }
 
@@ -1082,7 +1086,7 @@ impl Federation {
         // otherwise it would become a forward extremity whose state we cannot trust, so like
         // the reference implementation we refuse it.
         match arrival {
-            Arrival::Pushed(_) => {
+            Arrival::Pushed(..) => {
                 if !self.not_stored(pdu.prev_events()).await?.is_empty() {
                     return Err(Error::Rejected(
                         "The received event still has missing predecessors after backfill.".into(),
@@ -1131,7 +1135,7 @@ impl Federation {
                     Err(_) => return Err(out_of_time(origin)),
                 }
             }
-            Arrival::Pushed(_) | Arrival::Fetched { .. } => self
+            Arrival::Pushed(..) | Arrival::Fetched { .. } => self
                 .not_stored(&auth_event_ids(&pdu, &room_id, rules))
                 .await?
                 .into_iter()
@@ -1240,11 +1244,20 @@ impl Federation {
             && !backfilled
             && let Some(policy) = now.policy().await?
         {
-            match self
-                .services
-                .policy_signed(Some(&policy), pdu.clone(), rules)
-                .await
-            {
+            // It may have been asked before the room was locked.
+            let ahead = match arrival {
+                Arrival::Pushed(_, Some(asked)) => asked.given_to(&pdu, &policy),
+                _ => None,
+            };
+            let signed = match ahead {
+                Some(answer) => answer.map(|signed| (signed, true)),
+                None => {
+                    (self.services)
+                        .policy_signed(Some(&policy), pdu.clone(), rules)
+                        .await
+                }
+            };
+            match signed {
                 Ok((signed, new)) => {
                     pdu = signed;
                     if new {
@@ -1365,7 +1378,7 @@ impl Federation {
             services.recheck_guest_access(&room_id);
         }
         // What is taken in before a pushed event mostly gets tied up by that one.
-        if matches!(arrival, Arrival::Pushed(_)) || tips >= MAX_TIPS {
+        if matches!(arrival, Arrival::Pushed(..)) || tips >= MAX_TIPS {
             services.tie_up_tips(&room_id, tips).await;
         }
         Ok(if soft_failed {
@@ -2249,7 +2262,7 @@ impl Federation {
         arrival: Arrival<'_>,
     ) -> Result<StateMap<OwnedEventId>> {
         match arrival {
-            Arrival::Pushed(states) | Arrival::Fetched { states, .. } => {
+            Arrival::Pushed(states, _) | Arrival::Fetched { states, .. } => {
                 states.get(event_id).cloned().ok_or_else(|| {
                     Error::Rejected(format!("the state after {event_id} is not available"))
                 })

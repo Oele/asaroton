@@ -6,23 +6,36 @@
 //! again for a little while; until then every event that needs it fails at once instead of
 //! each waiting out the timeout. Refusals are not remembered: the next event is asked about.
 //!
+//! For the events of a transaction the policy servers are asked before the first of them is
+//! taken in, several side by side ([`Federation::ask_policy_servers_ahead`]).
+//!
 //! The spec has a refusal passed to the client verbatim. Only the answers it defines for
 //! `/sign` are (400, 403, 404 and 429, with the errcodes listed there): the policy server is
 //! whoever a room's admins name, and errcodes such as `M_UNKNOWN_TOKEN` or
 //! `M_CONSENT_NOT_GIVEN` make clients sign out or show a link. Any other answer becomes a
 //! plain 403 `M_FORBIDDEN` with the policy server's message.
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    time::{Duration, Instant},
+};
 
 use asaroton_core::{
     Pdu,
-    policy::{KEY_ID, needs_signature},
+    policy::{KEY_ID, RoomPolicy, needs_signature},
+    room_version,
 };
-use asaroton_service::rooms::policy::PolicyRefusal;
-use ruma::{EventId, RoomId, ServerName, api::federation::policy::sign_event};
-use serde_json::json;
+use asaroton_service::rooms::{policy::PolicyRefusal, power::StatePdus};
+use futures::future::join_all;
+use ruma::{
+    EventId, OwnedEventId, OwnedServerName, RoomId, ServerName,
+    api::federation::policy::sign_event, events::TimelineEventType,
+    room_version_rules::RoomVersionRules,
+};
+use serde_json::{json, value::RawValue};
+use tokio::sync::Semaphore;
 
-use crate::{Error, Federation, Result};
+use crate::{Error, Federation, Result, around::Places, receive::RoomPdus};
 
 /// How long the policy server gets to answer, all told (finding it included).
 pub(crate) const SIGN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -34,8 +47,223 @@ const MAX_ANSWER: usize = 64 * 1024;
 const MAX_RETRY_AFTER_MS: u64 = 60_000;
 /// The longest message of a policy server that is passed on.
 const MAX_MESSAGE: usize = 1000;
+/// How many events of one transaction are asked about at the same time, and how many of those at
+/// one policy server.
+const MAX_ASKED_AHEAD: usize = 16;
+const MAX_SIDE_BY_SIDE: usize = 8;
+
+/// What the policy server of a room said of an event before the event was taken in.
+#[derive(Debug)]
+pub(crate) struct AskedAhead {
+    policy: RoomPolicy,
+    /// The signature, which is valid.
+    answer: std::result::Result<String, PolicyRefusal>,
+}
+
+impl AskedAhead {
+    /// The event with the signature, or the refusal. `None` when the room has another policy server
+    /// by now.
+    pub(crate) fn given_to(
+        &self,
+        pdu: &Pdu,
+        policy: &RoomPolicy,
+    ) -> Option<std::result::Result<Pdu, PolicyRefusal>> {
+        let sign = |signature| pdu.with_signature(policy.via().as_str(), KEY_ID, signature);
+        (self.policy == *policy).then(|| self.answer.clone().map(sign))
+    }
+}
+
+/// An event that waits for the signature of its room's policy server.
+struct Unsigned {
+    pdu: Pdu,
+    policy: RoomPolicy,
+    rules: RoomVersionRules,
+    /// Whether it takes what comes before it in the transaction for its sender to be allowed this,
+    /// such as their join.
+    rests_on_others: bool,
+}
 
 impl Federation {
+    /// Asks the policy servers about the events of a transaction that need a signature and have no
+    /// valid one, going by the rooms as they are now and what the transaction makes of them. No room
+    /// is locked meanwhile. An event that is not in the answer is asked about when its turn comes, as
+    /// is one whose room has another policy server by then.
+    pub(crate) async fn ask_policy_servers_ahead(
+        &self,
+        origin: &ServerName,
+        by_room: &RoomPdus,
+    ) -> HashMap<OwnedEventId, AskedAhead> {
+        let mut by_server: BTreeMap<OwnedServerName, VecDeque<Unsigned>> = BTreeMap::new();
+        for (room_id, pdus) in by_room {
+            match self.unsigned_events(origin, room_id, pdus).await {
+                Ok(events) => {
+                    for event in events {
+                        let via = event.policy.via().to_owned();
+                        by_server.entry(via).or_default().push_back(event);
+                    }
+                }
+                // It comes up again when the events are taken in.
+                Err(e) => tracing::debug!(%room_id, error = %e, "not asking a policy server ahead"),
+            }
+        }
+        let places = Semaphore::new(MAX_ASKED_AHEAD);
+        let asked = by_server.into_values();
+        let answers = join_all(asked.map(|events| self.ask_about(events, &places))).await;
+        answers.into_iter().flatten().collect()
+    }
+
+    /// Those of a room's events that its policy server has to sign yet. Left out is what would be
+    /// refused before that is looked at, and what a user of another server than `origin` sent: that
+    /// can need keys that are not here.
+    async fn unsigned_events(
+        &self,
+        origin: &ServerName,
+        room_id: &RoomId,
+        pdus: &[Box<RawValue>],
+    ) -> Result<Vec<Unsigned>> {
+        let mut now = Places::now(self, room_id);
+        // For nearly all rooms that is all.
+        let Some(mut policy) = now.policy().await? else {
+            return Ok(Vec::new());
+        };
+        let services = &self.services;
+        let Some(room) = services.store.get_room(room_id).await? else {
+            return Ok(Vec::new());
+        };
+        if !services.server_acl_allows(room_id, origin).await?
+            || !self.we_are_in_room(room_id).await?
+        {
+            return Ok(Vec::new());
+        }
+        let rules = room_version::rules(&room.room_version)?;
+        let mut events: Vec<Unsigned> = Vec::new();
+        // The state events among them, and all of them.
+        let (mut changes, mut seen) = (StatePdus::new(), HashSet::new());
+        for raw in pdus {
+            let Ok(object) = crate::receive::event_object(raw.get()) else {
+                continue;
+            };
+            let Ok(pdu) = self.parse_and_verify(origin, object, &rules).await else {
+                continue;
+            };
+            if pdu.sender().server_name() != origin
+                || pdu.prev_events().is_empty()
+                || !seen.insert(pdu.event_id().to_owned())
+                || self.is_placed(&pdu).await?
+            {
+                continue;
+            }
+            if now.allow_with(&changes, &pdu, &rules).await?.is_err() {
+                continue;
+            }
+            let rests_on_others = !changes.is_empty() && now.allow(&pdu, &rules).await?.is_err();
+            if let Some((ty, key)) = pdu.state_tuple() {
+                changes.insert((ty, key.to_owned()), pdu.clone());
+            }
+            if !needs_signature(pdu.event_type(), pdu.state_key()) {
+                // What follows it is for the policy server that it names.
+                let Some(next) = RoomPolicy::from_content(pdu.content()) else {
+                    break;
+                };
+                if !services.store.server_in_room(room_id, next.via()).await? {
+                    break;
+                }
+                policy = next;
+            } else if policy.via() != services.config.server_name
+                && !policy.signed(pdu.raw(), &rules)
+            {
+                events.push(Unsigned {
+                    pdu,
+                    policy: policy.clone(),
+                    rules: rules.clone(),
+                    rests_on_others,
+                });
+            }
+        }
+        Ok(events)
+    }
+
+    /// Asks one policy server about these events: about one, then two, and so on up to
+    /// [`MAX_SIDE_BY_SIDE`] for as long as it answers them all. One that takes them one at a time
+    /// would let the last of many wait too long. So a failure counts only for an event that was
+    /// asked about alone; the others are asked about again when their turn comes. Once it refuses
+    /// the membership of somebody, their messages that need it are left out.
+    async fn ask_about(
+        &self,
+        mut events: VecDeque<Unsigned>,
+        places: &Semaphore,
+    ) -> Vec<(OwnedEventId, AskedAhead)> {
+        let mut answers = Vec::with_capacity(events.len());
+        let (mut width, mut most) = (1, MAX_SIDE_BY_SIDE);
+        loop {
+            let round: Vec<Unsigned> = events.drain(..width.min(events.len())).collect();
+            let alone = round.len() == 1;
+            let Some(via) = round.first().map(|event| event.policy.via().to_owned()) else {
+                break;
+            };
+            let asked = join_all(round.iter().map(|event| async move {
+                let _place = places.acquire().await;
+                self.ask_ahead(event, alone).await
+            }));
+            let mut failed = false;
+            for (event, answer) in round.iter().zip(asked.await) {
+                let failure = answer.as_ref().is_err_and(is_failure);
+                failed |= failure;
+                if answer.is_err()
+                    && !failure
+                    && event.pdu.event_type() == &TimelineEventType::RoomMember
+                {
+                    let (room_id, who) = (event.pdu.room_id(), event.pdu.state_key());
+                    events.retain(|other| {
+                        !other.rests_on_others
+                            || other.pdu.room_id() != room_id
+                            || Some(other.pdu.sender().as_str()) != who
+                    });
+                }
+                if alone || !failure {
+                    let policy = event.policy.clone();
+                    let asked = AskedAhead { policy, answer };
+                    answers.push((event.pdu.event_id().to_owned(), asked));
+                }
+            }
+            // Down: that is remembered, and nobody has to wait for it again.
+            if alone && failed && self.policy_down.contains_key(&via) {
+                break;
+            }
+            if failed {
+                most = (width / 2).max(1);
+                width = 1;
+            } else {
+                width = (width * 2).min(most);
+            }
+        }
+        answers
+    }
+
+    async fn ask_ahead(
+        &self,
+        event: &Unsigned,
+        alone: bool,
+    ) -> std::result::Result<String, PolicyRefusal> {
+        let Unsigned {
+            pdu, policy, rules, ..
+        } = event;
+        let via = policy.via();
+        let signature = if alone {
+            self.ask_policy_server(via, pdu).await?
+        } else {
+            // This does not tell whether it is down.
+            let asked = self.request_signature(via, pdu).await;
+            asked.map_err(|(refusal, _)| refusal)?
+        };
+        let signed = pdu.with_signature(via.as_str(), KEY_ID, signature.clone());
+        if policy.signed(signed.raw(), rules) {
+            Ok(signature)
+        } else {
+            Err(PolicyRefusal::BadSignature)
+        }
+    }
+
     /// Ask `via` to sign `pdu`; its signature, not yet checked.
     pub(crate) async fn ask_policy_server(
         &self,
@@ -50,10 +278,35 @@ impl Federation {
                 at.elapsed().as_secs()
             )));
         }
+        match self.request_signature(via, pdu).await {
+            Ok(signature) => {
+                self.policy_down.remove(via);
+                Ok(signature)
+            }
+            Err((refusal, unreachable)) => {
+                if unreachable {
+                    self.policy_down.insert(via.to_owned(), Instant::now());
+                } else {
+                    self.policy_down.remove(via);
+                }
+                Err(refusal)
+            }
+        }
+    }
+
+    /// The request itself. With a refusal comes whether the policy server could not be reached.
+    async fn request_signature(
+        &self,
+        via: &ServerName,
+        pdu: &Pdu,
+    ) -> std::result::Result<String, (PolicyRefusal, bool)> {
         let body = serde_json::value::to_raw_value(&asaroton_core::canonical::to_json_value(
             pdu.to_federation_json(),
         ))
-        .map_err(|e| PolicyRefusal::Unavailable(format!("cannot encode the event: {e}")))?;
+        .map_err(|e| {
+            let why = format!("cannot encode the event: {e}");
+            (PolicyRefusal::Unavailable(why), false)
+        })?;
         let request = sign_event::v1::Request::new(body);
         let answer = tokio::time::timeout(
             SIGN_TIMEOUT,
@@ -61,29 +314,20 @@ impl Federation {
                 .send_with_timeout(via, request, SIGN_TIMEOUT, Some(MAX_ANSWER)),
         )
         .await;
-        let (refusal, unreachable) = match answer {
-            Ok(Ok(response)) => {
-                self.policy_down.remove(via);
-                return response
-                    .ed25519_signature(via)
-                    .map(str::to_owned)
-                    .ok_or(PolicyRefusal::BadSignature);
+        match answer {
+            Ok(Ok(response)) => response
+                .ed25519_signature(via)
+                .map(str::to_owned)
+                .ok_or((PolicyRefusal::BadSignature, false)),
+            Ok(Err(e)) => {
+                let unreachable = matches!(e, Error::Transport(..) | Error::Discovery(..));
+                Err((refusal_for(&e), unreachable))
             }
-            Ok(Err(e)) => (
-                refusal_for(&e),
-                matches!(e, Error::Transport(..) | Error::Discovery(..)),
-            ),
-            Err(_) => (
-                PolicyRefusal::Unavailable(format!("no answer within {}s", SIGN_TIMEOUT.as_secs())),
-                true,
-            ),
-        };
-        if unreachable {
-            self.policy_down.insert(via.to_owned(), Instant::now());
-        } else {
-            self.policy_down.remove(via);
+            Err(_) => {
+                let why = format!("no answer within {}s", SIGN_TIMEOUT.as_secs());
+                Err((PolicyRefusal::Unavailable(why), true))
+            }
         }
-        Err(refusal)
     }
 
     /// Before a resident-server endpoint (`/send_join`, `/send_leave`, `/send_knock`) takes
@@ -166,6 +410,15 @@ impl Federation {
             self.event_cache.forget(pdu.event_id());
         }
         Ok(())
+    }
+}
+
+/// Whether the policy server may well answer the same question at another moment.
+fn is_failure(refusal: &PolicyRefusal) -> bool {
+    match refusal {
+        PolicyRefusal::Answered { status, .. } => *status == http::StatusCode::TOO_MANY_REQUESTS,
+        PolicyRefusal::BadSignature => false,
+        PolicyRefusal::Unavailable(_) => true,
     }
 }
 
@@ -268,6 +521,23 @@ mod tests {
             answered(&remote(429, &greedy.to_string())).1["retry_after_ms"],
             60_000
         );
+    }
+
+    #[test]
+    fn only_a_refusal_is_the_last_word() {
+        let error = |errcode: &str| json!({ "errcode": errcode, "error": "no" }).to_string();
+        for (status, body, failure) in [
+            (400, error("M_FORBIDDEN"), false),
+            (403, error("M_FORBIDDEN"), false),
+            (404, error("M_UNRECOGNIZED"), false),
+            (429, error("M_LIMIT_EXCEEDED"), true),
+            (429, "slow down".to_owned(), true),
+            (503, error("M_UNKNOWN"), true),
+        ] {
+            let refusal = refusal_for(&remote(status, &body));
+            assert_eq!(is_failure(&refusal), failure, "{status} {body}");
+        }
+        assert!(!is_failure(&PolicyRefusal::BadSignature));
     }
 
     #[test]
