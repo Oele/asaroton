@@ -177,26 +177,36 @@ pub(crate) async fn federation_body(
 }
 
 /// Who sent the request. To check its signature the body has to be read as values, before it is
-/// known who sent it. So what is held at the same time is limited: a small body passes at once, a
-/// large one may wait. The body of a transaction seldom has to be read for this.
+/// known who sent it. The body of a transaction seldom has to be read for this, only copied.
 pub(crate) async fn authenticate_server(
     fed: &asaroton_federation::Federation,
     keys: asaroton_federation::client::InboundKeys,
     request: &http::Request<&[u8]>,
 ) -> Result<OwnedServerName, Error> {
+    let text = request.body().len();
+    let copied = memory_for_check(text).await?;
     if let Some(origin) = fed.authenticate_as_sent(&keys, request) {
         return Ok(origin);
     }
-    let _values = match asaroton_core::canonical::memory_as_values(request.body()) / MEMORY_UNIT {
-        0 => None,
-        slots if slots <= MEMORY_SLOTS => {
-            let slots = u32::try_from(slots).unwrap_or(u32::MAX);
-            MEMORY.acquire_many(slots).await.ok()
-        }
-        _ => return Err(too_large("The request body holds too many values.")),
-    };
+    drop(copied);
+    // Its texts are there four times: twice as values, and in what was signed, which grows.
+    let values = asaroton_core::canonical::memory_as_values(request.body()) + 3 * text;
+    let _values = memory_for_check(values).await?;
     fed.authenticate_request(keys, request)
         .map_err(Error::federation_auth)
+}
+
+/// Room for what checking the signature of a request takes, which is limited for all together: a
+/// small body passes at once, a large one may wait.
+async fn memory_for_check(bytes: usize) -> Result<Option<SemaphorePermit<'static>>, Error> {
+    match bytes / MEMORY_UNIT {
+        0 => Ok(None),
+        slots if slots <= MEMORY_SLOTS => {
+            let slots = u32::try_from(slots).unwrap_or(u32::MAX);
+            Ok(MEMORY.acquire_many(slots).await.ok())
+        }
+        _ => Err(too_large("The request body holds too many values.")),
+    }
 }
 
 fn too_large(message: &str) -> Error {

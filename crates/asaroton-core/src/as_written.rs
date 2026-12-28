@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 
-use serde::{Deserialize, de::Error as _};
+use serde::de::Error as _;
 use serde_json::{Error, Result, value::RawValue};
 
 use crate::canonical::levels;
@@ -28,16 +28,19 @@ pub fn reads_one_way(json: &str) -> bool {
     read(json).is_ok()
 }
 
-/// A value; those inside it are named by their places in the list of all.
+/// A value. Those inside it follow it in the list of all, up to the place that is its end. This is
+/// to take no more memory than [`crate::canonical::memory_as_values`] says.
 enum Written<'a> {
     /// A text, number or name, as canonical JSON has it.
     Single(Cow<'a, str>),
-    Array(Vec<usize>),
-    /// With its keys, in their order in the end.
-    Object(Vec<(String, usize)>),
+    Array(usize),
+    /// With its keys, in their order in the end, and the places of what they have.
+    Object(usize, Box<[Field<'a>]>),
 }
 
-/// All values in `json`, the outermost last. No value holds another, and nothing here calls
+type Field<'a> = (Cow<'a, str>, usize);
+
+/// All values in `json`, the outermost first. No value holds another, and nothing here calls
 /// itself: a value may be nested deeper than the stack is.
 fn read(json: &str) -> Result<Vec<Written<'_>>> {
     if levels(json.as_bytes()) > MAX_LEVELS {
@@ -45,46 +48,37 @@ fn read(json: &str) -> Result<Vec<Written<'_>>> {
     }
     let mut rest = Rest(json);
     let mut all = Vec::new();
-    let mut open = Vec::new();
+    // The places of what is not at its end yet, and its keys so far.
+    let mut open: Vec<(usize, Vec<Field<'_>>)> = Vec::new();
     loop {
-        let mut value = match rest.next() {
+        let place = all.len();
+        match rest.next() {
             Some(b'{') => {
                 rest.expect(b'{')?;
+                all.push(Written::Object(place + 1, Box::default()));
                 if !rest.skip(b'}') {
-                    open.push(Written::Object(vec![(rest.key()?, 0)]));
+                    open.push((place, vec![(rest.key()?, place + 1)]));
                     continue;
                 }
-                Written::Object(Vec::new())
             }
             Some(b'[') => {
                 rest.expect(b'[')?;
+                all.push(Written::Array(place + 1));
                 if !rest.skip(b']') {
-                    open.push(Written::Array(Vec::new()));
+                    open.push((place, Vec::new()));
                     continue;
                 }
-                Written::Array(Vec::new())
             }
-            Some(b'"') => Written::Single(rest.text()?),
-            _ => Written::Single(rest.single::<&RawValue>()?.get().into()),
-        };
+            Some(b'"') => all.push(Written::Single(rest.text()?)),
+            _ => all.push(Written::Single(rest.single()?.into())),
+        }
         // It may be the last one in what is around it, and that in turn.
-        loop {
-            let place = all.len();
-            all.push(value);
-            match open.last_mut() {
-                Some(Written::Array(items)) => {
-                    items.push(place);
+        while let Some((outer, fields)) = open.last_mut() {
+            let next = all.len();
+            match &mut all[*outer] {
+                Written::Object(end, sorted) => {
                     if rest.skip(b',') {
-                        break;
-                    }
-                    rest.expect(b']')?;
-                }
-                Some(Written::Object(fields)) => {
-                    if let Some(field) = fields.last_mut() {
-                        field.1 = place;
-                    }
-                    if rest.skip(b',') {
-                        fields.push((rest.key()?, 0));
+                        fields.push((rest.key()?, next));
                         break;
                     }
                     rest.expect(b'}')?;
@@ -93,59 +87,80 @@ fn read(json: &str) -> Result<Vec<Written<'_>>> {
                     if fields.windows(2).any(|two| two[0].0 == two[1].0) {
                         return Err(Error::custom("a key stands twice in an object"));
                     }
+                    (*end, *sorted) = (next, std::mem::take(fields).into());
                 }
-                _ if rest.next().is_none() => return Ok(all),
-                _ => return Err(Error::custom("something behind the value")),
+                Written::Array(end) => {
+                    if rest.skip(b',') {
+                        break;
+                    }
+                    rest.expect(b']')?;
+                    *end = next;
+                }
+                Written::Single(_) => return Err(Error::custom("no JSON")),
             }
-            let Some(done) = open.pop() else {
-                return Err(Error::custom("no JSON"));
-            };
-            value = done;
+            open.pop();
+        }
+        if open.is_empty() {
+            let is_all = rest.next().is_none();
+            let more = || Error::custom("something behind the value");
+            return is_all.then_some(all).ok_or_else(more);
         }
     }
 }
 
 fn write(all: &[Written<'_>], out: &mut String) -> Result<()> {
-    enum Step<'a> {
-        Mark(char),
-        Key(&'a str),
-        Value(usize),
-    }
-    let mut steps = vec![Step::Value(all.len() - 1)];
-    while let Some(step) = steps.pop() {
-        match step {
-            Step::Mark(mark) => out.push(mark),
-            Step::Key(key) => {
-                out.push_str(&serde_json::to_string(key)?);
-                out.push(':');
+    // The places of what is not at its end yet, and which item or field of it is next.
+    let mut open = Vec::new();
+    let mut place = 0;
+    loop {
+        match &all[place] {
+            Written::Single(text) => out.push_str(text),
+            Written::Array(_) => {
+                out.push('[');
+                open.push((place, place + 1));
             }
-            // What comes first goes last on the pile.
-            Step::Value(place) => match &all[place] {
-                Written::Single(text) => out.push_str(text),
-                Written::Array(items) => {
-                    out.push('[');
-                    steps.push(Step::Mark(']'));
-                    for (n, item) in items.iter().enumerate().rev() {
-                        steps.push(Step::Value(*item));
-                        if n > 0 {
-                            steps.push(Step::Mark(','));
+            Written::Object(..) => {
+                out.push('{');
+                open.push((place, 0));
+            }
+        }
+        loop {
+            let Some((outer, next)) = open.last_mut() else {
+                return Ok(());
+            };
+            match &all[*outer] {
+                Written::Object(_, fields) => {
+                    if let Some((key, value)) = fields.get(*next) {
+                        if *next > 0 {
+                            out.push(',');
                         }
+                        out.push_str(&serde_json::to_string(key)?);
+                        out.push(':');
+                        place = *value;
+                        *next += 1;
+                        break;
                     }
+                    out.push('}');
                 }
-                Written::Object(fields) => {
-                    out.push('{');
-                    steps.push(Step::Mark('}'));
-                    for (n, (key, value)) in fields.iter().enumerate().rev() {
-                        steps.extend([Step::Value(*value), Step::Key(key)]);
-                        if n > 0 {
-                            steps.push(Step::Mark(','));
+                Written::Array(end) => {
+                    if *next < *end {
+                        if *next > *outer + 1 {
+                            out.push(',');
                         }
+                        place = *next;
+                        *next = match &all[place] {
+                            Written::Single(_) => place + 1,
+                            Written::Array(end) | Written::Object(end, _) => *end,
+                        };
+                        break;
                     }
+                    out.push(']');
                 }
-            },
+                Written::Single(_) => {}
+            }
+            open.pop();
         }
     }
-    Ok(())
 }
 
 /// What has not been read yet.
@@ -172,31 +187,38 @@ impl<'a> Rest<'a> {
         found.then_some(()).ok_or_else(|| Error::custom("no JSON"))
     }
 
-    fn key(&mut self) -> Result<String> {
-        let key = self.single()?;
+    /// Reads a key and gives what it says.
+    fn key(&mut self) -> Result<Cow<'a, str>> {
+        let written = self.single()?;
+        let key = if written.contains('\\') {
+            serde_json::from_str::<String>(written)?.into()
+        } else {
+            let inside = (written.strip_prefix('"')).and_then(|text| text.strip_suffix('"'));
+            inside.ok_or_else(|| Error::custom("no JSON"))?.into()
+        };
         self.expect(b':')?;
         Ok(key)
     }
 
     /// Reads a text and gives it as canonical JSON has it.
     fn text(&mut self) -> Result<Cow<'a, str>> {
-        let from = self.0;
-        let text: String = self.single()?;
-        let written = &from[..from.len() - self.0.len()];
+        let written = self.single()?;
         // Without escapes there is one way to write it.
         Ok(if written.contains('\\') {
-            serde_json::to_string(&text)?.into()
+            let mut text = serde_json::to_string(&serde_json::from_str::<String>(written)?)?;
+            text.shrink_to_fit();
+            text.into()
         } else {
             written.into()
         })
     }
 
-    /// Reads a text, a number or a name.
-    fn single<T: Deserialize<'a>>(&mut self) -> Result<T> {
-        let mut values = serde_json::Deserializer::from_str(self.0).into_iter();
+    /// Reads a text, a number or a name, and gives it as it stands there.
+    fn single(&mut self) -> Result<&'a str> {
+        let mut values = serde_json::Deserializer::from_str(self.0).into_iter::<&RawValue>();
         let value = (values.next()).unwrap_or_else(|| Err(Error::custom("no JSON")))?;
         self.0 = &self.0[values.byte_offset()..];
-        Ok(value)
+        Ok(value.get())
     }
 }
 
@@ -262,6 +284,10 @@ mod tests {
             "[1.]",
             "[.5]",
             "[+1]",
+            "[1}",
+            r#"{"a":1]"#,
+            r#"{"a":[1}]"#,
+            "}",
             "[NaN]",
             "[Infinity]",
             "[nul]",
@@ -281,6 +307,15 @@ mod tests {
                 "{json}"
             );
         }
+    }
+
+    #[test]
+    fn objects_and_arrays_in_each_other() {
+        let json =
+            r#"[1,{"b":[{"d":[],"c":{"f":[2,[3]],"e":{}}},4],"a":[[5],{},{"h":6,"g":7}]},[],8]"#;
+        let wanted =
+            r#"[1,{"a":[[5],{},{"g":7,"h":6}],"b":[{"c":{"e":{},"f":[2,[3]]},"d":[]},4]},[],8]"#;
+        assert_eq!(canonical(json).unwrap(), wanted);
     }
 
     #[test]
