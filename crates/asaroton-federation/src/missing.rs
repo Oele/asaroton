@@ -32,6 +32,7 @@ use serde_json::{Value, value::RawValue};
 use crate::{
     Error, Federation, Result,
     client::{MAX_SMALL_LONG_RESPONSE_BYTES, REQUEST_TIMEOUT},
+    policy::AskedAhead,
     receive::{
         AUTH_MISS_TTL, Arrival, Lacking, LeftOut, auth_event_ids, event_object, is_join_via,
     },
@@ -88,6 +89,8 @@ pub(crate) struct Allowance {
     looking: Duration,
     /// Whether the room that is being worked on has had its first request.
     asked: bool,
+    /// What the policy servers said of these events, as far as they were asked already.
+    pub(crate) asked_ahead: HashMap<OwnedEventId, AskedAhead>,
 }
 
 impl Default for Allowance {
@@ -100,6 +103,7 @@ impl Default for Allowance {
             states: MAX_STATE_TIME,
             looking: MAX_LOOKING,
             asked: false,
+            asked_ahead: HashMap::new(),
         }
     }
 }
@@ -141,6 +145,8 @@ pub(crate) struct Prepared {
     /// Whether anything was asked for or waited for, which takes time: the event itself may be here
     /// by now.
     pub(crate) asked: bool,
+    /// What the policy server said of it, if that was asked already.
+    pub(crate) asked_ahead: Option<AskedAhead>,
     /// Held until the event is stored, so that the next to miss it finds it here.
     turn: Option<TxnTurn>,
 }
@@ -242,6 +248,7 @@ impl Federation {
             states,
             waits,
             asked: true,
+            asked_ahead: None,
             turn,
         })
     }

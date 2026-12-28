@@ -29,6 +29,14 @@ pub struct RoomPolicy {
     content: RoomPolicyEventContent,
 }
 
+/// The same server with the same key: what it said for the one goes for the other.
+impl PartialEq for RoomPolicy {
+    fn eq(&self, other: &Self) -> bool {
+        self.content.via == other.content.via
+            && self.content.public_keys == other.content.public_keys
+    }
+}
+
 impl RoomPolicy {
     /// Reads the content of an `m.room.policy` event. `None` when it is not valid, which means
     /// the room uses no policy server: `via` and `public_keys.ed25519` must be strings. A `via`
@@ -189,6 +197,19 @@ mod tests {
             })))
             .is_some()
         );
+    }
+
+    #[test]
+    fn it_is_the_same_policy_server_with_the_same_name_and_key() {
+        let (key, other) = (
+            SigningKey::generate("policy_server").unwrap(),
+            SigningKey::generate("policy_server").unwrap(),
+        );
+        let named = |via, key| RoomPolicy::from_content(&raw(&policy_content(via, key))).unwrap();
+        let policy = named("ps.example.org", &key);
+        assert_eq!(policy, named("ps.example.org", &key));
+        assert_ne!(policy, named("ps.example.org", &other));
+        assert_ne!(policy, named("other.example.org", &key));
     }
 
     #[test]
