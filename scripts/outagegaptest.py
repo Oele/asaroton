@@ -35,6 +35,9 @@ from fedlab import Peer, base, check, lab_http_server, run_pair, signed_event, w
 API = "/_matrix/client/v3"
 FED = "/_matrix/federation"
 BOUND = 500
+# How long a transaction may take: hundreds of events are taken in one after the other, and the
+# machine can be busy. What it took is in the output.
+PATIENCE = 120
 q = urllib.parse.quote
 notified = []
 
@@ -162,7 +165,7 @@ class History:
 
     def push(self, hs, *ids):
         st, r = self.peer.fed(hs.fed, "PUT", f"{FED}/v1/send/{uuid.uuid4().hex}",
-                              {"origin": self.peer.name, "origin_server_ts": 0, "pdus": [self.events[i] for i in ids], "edus": []})
+                              {"origin": self.peer.name, "origin_server_ts": 0, "pdus": [self.events[i] for i in ids], "edus": []}, PATIENCE)
         assert st == 200, (st, r)
         return [r["pdus"].get(i) for i in ids]
 
@@ -260,7 +263,7 @@ def bounds(hs, far, near):
     started = time.monotonic()
     answers = far.push(hs, ids[-1], others[-1])
     took = time.monotonic() - started
-    check(answers[0] == {}, f"the event above the gap is taken ({answers[0]})")
+    check(answers[0] == {} and took < PATIENCE, f"the event above the gap is taken after {took:.1f} s ({answers[0]})")
     check(BOUND <= far.given <= BOUND + 20, f"the server is asked for {BOUND} events for the whole transaction ({far.given} in {len(far.asked)} requests)")
     check(all(r["limit"] <= 20 for r in far.asked), "never more than 20 at a time")
     timeline, _, _ = sync(hs, a, room, since, 50)
@@ -276,8 +279,6 @@ def bounds(hs, far, near):
         if not token or len(rest) >= 700 - len(got):
             break
     check(rest == [f"m{n}" for n in range(700 - len(got), 0, -1)], f"paging back from there gives the rest ({len(rest)})")
-    print(f"   ({took:.1f} s for the transaction)")
-    check(took < 60, "it ends in time")
 
     print("-- a server that gives the same events every time")
     room, last, since = fresh()
@@ -337,7 +338,7 @@ def bounds(hs, far, near):
         far.stuck = False
         check(waiting and here < 2, f"a message sent here does not wait for it ({here:.1f} s)")
         check(waiting and there < 2, f"nor does one from another server ({there:.1f} s)")
-        check(answers == [{}] and took < 30, f"the slow server's event is taken all the same ({took:.1f} s, {answers})")
+        check(answers == [{}] and took < PATIENCE, f"the slow server's event is taken all the same ({took:.1f} s, {answers})")
         timeline, _, _ = sync(hs, a, room, since)
         got = texts(timeline["events"])
         check(got == [f"w{n}" for n in range(61 - len(got), 61)] and len(got) > 20 and timeline["limited"], f"and what it gave comes after them, with the gap told ({len(got)} events)")

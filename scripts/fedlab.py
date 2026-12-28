@@ -360,7 +360,7 @@ class Peer:
 
     # -- acting as a server towards the homeserver under test
 
-    def fed(self, hs_fed, method, uri, content=None):
+    def fed(self, hs_fed, method, uri, content=None, timeout=30):
         signed = {"method": method, "uri": uri, "origin": self.name, "destination": self.destination}
         if content is not None:
             signed["content"] = content
@@ -371,7 +371,7 @@ class Peer:
         if data is not None:
             r.add_header("Content-Type", "application/json")
         try:
-            with urllib.request.urlopen(r, timeout=30) as resp:
+            with urllib.request.urlopen(r, timeout=timeout) as resp:
                 return resp.status, json.loads(resp.read() or b"{}")
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read() or b"{}")
