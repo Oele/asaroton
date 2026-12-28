@@ -41,7 +41,7 @@ def read_code(maildir, already_sent, form_url, subject):
             if body is None:
                 continue
             lines = [line.strip() for line in body.get_content().splitlines()]
-            codes = [line for line in lines if re.fullmatch(r"[A-Za-z0-9_-]{43}", line)]
+            codes = [line for line in lines if re.fullmatch(r"[A-Z]{4}(-[A-Z]{4}){3}", line)]
             links = [line for line in lines if line.startswith(("http://", "https://"))]
             if not codes or not links:
                 continue  # the writer may still be finishing the file
