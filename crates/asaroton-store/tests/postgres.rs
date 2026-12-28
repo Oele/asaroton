@@ -449,7 +449,7 @@ async fn deactivation_serializes_device_sessions_and_clears_all_credentials(pool
     pending.commit().await.unwrap();
     assert!(matches!(issuance.await, Err(Error::AccountDeactivated)));
 
-    store.deactivate_account(alice, false).await.unwrap();
+    store.deactivate_account(alice, false, &[]).await.unwrap();
     assert!(store.user_exists(alice).await.unwrap());
     assert!(
         asaroton_store::ExternalIdentityStore::external_identity_owner(
@@ -566,7 +566,7 @@ async fn password_session_accepts_a_rehashed_credential_only_on_an_active_accoun
             .is_some()
     );
 
-    store.deactivate_account(alice, false).await.unwrap();
+    store.deactivate_account(alice, false, &[]).await.unwrap();
     assert!(matches!(
         store
             .create_device_session_for_password(session(), version)
@@ -789,7 +789,7 @@ async fn verified_threepid_binding_requires_active_account_and_unexpired_confirm
     assert!(matches!(bind("first").await, Err(Error::AccountLocked)));
     assert!(store.user_threepids(alice).await.unwrap().is_empty());
     store.set_locked(alice, false).await.unwrap();
-    store.deactivate_account(alice, false).await.unwrap();
+    store.deactivate_account(alice, false, &[]).await.unwrap();
     assert!(matches!(
         bind("first").await,
         Err(Error::AccountDeactivated)
@@ -1364,7 +1364,7 @@ mod external_identities {
         assert!(unlink(alice, next_revision).await.unwrap());
         assert!(!unlink(alice, next_revision).await.unwrap());
         assert!(link(bob, bob_revision).await.unwrap());
-        store.deactivate_account(bob, false).await.unwrap();
+        store.deactivate_account(bob, false, &[]).await.unwrap();
         assert!(lookup().await.unwrap().is_none());
         store.set_deactivated(bob, false).await.unwrap();
         assert!(
@@ -2199,7 +2199,7 @@ async fn users_devices_tokens(pool: PgPool) {
         token
     );
     store
-        .delete_device(alice, device_id!("DEV1"))
+        .delete_devices(alice, &[device_id!("DEV1").to_owned()], &[])
         .await
         .unwrap();
     assert!(store.get_access_token("tok1").await.unwrap().is_none());
@@ -3058,7 +3058,10 @@ async fn to_device_delivery_skips_a_removed_target_and_keeps_its_sibling(pool: P
     }
     let targets = store.list_devices(alice).await.unwrap();
     assert_eq!(targets.len(), 2);
-    store.delete_device(alice, gone).await.unwrap();
+    store
+        .delete_devices(alice, &[gone.to_owned()], &[])
+        .await
+        .unwrap();
 
     let content = json!({"source": "local"});
     let local = |device| store.add_to_device_message(alice, device, alice, "m.test", &content);
@@ -4227,7 +4230,7 @@ async fn a_call_dropped_while_its_transaction_begins_leaves_the_connection_clean
     // answer: one of them is the step that leaves BEGIN sent and not yet answered.
     for steps in 1..=8 {
         {
-            let mut call = Box::pin(store.delete_device(alice, device_id!("NOSUCHDEVICE")));
+            let mut call = Box::pin(store.delete_device_tokens(alice, device_id!("NOSUCHDEVICE")));
             for _ in 0..steps {
                 if futures::poll!(call.as_mut()).is_ready() {
                     break;
@@ -4774,7 +4777,7 @@ mod trusted_admin_oauth {
             })
         );
         store
-            .delete_device(alice, device_id!("PHONE"))
+            .delete_devices(alice, &[device_id!("PHONE").to_owned()], &[])
             .await
             .unwrap();
         assert_eq!(state(&trusted).await.unwrap(), None);
@@ -5260,7 +5263,7 @@ async fn oauth_device_session_checks_version_for_passwordless_accounts(pool: PgP
             .unwrap()
             .is_none()
     );
-    store.deactivate_account(alice, false).await.unwrap();
+    store.deactivate_account(alice, false, &[]).await.unwrap();
     assert!(matches!(
         grant(None, "new-access", "new-refresh").await,
         Err(Error::AccountDeactivated)
@@ -5375,7 +5378,7 @@ async fn refresh_rotation_queued_during_admin_deactivation_and_reactivation(pool
         .execute(&mut *gate)
         .await
         .unwrap();
-    let mut deactivate = store.deactivate_account(alice, false);
+    let mut deactivate = store.deactivate_account(alice, false, &[]);
     tokio::select! {
         r = &mut deactivate => panic!("deactivation finished before the account was released: {r:?}"),
         () = until(&pool, LOCK_WAITERS, 1) => {}
@@ -5391,7 +5394,7 @@ async fn refresh_rotation_queued_during_admin_deactivation_and_reactivation(pool
         () = until(&pool, LOCK_WAITERS, 3) => {}
     }
     gate.rollback().await.unwrap();
-    let ((), (), result) = tokio::try_join!(deactivate, reactivate, refresh).unwrap();
+    let (_, (), result) = tokio::try_join!(deactivate, reactivate, refresh).unwrap();
     assert!(!store.get_user(alice).await.unwrap().unwrap().is_deactivated);
     assert!(matches!(result, RefreshRotation::Unknown));
     assert!(store.get_refresh_token("refresh1").await.unwrap().is_none());
@@ -5806,7 +5809,7 @@ async fn erased_accounts_and_first_memberships(pool: PgPool) {
     store.create_user(account(alice)).await.unwrap();
     assert!(store.erased_users().await.unwrap().is_empty());
     let end = store.max_stream_ordering().await.unwrap();
-    store.deactivate_account(alice, true).await.unwrap();
+    store.deactivate_account(alice, true, &[]).await.unwrap();
     let marked = async || -> Vec<_> {
         let all = store.erased_users().await.unwrap();
         let mut all: Vec<_> = all.into_iter().map(|e| (e.user_id, e.at)).collect();
@@ -5823,7 +5826,7 @@ async fn erased_accounts_and_first_memberships(pool: PgPool) {
     .await;
     let later = store.max_stream_ordering().await.unwrap();
     for _ in 0..2 {
-        store.deactivate_account(alice, true).await.unwrap();
+        store.deactivate_account(alice, true, &[]).await.unwrap();
         assert_eq!(
             marked().await,
             [(alice.to_owned(), end), (alice.to_owned(), later)]

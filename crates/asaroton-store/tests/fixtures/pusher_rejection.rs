@@ -109,7 +109,7 @@ async fn check_device_pusher_removal(
     store.set_pusher(moved.clone()).await?;
     assert!(store.push_is_current(&active, event, Joined).await?);
     assert!(store.pushers(user).await?.contains(&disabled));
-    store.delete_device(user, phone).await?;
+    store.delete_devices(user, &[phone.to_owned()], &[]).await?;
     // A write authenticated before deletion must neither revive the phone
     // nor replace a registration that has already moved to another device.
     for late in [active.clone(), bound("moved", phone)] {

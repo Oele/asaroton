@@ -290,15 +290,6 @@ impl E2eeStore for MySqlStore {
         Self::delete_pushers_of_others(self, user_id, app_id, pushkey).await
     }
 
-    async fn delete_other_pushers(
-        &self,
-        user_id: &UserId,
-        keep_device: Option<&DeviceId>,
-        keep_token: Option<&str>,
-    ) -> Result<()> {
-        Self::delete_other_pushers(self, user_id, keep_device, keep_token).await
-    }
-
     async fn delete_pusher(&self, user_id: &UserId, app_id: &str, pushkey: &str) -> Result<()> {
         Self::delete_pusher(self, user_id, app_id, pushkey).await
     }

@@ -1,15 +1,18 @@
 use async_trait::async_trait;
-use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
-use sqlx::{PgConnection, Row};
+use ruma::{DeviceId, OwnedDeviceId, OwnedServerName, OwnedUserId, UserId};
+use sqlx::{Connection, PgConnection, Row};
 
 use super::{
-    PostgresStore, account_email::lock_owned_mailboxes, threepids::attach_registration_email,
+    PostgresStore,
+    account_email::lock_owned_mailboxes,
+    e2ee::{remove_device_keys, write_key_news},
+    threepids::attach_registration_email,
 };
 use crate::types::RegisteredAccount;
 use crate::{
-    AccessToken, Device, Erasure, Error, NewDeviceSession, NewUser, OauthAdminAccessState,
-    RefreshRotation, RefreshToken, RegistrationEmail, Result, RotatedTokens, TokenGrant, Ts,
-    UnfinishedDeparture, User, UserListQuery, UserStore, now_ts,
+    AccessToken, DeletedDevices, Device, Erasure, Error, KeyNews, NewDeviceSession, NewUser,
+    OauthAdminAccessState, RefreshRotation, RefreshToken, RegistrationEmail, Result, RotatedTokens,
+    SignOut, TokenGrant, Ts, UnfinishedDeparture, User, UserListQuery, UserStore, now_ts,
 };
 use crate::{OAUTH_ADMIN_SCOPE, SyncStream as Stream, has_oauth_admin_scope};
 
@@ -231,32 +234,135 @@ pub(super) async fn insert_device(
     Ok(written.rows_affected() != 0)
 }
 
-pub(super) async fn remove_device(
+/// The caller holds the account lock.
+pub(super) async fn remove_devices(
     conn: &mut PgConnection,
     user_id: &UserId,
-    device_id: &DeviceId,
+    devices: &[OwnedDeviceId],
 ) -> Result<()> {
-    let _ = delete_device_tokens(conn, user_id, device_id).await?;
-    sqlx::query("DELETE FROM devices WHERE user_id = $1 AND device_id = $2")
+    if devices.is_empty() {
+        return Ok(());
+    }
+    for statement in [
+        "DELETE FROM access_tokens WHERE user_id = $1 AND device_id = ANY($2)",
+        "DELETE FROM refresh_tokens WHERE user_id = $1 AND device_id = ANY($2)",
+        "DELETE FROM devices WHERE user_id = $1 AND device_id = ANY($2)",
+        // Take the device lock before removing its pushers, in the same order as set_pusher.
+        "DELETE FROM pushers WHERE user_id = $1 AND pusher_device_id = ANY($2) AND kind = 'http'",
+        // Nothing fetches them any more, so nothing would delete them (tracker #138).
+        "DELETE FROM to_device_messages WHERE user_id = $1 AND device_id = ANY($2)",
+    ] {
+        sqlx::query(statement)
+            .bind(user_id.as_str())
+            .bind(super::strings(devices))
+            .execute(&mut *conn)
+            .await?;
+    }
+    remove_device_keys(conn, user_id, devices).await
+}
+
+async fn lock_account(conn: &mut PgConnection, user_id: &UserId) -> Result<()> {
+    sqlx::query("SELECT 1 FROM users WHERE user_id = $1 FOR NO KEY UPDATE")
         .bind(user_id.as_str())
-        .bind(device_id.as_str())
-        .execute(&mut *conn)
-        .await?;
-    // Take the device lock before removing its pushers, in the same order as set_pusher.
-    sqlx::query(
-        "DELETE FROM pushers WHERE user_id = $1 AND pusher_device_id = $2 AND kind = 'http'",
-    )
-    .bind(user_id.as_str())
-    .bind(device_id.as_str())
-    .execute(&mut *conn)
-    .await?;
-    // Nothing fetches them any more, so nothing would delete them (tracker #138).
-    sqlx::query("DELETE FROM to_device_messages WHERE user_id = $1 AND device_id = $2")
-        .bind(user_id.as_str())
-        .bind(device_id.as_str())
-        .execute(&mut *conn)
+        .execute(conn)
         .await?;
     Ok(())
+}
+
+/// The caller holds the account lock.
+async fn write_news_of_deleted(
+    conn: &mut PgConnection,
+    user_id: &UserId,
+    devices: Vec<String>,
+    servers: &[OwnedServerName],
+) -> Result<DeletedDevices> {
+    let devices: Vec<_> = devices.into_iter().map(OwnedDeviceId::from).collect();
+    let news = KeyNews::of_deleted(user_id, &devices, servers);
+    let at = write_key_news(conn, user_id, &news).await?;
+    Ok(DeletedDevices { devices, at })
+}
+
+async fn write_password_hash(
+    db: impl sqlx::PgExecutor<'_>,
+    user_id: &UserId,
+    hash: Option<&str>,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE users SET password_hash = $2, credential_version = credential_version + 1
+         WHERE user_id = $1",
+    )
+    .bind(user_id.as_str())
+    .bind(hash)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+async fn deactivate(
+    conn: &mut PgConnection,
+    user_id: &UserId,
+    erase: bool,
+    servers: &[OwnedServerName],
+) -> Result<DeletedDevices> {
+    // Taking the account's write lock before deleting credentials also waits for
+    // sessions that started issuing or rotating tokens while the account was active.
+    lock_account(conn, user_id).await?;
+    lock_owned_mailboxes(conn, user_id).await?;
+    let devices = sqlx::query_scalar("DELETE FROM devices WHERE user_id = $1 RETURNING device_id")
+        .bind(user_id.as_str())
+        .fetch_all(&mut *conn)
+        .await?;
+    sqlx::query(
+        "UPDATE users SET is_deactivated = TRUE, password_hash = NULL,
+                    credential_version = credential_version + 1
+             WHERE user_id = $1",
+    )
+    .bind(user_id.as_str())
+    .execute(&mut *conn)
+    .await?;
+    for statement in [
+        "DELETE FROM user_threepids WHERE user_id = $1",
+        // A deactivated account keeps no sign-in route: not its linked external
+        // identities either (Lithostroton's AccountDeactivation contract).
+        "DELETE FROM external_oidc_identities WHERE user_id = $1",
+        "DELETE FROM access_tokens WHERE user_id = $1",
+        "DELETE FROM refresh_tokens WHERE user_id = $1",
+        "DELETE FROM to_device_messages WHERE user_id = $1",
+        "DELETE FROM device_keys WHERE user_id = $1",
+        "DELETE FROM one_time_keys WHERE user_id = $1",
+        "DELETE FROM fallback_keys WHERE user_id = $1",
+        "DELETE FROM pushers WHERE user_id = $1",
+        "DELETE FROM gone_rooms WHERE user_id = $1",
+    ] {
+        sqlx::query(statement)
+            .bind(user_id.as_str())
+            .execute(&mut *conn)
+            .await?;
+    }
+    if erase {
+        sqlx::query(
+            "INSERT INTO erased_users (user_id, erased_at, erased_ts)
+                 SELECT user_id, (SELECT COALESCE(MAX(stream_ordering), 0) FROM events), $2
+                   FROM users WHERE user_id = $1
+                 ON CONFLICT DO NOTHING",
+        )
+        .bind(user_id.as_str())
+        .bind(now_ts())
+        .execute(&mut *conn)
+        .await?;
+    }
+    sqlx::query(
+        "INSERT INTO unfinished_departures (user_id, erase, since_ts)
+             SELECT user_id, $2, $3 FROM users WHERE user_id = $1
+             ON CONFLICT (user_id) DO UPDATE SET since_ts = EXCLUDED.since_ts,
+                    erase = unfinished_departures.erase OR EXCLUDED.erase",
+    )
+    .bind(user_id.as_str())
+    .bind(erase)
+    .bind(now_ts())
+    .execute(&mut *conn)
+    .await?;
+    write_news_of_deleted(conn, user_id, devices, servers).await
 }
 
 impl PostgresStore {
@@ -612,15 +718,7 @@ impl UserStore for PostgresStore {
     }
 
     async fn set_password_hash(&self, user_id: &UserId, hash: Option<&str>) -> Result<()> {
-        sqlx::query(
-            "UPDATE users SET password_hash = $2, credential_version = credential_version + 1
-             WHERE user_id = $1",
-        )
-        .bind(user_id.as_str())
-        .bind(hash)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        write_password_hash(&self.pool, user_id, hash).await
     }
 
     async fn set_profile_field(
@@ -745,73 +843,29 @@ impl UserStore for PostgresStore {
         Ok(())
     }
 
-    async fn deactivate_account(&self, user_id: &UserId, erase: bool) -> Result<()> {
-        let mut tx = self.begin().await?;
-        // Taking the account's write lock before deleting credentials also waits for
-        // sessions that started issuing or rotating tokens while the account was active.
-        sqlx::query("SELECT 1 FROM users WHERE user_id = $1 FOR NO KEY UPDATE")
-            .bind(user_id.as_str())
-            .execute(&mut *tx)
-            .await?;
-        lock_owned_mailboxes(&mut tx, user_id).await?;
-        sqlx::query(
-            "UPDATE users SET is_deactivated = TRUE, password_hash = NULL,
-                    credential_version = credential_version + 1
-             WHERE user_id = $1",
-        )
-        .bind(user_id.as_str())
-        .execute(&mut *tx)
-        .await?;
-        for statement in [
-            "DELETE FROM user_threepids WHERE user_id = $1",
-            // A deactivated account keeps no sign-in route: not its linked external
-            // identities either (Lithostroton's AccountDeactivation contract).
-            "DELETE FROM external_oidc_identities WHERE user_id = $1",
-            "DELETE FROM access_tokens WHERE user_id = $1",
-            "DELETE FROM refresh_tokens WHERE user_id = $1",
-            "DELETE FROM devices WHERE user_id = $1",
-            "DELETE FROM to_device_messages WHERE user_id = $1",
-            "DELETE FROM device_keys WHERE user_id = $1",
-            "DELETE FROM one_time_keys WHERE user_id = $1",
-            "DELETE FROM fallback_keys WHERE user_id = $1",
-            "DELETE FROM pushers WHERE user_id = $1",
-            "DELETE FROM gone_rooms WHERE user_id = $1",
-        ] {
-            sqlx::query(statement)
-                .bind(user_id.as_str())
-                .execute(&mut *tx)
-                .await?;
-        }
-        if erase {
-            sqlx::query(
-                "INSERT INTO erased_users (user_id, erased_at, erased_ts)
-                 SELECT user_id, (SELECT COALESCE(MAX(stream_ordering), 0) FROM events), $2
-                   FROM users WHERE user_id = $1
-                 ON CONFLICT DO NOTHING",
-            )
-            .bind(user_id.as_str())
-            .bind(now_ts())
-            .execute(&mut *tx)
-            .await?;
-        }
-        sqlx::query(
-            "INSERT INTO unfinished_departures (user_id, erase, since_ts)
-             SELECT user_id, $2, $3 FROM users WHERE user_id = $1
-             ON CONFLICT (user_id) DO UPDATE SET since_ts = EXCLUDED.since_ts,
-                    erase = unfinished_departures.erase OR EXCLUDED.erase",
-        )
-        .bind(user_id.as_str())
-        .bind(erase)
-        .bind(now_ts())
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(())
+    async fn deactivate_account(
+        &self,
+        user_id: &UserId,
+        erase: bool,
+        servers: &[OwnedServerName],
+    ) -> Result<DeletedDevices> {
+        let (user, servers) = (user_id.to_owned(), servers.to_vec());
+        let news_at = |gone: &DeletedDevices| gone.at;
+        self.change_with_stream(Stream::DeviceLists, news_at, move |conn| {
+            Box::pin(async move {
+                let mut tx = conn.begin().await?;
+                let gone = deactivate(&mut tx, &user, erase, &servers).await?;
+                tx.commit().await?;
+                Ok(gone)
+            })
+        })
+        .await
     }
 
     async fn set_deactivated(&self, user_id: &UserId, deactivated: bool) -> Result<()> {
         if deactivated {
-            return self.deactivate_account(user_id, false).await;
+            self.deactivate_account(user_id, false, &[]).await?;
+            return Ok(());
         }
         let mut tx = self.begin().await?;
         for statement in [
@@ -1095,11 +1149,88 @@ impl UserStore for PostgresStore {
         Ok(())
     }
 
-    async fn delete_device(&self, user_id: &UserId, device_id: &DeviceId) -> Result<()> {
-        let mut tx = self.begin().await?;
-        remove_device(&mut tx, user_id, device_id).await?;
-        tx.commit().await?;
-        Ok(())
+    async fn delete_devices(
+        &self,
+        user_id: &UserId,
+        devices: &[OwnedDeviceId],
+        servers: &[OwnedServerName],
+    ) -> Result<DeletedDevices> {
+        let (user, devices, servers) = (user_id.to_owned(), devices.to_vec(), servers.to_vec());
+        let news_at = |gone: &DeletedDevices| gone.at;
+        self.change_with_stream(Stream::DeviceLists, news_at, move |conn| {
+            Box::pin(async move {
+                let mut tx = conn.begin().await?;
+                lock_account(&mut tx, &user).await?;
+                let found = sqlx::query_scalar(
+                    "SELECT device_id FROM devices WHERE user_id = $1 AND device_id = ANY($2)
+                     UNION SELECT device_id FROM device_keys
+                      WHERE user_id = $1 AND device_id = ANY($2)",
+                )
+                .bind(user.as_str())
+                .bind(super::strings(&devices))
+                .fetch_all(&mut *tx)
+                .await?;
+                remove_devices(&mut tx, &user, &devices).await?;
+                let gone = write_news_of_deleted(&mut tx, &user, found, &servers).await?;
+                tx.commit().await?;
+                Ok(gone)
+            })
+        })
+        .await
+    }
+
+    async fn sign_out(
+        &self,
+        user_id: &UserId,
+        how: &SignOut,
+        servers: &[OwnedServerName],
+    ) -> Result<DeletedDevices> {
+        let (user, how, servers) = (user_id.to_owned(), how.clone(), servers.to_vec());
+        let news_at = |gone: &DeletedDevices| gone.at;
+        self.change_with_stream(Stream::DeviceLists, news_at, move |conn| {
+            Box::pin(async move {
+                let keep = how.keep_device.as_deref().map(DeviceId::as_str);
+                let mut tx = conn.begin().await?;
+                lock_account(&mut tx, &user).await?;
+                let found: Vec<String> = sqlx::query_scalar(
+                    "SELECT device_id FROM devices
+                     WHERE user_id = $1 AND device_id IS DISTINCT FROM $2",
+                )
+                .bind(user.as_str())
+                .bind(keep)
+                .fetch_all(&mut *tx)
+                .await?;
+                let devices: Vec<OwnedDeviceId> =
+                    found.iter().map(|id| id.as_str().into()).collect();
+                remove_devices(&mut tx, &user, &devices).await?;
+                // Those without a device as well.
+                sqlx::query(
+                    "DELETE FROM access_tokens
+                     WHERE user_id = $1 AND ($2::text IS NULL OR device_id IS DISTINCT FROM $2)",
+                )
+                .bind(user.as_str())
+                .bind(keep)
+                .execute(&mut *tx)
+                .await?;
+                if let Some(password) = &how.new_password {
+                    write_password_hash(&mut *tx, &user, Some(&password.hash)).await?;
+                    sqlx::query(
+                        "DELETE FROM pushers WHERE user_id = $1 AND NOT COALESCE(
+                             CASE WHEN pusher_device_id IS NULL THEN access_token = $3
+                                  ELSE pusher_device_id = $2 END, FALSE)",
+                    )
+                    .bind(user.as_str())
+                    .bind(keep)
+                    .bind(&password.keep_token)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                let gone = write_news_of_deleted(&mut tx, &user, found, &servers).await?;
+                tx.commit().await?;
+                Ok(gone)
+            })
+        })
+        .await
     }
 
     async fn create_access_token(&self, token: AccessToken) -> Result<()> {
@@ -1143,21 +1274,6 @@ impl UserStore for PostgresStore {
             .bind(token)
             .execute(&self.pool)
             .await?;
-        Ok(())
-    }
-
-    async fn delete_access_tokens_for_user(
-        &self,
-        user_id: &UserId,
-        except_device: Option<&DeviceId>,
-    ) -> Result<()> {
-        sqlx::query(
-            "DELETE FROM access_tokens WHERE user_id = $1 AND ($2::text IS NULL OR device_id IS DISTINCT FROM $2)",
-        )
-        .bind(user_id.as_str())
-        .bind(except_device.map(DeviceId::as_str))
-        .execute(&self.pool)
-        .await?;
         Ok(())
     }
 

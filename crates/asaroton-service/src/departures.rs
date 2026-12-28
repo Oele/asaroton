@@ -27,9 +27,15 @@ impl Services {
     /// its rooms left, its invites rejected and its knocks withdrawn; with `erase` it is erased
     /// as well. Every way of deactivating comes here (the client API, the admin API, MAS).
     pub async fn deactivate(self: &Arc<Self>, user_id: &UserId, erase: bool) -> Result<()> {
-        self.close_account(user_id, erase).await?;
+        let turn = self.own_keys_turn(user_id).await;
+        let servers = self.servers_told_of_keys(user_id).await?;
+        let gone = self.close_account(user_id, erase, &servers).await?;
+        drop(turn);
         tracing::info!(%user_id, erase, "account deactivated");
         self.auth.forget_user(user_id);
+        if let Some(at) = gone.at {
+            self.wake_for_keys(user_id, at, &servers);
+        }
         self.pushers_generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Whoever asked for this can no longer log in to ask again. So what goes wrong from

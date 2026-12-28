@@ -756,7 +756,7 @@ impl Host for AsarotonHost {
             return Ok(());
         }
         self.services
-            .delete_device_fully(&user_id, &device_id)
+            .delete_devices(&user_id, &[device_id])
             .await
             .map_err(failed("deleting a device"))
     }

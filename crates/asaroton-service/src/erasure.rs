@@ -32,9 +32,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, PoisonError};
 
-use asaroton_store::{ErasedSender, StoredEvent, StreamOrdering, Ts};
+use asaroton_store::{DeletedDevices, ErasedSender, StoredEvent, StreamOrdering, Ts};
 use ruma::{
-    OwnedRoomId, OwnedUserId, RoomId, ServerName, UserId, events::StateEventType,
+    OwnedRoomId, OwnedServerName, OwnedUserId, RoomId, ServerName, UserId, events::StateEventType,
     room_version_rules::RoomVersionRules,
 };
 use serde_json::Value;
@@ -456,15 +456,21 @@ impl Services {
 
     /// The first step of a deactivation: nobody can log in to the account any more. With `erase`
     /// it is marked as well, so that its events are served redacted to whoever joins a room from
-    /// now on. Nothing is sent: no redactions, and other servers are not told.
-    pub(crate) async fn close_account(&self, user_id: &UserId, erase: bool) -> Result<()> {
+    /// now on. No redactions are sent, and other servers are not told of the erasure.
+    /// `servers` hear that its devices are gone.
+    pub(crate) async fn close_account(
+        &self,
+        user_id: &UserId,
+        erase: bool,
+        servers: &[OwnedServerName],
+    ) -> Result<DeletedDevices> {
         if !erase {
-            return Ok(self.store.deactivate_account(user_id, false).await?);
+            return Ok((self.store.deactivate_account(user_id, false, servers)).await?);
         }
         let _turn = self.erased.turn.lock().await;
-        self.store.deactivate_account(user_id, true).await?;
+        let gone = (self.store.deactivate_account(user_id, true, servers)).await?;
         self.erased.set(None);
-        Ok(())
+        Ok(gone)
     }
 
     /// The rest of an erasure: the account's other data goes (account data with push rules,

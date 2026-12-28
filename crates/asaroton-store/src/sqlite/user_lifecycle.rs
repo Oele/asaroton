@@ -1,12 +1,14 @@
 //! Local profiles, account lifecycle and the administrator's user listing.
 
-use ruma::{OwnedUserId, UserId};
+use ruma::{OwnedServerName, OwnedUserId, UserId};
 use serde_json::{Map, Value};
 use sqlx::{AssertSqlSafe, types::Json};
 
-use super::{SqliteStore, room_directory::search_pattern, streams::advance};
+use super::{
+    SqliteStore, accounts::record_news_of_deleted, room_directory::search_pattern, streams::advance,
+};
 use crate::{
-    Erasure, Error, Result, SyncStream, UnfinishedDeparture, User, UserListQuery,
+    DeletedDevices, Erasure, Error, Result, SyncStream, UnfinishedDeparture, User, UserListQuery,
     account_rows::{USER_COLUMNS, UserRow, decode_departure, erasures},
     now_ts,
 };
@@ -104,9 +106,19 @@ impl SqliteStore {
             .collect()
     }
 
-    pub async fn deactivate_account(&self, user: &UserId, erase: bool) -> Result<()> {
+    pub async fn deactivate_account(
+        &self,
+        user: &UserId,
+        erase: bool,
+        servers: &[OwnedServerName],
+    ) -> Result<DeletedDevices> {
         // Serialize deactivation with issuing sessions and binding login addresses.
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
+        let devices =
+            sqlx::query_scalar("DELETE FROM devices WHERE user_id = ? RETURNING device_id")
+                .bind(user.as_str())
+                .fetch_all(&mut *tx)
+                .await?;
         for statement in [
             "UPDATE users SET is_deactivated = 1, password_hash = NULL,
                               credential_version = credential_version + 1 WHERE user_id = ?",
@@ -115,7 +127,6 @@ impl SqliteStore {
             "DELETE FROM external_oidc_identities WHERE user_id = ?",
             "DELETE FROM access_tokens WHERE user_id = ?",
             "DELETE FROM refresh_tokens WHERE user_id = ?",
-            "DELETE FROM devices WHERE user_id = ?",
             "DELETE FROM to_device_messages WHERE user_id = ?",
             "DELETE FROM device_keys WHERE user_id = ?",
             "DELETE FROM one_time_keys WHERE user_id = ?",
@@ -151,13 +162,15 @@ impl SqliteStore {
         .bind(now_ts())
         .execute(&mut *tx)
         .await?;
+        let gone = record_news_of_deleted(&mut tx, user, devices, servers).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(gone)
     }
 
     pub async fn set_deactivated(&self, user: &UserId, deactivated: bool) -> Result<()> {
         if deactivated {
-            return self.deactivate_account(user, false).await;
+            self.deactivate_account(user, false, &[]).await?;
+            return Ok(());
         }
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         for statement in [

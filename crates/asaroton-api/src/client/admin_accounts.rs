@@ -436,7 +436,7 @@ async fn delete_device(
         async {
             let id = target(&s, &h, &id).await?;
             locally_managed(&s)?;
-            s.delete_device_fully(&id, d.as_str().into()).await?;
+            s.delete_devices(&id, &[d.into()]).await?;
             Ok((StatusCode::OK, json!({})))
         }
         .await,
@@ -457,9 +457,7 @@ async fn delete_devices(
                 b.get("devices").cloned().unwrap_or(Value::Null),
             )
             .map_err(|_| Error::invalid_param("Supply devices as an array of device IDs."))?;
-            for device in devices {
-                s.delete_device_fully(&id, &device).await?;
-            }
+            s.delete_devices(&id, &devices).await?;
             Ok((StatusCode::OK, json!({})))
         }
         .await,

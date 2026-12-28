@@ -105,8 +105,7 @@ impl MySqlStore {
             }
         };
         if let Some(previous) = &removed {
-            sessions::delete_device_in(&mut tx, owner, previous).await?;
-            Self::delete_device_keys_in(&mut tx, user, previous).await?;
+            sessions::delete_device_in(&mut tx, owner, user, previous).await?;
         }
         sessions::upsert_device(
             &mut tx,
@@ -159,8 +158,7 @@ impl MySqlStore {
         let Some(old) = old.map(OwnedDeviceId::from) else {
             return Ok(None);
         };
-        sessions::delete_device_in(&mut tx, owner, &old).await?;
-        Self::delete_device_keys_in(&mut tx, user, &old).await?;
+        sessions::delete_device_in(&mut tx, owner, user, &old).await?;
         let removed = Some(old);
         let news = KeyNews::of_deleted(user, removed.as_slice(), servers);
         let at = device_lists::record_news(&mut tx, user, &news).await?;
@@ -328,27 +326,6 @@ impl MySqlStore {
         for other in parse_ids::<OwnedUserId>(others) {
             self.delete_pusher(&other, app_id, pushkey).await?;
         }
-        Ok(())
-    }
-
-    pub async fn delete_other_pushers(
-        &self,
-        user: &UserId,
-        keep_device: Option<&DeviceId>,
-        keep_token: Option<&str>,
-    ) -> Result<()> {
-        let owner = user.as_str().as_bytes();
-        sqlx::query(
-            "DELETE FROM pushers WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=? AND NOT COALESCE(
-                 IF(pusher_device_id IS NULL, access_token=?, CAST(pusher_device_id AS BINARY)=?),
-                 FALSE)",
-        )
-        .bind(owner)
-        .bind(owner)
-        .bind(keep_token.map(str::as_bytes))
-        .bind(keep_device.map(|device| device.as_str().as_bytes()))
-        .execute(&self.pool)
-        .await?;
         Ok(())
     }
 

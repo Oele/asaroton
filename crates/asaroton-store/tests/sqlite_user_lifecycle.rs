@@ -185,7 +185,7 @@ async fn deactivation_revokes_all_addresses_sessions_and_messages_or_rolls_back(
     .execute(&mut conn)
     .await
     .unwrap();
-    assert!(db.deactivate_account(alice, false).await.is_err());
+    assert!(db.deactivate_account(alice, false, &[]).await.is_err());
     assert!(db.get_access_token("alice-token").await.unwrap().is_some());
     assert!(
         db.get_refresh_token("alice-refresh")
@@ -260,7 +260,7 @@ async fn each_erasure_keeps_its_event_position_and_timestamp() {
     for user in [alice, bob] {
         db.create_user(account(user)).await.unwrap();
     }
-    db.deactivate_account(alice, true).await.unwrap();
+    db.deactivate_account(alice, true, &[]).await.unwrap();
     let mut conn = SqliteConnection::connect(&url).await.unwrap();
     let first: i64 =
         sqlx::query_scalar("UPDATE erased_users SET erased_ts = 55 RETURNING erased_ts")
@@ -276,8 +276,8 @@ async fn each_erasure_keeps_its_event_position_and_timestamp() {
     .execute(&mut conn)
     .await
     .unwrap();
-    db.deactivate_account(alice, true).await.unwrap();
-    db.deactivate_account(bob, true).await.unwrap();
+    db.deactivate_account(alice, true, &[]).await.unwrap();
+    db.deactivate_account(bob, true, &[]).await.unwrap();
     db.close().await;
     let reopened = SqliteStore::connect(&url).await.unwrap();
     let erased = reopened.erased_users().await.unwrap();

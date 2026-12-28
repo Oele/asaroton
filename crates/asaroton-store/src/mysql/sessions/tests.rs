@@ -4,7 +4,7 @@ use ruma::{DeviceId, UserId, device_id, user_id};
 use sqlx::{Connection, MySqlConnection};
 
 use super::MySqlStore;
-use crate::{Error, NewDeviceSession, NewUser, TokenGrant};
+use crate::{Error, NewDeviceSession, NewUser, SignOut, TokenGrant};
 
 fn session<'a>(
     user: &'a UserId,
@@ -81,7 +81,9 @@ async fn duplicate_and_replace(a: &MySqlStore, b: &MySqlStore, user: &UserId, de
         .is_unique_violation()
     );
     assert!(b.get_access_token("new bearer").await.unwrap().is_none());
-    b.delete_device(user, won).await.unwrap();
+    b.delete_devices(user, &[won.to_owned()], &[])
+        .await
+        .unwrap();
     assert!(a.get_device(user, won).await.unwrap().is_none());
     assert!(a.get_access_token("shared bearer").await.unwrap().is_none());
     assert!(a.get_refresh_token(winner_refresh).await.unwrap().is_none());
@@ -209,16 +211,19 @@ async fn classic_sessions_are_atomic_and_survive_reopen() {
     assert_eq!(stored.last_seen_user_agent.as_deref(), Some("fixture"));
     assert!(stored.last_seen_ts.is_some());
     assert_eq!(a.list_devices(user).await.unwrap().len(), 3);
-    a.delete_access_tokens_for_user(user, Some(device))
-        .await
-        .unwrap();
+    let how = SignOut {
+        keep_device: Some(device.to_owned()),
+        new_password: None,
+    };
+    assert_eq!(a.sign_out(user, &how, &[]).await.unwrap().devices.len(), 2);
     assert!(a.get_access_token("Bearer").await.unwrap().is_some());
+    assert!(a.get_refresh_token("Refresh").await.unwrap().is_some());
     assert!(a.get_access_token("expired").await.unwrap().is_none());
     assert!(
         a.get_refresh_token("expired refresh")
             .await
             .unwrap()
-            .is_some()
+            .is_none()
     );
     a.delete_device_tokens(user, device).await.unwrap();
     assert!(a.get_access_token("Bearer").await.unwrap().is_none());

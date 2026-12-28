@@ -1,14 +1,18 @@
 //! Device sessions and the credentials issued with them.
 
-use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
+use std::collections::HashSet;
+
+use ruma::{DeviceId, OwnedDeviceId, OwnedServerName, OwnedUserId, UserId};
 use sqlx::{MySql, Row, Transaction};
 
 use super::{
     MySqlStore,
-    accounts::{lock_account_id, lock_login_account},
+    accounts::{lock_account_id, lock_login_account, set_password_hash},
+    device_lists,
 };
 use crate::{
-    AccessToken, Device, Error, NewDeviceSession, RefreshToken, Result, TokenGrant,
+    AccessToken, DeletedDevices, Device, Error, KeyNews, NewDeviceSession, RefreshToken, Result,
+    SignOut, TokenGrant,
     account_rows::{DeviceRow, TokenRow},
     now_ts,
 };
@@ -251,27 +255,6 @@ impl MySqlStore {
         Ok(())
     }
 
-    pub async fn delete_access_tokens_for_user(
-        &self,
-        user: &UserId,
-        except_device: Option<&DeviceId>,
-    ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        if let Some(id) = lock_account_id(&mut tx, user).await? {
-            let except = except_device.map(|device| device.as_str().as_bytes());
-            sqlx::query(
-                "DELETE FROM access_tokens WHERE user_pk = ? AND (? IS NULL OR NOT (device_id <=> ?))",
-            )
-                .bind(id)
-        .bind(except)
-        .bind(except)
-        .execute(&mut *tx)
-        .await?;
-        }
-        tx.commit().await?;
-        Ok(())
-    }
-
     pub async fn delete_device_tokens(&self, user: &UserId, device: &DeviceId) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         if let Some(id) = lock_account_id(&mut tx, user).await? {
@@ -281,14 +264,100 @@ impl MySqlStore {
         Ok(())
     }
 
-    pub async fn delete_device(&self, user: &UserId, device: &DeviceId) -> Result<()> {
+    pub async fn delete_devices(
+        &self,
+        user: &UserId,
+        devices: &[OwnedDeviceId],
+        servers: &[OwnedServerName],
+    ) -> Result<DeletedDevices> {
         let mut tx = self.pool.begin().await?;
-        if let Some(id) = lock_account_id(&mut tx, user).await? {
-            delete_device_in(&mut tx, id, device).await?;
+        let Some(owner) = lock_account_id(&mut tx, user).await? else {
+            return Ok(DeletedDevices::default());
+        };
+        let name = user.as_str().as_bytes();
+        let mut found: Vec<String> = sqlx::query_scalar(
+            "SELECT CONVERT(device_id USING utf8mb4) FROM devices WHERE user_pk=?
+             UNION SELECT CONVERT(device_id USING utf8mb4) FROM device_keys
+              WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=?",
+        )
+        .bind(owner)
+        .bind(name)
+        .bind(name)
+        .fetch_all(&mut *tx)
+        .await?;
+        let wanted: HashSet<_> = devices.iter().map(|device| device.as_str()).collect();
+        found.retain(|device| wanted.contains(device.as_str()));
+        for device in devices {
+            delete_device_in(&mut tx, owner, user, device).await?;
         }
+        let gone = record_news_of_deleted(&mut tx, user, found, servers).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(gone)
     }
+
+    pub async fn sign_out(
+        &self,
+        user: &UserId,
+        how: &SignOut,
+        servers: &[OwnedServerName],
+    ) -> Result<DeletedDevices> {
+        let keep = how.keep_device.as_deref().map(|d| d.as_str().as_bytes());
+        let mut tx = self.pool.begin().await?;
+        let Some(owner) = lock_account_id(&mut tx, user).await? else {
+            return Ok(DeletedDevices::default());
+        };
+        let devices: Vec<String> = sqlx::query_scalar(
+            "SELECT CONVERT(device_id USING utf8mb4) FROM devices
+             WHERE user_pk=? AND NOT (device_id <=> ?) FOR UPDATE",
+        )
+        .bind(owner)
+        .bind(keep)
+        .fetch_all(&mut *tx)
+        .await?;
+        for device in &devices {
+            delete_device_in(&mut tx, owner, user, device.as_str().into()).await?;
+        }
+        // Those without a device as well.
+        sqlx::query(
+            "DELETE FROM access_tokens WHERE user_pk=? AND (? IS NULL OR NOT (device_id <=> ?))",
+        )
+        .bind(owner)
+        .bind(keep)
+        .bind(keep)
+        .execute(&mut *tx)
+        .await?;
+        if let Some(password) = &how.new_password {
+            set_password_hash(&mut *tx, user, Some(&password.hash)).await?;
+            let name = user.as_str().as_bytes();
+            sqlx::query(
+                "DELETE FROM pushers WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=? AND NOT COALESCE(
+                     IF(pusher_device_id IS NULL, access_token=?, CAST(pusher_device_id AS BINARY)=?),
+                     FALSE)",
+            )
+            .bind(name)
+            .bind(name)
+            .bind(password.keep_token.as_deref().map(str::as_bytes))
+            .bind(keep)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let gone = record_news_of_deleted(&mut tx, user, devices, servers).await?;
+        tx.commit().await?;
+        Ok(gone)
+    }
+}
+
+/// To be the last of a transaction: whoever writes to the stream waits for it from here on.
+pub(super) async fn record_news_of_deleted(
+    tx: &mut Transaction<'_, MySql>,
+    user: &UserId,
+    devices: Vec<String>,
+    servers: &[OwnedServerName],
+) -> Result<DeletedDevices> {
+    let devices: Vec<_> = devices.into_iter().map(OwnedDeviceId::from).collect();
+    let news = KeyNews::of_deleted(user, &devices, servers);
+    let at = device_lists::record_news(tx, user, &news).await?;
+    Ok(DeletedDevices { devices, at })
 }
 
 /// The caller holds the account lock. The inbox and dehydrated data
@@ -296,6 +365,7 @@ impl MySqlStore {
 pub(super) async fn delete_device_in(
     tx: &mut Transaction<'_, MySql>,
     owner: i64,
+    user: &UserId,
     device: &DeviceId,
 ) -> Result<()> {
     revoke_device_tokens(tx, owner, device).await?;
@@ -317,7 +387,7 @@ pub(super) async fn delete_device_in(
     .bind(key)
     .execute(&mut **tx)
     .await?;
-    Ok(())
+    MySqlStore::delete_device_keys_in(tx, user, device).await
 }
 
 async fn revoke_device_tokens(

@@ -167,10 +167,9 @@ async fn check_news_of_keys(db: &dyn asaroton_store::Store) {
     }
 }
 
-// A dehydrated device that is replaced or deleted, and the devices that go with a password reset by
-// email: their news is there with the change.
+// Whatever deletes devices: the news of it is there with the change.
 async fn check_news_of_deleted(db: &dyn asaroton_store::Store) {
-    use asaroton_store::{DehydratedDeviceUpload, KeyNews, NewUser, OutboxKind, now_ts};
+    use asaroton_store::{DehydratedDeviceUpload, KeyNews, NewUser, OutboxKind, SignOut, now_ts};
     use ruma::{OwnedDeviceId, device_id, server_name, user_id};
     use serde_json::json;
 
@@ -256,25 +255,70 @@ async fn check_news_of_deleted(db: &dyn asaroton_store::Store) {
     assert!(db.confirm_email_address(user, address, "verify", now).await.unwrap());
     let none = reset().await;
     assert_eq!((none.deleted_devices, none.at), (Vec::new(), None));
-    for device in [device_id!("ONE"), device_id!("TWO")] {
-        db.create_device(user, device, None).await.unwrap();
-        db.set_device_keys(user, device, &json!({})).await.unwrap();
-        db.add_key_signature(user, device.as_str(), user, "ed25519:X", "sig").await.unwrap();
-    }
+    let add = async |device: &str| {
+        db.create_device(user, device.into(), None).await.unwrap();
+        db.set_device_keys(user, device.into(), &json!({})).await.unwrap();
+        db.add_key_signature(user, device, user, "ed25519:X", "sig").await.unwrap();
+    };
+    add("ONE").await;
+    add("TWO").await;
     let start = last().await.unwrap();
     let both = reset().await;
     let at = both.at.unwrap();
     assert_eq!(Some(at), last().await);
     let other = db.previous_device_change(user, at).await.unwrap().unwrap();
     assert!(start < other && other < at);
-    let mut gone: Vec<OwnedDeviceId> = both.deleted_devices;
-    expected.push((gone.last().unwrap().as_str(), true));
+    let mut gone = both.deleted_devices.clone();
+    expected.push((both.deleted_devices.last().unwrap().as_str(), true));
     assert_eq!(told().await, heard(&expected));
     for device in &gone {
         assert_eq!(db.key_signatures(user, device.as_str()).await.unwrap().len(), 0);
     }
     gone.sort();
     assert_eq!(gone, ["ONE", "TWO"]);
+
+    // The same with devices by name. What is not there has no news, and what is left of a device
+    // that went without its keys has.
+    for device in ["ONE", "TWO", "THREE"] {
+        add(device).await;
+    }
+    let one: [OwnedDeviceId; 2] = ["ONE".into(), "NONE".into()];
+    let gone = db.delete_devices(user, &one, &servers).await.unwrap();
+    assert_eq!((gone.devices, gone.at), (vec!["ONE".into()], last().await));
+    expected.push(("ONE", true));
+    let gone = db.delete_devices(user, &one, &servers).await.unwrap();
+    assert_eq!((gone.devices, gone.at), (Vec::new(), None));
+    db.set_device_keys(user, device_id!("ONE"), &json!({})).await.unwrap();
+    let gone = db.delete_devices(user, &one, &servers).await.unwrap();
+    assert_eq!((gone.devices, gone.at), (vec!["ONE".into()], last().await));
+    expected.push(("ONE", true));
+    assert_eq!(told().await, heard(&expected));
+
+    // All but one, and then that one with its account.
+    let how = SignOut { keep_device: Some("TWO".into()), new_password: None };
+    let gone = db.sign_out(user, &how, &servers).await.unwrap();
+    assert_eq!((gone.devices, gone.at), (vec!["THREE".into()], last().await));
+    expected.push(("THREE", true));
+    assert_eq!(told().await, heard(&expected));
+    let left = async || {
+        let keys = db.all_device_keys(user).await.unwrap().into_iter().map(|(device, _)| device);
+        let devices = db.list_devices(user).await.unwrap().into_iter().map(|d| d.device_id);
+        let mut signed = Vec::new();
+        for device in ["ONE", "TWO", "THREE"] {
+            if !db.key_signatures(user, device).await.unwrap().is_empty() {
+                signed.push(OwnedDeviceId::from(device));
+            }
+        }
+        (keys.collect::<Vec<_>>(), devices.collect::<Vec<_>>(), signed)
+    };
+    let two = || vec![OwnedDeviceId::from("TWO")];
+    assert_eq!(left().await, (two(), two(), two()));
+    let gone = db.deactivate_account(user, false, &servers).await.unwrap();
+    assert_eq!((gone.devices, gone.at), (two(), last().await));
+    expected.push(("TWO", true));
+    assert_eq!(told().await, heard(&expected));
+    let gone = db.deactivate_account(user, false, &servers).await.unwrap();
+    assert_eq!((gone.devices, gone.at), (Vec::new(), None));
 }
 
 // What stays of the keys of a device: when a key is given out, when the device goes, and when it
@@ -355,7 +399,7 @@ async fn check_device_keys(db: &dyn asaroton_store::Store) {
     assert_eq!(left().await, 2);
     // Nothing is left of the keys of an account that is closed.
     db.set_device_keys(ann, phone, &json!({ "keys": {} })).await.unwrap();
-    db.deactivate_account(ann, false).await.unwrap();
+    db.deactivate_account(ann, false, &[]).await.unwrap();
     assert_eq!(left().await, 0);
     assert_eq!(db.get_device_keys(ann, phone).await.unwrap(), None);
 }

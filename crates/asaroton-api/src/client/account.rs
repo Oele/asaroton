@@ -950,7 +950,7 @@ pub async fn delete_device(
     let operation = format!("devices/{}", req.body.device_id);
     uia_unless_appservice(&services, sender, &operation, req.body.auth.as_ref()).await?;
     services
-        .delete_device_fully(&sender.user_id, &req.body.device_id)
+        .delete_devices(&sender.user_id, std::slice::from_ref(&req.body.device_id))
         .await?;
     Ok(delete_device::v3::Response::new())
 }
@@ -961,9 +961,9 @@ pub async fn delete_devices(
 ) -> Result<delete_devices::v3::Response> {
     let sender = req.sender()?;
     uia_unless_appservice(&services, sender, "delete_devices", req.body.auth.as_ref()).await?;
-    for d in &req.body.devices {
-        services.delete_device_fully(&sender.user_id, d).await?;
-    }
+    services
+        .delete_devices(&sender.user_id, &req.body.devices)
+        .await?;
     Ok(delete_devices::v3::Response::new())
 }
 

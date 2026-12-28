@@ -5,13 +5,13 @@ use std::collections::HashSet;
 use asaroton_store_macros::retry_deadlocks;
 use async_trait::async_trait;
 use futures::TryStreamExt;
-use ruma::{DeviceId, OwnedUserId, UserId};
+use ruma::{DeviceId, OwnedDeviceId, OwnedServerName, OwnedUserId, UserId};
 
 use super::MySqlStore;
 use crate::types::RegisteredAccount;
 use crate::{
-    AccessToken, Device, Erasure, NewDeviceSession, NewUser, OauthAdminAccessState,
-    RefreshRotation, RefreshToken, RegistrationEmail, Result, UnfinishedDeparture, User,
+    AccessToken, DeletedDevices, Device, Erasure, NewDeviceSession, NewUser, OauthAdminAccessState,
+    RefreshRotation, RefreshToken, RegistrationEmail, Result, SignOut, UnfinishedDeparture, User,
     UserListQuery, UserStore,
 };
 
@@ -165,8 +165,13 @@ impl UserStore for MySqlStore {
         Self::profile_updates_between(self, since, until, fields).await
     }
 
-    async fn deactivate_account(&self, user_id: &UserId, erase: bool) -> Result<()> {
-        Self::deactivate_account(self, user_id, erase).await
+    async fn deactivate_account(
+        &self,
+        user_id: &UserId,
+        erase: bool,
+        servers: &[OwnedServerName],
+    ) -> Result<DeletedDevices> {
+        Self::deactivate_account(self, user_id, erase, servers).await
     }
 
     async fn set_deactivated(&self, user_id: &UserId, deactivated: bool) -> Result<()> {
@@ -383,8 +388,22 @@ impl UserStore for MySqlStore {
         Self::touch_device(self, user_id, device_id, ip, user_agent).await
     }
 
-    async fn delete_device(&self, user_id: &UserId, device_id: &DeviceId) -> Result<()> {
-        Self::delete_device(self, user_id, device_id).await
+    async fn delete_devices(
+        &self,
+        user_id: &UserId,
+        devices: &[OwnedDeviceId],
+        servers: &[OwnedServerName],
+    ) -> Result<DeletedDevices> {
+        Self::delete_devices(self, user_id, devices, servers).await
+    }
+
+    async fn sign_out(
+        &self,
+        user_id: &UserId,
+        how: &SignOut,
+        servers: &[OwnedServerName],
+    ) -> Result<DeletedDevices> {
+        Self::sign_out(self, user_id, how, servers).await
     }
 
     async fn create_access_token(&self, token: AccessToken) -> Result<()> {
@@ -397,14 +416,6 @@ impl UserStore for MySqlStore {
 
     async fn delete_access_token(&self, token: &str) -> Result<()> {
         Self::delete_access_token(self, token).await
-    }
-
-    async fn delete_access_tokens_for_user(
-        &self,
-        user_id: &UserId,
-        except_device: Option<&DeviceId>,
-    ) -> Result<()> {
-        Self::delete_access_tokens_for_user(self, user_id, except_device).await
     }
 
     async fn delete_device_tokens(&self, user_id: &UserId, device_id: &DeviceId) -> Result<()> {
