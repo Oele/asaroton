@@ -29,9 +29,11 @@ fn event_id(raw: String) -> Result<OwnedEventId> {
 // An unknown referenced ID remains a leaf, so federation can request it.
 // Once it has a known room it may only be reached from that room. Keep this
 // view inline so both traversal directions can use the appropriate link index.
+// CROSS JOIN has SQLite begin at the links. By the statistics of a table where a few events are
+// cited by all others it would go through every event of the room for each link.
 const AUTH_LINKS: &str = "links AS NOT MATERIALIZED (
     SELECT a.event_id, a.auth_event_id, s.room_id
-    FROM event_auth a JOIN events s ON s.event_id = a.event_id
+    FROM event_auth a CROSS JOIN events s ON s.event_id = a.event_id
     LEFT JOIN events t ON t.event_id = a.auth_event_id
     WHERE t.event_id IS NULL OR t.room_id = s.room_id
 )";
@@ -42,6 +44,15 @@ const REACHABLE_AUTH: &str = "below(room_id, event_id, auth_event_id) AS (
     SELECT l.room_id, l.event_id, l.auth_event_id FROM below b JOIN links l
       ON l.event_id = b.auth_event_id AND l.room_id = b.room_id
 )";
+
+/// The events that cite `?1`, at most `?2`, and whether they are cited themselves.
+fn auth_citers_query() -> String {
+    format!(
+        "WITH {AUTH_LINKS} SELECT l.event_id, l.auth_event_id,
+            EXISTS (SELECT 1 FROM links c WHERE c.auth_event_id = l.event_id AND c.room_id = l.room_id)
+         FROM links l WHERE l.auth_event_id IN (SELECT value FROM json_each(?1)) LIMIT ?2"
+    )
+}
 
 // Only visit predecessors in the requested room. Events can arrive out of order,
 // so the room of a previously unknown predecessor is checked at read time too.
@@ -567,11 +578,7 @@ impl SqliteStore {
     }
 
     pub async fn auth_citers(&self, ids: &[OwnedEventId], limit: usize) -> Result<Vec<AuthCiter>> {
-        let rows: Vec<(String, String, bool)> = sqlx::query_as(AssertSqlSafe(format!(
-            "WITH {AUTH_LINKS} SELECT l.event_id, l.auth_event_id,
-                EXISTS (SELECT 1 FROM links c WHERE c.auth_event_id = l.event_id AND c.room_id = l.room_id)
-             FROM links l WHERE l.auth_event_id IN (SELECT value FROM json_each(?)) LIMIT ?"
-        )))
+        let rows: Vec<(String, String, bool)> = sqlx::query_as(AssertSqlSafe(auth_citers_query()))
             .bind(Json(ids))
             .bind(i64::try_from(limit).unwrap_or(i64::MAX))
             .fetch_all(&self.readers)
@@ -585,5 +592,47 @@ impl SqliteStore {
                 })
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn who_cites_an_event_is_found_by_its_links_whatever_the_statistics_say() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("plan.sqlite").display());
+        let store = SqliteStore::connect(&url).await?;
+        let mut conn = store.writer.acquire().await?;
+        // Those of a room of 130,000 members after ANALYZE.
+        sqlx::raw_sql(
+            "ANALYZE;
+             DELETE FROM sqlite_stat1;
+             INSERT INTO sqlite_stat1 (tbl, idx, stat) VALUES
+                 ('event_auth', 'event_auth_auth_idx', '390024 78005'),
+                 ('event_auth', 'event_auth', '390024 3 1'),
+                 ('events', 'sqlite_autoindex_events_1', '130010 1'),
+                 ('events', 'events_room_stream_idx', '130010 130010 1');
+             ANALYZE sqlite_schema;",
+        )
+        .execute(&mut *conn)
+        .await?;
+        let explain = format!("EXPLAIN QUERY PLAN {}", auth_citers_query());
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(AssertSqlSafe(explain))
+            .bind(Json(["$event"]))
+            .bind(10)
+            .fetch_all(&mut *conn)
+            .await?;
+        // Where the citers are looked up, and where theirs are.
+        let of_citers: Vec<String> = (plan.into_iter().map(|(.., step)| step))
+            .filter(|step| step.split(' ').nth(1) == Some("s"))
+            .collect();
+        assert_eq!(of_citers.len(), 2, "{of_citers:?}");
+        assert!(
+            of_citers.iter().all(|step| step.ends_with("(event_id=?)")),
+            "{of_citers:?}"
+        );
+        Ok(())
     }
 }
