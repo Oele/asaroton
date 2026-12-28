@@ -20,6 +20,8 @@ mod tables;
 #[cfg(all(test, feature = "sqlite", feature = "mysql"))]
 mod tests;
 
+use std::time::{Duration, Instant};
+
 use async_trait::async_trait;
 use tokio::sync::mpsc::{self, Receiver, Sender};
 
@@ -303,7 +305,7 @@ async fn check_source(source: &mut dyn Engine) -> Result<()> {
              its hourly clean-up has removed them"
         )));
     }
-    let others = source.other_connections().await?;
+    let others = others_after_waiting(source).await?;
     if others > 0 {
         return Err(Error::Refused(format!(
             "{others} other connections to the source are open: stop Asaroton and whatever else \
@@ -311,6 +313,20 @@ async fn check_source(source: &mut dyn Engine) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// How many other connections there are, once those of a server that has just stopped have had the
+/// time to go: a busy database notices a little later that its client is gone.
+async fn others_after_waiting(source: &mut dyn Engine) -> Result<i64> {
+    const PATIENCE: Duration = Duration::from_secs(5);
+    let begun = Instant::now();
+    loop {
+        let others = source.other_connections().await?;
+        if others == 0 || begun.elapsed() >= PATIENCE {
+            return Ok(others);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// `MySQL` refuses a row that refers to something missing. Say so before anything is written.
