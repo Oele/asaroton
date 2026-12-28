@@ -75,7 +75,7 @@ pub struct PushProgress {
 
 #[derive(Debug, Default)]
 struct State {
-    /// This goes on from what a previous process saved.
+    /// This goes on from what a previous process saved, or from an earlier start of the worker.
     restored: bool,
     /// Every event up to here was dealt with.
     upto: i64,
@@ -224,11 +224,12 @@ impl PushProgress {
     }
 
     /// The worker starts, and will be told of the events after `now`. What the previous process
-    /// left up to there, if anything, is a catch-up that begins here.
+    /// left up to there, or the worker itself when it begins anew after a panic, is a catch-up
+    /// that begins here.
     pub fn start(&self, now: i64) -> Option<Resume> {
         let mut resume = None;
         self.change(|state| {
-            if !state.restored {
+            if !std::mem::replace(&mut state.restored, true) {
                 state.upto = now;
                 return;
             }
@@ -388,6 +389,19 @@ mod tests {
         let resume = next(&p, 101).unwrap();
         assert_eq!((resume.from, resume.upto), (100, 100));
         assert!(resume.seen.is_empty() && resume.waiting.is_empty());
+    }
+
+    #[test]
+    fn a_worker_that_begins_anew_goes_on_where_it_was() {
+        let p = PushProgress::default();
+        p.start(100);
+        for at in [101, 102] {
+            p.begin(at);
+        }
+        p.done(102);
+        let resume = p.start(103).unwrap();
+        assert_eq!((resume.from, resume.upto), (100, 100));
+        assert_eq!(resume.seen, HashSet::from([102]));
     }
 
     #[test]

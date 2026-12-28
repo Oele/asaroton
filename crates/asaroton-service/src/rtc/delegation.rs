@@ -8,7 +8,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use asaroton_store::{DelegatedLeave, RtcParticipant, now_ts};
 
 use super::Place;
-use crate::{Services, lanes::Lanes};
+use crate::{Services, keep_going::keep_going, lanes::Lanes};
 
 /// How often the SFU is asked who is connected.
 const POLL_INTERVAL: Duration = Duration::from_secs(15);
@@ -48,7 +48,7 @@ const RECONNECT_GRACE_MS: i64 = 60 * 1000;
 /// SFU that is slow to answer about old calls holds up no leave.
 pub fn start_worker(services: Arc<Services>) {
     let cleaning = Arc::clone(&services);
-    tokio::spawn(async move {
+    keep_going("records of calls", cleaning, |cleaning| async move {
         tokio::time::sleep(FIRST_CLEANUP).await;
         loop {
             if let Err(e) = cleanup(&cleaning).await {
@@ -57,7 +57,7 @@ pub fn start_worker(services: Arc<Services>) {
             tokio::time::sleep(CLEANUP_INTERVAL).await;
         }
     });
-    tokio::spawn(async move {
+    keep_going("delegated leaves", services, |services| async move {
         let mut calls = Lanes::default();
         loop {
             if services.rtc.rooms().is_some()

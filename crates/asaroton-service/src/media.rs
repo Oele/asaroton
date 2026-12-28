@@ -8,7 +8,7 @@ use image::{ImageDecoder as _, metadata::Orientation};
 use ruma::{OwnedMxcUri, OwnedServerName, ServerName, UserId};
 use sha2::{Digest, Sha256};
 
-use crate::{Error, Result, Services, config::LegacyMedia};
+use crate::{Error, Result, Services, config::LegacyMedia, keep_going::keep_going};
 
 /// The largest file of another server that is fetched, in bytes, whatever users here may upload.
 pub const MAX_REMOTE_BYTES: usize = 100 * 1024 * 1024;
@@ -1494,7 +1494,7 @@ pub fn start_worker(services: Arc<Services>) {
         preview_pictures = mib(services.config.preview_pictures_max_bytes),
         "the most that copies of media take on disk, checked hourly"
     );
-    tokio::spawn(async move {
+    keep_going("copies of media", services, |services| async move {
         let mut hourly = tokio::time::Instant::now() + std::time::Duration::from_mins(5);
         loop {
             // Sooner when a copy that was stored made it due.

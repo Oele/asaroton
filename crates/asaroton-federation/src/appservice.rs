@@ -9,6 +9,7 @@ use std::{
 use asaroton_service::{
     Error as ServiceError, Result as ServiceResult, Services,
     appservice::{Appservice, RoomInterest},
+    keep_going::keep_going,
 };
 use ruma::{OwnedRoomId, RoomAliasId, RoomId, UserId};
 use serde_json::{Value, json};
@@ -167,9 +168,11 @@ pub fn start(services: &Arc<Services>) {
         if a.url.is_none() {
             continue;
         }
-        let services = Arc::clone(services);
-        let a = Arc::clone(a);
-        tokio::spawn(async move { worker(services, a).await });
+        keep_going(
+            format!("sending to application service {}", a.id),
+            (Arc::clone(services), Arc::clone(a)),
+            |(services, a)| worker(services, a),
+        );
     }
 }
 

@@ -2,7 +2,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use asaroton_service::Services;
+use asaroton_service::{Services, keep_going::keep_going};
 use asaroton_store::now_ts;
 use ruma::RoomId;
 
@@ -37,8 +37,8 @@ pub(crate) fn wait(usual: Duration) -> Duration {
 
 /// Start the hourly cleanup, and the daily one next to it: the first time that can take hours.
 pub(crate) fn start(services: Arc<Services>) {
-    tokio::spawn(remove_old_rows(Arc::clone(&services)));
-    tokio::spawn(async move {
+    keep_going("daily clean-up", Arc::clone(&services), remove_old_rows);
+    keep_going("hourly clean-up", services, |services| async move {
         tokio::time::sleep(wait(FIRST_RUN)).await;
         loop {
             run(&services).await;

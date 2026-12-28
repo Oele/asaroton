@@ -9,7 +9,7 @@ use asaroton_store::{Membership, StoredEvent, now_ts};
 use ruma::{OwnedEventId, OwnedUserId, RoomId, UserId, events::room::member::MembershipState};
 
 use super::timeline::membership_of;
-use crate::{Result, Services, sync::SyncToken};
+use crate::{Result, Services, keep_going::keep_going, sync::SyncToken};
 
 /// A client or an application service that stays away longer keeps the room.
 const KEPT_MS: i64 = 90 * 24 * 3600 * 1000;
@@ -112,7 +112,7 @@ impl Services {
 
 /// Forgets the rooms that went long ago.
 pub fn start_worker(services: Arc<Services>) {
-    tokio::spawn(async move {
+    keep_going("old deleted rooms", services, |services| async move {
         loop {
             match services.store.prune_gone_rooms(now_ts() - KEPT_MS).await {
                 Ok(0) => {}

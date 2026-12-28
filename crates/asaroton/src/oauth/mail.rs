@@ -1,6 +1,6 @@
 use std::time::{Duration, SystemTime};
 
-use asaroton_service::{config::EmailSettings, email};
+use asaroton_service::{config::EmailSettings, email, keep_going::go_on};
 use lithostroton::{EmailCode, HostError, page_language};
 use tokio::sync::mpsc;
 
@@ -31,29 +31,32 @@ pub(super) struct Permit {
     language: &'static str,
 }
 
+async fn deliver(settings: &EmailSettings, message: &Message) {
+    for attempt in 0..2 {
+        let Ok(time_left) = message.expires_at.duration_since(SystemTime::now()) else {
+            return;
+        };
+        let send = email::send(settings, &message.address, &message.subject, &message.body);
+        if matches!(
+            tokio::time::timeout(time_left.min(Duration::from_secs(30)), send).await,
+            Ok(Ok(()))
+        ) {
+            return;
+        }
+        if attempt == 0 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        } else {
+            tracing::warn!("could not deliver an OAuth email before retry limit");
+        }
+    }
+}
+
 impl MailQueue {
     pub(super) fn new(settings: EmailSettings, server: String) -> Self {
         let (sender, mut receiver) = mpsc::channel::<Message>(128);
         tokio::spawn(async move {
             while let Some(message) = receiver.recv().await {
-                for attempt in 0..2 {
-                    let Ok(time_left) = message.expires_at.duration_since(SystemTime::now()) else {
-                        break;
-                    };
-                    let send =
-                        email::send(&settings, &message.address, &message.subject, &message.body);
-                    if matches!(
-                        tokio::time::timeout(time_left.min(Duration::from_secs(30)), send).await,
-                        Ok(Ok(()))
-                    ) {
-                        break;
-                    }
-                    if attempt == 0 {
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                    } else {
-                        tracing::warn!("could not deliver an OAuth email before retry limit");
-                    }
-                }
+                go_on("an OAuth email", deliver(&settings, &message)).await;
             }
         });
         Self { sender, server }

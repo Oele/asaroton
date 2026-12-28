@@ -20,6 +20,7 @@
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use asaroton_core::{Pdu, auth, room_version};
+use asaroton_service::keep_going::keep_going;
 use asaroton_store::{AwaitingAuth, now_ts};
 use ruma::{EventId, OwnedEventId, OwnedServerName, RoomId, room_version_rules::RoomVersionRules};
 
@@ -61,7 +62,7 @@ pub(crate) fn start(fed: &Arc<Federation>) {
     // Often enough to honour a short first delay, and no more than once a minute.
     let round =
         (fed.first_recheck_delay() / 2).clamp(Duration::from_secs(1), Duration::from_mins(1));
-    tokio::spawn(async move {
+    keep_going("events that were set aside", fed, move |fed| async move {
         loop {
             tokio::time::sleep(round).await;
             if let Err(e) = fed.recheck_due().await {

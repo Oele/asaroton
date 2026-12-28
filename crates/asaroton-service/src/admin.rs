@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use crate::{
     Error, Result, Services,
     admin_tasks::AdminTask,
+    keep_going::keep_going,
     rooms::{LocalEvent, membership::join_rule, pipeline::RoomContext, power},
 };
 
@@ -542,16 +543,20 @@ pub fn start_retention(
     interval: Duration,
     policy: RetentionPolicy,
 ) {
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(interval).await;
-            match services.apply_retention_policies(&policy).await {
-                Ok(0) => {}
-                Ok(n) => tracing::info!(events = n, "retention purged old events"),
-                Err(e) => tracing::warn!(error = %e, "retention pass failed"),
+    keep_going(
+        "retention",
+        (services, policy),
+        move |(services, policy)| async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                match services.apply_retention_policies(&policy).await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(events = n, "retention purged old events"),
+                    Err(e) => tracing::warn!(error = %e, "retention pass failed"),
+                }
             }
-        }
-    });
+        },
+    );
 }
 
 #[cfg(test)]

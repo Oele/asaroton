@@ -29,6 +29,7 @@ mod error;
 pub mod fan_out;
 pub mod federation_hooks;
 pub mod invite_filter;
+pub mod keep_going;
 mod known_clients;
 pub mod lanes;
 pub mod media;

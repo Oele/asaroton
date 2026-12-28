@@ -26,6 +26,7 @@ use std::{
 };
 
 use asaroton_core::canonical;
+use asaroton_service::keep_going::keep_going;
 use asaroton_store::{DestinationState, KEPT_PDU, OutboxItem, OutboxKind, Ts, now_ts};
 use dashmap::DashMap;
 use parking_lot::Mutex;
@@ -143,11 +144,11 @@ impl SenderHandle {
             .entry(destination.to_owned())
             .or_insert_with(|| {
                 let wake = Arc::new(Wake::default());
-                tokio::spawn(worker(
-                    Arc::clone(fed),
-                    destination.to_owned(),
-                    Arc::clone(&wake),
-                ));
+                keep_going(
+                    format!("sending to {destination}"),
+                    (Arc::clone(fed), destination.to_owned(), Arc::clone(&wake)),
+                    |(fed, destination, wake)| worker(fed, destination, wake),
+                );
                 wake
             })
             .clone();

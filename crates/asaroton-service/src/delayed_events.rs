@@ -9,7 +9,10 @@ use ruma::{DeviceId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use crate::{Error, Result, Services, lanes::Lanes, rooms::pipeline::MAX_CONTENT_BYTES};
+use crate::{
+    Error, Result, Services, keep_going::keep_going, lanes::Lanes,
+    rooms::pipeline::MAX_CONTENT_BYTES,
+};
 
 /// The longest delay accepted: 24 hours.
 pub const MAX_DELAY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -592,7 +595,7 @@ async fn look(services: &Services) -> Result<(Vec<DueDelayedEvent>, Duration)> {
 /// sent and cancelled ones it keeps. It sends to several rooms at the same time, and in order to
 /// each.
 pub fn start_worker(services: Arc<Services>) {
-    tokio::spawn(async move {
+    keep_going("delayed events", services, |services| async move {
         let mut last_prune: Option<Instant> = None;
         let mut sending: Lanes<(OwnedRoomId, OwnedUserId), Vec<(Later, Duration)>> =
             Lanes::default();

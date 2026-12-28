@@ -32,6 +32,7 @@ use std::{
 use asaroton_service::{
     Notification, Result as ServiceResult, Services,
     invite_filter::InviteDecision,
+    keep_going::{go_on, keep_going},
     places::Places,
     push_progress::{MAX_AGE, PusherKey, Resume, time_left},
 };
@@ -49,7 +50,11 @@ use tokio::{
 use crate::outbound::Outbound;
 
 pub fn start(services: Arc<Services>, outbound: Outbound) {
-    tokio::spawn(async move { worker(services, outbound).await });
+    keep_going(
+        "notifications",
+        (services, outbound),
+        |(services, outbound)| worker(services, outbound),
+    );
 }
 
 /// How many notifications wait for one pusher at most. When a gateway falls this far behind,
@@ -417,7 +422,8 @@ impl Pushing {
                 PushJob::Number => Instant::now() + MAX_AGE,
             };
             let attempt = || async {
-                match &job {
+                let sent = async {
+                    match &job {
                 PushJob::Event(pusher, notification) => {
                     let body = &notification.body;
                     let delivery = deliver(self, pusher, body, Some(notification)).await;
@@ -431,6 +437,10 @@ impl Pushing {
                     not_read(&e)
                 }),
             }
+                };
+                go_on("a notification", sent)
+                    .await
+                    .unwrap_or(Delivery::Dropped)
             };
             if !pauses.deliver(until, closing.begun(), attempt).await {
                 progress.give_up(key);
@@ -685,13 +695,11 @@ async fn worker(services: Arc<Services>, outbound: Outbound) {
     };
     let (catch_up, catch_ups) = mpsc::unbounded_channel();
     tokio::spawn(catch_up_worker(pushing.clone(), catch_ups));
-    let numbers = pushing.clone();
-    tokio::spawn(async move {
+    let numbers = async {
         loop {
-            let users = numbers.services.badges.settled().await;
-            numbers.look_at_numbers(users);
+            pushing.look_at_numbers(services.badges.settled().await);
         }
-    });
+    };
     let rx = services.notifier.subscribe();
     let Ok(floor) = newest_event(&services).await else {
         services.push_progress.leave_rest();
@@ -730,13 +738,17 @@ async fn worker(services: Arc<Services>, outbound: Outbound) {
         claims: Arc::clone(&pushing.claims),
     };
     // Several events at a time, their notifications queued in the order of the events.
-    futures::stream::unfold(live, |mut live| async move {
+    let events = futures::stream::unfold(live, |mut live| async move {
         let next = live.next().await?;
         Some((next, live))
     })
     .map(|(room_id, at, users)| {
         let services = Arc::clone(&services);
-        async move { (at, handle_event(&services, &room_id, at, &users).await) }
+        async move {
+            let pushes = handle_event(&services, &room_id, at, &users);
+            let pushes = go_on("the notifications of an event", pushes).await;
+            (at, pushes.unwrap_or_else(|| Ok(Vec::new())))
+        }
     })
     .buffered(PARALLEL)
     .for_each(|(at, pushes)| {
@@ -750,8 +762,11 @@ async fn worker(services: Arc<Services>, outbound: Outbound) {
             Err(Stopping) => services.push_progress.leave_rest(),
         }
         std::future::ready(())
-    })
-    .await;
+    });
+    tokio::select! {
+        () = events => {}
+        () = numbers => {}
+    }
 }
 
 /// Works through the catch-ups the live worker hands over, one after the other.
@@ -762,11 +777,14 @@ async fn catch_up_worker(pushing: Pushing, mut jobs: mpsc::UnboundedReceiver<Cat
         refreshed: None,
     };
     while let Some(job) = jobs.recv().await {
-        let caught_up = match with_pushers.refresh(&pushing.services).await {
-            Ok(()) => catch_up(&pushing, &job, &with_pushers.users).await,
-            stopping => stopping,
+        let caught_up = async {
+            with_pushers.refresh(&pushing.services).await?;
+            catch_up(&pushing, &job, &with_pushers.users).await
         };
-        if caught_up.is_err() {
+        if go_on("catching up with notifications", caught_up)
+            .await
+            .is_some_and(|caught_up| caught_up.is_err())
+        {
             pushing.services.push_progress.leave_rest();
             return;
         }
@@ -815,9 +833,12 @@ async fn catch_up(
         let mut found = futures::stream::iter(todo)
             .map(|(ev, until)| async move {
                 let room_id = ev.pdu.room_id().to_owned();
-                let pushes = pushes_for_event(services, &room_id, &ev, with_pushers, until).await?;
-                let pushes = job.still_wanted(services, &ev, pushes).await?;
-                Ok::<_, Stopping>((ev.stream_ordering, pushes))
+                let pushes = async {
+                    let pushes = pushes_for_event(services, &room_id, &ev, with_pushers, until);
+                    job.still_wanted(services, &ev, pushes.await?).await
+                };
+                let pushes = go_on("the notifications of an event", pushes).await;
+                Ok::<_, Stopping>((ev.stream_ordering, pushes.transpose()?.unwrap_or_default()))
             })
             .buffered(PARALLEL);
         while let Some(found) = found.next().await {

@@ -13,7 +13,7 @@ use ruma::{
 use serde_json::Value;
 
 use super::power::StatePdus;
-use crate::{Error, Result, Services};
+use crate::{Error, Result, Services, keep_going::keep_going};
 
 /// The rooms that the worker is to look at: guests may have to leave them.
 #[derive(Debug, Default)]
@@ -113,7 +113,7 @@ impl Services {
 pub fn start_worker(services: Arc<Services>) {
     const RETRY: Duration = Duration::from_secs(5);
     const LONGEST_RETRY: Duration = Duration::from_secs(3600);
-    tokio::spawn(async move {
+    keep_going("guests", services, |services| async move {
         loop {
             match services.store.joined_guests(None).await {
                 Ok(guests) => {

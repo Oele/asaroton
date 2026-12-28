@@ -9,7 +9,7 @@ use std::{
 use dashmap::DashMap;
 use ruma::{OwnedRoomId, OwnedUserId, RoomId, UserId};
 
-use crate::{Notification, Services};
+use crate::{Notification, Services, keep_going::keep_going};
 
 /// Typing state of every room with at least one typing user.
 #[derive(Debug)]
@@ -161,7 +161,7 @@ impl Services {
 /// carries no timeout, so a server that is never told keeps showing the user as typing for as
 /// long as it likes.
 pub fn start_worker(services: std::sync::Arc<Services>) {
-    tokio::spawn(async move {
+    keep_going("typing notices", services, |services| async move {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
             let stopped = services.typing.expire(Instant::now());

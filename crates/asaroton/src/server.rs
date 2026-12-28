@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 use anyhow::Context;
 use asaroton_api::App;
 use asaroton_federation::{Federation, FederationConfig, hooks::Hooks};
-use asaroton_service::{Services, config::LegacyMedia};
+use asaroton_service::{Services, config::LegacyMedia, keep_going::keep_going};
 use asaroton_store::{DynStore, EventStore, MediaStore, PostgresStore, Store, UserStore};
 use tracing_subscriber::{EnvFilter, Layer as _, layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -980,38 +980,42 @@ fn keep_saving(
     services: &Arc<Services>,
     data_dir: &std::path::Path,
     name: &'static str,
-    mut changes: tokio::sync::watch::Receiver<()>,
+    changes: tokio::sync::watch::Receiver<()>,
     snapshot: fn(&Services) -> Vec<u8>,
 ) -> tokio::task::JoinHandle<()> {
-    let (services, data_dir) = (Arc::clone(services), data_dir.to_owned());
-    tokio::spawn(async move {
-        let mut failing = false;
-        loop {
-            tokio::select! {
-                changed = changes.changed() => if changed.is_err() { return },
-                () = services.closing.begun() => return,
+    let with = (Arc::clone(services), data_dir.to_owned(), changes);
+    keep_going(
+        name,
+        with,
+        move |(services, data_dir, mut changes)| async move {
+            let mut failing = false;
+            loop {
+                tokio::select! {
+                    changed = changes.changed() => if changed.is_err() { return },
+                    () = services.closing.begun() => return,
+                }
+                let (bytes, dir) = (snapshot(&services), data_dir.clone());
+                // Not forced to the disk: a crash of the server leaves the file as it is.
+                let written =
+                    tokio::task::spawn_blocking(move || write_whole(&dir, name, &bytes, false));
+                let error = match written.await {
+                    Ok(Ok(())) => None,
+                    Ok(Err(e)) => Some(e.to_string()),
+                    Err(e) => Some(e.to_string()),
+                };
+                if let Some(error) = &error
+                    && !failing
+                {
+                    tracing::warn!(%error, file = name, "could not save how far the work is; a crash would leave some of it undone");
+                }
+                failing = error.is_some();
+                tokio::select! {
+                    () = tokio::time::sleep(SAVED_EVERY) => {}
+                    () = services.closing.begun() => return,
+                }
             }
-            let (bytes, dir) = (snapshot(&services), data_dir.clone());
-            // Not forced to the disk: a crash of the server leaves the file as it is.
-            let written =
-                tokio::task::spawn_blocking(move || write_whole(&dir, name, &bytes, false));
-            let error = match written.await {
-                Ok(Ok(())) => None,
-                Ok(Err(e)) => Some(e.to_string()),
-                Err(e) => Some(e.to_string()),
-            };
-            if let Some(error) = &error
-                && !failing
-            {
-                tracing::warn!(%error, file = name, "could not save how far the work is; a crash would leave some of it undone");
-            }
-            failing = error.is_some();
-            tokio::select! {
-                () = tokio::time::sleep(SAVED_EVERY) => {}
-                () = services.closing.begun() => return,
-            }
-        }
-    })
+        },
+    )
 }
 
 /// Writes `bytes` to `data_dir/name`: to a temporary file first, renamed once it is written (and

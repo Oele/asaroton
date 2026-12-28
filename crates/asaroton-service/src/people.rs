@@ -29,7 +29,7 @@ use futures::{StreamExt, TryStreamExt};
 use ruma::{OwnedRoomId, OwnedUserId, RoomId, UserId};
 use tokio::sync::{Semaphore, watch};
 
-use crate::{Error, Result, Services};
+use crate::{Error, Result, Services, keep_going::keep_going};
 
 /// How often the text is brought up to date when nobody searches, so that who does has little to
 /// wait for.
@@ -286,7 +286,7 @@ async fn change<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) ->
 
 /// Reads the open rooms in, and follows them: when somebody searches, and now and then.
 pub fn start_worker(services: Arc<Services>) {
-    tokio::spawn(async move {
+    keep_going("user directory", services, |services| async move {
         let started = Instant::now();
         let mut kept = Kept::default();
         let mut asked = services.people.asked.subscribe();

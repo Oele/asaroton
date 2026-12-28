@@ -49,7 +49,7 @@ mod visitors;
 
 use std::sync::Arc;
 
-use asaroton_service::Services;
+use asaroton_service::{Services, keep_going::keep_going};
 
 pub use error::{Error, Result};
 pub use for_servers::event_for_servers;
@@ -231,49 +231,53 @@ impl Federation {
         start_local_workers(&fed.services, fed.outbound.clone());
         // Keep the event cache bounded.
         let cache_owner = Arc::clone(&fed);
-        tokio::spawn(async move {
-            let mut rounds = 0u32;
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(300)).await;
-                rounds += 1;
-                if rounds.is_multiple_of(12) {
-                    cache_owner.report_events_for_foreign_rooms();
+        keep_going(
+            "bounds of the caches",
+            cache_owner,
+            |cache_owner| async move {
+                let mut rounds = 0u32;
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+                    rounds += 1;
+                    if rounds.is_multiple_of(12) {
+                        cache_owner.report_events_for_foreign_rooms();
+                    }
+                    cache_owner.event_cache.look_after();
+                    cache_owner.state_after_cache.clear();
+                    cache_owner
+                        .state_lacks
+                        .retain(|_, at| at.elapsed() < std::time::Duration::from_hours(24));
+                    cache_owner
+                        .auth_misses
+                        .retain(|_, at| at.elapsed() < receive::AUTH_MISS_TTL);
+                    cache_owner
+                        .key_misses
+                        .retain(|_, at| at.elapsed() < keys::KEY_MISS_TTL);
+                    cache_owner
+                        .search_pauses
+                        .retain(|_, pause| pause.until > std::time::Instant::now());
+                    cache_owner
+                        .silent_servers
+                        .retain(|_, at| at.elapsed() < keys::SILENT_TTL);
+                    cache_owner
+                        .media_failures
+                        .retain(|_, at| at.elapsed() < hooks::MEDIA_FAILURE_TTL);
+                    cache_owner.late_state.retain(|_, late| {
+                        late.since.elapsed() < std::time::Duration::from_hours(24)
+                    });
+                    cache_owner.visitors.prune();
+                    cache_owner.discovery.prune();
+                    cache_owner.notary.prune();
+                    cache_owner
+                        .policy_down
+                        .retain(|_, at| at.elapsed() < std::time::Duration::from_mins(5));
+                    cache_owner.device_lists.prune();
+                    cache_owner
+                        .failed_transactions
+                        .prune(std::time::Instant::now());
                 }
-                cache_owner.event_cache.look_after();
-                cache_owner.state_after_cache.clear();
-                cache_owner
-                    .state_lacks
-                    .retain(|_, at| at.elapsed() < std::time::Duration::from_hours(24));
-                cache_owner
-                    .auth_misses
-                    .retain(|_, at| at.elapsed() < receive::AUTH_MISS_TTL);
-                cache_owner
-                    .key_misses
-                    .retain(|_, at| at.elapsed() < keys::KEY_MISS_TTL);
-                cache_owner
-                    .search_pauses
-                    .retain(|_, pause| pause.until > std::time::Instant::now());
-                cache_owner
-                    .silent_servers
-                    .retain(|_, at| at.elapsed() < keys::SILENT_TTL);
-                cache_owner
-                    .media_failures
-                    .retain(|_, at| at.elapsed() < hooks::MEDIA_FAILURE_TTL);
-                cache_owner
-                    .late_state
-                    .retain(|_, late| late.since.elapsed() < std::time::Duration::from_hours(24));
-                cache_owner.visitors.prune();
-                cache_owner.discovery.prune();
-                cache_owner.notary.prune();
-                cache_owner
-                    .policy_down
-                    .retain(|_, at| at.elapsed() < std::time::Duration::from_mins(5));
-                cache_owner.device_lists.prune();
-                cache_owner
-                    .failed_transactions
-                    .prune(std::time::Instant::now());
-            }
-        });
+            },
+        );
         Ok(fed)
     }
 

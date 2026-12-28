@@ -10,7 +10,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use asaroton_store::{Membership, UnfinishedDeparture, now_ts};
 use ruma::{OwnedUserId, UserId, events::room::member::MembershipState};
 
-use crate::{Result, Services};
+use crate::{Result, Services, keep_going::keep_going};
 
 /// How long the request waits for it. Longer only when other servers keep it waiting, or with
 /// very many rooms: it then goes on without the request.
@@ -140,7 +140,7 @@ impl Services {
 
 /// Finishes the deactivations that are not, those from before the start first.
 pub fn start_worker(services: Arc<Services>) {
-    tokio::spawn(async move {
+    keep_going("deactivations", services, |services| async move {
         let mut tried: HashMap<OwnedUserId, u32> = HashMap::new();
         let mut pause = RETRY;
         loop {

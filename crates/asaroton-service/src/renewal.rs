@@ -7,7 +7,7 @@ use ruma::{OwnedUserId, UserId};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::{Error, Result, Services};
+use crate::{Error, Result, Services, keep_going::keep_going};
 
 /// The administrator explicitly enrolls individual accounts. Existing accounts keep their lifetime.
 #[derive(Clone, Debug, Deserialize)]
@@ -118,7 +118,7 @@ pub fn start_worker(s: Arc<Services>) {
     if !s.renewal_mail_enabled() {
         return;
     }
-    tokio::spawn(async move {
+    keep_going("reminders to renew accounts", s, |s| async move {
         loop {
             let now = now_ts();
             let before = s

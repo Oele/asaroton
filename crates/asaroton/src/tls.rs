@@ -13,6 +13,7 @@ use std::{
 };
 
 use anyhow::Context as _;
+use asaroton_service::keep_going::keep_going;
 use axum_server::tls_rustls::RustlsConfig;
 use futures::StreamExt as _;
 use rustls::{ServerConfig, pki_types::pem::PemObject as _};
@@ -133,40 +134,45 @@ pub fn reload_when_changed(
     every: Duration,
     listener: &'static str,
 ) -> AbortOnDrop {
-    AbortOnDrop(tokio::spawn(async move {
-        let mut watch = CertWatch::new(loaded);
-        let mut looks = tokio::time::interval(every);
-        looks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // The first tick is at once; the files were read just now.
-        looks.tick().await;
-        loop {
+    let with = (tls, cert, key);
+    AbortOnDrop(keep_going(
+        "TLS certificate",
+        with,
+        move |(tls, cert, key)| async move {
+            let mut watch = CertWatch::new(loaded);
+            let mut looks = tokio::time::interval(every);
+            looks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // The first tick is at once; the files were read just now.
             looks.tick().await;
-            if !watch.look(FileStamps::of(&cert, &key)) {
-                continue;
-            }
-            match tls.reload_from_pem_file(&cert, &key).await {
-                Ok(()) => {
-                    watch.loaded();
-                    tracing::info!(
-                        listener,
-                        cert = %cert.display(),
-                        key = %key.display(),
-                        "loaded the changed TLS certificate; new connections get it"
-                    );
+            loop {
+                looks.tick().await;
+                if !watch.look(FileStamps::of(&cert, &key)) {
+                    continue;
                 }
-                Err(e) => {
-                    watch.failed();
-                    tracing::warn!(
-                        listener,
-                        cert = %cert.display(),
-                        key = %key.display(),
-                        error = %e,
-                        "the TLS certificate or key changed but cannot be loaded; still serving the previous one"
-                    );
+                match tls.reload_from_pem_file(&cert, &key).await {
+                    Ok(()) => {
+                        watch.loaded();
+                        tracing::info!(
+                            listener,
+                            cert = %cert.display(),
+                            key = %key.display(),
+                            "loaded the changed TLS certificate; new connections get it"
+                        );
+                    }
+                    Err(e) => {
+                        watch.failed();
+                        tracing::warn!(
+                            listener,
+                            cert = %cert.display(),
+                            key = %key.display(),
+                            error = %e,
+                            "the TLS certificate or key changed but cannot be loaded; still serving the previous one"
+                        );
+                    }
                 }
             }
-        }
-    }))
+        },
+    ))
 }
 
 // ---------------------------------------------------------------- ACME

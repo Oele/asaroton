@@ -37,7 +37,7 @@ use ruma::{
 };
 use serde_json::{Value, json};
 
-use crate::{Notification, Services};
+use crate::{Notification, Services, keep_going::keep_going};
 
 /// A device that has not synced for this long no longer counts towards its user's presence.
 pub const DEVICE_TTL_MS: i64 = 5 * 60 * 1000;
@@ -708,7 +708,7 @@ fn presence_update(user: &UserId, entry: &PresenceEntry, now: i64) -> Value {
 /// offline once none of their devices sync any more, and users of other servers once their
 /// servers went silent about them (see [`REMOTE_TIMEOUT_MS`]).
 pub fn start_worker(services: Arc<Services>) {
-    tokio::spawn(async move {
+    keep_going("presence", services, |services| async move {
         let mut tick: u32 = 0;
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
