@@ -746,18 +746,44 @@ impl FederationClient {
         InboundKeys(xm, keys): InboundKeys,
         request: &http::Request<&[u8]>,
     ) -> Result<OwnedServerName> {
-        xm.verify_http_request(request, &self.services.config.server_name, &keys)
-            .map_err(|e| match e {
-                // Nothing to sign: the body is no canonical JSON, which has no fractions.
-                XMatrixVerificationError::Signature(ruma::signatures::VerificationError::Json(
-                    e,
-                )) => asaroton_service::Error::bad_json(format!(
-                    "The request body is not canonical JSON: {e}"
-                ))
-                .into(),
-                e => Error::Unauthorized(format!("bad request signature: {e}")),
-            })?;
+        use ruma::signatures::VerificationError;
+
+        let us = &self.services.config.server_name;
+        let bad = |e: String| Error::Unauthorized(format!("bad request signature: {e}"));
+        match xm.verify_http_request(request, us, &keys) {
+            Ok(()) => {}
+            // The body is no canonical JSON.
+            Err(XMatrixVerificationError::Signature(VerificationError::Json(e))) => {
+                // The parts of a transaction are looked at one by one, and one that is not to be
+                // had holds up none of the others.
+                let written = is_transaction(request)
+                    .then(|| std::str::from_utf8(request.body()).ok())
+                    .flatten()
+                    .and_then(|body| asaroton_core::as_written::canonical(body).ok());
+                let Some(written) = written else {
+                    return Err(asaroton_service::Error::bad_json(format!(
+                        "The request body is not canonical JSON: {e}"
+                    ))
+                    .into());
+                };
+                verify_text(&xm, &keys, &written, request, us).map_err(|e| bad(e.to_string()))?;
+            }
+            Err(e) => return Err(bad(e.to_string())),
+        }
         Ok(xm.origin)
+    }
+
+    /// Whether the request brings a transaction with a signature over its body as it is, which
+    /// is so when the body was sent as canonical JSON has it. Nothing of it is read as values.
+    pub fn is_signed_as_sent(
+        &self,
+        InboundKeys(xm, keys): &InboundKeys,
+        request: &http::Request<&[u8]>,
+    ) -> bool {
+        let us = &self.services.config.server_name;
+        is_transaction(request)
+            && std::str::from_utf8(request.body())
+                .is_ok_and(|body| verify_text(xm, keys, body, request, us).is_ok())
     }
 
     /// The keys to verify an incoming request with.
@@ -780,9 +806,54 @@ impl FederationClient {
     }
 }
 
+/// Whether the request brings a transaction.
+fn is_transaction(request: &http::Request<&[u8]>) -> bool {
+    request
+        .uri()
+        .path()
+        .starts_with("/_matrix/federation/v1/send/")
+}
+
+/// Verifies the signature of a request over `content`, its body as canonical JSON has it.
+fn verify_text(
+    xm: &XMatrix,
+    keys: &ruma::signatures::PublicKeyMap,
+    content: &str,
+    request: &http::Request<&[u8]>,
+    destination: &ServerName,
+) -> std::result::Result<(), ruma::signatures::VerificationError> {
+    use ruma::signatures::{VerificationError, verify_canonical_json_bytes};
+
+    let key = (keys.get(xm.origin.as_str()))
+        .and_then(|keys| keys.get(xm.key.as_str()))
+        .ok_or_else(|| VerificationError::NoPublicKeysForEntity(xm.origin.to_string()))?;
+    let uri = request
+        .uri()
+        .path_and_query()
+        .map_or("", |uri| uri.as_str());
+    let method = request.method().as_str();
+    let [destination, method, origin, uri] =
+        [destination.as_str(), method, xm.origin.as_str(), uri].map(serde_json::Value::from);
+    let signed = format!(
+        r#"{{"content":{content},"destination":{destination},"method":{method},"origin":{origin},"uri":{uri}}}"#
+    );
+    verify_canonical_json_bytes(
+        &xm.key.algorithm(),
+        key.as_bytes(),
+        xm.sig.as_bytes(),
+        signed.as_bytes(),
+    )
+}
+
 /// Who an incoming request says it is from, and the keys of that server.
 #[derive(Debug)]
 pub struct InboundKeys(XMatrix, ruma::signatures::PublicKeyMap);
+
+impl InboundKeys {
+    pub(crate) fn origin(&self) -> &ServerName {
+        &self.0.origin
+    }
+}
 
 #[cfg(test)]
 mod tests {

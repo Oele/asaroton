@@ -939,6 +939,11 @@ of port 8448 (the federation listener can then be disabled). Proxy `/_matrix`, `
 WebSocket upgrades through on `/_matrix` if calls are enabled (Apache: `upgrade=websocket` on the
 `ProxyPass`; nginx: `proxy_http_version 1.1` and the `Upgrade`/`Connection` headers).
 
+Let the proxy pass on bodies of up to 50 MiB for `/_matrix/federation/v1/send` (nginx:
+`client_max_body_size 50m`; without it the limit is 1 MB). With a lower limit the proxy answers a
+large transaction with 413, and the other server, such as a Synapse, sends the same one again and
+again, and nothing else until it is taken.
+
 Before enabling `rate_limiting.trust_x_forwarded_for`, make the proxy the only public route
 to **both** Matrix listeners. Asaroton uses the last address in `X-Forwarded-For` for rate
 limits and, if enabled, request logging. Configure the internet-facing proxy to set or

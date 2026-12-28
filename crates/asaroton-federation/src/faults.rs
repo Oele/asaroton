@@ -6,7 +6,7 @@
 //! it anywhere (in the content of a to-device message, say), then fails with a store error
 //! the first N times it is taken in, as if the database had not answered in time: the event
 //! when it is processed (also when it was fetched as a missing prev event), the EDU before it
-//! is applied.
+//! is applied. With `"asaroton_test_panic": true` it panics there instead.
 
 /// The environment variable that switches it on.
 pub(crate) const ENV: &str = "ASAROTON_TEST_LOCAL_FAILURES";
@@ -22,6 +22,7 @@ mod on {
     use crate::Error;
 
     const MARKER: &str = "asaroton_test_fail_locally";
+    const PANIC: &str = "asaroton_test_panic";
 
     /// How often each event or EDU has failed so far; `None` when switched off.
     static FAILED: LazyLock<Option<DashMap<String, u64>>> =
@@ -52,6 +53,7 @@ mod on {
     /// the marker and has not failed as often as that asks for.
     pub(crate) fn injected(key: &str, json: &str) -> Option<Error> {
         let failed = FAILED.as_ref()?;
+        assert!(!json.contains(PANIC), "a panic made on purpose ({ENV})");
         if !json.contains(MARKER) {
             return None;
         }

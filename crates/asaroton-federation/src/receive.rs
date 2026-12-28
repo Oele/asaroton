@@ -28,7 +28,7 @@ use asaroton_service::{
 use asaroton_store::{
     CurrentStateDelta, EventState, Membership, PersistEvent, StateGroupId, StoredEvent,
 };
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use ruma::{
     CanonicalJsonObject, OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomId,
     RoomVersionId, ServerName,
@@ -66,6 +66,10 @@ pub(crate) const MAX_ID_BYTES: usize = 255;
 const MAX_FETCHED_MEMORY: usize = 1024 * 1024 * 1024;
 /// What the contents of one to-device message may take in memory together.
 const MAX_TO_DEVICE_MEMORY: usize = 32 * 1024 * 1024;
+/// How deep an EDU may be nested: the content of a to-device message as deep as one of our users.
+const MAX_EDU_LEVELS: usize = asaroton_core::canonical::MAX_LEVELS + 4;
+/// What one EDU may take in memory.
+const MAX_EDU_MEMORY: usize = 64 * 1024 * 1024;
 /// Users of one presence EDU that are looked up at most (see `PresenceMap::has_room_for`).
 const MAX_PRESENCE_LOOKUPS: usize = 100;
 /// State entries that the cached answers to `/state_ids` hold together at most.
@@ -310,6 +314,33 @@ fn group_pdus(origin: &ServerName, pdus: Vec<Box<serde_json::value::RawValue>>) 
     by_room
 }
 
+/// Why an EDU is not taken in, whatever it is about.
+fn unfit(edu: &str) -> Option<&'static str> {
+    use asaroton_core::{
+        as_written::reads_one_way,
+        canonical::{levels, memory_as_values},
+    };
+    if edu.contains("\\u0000") {
+        // It cannot be stored in the JSON columns EDUs end up in (tracker issue 67).
+        Some("it has a NUL character")
+    } else if levels(edu.as_bytes()) > MAX_EDU_LEVELS {
+        Some("it is nested too deep")
+    } else if memory_as_values(edu.as_bytes()) > MAX_EDU_MEMORY {
+        Some("it holds too many values")
+    } else if !reads_one_way(edu) {
+        Some("an object in it has a key twice, or a text half a character")
+    } else {
+        None
+    }
+}
+
+/// Takes in one event or EDU of a transaction. If that panics, only this one is not taken in: the
+/// other server would get no answer, and send all of them again and again.
+async fn unless_it_panics<T>(taking_in: impl Future<Output = Result<T>>) -> Result<T> {
+    let done = std::panic::AssertUnwindSafe(taking_in).catch_unwind().await;
+    done.unwrap_or_else(|_| Err(Error::Protocol("this server failed on it".into())))
+}
+
 /// A local error that met a transaction: where (an event ID, an EDU type) and what.
 #[derive(Debug)]
 struct LocalFailure {
@@ -520,9 +551,13 @@ impl Federation {
                             .and_then(|e| e.as_str())
                             .and_then(|s| OwnedEventId::try_from(s).ok())
                     });
-                match self
-                    .handle_incoming_pdu(origin, &room_id, obj, &mut allowance)
-                    .await
+                match unless_it_panics(self.handle_incoming_pdu(
+                    origin,
+                    &room_id,
+                    obj,
+                    &mut allowance,
+                ))
+                .await
                 {
                     // An event that fails the auth rules is kept as rejected, which is a
                     // normal outcome rather than a failure to process it (as in the reference
@@ -576,10 +611,8 @@ impl Federation {
 
         for edu in edus {
             let json = edu.json().get();
-            // A NUL character cannot be stored in the JSON columns EDUs end up in; such an
-            // EDU is dropped here rather than failing in the database (tracker issue 67).
-            if json.contains("\\u0000") {
-                tracing::debug!(%origin, "ignoring an EDU with a NUL character");
+            if let Some(why) = unfit(json) {
+                tracing::debug!(%origin, why, "leaving out an EDU");
                 continue;
             }
             let edu = match edu.deserialize() {
@@ -590,10 +623,13 @@ impl Federation {
                 }
             };
             let kind = edu_type(&edu);
-            let done = match crate::faults::injected(json, json) {
-                Some(e) => Err(e),
-                None => self.handle_edu(origin, edu).await,
-            };
+            let done = unless_it_panics(async {
+                match crate::faults::injected(json, json) {
+                    Some(e) => Err(e),
+                    None => self.handle_edu(origin, edu).await,
+                }
+            })
+            .await;
             if let Err(e) = done {
                 if e.is_local() {
                     let failure = LocalFailure {
@@ -3161,8 +3197,13 @@ impl Federation {
                             tracing::info!(%origin, "not taking in the rest of a to-device message that is too large");
                             break;
                         }
-                        if let Ok(v) = serde_json::from_str(json) {
-                            m.insert(key, v);
+                        match serde_json::from_str(json) {
+                            Ok(v) if asaroton_core::canonical::numbers_are_short(&v) => {
+                                m.insert(key, v);
+                            }
+                            _ => {
+                                tracing::debug!(%origin, %user, "not taking in a to-device message that cannot be stored as it is");
+                            }
                         }
                     }
                     messages.insert(user, m);

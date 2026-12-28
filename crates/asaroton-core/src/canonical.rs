@@ -11,8 +11,13 @@ use crate::{Error, Result};
 
 /// Memory that an object of one key takes at least, whatever its text takes.
 const OBJECT: usize = 640;
+/// The same for an array of one value: it has room for four, and is there twice while a request is
+/// checked.
+const ARRAY: usize = 288;
 /// Memory that any other value takes, or a key.
 const VALUE: usize = 64;
+/// ... and a text on top of that and of its length, however short it is.
+const TEXT: usize = 16;
 
 /// How many levels of arrays and objects a client's request may have, and the content of an event
 /// of ours. Far more than anybody uses, and far from where readers of JSON give up (128 levels
@@ -72,10 +77,24 @@ pub fn check(value: &serde_json::Value, levels: usize) -> Result<()> {
     }
 }
 
+/// Whether the numbers in `value` take about as much in a database as they do here. PostgreSQL
+/// writes them without an exponent: 1e300 with 301 digits.
+pub fn numbers_are_short(value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::Number(n) => n
+            .as_f64()
+            .is_none_or(|n| n == 0.0 || (1e-30..1e30).contains(&n.abs())),
+        Value::Array(items) => items.iter().all(numbers_are_short),
+        Value::Object(fields) => fields.values().all(numbers_are_short),
+        _ => true,
+    }
+}
+
 /// About what the JSON text `json` takes in memory once it is read as values, at most.
 pub fn memory_as_values(json: &[u8]) -> usize {
     let mut memory = json.len();
-    let (mut in_text, mut escaped, mut opened) = (false, false, false);
+    let (mut in_text, mut escaped, mut last) = (false, false, 0);
     for byte in json {
         if in_text {
             in_text = escaped || *byte != b'"';
@@ -83,15 +102,20 @@ pub fn memory_as_values(json: &[u8]) -> usize {
             continue;
         }
         match byte {
-            b'"' => in_text = true,
+            b'"' => {
+                in_text = true;
+                memory += TEXT;
+            }
             b'{' => memory += OBJECT,
-            // An empty object takes no more than another value.
-            b'}' if opened => memory -= OBJECT - VALUE,
-            b',' | b'[' | b':' => memory += VALUE,
+            b'[' => memory += ARRAY,
+            // An empty one takes no more than another value.
+            b'}' if last == b'{' => memory -= OBJECT - VALUE,
+            b']' if last == b'[' => memory -= ARRAY - VALUE,
+            b',' | b':' => memory += VALUE,
             _ => {}
         }
         if !byte.is_ascii_whitespace() {
-            opened = *byte == b'{';
+            last = *byte;
         }
     }
     memory
@@ -209,13 +233,27 @@ mod tests {
     fn memory_is_estimated_from_the_values_and_not_from_the_texts() {
         let objects = format!("[{}]", vec![r#"{"":0}"#; 1000].join(","));
         assert!(memory_as_values(objects.as_bytes()) > 1000 * OBJECT);
+        let arrays = objects
+            .replace('{', "[")
+            .replace('}', "]")
+            .replace("\"\":", "");
+        assert!(memory_as_values(arrays.as_bytes()) > 1000 * ARRAY);
+        let texts = arrays.replace("[0]", r#""a""#);
+        let memory = memory_as_values(texts.as_bytes());
+        assert!(memory > texts.len() + 1000 * (VALUE + TEXT));
+        for no_json in ["[}", "{]", "}", "]"] {
+            assert!(
+                memory_as_values(no_json.as_bytes()) < 2 * OBJECT,
+                "{no_json}"
+            );
+        }
         // What looks like values inside a text is text, also after an escaped quote.
         let text = format!(
             r#"{{"body":"\"{}\\","n":[{{}},{{ }}]}}"#,
             "{[:,".repeat(1000)
         );
         let read = from_str(&text).unwrap();
-        assert!(memory_as_values(text.as_bytes()) < text.len() + 2 * OBJECT);
+        assert!(memory_as_values(text.as_bytes()) < text.len() + 3 * OBJECT);
         assert!(memory_of(&read) < text.len() + 2 * OBJECT);
         let nested = from_str(&format!(r#"{{"a":{objects}}}"#)).unwrap();
         assert!(memory_of(&nested) > 1000 * OBJECT);
@@ -276,6 +314,22 @@ mod tests {
         }
         let deep = serde_json::from_str(&nested(8)).unwrap();
         assert!(check(&deep, 8).is_ok() && check(&deep, 7).is_err());
+    }
+
+    #[test]
+    fn a_number_that_takes_many_digits_is_seen() {
+        for (json, short) in [
+            (
+                r#"{"a":[1.5,-0.0,9007199254740993,1e3,-1e-7,"1e300"]}"#,
+                true,
+            ),
+            (r#"{"a":[{"b":1e300}]}"#, false),
+            ("[-1e30]", false),
+            ("[1e-300]", false),
+        ] {
+            let value = serde_json::from_str(json).unwrap();
+            assert_eq!(numbers_are_short(&value), short, "{json}");
+        }
     }
 
     #[test]

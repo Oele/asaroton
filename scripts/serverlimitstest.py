@@ -270,8 +270,12 @@ def run(hs, peers):
     check(st == 200 and len(r["pdus"]) == 20 and not any(r["pdus"].values()), f"twenty messages full of braces are taken ({st} {str(r)[:120]})")
     st, r = send(member, x=[0] * 2_000_000)
     check(st == 200, f"a transaction with 2,000,000 numbers more is taken ({st} {str(r)[:120]})")
+    with open(f"/proc/{hs.proc.pid}/clear_refs", "w") as f:
+        f.write("5")
+    before = memory("VmHWM")
     st, r = send(member, x=[{"": 0}] * 900_000)
-    check(st == 413, f"one with 900,000 objects is not, though it is under the limit in bytes ({st} {str(r)[:120]})")
+    grown = memory("VmHWM") - before
+    check(st == 200 and grown < 100, f"one with 900,000 objects as well, and it costs little ({st} {str(r)[:120]}, {grown:.0f} MB)")
     path = "/_matrix/federation/v1/rtc/livekit/get_token"
 
     def post(size, auth=None):
@@ -303,10 +307,10 @@ def run(hs, peers):
     port = urllib.parse.urlsplit(hs.fed).port
 
     def begin(n, size):
-        """Sends `size` bytes of a body of 20 MiB, in the name of `member` but without its signature."""
+        """Sends `size` bytes of a body of 50 MiB, in the name of `member` but without its signature."""
         s = socket.create_connection(("127.0.0.1", port))
         s.sendall(f"PUT /_matrix/federation/v1/send/held{n} HTTP/1.1\r\nHost: {fedlab.SERVER_NAME}\r\nAuthorization: {wrong}\r\n"
-                  f"Content-Type: application/json\r\nContent-Length: {20 * MIB}\r\n\r\n".encode() + b"[" + b"0," * (size // 2 - 1))
+                  f"Content-Type: application/json\r\nContent-Length: {50 * MIB}\r\n\r\n".encode() + b"[" + b"0," * (size // 2 - 1))
         return s
 
     def large_one(size=19):
@@ -315,13 +319,13 @@ def run(hs, peers):
         except (ConnectionError, urllib.error.URLError):
             return "closed"  # refused before all of it was sent
 
-    held = [begin(n, 15 * MIB + MIB // 2) for n in range(31)]
+    held = [begin(n, 50 * MIB - MIB // 2) for n in range(10)]
     time.sleep(1)
     began = time.time()
     small, ev = say("a small one meanwhile", after)
     st, r = send(member, [ev])
     check(st == 200 and r["pdus"].get(small) == {} and time.time() - began < 3, f"a small request is answered meanwhile ({st}, {time.time() - began:.1f} s)")
-    # 31 times 16 of the 512 places are taken.
+    # 10 times 50 of the 512 places are taken.
     st = large_one()
     check(st in (429, "closed"), f"one of 19 MB is to come back later ({st})")
     check(not select.select(held, [], [], 0)[0], "none of those that wait has been answered")
