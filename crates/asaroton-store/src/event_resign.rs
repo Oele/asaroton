@@ -133,7 +133,8 @@ impl Candidate {
         {
             return None;
         }
-        let redacted = ruma::canonical_json::redact(raw.clone(), &rules.redaction, None).ok()?;
+        let mut redacted = raw.clone();
+        asaroton_core::redaction::redact_in_place(&mut redacted, &rules, None).ok()?;
         let bytes = signing::signable_string(&redacted);
         let timestamp = i64::from(raw.get("origin_server_ts")?.as_integer()?);
         if !keys.iter().any(|key| {

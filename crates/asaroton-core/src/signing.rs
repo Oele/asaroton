@@ -1,6 +1,6 @@
 //! Server signing keys and event/JSON signing & verification.
 
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use base64::{
     Engine, alphabet,
@@ -11,11 +11,11 @@ use base64::{
 use ruma::{
     CanonicalJsonObject, CanonicalJsonValue, OwnedServerName, OwnedServerSigningKeyId, ServerName,
     room_version_rules::{RoomVersionRules, SignaturesRules},
-    serde::Base64,
+    serde::{Base64, base64::Standard},
     signatures::{Ed25519KeyPair, PublicKeyMap, PublicKeySet, Verified},
 };
 
-use crate::{Result, canonical};
+use crate::{Result, canonical, redaction::for_redaction};
 
 /// PKCS#8 v1 DER prefix for an Ed25519 private key (RFC 8410), followed by the 32-byte seed.
 const PKCS8_ED25519_PREFIX: [u8; 16] = [
@@ -127,6 +127,10 @@ impl SigningKey {
             event,
             &rules.redaction,
         )?;
+        if let Cow::Owned(_) = for_redaction(event) {
+            // The hash is that of all of the content, the signature that of what a redaction leaves.
+            self.sign_event(server_name, event, rules)?;
+        }
         Ok(())
     }
 
@@ -138,12 +142,20 @@ impl SigningKey {
         event: &mut CanonicalJsonObject,
         rules: &RoomVersionRules,
     ) -> Result<()> {
-        ruma::signatures::sign_event(
-            server_name.as_str(),
-            &self.key_pair,
-            event,
-            &rules.redaction,
-        )?;
+        let sign = |event: &mut CanonicalJsonObject| {
+            let name = server_name.as_str();
+            ruma::signatures::sign_event(name, &self.key_pair, event, &rules.redaction)
+        };
+        let other = match for_redaction(event) {
+            Cow::Owned(other) => Some(other),
+            Cow::Borrowed(_) => None,
+        };
+        if let Some(mut other) = other {
+            sign(&mut other)?;
+            event.extend(other.remove_entry("signatures"));
+        } else {
+            sign(event)?;
+        }
         Ok(())
     }
 
@@ -187,7 +199,23 @@ pub fn verify_event(
         rules.signatures.check_join_authorised_via_users_server = false;
         return Ok(ruma::signatures::verify_event(keys, event, &rules)?);
     }
-    Ok(ruma::signatures::verify_event(keys, event, rules)?)
+    let signed = for_redaction(event);
+    let verified = ruma::signatures::verify_event(keys, &signed, rules)?;
+    if let Cow::Borrowed(_) = signed {
+        return Ok(verified);
+    }
+    // The signatures are right. The hash is that of all of the content.
+    let hash = ruma::signatures::content_hash(event)?;
+    let given = (event.get("hashes").and_then(CanonicalJsonValue::as_object))
+        .and_then(|hashes| hashes.get("sha256")?.as_str())
+        .and_then(|given| Base64::<Standard>::parse(given).ok());
+    Ok(
+        if given.is_some_and(|given| given.as_bytes() == hash.as_bytes()) {
+            Verified::All
+        } else {
+            Verified::Signatures
+        },
+    )
 }
 
 /// Whether an event is no `m.room.member`, but has the key in its content that names in one of those

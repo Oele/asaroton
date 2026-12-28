@@ -4,9 +4,11 @@ one only.
 
 On a throwaway server with a room that a mock server is in: events that name in their content who let
 their sender in, as a member event does in a restricted room, need no signature for that; a redaction
-that names no event is an event like any other. What comes after them is taken in as well. A member
-event that names somebody of another server is still refused without that server's signature. A
-client that pages back past what cannot be taken in has this server ask for no history from nowhere.
+that names no event is an event like any other. So is a member event with a `third_party_invite` that
+is no object, which counts in its ID and signatures no more than its display name. What comes after
+them is taken in as well. A member event that names somebody of another server is still refused
+without that server's signature. A client that pages back past what cannot be taken in has this
+server ask for no history from nowhere.
 
 Needs what scripts/fedlab.py needs. Takes some seconds.
 
@@ -48,6 +50,17 @@ def run(hs, peers):
     for value in ("nothing", "$x:", 5):
         seen = taken(f"a redaction of {value!r}", there.write(carl, "m.room.redaction", {"redacts": value}))
         check("redacts" not in seen and "redacts" not in seen.get("content", {}), f"clients get no target of a redaction of {value!r} ({seen})")
+
+    for n, value in enumerate(("x", None, 5, [1])):
+        extra = {"third_party_invite": value}
+        joined = there.write(carl, "m.room.member", {"membership": "join", "displayname": f"carl {value}", **extra}, state_key=carl)
+        seen = taken(f"a member event with the invite {value!r}", joined)
+        check(there.here()["m.room.member", carl] == joined and seen.get("content", {}).get("displayname") == f"carl {value}",
+              f"the member event with the invite {value!r} is that of the room, with all of its content ({seen})")
+        away = f"@away{n}:elsewhere.test"
+        ban = there.write(bob, "m.room.member", {"membership": "ban", **extra}, state_key=away)
+        taken(f"a ban with the invite {value!r}", ban)
+        check(there.here()["m.room.member", away] == ban, f"the ban with the invite {value!r} is that of the room")
 
     before, member = there.last, there.here()["m.room.member", carl]
     unsigned = there.write(carl, "m.room.member", {"membership": "join", LET_IN: "@dora:elsewhere.test"}, state_key=carl)
