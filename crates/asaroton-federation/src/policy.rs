@@ -163,7 +163,7 @@ impl Federation {
                 .store
                 .add_event_signature(pdu.event_id(), via.as_str(), KEY_ID, signature)
                 .await?;
-            self.cache_event(pdu.event_id().to_owned(), pdu.clone());
+            self.event_cache.forget(pdu.event_id());
         }
         Ok(())
     }

@@ -24,7 +24,10 @@ use ruma::{
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
-use crate::{Error, Notification, Result, Services, fan_out::FanOut, rooms::power::StatePdus};
+use crate::{
+    Error, Notification, Result, Services, fan_out::FanOut, federation_hooks::FederationHooks,
+    rooms::power::StatePdus,
+};
 
 /// A request to create an event on behalf of a local user.
 #[derive(Clone, Debug)]
@@ -726,6 +729,15 @@ impl Services {
             .and_then(|delta| others_changed(delta, event.pdu.event_id()));
         let rule = (event.pdu.event_type() == &TimelineEventType::RoomRedaction)
             .then(|| redaction_rule(&event.pdu, &self.config.server_name, rules, state));
+        let written = [Some(event.pdu.event_id()), event.pdu.redacts()];
+        let _written = Written {
+            events: written
+                .into_iter()
+                .flatten()
+                .map(ToOwned::to_owned)
+                .collect(),
+            federation: self.federation(),
+        };
         let stored = match (rule, sent) {
             (rule, Some(sent)) => self.store.persist_sent_event(event, rule, sent).await?,
             (Some(rule), None) => self.store.persist_redaction(event, rule).await?,
@@ -747,6 +759,20 @@ impl Services {
         for (redaction, position) in &stored.released {
             self.notify_room_event(redaction, *position);
         }
+    }
+}
+
+/// The events that a write changes: the one that is stored, and the one that it redacts. Once the
+/// write is over, federation reads them again. Also when it ended in an error or nobody waits for
+/// it any more, as it may have been carried out all the same.
+struct Written {
+    events: Vec<OwnedEventId>,
+    federation: Arc<dyn FederationHooks>,
+}
+
+impl Drop for Written {
+    fn drop(&mut self) {
+        self.federation.forget_events(&self.events);
     }
 }
 

@@ -147,6 +147,7 @@ impl Federation {
             forward_extremities: None,
         });
         let stored = stored.await;
+        self.event_cache.forget(pdu.event_id());
         if counts {
             // The room's state is another, and its tips are the same.
             self.services.forget_room_context(pdu.room_id());

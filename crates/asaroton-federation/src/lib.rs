@@ -18,6 +18,7 @@ mod departures;
 mod device_lists;
 pub mod discovery;
 mod error;
+mod event_cache;
 mod failed_txns;
 mod fan_out;
 mod faults;
@@ -113,11 +114,9 @@ pub struct Federation {
     pub config: FederationConfig,
     joins_in_progress: remote_joins::RemoteJoins,
     sender: sender::SenderHandle,
-    /// Recently seen events, so auth checks and state resolution can look events up
-    /// synchronously. Bounded by periodic clearing.
-    event_cache: dashmap::DashMap<ruma::OwnedEventId, asaroton_core::Pdu>,
-    /// What went into `event_cache` since it was last looked through, in memory.
-    event_cache_added: std::sync::atomic::AtomicUsize,
+    /// Events that were read from the store, so that auth checks and state resolution can look
+    /// events up synchronously.
+    event_cache: event_cache::EventCache,
     /// URL previews made in the last hour, and those being made.
     pub(crate) previews: url_preview::Previews,
     /// History that is asked of other servers.
@@ -210,8 +209,7 @@ impl Federation {
             config,
             joins_in_progress: remote_joins::RemoteJoins::default(),
             sender,
-            event_cache: dashmap::DashMap::new(),
-            event_cache_added: std::sync::atomic::AtomicUsize::new(0),
+            event_cache: event_cache::EventCache::default(),
             previews: url_preview::Previews::default(),
             history: backfill::History::default(),
             state_after_cache: dashmap::DashMap::new(),
@@ -252,10 +250,7 @@ impl Federation {
                 if rounds.is_multiple_of(12) {
                     cache_owner.report_events_for_foreign_rooms();
                 }
-                if cache_owner.event_cache.len() > 50_000 {
-                    cache_owner.event_cache.clear();
-                }
-                cache_owner.trim_event_cache();
+                cache_owner.event_cache.look_after();
                 cache_owner.state_after_cache.clear();
                 cache_owner
                     .state_lacks

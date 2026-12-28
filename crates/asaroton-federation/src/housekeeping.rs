@@ -115,6 +115,7 @@ async fn remove_left_over(services: &Services, room_id: &RoomId) -> asaroton_sto
         return Ok(false);
     }
     services.store.purge_room(room_id).await?;
+    services.federation().forget_room(room_id);
     Ok(true)
 }
 

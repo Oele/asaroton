@@ -353,7 +353,7 @@ impl Federation {
             let accepted = found.len();
             let ids: Vec<OwnedEventId> = found.iter().map(|e| e.event_id().to_owned()).collect();
             // One that came by itself meanwhile may have been rejected then.
-            store.clear_rejected(&ids).await?;
+            self.clear_rejected(&ids).await?;
             let mut state = found;
             state.retain(|event| {
                 let event = look.events.get(event.event_id());

@@ -22,7 +22,10 @@ use ruma::{
 };
 use serde_json::{Value, json};
 
-use super::{AuthGraph, Link, Pinned, WalkLimits, auth_chains, conflicted_state_subgraph, resolve};
+use super::{
+    AuthGraph, Link, Loaded, Pinned, WalkLimits, auth_chains, conflicted_state_subgraph, resolve,
+};
+use crate::event_cache::EventCache;
 
 // ---------------------------------------------------------------- an auth graph in memory
 
@@ -1074,6 +1077,36 @@ async fn chains_give_the_full_chains_auth_difference_and_resolution() {
     assert!(cov.small_limit_finished > 20, "{cov:?}");
     assert!(cov.missing > 50, "{cov:?}");
     assert!(cov.states_differing_from_a_map > 50, "{cov:?}");
+}
+
+/// What a resolution loads counts for it, also when the federation's cache does not take it in:
+/// here every event was written since the resolution began.
+#[tokio::test]
+async fn what_was_written_meanwhile_is_loaded_all_the_same() {
+    for seed in 0..100 {
+        let case = generate(seed);
+        let (graph, limits) = (case.graph(), WalkLimits::default());
+        let (room, rules, maps) = (&case.room_id, &case.rules, &case.maps);
+        let cold = case.cold_cache();
+        let expected = resolve(&graph, room, rules, maps, &cold, limits).await;
+
+        let events = EventCache::default();
+        let loaded = Loaded::before(events.reading());
+        for id in case.known.keys() {
+            events.forget(id);
+        }
+        let cache = Pinned {
+            pinned: &case.unstored,
+            cache: &loaded,
+        };
+        let resolved = resolve(&graph, room, rules, maps, &cache, limits).await;
+        let state = |result: crate::Result<_>| {
+            let state = result.map(|(state, _)| state);
+            state.map_err(|e: crate::Error| e.to_string())
+        };
+        assert_eq!(state(resolved), state(expected), "seed {seed}");
+        assert!(case.known.keys().all(|id| !events.holds(id)));
+    }
 }
 
 /// Tracker #127: the event being processed is found through `Pinned` even when the event cache

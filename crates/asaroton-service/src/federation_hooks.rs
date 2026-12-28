@@ -12,7 +12,10 @@ use std::{
 use asaroton_core::Pdu;
 use asaroton_store::OpenIdOwner;
 use async_trait::async_trait;
-use ruma::{OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId, ServerName, UserId};
+use ruma::{
+    OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId, ServerName,
+    UserId,
+};
 use serde_json::Value;
 
 use crate::{Error, Result, Services, rooms::policy::PolicyRefusal, spaces::RemoteAnswer};
@@ -46,6 +49,10 @@ pub enum RemoteJoin {
 pub trait FederationHooks: Send + Sync {
     /// A local event was persisted; send it to the other servers in the room.
     async fn on_new_event(&self, pdu: &Pdu);
+    /// These events were written, or may have been: they are to be read from the store again.
+    fn forget_events(&self, events: &[OwnedEventId]);
+    /// The room was deleted, or some of its events were.
+    fn forget_room(&self, room_id: &RoomId);
     /// Send an EDU to the given servers (typing, receipts, presence, device lists).
     async fn send_edu(&self, destinations: Vec<OwnedServerName>, edu: Value);
     /// Wake the sender for an EDU that is in the queue already; `urgent` for a to-device EDU.
@@ -210,6 +217,8 @@ fn disabled() -> Error {
 #[async_trait]
 impl FederationHooks for NoFederation {
     async fn on_new_event(&self, _pdu: &Pdu) {}
+    fn forget_events(&self, _events: &[OwnedEventId]) {}
+    fn forget_room(&self, _room_id: &RoomId) {}
     async fn send_edu(&self, _destinations: Vec<OwnedServerName>, _edu: Value) {}
     fn wake_sender(&self, _destination: &ServerName, _urgent: bool) {}
     async fn remote_join(

@@ -613,6 +613,7 @@ impl Services {
             tracing::warn!(%room_id, error = %e, "could not remove a room whose creation failed");
         }
         self.forget_room_context(room_id);
+        self.federation().forget_room(room_id);
     }
 
     pub(crate) async fn send_state_locked(
