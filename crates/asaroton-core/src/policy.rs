@@ -18,7 +18,7 @@ use ruma::{
 };
 use serde_json::value::RawValue;
 
-use crate::Pdu;
+use crate::{Pdu, redaction::for_redaction};
 
 /// The key ID of every policy server signature.
 pub const KEY_ID: &str = ruma::events::room::policy::POLICY_SERVER_ED25519_SIGNING_KEY_ID;
@@ -71,7 +71,8 @@ impl RoomPolicy {
     /// Whether `event` carries a valid signature of this policy server, made with the key
     /// the room names. (True for the room's `m.room.policy` state event, which needs none.)
     pub fn signed(&self, event: &CanonicalJsonObject, rules: &RoomVersionRules) -> bool {
-        ruma::signatures::verify_policy_server_signature(&self.content, event, rules).is_ok()
+        let event = for_redaction(event);
+        ruma::signatures::verify_policy_server_signature(&self.content, &event, rules).is_ok()
     }
 }
 

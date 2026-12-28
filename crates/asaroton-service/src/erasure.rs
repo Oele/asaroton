@@ -315,11 +315,8 @@ impl ErasureCheck<'_> {
         let Ok(mut object) = asaroton_core::canonical::from_json_value(content) else {
             return Ok(Value::Object(serde_json::Map::new()));
         };
-        ruma::canonical_json::redact_content_in_place(
-            &mut object,
-            &rules.redaction,
-            event_type.to_string(),
-        );
+        let event_type = event_type.to_string();
+        asaroton_core::redaction::redact_content_in_place(&mut object, rules, &event_type);
         Ok(asaroton_core::canonical::to_json_value(object))
     }
 }

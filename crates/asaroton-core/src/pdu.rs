@@ -19,7 +19,7 @@ use ruma::{
 };
 use serde_json::value::RawValue;
 
-use crate::{Error, Result, canonical};
+use crate::{Error, Result, canonical, redaction::for_redaction};
 
 /// A room event in its federation form, with derived fields.
 #[derive(Clone)]
@@ -69,7 +69,7 @@ fn take_event_id(raw: &mut CanonicalJsonObject, rules: &RoomVersionRules) -> Res
         return Ok(OwnedEventId::try_from(required_str(raw, "event_id")?)?);
     }
     raw.remove("event_id");
-    let hash = reference_hash(raw, rules)?;
+    let hash = reference_hash(&for_redaction(raw), rules)?;
     Ok(OwnedEventId::try_from(format!("${hash}"))?)
 }
 
