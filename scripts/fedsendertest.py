@@ -6,7 +6,10 @@ servers, and checks what those servers receive:
 
   * a retry carries the same transaction ID and the same contents, also when more was queued
     in the meantime and also across a restart;
-  * rate limits, lost answers, 401, 404 and 5xx keep the batch; 400 and 403 discard it;
+  * rate limits, lost answers, 401, 404 and 5xx keep the batch, and so do a 400 and a 403 that
+    are no Matrix errors, as of a proxy in front of the server; a 403 of the server discards it;
+  * a batch that the server refuses with a 400 is split until the item at fault is alone, and only
+    that one is discarded. A server that refuses everything gets a few requests more, once;
   * a destination's Retry-After is honoured, repeated failures double the delay across a
     restart, and acceptance (including `{}`) clears the queue and the saved failure;
   * a batch the destination calls too large is split. If one item is still too large,
@@ -23,7 +26,7 @@ Needs what scripts/fedlab.py needs. Takes about a minute.
 
 Usage: scripts/fedsendertest.py [--keep]     (--keep leaves the work directory and database)
 """
-import json, time, urllib.parse, uuid
+import json, re, time, urllib.parse, uuid
 from concurrent.futures import ThreadPoolExecutor
 
 from fedlab import check, query, run_lab, wait_for
@@ -245,9 +248,58 @@ def check_split(hs, peer, pair, *, reject_first):
         check(len(failures) == 1, "413: both parts succeed after the split")
 
 
+def refuse(peer, refused):
+    """The peer answers 400 to each transaction with one of these markers. Its first answer takes a
+    while, in which more is queued for it."""
+    def serve(handler, match, body):
+        with peer.lock:
+            req = {"t": time.time(), "txn": match.group(1), "body": body}
+            peer.received.append(req)
+            first = len(peer.received) == 1
+        if first:
+            time.sleep(1.5)
+        bad = refused & set(markers(req))
+        handler.answer(*((400, {"errcode": "M_BAD_JSON", "error": "mock"}) if bad else (200, {"pdus": {}})))
+
+    peer.put_routes.append((re.compile(r"/_matrix/federation/v1/send/([^/?]+)"), serve))
+
+
+def check_refusals(hs, token, peers):
+    blocked, picky, strict = (peers[label] for label in ("blocked", "picky", "strict"))
+    blocked.script += [(403, b"<html><body>Forbidden</body></html>", None, "text/html"),
+                       (400, b"Bad Request", None, "text/plain")]
+    refuse(picky, {"picky-5"})
+    refuse(strict, {f"strict-{i}" for i in range(2, 10)})
+    hs.to_device(token, blocked, "blocked-1")
+    for peer, count in ((picky, 8), (strict, 9)):
+        hs.to_device(token, peer, f"{peer.label}-1")
+        assert wait_for(lambda: peer.count() == 1, 5, 0.05), peer.label
+        for i in range(2, count + 1):
+            hs.to_device(token, peer, f"{peer.label}-{i}")
+        assert peer.count() == 1, peer.label
+
+    def expect(peer, batches, what):
+        wait_for(lambda: peer.count() >= len(batches), 15, 0.1)
+        got = [[int(marker.split("-")[1]) for marker in markers(req)] for req in peer.requests()]
+        check(got[:len(batches)] == batches, f"{what} ({got})")
+
+    expect(picky, [[1], [2, 3, 4, 5, 6, 7, 8], [2, 3, 4], [5, 6, 7, 8], [5, 6], [5], [6], [7, 8]],
+           "400: only the item at fault is lost, and the others arrive once")
+    wait_for_delivery(picky, 8)
+    expect(strict, [[1], [2, 3, 4, 5, 6, 7, 8, 9], [2, 3, 4, 5], [2, 3], [2], [3], [4]],
+           "400 to everything: after the first refusals, one request at a time")
+    times = [req["t"] for req in strict.requests()]
+    check(len(times) >= 7 and times[5] - times[4] >= 1.9 and times[6] - times[5] >= 3.9,
+          "400 to everything: each request after the first refusals waits longer")
+
+    r = wait_for_delivery(blocked, 3)
+    check(len(r) == 3 and markers(r[-1]) == ["blocked-1"], f"403 and 400 of a proxy: kept and delivered ({len(r)} requests)")
+    same_transaction(r, "403 and 400 of a proxy")
+
+
 def main():
     labels = ["limited", "busy", "silent", "nokey", "notfound", "down", "denied", "malformed",
-              "small", "oversized", "queued", "restart", "room"]
+              "small", "oversized", "queued", "restart", "room", "blocked", "picky", "strict"]
     run_lab(labels, run)
 
 
@@ -354,6 +406,8 @@ def run(hs, peers):
     check(len(r) == 3 and r[1]["t"] >= queued_until and r[2]["txn"] != r[0]["txn"]
           and [req["body"]["edus"] for req in r[1:]] == [[edu] for _, edu, _ in pending],
           "queued: the retry and the next transaction each carry their own queued message")
+
+    check_refusals(hs, token, p)
 
     # ---- a restart between attempts keeps the transaction ID, and does not make the same
     # failure news again

@@ -81,6 +81,11 @@ impl GatheredKeys {
             _ => e,
         })
     }
+
+    /// Whether the server could not be asked for them now.
+    fn not_asked(&self, server: &ServerName) -> bool {
+        matches!(self.0.get(server), Some((_, Some(_))))
+    }
 }
 
 /// Those of `keys` that vouch for a signature made at `at`; an error when none does.
@@ -443,7 +448,7 @@ impl Federation {
             let named = named_keys(event.raw(), server);
             let at = signed_at(event, rules);
             !named.is_empty()
-                && self.silent_servers.contains_key(server)
+                && (self.silent_servers.contains_key(server) || gathered.not_asked(server))
                 && gathered.keys_for(server, &named, at).is_err()
         });
         servers.into_iter().collect()

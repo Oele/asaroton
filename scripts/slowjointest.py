@@ -46,7 +46,8 @@ SILENCE = 1.0
 class DeadServer:
     """Takes connections, says nothing, and hangs up after a while."""
 
-    def __init__(self):
+    def __init__(self, silence=SILENCE):
+        self.silence = silence
         self.listener = socket.create_server(("127.0.0.1", 0), backlog=64)
         self.name = f"127.0.0.1:{self.listener.getsockname()[1]}"
         self.key = SigningKey.generate()
@@ -57,7 +58,7 @@ class DeadServer:
         while True:
             connection, _ = self.listener.accept()
             self.asked += 1
-            threading.Timer(SILENCE, connection.close).start()
+            threading.Timer(self.silence, connection.close).start()
 
 
 class Room:
@@ -66,7 +67,8 @@ class Room:
     def __init__(self, peer, name, servers=()):
         self.peer, self.id = peer, f"!{name}:{peer.name}"
         self.owner = f"@owner:{peer.name}"
-        self.state, self.events = [], {}
+        # What the answer to a join leaves out of the auth chain.
+        self.state, self.events, self.lacking = [], {}, set()
         self.now = int(time.time() * 1000) - 60_000
         create = self.add("m.room.create", {"room_version": "11"}, [])
         self.member = self.add("m.room.member", {"membership": "join"}, [create], self.owner)
@@ -96,6 +98,9 @@ class Room:
         """The auth events of what a member sends now."""
         return [*self.auth[:2], self.member_event(user)]
 
+    def chain(self):
+        return [event for event_id, event in self.events.items() if event_id not in self.lacking]
+
     def current(self):
         return list({(event["type"], event["state_key"]): event for event in self.state}.values())
 
@@ -120,7 +125,7 @@ def serve_joins(peer, rooms):
         gate.wait(20)
         # A response without the create event does not pass the check.
         handler.answer(200, {"origin": peer.name, "event": body, "members_omitted": False,
-                             "state": [] if failing else room.current(), "auth_chain": [] if failing else room.state})
+                             "state": [] if failing else room.current(), "auth_chain": [] if failing else room.chain()})
     peer.routes.append((re.compile(r"/_matrix/federation/v1/make_join/([^/]+)/([^/?]+)"), make_join))
     peer.put_routes.append((re.compile(r"/_matrix/federation/v2/send_join/([^/]+)/"), send_join))
     return joins, gate, broken
