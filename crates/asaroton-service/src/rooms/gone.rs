@@ -82,7 +82,7 @@ impl Services {
                 && m.stream_ordering > first
         });
         for (a, position) in behind {
-            let interest = self.appservice_interest(a, room_id).await?;
+            let mut interest = self.appservice_interest(a, room_id).await?;
             let ids: Vec<OwnedEventId> = (ended.iter())
                 .filter(|m| m.stream_ordering > position)
                 .map(|m| m.event_id.clone())
@@ -97,7 +97,7 @@ impl Services {
                         && !leave.soft_failed
                         && (ours || !leave.outlier)
                         && self
-                            .appservice_interested_in_event(a, &interest, &leave)
+                            .appservice_interested_in_event(a, &mut interest, &leave)
                             .await?
                     {
                         kept.push(leave.event_id().to_owned());

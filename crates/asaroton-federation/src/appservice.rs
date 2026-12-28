@@ -363,7 +363,7 @@ struct Interests<'a> {
 }
 
 impl Interests<'_> {
-    async fn of_room(&mut self, room: &RoomId) -> ServiceResult<&RoomInterest> {
+    async fn of_room(&mut self, room: &RoomId) -> ServiceResult<&mut RoomInterest> {
         Ok(match self.rooms.entry(room.to_owned()) {
             Entry::Occupied(known) => known.into_mut(),
             Entry::Vacant(new) => {

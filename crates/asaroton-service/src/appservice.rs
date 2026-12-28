@@ -1,6 +1,8 @@
 //! Application services: registrations, namespaces and the checks the rest of the server
 //! needs (who owns a user ID, which rooms an appservice cares about).
 
+pub(crate) mod in_rooms;
+
 use std::sync::Arc;
 
 use asaroton_store::{Membership, StoredEvent};
@@ -249,14 +251,16 @@ pub fn reserved_alias() -> Error {
 pub struct RoomInterest {
     /// Its ID or one of its aliases, and so in everything that happens there.
     in_all: bool,
-    /// The memberships of the users that the appservice controls, ended ones too.
-    members: Vec<Membership>,
+    /// Which of its users is in it.
+    users: in_rooms::InRoom,
+    /// The memberships of all of its users, ended ones too, once an event needed them.
+    members: Option<Vec<Membership>>,
 }
 
 impl RoomInterest {
     /// Whether the appservice is interested in what happens in the room now.
     pub fn now(&self) -> bool {
-        self.in_all || self.members.iter().any(|m| is_in(m.membership.as_str()))
+        self.in_all || self.users.one.is_some()
     }
 }
 
@@ -280,12 +284,15 @@ impl Services {
                 .iter()
                 .any(|a| appservice.matches_alias(a.alias.as_str()));
         }
-        let mut members = Vec::new();
+        let mut users = in_rooms::InRoom::default();
         if !in_all {
-            members = self.store.members(room_id, None).await?;
-            members.retain(|m| appservice.controls_user(&m.user_id));
+            users = self.appservice_users_in(appservice, room_id).await?;
         }
-        Ok(RoomInterest { in_all, members })
+        Ok(RoomInterest {
+            in_all,
+            users,
+            members: None,
+        })
     }
 
     /// Whether an appservice is interested in an event of a room. Its users count as they were
@@ -295,7 +302,7 @@ impl Services {
     pub async fn appservice_interested_in_event(
         &self,
         appservice: &Appservice,
-        interest: &RoomInterest,
+        interest: &mut RoomInterest,
         event: &StoredEvent,
     ) -> Result<bool> {
         if interest.in_all {
@@ -310,10 +317,24 @@ impl Services {
         {
             return Ok(true);
         }
-        let (same, changed): (Vec<_>, Vec<_>) = interest
-            .members
-            .iter()
-            .partition(|m| m.stream_ordering <= event.stream_ordering);
+        let at = event.stream_ordering;
+        if (interest.users.one.as_ref()).is_some_and(|(_, since)| *since <= at) {
+            return Ok(true);
+        }
+        if interest.users.changed <= at {
+            return Ok(false);
+        }
+        // Some membership is newer than the event.
+        let members = if let Some(members) = &interest.members {
+            members
+        } else {
+            let (room_id, server) = (event.pdu.room_id(), &self.config.server_name);
+            let mut members = self.store.memberships_of_server(room_id, server).await?;
+            members.retain(|m| appservice.controls_user(&m.user_id));
+            interest.members.insert(members)
+        };
+        let (same, changed): (Vec<_>, Vec<_>) =
+            members.iter().partition(|m| m.stream_ordering <= at);
         if same.iter().any(|m| is_in(m.membership.as_str())) {
             return Ok(true);
         }

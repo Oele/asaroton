@@ -78,6 +78,21 @@ impl Room<'_> {
         assert!(members.iter().all(|m| m.room_id == self.id));
         members.into_iter().map(|m| m.user_id).collect()
     }
+
+    /// Who of `server` has a membership, whatever it is.
+    async fn ever_of(&self, server: &ServerName) -> Vec<(String, String)> {
+        let memberships = self.db.memberships_of_server(self.id, server);
+        let memberships = memberships.await.unwrap();
+        assert!(memberships.iter().all(|m| m.room_id == self.id));
+        assert!(memberships.is_sorted_by_key(|m| m.stream_ordering));
+        (memberships.into_iter())
+            .map(|m| (m.user_id.localpart().to_owned(), m.membership.to_string()))
+            .collect()
+    }
+}
+
+fn pairs(of: &[(&str, &str)]) -> Vec<(String, String)> {
+    of.iter().map(|(a, b)| ((*a).into(), (*b).into())).collect()
 }
 
 pub(crate) async fn check(db: &dyn Store) {
@@ -176,6 +191,20 @@ pub(crate) async fn check(db: &dyn Store) {
         );
     }
 
+    for (server, memberships) in [
+        (
+            large,
+            &[("zoe", "join"), ("ann", "join"), ("eve", "join")][..],
+        ),
+        (small, &[("ben", "join")]),
+        (address, &[("ben", "join")]),
+        (server_name!("test"), &[]),
+        (server_name!("invited.test"), &[("guest", "invite")]),
+        (server_name!("left.test"), &[("gone", "leave")]),
+    ] {
+        assert_eq!(room.ever_of(server).await, pairs(memberships), "{server}");
+    }
+
     // What there is of the state without its members, a state key that looks like one or not.
     let rest = db.current_state_pdus_but_members(room.id).await.unwrap();
     let mut rest: Vec<_> = (rest.iter())
@@ -197,6 +226,7 @@ pub(crate) async fn check(db: &dyn Store) {
     // The last of a server goes, by an event of their own or with the state of the room.
     room.member(ben, "leave").await;
     room.member(user_id!("@guest:invited.test"), "join").await;
+    room.member(user_id!("@bea:b.test"), "invite").await;
     let member = |user: &UserId| (StateEventType::RoomMember, user.to_string());
     let delta = CurrentStateDelta {
         remove: vec![
@@ -210,9 +240,13 @@ pub(crate) async fn check(db: &dyn Store) {
     assert_eq!(room.servers().await, left);
     assert_eq!(room.of(large, 9).await, ["@ann:a.test", "@eve:a.test"]);
     assert!(!db.server_in_room(room.id, address).await.unwrap());
+    let there = room.ever_of(small).await;
+    assert_eq!(there, pairs(&[("ben", "leave"), ("bea", "invite")]));
+    assert_eq!(room.ever_of(address).await, pairs(&[]));
 
     db.purge_room(room.id).await.unwrap();
     assert_eq!(room.servers().await, Vec::<String>::new());
     assert!(!db.server_in_room(room.id, large).await.unwrap());
+    assert_eq!(room.ever_of(large).await, pairs(&[]));
     assert_eq!(other.servers().await, ["other.test"]);
 }

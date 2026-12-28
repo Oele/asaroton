@@ -136,6 +136,8 @@ pub struct Services {
     /// The refresh tokens that were exchanged last.
     exchanged: replaced_tokens::Exchanged,
     pub appservices: appservice::AppserviceRegistry,
+    /// Who they have in the rooms.
+    pub(crate) appservices_in_rooms: appservice::in_rooms::InRooms,
     /// The authentication service, when authentication is delegated to it.
     pub mas: Option<Arc<asaroton_auth::mas::MasClient>>,
     /// The OAuth 2.0 server metadata of the embedded authorization server (`[oauth]`), served
@@ -300,6 +302,7 @@ impl Services {
             whole_states: whole_states::WholeStates::default(),
             unread_cache: notifications::UnreadCache::default(),
             appservices,
+            appservices_in_rooms: appservice::in_rooms::InRooms::default(),
             uia: UiaSessions::default(),
             notifier: Notifier::new(),
             background_wake: tokio::sync::Notify::new(),

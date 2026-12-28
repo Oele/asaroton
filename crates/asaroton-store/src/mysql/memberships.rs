@@ -129,6 +129,31 @@ impl MySqlStore {
         .collect()
     }
 
+    /// Who is not joined has no `joined_server`, which the index has too.
+    pub async fn memberships_of_server(
+        &self,
+        room: &RoomId,
+        server: &ServerName,
+    ) -> Result<Vec<Membership>> {
+        let room = room.as_str().as_bytes();
+        let server = server.as_str().as_bytes();
+        sqlx::query_as::<_, MembershipRow>(sqlx::AssertSqlSafe(format!(
+            "{MEMBERSHIPS} WHERE r.room_hash=UNHEX(SHA2(?,256)) AND r.room_id=?
+               AND (m.joined_server=LEFT(?,512) OR m.joined_server IS NULL)
+               AND SUBSTRING(m.user_id, LOCATE(':', m.user_id)+1)=?
+             ORDER BY m.stream_ordering, m.user_id"
+        )))
+        .bind(room)
+        .bind(room)
+        .bind(server)
+        .bind(server)
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(Membership::try_from)
+        .collect()
+    }
+
     pub async fn joined_member_count(&self, room: &RoomId) -> Result<i64> {
         let room = room.as_str().as_bytes();
         Ok(sqlx::query_scalar(

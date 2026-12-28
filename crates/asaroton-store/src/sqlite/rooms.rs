@@ -482,6 +482,23 @@ impl RoomStore for SqliteStore {
         rows.into_iter().map(Membership::try_from).collect()
     }
 
+    async fn memberships_of_server(
+        &self,
+        room_id: &RoomId,
+        server: &ServerName,
+    ) -> Result<Vec<Membership>> {
+        let rows: Vec<MembershipRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships
+              WHERE room_id = ?1 AND {SERVER} = ?2 AND {NOT_LEAVING}
+              ORDER BY stream_ordering, user_id"
+        )))
+        .bind(room_id.as_str())
+        .bind(server.as_str())
+        .fetch_all(&self.readers)
+        .await?;
+        rows.into_iter().map(Membership::try_from).collect()
+    }
+
     async fn memberships_for_user(&self, user_id: &UserId) -> Result<Vec<Membership>> {
         let rows: Vec<MembershipRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships

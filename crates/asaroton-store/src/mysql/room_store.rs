@@ -271,6 +271,14 @@ impl RoomStore for MySqlStore {
         Self::members_of_server(self, room_id, server, limit).await
     }
 
+    async fn memberships_of_server(
+        &self,
+        room_id: &RoomId,
+        server: &ruma::ServerName,
+    ) -> Result<Vec<Membership>> {
+        Self::memberships_of_server(self, room_id, server).await
+    }
+
     async fn joined_member_count(&self, room_id: &RoomId) -> Result<i64> {
         Self::joined_member_count(self, room_id).await
     }

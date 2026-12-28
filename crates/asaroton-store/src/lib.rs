@@ -568,6 +568,14 @@ pub trait RoomStore: GoneRoomStore + Send + Sync {
         server: &ServerName,
         limit: i64,
     ) -> Result<Vec<Membership>>;
+    /// The memberships that the users of `server` have in the room, ended ones too, in the same
+    /// order. Those who are joined have an index on every database. For the others `PostgreSQL` and
+    /// `SQLite` go through the members of the room.
+    async fn memberships_of_server(
+        &self,
+        room_id: &RoomId,
+        server: &ServerName,
+    ) -> Result<Vec<Membership>>;
     async fn joined_member_count(&self, room_id: &RoomId) -> Result<i64>;
     /// How many are joined to the room, and how many are invited to it.
     async fn member_counts(&self, room_id: &RoomId) -> Result<(i64, i64)>;
