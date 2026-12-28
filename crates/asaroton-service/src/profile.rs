@@ -1,26 +1,47 @@
 //! Profiles (display name, avatar), propagated to the user's membership events.
 
-use asaroton_store::{MAX_AVATAR_URL_BYTES, MAX_DISPLAY_NAME_CHARS};
+use asaroton_store::{MAX_AVATAR_URL_BYTES, MAX_DISPLAY_NAME_CHARS, User};
 use ruma::{UserId, api::error::ErrorKind, events::room::member::MembershipState};
 
 use crate::{Error, Result, Services};
 
+/// A whole profile stays below this, as `GET /profile/{userId}` gives it.
+pub const MAX_PROFILE_BYTES: usize = 64 * 1024;
+
+/// The error for a profile that would become too large.
+pub fn profile_too_large(message: impl Into<String>) -> Error {
+    Error::matrix(
+        ErrorKind::ProfileTooLarge,
+        http::StatusCode::BAD_REQUEST,
+        message,
+    )
+}
+
+fn profile_size(user: &User) -> usize {
+    let mut profile = user.profile_fields.clone();
+    for (key, value) in [
+        ("displayname", &user.display_name),
+        ("avatar_url", &user.avatar_url),
+    ] {
+        if let Some(value) = value {
+            profile.insert(key.to_owned(), value.as_str().into());
+        }
+    }
+    serde_json::Value::Object(profile).to_string().len()
+}
+
 /// Refuses a display name or the address of a picture that is too long for a profile. Setting them
 /// does it too: this is for who first has something else to do.
 pub fn check_name_and_picture(name: Option<&str>, url: Option<&str>) -> Result<()> {
-    let refused = |message: String| {
-        let status = http::StatusCode::BAD_REQUEST;
-        Err(Error::matrix(ErrorKind::ProfileTooLarge, status, message))
-    };
     if name.is_some_and(|name| name.chars().nth(MAX_DISPLAY_NAME_CHARS).is_some()) {
-        return refused(format!(
+        return Err(profile_too_large(format!(
             "A display name can have at most {MAX_DISPLAY_NAME_CHARS} characters."
-        ));
+        )));
     }
     if url.is_some_and(|url| url.len() > MAX_AVATAR_URL_BYTES) {
-        return refused(format!(
+        return Err(profile_too_large(format!(
             "The address of a profile picture can have at most {MAX_AVATAR_URL_BYTES} bytes."
-        ));
+        )));
     }
     Ok(())
 }
@@ -28,7 +49,12 @@ pub fn check_name_and_picture(name: Option<&str>, url: Option<&str>) -> Result<(
 impl Services {
     pub async fn set_display_name(&self, user_id: &UserId, name: Option<&str>) -> Result<()> {
         check_name_and_picture(name, None)?;
-        self.store.set_profile(user_id, Some(name), None).await?;
+        {
+            let _turn = self.txn_turn(user_id, None, "profile").await;
+            self.check_profile_size(user_id, |user| user.display_name = name.map(str::to_owned))
+                .await?;
+            self.store.set_profile(user_id, Some(name), None).await?;
+        }
         self.profile_changed(user_id, "displayname").await;
         self.propagate_profile(user_id).await;
         Ok(())
@@ -36,7 +62,12 @@ impl Services {
 
     pub async fn set_avatar_url(&self, user_id: &UserId, url: Option<&str>) -> Result<()> {
         check_name_and_picture(None, url)?;
-        self.store.set_profile(user_id, None, Some(url)).await?;
+        {
+            let _turn = self.txn_turn(user_id, None, "profile").await;
+            self.check_profile_size(user_id, |user| user.avatar_url = url.map(str::to_owned))
+                .await?;
+            self.store.set_profile(user_id, None, Some(url)).await?;
+        }
         self.profile_changed(user_id, "avatar_url").await;
         self.propagate_profile(user_id).await;
         Ok(())
@@ -49,8 +80,38 @@ impl Services {
         key: &str,
         value: Option<&serde_json::Value>,
     ) -> Result<()> {
-        self.store.set_profile_field(user_id, key, value).await?;
+        {
+            let _turn = self.txn_turn(user_id, None, "profile").await;
+            if let Some(value) = value {
+                self.check_profile_size(user_id, |user| {
+                    user.profile_fields.insert(key.to_owned(), value.clone());
+                })
+                .await?;
+            }
+            self.store.set_profile_field(user_id, key, value).await?;
+        }
         self.profile_changed(user_id, key).await;
+        Ok(())
+    }
+
+    /// Refuses a change that makes the profile too large. One that makes it smaller is fine, also
+    /// when it is too large after that.
+    async fn check_profile_size(
+        &self,
+        user_id: &UserId,
+        change: impl FnOnce(&mut User),
+    ) -> Result<()> {
+        let Some(mut user) = self.store.get_user(user_id).await? else {
+            return Ok(());
+        };
+        let before = profile_size(&user);
+        change(&mut user);
+        let after = profile_size(&user);
+        if after >= MAX_PROFILE_BYTES && after > before {
+            return Err(profile_too_large(
+                "With this change the profile would be larger than 64 KiB.",
+            ));
+        }
         Ok(())
     }
 
@@ -126,5 +187,34 @@ impl Services {
                 tracing::warn!(%room_id, error = %e, "profile propagation failed");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_size_of_a_profile_is_that_of_what_others_get() {
+        let mut user = User {
+            user_id: ruma::owned_user_id!("@a:x.test"),
+            display_name: Some("Zoë \"Z\"".to_owned()),
+            avatar_url: None,
+            is_admin: false,
+            is_guest: false,
+            is_deactivated: false,
+            is_locked: false,
+            is_suspended: false,
+            appservice_id: None,
+            created_ts: 0,
+            profile_fields: serde_json::Map::new(),
+        };
+        assert_eq!(profile_size(&user), r#"{"displayname":"Zoë \"Z\""}"#.len());
+        user.avatar_url = Some("mxc://a/b".to_owned());
+        user.profile_fields.insert("m.tz".to_owned(), "UTC".into());
+        assert_eq!(
+            profile_size(&user),
+            r#"{"displayname":"Zoë \"Z\"","avatar_url":"mxc://a/b","m.tz":"UTC"}"#.len()
+        );
     }
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""How long a display name and the address of a profile picture can be.
+"""How long a display name and the address of a profile picture can be, and how large a profile.
 
-A name has at most 512 characters, an address 1024 bytes. The lab: a homeserver with an application
+A name has at most 512 characters, an address 1024 bytes, a whole profile less than 64 KiB. The lab: a homeserver with an application
 service, and later with an external authentication service.
 
   * as long as that is taken, whole, and stands in the rooms; one longer is 400 `M_PROFILE_TOO_LARGE`
@@ -11,6 +11,9 @@ service, and later with an external authentication service.
   * an account can have had a longer name before there was a limit. Then its first 512 characters
     count, and an address that is too long is none: in the profile, the user directory and the
     rooms. The account can go on: it makes a room, joins one and can be invited;
+  * a profile counts as it is after the change, with name and picture: a large field can take the
+    place of another. Too large is 400 `M_PROFILE_TOO_LARGE`, a field with a name of over 255 bytes
+    400 `M_KEY_TOO_LARGE`, and a body without the field 400 `M_MISSING_PARAM`;
   * the server does not read more than that of such a name to know who is in the open rooms.
 
 Needs what scripts/fedlab.py needs. Takes about half a minute.
@@ -81,6 +84,37 @@ def run(hs, peers):
             check(refused(answer), f"{field}: one longer is refused at {where.split('/profile/')[0]} {told(answer)}")
         got = ok(hs, "GET", path(alice, field), token=b).get(field), in_room().get(field)
         check(got == (value, value), f"{field}: and nothing is changed")
+
+    print("-- the whole profile")
+    fay, f = hs.register("fay")
+
+    def put(field, value, body=None):
+        return hs.req("PUT", path(fay, field), {field: value} if body is None else body, f)
+
+    def size(**fields):
+        return len(json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode())
+
+    ok(hs, "PUT", path(fay, "displayname"), {"displayname": NAME}, f)
+    ok(hs, "PUT", path(fay, "avatar_url"), {"avatar_url": PICTURE}, f)
+    room_left = 65535 - size(displayname=NAME, avatar_url=PICTURE, large="")
+    got = [put("large", letter * room_left) for letter in "ab"]
+    check([st for st, _ in got] == [200, 200], f"a large field takes the place of another ({[told(a) for a in got]})")
+    answer = put("large", "c" * (room_left + 1))
+    check(refused(answer), f"64 KiB with name and picture is too much {told(answer)}")
+    answer = put("small", "")
+    check(refused(answer), f"and so is one more field {told(answer)}")
+    check(ok(hs, "GET", path(fay), token=b) == {"displayname": NAME, "avatar_url": PICTURE, "large": "b" * room_left}, "nothing is changed by those")
+    got = [put("displayname", "Fay"), put("small", "")]
+    check([st for st, _ in got] == [200, 200], f"with a shorter name there is room ({[told(a) for a in got]})")
+    answer = put("displayname", NAME)
+    check(refused(answer), f"and then not for the longer one {told(answer)}")
+    answer = put("small", "", {"small": "", "more": "x" * 70_000})
+    check(refused(answer), f"a body of over 64 KiB is too large {told(answer)}")
+    ok(hs, "DELETE", path(fay, "large"), token=f)
+    got = [told(put("k" * n, 1)) for n in (255, 256)]
+    check(got == ["(200, None)", "(400, M_KEY_TOO_LARGE)"], f"the name of a field has at most 255 bytes ({got})")
+    answer = put("small", "", {"other": 1})
+    check(told(answer) == "(400, M_MISSING_PARAM)", f"the body has to have the field {told(answer)}")
 
     print("-- an application service")
     ghost = f"@service_ghost:{SERVER_NAME}"

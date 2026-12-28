@@ -8,6 +8,7 @@ use asaroton_auth::{
 use asaroton_service::{
     Services,
     account::{Registration, registration_invitation_digest, uia_request_digest},
+    profile::{MAX_PROFILE_BYTES, profile_too_large},
     remote_profiles::Freshness,
 };
 use asaroton_store::{RegistrationEmail, ThreepidPurpose};
@@ -1030,10 +1031,16 @@ pub async fn get_profile(
 
 /// Custom profile fields (spec v1.16): keys other than `displayname` and `avatar_url`.
 const MAX_PROFILE_KEY_LEN: usize = 255;
-const MAX_PROFILE_BYTES: usize = 64 * 1024;
 
 fn check_profile_key(key: &str) -> Result<()> {
-    if key.is_empty() || key.len() > MAX_PROFILE_KEY_LEN || key.contains('\0') {
+    if key.len() > MAX_PROFILE_KEY_LEN {
+        return Err(Error::matrix(
+            ruma::api::error::ErrorKind::KeyTooLarge,
+            http::StatusCode::BAD_REQUEST,
+            format!("The name of a profile field can have at most {MAX_PROFILE_KEY_LEN} bytes."),
+        ));
+    }
+    if key.is_empty() || key.contains('\0') {
         return Err(Error::matrix(
             ruma::api::error::ErrorKind::BadJson,
             http::StatusCode::BAD_REQUEST,
@@ -1120,17 +1127,13 @@ async fn set_profile_field_inner(
     }
     check_profile_key(key)?;
     if body.len() > MAX_PROFILE_BYTES {
-        return Err(Error::matrix(
-            ruma::api::error::ErrorKind::TooLarge,
-            http::StatusCode::PAYLOAD_TOO_LARGE,
-            "Profile field too large.",
-        ));
+        return Err(profile_too_large("The profile field is larger than 64 KiB.").into());
     }
     crate::extract::check_client_json(body)?;
     let parsed: serde_json::Value =
         serde_json::from_slice(body).map_err(|e| Error::bad_json(e.to_string()))?;
     let Some(value) = parsed.get(key).cloned() else {
-        return Err(Error::bad_json(format!("Body must contain `{key}`.")));
+        return Err(Error::missing_param(format!("Body must contain `{key}`.")));
     };
     // Setting a field to null clears it, like DELETE does. Stored as a literal null it would
     // read back as a field that exists.
@@ -1156,19 +1159,6 @@ async fn set_profile_field_inner(
         }
         _ => {
             check_status_field(key, &value)?;
-            // The whole profile stays under the size limit.
-            let current = services.store.get_user(&user).await?.map_or(0, |u| {
-                serde_json::Value::Object(u.profile_fields)
-                    .to_string()
-                    .len()
-            });
-            if current + body.len() > MAX_PROFILE_BYTES {
-                return Err(Error::matrix(
-                    ruma::api::error::ErrorKind::TooLarge,
-                    http::StatusCode::PAYLOAD_TOO_LARGE,
-                    "Profile too large.",
-                ));
-            }
             services.set_profile_field(&user, key, Some(&value)).await?;
         }
     }
