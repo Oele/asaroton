@@ -916,7 +916,7 @@ impl Federation {
         // Oversized fields are not a format error here: the event is accepted into the
         // pipeline, which rejects it (and stores it as rejected) like any auth failure.
         if auth::check_size_limits(&pdu).is_ok() {
-            auth::check_format(&pdu, rules)
+            auth::check_received_format(&pdu, rules)
                 .map_err(|e| Error::Rejected(format!("invalid event: {e}")))?;
         }
         let servers = signing::required_signing_servers(pdu.raw(), rules)

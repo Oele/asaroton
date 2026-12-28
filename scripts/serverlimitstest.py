@@ -28,7 +28,7 @@ import inspect, json, pathlib, random, re, select, socket, string, threading, ti
 from concurrent.futures import ThreadPoolExecutor
 
 import fedlab
-from fedlab import b64, check, query, run_lab, signed_event, wait_for
+from fedlab import b64, canonical, check, query, run_lab, signed_event, wait_for
 from nacl.signing import SigningKey
 
 MIB = 1024 * 1024
@@ -187,6 +187,14 @@ def run(hs, peers):
     fits, ev = say("x" * 64_000, last)
     st, r = send(member, [ev])
     check(r["pdus"].get(fits) == {} and stored([fits]) == 1, f"an event of nearly 64 KiB is taken ({str(r)[:160]})")
+    # Without its signatures it is smaller than 65,535 bytes, with them it is larger.
+    size = lambda ev: len(canonical({k: v for k, v in ev.items() if k != "signatures"}))
+    signed_over, ev = say("x" * (65_500 - size(say("", fits)[1])), fits)
+    bare = size(ev)
+    st, r = send(member, [ev])
+    check(bare < 65_535 < len(canonical(ev)) and r["pdus"].get(signed_over) == {} and stored([signed_over]) == 1,
+          f"so is one that is over it through its signatures ({bare}, {len(canonical(ev))}, {str(r)[:160]})")
+    fits = signed_over
     huge, ev = say("x" * 600_000, fits)
     st, r = send(member, [ev])
     check(huge not in r["pdus"] and stored([huge]) == 0, f"one of 600 kB is left out ({str(r)[:160]})")

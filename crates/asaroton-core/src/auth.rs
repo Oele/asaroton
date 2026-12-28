@@ -32,6 +32,19 @@ pub fn check_format(pdu: &Pdu, rules: &RoomVersionRules) -> Result<()> {
 /// The size of an event at most, as canonical JSON.
 pub const MAX_EVENT_BYTES: usize = 65_536;
 
+/// [`check_format`] for an event of another server. Its signatures do not count in its size, as
+/// in [`check_size_limits`].
+pub fn check_received_format(pdu: &Pdu, rules: &RoomVersionRules) -> Result<()> {
+    check_format(pdu, rules).or_else(|refused| {
+        if crate::canonical::to_string(pdu.raw()).len() < MAX_EVENT_BYTES {
+            return Err(refused);
+        }
+        let mut unsigned = pdu.raw().clone();
+        unsigned.remove("signatures");
+        check_pdu_format(&unsigned, &rules.event_format).map_err(Error::InvalidPdu)
+    })
+}
+
 /// Size limits the spec puts on individual fields (bytes). Exceeding them makes an event
 /// *rejected* like any other auth failure, so (as in the reference implementation) it is
 /// kept as a rejected event that later events can still build on.
