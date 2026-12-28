@@ -10,8 +10,8 @@ Checked after every move:
     same event, the room's alias, filters, push rules, one-time keys and key backup are there
   * media can be downloaded, the password still logs in, the signing key is the same
   * a message for a server that was unreachable is delivered from the new database
-And: the command refuses a database with content in it and a source in use, and the server refuses
-the target of a conversion that did not finish.
+And: the command refuses a database with content in it and a source in use, but waits a moment for
+connections that are about to go; the server refuses the target of a conversion that did not finish.
 """
 import json
 import os
@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -253,7 +254,10 @@ def main():
             check(result.returncode != 0 and "stop Asaroton" in result.stdout, f"{current.kind} in use is refused")
             hs.stop()
             scene.reachable()
+            leaving = still_there(current)
             result = convert(hs, current, following)
+            if leaving:
+                leaving.join()
             check(result.returncode == 0 and "are the same in both databases" in result.stdout,
                   f"{current.kind} to {kind}: {result.stdout.strip().splitlines()[-1]}")
             if result.returncode:
@@ -275,6 +279,20 @@ def main():
             shutil.rmtree(work, ignore_errors=True)
     print("\nFAILED" if fedlab.failures else "\nall passed")
     sys.exit(1 if fedlab.failures else 0)
+
+
+def still_there(storage):
+    """A connection that goes away in two seconds, as those of a server that has just stopped can be
+    there for a moment on a busy machine. SQLite has none: a program that ends has let go."""
+    look = {"postgres": ("SELECT pg_sleep(2)", "SELECT count(*) FROM pg_stat_activity WHERE query='SELECT pg_sleep(2)' AND datname=current_database()"),
+            "mysql": ("SELECT SLEEP(2)", "SELECT COUNT(*) FROM information_schema.processlist WHERE state='User sleep' AND db=DATABASE()")}
+    if storage.kind not in look:
+        return None
+    sleep, count = look[storage.kind]
+    leaving = threading.Thread(target=query, args=(storage, sleep))
+    leaving.start()
+    check(wait_for(lambda: query(storage, count) == [["1"]], 2, 0.05), "a connection of before is still there")
+    return leaving
 
 
 def query(storage, sql):
