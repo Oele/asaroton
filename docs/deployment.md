@@ -526,6 +526,10 @@ proxy; Asaroton answers them with an error when delegation is on. Clients discov
   they came here. A room's own lifetime is
   clamped into `allowed_lifetime_min_ms` (default one day; `0` turns it off) and
   `allowed_lifetime_max_ms` (none by default), as MSC1763 describes.
+- Of the changes to the devices and keys of users those of the last thirty days are kept, and of
+  older ones the last one of each device, which is all that a sync needs. The others are removed
+  five minutes after a start and then once a day, while the server goes on. With millions of them
+  the first time can take hours.
 - Logs go to standard output; `RUST_LOG` selects the level (`info` by default,
   `asaroton_federation=debug` is useful when debugging federation).
 - Outbound federation: events and to-device messages are sent as soon as they are queued.

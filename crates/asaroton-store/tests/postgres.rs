@@ -5933,6 +5933,15 @@ async fn old_results_of_discovery_are_forgotten(pool: PgPool) {
     check_prune_discovery(&PostgresStore::from_pool(pool)).await;
 }
 
+#[path = "fixtures/old_changes.rs"]
+mod old_changes;
+
+#[sqlx::test(migrations = "./migrations")]
+async fn of_old_device_list_changes_the_last_ones_stay(pool: PgPool) {
+    let open = || PostgresStore::from_pool(pool.clone());
+    old_changes::check(&open(), async || open()).await;
+}
+
 include!("fixtures/user_keys.rs");
 
 #[sqlx::test(migrations = "./migrations")]

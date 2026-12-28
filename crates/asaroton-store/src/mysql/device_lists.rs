@@ -2,9 +2,14 @@
 
 use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
 use sqlx::{MySql, MySqlConnection, Transaction};
+use tokio::time::Instant;
 
-use super::{MySqlStore, federation, streams};
-use crate::{Error, KeyNews, Result, SyncStream, now_ts, parse_ids};
+use super::{MySqlStore, federation, room_purge::by_ids, streams};
+use crate::{
+    Error, KeyNews, Result, SyncStream, Ts, now_ts,
+    old_rows::{PART, rest},
+    parse_ids,
+};
 
 #[cfg(test)]
 mod tests;
@@ -152,6 +157,58 @@ impl MySqlStore {
         .fetch_all(&self.pool)
         .await?;
         Ok(parse_ids(users))
+    }
+
+    pub async fn thin_device_list_changes(&self, mut after: i64, before: Ts) -> Result<(i64, u64)> {
+        let mut gone = 0;
+        loop {
+            let started = Instant::now();
+            let end: Option<i64> = sqlx::query_scalar(
+                "SELECT MAX(stream_id) FROM (SELECT stream_id,changed_ts FROM device_list_changes
+                                              WHERE stream_id>? ORDER BY stream_id LIMIT ?) part
+                  WHERE changed_ts<?",
+            )
+            .bind(after)
+            .bind(PART)
+            .bind(before)
+            .fetch_one(&self.pool)
+            .await?;
+            let Some(end) = end else {
+                return Ok((after, gone));
+            };
+            // All that is left up to here of the users in this part. Found without a lock, so that
+            // nobody waits for it who adds a change.
+            let older: Vec<i64> = sqlx::query_scalar(
+                "SELECT stream_id FROM (
+                     SELECT c.stream_id, ROW_NUMBER() OVER (
+                                PARTITION BY c.user_hash,c.device_hash,SHA2(c.only_for,256)
+                                ORDER BY c.stream_id DESC) AS place
+                       FROM (SELECT DISTINCT user_hash FROM device_list_changes
+                              WHERE stream_id>? AND stream_id<=?) u
+                       STRAIGHT_JOIN device_list_changes c FORCE INDEX (changes_by_user)
+                         ON c.user_hash=u.user_hash AND c.stream_id<=?) ranked
+                  WHERE place>1",
+            )
+            .bind(after)
+            .bind(end)
+            .bind(end)
+            .fetch_all(&self.pool)
+            .await?;
+            if !older.is_empty() {
+                let mut tx = self.pool.begin().await?;
+                gone += by_ids(
+                    &mut tx,
+                    "DELETE c FROM {part} STRAIGHT_JOIN device_list_changes c FORCE INDEX (PRIMARY)
+                         ON c.stream_id=part.id",
+                    &older,
+                )
+                .await?
+                .unsigned_abs();
+                tx.commit().await?;
+            }
+            after = end;
+            rest(started).await;
+        }
     }
 
     pub async fn max_device_list_stream_id(&self) -> Result<i64> {

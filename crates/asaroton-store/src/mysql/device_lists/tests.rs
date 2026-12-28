@@ -265,3 +265,14 @@ async fn device_lists_survive_reopen() {
     verify(&reader).await;
     reader.close().await;
 }
+
+#[path = "../../../tests/fixtures/old_changes.rs"]
+mod old_changes;
+
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_old_changes_test"]
+async fn of_old_device_list_changes_the_last_ones_stay() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    let open = async || MySqlStore::connect(&url, 2).await.unwrap();
+    old_changes::check(&open().await, open).await;
+}
