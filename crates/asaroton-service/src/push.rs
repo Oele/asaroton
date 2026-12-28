@@ -60,6 +60,9 @@ fn pusher_bytes(p: &Pusher) -> usize {
 /// Why a pusher may not be stored, if so. `theirs` are those that the user has: one of before
 /// these limits can be set again as it is, as apps do at every start.
 fn pusher_refusal(new: &Pusher, theirs: &[Pusher]) -> Option<String> {
+    if new.kind != "http" {
+        return Some("this server only has pushers of the kind http".to_owned());
+    }
     let known = (theirs.iter()).find(|p| (&p.app_id, &p.pushkey) == (&new.app_id, &new.pushkey));
     if known.is_none() {
         if new.app_id.chars().count() > MAX_APP_ID_CHARS {
@@ -541,6 +544,10 @@ mod tests {
             assert!(refused(&at(url), &[at(gateway)]), "{url}");
         }
         assert!(refused(&pusher("app", "key", serde_json::json!({})), &[]));
+
+        let mut mail = at(gateway);
+        mail.kind = "email".to_owned();
+        assert!(refused(&mail, &[]) && refused(&mail, std::slice::from_ref(&mail)));
 
         let data = serde_json::json!({ "url": gateway });
         let sized = |app: usize, key: usize| {

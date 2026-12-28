@@ -302,6 +302,7 @@ The import counts these at the end, if there are any:
 - rooms that Synapse had not finished joining, and rooms that no active account is or was in, with
   their addresses;
 - phone numbers, since nothing here uses one;
+- notifications by email: Asaroton sends its notifications to push gateways only;
 - links to sign-in providers that `asaroton.toml` does not name;
 - end dates of accounts, the version of the terms that an account agreed to, and account types
   other than `bot` and `support`;

@@ -32,6 +32,11 @@ const COUNTS: &[(&str, &str, &str)] = &[
         "SELECT count(*) FROM user_threepids t JOIN active USING (user_id) WHERE t.medium = 'msisdn'",
     ),
     (
+        "pushers",
+        "notifications by email that somebody switched on: this server sends none",
+        "SELECT count(*) FROM pushers p JOIN active ON active.user_id = p.user_name WHERE p.kind <> 'http'",
+    ),
+    (
         "account_validity",
         "accounts with an end date: set it again as an administrator",
         "SELECT count(*) FROM account_validity JOIN active USING (user_id)",

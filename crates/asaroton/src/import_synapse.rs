@@ -705,7 +705,7 @@ impl Importer {
             "SELECT p.user_name, p.kind, p.app_id, p.app_display_name, p.device_display_name, p.pushkey, p.ts, p.lang, p.data, p.profile_tag,
                     p.last_stream_ordering, t.token, COALESCE(p.enabled, true) AS enabled, to_jsonb(p)->>'device_id' AS device_id
                FROM pushers p LEFT JOIN access_tokens t ON t.id = p.access_token
-              WHERE p.user_name = ANY($1)",
+              WHERE p.user_name = ANY($1) AND p.kind = 'http'",
         )
         .bind(&self.active_users).fetch_all(&self.src).await?;
         let mut n = 0usize;
