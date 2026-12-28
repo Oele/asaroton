@@ -77,6 +77,7 @@ def scenario(binary, lab):
         room, event = report_everything(server, alice, mallory)
         notice_room, got = notices(server, access, 3)
         assert len(got) == 3, got
+        got.sort()  # Each report is told by itself, so they come in any order: event, room, user.
         assert got[0].startswith(f'New report from @alice:{NAME}: a message from @mallory:{NAME} in room {room}'), got[0]
         assert f'https://matrix.to/#/{room}/{event}' in got[0] and 'Reason: Spam in the lobby' in got[0], got[0]
         assert f'room {room}' in got[1] and 'Reason: This room is a spam hub' in got[1], got[1]
@@ -89,7 +90,7 @@ def scenario(binary, lab):
         time.sleep(2)
         _, got = notices(server, access, 5, notice_room)
         assert len(got) == 5, got
-        assert got[-1].endswith('(event_reports, room_reports, user_reports).'), got[-1]
+        assert all(body.endswith('(event_reports, room_reports, user_reports).') for body in got), got
         stored = ok(server, 'GET', '/_asaroton/admin/v1/room_reports', token=access)
         assert stored['total'] == 6, stored
         # Nobody but administrators is told.
