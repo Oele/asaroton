@@ -38,6 +38,8 @@ impl Services {
         }
         self.pushers_generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.rtc_remove_account(user_id, "account deactivated")
+            .await;
         // Whoever asked for this can no longer log in to ask again. So what goes wrong from
         // here on is for the worker, and no reason to say that it was not done.
         let (services, user) = (Arc::clone(self), user_id.to_owned());
@@ -68,9 +70,15 @@ impl Services {
         let Some(write) = self.closing.own_write() else {
             return Ok(false);
         };
+        // It is out of its calls: the leaves that it handed to this server say so in their rooms.
+        for leave in self.store.delegated_leaves().await? {
+            if leave.user_id == user_id {
+                self.send_delegated_leave(&leave).await;
+            }
+        }
         // An account that can no longer log in sends nothing more: not a delayed event it
-        // scheduled before (tracker #107). A call's delayed leave is not needed either: the
-        // leave from the room below ends the call membership as well. Finalising is the same
+        // scheduled before (tracker #107). Another delayed leave of a call is not needed either:
+        // the leave from the room below ends the call membership as well. Finalising is the same
         // step a cancel takes, so a delayed event the worker is sending right now is not
         // cancelled under it.
         for ev in self.store.delayed_events_for_user(user_id).await? {

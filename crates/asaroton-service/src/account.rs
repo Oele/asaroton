@@ -881,6 +881,7 @@ impl Services {
                 tracing::warn!(%user_id, %device_id, error = %e, "could not delete the notification settings of a deleted device");
             }
         }
+        self.rtc_remove_devices(user_id, &gone.devices).await;
     }
 
     /// Until 29 December 2026 a deleted device and its keys went in two steps, and what failed or

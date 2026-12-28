@@ -18,15 +18,22 @@ async fn token_expiry_and_participant_refresh_survive_reopen() {
     let bob = user_id!("@bob:x");
     let room = room_id!("!call:x");
     let service = "https://calls.x/Livekit/jwt/";
-    db.add_openid_token("one", alice, None, 25).await.unwrap();
-    db.add_openid_token("two", bob, Some(service), 50)
+    db.add_openid_token("one", alice, None, None, 25)
         .await
         .unwrap();
-    assert!(db.add_openid_token("one", bob, None, 50).await.is_err());
+    db.add_openid_token("two", bob, None, Some(service), 50)
+        .await
+        .unwrap();
+    assert!(
+        db.add_openid_token("one", bob, None, None, 50)
+            .await
+            .is_err()
+    );
     assert_eq!(
         db.openid_token_owner("one", 24).await.unwrap(),
         Some(OpenIdOwner {
             user_id: alice.to_owned(),
+            device_id: None,
             audience: None,
         })
     );
@@ -36,12 +43,14 @@ async fn token_expiry_and_participant_refresh_survive_reopen() {
         lk_room: "sfu".to_owned(),
         lk_identity: "desktop".to_owned(),
         user_id: alice.to_owned(),
+        device_id: Some("PHONE".into()),
         room_id: room.to_owned(),
         issued_ts: 12,
     };
     db.add_rtc_participant(&participant).await.unwrap();
     let refreshed = RtcParticipant {
         user_id: bob.to_owned(),
+        device_id: None,
         issued_ts: 19,
         ..participant.clone()
     };
@@ -57,6 +66,7 @@ async fn token_expiry_and_participant_refresh_survive_reopen() {
         db.openid_token_owner("two", 25).await.unwrap(),
         Some(OpenIdOwner {
             user_id: bob.to_owned(),
+            device_id: None,
             audience: Some(service.to_owned()),
         })
     );

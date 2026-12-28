@@ -29,6 +29,8 @@ pub enum Refusal {
 pub(super) fn barred(standing: &RtcStanding) -> Option<&'static str> {
     if !standing.is_joined {
         Some("no longer in the room")
+    } else if standing.is_device_gone {
+        Some("device signed out")
     } else if standing.is_deactivated {
         Some("account deactivated")
     } else if standing.is_shadow_banned {
@@ -117,11 +119,11 @@ impl Services {
         if now - p.issued_ts <= PARTICIPANT_RENEW_AGE_MS {
             return;
         }
-        let renewed = RtcParticipant {
-            issued_ts: now,
-            ..p.clone()
-        };
-        if let Err(e) = self.store.add_rtc_participant(&renewed).await {
+        let renewed = self
+            .store
+            .renew_rtc_participants(&p.lk_room, &[&p.lk_identity], now)
+            .await;
+        if let Err(e) = renewed {
             // The clean-up does it too, for whoever is connected then.
             tracing::warn!(user_id = %p.user_id, error = %e, "could not renew the record of a participant");
         }
@@ -142,9 +144,11 @@ mod tests {
                 lk_room: "call".into(),
                 lk_identity: "alice".into(),
                 user_id: user_id!("@alice:example.org").to_owned(),
+                device_id: Some("PHONE".into()),
                 room_id: room_id!("!room:example.org").to_owned(),
                 issued_ts: 1,
             },
+            is_device_gone: false,
             is_joined: true,
             is_deactivated: false,
             is_locked: false,
@@ -152,7 +156,8 @@ mod tests {
             is_shadow_banned: false,
         };
         assert_eq!(barred(&good), None);
-        let changes: [fn(&mut RtcStanding); 5] = [
+        let changes: [fn(&mut RtcStanding); 6] = [
+            |s| s.is_device_gone = true,
             |s| s.is_joined = false,
             |s| s.is_deactivated = true,
             |s| s.is_locked = true,

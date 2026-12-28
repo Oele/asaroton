@@ -992,6 +992,10 @@ pub struct DelayedEventFinalised {
 pub struct OpenIdOwner {
     #[serde(rename = "sub")]
     pub user_id: OwnedUserId,
+    /// The device that asked for the token, for this server alone. Not known of another server's
+    /// token.
+    #[serde(skip)]
+    pub device_id: Option<OwnedDeviceId>,
     /// The address of the service the token is for, when the client that asked for it said so.
     /// Not in the specification.
     #[serde(
@@ -1008,6 +1012,9 @@ pub struct RtcParticipant {
     pub lk_room: String,
     pub lk_identity: String,
     pub user_id: OwnedUserId,
+    /// The device that asked for the token. Not known of another server's user, of an application
+    /// service that acts without one, and of what was stored until 29 December 2026.
+    pub device_id: Option<OwnedDeviceId>,
     pub room_id: OwnedRoomId,
     pub issued_ts: i64,
 }
@@ -1016,6 +1023,8 @@ pub struct RtcParticipant {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RtcStanding {
     pub participant: RtcParticipant,
+    /// Whether the device that asked for the token is not there any more.
+    pub is_device_gone: bool,
     pub is_joined: bool,
     pub is_deactivated: bool,
     pub is_locked: bool,

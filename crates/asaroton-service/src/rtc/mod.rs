@@ -18,11 +18,11 @@ pub mod signal;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use asaroton_core::Pdu;
-use asaroton_store::{DelegatedLeave, RtcParticipant, now_ts};
+use asaroton_store::{DelegatedLeave, OpenIdOwner, RtcParticipant, now_ts};
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use reqwest::Url;
 use ruma::{
-    OwnedRoomId, OwnedServerName, OwnedUserId, RoomId, ServerName, UserId,
+    DeviceId, OwnedDeviceId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomId, ServerName, UserId,
     events::room::member::MembershipState,
 };
 use serde::Deserialize;
@@ -95,6 +95,9 @@ const MAX_OPEN_SLOTS: usize = 100;
 /// How long a participant is waited for that got a token, or that the SFU told to join again,
 /// before the end of its previous session counts as leaving. Clients do that within seconds.
 const EXPECTED_FOR_MS: i64 = 30 * 1000;
+
+/// How long a request that takes somebody out of their calls waits for the SFU.
+const REMOVED_WITHIN: Duration = Duration::from_secs(5);
 
 /// Runtime state for the `LiveKit` integration.
 #[derive(Debug, Default)]
@@ -469,10 +472,12 @@ impl Services {
     }
 
     /// Signs a token for `identity` to join `lk_room`, creates the room and remembers the
-    /// participant.
+    /// participant, with the device that asked for it: it is to be out of the call when that is
+    /// signed out. Of another server's user the device is not known.
     async fn issue_token(
         &self,
         user_id: &UserId,
+        device_id: Option<&DeviceId>,
         room_id: &RoomId,
         lk_room: &str,
         identity: &str,
@@ -507,6 +512,7 @@ impl Services {
                 lk_room: lk_room.to_owned(),
                 lk_identity: identity.to_owned(),
                 user_id: user_id.to_owned(),
+                device_id: device_id.map(ToOwned::to_owned),
                 room_id: room_id.to_owned(),
                 issued_ts: now_ts(),
             })
@@ -518,7 +524,12 @@ impl Services {
 
     /// A local user asks for a token, for this server's SFU or a remote one. A server without
     /// an SFU of its own still forwards requests for remote ones.
-    pub async fn rtc_get_token(&self, user_id: &UserId, req: GetTokenRequest) -> Result<String> {
+    pub async fn rtc_get_token(
+        &self,
+        user_id: &UserId,
+        device_id: Option<&DeviceId>,
+        req: GetTokenRequest,
+    ) -> Result<String> {
         check_ids(&req.slot_id, &[&req.member_id])?;
         self.require_user_joined(&req.room_id, user_id).await?;
         let server = req
@@ -530,7 +541,7 @@ impl Services {
             let lk_room = livekit_room_name(&req.room_id, &req.slot_id);
             let identity = livekit_identity(user_id, &req.member_id);
             return self
-                .issue_token(user_id, &req.room_id, &lk_room, &identity, true)
+                .issue_token(user_id, device_id, &req.room_id, &lk_room, &identity, true)
                 .await;
         }
         self.require_server_in_room(&req.room_id, &server).await?;
@@ -606,6 +617,7 @@ impl Services {
         let identity = livekit_identity(&req.user_id, &req.member_id);
         self.issue_token(
             &req.user_id,
+            None,
             &req.room_id,
             &lk_room,
             &identity,
@@ -680,7 +692,7 @@ impl Services {
     /// Who an `OpenID` token belongs to, asking the issuing server when it is not us. A token
     /// that says which service it is for has to be for this one, by the address that clients
     /// get from us. The request's own `Host` proves nothing: whoever shows the token chooses it.
-    pub async fn rtc_openid_user(&self, token: &OpenIdToken) -> Result<OwnedUserId> {
+    pub async fn rtc_openid_user(&self, token: &OpenIdToken) -> Result<OpenIdOwner> {
         self.livekit_settings()?;
         let owner = if token.matrix_server_name == self.config.server_name {
             self.openid_token_owner(&token.access_token).await?
@@ -707,7 +719,7 @@ impl Services {
                 return Err(Error::forbidden("Invalid OpenID token."));
             }
         }
-        Ok(owner.user_id)
+        Ok(owner)
     }
 
     fn sfu_token(&self, jwt: String) -> Result<SfuToken> {
@@ -718,12 +730,14 @@ impl Services {
     }
 
     /// The legacy `/sfu/get` endpoint: a token for the room's single call, with the
-    /// `user:device` identity; a `delay_id` also delegates the delayed leave.
+    /// `user:device` identity; a `delay_id` also delegates the delayed leave. The device that the
+    /// request names is only a name: the one that counts is that of the `OpenID` token.
     pub async fn rtc_legacy_sfu_get(
         &self,
-        user: &UserId,
+        owner: &OpenIdOwner,
         req: LegacySfuRequest,
     ) -> Result<SfuToken> {
+        let user = &*owner.user_id;
         let settings = self.livekit_settings()?;
         check_ids(LEGACY_SLOT_ID, &[&req.device_id])?;
         let local = self.is_local(user);
@@ -738,6 +752,7 @@ impl Services {
         let jwt = self
             .issue_token(
                 user,
+                owner.device_id.as_deref(),
                 &req.room,
                 &lk_room,
                 &identity,
@@ -754,9 +769,10 @@ impl Services {
     /// The legacy `/get_token` endpoint, with the hashed `(user, device, member)` identity.
     pub async fn rtc_legacy_get_token(
         &self,
-        user: &UserId,
+        owner: &OpenIdOwner,
         req: LegacyGetTokenRequest,
     ) -> Result<SfuToken> {
+        let user = &*owner.user_id;
         let settings = self.livekit_settings()?;
         check_ids(
             &req.slot_id,
@@ -779,6 +795,7 @@ impl Services {
         let jwt = self
             .issue_token(
                 user,
+                owner.device_id.as_deref(),
                 &req.room_id,
                 &lk_room,
                 &identity,
@@ -956,7 +973,7 @@ impl Services {
     }
 
     /// Whether a delayed event that is due is a leave that was delegated to this server, of a
-    /// participant that is in its call or is expected there.
+    /// participant that is in its call or is expected there. Nobody's is held who may not be there.
     pub(crate) async fn rtc_holds_leave(&self, delay_id: &str) -> Result<bool> {
         let leaves = self.store.delegated_leaves().await?;
         let (Some(leave), Some(rooms)) = (
@@ -965,6 +982,12 @@ impl Services {
         ) else {
             return Ok(false);
         };
+        let standing = self
+            .rtc_standing(&leave.lk_room, &leave.lk_identity)
+            .await?;
+        if standing.as_ref().and_then(admission::barred).is_some() {
+            return Ok(false);
+        }
         let participants = rooms
             .list_participants(&leave.lk_room)
             .await
@@ -1031,26 +1054,61 @@ impl Services {
         }
     }
 
-    /// Ends the call connections of a local account an admin locked or suspended (Matrix
-    /// v1.12, v1.13): every participant identity issued to it in its rooms is removed from the
-    /// SFU. With its tokens it gets no further than `rtc_admit`, and past an SFU of its own no
-    /// longer than `rtc_sfu_event` allows.
+    /// Ends the call connections of a local account that was locked, suspended (Matrix v1.12,
+    /// v1.13), restricted or deactivated: every participant identity issued to it is removed from
+    /// the SFU. With its tokens it gets no further than `rtc_admit`, and in an SFU that clients
+    /// reach otherwise no further than `rtc_sfu_event`.
     pub async fn rtc_remove_account(&self, user_id: &UserId, why: &'static str) {
-        let Some(rooms) = self.rtc.rooms() else {
+        if self.rtc.rooms().is_none() {
             return;
-        };
-        let room_ids = match self.store.rooms_for_user(user_id, "join").await {
-            Ok(ids) => ids,
+        }
+        match self.store.rtc_participants_of(user_id).await {
+            Ok(theirs) => self.remove_from_calls(&theirs, why).await,
             Err(e) => {
-                tracing::warn!(%user_id, error = %e, "could not list the rooms whose calls to end");
-                return;
-            }
-        };
-        for room_id in room_ids {
-            if let Err(e) = remove_user(&*self.store, &**rooms, &room_id, user_id, why).await {
-                tracing::warn!(%user_id, error = %e, "removing SFU participants failed");
+                tracing::warn!(%user_id, error = %e, "could not look up which calls to end");
             }
         }
+    }
+
+    /// Ends the call connections of devices of a local user that are gone.
+    ///
+    /// Until 29 December 2026 the device was not stored. A participant from before that could be
+    /// any of the user's, and so counts as the first that goes: better one device too many that
+    /// has to join its call again than one that is signed out and stays.
+    pub(crate) async fn rtc_remove_devices(&self, user_id: &UserId, gone: &[OwnedDeviceId]) {
+        let (true, Some(first)) = (self.rtc.rooms().is_some(), gone.first()) else {
+            return;
+        };
+        let theirs = async {
+            let store = &self.store;
+            store.attribute_rtc_participants(user_id, first).await?;
+            store.rtc_participants_of(user_id).await
+        };
+        match theirs.await {
+            Ok(mut theirs) => {
+                theirs.retain(|p| p.device_id.as_ref().is_some_and(|d| gone.contains(d)));
+                self.remove_from_calls(&theirs, "device signed out").await;
+            }
+            Err(e) => {
+                tracing::warn!(%user_id, error = %e, "could not look up the calls of a device that is gone");
+            }
+        }
+    }
+
+    /// Takes these participants out of the SFU, and has their leaves sent. Whoever asks for this
+    /// does not wait long for the SFU: the worker and the clean-up find who is left there.
+    async fn remove_from_calls(&self, participants: &[RtcParticipant], why: &str) {
+        let (Some(rooms), false) = (self.rtc.rooms(), participants.is_empty()) else {
+            return;
+        };
+        let removing = remove_participants(&**rooms, participants, why);
+        if tokio::time::timeout(REMOVED_WITHIN, removing)
+            .await
+            .is_err()
+        {
+            tracing::warn!(why, "removing SFU participants takes long");
+        }
+        self.rtc.wake.notify_one();
     }
 
     // --------------------------------------------------------------------- membership changes
@@ -1110,13 +1168,22 @@ async fn remove_user(
     user_id: &UserId,
     why: &str,
 ) -> Result<()> {
-    for p in store.rtc_participants_for(room_id, user_id).await? {
-        tracing::info!(%user_id, %room_id, lk_room = %p.lk_room, why, "removing SFU participant");
+    let theirs = store.rtc_participants_for(room_id, user_id).await?;
+    remove_participants(rooms, &theirs, why).await;
+    Ok(())
+}
+
+async fn remove_participants(
+    rooms: &dyn livekit::SfuRooms,
+    participants: &[RtcParticipant],
+    why: &str,
+) {
+    for p in participants {
+        tracing::info!(user_id = %p.user_id, room_id = %p.room_id, lk_room = %p.lk_room, why, "removing SFU participant");
         if let Err(e) = rooms.remove_participant(&p.lk_room, &p.lk_identity).await {
             tracing::warn!(error = %e, "removing SFU participant failed");
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]

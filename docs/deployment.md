@@ -1256,11 +1256,18 @@ every fifteen seconds as the fallback, also for a leave that could not be sent),
 participants who leave or are kicked from the Matrix room.
 
 Each time that a client connects to the SFU, Asaroton looks whether its user may be in the call at
-that moment: a member of the room, whose account is not locked, suspended or deactivated. Others get
-403, however new their token is. While the database does not answer, whoever is in the call may
-connect again; others get 503 and their client tries again. This holds for an SFU in Asaroton's own
-process and for a `livekit-server` behind Asaroton's signalling relay. Only tokens that Asaroton gave
-out are taken there: one that another service signed with the same key gets 403.
+that moment: a member of the room, whose account is not locked, suspended or deactivated, with a
+device that is not signed out. Others get 403, however new their token is. While the database does
+not answer, whoever is in the call may connect again; others get 503 and their client tries again.
+This holds for an SFU in Asaroton's own process and for a `livekit-server` behind Asaroton's
+signalling relay. Only tokens that Asaroton gave out are taken there: one that another service signed
+with the same key gets 403.
+
+A device that is signed out, in whatever way, is taken out of its calls at once, and its delayed
+leave is sent. Of another server's user the device is not known here, and one of our users who is in
+a call at another server's SFU is that server's to take out. Calls from before 29 December 2026 have
+no device either: when somebody with such a call signs out a device, all of theirs are taken out, and
+may have to join once more.
 
 With a `url` of its own, clients reach `livekit-server` without Asaroton in between. Asaroton then
 takes out whoever may not be there as soon as `livekit-server` says that they connected. From version

@@ -18,6 +18,7 @@ fn participant(lk_room: &str, identity: &str, ts: i64) -> RtcParticipant {
         lk_room: long(lk_room),
         lk_identity: long(identity),
         user_id: user_id!("@alice:test").to_owned(),
+        device_id: Some(long("Phone").into()),
         room_id: room_id!("!room:test").to_owned(),
         issued_ts: ts,
     }
@@ -25,6 +26,7 @@ fn participant(lk_room: &str, identity: &str, ts: i64) -> RtcParticipant {
 
 fn transferred(mut p: RtcParticipant) -> RtcParticipant {
     p.user_id = user_id!("@Bob:test").to_owned();
+    p.device_id = None;
     p.room_id = room_id!("!ROOM:test").to_owned();
     p
 }
@@ -32,6 +34,7 @@ fn transferred(mut p: RtcParticipant) -> RtcParticipant {
 fn owner(user_id: &OwnedUserId, audience: Option<String>) -> OpenIdOwner {
     OpenIdOwner {
         user_id: user_id.clone(),
+        device_id: None,
         audience,
     }
 }
@@ -40,11 +43,11 @@ async fn tokens_and_participants(store: &dyn RtcStore) -> Result<()> {
     let a = participant("Room", "A", 9);
     let b = participant("Room", "a", 10);
     store
-        .add_openid_token(&long("A"), &a.user_id, Some(&long("Service")), 10)
+        .add_openid_token(&long("A"), &a.user_id, None, Some(&long("Service")), 10)
         .await?;
     assert!(
         store
-            .add_openid_token(&long("A"), user_id!("@other:test"), None, 100)
+            .add_openid_token(&long("A"), user_id!("@other:test"), None, None, 100)
             .await
             .unwrap_err()
             .is_unique_violation()
@@ -55,10 +58,16 @@ async fn tokens_and_participants(store: &dyn RtcStore) -> Result<()> {
     );
     assert_eq!(store.openid_token_owner(&long("A"), 10).await?, None);
     store
-        .add_openid_token(&long("a"), &b.user_id, None, 100)
+        .add_openid_token(&long("a"), &b.user_id, None, None, 100)
         .await?;
     store
-        .add_openid_token(&long("a "), user_id!("@Bob:test"), Some(&long("b")), 101)
+        .add_openid_token(
+            &long("a "),
+            user_id!("@Bob:test"),
+            None,
+            Some(&long("b")),
+            101,
+        )
         .await?;
     assert_eq!(store.purge_expired_openid_tokens(10).await?, 1);
     assert_eq!(store.purge_expired_openid_tokens(10).await?, 0);

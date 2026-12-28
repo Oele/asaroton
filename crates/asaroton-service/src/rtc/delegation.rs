@@ -3,7 +3,11 @@
 //! sends it once they are gone. Webhooks report disconnects immediately; polling covers
 //! webhooks that never arrive.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use asaroton_store::{DelegatedLeave, RtcParticipant, now_ts};
 
@@ -121,19 +125,14 @@ async fn renew_participants(
                 continue;
             }
         };
-        for record in records {
-            if participants
-                .iter()
-                .any(|p| p.is_connected() && p.identity == record.lk_identity)
-            {
-                store
-                    .add_rtc_participant(&RtcParticipant {
-                        issued_ts: now,
-                        ..record
-                    })
-                    .await?;
-            }
-        }
+        let connected: HashSet<&str> = participants
+            .iter()
+            .filter(|p| p.is_connected())
+            .map(|p| p.identity.as_str())
+            .collect();
+        let mut there: Vec<&str> = records.iter().map(|r| r.lk_identity.as_str()).collect();
+        there.retain(|identity| connected.contains(identity));
+        store.renew_rtc_participants(&lk_room, &there, now).await?;
     }
     Ok(all_asked)
 }
@@ -173,6 +172,17 @@ async fn poll_call(
     let Some(rooms) = services.rtc.rooms() else {
         return Ok(());
     };
+    let identities: Vec<&str> = leaves.iter().map(|l| l.lk_identity.as_str()).collect();
+    let standings = services.store.rtc_standings(lk_room, &identities).await?;
+    let barred: HashMap<&str, &str> = (standings.iter())
+        .filter_map(|s| {
+            Some((
+                s.participant.lk_identity.as_str(),
+                super::admission::barred(s)?,
+            ))
+        })
+        .collect();
+    // After that: whoever may not be there and is there all the same is on the list.
     let participants = rooms
         .list_participants(lk_room)
         .await
@@ -187,6 +197,19 @@ async fn poll_call(
                 .await?;
             continue;
         };
+        if let Some(why) = barred.get(leave.lk_identity.as_str()) {
+            // Out of the call, and then their leave is sent. When the SFU does not take them out, the
+            // next look does.
+            if participants.iter().any(|p| p.identity == leave.lk_identity) {
+                tracing::info!(user_id = %leave.user_id, room_id = %leave.room_id, lk_room, why, "removing SFU participant");
+                if let Err(e) = rooms.remove_participant(lk_room, &leave.lk_identity).await {
+                    tracing::warn!(lk_room, error = %e, "removing SFU participant failed");
+                    continue;
+                }
+            }
+            services.send_delegated_leave(leave).await;
+            continue;
+        }
         match services.place_in_call(leave, &participants) {
             Place::There { active } => {
                 if active {

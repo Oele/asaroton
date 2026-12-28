@@ -1,7 +1,7 @@
 //! `OpenID` tokens and `MatrixRTC` participants and delegated leaves.
 use asaroton_store_macros::retry_deadlocks;
 use async_trait::async_trait;
-use ruma::{OwnedRoomId, OwnedUserId, RoomId, UserId};
+use ruma::{DeviceId, OwnedDeviceId, OwnedRoomId, OwnedUserId, RoomId, UserId};
 use sqlx::{AssertSqlSafe, Row, mysql::MySqlRow, types::Json};
 
 use super::MySqlStore;
@@ -12,13 +12,18 @@ mod tests;
 
 const PARTICIPANTS: &str = "SELECT CONVERT(lk_room USING utf8mb4) AS lk_room,
     CONVERT(lk_identity USING utf8mb4) AS lk_identity, CONVERT(user_id USING utf8mb4) AS user_id,
-    CONVERT(room_id USING utf8mb4) AS room_id, issued_ts FROM rtc_participants";
+    CONVERT(device_id USING utf8mb4) AS device_id, CONVERT(room_id USING utf8mb4) AS room_id,
+    issued_ts FROM rtc_participants";
 const LK_SCOPE: &str = "lk_room_hash=UNHEX(SHA2(?,256)) AND lk_identity_hash=UNHEX(SHA2(?,256))
     AND lk_room=? AND lk_identity=?";
 /// What an [`RtcStanding`] has, of the participants of one `LiveKit` room.
 const STANDINGS: &str = "SELECT CONVERT(p.lk_room USING utf8mb4) AS lk_room,
     CONVERT(p.lk_identity USING utf8mb4) AS lk_identity, CONVERT(p.user_id USING utf8mb4) AS user_id,
-    CONVERT(p.room_id USING utf8mb4) AS room_id, p.issued_ts,
+    CONVERT(p.device_id USING utf8mb4) AS device_id, CONVERT(p.room_id USING utf8mb4) AS room_id,
+    p.issued_ts,
+    p.device_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM devices d
+             WHERE d.user_pk=u.id AND d.device_hash=UNHEX(SHA2(p.device_id,256))
+               AND d.device_id=p.device_id) AS is_device_gone,
     EXISTS (SELECT 1 FROM rooms r JOIN room_memberships m ON m.room_pk=r.id
              WHERE r.room_hash=p.room_hash AND r.room_id=p.room_id AND m.user_hash=p.user_hash
                AND m.user_id=p.user_id AND CAST(m.membership AS BINARY)=_binary'join')
@@ -45,6 +50,9 @@ fn participant(row: &MySqlRow) -> Result<RtcParticipant> {
         lk_room: row.try_get("lk_room")?,
         lk_identity: row.try_get("lk_identity")?,
         user_id: OwnedUserId::try_from(row.try_get::<String, _>("user_id")?).map_err(corrupt)?,
+        device_id: row
+            .try_get::<Option<String>, _>("device_id")?
+            .map(OwnedDeviceId::from),
         room_id: OwnedRoomId::try_from(row.try_get::<String, _>("room_id")?).map_err(corrupt)?,
         issued_ts: row.try_get("issued_ts")?,
     })
@@ -53,6 +61,7 @@ fn participant(row: &MySqlRow) -> Result<RtcParticipant> {
 fn standing(row: &MySqlRow) -> Result<RtcStanding> {
     Ok(RtcStanding {
         participant: participant(row)?,
+        is_device_gone: row.try_get("is_device_gone")?,
         is_joined: row.try_get("is_joined")?,
         is_deactivated: row.try_get("is_deactivated")?,
         is_locked: row.try_get("is_locked")?,
@@ -140,14 +149,17 @@ impl RtcStore for MySqlStore {
         &self,
         token: &str,
         user_id: &UserId,
+        device_id: Option<&DeviceId>,
         audience: Option<&str>,
         expires_ts: i64,
     ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO openid_tokens (token,user_id,audience,expires_ts) VALUES (?,?,?,?)",
+            "INSERT INTO openid_tokens (token,user_id,device_id,audience,expires_ts)
+             VALUES (?,?,?,?,?)",
         )
         .bind(token.as_bytes())
         .bind(user_id.as_str().as_bytes())
+        .bind(device_id.map(DeviceId::as_bytes))
         .bind(audience.map(str::as_bytes))
         .bind(expires_ts)
         .execute(&self.pool)
@@ -156,10 +168,15 @@ impl RtcStore for MySqlStore {
     }
 
     async fn openid_token_owner(&self, token: &str, now: i64) -> Result<Option<OpenIdOwner>> {
-        let owner: Option<(String, Option<String>)> = sqlx::query_as(
-            "SELECT CONVERT(user_id USING utf8mb4), CONVERT(audience USING utf8mb4)
-             FROM openid_tokens
-             WHERE token_hash=UNHEX(SHA2(?,256)) AND token=? AND expires_ts>?",
+        let owner: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT CONVERT(t.user_id USING utf8mb4), CONVERT(t.device_id USING utf8mb4),
+                    CONVERT(t.audience USING utf8mb4)
+             FROM openid_tokens t
+             WHERE t.token_hash=UNHEX(SHA2(?,256)) AND t.token=? AND t.expires_ts>?
+               AND (t.device_id IS NULL OR EXISTS (
+                    SELECT 1 FROM users u JOIN devices d ON d.user_pk=u.id
+                     WHERE u.user_hash=UNHEX(SHA2(t.user_id,256)) AND u.user_id=t.user_id
+                       AND d.device_hash=UNHEX(SHA2(t.device_id,256)) AND d.device_id=t.device_id))",
         )
         .bind(token.as_bytes())
         .bind(token.as_bytes())
@@ -167,9 +184,10 @@ impl RtcStore for MySqlStore {
         .fetch_optional(&self.pool)
         .await?;
         owner
-            .map(|(user_id, audience)| {
+            .map(|(user_id, device_id, audience)| {
                 Ok(OpenIdOwner {
                     user_id: user_id.try_into().map_err(corrupt)?,
+                    device_id: device_id.map(OwnedDeviceId::from),
                     audience,
                 })
             })
@@ -187,22 +205,25 @@ impl RtcStore for MySqlStore {
     async fn add_rtc_participant(&self, p: &RtcParticipant) -> Result<()> {
         let room = p.lk_room.as_bytes();
         let identity = p.lk_identity.as_bytes();
+        let device = p.device_id.as_deref().map(DeviceId::as_bytes);
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "INSERT INTO rtc_participants (lk_room,lk_identity,user_id,room_id,issued_ts)
-             VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE id=id",
+            "INSERT INTO rtc_participants (lk_room,lk_identity,user_id,device_id,room_id,issued_ts)
+             VALUES (?,?,?,?,?,?) ON DUPLICATE KEY UPDATE id=id",
         )
         .bind(room)
         .bind(identity)
         .bind(p.user_id.as_str().as_bytes())
+        .bind(device)
         .bind(p.room_id.as_str().as_bytes())
         .bind(p.issued_ts)
         .execute(&mut *tx)
         .await?;
         let updated = sqlx::query(AssertSqlSafe(format!(
-            "UPDATE rtc_participants SET user_id=?,room_id=?,issued_ts=? WHERE {LK_SCOPE}"
+            "UPDATE rtc_participants SET user_id=?,device_id=?,room_id=?,issued_ts=? WHERE {LK_SCOPE}"
         )))
         .bind(p.user_id.as_str().as_bytes())
+        .bind(device)
         .bind(p.room_id.as_str().as_bytes())
         .bind(p.issued_ts)
         .bind(room)
@@ -264,6 +285,58 @@ impl RtcStore for MySqlStore {
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(participant).collect()
+    }
+
+    async fn rtc_participants_of(&self, user_id: &UserId) -> Result<Vec<RtcParticipant>> {
+        let user = user_id.as_str().as_bytes();
+        let rows = sqlx::query(AssertSqlSafe(format!(
+            "{PARTICIPANTS} WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=?"
+        )))
+        .bind(user)
+        .bind(user)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(participant).collect()
+    }
+
+    async fn attribute_rtc_participants(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+    ) -> Result<u64> {
+        let user = user_id.as_str().as_bytes();
+        let updated = sqlx::query(
+            "UPDATE rtc_participants SET device_id=?
+             WHERE user_hash=UNHEX(SHA2(?,256)) AND user_id=? AND device_id IS NULL",
+        )
+        .bind(device_id.as_bytes())
+        .bind(user)
+        .bind(user)
+        .execute(&self.pool)
+        .await?;
+        Ok(updated.rows_affected())
+    }
+
+    async fn renew_rtc_participants(
+        &self,
+        lk_room: &str,
+        identities: &[&str],
+        now: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE rtc_participants p
+             JOIN JSON_TABLE(?, '$[*]' COLUMNS (id LONGTEXT CHARACTER SET utf8mb4 PATH '$')) wanted
+               ON p.lk_identity_hash=UNHEX(SHA2(CAST(wanted.id AS BINARY),256))
+              AND p.lk_identity=CAST(wanted.id AS BINARY)
+             SET p.issued_ts=? WHERE p.lk_room_hash=UNHEX(SHA2(?,256)) AND p.lk_room=?",
+        )
+        .bind(Json(identities))
+        .bind(now)
+        .bind(lk_room.as_bytes())
+        .bind(lk_room.as_bytes())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     async fn remove_rtc_participant(&self, lk_room: &str, lk_identity: &str) -> Result<()> {

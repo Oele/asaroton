@@ -1297,10 +1297,11 @@ pub trait RtcStore: Send + Sync {
         &self,
         token: &str,
         user_id: &UserId,
+        device_id: Option<&DeviceId>,
         audience: Option<&str>,
         expires_ts: i64,
     ) -> Result<()>;
-    /// The owner of a still valid `OpenID` token.
+    /// The owner of a still valid `OpenID` token. It is not valid without the device it is of.
     async fn openid_token_owner(&self, token: &str, now: i64) -> Result<Option<OpenIdOwner>>;
     async fn purge_expired_openid_tokens(&self, now: i64) -> Result<u64>;
 
@@ -1320,6 +1321,21 @@ pub trait RtcStore: Send + Sync {
         room_id: &RoomId,
         user_id: &UserId,
     ) -> Result<Vec<RtcParticipant>>;
+    /// Every one issued to a user, in any room.
+    async fn rtc_participants_of(&self, user_id: &UserId) -> Result<Vec<RtcParticipant>>;
+    /// Those of a user of which the device is not known count as this device's from now on.
+    async fn attribute_rtc_participants(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+    ) -> Result<u64>;
+    /// They are still in the call. Nothing else of them changes.
+    async fn renew_rtc_participants(
+        &self,
+        lk_room: &str,
+        identities: &[&str],
+        now: i64,
+    ) -> Result<()>;
     async fn remove_rtc_participant(&self, lk_room: &str, lk_identity: &str) -> Result<()>;
     /// The `LiveKit` rooms of a Matrix room for which a token was issued since `since`, and when
     /// the last one was.

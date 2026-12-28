@@ -484,6 +484,7 @@ pub(super) static TABLES: &[Table] = &[
         &[
             text("token"),
             text("user_id"),
+            text("device_id"),
             text("audience"),
             int("expires_ts"),
         ],
@@ -1082,6 +1083,7 @@ pub(super) static TABLES: &[Table] = &[
             text("lk_room"),
             text("lk_identity"),
             text("user_id"),
+            text("device_id"),
             text("room_id"),
             int("issued_ts"),
         ],

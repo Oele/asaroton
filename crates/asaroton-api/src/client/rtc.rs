@@ -14,13 +14,14 @@ use asaroton_service::{
         LegacyGetTokenRequest, LegacySfuRequest, OpenIdToken,
     },
 };
+use asaroton_store::OpenIdOwner;
 use axum::{
     body::Bytes,
     extract::{ConnectInfo, RawQuery, Request, State},
     http::HeaderMap,
     response::{IntoResponse, Response},
 };
-use ruma::{OwnedUserId, api::client::account::request_openid_token};
+use ruma::api::client::account::request_openid_token;
 use serde_json::{Value, json};
 
 use crate::{
@@ -54,11 +55,11 @@ async fn openid_user(
     headers: &HeaderMap,
     addr: SocketAddr,
     token: &OpenIdToken,
-) -> Result<OwnedUserId> {
+) -> Result<OpenIdOwner> {
     count_call_from(app, headers, addr)?;
-    let user = app.rtc_openid_user(token).await?;
-    count_call_of(app, &user).await?;
-    Ok(user)
+    let owner = app.rtc_openid_user(token).await?;
+    count_call_of(app, &owner.user_id).await?;
+    Ok(owner)
 }
 
 /// `GET /_matrix/client/{v1,unstable/org.matrix.msc4143}/rtc/transports`
@@ -104,7 +105,9 @@ pub async fn get_token(
         }
         count_call(&services, &sender).await?;
         let req: GetTokenRequest = parse(&body)?;
-        let jwt = services.rtc_get_token(&sender.user_id, req).await?;
+        let jwt = services
+            .rtc_get_token(&sender.user_id, sender.device_id.as_deref(), req)
+            .await?;
         Ok::<_, Error>(json!({ "jwt": jwt }))
     }
     .await;
@@ -146,7 +149,7 @@ pub async fn delegate_delayed_leave(
         if is_legacy(&body) {
             let req: LegacyDelegateRequest = parse(&body)?;
             let user = openid_user(&services, &headers, addr, &req.openid_token).await?;
-            services.rtc_legacy_delegate(&user, req).await?;
+            services.rtc_legacy_delegate(&user.user_id, req).await?;
             return Ok(json!({}));
         }
         let sender = authenticate_headers(&services, &headers, query.as_deref()).await?;
@@ -209,7 +212,11 @@ pub async fn request_openid_token(
     }
     let body = req.json()?;
     let token = services
-        .create_openid_token(&sender.user_id, openid_audience(body.as_ref())?)
+        .create_openid_token(
+            &sender.user_id,
+            sender.device_id.as_deref(),
+            openid_audience(body.as_ref())?,
+        )
         .await?;
     Ok(request_openid_token::v3::Response::new(
         token,

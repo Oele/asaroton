@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use asaroton_store::{OpenIdOwner, now_ts};
-use ruma::UserId;
+use ruma::{DeviceId, UserId};
 
 use crate::{Error, Result, Services};
 
@@ -12,23 +12,25 @@ use crate::{Error, Result, Services};
 pub const OPENID_TOKEN_LIFETIME: Duration = Duration::from_hours(1);
 
 impl Services {
-    /// Issues an `OpenID` token for the user. `audience` is the address of the service the
+    /// Issues an `OpenID` token for the user, for as long as the device that asked for it is there.
+    /// `audience` is the address of the service the
     /// token is for, if the client said so; the services it is shown at can look at it.
     pub async fn create_openid_token(
         &self,
         user_id: &UserId,
+        device_id: Option<&DeviceId>,
         audience: Option<&str>,
     ) -> Result<String> {
         let token = asaroton_auth::generate_token("tso");
         let lifetime = i64::try_from(OPENID_TOKEN_LIFETIME.as_millis()).unwrap_or(i64::MAX);
         self.store
-            .add_openid_token(&token, user_id, audience, now_ts() + lifetime)
+            .add_openid_token(&token, user_id, device_id, audience, now_ts() + lifetime)
             .await?;
         Ok(token)
     }
 
-    /// The owner of one of this server's `OpenID` tokens, if it is valid: not expired, and its
-    /// account neither locked (v1.12) nor suspended (v1.13), whose tokens prove nothing to
+    /// The owner of one of this server's `OpenID` tokens, if it is valid: not expired, its
+    /// device not signed out, and its account neither locked (v1.12) nor suspended (v1.13), whose tokens prove nothing to
     /// widgets, integration managers or calls' SFUs while it lasts.
     pub async fn openid_token_owner(&self, token: &str) -> Result<Option<OpenIdOwner>> {
         let Some(owner) = self.store.openid_token_owner(token, now_ts()).await? else {

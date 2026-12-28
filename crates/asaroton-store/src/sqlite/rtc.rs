@@ -1,7 +1,7 @@
 //! `OpenID` tokens and `MatrixRTC` over `LiveKit` (MSC4195).
 
 use async_trait::async_trait;
-use ruma::{OwnedUserId, RoomId, UserId};
+use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, RoomId, UserId};
 use sqlx::Row;
 
 use super::SqliteStore;
@@ -13,6 +13,9 @@ fn participant_from_row(r: &sqlx::sqlite::SqliteRow) -> Result<RtcParticipant> {
         lk_room: r.try_get("lk_room")?,
         lk_identity: r.try_get("lk_identity")?,
         user_id: OwnedUserId::try_from(r.try_get::<String, _>("user_id")?).map_err(corrupt)?,
+        device_id: r
+            .try_get::<Option<String>, _>("device_id")?
+            .map(OwnedDeviceId::from),
         room_id: ruma::OwnedRoomId::try_from(r.try_get::<String, _>("room_id")?)
             .map_err(corrupt)?,
         issued_ts: r.try_get("issued_ts")?,
@@ -20,7 +23,10 @@ fn participant_from_row(r: &sqlx::sqlite::SqliteRow) -> Result<RtcParticipant> {
 }
 
 /// Of `rtc_participants p`: what an [`RtcStanding`] has.
-const STANDINGS: &str = "SELECT p.lk_room, p.lk_identity, p.user_id, p.room_id, p.issued_ts,
+const STANDINGS: &str = "SELECT p.lk_room, p.lk_identity, p.user_id, p.device_id, p.room_id,
+            p.issued_ts,
+            p.device_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM devices d
+                     WHERE d.user_id = p.user_id AND d.device_id = p.device_id) AS is_device_gone,
             EXISTS (SELECT 1 FROM room_memberships m
                      WHERE m.room_id = p.room_id AND m.user_id = p.user_id
                        AND m.membership = 'join'
@@ -35,6 +41,7 @@ const STANDINGS: &str = "SELECT p.lk_room, p.lk_identity, p.user_id, p.room_id, 
 fn standing_from_row(r: &sqlx::sqlite::SqliteRow) -> Result<RtcStanding> {
     Ok(RtcStanding {
         participant: participant_from_row(r)?,
+        is_device_gone: r.try_get("is_device_gone")?,
         is_joined: r.try_get("is_joined")?,
         is_deactivated: r.try_get("is_deactivated")?,
         is_locked: r.try_get("is_locked")?,
@@ -66,15 +73,17 @@ impl RtcStore for SqliteStore {
         &self,
         token: &str,
         user_id: &UserId,
+        device_id: Option<&DeviceId>,
         audience: Option<&str>,
         expires_ts: i64,
     ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO openid_tokens (token, user_id, audience, expires_ts)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO openid_tokens (token, user_id, device_id, audience, expires_ts)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
         )
         .bind(token)
         .bind(user_id.as_str())
+        .bind(device_id.map(DeviceId::as_str))
         .bind(audience)
         .bind(expires_ts)
         .execute(&self.writer)
@@ -84,7 +93,10 @@ impl RtcStore for SqliteStore {
 
     async fn openid_token_owner(&self, token: &str, now: i64) -> Result<Option<OpenIdOwner>> {
         let row = sqlx::query(
-            "SELECT user_id, audience FROM openid_tokens WHERE token = ?1 AND expires_ts > ?2",
+            "SELECT user_id, device_id, audience FROM openid_tokens t
+             WHERE token = ?1 AND expires_ts > ?2
+               AND (device_id IS NULL OR EXISTS (SELECT 1 FROM devices d
+                     WHERE d.user_id = t.user_id AND d.device_id = t.device_id))",
         )
         .bind(token)
         .bind(now)
@@ -94,6 +106,9 @@ impl RtcStore for SqliteStore {
             Ok(OpenIdOwner {
                 user_id: OwnedUserId::try_from(r.try_get::<String, _>("user_id")?)
                     .map_err(|e| Error::Corrupt(e.to_string()))?,
+                device_id: r
+                    .try_get::<Option<String>, _>("device_id")?
+                    .map(OwnedDeviceId::from),
                 audience: r.try_get("audience")?,
             })
         })
@@ -110,15 +125,17 @@ impl RtcStore for SqliteStore {
 
     async fn add_rtc_participant(&self, p: &RtcParticipant) -> Result<()> {
         sqlx::query(
-            "INSERT INTO rtc_participants (lk_room, lk_identity, user_id, room_id, issued_ts)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO rtc_participants
+                (lk_room, lk_identity, user_id, device_id, room_id, issued_ts)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (lk_room, lk_identity) DO UPDATE
-                SET user_id = EXCLUDED.user_id, room_id = EXCLUDED.room_id,
-                    issued_ts = EXCLUDED.issued_ts",
+                SET user_id = EXCLUDED.user_id, device_id = EXCLUDED.device_id,
+                    room_id = EXCLUDED.room_id, issued_ts = EXCLUDED.issued_ts",
         )
         .bind(&p.lk_room)
         .bind(&p.lk_identity)
         .bind(p.user_id.as_str())
+        .bind(p.device_id.as_deref().map(DeviceId::as_str))
         .bind(p.room_id.as_str())
         .bind(p.issued_ts)
         .execute(&self.writer)
@@ -132,7 +149,8 @@ impl RtcStore for SqliteStore {
         lk_identity: &str,
     ) -> Result<Option<RtcParticipant>> {
         let row = sqlx::query(
-            "SELECT lk_room, lk_identity, user_id, room_id, issued_ts FROM rtc_participants
+            "SELECT lk_room, lk_identity, user_id, device_id, room_id, issued_ts
+             FROM rtc_participants
              WHERE lk_room = ?1 AND lk_identity = ?2",
         )
         .bind(lk_room)
@@ -159,7 +177,8 @@ impl RtcStore for SqliteStore {
         user_id: &UserId,
     ) -> Result<Vec<RtcParticipant>> {
         let rows = sqlx::query(
-            "SELECT lk_room, lk_identity, user_id, room_id, issued_ts FROM rtc_participants
+            "SELECT lk_room, lk_identity, user_id, device_id, room_id, issued_ts
+             FROM rtc_participants
              WHERE room_id = ?1 AND user_id = ?2",
         )
         .bind(room_id.as_str())
@@ -167,6 +186,50 @@ impl RtcStore for SqliteStore {
         .fetch_all(&self.readers)
         .await?;
         rows.iter().map(participant_from_row).collect()
+    }
+
+    async fn rtc_participants_of(&self, user_id: &UserId) -> Result<Vec<RtcParticipant>> {
+        let rows = sqlx::query(
+            "SELECT lk_room, lk_identity, user_id, device_id, room_id, issued_ts
+             FROM rtc_participants WHERE user_id = ?1",
+        )
+        .bind(user_id.as_str())
+        .fetch_all(&self.readers)
+        .await?;
+        rows.iter().map(participant_from_row).collect()
+    }
+
+    async fn attribute_rtc_participants(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+    ) -> Result<u64> {
+        let res = sqlx::query(
+            "UPDATE rtc_participants SET device_id = ?2 WHERE user_id = ?1 AND device_id IS NULL",
+        )
+        .bind(user_id.as_str())
+        .bind(device_id.as_str())
+        .execute(&self.writer)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    async fn renew_rtc_participants(
+        &self,
+        lk_room: &str,
+        identities: &[&str],
+        now: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE rtc_participants SET issued_ts = ?3
+             WHERE lk_room = ?1 AND lk_identity IN (SELECT value FROM json_each(?2))",
+        )
+        .bind(lk_room)
+        .bind(serde_json::to_string(identities)?)
+        .bind(now)
+        .execute(&self.writer)
+        .await?;
+        Ok(())
     }
 
     async fn remove_rtc_participant(&self, lk_room: &str, lk_identity: &str) -> Result<()> {
@@ -191,7 +254,8 @@ impl RtcStore for SqliteStore {
 
     async fn rtc_participants_before(&self, issued_before: i64) -> Result<Vec<RtcParticipant>> {
         let rows = sqlx::query(
-            "SELECT lk_room, lk_identity, user_id, room_id, issued_ts FROM rtc_participants
+            "SELECT lk_room, lk_identity, user_id, device_id, room_id, issued_ts
+             FROM rtc_participants
              WHERE issued_ts < ?1",
         )
         .bind(issued_before)

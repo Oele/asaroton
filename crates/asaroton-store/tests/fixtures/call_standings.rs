@@ -1,12 +1,13 @@
-//! What counts for whether a participant may be in a call: the same answers from every database,
-//! whatever changed since its token was issued.
+//! What counts for whether a participant may be in a call, and for whether an `OpenID` token proves
+//! anything: the same answers from every database, whatever changed since they were given out.
 use asaroton_core::{SigningKey, builder::PduBuilder, room_version};
 use asaroton_store::{
     CurrentStateDelta, EventState, NewUser, PersistEvent, RoomInfo, RtcParticipant, RtcStanding,
-    Store,
+    SignOut, Store,
 };
 use ruma::{
-    RoomId, RoomVersionId, UserId, events::TimelineEventType, room_id, server_name, user_id,
+    RoomId, RoomVersionId, UserId, device_id, events::TimelineEventType, room_id, server_name,
+    user_id,
 };
 use serde_json::json;
 
@@ -57,9 +58,127 @@ fn participant(identity: &str, user: &UserId, room: &RoomId) -> RtcParticipant {
         lk_room: "Call".into(),
         lk_identity: identity.into(),
         user_id: user.to_owned(),
+        device_id: None,
         room_id: room.to_owned(),
         issued_ts: 7,
     }
+}
+
+/// Cas has a phone and a tablet, and is in calls with both.
+async fn devices(db: &dyn Store, room: &RoomId, group: i64) {
+    let (cas, far) = (user_id!("@cas:here.test"), user_id!("@cas:there.test"));
+    db.create_user(NewUser {
+        user_id: cas.to_owned(),
+        password_hash: None,
+        display_name: None,
+        is_admin: false,
+        is_guest: false,
+        appservice_id: None,
+    })
+    .await
+    .unwrap();
+    let (phone, tablet) = (device_id!("PHONE"), device_id!("Phone"));
+    for device in [phone, tablet] {
+        db.create_device(cas, device, None).await.unwrap();
+    }
+    for user in [cas, far] {
+        member(db, room, group, user, "join").await;
+    }
+    let of = |identity: &str, device: Option<&ruma::DeviceId>| RtcParticipant {
+        lk_room: "devices".into(),
+        device_id: device.map(ToOwned::to_owned),
+        ..participant(identity, cas, room)
+    };
+    let not_known = RtcParticipant {
+        user_id: far.to_owned(),
+        ..of("not known", None)
+    };
+    for p in [
+        &of("phone", Some(phone)),
+        &of("tablet", Some(tablet)),
+        &of("before", None),
+        &of("never there", Some(device_id!("OTHER"))),
+        &not_known,
+    ] {
+        db.add_rtc_participant(p).await.unwrap();
+    }
+    for (token, device) in [("t1", Some(phone)), ("t2", Some(tablet)), ("t3", None)] {
+        (db.add_openid_token(token, cas, device, None, 50).await).unwrap();
+    }
+    let gone = async || {
+        let all = ["phone", "tablet", "before", "never there", "not known"];
+        let mut found = db.rtc_standings("devices", &all).await.unwrap();
+        assert_eq!(found.len(), all.len());
+        assert!(found.iter().all(|s| s.is_joined && !s.is_deactivated));
+        found.retain(|s| s.is_device_gone);
+        let mut found: Vec<_> = found
+            .into_iter()
+            .map(|s| s.participant.lk_identity)
+            .collect();
+        found.sort();
+        found
+    };
+    let token_of = async |token: &str| {
+        let owner = db.openid_token_owner(token, 49).await.unwrap();
+        owner.map(|owner| (owner.user_id, owner.device_id))
+    };
+    assert_eq!(gone().await, ["never there"]);
+    assert_eq!(
+        token_of("t1").await,
+        Some((cas.to_owned(), Some(phone.to_owned())))
+    );
+    assert_eq!(token_of("t3").await, Some((cas.to_owned(), None)));
+
+    // Those of which the device is not known count as those of the first that goes.
+    db.delete_devices(cas, &[phone.to_owned()], &[])
+        .await
+        .unwrap();
+    assert_eq!(gone().await, ["never there", "phone"]);
+    assert_eq!(token_of("t1").await, None);
+    assert_eq!(db.attribute_rtc_participants(cas, phone).await.unwrap(), 1);
+    assert_eq!(gone().await, ["before", "never there", "phone"]);
+    assert_eq!(db.attribute_rtc_participants(cas, tablet).await.unwrap(), 0);
+    let mut theirs = db.rtc_participants_of(cas).await.unwrap();
+    theirs.sort_by(|a, b| a.lk_identity.cmp(&b.lk_identity));
+    assert_eq!(
+        theirs,
+        [
+            of("before", Some(phone)),
+            of("never there", Some(device_id!("OTHER"))),
+            of("phone", Some(phone)),
+            of("tablet", Some(tablet)),
+        ]
+    );
+    assert_eq!(db.rtc_participants_of(far).await.unwrap(), [not_known]);
+
+    // To renew a record changes nothing else of it, and makes none.
+    let renewed = ["before", "tablet", "nobody"];
+    db.renew_rtc_participants("devices", &renewed, 8)
+        .await
+        .unwrap();
+    db.renew_rtc_participants("Devices", &["phone"], 8)
+        .await
+        .unwrap();
+    db.renew_rtc_participants("devices", &[], 8).await.unwrap();
+    theirs.retain(|p| renewed.contains(&p.lk_identity.as_str()));
+    for p in &mut theirs {
+        p.issued_ts = 8;
+    }
+    let mut now = db.rtc_participants_of(cas).await.unwrap();
+    assert_eq!(now.len(), 4);
+    now.retain(|p| p.issued_ts != 7);
+    now.sort_by(|a, b| a.lk_identity.cmp(&b.lk_identity));
+    assert_eq!(now, theirs);
+
+    // Another token for the same participant, asked for by a device that is there.
+    db.add_rtc_participant(&of("phone", Some(tablet)))
+        .await
+        .unwrap();
+    assert_eq!(gone().await, ["before", "never there"]);
+    db.sign_out(cas, &SignOut::default(), &[]).await.unwrap();
+    assert_eq!(gone().await, ["before", "never there", "phone", "tablet"]);
+    assert_eq!(token_of("t2").await, None);
+    assert!(token_of("t3").await.is_some());
 }
 
 pub(crate) async fn check(db: &dyn Store) {
@@ -110,6 +229,7 @@ pub(crate) async fn check(db: &dyn Store) {
     };
     let good = |p: &RtcParticipant| RtcStanding {
         participant: p.clone(),
+        is_device_gone: false,
         is_joined: true,
         is_deactivated: false,
         is_locked: false,
@@ -161,6 +281,8 @@ pub(crate) async fn check(db: &dyn Store) {
     member(db, room, group, far, "leave").await;
     assert_eq!(one("far").await, away(of_far));
     assert_eq!(one("Ann").await, good(of_ann_there));
+
+    devices(db, room, group).await;
 
     db.deactivate_account(ben, false, &[]).await.unwrap();
     let deactivated = RtcStanding {

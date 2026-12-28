@@ -6290,10 +6290,14 @@ async fn an_openid_token_keeps_the_service_it_is_for(pool: PgPool) {
     let service = "https://calls.example.org/Livekit/jwt/";
     let owner = |audience: Option<&str>| OpenIdOwner {
         user_id: alice.to_owned(),
+        device_id: None,
         audience: audience.map(str::to_owned),
     };
     for (token, audience) in [("any", None), ("one", Some(service))] {
-        (store.add_openid_token(token, alice, audience, 25).await).unwrap();
+        (store
+            .add_openid_token(token, alice, None, audience, 25)
+            .await)
+            .unwrap();
         assert_eq!(
             store.openid_token_owner(token, 24).await.unwrap(),
             Some(owner(audience))
@@ -6302,7 +6306,7 @@ async fn an_openid_token_keeps_the_service_it_is_for(pool: PgPool) {
     }
     assert!(
         store
-            .add_openid_token("one", alice, None, 50)
+            .add_openid_token("one", alice, None, None, 50)
             .await
             .is_err()
     );
