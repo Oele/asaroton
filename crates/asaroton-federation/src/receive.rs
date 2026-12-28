@@ -22,7 +22,7 @@ use asaroton_core::{Pdu, auth, redaction, room_version, signing, state};
 use asaroton_service::{
     Notification, Services,
     erasure::{Moment, gets_redacted},
-    rooms::guests::touches_guest_access,
+    rooms::{guests::touches_guest_access, power::StatePdus},
 };
 use asaroton_store::{
     CurrentStateDelta, EventState, Membership, PersistEvent, StateGroupId, StoredEvent,
@@ -44,7 +44,9 @@ use ruma::{
 use serde_json::Value;
 
 use crate::{
-    Error, Federation, Result, failed_txns,
+    Error, Federation, Result,
+    around::{Before, Places, changes, state_map},
+    failed_txns,
     join::auth_events_first,
     keys::{KeySource, named_keys, signed_at},
     missing::{Allowance, StatesAfter},
@@ -89,6 +91,38 @@ const NOT_IN_ROOM: &str = "this server is not in the room";
 /// How long a server is not asked again for an auth event it could not give us, when it is
 /// an incoming event that needs it.
 pub(crate) const AUTH_MISS_TTL: std::time::Duration = std::time::Duration::from_mins(10);
+
+/// What is asked of the current state for every event, besides what the checks need.
+const ASKED_OF_THE_ROOM: [StateEventType; 4] = [
+    StateEventType::RoomCreate,
+    StateEventType::RoomPowerLevels,
+    StateEventType::RoomPolicy,
+    StateEventType::RoomGuestAccess,
+];
+
+/// What becomes of a room with an event that is accepted.
+struct NextState {
+    delta: CurrentStateDelta,
+    tips: Vec<OwnedEventId>,
+    settles: Option<Settles>,
+}
+
+/// The current state becomes that of a group.
+#[derive(Clone, Copy)]
+struct Settles {
+    /// `None`: the group that the event itself gets.
+    group: Option<StateGroupId>,
+    /// A position that was handed out before the current state was read.
+    as_of: i64,
+}
+
+/// A state of its own, that builds on no other group.
+fn all_new(state: &StateMap<OwnedEventId>) -> EventState {
+    EventState::New {
+        prev: None,
+        delta: state.clone().into_iter().collect(),
+    }
+}
 
 /// Outcome of processing one PDU.
 #[derive(Debug)]
@@ -1050,9 +1084,10 @@ impl Federation {
         }
 
         // 4. state before the event
-        let (state_before, before_group) = self
+        let before = self
             .state_before_event(origin, &room_id, &pdu, rules, arrival)
             .await?;
+        let mut then = Places::before(self, &room_id, &before);
 
         // 5. authorisation. The auth events are read from the store when the cache no longer
         // holds them (it is emptied when it grows large, and working out the state above can
@@ -1086,7 +1121,7 @@ impl Federation {
             rejected_reason = Some("event references a rejected auth event".into());
         } else if let Err(e) = auth::check_against_auth_events(&pdu, rules, fetch) {
             rejected_reason = Some(e.to_string());
-        } else if let Err(e) = auth::check_against_state(&pdu, rules, &state_before) {
+        } else if let Err(e) = then.allow(&pdu, rules).await? {
             rejected_reason = Some(e.to_string());
         }
 
@@ -1094,15 +1129,10 @@ impl Federation {
             tracing::info!(event_id = %pdu.event_id(), %reason, "rejecting event");
             // A rejected event leaves the state as it was; keeping that state group lets later
             // events that build on it be processed without fetching state remotely.
-            let state = match before_group {
-                Some(g) => EventState::Existing(g),
-                None if state_before.is_empty() => EventState::Outlier,
-                None => EventState::New {
-                    prev: None,
-                    delta: state::state_map_from_pdus(state_before.values())
-                        .into_iter()
-                        .collect(),
-                },
+            let state = match &before {
+                Before::Group(group) => EventState::Existing(*group),
+                Before::Whole(state) if state.is_empty() => EventState::Outlier,
+                Before::Whole(state) => all_new(state),
             };
             services
                 .store
@@ -1122,13 +1152,23 @@ impl Federation {
         }
 
         // Soft fail: passes its own history but not the current state.
-        let current = self.current_state_pdus(&room_id).await?;
+        let mut now = Places::now(self, &room_id);
         // Old history fetched by backfill is not judged against today's state.
-        let mut soft_failed = !backfilled
-            && auth::check_against_state(&pdu, rules, &current).is_err()
-            && !self
-                .passes_beyond_gap(&room_id, &pdu, rules, &state_before, &current)
+        let mut soft_failed = false;
+        if !backfilled {
+            // What is asked below, and the checks need: read at once.
+            let mut wanted = auth::auth_types(&pdu, rules)?;
+            wanted.extend(ASKED_OF_THE_ROOM.map(|ty| (ty, String::new())));
+            now.read(wanted).await?;
+            soft_failed = now.allow(&pdu, rules).await?.is_err()
+                && !self
+                    .passes_beyond_gap(&room_id, &pdu, rules, &before)
+                    .await?;
+        } else if pdu.event_type() == &TimelineEventType::RoomRedaction {
+            // It can be the event that lets guests in.
+            now.read([(StateEventType::RoomGuestAccess, String::new())])
                 .await?;
+        }
 
         // 7. The room's policy server (v1.18): in a room that uses one, an event needs its
         // valid signature, asked for once when missing or invalid; without one it is
@@ -1137,7 +1177,7 @@ impl Federation {
         let mut newly_signed_by = None;
         if !soft_failed
             && !backfilled
-            && let Some(policy) = asaroton_core::policy::in_use(&current)
+            && let Some(policy) = now.policy().await?
         {
             match self
                 .services
@@ -1162,14 +1202,13 @@ impl Federation {
             Some((ty, key)) => {
                 // The state before an event with several prev events has no group yet. It gets
                 // one: what the event replaces, and who may see it, is asked of that state.
-                let prev = match before_group {
-                    Some(group) => Some(group),
-                    None if state_before.is_empty() => None,
-                    None => {
-                        let before = state::state_map_from_pdus(state_before.values());
-                        let before = before.into_iter().collect();
+                let prev = match &before {
+                    Before::Group(group) => Some(*group),
+                    Before::Whole(state) if state.is_empty() => None,
+                    Before::Whole(state) => {
+                        let state = state.clone().into_iter().collect();
                         let store = &self.services.store;
-                        Some(store.create_state_group(&room_id, None, &before).await?)
+                        Some(store.create_state_group(&room_id, None, &state).await?)
                     }
                 };
                 EventState::New {
@@ -1177,25 +1216,23 @@ impl Federation {
                     delta: vec![((ty, key.to_owned()), pdu.event_id().to_owned())],
                 }
             }
-            None => match before_group {
-                Some(g) => EventState::Existing(g),
-                None => EventState::New {
-                    prev: None,
-                    delta: state::state_map_from_pdus(state_before.values())
-                        .into_iter()
-                        .collect(),
-                },
+            None => match &before {
+                Before::Group(group) => EventState::Existing(*group),
+                Before::Whole(state) => all_new(state),
             },
         };
 
         // Not in the cache before it is stored: in rooms of version 1 and 2 an event of another
         // room can take its ID in the meantime. State resolution is given the event itself.
-        let (mut delta, extremities) = if soft_failed || backfilled {
-            (None, None)
+        let next = if soft_failed || backfilled {
+            None
         } else {
-            let before = (&state_before, before_group);
-            self.new_current_state(&room_id, &pdu, rules, before, &current, arrival)
+            self.new_current_state(&room_id, &pdu, rules, &before, arrival)
                 .await?
+        };
+        let (mut delta, extremities, settles) = match next {
+            Some(next) => (Some(next.delta), Some(next.tips), next.settles),
+            None => (None, None, None),
         };
         let tips = extremities.as_ref().map_or(0, Vec::len);
         let departed = match &mut delta {
@@ -1204,9 +1241,9 @@ impl Federation {
         };
 
         let delta_applied = delta.is_some();
-        let guest_access = touches_guest_access(&pdu, &current, delta.as_ref());
+        let guest_access = touches_guest_access(&pdu, now.events(), delta.as_ref());
         // Someone who has lost the power to redact since may well have redacted old history.
-        let powers = if backfilled { &state_before } else { &current };
+        let powers = if backfilled { &then } else { &now };
         let event = PersistEvent {
             pdu: pdu.clone(),
             state,
@@ -1216,7 +1253,13 @@ impl Federation {
             current_state_delta: delta,
             forward_extremities: extremities,
         };
-        let persisted = services.persist_checked(event, rules, powers, None).await?;
+        let persisted = services
+            .persist_checked(event, rules, powers.events(), None)
+            .await?;
+        // Not of an event that was in the timeline before: that keeps its place there, and its group.
+        if let Some(group) = persisted.state_group.filter(|_| persisted.written) {
+            self.remember_states(&room_id, &before, group, settles);
+        }
         self.wake_departed(departed, persisted.stream_ordering);
         // An event stored before (an outlier, or one rejected then) keeps its old JSON above:
         // the signature goes in by itself.
@@ -1287,24 +1330,31 @@ impl Federation {
             },
             _ => return,
         };
-        let current = match self.current_state_pdus(room_id).await {
-            Ok(c) => c,
+        let mut now = Places::now(self, room_id);
+        // In a room with a policy server an event also needs its signature. Not asked for
+        // here: what was soft-failed for want of it stays so.
+        let policy = match now.policy().await {
+            Ok(policy) => policy,
             Err(e) => {
                 tracing::warn!(error = %e, %room_id, "soft-failed sticky events: no current state");
                 return;
             }
         };
-        // In a room with a policy server an event also needs its signature. Not asked for
-        // here: what was soft-failed for want of it stays so.
-        let policy = asaroton_core::policy::in_use(&current);
         for ev in candidates {
             if !self
                 .services
                 .config
                 .allows_federation_with(ev.pdu.sender().server_name())
-                || auth::check_against_state(&ev.pdu, &rules, &current).is_err()
             {
                 continue;
+            }
+            match now.allow(&ev.pdu, &rules).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => continue,
+                Err(e) => {
+                    tracing::warn!(error = %e, %room_id, "soft-failed sticky events: no current state");
+                    return;
+                }
             }
             if let Some(policy) = &policy
                 && asaroton_core::policy::needs_signature(ev.pdu.event_type(), ev.pdu.state_key())
@@ -1843,7 +1893,7 @@ impl Federation {
         Ok(pdu)
     }
 
-    /// The room state immediately before `pdu`, resolved across its prev events, and the state
+    /// The room state immediately before `pdu`, resolved across its prev events: as the state
     /// group holding it if a single existing group does.
     async fn state_before_event(
         &self,
@@ -1852,9 +1902,21 @@ impl Federation {
         pdu: &Pdu,
         rules: &RoomVersionRules,
         arrival: Arrival<'_>,
-    ) -> Result<(HashMap<(StateEventType, String), Pdu>, Option<StateGroupId>)> {
+    ) -> Result<Before> {
         if pdu.is_create() {
-            return Ok((HashMap::new(), None));
+            return Ok(Before::Whole(StateMap::new()));
+        }
+        // Mostly its prev events have one state, which is not read then.
+        if let Some(groups) = self.groups_before(pdu).await? {
+            let mut different = HashSet::new();
+            for (group, at) in groups {
+                different.insert(self.with_late_state(room_id, group, at).await?);
+            }
+            if different.len() == 1
+                && let Some(group) = different.into_iter().next()
+            {
+                return self.before_from_group(room_id, group).await;
+            }
         }
         let mut states = States::default();
         for prev_id in pdu.prev_events() {
@@ -1908,34 +1970,18 @@ impl Federation {
         }
         let resolved = self.resolve_all(room_id, rules, &states, &[]).await?;
         // Mostly one of the branches had it all: its group, and not another copy of the state.
-        let group = states.group_of(&resolved);
-        let ids: Vec<OwnedEventId> = resolved.values().cloned().collect();
-        let mut events = self.events_by_id(&ids).await?;
-        let mut out = HashMap::new();
-        for ((ty, key), id) in resolved {
-            if let Some(p) = events.remove(&id) {
-                // What leads here keeps the rooms apart. Should an event have been stored with
-                // another room's state all the same, nothing is built on it.
-                if p.room_id() != room_id {
-                    return Err(Error::Rejected(format!(
-                        "the state before it has {id}, an event of another room"
-                    )));
-                }
-                out.insert((ty, key), p);
-            }
+        if let Some(group) = states.group_of(&resolved) {
+            return self.before_from_group(room_id, group).await;
         }
-        Ok((out, group))
+        let state = self.events_of_room(room_id, resolved).await?;
+        Ok(Before::Whole(state))
     }
 
     /// Adds the state of a group to `states`, unless that has it: then it only moves to the end.
     async fn add_state(&self, states: &mut States, group: StateGroupId) -> Result<()> {
         if !states.has(group) {
             let entries = self.services.store.state_at_group(group).await?;
-            let map = entries
-                .into_iter()
-                .map(|e| ((e.event_type, e.state_key), e.event_id))
-                .collect();
-            states.push(Some(group), map);
+            states.push(Some(group), state_map(entries));
         }
         Ok(())
     }
@@ -2466,21 +2512,6 @@ impl Federation {
         Ok(resolved)
     }
 
-    async fn current_state_pdus(
-        &self,
-        room_id: &RoomId,
-    ) -> Result<HashMap<(StateEventType, String), Pdu>> {
-        let mut out = HashMap::new();
-        let reading = self.event_cache.reading();
-        for se in self.services.store.current_state_pdus(room_id).await? {
-            if let Some((ty, key)) = se.pdu.state_tuple() {
-                reading.keep(&se.pdu);
-                out.insert((ty, key.to_owned()), se.pdu);
-            }
-        }
-        Ok(out)
-    }
-
     /// Whether an event that the `current` state of the room does not allow is allowed all the
     /// same, as it comes after events that are missing here: people joined in those.
     ///
@@ -2498,18 +2529,18 @@ impl Federation {
         room_id: &RoomId,
         pdu: &Pdu,
         rules: &RoomVersionRules,
-        state_before: &HashMap<(StateEventType, String), Pdu>,
-        current: &HashMap<(StateEventType, String), Pdu>,
+        before: &Before,
     ) -> Result<bool> {
+        let mut current = Places::now(self, room_id);
         let sender = (StateEventType::RoomMember, pdu.sender().to_string());
-        let banned = (current.get(&sender))
+        let banned = (current.get(sender).await?)
             .and_then(|member| member.content_as::<Value>().ok())
             .is_some_and(|content| content["membership"] == "ban");
         if banned || !self.is_beyond_gap(pdu).await? {
             return Ok(false);
         }
         let place = |event: &Pdu| event.state_tuple().map(|(ty, key)| (ty, key.to_owned()));
-        let is_newer = |event: &Pdu| {
+        let is_newer = |current: &StatePdus, event: &Pdu| {
             let held = place(event).map(|key| current.get(&key));
             !event.rejected()
                 && held.is_some_and(|held| {
@@ -2520,11 +2551,12 @@ impl Federation {
                 })
         };
         let mut missed: HashMap<OwnedEventId, Pdu> = HashMap::new();
-        let mut look: Vec<Pdu> = (auth::auth_types(pdu, rules)?.iter())
-            .filter_map(|key| state_before.get(key).cloned())
-            .collect();
+        let mut there = Places::before(self, room_id, before);
+        there.read(auth::auth_types(pdu, rules)?).await?;
+        let mut look: Vec<Pdu> = there.events().values().cloned().collect();
         while !look.is_empty() {
-            look.retain(is_newer);
+            current.read(look.iter().filter_map(place)).await?;
+            look.retain(|event| is_newer(current.events(), event));
             let mut cited: Vec<OwnedEventId> = (look.iter())
                 .flat_map(|event| event.auth_events().iter().cloned())
                 .collect();
@@ -2538,39 +2570,46 @@ impl Federation {
             look = self.events_by_id(&cited).await?.into_values().collect();
         }
         let mut added: HashMap<(StateEventType, String), Pdu> = HashMap::new();
-        let allows = |added: &HashMap<(StateEventType, String), Pdu>, event: &Pdu| {
-            let state = |ty: &StateEventType, key: &str| {
-                let key = (ty.clone(), key.to_owned());
-                added.get(&key).or_else(|| current.get(&key)).cloned()
-            };
-            auth::check_state_dependent(event, rules, state).is_ok()
-        };
         for event in auth_events_first(missed.into_values().collect()) {
-            if let Some(key) = place(&event).filter(|_| allows(&added, &event)) {
+            if let Some(key) = place(&event)
+                && current.allow_with(&added, &event, rules).await?.is_ok()
+            {
                 added.insert(key, event);
             }
         }
-        if !allows(&added, pdu) {
+        if current.allow_with(&added, pdu, rules).await?.is_err() {
             return Ok(false);
         }
 
+        let now = state_map(self.services.store.current_state(room_id).await?);
         let mut states = States::default();
-        for state in [state_before, current] {
-            states.push(None, state::state_map_from_pdus(state.values()));
-        }
+        states.push(None, self.whole_state(room_id, before).await?);
+        states.push(None, now.clone());
         let resolved = self.resolve_all(room_id, rules, &states, &[]).await?;
-        let ids: Vec<OwnedEventId> = resolved.values().cloned().collect();
-        let mut events = self.events_by_id(&ids).await?;
-        let resolved: HashMap<_, _> = (resolved.into_iter())
-            .filter_map(|(key, id)| Some((key, events.remove(&id)?)))
+        // What is held here, and what would come in its place.
+        let mut replaced = Vec::new();
+        for (key, held) in &now {
+            match resolved.get(key) {
+                None => return Ok(false),
+                Some(new) if new != held => replaced.push((held.clone(), new.clone())),
+                Some(_) => {}
+            }
+        }
+        let ids: Vec<OwnedEventId> = (replaced.iter())
+            .flat_map(|(held, new)| [held.clone(), new.clone()])
             .collect();
-        let goes_back = current.iter().any(|(key, held)| {
-            resolved.get(key).is_none_or(|now| {
-                now.event_id() != held.event_id()
-                    && now.origin_server_ts() <= held.origin_server_ts()
-            })
+        let events = self.events_by_id(&ids).await?;
+        let goes_back = replaced.iter().any(|(held, new)| {
+            let (held, new) = (events.get(held), events.get(new));
+            let times = held.zip(new);
+            times.is_none_or(|(held, new)| new.origin_server_ts() <= held.origin_server_ts())
         });
-        Ok(!goes_back && auth::check_against_state(pdu, rules, &resolved).is_ok())
+        if goes_back {
+            return Ok(false);
+        }
+        let resolved = Before::Whole(resolved);
+        let mut resolved = Places::before(self, room_id, &resolved);
+        Ok(resolved.allow(pdu, rules).await?.is_ok())
     }
 
     /// Whether `pdu` comes after events that the room's own state here does not count: they are
@@ -2599,22 +2638,20 @@ impl Federation {
         Ok(false)
     }
 
-    /// New forward extremities and current-state delta after accepting `pdu`, which changes
-    /// the state `before` it (with the group that holds it) on its own branch. `current` is the
-    /// state of the room.
+    /// What becomes of the room's state and its forward extremities after accepting `pdu`, which
+    /// changes the state `before` it on its own branch. `None`: nothing changes.
     async fn new_current_state(
         &self,
         room_id: &RoomId,
         pdu: &Pdu,
         rules: &RoomVersionRules,
-        (state_before, group_before): (
-            &HashMap<(StateEventType, String), Pdu>,
-            Option<StateGroupId>,
-        ),
-        current: &HashMap<(StateEventType, String), Pdu>,
+        before: &Before,
         arrival: Arrival<'_>,
-    ) -> Result<(Option<CurrentStateDelta>, Option<Vec<OwnedEventId>>)> {
-        let old_ext = self.services.store.forward_extremities(room_id).await?;
+    ) -> Result<Option<NextState>> {
+        let store = &self.services.store;
+        // Before anything is read: what is written from here on counts as a change after it.
+        let as_of = store.stream_positions().await?.events;
+        let old_ext = store.forward_extremities(room_id).await?;
         // An event that is accepted late (it had been stored as an outlier or as rejected) may
         // have accepted events building on it already. Then it is no tip of the room. A
         // message in that position changes nothing: making it an extremity would only add a
@@ -2624,19 +2661,10 @@ impl Federation {
         // without it, and resolving it against the other tips is what brings it into the
         // room's state.
         if !pdu.is_state()
-            && self
-                .services
-                .store
-                .get_event(pdu.event_id())
-                .await?
-                .is_some()
-            && self
-                .services
-                .store
-                .has_accepted_child(pdu.event_id())
-                .await?
+            && store.get_event(pdu.event_id()).await?.is_some()
+            && store.has_accepted_child(pdu.event_id()).await?
         {
-            return Ok((None, None));
+            return Ok(None);
         }
         let mut new_ext: Vec<OwnedEventId> = old_ext
             .iter()
@@ -2653,24 +2681,51 @@ impl Federation {
             && let [prev] = pdu.prev_events()
             && old_ext.contains(prev)
         {
-            return Ok((Some(CurrentStateDelta::default()), Some(new_ext)));
+            return Ok(Some(NextState {
+                delta: CurrentStateDelta::default(),
+                tips: new_ext,
+                settles: None,
+            }));
+        }
+
+        let own = pdu.state_tuple();
+        let own = own.map(|(ty, key)| ((ty, key.to_owned()), pdu.event_id().to_owned()));
+        let own_group = match before {
+            Before::Group(group) if own.is_none() => Some(*group),
+            _ => None,
+        };
+        let mut others = if new_ext.len() == 1 {
+            Vec::new()
+        } else {
+            store.get_events(&new_ext).await?
+        };
+        others.retain(|other| other.event_id() != pdu.event_id());
+        // With one state for all the tips, that is the room's.
+        let one_state = new_ext.len() <= MAX_TIPS
+            && (others.iter())
+                .all(|other| other.state_group.is_none() || other.state_group == own_group);
+
+        // Then it is the one before the event, with the event in it. Mostly the state before it was
+        // the room's already, and nothing else changes.
+        if one_state && let Some(delta) = self.quick_changes(room_id, before, own.as_ref()).await? {
+            return Ok(Some(NextState {
+                delta,
+                tips: new_ext,
+                settles: Some(Settles { group: None, as_of }),
+            }));
         }
 
         // State after this event along its own branch.
-        let mut after: StateMap<OwnedEventId> = state::state_map_from_pdus(state_before.values());
-        if let Some((ty, key)) = pdu.state_tuple() {
-            after.insert((ty, key.to_owned()), pdu.event_id().to_owned());
+        let mut after = self.whole_state(room_id, before).await?;
+        if let Some((place, id)) = own {
+            after.insert(place, id);
         }
-
-        let new_state: StateMap<OwnedEventId> = if new_ext.len() == 1 {
-            after
+        let (new_state, settles) = if one_state {
+            (after, Some(Settles { group: None, as_of }))
         } else {
             // Resolve across all extremities' states.
-            let own_group = group_before.filter(|_| !pdu.is_state());
             let mut states = States::default();
-            states.push(own_group, after);
-            let mut others = self.services.store.get_events(&new_ext).await?;
-            others.retain(|other| other.event_id() != pdu.event_id());
+            states.push(own_group, after.clone());
             let groups: HashMap<&ruma::EventId, Option<StateGroupId>> = others
                 .iter()
                 .map(|other| (other.event_id(), other.state_group))
@@ -2689,22 +2744,34 @@ impl Federation {
                 let spare = states.spare(&resolved, &old, own_group);
                 new_ext.retain(|tip| !spare.contains(tip));
             }
-            resolved
+            let group = states.group_of(&resolved);
+            let settles =
+                (group.is_some() || resolved == after).then_some(Settles { group, as_of });
+            (resolved, settles)
         };
 
-        // Diff against the stored current state.
-        let mut delta = CurrentStateDelta::default();
-        for (k, v) in &new_state {
-            if current.get(k).map(Pdu::event_id) != Some(v) {
-                delta.upsert.push((k.clone(), v.clone()));
-            }
+        let now = state_map(store.current_state(room_id).await?);
+        Ok(Some(NextState {
+            delta: changes(&now, &new_state),
+            tips: new_ext,
+            settles,
+        }))
+    }
+
+    /// Remembers which states are known now that an event is stored, which has the state `own`, so
+    /// that the next one is compared with less.
+    fn remember_states(
+        &self,
+        room_id: &RoomId,
+        before: &Before,
+        own: StateGroupId,
+        settles: Option<Settles>,
+    ) {
+        let known = &self.known_states;
+        known.stored(room_id, before, own);
+        if let Some(Settles { group, as_of }) = settles {
+            known.settle(room_id, group.unwrap_or(own), as_of);
         }
-        for k in current.keys() {
-            if !new_state.contains_key(k) {
-                delta.remove.push(k.clone());
-            }
-        }
-        Ok((Some(delta), Some(new_ext)))
     }
 
     // ------------------------------------------------------------------ EDUs
@@ -2937,6 +3004,8 @@ pub fn room_version_of_create(create: &CanonicalJsonObject) -> Option<RoomVersio
 
 #[cfg(test)]
 mod beyond_gap_tests;
+#[cfg(test)]
+mod known_state_tests;
 #[cfg(test)]
 mod written_tests;
 

@@ -5,8 +5,8 @@
 
 use asaroton_core::{Pdu, SigningKey, builder::PduBuilder, room_version, signing};
 use asaroton_store::{
-    CurrentStateDelta, CurrentStateEntry, EventState, PersistEvent, RoomInfo, StateStore,
-    sqlite::SqliteStore,
+    CurrentStateDelta, CurrentStateEntry, EventState, PersistEvent, PersistedEvent, RoomInfo,
+    StateStore, sqlite::SqliteStore,
 };
 use ruma::{
     OwnedRoomId, RoomVersionId,
@@ -227,9 +227,14 @@ async fn restart_preserves_signed_events_and_the_incremental_position() {
             .stream_ordering,
         -40
     );
+    assert!(stored.written);
+    let as_it_was = PersistedEvent {
+        written: false,
+        ..stored
+    };
     assert_eq!(
         room.store.persist_timeline_event(&message).await.unwrap(),
-        stored
+        as_it_was
     );
     let upto = room.store.event_position().await.unwrap();
     assert_eq!(upto, 2);
@@ -387,7 +392,13 @@ async fn independent_writers_never_share_a_position_or_publish_a_partial_write()
         room.store.persist_timeline_event(&message),
         second.persist_timeline_event(&message)
     );
-    assert_eq!(a.unwrap(), b.unwrap());
+    let (a, b) = (a.unwrap(), b.unwrap());
+    // One of them wrote it, and the other found it.
+    assert_ne!(a.written, b.written);
+    assert_eq!(
+        (a.event_id, a.stream_ordering, a.state_group),
+        (b.event_id, b.stream_ordering, b.state_group)
+    );
     assert_eq!(second.event_position().await.unwrap(), 2);
     let left = room.message("left");
     let right = room.message("right");
