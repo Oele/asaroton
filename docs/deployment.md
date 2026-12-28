@@ -541,8 +541,9 @@ proxy; Asaroton answers them with an error when delegation is on. Clients discov
   they came here. A room's own lifetime is
   clamped into `allowed_lifetime_min_ms` (default one day; `0` turns it off) and
   `allowed_lifetime_max_ms` (none by default), as MSC1763 describes.
-- Logs go to standard output; `RUST_LOG` selects the level (`info` by default,
-  `asaroton_federation=debug` is useful when debugging federation).
+- Logs go to standard output. What is logged is `[logging] filter`, by default
+  `info,asaroton=debug`: everything from `info` on, and of Asaroton itself also `debug`.
+  `RUST_LOG` takes its place when it is set.
 - Outbound federation: events and to-device messages are sent as soon as they are queued.
   Transactions that carry only presence, typing, receipts or device lists are paced: bursts
   share a transaction, each destination gets at most 30 at once and then one every 5 seconds,
@@ -674,9 +675,10 @@ proxy; Asaroton answers them with an error when delegation is on. Clients discov
   listed in `federation.insecure_http_servers` (test servers) are exempt. Application
   services are configured by the operator and are not affected.
 - `deploy/systemd/asaroton.service` is the unit the server runs under. It restarts the server
-  when it dies, and gives up after ten failed starts within five minutes, so that a start
-  that cannot succeed is not tried every three seconds for ever. A unit that gave up has to
-  be cleared with `systemctl reset-failed asaroton` before it starts again.
+  when it dies, and gives up after ten failed starts within a minute, so that a start
+  that cannot succeed is not tried every three seconds for ever. A database that cannot be
+  reached does not count as such: each start waits half a minute for it. A unit that gave up has
+  to be cleared with `systemctl reset-failed asaroton` before it starts again.
 - On SIGTERM (`systemctl stop` and `restart`, so every deploy) the server takes no new
   connections, answers the syncs that are waiting, gives the requests it is working on five
   seconds to finish and then ends with status 0. Its last log line says whether every

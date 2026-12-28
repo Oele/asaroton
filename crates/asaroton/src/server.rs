@@ -1,6 +1,6 @@
 //! Startup wiring: logging, database, services, federation, listeners.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::Context;
 use asaroton_api::App;
@@ -126,6 +126,28 @@ fn sfu_component_listed(listed: &[String], component: &str) -> bool {
     })
 }
 
+/// How long a start waits for a database that cannot be reached, such as one that starts later.
+const DATABASE_WAIT: Duration = Duration::from_secs(30);
+
+/// Connects to a database, when it can be reached. sqlx waits only for one that refuses the
+/// connection, and not for one whose socket is not there yet or whose name does not resolve.
+async fn when_there<T>(
+    connect: impl AsyncFn() -> asaroton_store::Result<T>,
+) -> asaroton_store::Result<T> {
+    let until = tokio::time::Instant::now() + DATABASE_WAIT;
+    loop {
+        match connect().await {
+            Err(asaroton_store::Error::Database(sqlx::Error::Io(e)))
+                if tokio::time::Instant::now() < until =>
+            {
+                tracing::warn!(error = %e, "the database cannot be reached; trying again");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            done => return done,
+        }
+    }
+}
+
 async fn connect_postgres(config: &Config, max_connections: u32) -> anyhow::Result<PostgresStore> {
     let scheme = config
         .database_url
@@ -137,7 +159,7 @@ async fn connect_postgres(config: &Config, max_connections: u32) -> anyhow::Resu
         ),
         "this operation requires a PostgreSQL database URL"
     );
-    PostgresStore::connect(&config.database_url, max_connections)
+    when_there(|| PostgresStore::connect(&config.database_url, max_connections))
         .await
         .context("connecting to PostgreSQL")
 }
@@ -154,7 +176,8 @@ async fn connect_mysql(
     config: &Config,
     max_connections: u32,
 ) -> anyhow::Result<asaroton_store::mysql::MySqlStore> {
-    let store = asaroton_store::mysql::MySqlStore::connect(&config.database_url, max_connections)
+    use asaroton_store::mysql::MySqlStore;
+    let store = when_there(|| MySqlStore::connect(&config.database_url, max_connections))
         .await
         .context("opening MySQL and applying migrations")?;
     store.set_search_plaintext(config.search.mode != crate::config::SearchMode::Word);
@@ -1332,6 +1355,30 @@ fn random_secret() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_waits_half_a_minute_for_the_database() {
+        let away = |kind| asaroton_store::Error::from(sqlx::Error::Io(kind));
+        let no_socket = || away(std::io::ErrorKind::NotFound.into());
+        let begun = tokio::time::Instant::now();
+        let there_after = async |seconds| {
+            when_there(async || match begun.elapsed().as_secs() {
+                now if now < seconds => Err(no_socket()),
+                now => Ok(now),
+            })
+            .await
+        };
+        assert_eq!(there_after(20).await.unwrap(), 20);
+        assert!(there_after(20 + 31).await.is_err());
+        assert!((50..52).contains(&begun.elapsed().as_secs()));
+
+        // What the database answers does not change by asking again.
+        let begun = tokio::time::Instant::now();
+        let wrong = when_there(async || {
+            Err::<(), _>(asaroton_store::Error::Refused("a wrong setting".into()))
+        });
+        assert!(wrong.await.is_err() && begun.elapsed().is_zero());
+    }
 
     #[cfg(feature = "sqlite")]
     #[tokio::test]
