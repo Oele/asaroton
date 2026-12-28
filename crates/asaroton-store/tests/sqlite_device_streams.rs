@@ -64,6 +64,15 @@ async fn stored_devices(url: &str) -> Result<Vec<String>> {
     )
 }
 
+#[path = "fixtures/old_txn_ids.rs"]
+mod old_txn_ids;
+
+#[tokio::test]
+async fn old_transaction_ids_are_forgotten() {
+    let (_dir, _url, db) = open().await;
+    old_txn_ids::check(&db).await;
+}
+
 #[path = "fixtures/old_changes.rs"]
 mod old_changes;
 

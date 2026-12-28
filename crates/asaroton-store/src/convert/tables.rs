@@ -1028,6 +1028,7 @@ pub(super) static TABLES: &[Table] = &[
             text("txn_id"),
             text("event_id"),
             flag("is_echo"),
+            int("created_ts"),
         ],
         seeded: false,
         postgres: Shape {
@@ -1036,7 +1037,6 @@ pub(super) static TABLES: &[Table] = &[
             add: &[
                 ("txn_id", "CASE WHEN v.is_echo THEN 'event:'||v.event_id ELSE v.txn_id END"),
                 ("event_id", "CASE WHEN v.is_echo THEN v.txn_id ELSE v.event_id END"),
-                ("created_ts", "(extract(epoch FROM now())*1000)::int8"),
             ],
             ..SAME
         },
@@ -1046,7 +1046,6 @@ pub(super) static TABLES: &[Table] = &[
             add: &[
                 ("txn_id", "CASE WHEN v.is_echo THEN 'event:'||v.event_id ELSE v.txn_id END"),
                 ("event_id", "CASE WHEN v.is_echo THEN v.txn_id ELSE v.event_id END"),
-                ("created_ts", "CAST(unixepoch('subsec')*1000 AS INTEGER)"),
             ],
             ..SAME
         },
@@ -1470,7 +1469,6 @@ pub(super) const LEFT_OUT: &[(&str, &str)] = &[
     ("access_tokens", "last_used_ts"),
     ("pushers", "last_stream_ordering"),
     ("rooms", "has_auth_chain_index"),
-    ("event_txn_ids", "created_ts"),
     // Derived from the events.
     ("event_relations", "*"),
     ("event_search", "*"),

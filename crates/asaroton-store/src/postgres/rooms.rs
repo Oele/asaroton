@@ -6,13 +6,15 @@ use ruma::{
 };
 use serde_json::Value;
 use sqlx::{PgConnection, Row};
+use tokio::time::Instant;
 
 use super::PostgresStore;
 use crate::SyncStream as Stream;
 use crate::room_receipts::{receipt_targets, remove_receipts};
 use crate::{
     DirectoryRoom, DirectoryUser, Error, Membership, OldHistory, PublicRoomText, Result, RoomAlias,
-    RoomInfo, RoomRemains, RoomStore, StreamOrdering, directory_rooms, now_ts, parse_ids,
+    RoomInfo, RoomRemains, RoomStore, StreamOrdering, Ts, directory_rooms, now_ts, old_rows::rest,
+    parse_ids,
 };
 
 use crate::room_rows::{
@@ -1242,6 +1244,37 @@ impl RoomStore for PostgresStore {
             }
         }
         Ok(out)
+    }
+
+    async fn prune_txn_ids(&self, before: Ts) -> Result<u64> {
+        // Some 1000 rows. No index has their time: it would cost something at every message that is
+        // sent. In the order in which they lie on the disk the table is soon read.
+        const PAGES: i64 = 20;
+        let pages: i64 = sqlx::query_scalar(
+            "SELECT pg_relation_size('event_txn_ids') / current_setting('block_size')::int8",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        let (mut page, mut gone) = (0, 0);
+        while page < pages {
+            let started = Instant::now();
+            // A purge may be at the same rows, in another order: those are left to it.
+            gone += sqlx::query(
+                "DELETE FROM event_txn_ids WHERE ctid = ANY(ARRAY(
+                     SELECT ctid FROM event_txn_ids
+                      WHERE ctid >= $1::text::tid AND ctid < $2::text::tid AND created_ts < $3
+                        FOR UPDATE SKIP LOCKED))",
+            )
+            .bind(format!("({page},0)"))
+            .bind(format!("({},0)", page + PAGES))
+            .bind(before)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+            page += PAGES;
+            rest(started).await;
+        }
+        Ok(gone)
     }
 
     async fn set_receipt(&self, receipt: crate::Receipt) -> Result<Option<i64>> {

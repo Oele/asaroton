@@ -11,7 +11,7 @@ use ruma::{
 use super::MySqlStore;
 use crate::{
     DirectoryRoom, DirectoryUser, Membership, OldHistory, PublicRoomText, Receipt, Result,
-    RoomAlias, RoomInfo, RoomRemains, RoomStore, StreamOrdering,
+    RoomAlias, RoomInfo, RoomRemains, RoomStore, StreamOrdering, Ts,
 };
 
 #[retry_deadlocks]
@@ -373,6 +373,10 @@ impl RoomStore for MySqlStore {
         device_id: Option<&DeviceId>,
     ) -> Result<Option<String>> {
         Self::get_event_txn_id(self, event_id, user_id, device_id).await
+    }
+
+    async fn prune_txn_ids(&self, before: Ts) -> Result<u64> {
+        Self::prune_txn_ids(self, before).await
     }
 
     async fn set_receipt(&self, receipt: Receipt) -> Result<Option<i64>> {

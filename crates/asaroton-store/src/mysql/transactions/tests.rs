@@ -169,3 +169,22 @@ async fn transaction_mappings_survive_reopen() {
     check_mappings(&reader).await;
     reader.close().await;
 }
+
+#[path = "../../../tests/fixtures/old_txn_ids.rs"]
+mod old_txn_ids;
+
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_old_txns_test"]
+async fn old_transaction_ids_are_forgotten() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    let db = MySqlStore::connect(&url, 2).await.unwrap();
+    old_txn_ids::check(&db).await;
+    // Rows that came from another database need not be in the order of their time: an old one is
+    // found after more than a part of new ones too.
+    sqlx::query("UPDATE event_txn_ids SET created_ts=1 ORDER BY id DESC LIMIT 1")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(db.prune_txn_ids(2).await.unwrap(), 1);
+    db.close().await;
+}

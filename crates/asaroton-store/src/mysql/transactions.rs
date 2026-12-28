@@ -2,9 +2,13 @@
 
 use ruma::{DeviceId, EventId, OwnedEventId, UserId};
 use sqlx::MySqlConnection;
+use tokio::time::Instant;
 
-use super::MySqlStore;
-use crate::{Error, Result};
+use super::{MySqlStore, room_purge::by_ids};
+use crate::{
+    Error, Result, Ts, now_ts,
+    old_rows::{PART, rest},
+};
 
 #[cfg(test)]
 mod tests;
@@ -52,14 +56,15 @@ impl<'a> Scope<'a> {
         let txn = txn_id.as_bytes();
         let event = event_id.as_str().as_bytes();
         sqlx::query(
-            "INSERT INTO event_txn_ids (user_id,device_id,txn_id,event_id,is_echo)
-             VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE id=id",
+            "INSERT INTO event_txn_ids (user_id,device_id,txn_id,event_id,is_echo,created_ts)
+             VALUES (?,?,?,?,?,?) ON DUPLICATE KEY UPDATE id=id",
         )
         .bind(self.user)
         .bind(self.device)
         .bind(txn)
         .bind(event)
         .bind(echo)
+        .bind(now_ts())
         .execute(&mut *conn)
         .await?;
         // The upsert locks the winning row, including a concurrent first write.
@@ -113,12 +118,13 @@ pub(super) async fn claim_to_device(
     let scope = Scope::new(sender, device);
     let key = txn_key.as_bytes();
     let result = sqlx::query(
-        "INSERT INTO event_txn_ids (user_id,device_id,txn_id,event_id,is_echo)
-         VALUES (?,?,?,'$to_device',0)",
+        "INSERT INTO event_txn_ids (user_id,device_id,txn_id,event_id,is_echo,created_ts)
+         VALUES (?,?,?,'$to_device',0,?)",
     )
     .bind(scope.user)
     .bind(scope.device)
     .bind(key)
+    .bind(now_ts())
     .execute(&mut *conn)
     .await;
     match result {
@@ -182,5 +188,39 @@ impl MySqlStore {
         Scope::new(user, device)
             .lookup(self, event.as_str(), true)
             .await
+    }
+
+    pub async fn prune_txn_ids(&self, before: Ts) -> Result<u64> {
+        // The highest number is not always the latest row: those of a converted database have
+        // another order. So it looks at all of them, as on the other databases.
+        let (mut after, mut gone) = (0, 0);
+        loop {
+            let started = Instant::now();
+            let part: Vec<(i64, Ts)> = sqlx::query_as(
+                "SELECT id,created_ts FROM event_txn_ids WHERE id>? ORDER BY id LIMIT ?",
+            )
+            .bind(after)
+            .bind(PART)
+            .fetch_all(&self.pool)
+            .await?;
+            let Some((last, _)) = part.last() else {
+                return Ok(gone);
+            };
+            after = *last;
+            let old = part.iter().filter(|row| row.1 < before);
+            let old: Vec<i64> = old.map(|(id, _)| *id).collect();
+            if !old.is_empty() {
+                let mut tx = self.pool.begin().await?;
+                gone += by_ids(
+                    &mut tx,
+                    "DELETE t FROM {part} STRAIGHT_JOIN event_txn_ids t FORCE INDEX (PRIMARY) ON t.id=part.id",
+                    &old,
+                )
+                .await?
+                .unsigned_abs();
+                tx.commit().await?;
+            }
+            rest(started).await;
+        }
     }
 }

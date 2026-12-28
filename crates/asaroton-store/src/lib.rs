@@ -645,6 +645,10 @@ pub trait RoomStore: GoneRoomStore + Send + Sync {
         Ok(out)
     }
 
+    /// Forgets the transaction IDs that were noted before `before`. It reads all of them, part by
+    /// part. Returns the number of rows deleted.
+    async fn prune_txn_ids(&self, before: Ts) -> Result<u64>;
+
     /// Moves a user's receipt of this room, type and thread forward: the new position of the
     /// stream, or `None` when nothing changed. That is when it was at this event already, or at
     /// one that has a later place here. An event that has no place here (yet) says nothing about
