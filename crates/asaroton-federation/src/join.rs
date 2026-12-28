@@ -14,6 +14,7 @@ use asaroton_service::{
         guests::{guests_may_join, guests_not_allowed},
         pipeline::MAX_CONTENT_BYTES,
     },
+    whole_states::StatePlace,
 };
 use asaroton_store::{CurrentStateDelta, EventState, PersistEvent, RoomInfo, now_ts};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
@@ -40,7 +41,7 @@ use crate::{
     keys::{GatheredKeys, KeySource},
     left_out::LeftOutEvent,
     missing::{Allowance, Prepared, StatesAfter},
-    receive::Outcome,
+    receive::{Incoming, Outcome},
 };
 
 /// The events of a join response that did not check out. With what is needed for those that may do
@@ -305,6 +306,9 @@ impl Federation {
         let sj_resp = self.client.send_long(server, sj).await?;
         let answered = asked.elapsed();
         let room_state = sj_resp.room_state;
+        let entries = room_state.auth_chain.len() + room_state.state.len();
+        // Before the room is locked.
+        let place = services.whole_states.for_join(entries).await?;
         let checking = Instant::now();
 
         let mut response = self
@@ -371,6 +375,7 @@ impl Federation {
             .await?;
         }
         let stored = storing.elapsed();
+        drop(place);
         // We tell the other servers about our join ourselves (the resident server does not
         // forward events from other servers). In a room with a policy server, only with its
         // signature (Matrix v1.18): we could not ask before the join, not knowing the room.
@@ -1231,6 +1236,19 @@ impl Federation {
         Ok(())
     }
 
+    /// What such an event takes of other servers, for [`Self::take_in_resident_membership`].
+    async fn prepare_resident_membership(
+        &self,
+        origin: &ServerName,
+        room_id: &RoomId,
+        pdu: &Pdu,
+        rules: &RoomVersionRules,
+    ) -> Result<Incoming> {
+        let raw = pdu.to_federation_json_with_id(rules);
+        self.prepare_incoming_pdu(origin, room_id, raw, &mut Allowance::default())
+            .await
+    }
+
     /// Take in a membership event that another server hands us as a resident server
     /// (`send_join`, `send_knock`, `send_leave`). Only an event that takes effect may go on to
     /// be answered and passed to the other servers in the room. One that passes its own auth
@@ -1242,20 +1260,12 @@ impl Federation {
     async fn take_in_resident_membership(
         &self,
         origin: &ServerName,
-        room_id: &RoomId,
+        incoming: Incoming,
         pdu: &Pdu,
-        rules: &RoomVersionRules,
     ) -> Result<()> {
-        use crate::receive::Outcome;
         const SOFT_FAILED: &str = "membership event fails against the room's current state";
-        let (_, outcome) = self
-            .handle_incoming_pdu(
-                origin,
-                room_id,
-                pdu.to_federation_json_with_id(rules),
-                &mut Allowance::default(),
-            )
-            .await?;
+        let room_id = pdu.room_id();
+        let (_, outcome) = self.take_in_prepared(origin, incoming).await?;
         let soft_failed = match outcome {
             Outcome::Accepted => return Ok(()),
             Outcome::Rejected(reason) => return Err(Error::Rejected(reason)),
@@ -1497,7 +1507,10 @@ impl Federation {
         let pdu = self
             .policy_sign_for_resident_endpoint(origin, room_id, pdu, &rules)
             .await?;
-        self.take_in_resident_membership(origin, room_id, &pdu, &rules)
+        let incoming = self
+            .prepare_resident_membership(origin, room_id, &pdu, &rules)
+            .await?;
+        self.take_in_resident_membership(origin, incoming, &pdu)
             .await?;
         // Like the reference implementation, the resident server sends the accepted event to
         // the other servers on the origin's behalf (the origin itself already has it).
@@ -1648,14 +1661,15 @@ impl Federation {
 
     /// `PUT /send_join`: accept a remote user's join. With `omit_members` (Matrix v1.6, "faster
     /// joins") the answer leaves out the memberships the joining server can fetch later: see
-    /// [`PartialJoinState`](crate::for_servers::PartialJoinState).
+    /// [`PartialJoinState`](crate::for_servers::PartialJoinState). The state comes with its place,
+    /// for as long as it is kept.
     pub async fn send_join(
         &self,
         origin: &ServerName,
         room_id: &RoomId,
         raw: CanonicalJsonObject,
         omit_members: bool,
-    ) -> Result<create_join_event::v2::RoomState> {
+    ) -> Result<(create_join_event::v2::RoomState, StatePlace)> {
         let services = &self.services;
         services.check_federation_members(room_id).await?;
         let room = self.room_to_enter(room_id).await?;
@@ -1730,7 +1744,15 @@ impl Federation {
             .policy_sign_for_resident_endpoint(origin, room_id, pdu, &rules)
             .await?;
 
-        self.take_in_resident_membership(origin, room_id, &pdu, &rules)
+        // The join is made when its answer can be given.
+        let mut incoming = self
+            .prepare_resident_membership(origin, room_id, &pdu, &rules)
+            .await?;
+        incoming.will_wait();
+        let place = services
+            .state_place_for_join_of(room_id, origin, omit_members)
+            .await?;
+        self.take_in_resident_membership(origin, incoming, &pdu)
             .await?;
         self.fan_out_own_event(room_id, pdu.event_id(), origin)
             .await;
@@ -1784,7 +1806,7 @@ impl Federation {
         if let Some(servers) = &out.servers_in_room {
             tracing::info!(%origin, %room_id, state = out.state.len(), auth_chain = out.auth_chain.len(), servers = servers.len(), "send_join answered with partial state");
         }
-        Ok(out)
+        Ok((out, place))
     }
 
     /// `GET /make_leave`.
@@ -1848,7 +1870,10 @@ impl Federation {
         let pdu = self
             .policy_sign_for_resident_endpoint(origin, room_id, pdu, &rules)
             .await?;
-        self.take_in_resident_membership(origin, room_id, &pdu, &rules)
+        let incoming = self
+            .prepare_resident_membership(origin, room_id, &pdu, &rules)
+            .await?;
+        self.take_in_resident_membership(origin, incoming, &pdu)
             .await?;
         // Like the reference implementation, the resident server sends the accepted event to
         // the other servers on the origin's behalf (the origin itself already has it).

@@ -105,7 +105,7 @@ impl Federation {
         below: i64,
     ) -> Result<usize> {
         let asked = Instant::now();
-        let of_user = self.history.places.of_user(user).await?;
+        let of_user = self.history.places.of_one(user).await?;
         let turn = self.services.backfill_turn(room_id).await;
         let store = &self.services.store;
         let fetched = store
@@ -379,7 +379,7 @@ impl Federation {
         dir: Direction,
     ) -> Result<Option<(OwnedEventId, u64)>> {
         let room = room_id.to_owned();
-        let of_user = self.history.places.of_user(user).await?;
+        let of_user = self.history.places.of_one(user).await?;
         self.see_through(of_user, async move |federation| {
             federation.ask_for_event_near(&room, ts, dir).await
         })

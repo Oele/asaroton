@@ -2,7 +2,7 @@
 //! `send_leave`) against a real store: an event that passes its own auth events but fails
 //! against the room's current state is refused, and goes to no other server (tracker #439).
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use asaroton_core::{
     SigningKey,
@@ -252,9 +252,11 @@ async fn a_membership_that_fails_the_current_state_is_refused_and_not_passed_on(
     // An invited user of another server joins as ever.
     invite(&services, &room_id, &alice, carol).await;
     let (_, join) = other.sign(&join_template(&fed, &room_id, carol).await, "join");
-    fed.send_join(&other.name, &room_id, join, false)
-        .await
-        .unwrap();
+    drop(
+        fed.send_join(&other.name, &room_id, join, false)
+            .await
+            .unwrap(),
+    );
     assert_eq!(
         membership(&services, &room_id, carol).await,
         MembershipState::Join
@@ -291,9 +293,11 @@ async fn a_membership_that_fails_the_current_state_is_refused_and_not_passed_on(
     // Invited again, bob joins with a fresh template.
     invite(&services, &room_id, &alice, bob).await;
     let (_, join) = remote.sign(&join_template(&fed, &room_id, bob).await, "join");
-    fed.send_join(&remote.name, &room_id, join, false)
-        .await
-        .unwrap();
+    drop(
+        fed.send_join(&remote.name, &room_id, join, false)
+            .await
+            .unwrap(),
+    );
     assert_eq!(
         membership(&services, &room_id, bob).await,
         MembershipState::Join
@@ -322,6 +326,54 @@ async fn a_membership_that_fails_the_current_state_is_refused_and_not_passed_on(
         MembershipState::Ban
     );
     assert!(!queued(&services, &remote.name).await.contains(&stale_id));
+}
+
+/// The place for the state in the answer is taken first: who is refused for want of one can come back
+/// later, and is not in a room without knowing it.
+#[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+async fn a_join_is_not_made_when_its_answer_has_to_wait_for_long(pool: sqlx::PgPool) {
+    let store = Arc::new(PostgresStore::from_pool(pool));
+    let mut services = Services::new(config(), store).await.unwrap();
+    (Arc::get_mut(&mut services).unwrap().whole_states).patience = Duration::from_millis(100);
+    let fed = Federation::new(Arc::clone(&services), FederationConfig::default()).unwrap();
+    let remote = Remote::new(&services, "remote.test").await;
+    let alice = register(&services, "alice").await;
+    let bob = user_id!("@bob:remote.test");
+    let room_id = create_room(&services, &alice, VERSION, RoomPreset::PublicChat).await;
+    let (join_id, join) = remote.sign(&join_template(&fed, &room_id, bob).await, "join");
+
+    let others = [
+        owned_server_name!("one.test"),
+        owned_server_name!("two.test"),
+    ];
+    let mut taken = Vec::new();
+    for server in others.iter().cycle().take(8) {
+        let place = services.state_place_for_answer(&room_id, server).await;
+        taken.push(place.unwrap());
+    }
+    let refused = fed.send_join(&remote.name, &room_id, join.clone(), false);
+    let error = asaroton_service::Error::from(refused.await.map(drop).unwrap_err());
+    assert_eq!(error.to_error_json()["errcode"], "M_LIMIT_EXCEEDED");
+    assert!(services.store.get_event(&join_id).await.unwrap().is_none());
+    let member = services.store.get_membership(&room_id, bob).await.unwrap();
+    assert!(member.is_none(), "{member:?}");
+
+    taken.pop();
+    let (state, place) = (fed
+        .send_join(&remote.name, &room_id, join.clone(), false)
+        .await)
+        .unwrap();
+    assert!(!state.state.is_empty());
+    assert_eq!(
+        membership(&services, &room_id, bob).await,
+        MembershipState::Join
+    );
+    // Its place is kept as long as the state is.
+    let again = fed.send_join(&remote.name, &room_id, join.clone(), false);
+    assert!(again.await.is_err());
+    drop((state, place));
+    let again = fed.send_join(&remote.name, &room_id, join, false).await;
+    drop(again.unwrap());
 }
 
 /// In room versions 1 and 2 a template refers to events by ID and reference hash, since then by

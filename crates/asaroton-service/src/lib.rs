@@ -63,6 +63,7 @@ pub mod thread_subscriptions;
 pub mod threepid;
 pub mod txn;
 pub mod typing;
+pub mod whole_states;
 
 use std::sync::Arc;
 
@@ -158,6 +159,8 @@ pub struct Services {
     pub arriving_history: rooms::arriving_history::ArrivingHistory,
     /// The searches of messages that run.
     pub(crate) searches: places::Places,
+    /// The whole states of rooms that are read.
+    pub whole_states: whole_states::WholeStates,
     /// Unread counts computed so far per (room, user).
     unread_cache: notifications::UnreadCache,
     /// Sliding sync connections and what each has been sent.
@@ -275,6 +278,7 @@ impl Services {
                 rooms::search::SEARCHES_AT_ONCE,
                 rooms::search::SEARCHES_AT_ONCE_PER_USER,
             ),
+            whole_states: whole_states::WholeStates::default(),
             unread_cache: notifications::UnreadCache::default(),
             appservices,
             uia: UiaSessions::default(),

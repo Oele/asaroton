@@ -23,6 +23,7 @@ use asaroton_service::{
     Notification, Services,
     erasure::{Moment, gets_redacted},
     rooms::{guests::touches_guest_access, power::StatePdus},
+    whole_states::StatePlace,
 };
 use asaroton_store::{
     CurrentStateDelta, EventState, Membership, PersistEvent, StateGroupId, StoredEvent,
@@ -50,7 +51,7 @@ use crate::{
     for_servers::BATCH,
     join::auth_events_first,
     keys::{KeySource, named_keys, signed_at},
-    missing::{Allowance, StatesAfter},
+    missing::{Allowance, Prepared, StatesAfter},
     tips::{MAX_TIPS, States},
 };
 
@@ -152,6 +153,32 @@ pub(crate) enum Arrival<'a> {
     /// It comes by itself: history for a client. What it lacks is asked for as it is processed,
     /// `until` the time for that is over, so the room must not be locked.
     Alone { until: std::time::Instant },
+}
+
+/// An event of another server, before its room is locked.
+pub(crate) enum Incoming {
+    /// It needs nothing more.
+    Done(OwnedEventId, Outcome),
+    /// It was verified, and what it builds on was fetched.
+    Ready(Box<(Pdu, RoomVersionRules, Prepared)>),
+}
+
+impl Incoming {
+    /// See [`Prepared::will_wait`].
+    pub(crate) fn will_wait(&mut self) {
+        if let Self::Ready(ready) = self {
+            ready.2.will_wait();
+        }
+    }
+}
+
+/// Where the state after a prev event is.
+enum After {
+    Group(StateGroupId),
+    /// It is stored without one, with the states after its own prev events.
+    Outlier(Pdu, Vec<(StateGroupId, i64)>),
+    /// As another server told it.
+    Told(StateMap<OwnedEventId>),
 }
 
 /// What becomes of an event in the state after a gap while its signature cannot be checked.
@@ -659,6 +686,18 @@ impl Federation {
         raw: CanonicalJsonObject,
         allowance: &mut Allowance,
     ) -> Result<(OwnedEventId, Outcome)> {
+        let incoming = self.prepare_incoming_pdu(origin, room_id, raw, allowance);
+        self.take_in_prepared(origin, incoming.await?).await
+    }
+
+    /// The first half of [`Self::handle_incoming_pdu`]: whatever is asked of other servers.
+    pub(crate) async fn prepare_incoming_pdu(
+        &self,
+        origin: &ServerName,
+        room_id: &RoomId,
+        raw: CanonicalJsonObject,
+        allowance: &mut Allowance,
+    ) -> Result<Incoming> {
         let services = &self.services;
         let Some(room) = services.store.get_room(room_id).await? else {
             return Err(Error::Rejected(UNKNOWN_ROOM.into()));
@@ -704,7 +743,7 @@ impl Federation {
             && let Some(pending) = self.invited_local_user_leaving(room_id, &pdu).await?
             && self.end_pending(&pending, &pdu).await?
         {
-            return Ok((pdu.event_id().to_owned(), Outcome::Accepted));
+            return Ok(Incoming::Done(pdu.event_id().to_owned(), Outcome::Accepted));
         }
         // A user we invited (or who knocked) may still leave after our last member left.
         let membership_change_of_known_user = pdu.event_type()
@@ -738,11 +777,28 @@ impl Federation {
         }
 
         if self.is_placed(&pdu).await? {
-            return Ok((pdu.event_id().to_owned(), Outcome::AlreadyKnown));
+            return Ok(Incoming::Done(
+                pdu.event_id().to_owned(),
+                Outcome::AlreadyKnown,
+            ));
         }
 
         let prepared = self.fetch_missing(origin, &pdu, &rules, allowance).await?;
-        let _guard = services.lock_room(room_id).await;
+        Ok(Incoming::Ready(Box::new((pdu, rules, prepared))))
+    }
+
+    /// The second half: what is done with the room locked.
+    pub(crate) async fn take_in_prepared(
+        &self,
+        origin: &ServerName,
+        incoming: Incoming,
+    ) -> Result<(OwnedEventId, Outcome)> {
+        let (pdu, rules, prepared) = match incoming {
+            Incoming::Done(event_id, outcome) => return Ok((event_id, outcome)),
+            Incoming::Ready(ready) => *ready,
+        };
+        let room_id = pdu.room_id();
+        let _guard = self.services.lock_room(room_id).await;
         if prepared.asked && self.is_placed(&pdu).await? {
             return Ok((pdu.event_id().to_owned(), Outcome::AlreadyKnown));
         }
@@ -1919,67 +1975,91 @@ impl Federation {
                 return self.before_from_group(room_id, group).await;
             }
         }
-        let mut states = States::default();
+        // What is not known here is asked for first: nobody is waited for with a place.
+        let mut afters = Vec::new();
         for prev_id in pdu.prev_events() {
-            match self.services.store.get_event(prev_id).await? {
+            let stored = self.services.store.get_event(prev_id).await?;
+            let after = match stored {
                 // Never another room's state (tracker #142; such events are no longer stored).
-                Some(prev) if prev.pdu.room_id() != pdu.room_id() => {}
+                Some(prev) if prev.pdu.room_id() != pdu.room_id() => continue,
                 Some(StoredEvent {
                     state_group: Some(group),
                     stream_ordering,
                     ..
-                }) => {
-                    let group = self
-                        .with_late_state(room_id, group, stream_ordering)
-                        .await?;
-                    self.add_state(&mut states, group).await?;
-                }
-                Some(prev) => match self.groups_before(&prev.pdu).await? {
-                    // Known but without state (rejected or outlier): the state after its own
-                    // prev events tells what it was before it.
-                    Some(groups) => {
-                        let mut before = States::default();
-                        for (group, at) in groups {
-                            let group = self.with_late_state(room_id, group, at).await?;
-                            self.add_state(&mut before, group).await?;
-                        }
-                        let state = self.resolve_all(room_id, rules, &before, &[]).await?;
-                        let after = self.state_with(state, &prev.pdu, rules).await?;
-                        let group = before.group_of(&after);
-                        if !group.is_some_and(|group| states.has(group)) {
-                            states.push(group, after);
-                        }
+                }) => After::Group(
+                    self.with_late_state(room_id, group, stream_ordering)
+                        .await?,
+                ),
+                stored => {
+                    let groups = match &stored {
+                        Some(prev) => self.groups_before(&prev.pdu).await?,
+                        None => None,
+                    };
+                    match stored.zip(groups) {
+                        // Known but without state (rejected or outlier): the state after its own
+                        // prev events tells what it was before it.
+                        Some((prev, groups)) => After::Outlier(prev.pdu, groups),
+                        None => After::Told(
+                            self.remote_state_after(origin, room_id, prev_id, rules, arrival)
+                                .await?,
+                        ),
                     }
-                    None => {
-                        let map = self
-                            .remote_state_after(origin, room_id, prev_id, rules, arrival)
-                            .await?;
-                        states.push(None, map);
-                    }
-                },
-                None => {
-                    // Unknown prev: the state at that point comes from the origin.
-                    let map = self
-                        .remote_state_after(origin, room_id, prev_id, rules, arrival)
-                        .await?;
-                    states.push(None, map);
                 }
-            }
+            };
+            afters.push(after);
         }
-        if states.maps.is_empty() {
+        if afters.is_empty() {
             return Err(Error::Rejected("event has no prev events".into()));
         }
-        let resolved = self.resolve_all(room_id, rules, &states, &[]).await?;
         // Mostly one of the branches had it all: its group, and not another copy of the state.
-        if let Some(group) = states.group_of(&resolved) {
-            return self.before_from_group(room_id, group).await;
+        match self.state_where_meet(room_id, afters, rules).await? {
+            Before::Group(group) => self.before_from_group(room_id, group).await,
+            whole @ Before::Whole(_) => Ok(whole),
         }
-        let state = self.events_of_room(room_id, resolved).await?;
-        Ok(Before::Whole(state))
+    }
+
+    /// The state of the room where events with these states after them come together.
+    async fn state_where_meet(
+        &self,
+        room_id: &RoomId,
+        afters: Vec<After>,
+        rules: &RoomVersionRules,
+    ) -> Result<Before> {
+        let place = self.services.state_place_for_event(room_id).await?;
+        let mut states = States::default();
+        for after in afters {
+            match after {
+                After::Group(group) => self.add_state(&place, &mut states, group).await?,
+                After::Outlier(event, groups) => {
+                    let mut before = States::default();
+                    for (group, at) in groups {
+                        let group = self.with_late_state(room_id, group, at).await?;
+                        self.add_state(&place, &mut before, group).await?;
+                    }
+                    let state = self.resolve_all(room_id, rules, &before, &[]).await?;
+                    let after = self.state_with(state, &event, rules).await?;
+                    let group = before.group_of(&after);
+                    if !group.is_some_and(|group| states.has(group)) {
+                        states.push(group, after);
+                    }
+                }
+                After::Told(state) => states.push(None, state),
+            }
+        }
+        let resolved = self.resolve_all(room_id, rules, &states, &[]).await?;
+        Ok(match states.group_of(&resolved) {
+            Some(group) => Before::Group(group),
+            None => Before::Whole(self.events_of_room(room_id, resolved).await?),
+        })
     }
 
     /// Adds the state of a group to `states`, unless that has it: then it only moves to the end.
-    async fn add_state(&self, states: &mut States, group: StateGroupId) -> Result<()> {
+    async fn add_state(
+        &self,
+        _place: &StatePlace,
+        states: &mut States,
+        group: StateGroupId,
+    ) -> Result<()> {
         if !states.has(group) {
             let entries = self.services.store.state_at_group(group).await?;
             states.push(Some(group), state_map(entries));
@@ -2584,9 +2664,10 @@ impl Federation {
             return Ok(false);
         }
 
+        let place = self.services.state_place_for_event(room_id).await?;
         let now = state_map(self.services.store.current_state(room_id).await?);
         let mut states = States::default();
-        states.push(None, self.whole_state(room_id, before).await?);
+        states.push(None, self.whole_state(&place, room_id, before).await?);
         states.push(None, now.clone());
         let resolved = self.resolve_all(room_id, rules, &states, &[]).await?;
         // What is held here, and what would come in its place.
@@ -2719,7 +2800,8 @@ impl Federation {
         }
 
         // State after this event along its own branch.
-        let mut after = self.whole_state(room_id, before).await?;
+        let place = self.services.state_place_for_event(room_id).await?;
+        let mut after = self.whole_state(&place, room_id, before).await?;
         if let Some((place, id)) = own {
             after.insert(place, id);
         }
@@ -2734,7 +2816,7 @@ impl Federation {
                 .map(|other| (other.event_id(), other.state_group))
                 .collect();
             for group in new_ext.iter().filter_map(|id| *groups.get(&**id)?) {
-                self.add_state(&mut states, group).await?;
+                self.add_state(&place, &mut states, group).await?;
             }
             let resolved = self
                 .resolve_all(room_id, rules, &states, std::slice::from_ref(pdu))
@@ -3009,6 +3091,8 @@ pub fn room_version_of_create(create: &CanonicalJsonObject) -> Option<RoomVersio
 mod beyond_gap_tests;
 #[cfg(test)]
 mod known_state_tests;
+#[cfg(test)]
+mod state_place_tests;
 #[cfg(test)]
 mod written_tests;
 

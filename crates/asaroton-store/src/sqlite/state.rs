@@ -380,6 +380,17 @@ impl StateStore for SqliteStore {
             .transpose()
     }
 
+    async fn current_state_size(&self, room: &RoomId, most: i64) -> Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT COUNT(*) FROM
+                 (SELECT 1 FROM current_state_events WHERE room_id = ?1 LIMIT ?2) s",
+        )
+        .bind(room.as_str())
+        .bind(most)
+        .fetch_one(&self.readers)
+        .await?)
+    }
+
     async fn current_state_pdus(&self, room: &RoomId) -> Result<Vec<StoredEvent>> {
         read_current_pdus(&self.readers, room, None).await
     }

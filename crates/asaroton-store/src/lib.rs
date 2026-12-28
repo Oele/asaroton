@@ -1076,6 +1076,8 @@ pub trait StateStore: Send + Sync {
         event_type: &StateEventType,
         state_key: &str,
     ) -> Result<Option<OwnedEventId>>;
+    /// How many entries the current state of a room has, counted no further than `most`.
+    async fn current_state_size(&self, room_id: &RoomId, most: i64) -> Result<i64>;
     /// Current state as full PDUs. That is an event for everybody who ever was in the room.
     async fn current_state_pdus(&self, room_id: &RoomId) -> Result<Vec<StoredEvent>>;
     /// The current state events but for the memberships (`m.room.member`).

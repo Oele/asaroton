@@ -390,6 +390,17 @@ impl StateStore for PostgresStore {
         .transpose()
     }
 
+    async fn current_state_size(&self, room_id: &RoomId, most: i64) -> Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT COUNT(*) FROM
+                 (SELECT 1 FROM current_state_events WHERE room_id = $1 LIMIT $2) s",
+        )
+        .bind(room_id.as_str())
+        .bind(most)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     async fn current_state_pdus(&self, room_id: &RoomId) -> Result<Vec<StoredEvent>> {
         let rows: Vec<EventRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {EVENT_COLUMNS} FROM current_state_events c

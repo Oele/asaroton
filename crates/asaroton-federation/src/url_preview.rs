@@ -161,7 +161,7 @@ impl Federation {
         }
         // The user's own place comes before the turn of the address: who waits behind their own
         // slow pages holds up nobody else who wants to see this one.
-        let _place_of_user = self.previews.places.of_user(user).await?;
+        let _place_of_user = self.previews.places.of_one(user).await?;
         let _turn = self.services.preview_turn(&address).await;
         if let Some(kept) = self.kept_preview(&address).await? {
             return Ok(kept);

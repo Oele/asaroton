@@ -185,6 +185,14 @@ pub(crate) async fn check(db: &dyn Store) {
     assert_eq!(rest, ["a.before", "m.room.topic"]);
     let rest = db.current_state_pdus_but_members(other.id).await.unwrap();
     assert!(rest.is_empty());
+    let all = db.current_state(room.id).await.unwrap().len();
+    let all = i64::try_from(all).unwrap();
+    for (most, size) in [(all + 1, all), (all, all), (2, 2)] {
+        let counted = db.current_state_size(room.id, most).await.unwrap();
+        assert_eq!(counted, size, "{most}");
+    }
+    let unknown = db.current_state_size(ruma::room_id!("!unknown:a.test"), 10);
+    assert_eq!(unknown.await.unwrap(), 0);
 
     // The last of a server goes, by an event of their own or with the state of the room.
     room.member(ben, "leave").await;

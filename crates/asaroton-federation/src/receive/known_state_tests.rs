@@ -280,6 +280,7 @@ async fn a_group_with_an_event_that_is_not_stored_is_not_whole(pool: sqlx::PgPoo
     let group = group.await.unwrap();
     fed.before_from_group(&room.id, group).await.unwrap();
     fed.event_cache.forget(&id);
-    let state = fed.state_of_group(&room.id, group).await.unwrap();
+    let place = fed.services.state_place_for_event(&room.id).await.unwrap();
+    let state = fed.state_of_group(&place, &room.id, group).await.unwrap();
     assert!(!state.values().any(|held| *held == id));
 }
