@@ -58,6 +58,9 @@ const MAX_WAITING: Duration = Duration::from_mins(10);
 /// with it: one that lacks any lacks a few.
 const MAX_LACKING_MEMORY: usize = 64 * 1024 * 1024;
 
+/// How long taking back a join that failed may keep its user waiting for the error.
+const MAX_WITHDRAWING: Duration = Duration::from_secs(90);
+
 /// The events that a joined room goes without, and why.
 type LeftOutOfJoin = HashMap<OwnedEventId, WhyLeftOut>;
 
@@ -68,6 +71,14 @@ pub(crate) enum WhyLeftOut {
     Unchecked(LeftOutEvent),
     /// The join response lacks it, and it could not be had now.
     NotHad,
+}
+
+/// A join that a server was sent, and that it did not refuse.
+struct SentJoin {
+    server: OwnedServerName,
+    join: OwnedEventId,
+    /// It said yes. Otherwise its answer did not come, or could not be read.
+    accepted: bool,
 }
 
 /// What other servers had to be asked for to check a join response.
@@ -232,6 +243,7 @@ impl Federation {
         }
         let started = Instant::now();
         let mut failed = None;
+        let mut sent = Vec::new();
         candidates.retain(|server| {
             let allowed = services.config.allows_federation_with(server);
             if !allowed {
@@ -250,13 +262,13 @@ impl Federation {
             let answer = self.client.send(server, mj).await;
             answer.inspect_err(|error| note(server, error))
         };
-        loop {
+        let error = loop {
             let (server, template) =
                 match first_answer(&mut candidates, NEXT_SERVER_AFTER, make_join).await {
                     Ok(answer) => answer,
                     Err(error) => {
-                        return Err(most_telling(failed, error)
-                            .unwrap_or_else(|| Error::Rejected("join failed".into())));
+                        break most_telling(failed, error)
+                            .unwrap_or_else(|| Error::Rejected("join failed".into()));
                     }
                 };
             let via_attempts = suggested - candidates.len();
@@ -269,17 +281,24 @@ impl Federation {
                     &content,
                     started,
                     via_attempts,
+                    &mut sent,
                 )
                 .await
             {
                 Ok(JoinAttempt::Joined) => return Ok(RemoteJoin::Joined),
-                Ok(JoinAttempt::Refused(error)) => return Err(error),
+                Ok(JoinAttempt::Refused(error)) => break error,
                 Err(error) => {
                     note(server, &error);
                     failed = most_telling(failed, Some(error));
                 }
             }
+        };
+        // Still as the only join of this room.
+        let withdrawing = self.withdraw_sent_joins(user_id, room_id, sent);
+        if (tokio::time::timeout(MAX_WITHDRAWING, withdrawing).await).is_err() {
+            tracing::warn!(%room_id, %user_id, "a server that may have accepted a join did not take it back in time");
         }
+        Err(error)
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -292,6 +311,7 @@ impl Federation {
         content: &CanonicalJsonObject,
         started: Instant,
         via_attempts: usize,
+        sent: &mut Vec<SentJoin>,
     ) -> Result<JoinAttempt> {
         let services = &self.services;
 
@@ -345,7 +365,20 @@ impl Federation {
         );
         sj.omit_members = false;
         let asked = Instant::now();
-        let sj_resp = self.client.send_long(server, sj).await?;
+        let answer = self.client.send_long(server, sj).await;
+        let refused = match &answer {
+            Err(Error::Discovery(..) | Error::FederationDenied(_)) => true,
+            Err(Error::RemoteError { status, .. }) => status.is_client_error(),
+            _ => false,
+        };
+        if !refused {
+            sent.push(SentJoin {
+                server: server.to_owned(),
+                join: join.event_id().to_owned(),
+                accepted: answer.is_ok(),
+            });
+        }
+        let sj_resp = answer?;
         let answered = asked.elapsed();
         let room_state = sj_resp.room_state;
         let entries = room_state.auth_chain.len() + room_state.state.len();
@@ -394,6 +427,7 @@ impl Federation {
                 // there, or that the room does not allow guests, or that we have no place for
                 // it. Withdraw on that server and do not try a different resident.
                 tracing::warn!(%server, %room_id, %error, "refusing a join that the resident server accepted");
+                sent.pop();
                 let leave = self.withdraw_join(user_id, room_id, server).await;
                 if let Some(leave) = leave.filter(|_| barred_guest) {
                     self.close_invite(user_id, &leave).await?;
@@ -418,6 +452,7 @@ impl Federation {
                 // Not under the lock: that server can be waiting for us to take an invitation,
                 // with the room locked there.
                 drop(guard);
+                sent.pop();
                 self.withdraw_join(user_id, room_id, server).await;
                 return Ok(taken);
             }
@@ -1281,6 +1316,40 @@ impl Federation {
         );
         self.client.send(server, sl).await?;
         Ok(leave)
+    }
+
+    /// Take back the joins that ended in nothing here, where they were accepted, one server after
+    /// the other: the next one may have heard of it. Not when this server is in the room after all.
+    ///
+    /// A server that gave no answer may not have accepted the join, and then a leave would decline
+    /// the invitation of the user. So it has to show first that the user is in the room by a join
+    /// from here: a leave cites the membership it ends.
+    async fn withdraw_sent_joins(&self, user_id: &UserId, room_id: &RoomId, sent: Vec<SentJoin>) {
+        let ours: Vec<OwnedEventId> = sent.iter().map(|sent| sent.join.clone()).collect();
+        for SentJoin {
+            server, accepted, ..
+        } in sent
+        {
+            let undo = async {
+                if self.we_are_in_room(room_id).await? {
+                    return Ok(());
+                }
+                let template = self.leave_template(user_id, room_id, &server).await?;
+                let event: Value = serde_json::from_str(template.event.get())?;
+                let cited = EventRef::from_template(event.get("auth_events"));
+                if !accepted && !cited.iter().any(|cited| ours.contains(&cited.event_id)) {
+                    return Ok(());
+                }
+                let leave = self
+                    .send_remote_leave(user_id, room_id, &server, template, None)
+                    .await?;
+                tracing::info!(%server, %room_id, %user_id, "took back a join that failed here");
+                self.close_invite(user_id, &leave).await
+            };
+            if let Err(error) = undo.await {
+                tracing::warn!(%server, %room_id, %user_id, %error, "could not take back a join that failed here");
+            }
+        }
     }
 
     /// Take back a join that a resident server accepted and that is refused here, or the other
