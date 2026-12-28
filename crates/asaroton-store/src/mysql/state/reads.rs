@@ -6,6 +6,7 @@ use ruma::{EventId, OwnedEventId, RoomId, events::StateEventType};
 use sqlx::MySqlConnection;
 
 use super::{apply_state_delta, create_group, lock_room};
+use crate::branches::{Branches, SetByGroup, Ways, find_branches, find_last, find_near};
 use crate::mysql::{MySqlStore, events::EVENT_COLUMNS};
 use crate::postgres::EventRow;
 use crate::replaced::{GroupRow, Key, StateGroups, find_replaced};
@@ -76,6 +77,48 @@ impl StateGroups for MySqlConnection {
             .bind(serde_json::to_string(waiting)?)
             .fetch_all(self)
             .await?)
+    }
+}
+
+#[async_trait]
+impl Ways for MySqlConnection {
+    /// As above.
+    const AT_ONCE: usize = 512;
+
+    async fn before(
+        &mut self,
+        from: &[StateGroupId],
+        most: usize,
+    ) -> Result<Vec<(StateGroupId, Option<StateGroupId>)>> {
+        Ok(sqlx::query_as(
+            "WITH RECURSIVE way (id, prev_group, distance) AS (
+                SELECT STRAIGHT_JOIN g.id, g.prev_group, 1
+                FROM JSON_TABLE(?, '$[*]' COLUMNS (id BIGINT PATH '$')) picked JOIN state_groups g ON g.id = picked.id
+                UNION ALL
+                SELECT g.id, g.prev_group, w.distance + 1 FROM way w JOIN state_groups g ON g.id = w.prev_group
+                WHERE w.distance < ?
+             )
+             SELECT id, prev_group FROM way",
+        )
+        .bind(serde_json::to_string(from)?)
+        .bind(i32::try_from(most).unwrap_or(i32::MAX))
+        .fetch_all(self)
+        .await?)
+    }
+
+    async fn set_by(&mut self, groups: &[StateGroupId], most: usize) -> Result<Vec<SetByGroup>> {
+        Ok(sqlx::query_as(
+            "SELECT STRAIGHT_JOIN s.state_group, CONVERT(s.event_type USING utf8mb4),
+                    CONVERT(s.state_key USING utf8mb4), CONVERT(e.event_id USING utf8mb4)
+             FROM JSON_TABLE(?, '$[*]' COLUMNS (id BIGINT PATH '$')) picked
+             JOIN state_groups_state s FORCE INDEX (PRIMARY) ON s.state_group = picked.id
+             JOIN events e FORCE INDEX (PRIMARY) ON e.id = s.event_pk
+             LIMIT ?",
+        )
+        .bind(serde_json::to_string(groups)?)
+        .bind(i64::try_from(most).unwrap_or(i64::MAX))
+        .fetch_all(self)
+        .await?)
     }
 }
 
@@ -244,6 +287,38 @@ impl StateStore for MySqlStore {
             return Ok(Vec::new());
         }
         read_group(self, group, Some(keys)).await
+    }
+
+    async fn branches(&self, groups: &[StateGroupId]) -> Result<Option<Branches>> {
+        find_branches(&mut *self.pool.acquire().await?, groups).await
+    }
+
+    async fn state_near(
+        &self,
+        group: StateGroupId,
+        keys: &[(StateEventType, String)],
+    ) -> Result<Option<Vec<CurrentStateEntry>>> {
+        find_near(&mut *self.pool.acquire().await?, group, keys).await
+    }
+
+    async fn last_set(&self, group: StateGroupId) -> Result<Vec<CurrentStateEntry>> {
+        find_last(&mut *self.pool.acquire().await?, group).await
+    }
+
+    async fn places_of(&self, event_ids: &[OwnedEventId]) -> Result<Vec<CurrentStateEntry>> {
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT STRAIGHT_JOIN CONVERT(e.event_type USING utf8mb4), CONVERT(e.state_key USING utf8mb4),
+                    CONVERT(e.event_id USING utf8mb4)
+             FROM JSON_TABLE(?, '$[*]' COLUMNS (id LONGTEXT CHARACTER SET utf8mb4 PATH '$')) ids
+             JOIN events e ON e.event_hash = UNHEX(SHA2(CAST(ids.id AS BINARY),256))
+                 AND e.event_id = CAST(ids.id AS BINARY)
+             WHERE e.state_key IS NOT NULL",
+        )
+        .bind(serde_json::to_string(event_ids)?)
+        .fetch_all(&self.pool)
+        .await?;
+        let rows = rows.into_iter();
+        rows.map(|(ty, key, id)| entry(ty, key, id)).collect()
     }
 
     async fn state_group_before(&self, id: &EventId) -> Result<Option<StateGroupId>> {

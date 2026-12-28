@@ -250,3 +250,15 @@ async fn a_whole_state_is_stored_as_it_was_row_by_row() {
     whole_state::check(&store).await;
     store.close().await;
 }
+
+#[path = "../../../tests/fixtures/branches.rs"]
+mod branches;
+
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_branches_test"]
+async fn how_branches_differ_is_what_their_whole_states_have() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    let store = MySqlStore::connect(&url, 2).await.unwrap();
+    branches::check(&store).await;
+    store.close().await;
+}

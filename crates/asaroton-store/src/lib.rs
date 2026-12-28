@@ -19,6 +19,7 @@ pub use forget_redacted::ForgetRedactedStore;
 mod gone_rooms;
 pub use gone_rooms::GoneRoomStore;
 mod background;
+mod branches;
 pub use background::{BackgroundJob, BackgroundStore};
 mod admin_maintenance;
 mod directory_rooms;
@@ -75,6 +76,7 @@ use ruma::{
     events::StateEventType,
 };
 
+pub use branches::Branches;
 pub use error::{Error, Result};
 pub use postgres::{PostgresStore, relation_of, search_text_of};
 pub use types::*;
@@ -1094,6 +1096,20 @@ pub trait StateStore: Send + Sync {
         &self,
         event_ids: &[OwnedEventId],
     ) -> Result<std::collections::HashMap<OwnedEventId, OwnedEventId>>;
+    /// How the states of these groups of a room differ, found without reading any of them whole.
+    /// `None` when they do not all go back to one group near by: then their states have to tell.
+    async fn branches(&self, groups: &[StateGroupId]) -> Result<Option<Branches>>;
+    /// The same as [`Self::state_at_group_filtered`], for a few keys. `None` when that takes going
+    /// very far back, which can take longer than reading all of the state.
+    async fn state_near(
+        &self,
+        group: StateGroupId,
+        keys: &[(StateEventType, String)],
+    ) -> Result<Option<Vec<CurrentStateEntry>>>;
+    /// Some of the state at a group: what was set last before it.
+    async fn last_set(&self, group: StateGroupId) -> Result<Vec<CurrentStateEntry>>;
+    /// The state events among the given ones, each with its type and state key.
+    async fn places_of(&self, event_ids: &[OwnedEventId]) -> Result<Vec<CurrentStateEntry>>;
     async fn create_state_group(
         &self,
         room_id: &RoomId,

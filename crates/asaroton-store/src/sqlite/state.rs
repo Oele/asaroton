@@ -6,6 +6,7 @@ use ruma::{EventId, OwnedEventId, RoomId, events::StateEventType};
 use sqlx::{SqliteConnection, SqlitePool};
 
 use super::SqliteStore;
+use crate::branches::{Branches, SetByGroup, Ways, find_branches, find_last, find_near};
 use crate::postgres::{EVENT_COLUMNS, EventRow};
 use crate::replaced::{GroupRow, Key, StateGroups, find_replaced};
 use crate::room_rows::NOT_LEAVING;
@@ -307,6 +308,41 @@ impl StateGroups for SqliteConnection {
     }
 }
 
+#[async_trait]
+impl Ways for SqliteConnection {
+    async fn before(
+        &mut self,
+        from: &[StateGroupId],
+        most: usize,
+    ) -> Result<Vec<(StateGroupId, Option<StateGroupId>)>> {
+        Ok(sqlx::query_as(
+            "WITH RECURSIVE way (id, prev_group, distance) AS (
+                SELECT id, prev_group, 1 FROM state_groups WHERE id IN (SELECT value FROM json_each(?1))
+                UNION ALL
+                SELECT w.prev_group, (SELECT g.prev_group FROM state_groups g WHERE g.id = w.prev_group), w.distance + 1
+                FROM way w WHERE w.prev_group IS NOT NULL AND w.distance < ?2
+             )
+             SELECT id, prev_group FROM way",
+        )
+        .bind(serde_json::to_string(from)?)
+        .bind(i64::try_from(most).unwrap_or(i64::MAX))
+        .fetch_all(self)
+        .await?)
+    }
+
+    async fn set_by(&mut self, groups: &[StateGroupId], most: usize) -> Result<Vec<SetByGroup>> {
+        Ok(sqlx::query_as(
+            "SELECT s.state_group, s.event_type, s.state_key, s.event_id
+             FROM json_each(?1) picked CROSS JOIN state_groups_state s ON s.state_group = picked.value
+             LIMIT ?2",
+        )
+        .bind(serde_json::to_string(groups)?)
+        .bind(i64::try_from(most).unwrap_or(i64::MAX))
+        .fetch_all(self)
+        .await?)
+    }
+}
+
 async fn read_current_pdus(
     pool: &SqlitePool,
     room: &RoomId,
@@ -343,6 +379,33 @@ impl StateStore for SqliteStore {
         keys: &[StateKey],
     ) -> Result<Vec<CurrentStateEntry>> {
         read_group(&self.readers, group, Some(keys)).await
+    }
+
+    async fn branches(&self, groups: &[StateGroupId]) -> Result<Option<Branches>> {
+        find_branches(&mut *self.readers.acquire().await?, groups).await
+    }
+
+    async fn state_near(
+        &self,
+        group: StateGroupId,
+        keys: &[(StateEventType, String)],
+    ) -> Result<Option<Vec<CurrentStateEntry>>> {
+        find_near(&mut *self.readers.acquire().await?, group, keys).await
+    }
+
+    async fn last_set(&self, group: StateGroupId) -> Result<Vec<CurrentStateEntry>> {
+        find_last(&mut *self.readers.acquire().await?, group).await
+    }
+
+    async fn places_of(&self, event_ids: &[OwnedEventId]) -> Result<Vec<CurrentStateEntry>> {
+        let rows = sqlx::query_as(
+            "SELECT event_type, state_key, event_id FROM events
+             WHERE event_id IN (SELECT value FROM json_each(?1)) AND state_key IS NOT NULL",
+        )
+        .bind(serde_json::to_string(event_ids)?)
+        .fetch_all(&self.readers)
+        .await?;
+        entries(rows)
     }
 
     async fn state_group_before(&self, id: &EventId) -> Result<Option<StateGroupId>> {

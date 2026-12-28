@@ -254,3 +254,13 @@ async fn a_whole_state_is_stored_as_it_was_row_by_row() {
     let url = format!("sqlite://{}", dir.path().join("whole.db").display());
     whole_state::check(&SqliteStore::connect(&url).await.unwrap()).await;
 }
+
+#[path = "fixtures/branches.rs"]
+mod branches;
+
+#[tokio::test]
+async fn how_branches_differ_is_what_their_whole_states_have() {
+    let dir = tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("branches.db").display());
+    branches::check(&SqliteStore::connect(&url).await.unwrap()).await;
+}

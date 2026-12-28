@@ -6218,6 +6218,14 @@ async fn a_whole_state_is_stored_as_it_was_row_by_row(pool: PgPool) {
     whole_state::check(&PostgresStore::from_pool(pool)).await;
 }
 
+#[path = "fixtures/branches.rs"]
+mod branches;
+
+#[sqlx::test(migrations = "./migrations")]
+async fn how_branches_differ_is_what_their_whole_states_have(pool: PgPool) {
+    branches::check(&PostgresStore::from_pool(pool)).await;
+}
+
 #[path = "fixtures/awaiting.rs"]
 mod awaiting;
 

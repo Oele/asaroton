@@ -5,6 +5,7 @@ use ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId, events::StateEventType};
 use sqlx::{PgConnection, Row};
 
 use super::{EVENT_COLUMNS, EventRow, PostgresStore};
+use crate::branches::{Branches, SetByGroup, Ways, find_branches, find_last, find_near};
 use crate::replaced::{GroupRow, Key, StateGroups, find_replaced};
 use crate::room_rows::NOT_LEAVING;
 use crate::{
@@ -315,6 +316,43 @@ pub(crate) async fn apply_current_state_delta(
 }
 
 #[async_trait]
+impl Ways for PgConnection {
+    async fn before(
+        &mut self,
+        from: &[StateGroupId],
+        most: usize,
+    ) -> Result<Vec<(StateGroupId, Option<StateGroupId>)>> {
+        Ok(sqlx::query_as(
+            "WITH RECURSIVE way (id, prev_group, distance) AS (
+                SELECT id, prev_group, 1 FROM state_groups WHERE id = ANY($1)
+                UNION ALL
+                SELECT w.prev_group, (SELECT g.prev_group FROM state_groups g WHERE g.id = w.prev_group), w.distance + 1
+                FROM way w WHERE w.prev_group IS NOT NULL AND w.distance < $2
+             )
+             SELECT id, prev_group FROM way",
+        )
+        .bind(from)
+        .bind(i32::try_from(most).unwrap_or(i32::MAX))
+        .fetch_all(self)
+        .await?)
+    }
+
+    async fn set_by(&mut self, groups: &[StateGroupId], most: usize) -> Result<Vec<SetByGroup>> {
+        // Each group by itself, as in `groups_back`.
+        Ok(sqlx::query_as(
+            "SELECT s.state_group, s.event_type, s.state_key, s.event_id
+             FROM UNNEST($1::bigint[]) picked (id) CROSS JOIN LATERAL (
+                SELECT * FROM state_groups_state here WHERE here.state_group = picked.id OFFSET 0
+             ) s LIMIT $2",
+        )
+        .bind(groups)
+        .bind(i64::try_from(most).unwrap_or(i64::MAX))
+        .fetch_all(self)
+        .await?)
+    }
+}
+
+#[async_trait]
 impl StateStore for PostgresStore {
     async fn state_at_group(&self, group: StateGroupId) -> Result<Vec<CurrentStateEntry>> {
         let rows = sqlx::query(STATE_AT_GROUP)
@@ -342,6 +380,33 @@ impl StateStore for PostgresStore {
             .bind(&state_keys)
             .fetch_all(&self.pool)
             .await?;
+        rows.iter().map(entry_from_row).collect()
+    }
+
+    async fn branches(&self, groups: &[StateGroupId]) -> Result<Option<Branches>> {
+        find_branches(&mut *self.pool.acquire().await?, groups).await
+    }
+
+    async fn state_near(
+        &self,
+        group: StateGroupId,
+        keys: &[(StateEventType, String)],
+    ) -> Result<Option<Vec<CurrentStateEntry>>> {
+        find_near(&mut *self.pool.acquire().await?, group, keys).await
+    }
+
+    async fn last_set(&self, group: StateGroupId) -> Result<Vec<CurrentStateEntry>> {
+        find_last(&mut *self.pool.acquire().await?, group).await
+    }
+
+    async fn places_of(&self, event_ids: &[OwnedEventId]) -> Result<Vec<CurrentStateEntry>> {
+        let rows = sqlx::query(
+            "SELECT event_type, state_key, event_id FROM events
+             WHERE event_id = ANY($1) AND state_key IS NOT NULL",
+        )
+        .bind(event_ids.iter().map(|id| id.as_str()).collect::<Vec<_>>())
+        .fetch_all(&self.pool)
+        .await?;
         rows.iter().map(entry_from_row).collect()
     }
 
