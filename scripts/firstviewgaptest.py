@@ -101,7 +101,7 @@ def run(hs, peers):
         check((events, limited) == ([*new, "m.room.member"], True) and start, f"{name} starts after the gap ({events}, limited: {limited})")
     ask(hs, c, "POST", f"{API}/rooms/{q(room)}/leave", {})
     events, limited, start = classic(c, room)
-    check((events, limited) == (["m.room.member", "m.room.member"], True) and start, f"after the leave a first sync has what is theirs, and tells of the gap ({events}, limited: {limited})")
+    check((events, limited) == ([*new, "m.room.member", "m.room.member"], True) and start, f"after the leave a first sync starts there too, and ends with the leave ({events}, limited: {limited})")
 
     print("-- a second gap")
     far.look(hs, a)
