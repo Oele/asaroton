@@ -66,6 +66,8 @@ def run(hs, peers):
 
     restart(SPEAKERS)
     check(True, "the server starts")
+    st = hs.req("POST", f"/_synapse/admin/v1/deactivate/{quote(user('_server_announcements'))}", {}, access)[0]
+    check(st == 403, f"an administrator cannot deactivate the account that made the room ({st})")
     joined = ok(hs, "GET", at + "/joined_members", token=tokens["plain"])["joined"]
     for name, what in (("plain", "a speaker"), ("blocks", "one who refuses all invitations"), ("ignores", "one who has them ignored")):
         st, r = hs.req("PUT", f"{at}/send/m.room.message/{name}", {"msgtype": "m.text", "body": "hello"}, tokens[name])

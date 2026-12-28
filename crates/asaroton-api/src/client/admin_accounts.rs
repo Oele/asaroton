@@ -810,11 +810,7 @@ async fn shadow(
             return Err(Error::not_found("This account is unknown to the homeserver."));
         }
         let enabled = method == http::Method::POST;
-        s.store.set_shadow_ban(&id, enabled).await?;
-        s.auth.forget_user(&id);
-        if enabled {
-            s.rtc_remove_account(&id, "outgoing account restriction").await;
-        }
+        s.set_shadow_banned(&id, enabled).await?;
         tracing::info!(operator=%operator.user_id, target=%id, enabled, "account shadow ban changed");
         Ok((StatusCode::OK, json!({})))
     }.await)

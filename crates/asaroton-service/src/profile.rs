@@ -80,6 +80,17 @@ impl Services {
         user_id: &UserId,
         name: Option<&str>,
     ) -> Result<()> {
+        self.write_display_name(user_id, name).await?;
+        self.finish_now::<UnfinishedProfile>(user_id).await;
+        Ok(())
+    }
+
+    /// As [`Self::set_display_name`], but the rooms are for the worker, which the caller wakes.
+    pub(crate) async fn write_display_name(
+        &self,
+        user_id: &UserId,
+        name: Option<&str>,
+    ) -> Result<()> {
         check_name_and_picture(name, None)?;
         {
             let _turn = self.profile_turn(user_id).await;
@@ -88,7 +99,6 @@ impl Services {
             self.store.set_profile(user_id, Some(name), None).await?;
         }
         self.profile_changed(user_id, "displayname").await;
-        self.finish_now::<UnfinishedProfile>(user_id).await;
         Ok(())
     }
 

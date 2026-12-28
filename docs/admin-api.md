@@ -31,7 +31,7 @@ The API tables below also cover operations for which Ketesa has no control, incl
 | GET | `v2/users`, `v3/users` | Lists and filters local accounts. |
 | GET, PUT | `v2/users/{user}` | Reads, creates or updates a local account. A `password` for a deactivated account is 400, unless the request also sets `deactivated` to false. |
 | GET, PUT | `users/{user}/admin` | Inspects or changes server-admin privileges. A deactivated account can lose them, not get them (400). |
-| POST | `deactivate/{user}`, `reset_password/{user}` | Account deactivation and local password reset. A reset is 404 for an unknown account and 400 for a deactivated one. |
+| POST | `deactivate/{user}`, `reset_password/{user}` | Account deactivation and local password reset. A reset is 404 for an unknown account and 400 for a deactivated one. An account that the server uses itself (notices, announcements) cannot be deactivated, locked, suspended, shadow-banned or made an administrator: 403. |
 | GET, POST, DELETE | `users/{user}/override_ratelimit` | Reads, changes or removes an account rate limit. |
 | PUT | `suspend/{user}` | Changes suspension state. |
 | GET | `whois/{user}` | Returns the last recorded connection for each device. The client aliases use `/_matrix/client/{version}/admin/whois/{user}` with `api/v1`, `r0`, `v3` and `unstable`. |

@@ -435,6 +435,17 @@ when it starts, and nobody can sign in to it: registration, application services
 cannot have it. After a change of `user_localpart` the former account speaks for the server no
 more: who ignores it does not see its old notices.
 
+`display_name` is the name of that account and of the rooms that it makes. When you change it, the
+account has the new name from the next start on, also in place of one that it got through the
+administration API, and its rooms follow in the background. Rooms that exist keep the name that
+they were made with.
+
+An account that the server uses itself, this one or the one of the announcement rooms, cannot be
+deactivated, locked, suspended, shadow-banned or made an administrator (403). If that was done
+with an earlier version, undo it and restart the server: `PUT /_synapse/admin/v2/users/{user}` with
+`{"deactivated":false,"locked":false,"suspended":false}`, and for a shadow ban
+`DELETE /_synapse/admin/v1/users/{user}/shadow_ban`.
+
 If the name belongs to somebody, that account stays as it is, no notices are sent, and the log has
 an `ERROR` line at each start (`no server notices are sent`). Set another `user_localpart` then. An
 account that an earlier version made for the notices is recognised and goes on sending them. That

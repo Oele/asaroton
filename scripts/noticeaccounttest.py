@@ -4,6 +4,10 @@
   * it is there from the start on, and nobody gets it: a registration, an application service with
     the name in its namespace, an administrator, or an external authentication service. A token for
     it is none;
+  * an administrator or an external authentication service cannot deactivate, lock, suspend or
+    shadow-ban it, nor make it an administrator. What an earlier version let them do can be undone;
+  * another name in the configuration is its name from the next start on, in its rooms too. The
+    rooms keep theirs;
   * a name that belongs to somebody stays theirs. Then the log has an ERROR line at the start, a
     notice is refused, and all else goes on;
   * the account that an earlier version made, without a mark, is recognised, and its notices go on
@@ -21,7 +25,7 @@ Usage: scripts/noticeaccounttest.py [--keep] [--upgrade-from BINARY]
 import atexit, hmac, json, os, shutil, sys, tempfile
 from urllib.parse import quote
 
-from fedlab import Peer, SERVER_NAME, SHARED_SECRET, base, changed, check, failures, query, run_lab, single_server
+from fedlab import Peer, SERVER_NAME, SHARED_SECRET, base, changed, check, failures, query, run_lab, single_server, wait_for
 from roomadminfedtest import admin, ok
 
 API = "/_matrix/client/v3"
@@ -168,6 +172,55 @@ def run(hs, peers):
     rooms = invitations()
     check(st == 200 and len(rooms) == 1, f"a notice arrives ({st}, {len(rooms)} invitations)")
 
+    print("-- what is not done to it")
+    news = quote(user("news"))
+    settings = f"v2/users/{news}"
+
+    def standing():
+        account = ok(hs, "GET", f"{ADMIN}/{settings}", token=access)
+        return [what for what in ("deactivated", "erased", "locked", "suspended", "shadow_banned", "admin") if account[what]], account["displayname"]
+
+    answers = {}
+    for what, method, path, body in (
+        ("deactivated", "POST", f"{ADMIN}/v1/deactivate/{news}", {}),
+        ("erased", "POST", f"{ADMIN}/v1/deactivate/{news}", {"erase": True}),
+        ("deactivated by its settings", "PUT", f"{ADMIN}/{settings}", {"displayname": "Changed", "deactivated": True}),
+        ("locked by its settings", "PUT", f"{ADMIN}/{settings}", {"displayname": "Changed", "locked": True}),
+        ("suspended by its settings", "PUT", f"{ADMIN}/{settings}", {"displayname": "Changed", "suspended": True}),
+        ("an administrator by its settings", "PUT", f"{ADMIN}/{settings}", {"displayname": "Changed", "admin": True}),
+        ("an administrator", "PUT", f"{ADMIN}/v1/users/{news}/admin", {"admin": True}),
+        ("suspended", "PUT", f"{ADMIN}/v1/suspend/{news}", {"suspend": True}),
+        ("shadow-banned", "POST", f"{ADMIN}/v1/users/{news}/shadow_ban", {}),
+        ("locked by a client", "PUT", f"/_matrix/client/v1/admin/lock/{news}", {"locked": True}),
+        ("suspended by a client", "PUT", f"/_matrix/client/v1/admin/suspend/{news}", {"suspended": True}),
+    ):
+        answers[what] = hs.req(method, path, body, access)[0]
+    check(set(answers.values()) == {403}, f"an administrator does nothing to it ({answers})")
+    check(standing() == ([], "Server Notices"), f"it is as it was ({standing()})")
+    # An earlier version let them.
+    assert changed(f"UPDATE {base('users')} SET is_locked = TRUE, is_suspended = TRUE, is_deactivated = TRUE, is_admin = TRUE WHERE user_id = '{user('news')}'") == 1
+    check(restart("news"), "one that was deactivated before sends none")
+    answers = [hs.req("PUT", f"{ADMIN}/{settings}", {"deactivated": False, "locked": False, "suspended": False, "admin": False}, access)[0],
+               hs.req("DELETE", f"{ADMIN}/v1/users/{news}/shadow_ban", None, access)[0]]
+    check(answers == [200, 200] and standing() == ([], "Server Notices"), f"that can be undone ({answers}, {standing()})")
+
+    print("-- another name for it")
+    room = quote(next(iter(rooms)))
+
+    def names():
+        """Its name, its names in the room so far, and the name of the room."""
+        state = ok(hs, "GET", f"{ADMIN}/v1/rooms/{room}/state", token=access)["state"]
+        of = {(e["type"], e["state_key"]): e["content"] for e in state}
+        events = query(f"SELECT event_id FROM events WHERE event_type = 'm.room.member' AND state_key = '{user('news')}'")
+        return standing()[1], of[("m.room.member", user("news"))].get("displayname"), of[("m.room.name", "")]["name"], len(events)
+
+    before = names()
+    assert not restart("news", 'display_name = "News"\n')
+    check(wait_for(lambda: names() == ("News", "News", before[2], before[3] + 1), 30), f"it has that after a start, and the rooms keep theirs ({before}, {names()})")
+    assert not restart("news", 'display_name = "News"\n')
+    st, r = notice("under another name")
+    check(st == 200 and invitations() == rooms and names() == ("News", "News", before[2], before[3] + 1), f"once, and its notices come in the same room ({st}, {names()})")
+
     print("-- an account of an earlier version")
     check(not restart("news", unmarked=True) and mark("news") == MARK, "it is recognised")
     st, r = notice("second")
@@ -176,9 +229,10 @@ def run(hs, peers):
     check(not restart("news", MAS, unmarked=True) and mark("news") == MARK, "and with an external authentication service")
     for what, body in (("provision_user", {"localpart": "news", "set_displayname": "News"}),
                        ("upsert_device", {"localpart": "news", "device_id": "NEW"}),
-                       ("sync_devices", {"localpart": "news", "devices": ["NEW"]})):
+                       ("sync_devices", {"localpart": "news", "devices": ["NEW"]}),
+                       ("delete_user", {"localpart": "news", "erase": True})):
         answer = hs.req("POST", f"/_synapse/mas/{what}", body, "provisioning")
-        check(answer[0] == 403, f"which does not get it with {what} {told(answer)}")
+        check(answer[0] == 403, f"which neither gets nor closes it with {what} {told(answer)}")
 
     print("-- accounts that somebody has")
     check(restart("servicebot"), "the account of an application service is not taken")
@@ -193,9 +247,6 @@ def run(hs, peers):
         check(restart(name) and mark(name) != MARK, f"one with {what} is not taken")
     for how in ("", OAUTH, MAS):
         check(restart("unused", how) and mark("unused") != MARK, f"nor one that has nothing and never sent a notice {how.partition(chr(10))[0]}")
-    restart("news")
-    ok(hs, "POST", f"{ADMIN}/v1/deactivate/{quote(user('news'))}", {}, access)
-    check(restart("news"), "one that an administrator deactivated sends none")
 
 
 if __name__ == "__main__":

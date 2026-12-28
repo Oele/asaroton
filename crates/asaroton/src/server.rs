@@ -682,7 +682,12 @@ pub async fn serve(
     // Configured admins get the flag (they must have registered already).
     for admin in &services.config.admins {
         match services.store.get_user(admin).await? {
-            Some(u) if !u.is_admin => services.store.set_admin(admin, true).await?,
+            Some(u) if !u.is_admin => match services.set_admin(admin, true).await {
+                Err(error) if error.is_refusal() => {
+                    tracing::warn!(user = %admin, %error, "this account cannot be a configured admin");
+                }
+                done => done?,
+            },
             Some(_) => {}
             None => tracing::warn!(user = %admin, "configured admin does not exist yet"),
         }

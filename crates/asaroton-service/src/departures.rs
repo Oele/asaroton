@@ -20,6 +20,7 @@ impl Services {
     /// its rooms left, its invites rejected and its knocks withdrawn; with `erase` it is erased
     /// as well. Every way of deactivating comes here (the client API, the admin API, MAS).
     pub async fn deactivate(self: &Arc<Self>, user_id: &UserId, erase: bool) -> Result<()> {
+        self.keep_servers_own(user_id).await?;
         let turn = self.own_keys_turn(user_id).await;
         let servers = self.servers_told_of_keys(user_id).await?;
         let gone = self.close_account(user_id, erase, &servers).await?;

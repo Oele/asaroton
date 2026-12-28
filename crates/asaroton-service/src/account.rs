@@ -209,10 +209,21 @@ impl Services {
 
     /// An account that the server uses itself gets no password, no device and no session.
     pub async fn refuse_servers_own(&self, user: &UserId) -> Result<()> {
+        let why = "The server uses this account itself: nobody can sign in to it.";
+        self.refuse_if_servers_own(user, why).await
+    }
+
+    /// Nor is it closed or restricted, as the server would write to nobody with it any more, and
+    /// it administers nothing. For each function that does such a thing; what undoes it does not
+    /// ask.
+    pub async fn keep_servers_own(&self, user: &UserId) -> Result<()> {
+        let why = "The server uses this account itself: it cannot be deactivated, locked, suspended, shadow-banned or made an administrator.";
+        self.refuse_if_servers_own(user, why).await
+    }
+
+    async fn refuse_if_servers_own(&self, user: &UserId, why: &str) -> Result<()> {
         if (self.store.get_user(user).await?).is_some_and(|account| account.is_servers_own()) {
-            return Err(Error::forbidden(
-                "The server uses this account itself: nobody can sign in to it.",
-            ));
+            return Err(Error::forbidden(why));
         }
         Ok(())
     }
@@ -992,6 +1003,9 @@ impl Services {
     /// locked, every request with them but a logout is refused with `M_USER_LOCKED`, at once,
     /// and they work again when the lock is lifted.
     pub async fn set_locked(&self, user_id: &UserId, locked: bool) -> Result<()> {
+        if locked {
+            self.keep_servers_own(user_id).await?;
+        }
         self.store.set_locked(user_id, locked).await?;
         self.auth.forget_user(user_id);
         tracing::info!(%user_id, locked, "account lock changed");
@@ -1004,12 +1018,39 @@ impl Services {
     /// Suspends a local account or lifts its suspension (Matrix v1.13), at once for its
     /// sessions. What a suspended account may do is decided per request (asaroton-api).
     pub async fn set_suspended(&self, user_id: &UserId, suspended: bool) -> Result<()> {
+        if suspended {
+            self.keep_servers_own(user_id).await?;
+        }
         self.store.set_suspended(user_id, suspended).await?;
         self.auth.forget_user(user_id);
         tracing::info!(%user_id, suspended, "account suspension changed");
         if suspended {
             self.rtc_remove_account(user_id, "account suspended").await;
         }
+        Ok(())
+    }
+
+    /// Has what a local account sends reach nobody, without telling it, or lifts that.
+    pub async fn set_shadow_banned(&self, user_id: &UserId, banned: bool) -> Result<()> {
+        if banned {
+            self.keep_servers_own(user_id).await?;
+        }
+        self.store.set_shadow_ban(user_id, banned).await?;
+        self.auth.forget_user(user_id);
+        if banned {
+            self.rtc_remove_account(user_id, "outgoing account restriction")
+                .await;
+        }
+        Ok(())
+    }
+
+    /// Makes a local account an administrator of the server, or takes that away.
+    pub async fn set_admin(&self, user_id: &UserId, admin: bool) -> Result<()> {
+        if admin {
+            self.keep_servers_own(user_id).await?;
+        }
+        self.store.set_admin(user_id, admin).await?;
+        self.auth.forget_user(user_id);
         Ok(())
     }
 

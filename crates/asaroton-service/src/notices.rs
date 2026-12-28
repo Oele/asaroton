@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use asaroton_auth::Sender;
-use asaroton_store::{Membership, NewUser};
+use asaroton_store::{MAX_DISPLAY_NAME_CHARS, Membership, NewUser};
 use ruma::{
     OwnedRoomId, OwnedUserId, RoomId, UserId,
     api::error::ErrorKind,
@@ -51,7 +51,7 @@ impl Services {
         Ok(())
     }
 
-    /// Makes `user` the account for the notices, or says why it cannot be that.
+    /// Makes `user` the account for the notices, with this name, or says why it cannot be that.
     async fn claim_notices_account(
         &self,
         user: &UserId,
@@ -60,12 +60,14 @@ impl Services {
         if self.appservices.all().iter().any(|a| a.sender == user) {
             return Ok(Some("an application service has it as its own user"));
         }
+        // As much of it as a name can have.
+        let name: String = name.chars().take(MAX_DISPLAY_NAME_CHARS).collect();
         let Some(account) = self.store.get_user(user).await? else {
             self.store
                 .create_user(NewUser {
                     user_id: user.to_owned(),
                     password_hash: None,
-                    display_name: Some(name.to_owned()),
+                    display_name: Some(name),
                     is_admin: false,
                     is_guest: false,
                     appservice_id: Some(NOTICES_ACCOUNT.to_owned()),
@@ -76,19 +78,25 @@ impl Services {
         if account.is_deactivated {
             return Ok(Some("the account is deactivated"));
         }
-        if account.appservice_id.as_deref() == Some(NOTICES_ACCOUNT) {
-            return Ok(None);
-        }
-        if account.appservice_id.is_none()
-            && self.was_made_for_notices(user).await?
-            && self.store.mark_servers_own(user, NOTICES_ACCOUNT).await?
-        {
+        if account.appservice_id.as_deref() != Some(NOTICES_ACCOUNT) {
+            if account.appservice_id.is_some()
+                || !self.was_made_for_notices(user).await?
+                || !self.store.mark_servers_own(user, NOTICES_ACCOUNT).await?
+            {
+                return Ok(Some(
+                    "the account is not the server's own: set another `user_localpart` in [server_notices]",
+                ));
+            }
             tracing::info!(%user, "the account that sent the server notices so far is the server's own from now on");
-            return Ok(None);
         }
-        Ok(Some(
-            "the account is not the server's own: set another `user_localpart` in [server_notices]",
-        ))
+        if account.display_name.as_ref() != Some(&name) {
+            // Its rooms are as many as there are users with notices: the start does not wait for
+            // them.
+            self.write_display_name(user, Some(&name)).await?;
+            self.profiles_wake.notify_one();
+            tracing::info!(%user, %name, "the account for the server notices has another name now");
+        }
+        Ok(None)
     }
 
     /// Whether an account without a mark is the one that an earlier version made for the notices.

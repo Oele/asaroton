@@ -186,7 +186,7 @@ enabled = false
 enabled = false                  # also tells administrators about new reports
 # user_localpart = "server"      # the server's own account that they come from; it cannot be one
                                  # that somebody uses
-# display_name = "Server Notices"
+# display_name = "Server Notices"  # rooms that exist keep the name that they were made with
 
 # Email addresses on accounts, verified by a mailed code (see docs/deployment.md).
 [email]

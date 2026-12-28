@@ -206,6 +206,12 @@ pub async fn put_user(
                 services.validate_new_password(password)?;
             }
             // Before anything is made or changed.
+            if ["admin", "locked", "suspended", "deactivated"]
+                .iter()
+                .any(|key| fields.get(*key).and_then(Value::as_bool) == Some(true))
+            {
+                services.keep_servers_own(&id).await?;
+            }
             let text = |key: &str| body.get(key).and_then(Value::as_str);
             check_name_and_picture(text("displayname"), text("avatar_url"))?;
             let removals =
@@ -252,8 +258,7 @@ pub async fn put_user(
                         .await?;
                 }
                 if let Some(a) = body.get("admin").and_then(Value::as_bool) {
-                    services.store.set_admin(&user_id, a).await?;
-                    services.auth.forget_user(&user_id);
+                    services.set_admin(&user_id, a).await?;
                 }
             }
             match body.get("deactivated").and_then(Value::as_bool) {
@@ -411,8 +416,7 @@ pub async fn set_admin(
                     "This homeserver has no record of that account.",
                 ));
             }
-            services.store.set_admin(&id, flag).await?;
-            services.auth.forget_user(&id);
+            services.set_admin(&id, flag).await?;
             Ok((StatusCode::OK, json!({})))
         }
         .await,
