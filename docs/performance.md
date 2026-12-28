@@ -97,6 +97,29 @@ loaded in 59 ms with an empty cache and 13 in 16 ms with the state cached. The f
 implementation took 612 ms and 227 ms respectively. With `BIG_ROOM_VERSION=12` the counts
 stayed the same and the timings were 73 ms and 14 ms.
 
+## Rooms with very many members (2026-12-28)
+
+What changes a room is judged by the few state events that matter for it: the power levels, the join
+rules, the membership of the sender. Asaroton reads those, and finds what an event changes from the
+state group before it, so that neither depends on how many members the room has. The servers in a
+room come from an index. Only where the state is not known from the event before does it still read
+all of it: after a gap that another server fills, or where branches meet for the first time.
+
+Measured in a generated room with 130,000 members on 2,000 servers, release builds, on a machine that
+was busy with other work (load average 15-61 on 16 cores). Before is the version from before any of
+this for the first row (e04fd3b), and the one that had only the first row's part for the others (7c8221c):
+
+| | PostgreSQL, before | after | SQLite, before | after |
+|---|---|---|---|---|
+| A message or a setting of our own users | 3.3-5.3 s | 13-42 ms | 3.5-4.3 s | 11-59 ms |
+| A message of another server, one after the other | 3.6-7.8 s | 17-39 ms | not measured | not measured |
+| 12 messages of other servers that are 2 behind | 69-98 s | 15-17 s | 99-100 s | 16-17 s |
+| The same, 8 behind | 75-95 s | 22-27 s | 111-131 s | 27-28 s |
+
+One message of our own took 1.4 s on PostgreSQL, of which 0.02 s on the processor: it was waiting.
+Forty received messages left the process at 0.2 GiB, and it stayed under 0.6 GiB with branches. MySQL
+was not measured.
+
 ## User directory (2026-12-27)
 
 A search finds the members of the searcher's own rooms and those of every open room. The members
@@ -152,8 +175,6 @@ A page with one of those rooms takes 8 ms on SQLite and 13 ms on PostgreSQL (med
 1. The incremental sync with new events still spends most of its statements per room (timeline,
    receipts, unread counts, state lookups for the summary); a per-room batch for several rooms at
    once is the next step.
-2. The federation receive path reloads room state per incoming event; the hot-room cache could
-   serve it as well once it is also updated by federation writes.
-3. Profile federation fan-out separately; the sender batches per destination already.
-4. Connections to PostgreSQL over TCP without `TCP_NODELAY` (see above): a unix socket, or a
+2. Profile federation fan-out separately; the sender batches per destination already.
+3. Connections to PostgreSQL over TCP without `TCP_NODELAY` (see above): a unix socket, or a
    sqlx that sets it.
