@@ -17,13 +17,25 @@ use asaroton_core::{Pdu, canonical::memory_of};
 use dashmap::DashMap;
 use ruma::{EventId, OwnedEventId, RoomId};
 
-/// With more events than this the cache is emptied when it is looked after.
-const MOST_EVENTS: usize = 50_000;
-/// After this much was put in, the cache is looked through.
-const LOOK_AFTER: usize = 64 * 1024 * 1024;
-/// What the events may take in memory before those that take over [`BULKY_EVENT`] go: an ordinary
-/// event takes some 5 KB.
-const MOST_MEMORY: usize = 512 * 1024 * 1024;
+/// How much the cache may hold.
+#[derive(Clone, Copy, Debug)]
+struct Bounds {
+    /// With more events than this it is emptied.
+    events: usize,
+    /// So it is when they take more memory than this without those that take over
+    /// [`BULKY_EVENT`], which go first.
+    memory: usize,
+    /// After this much was put in, it is looked through: it can hold this much more. All of the
+    /// events of a very large room can be read in one go.
+    look_after: usize,
+}
+
+const BOUNDS: Bounds = Bounds {
+    events: 50_000,
+    memory: 512 * 1024 * 1024,
+    look_after: 64 * 1024 * 1024,
+};
+/// An ordinary event takes some 5 KB.
 const BULKY_EVENT: usize = 256 * 1024;
 
 /// Over how many numbers the events are spread that count how often one was written. Events that
@@ -33,6 +45,7 @@ const COUNTERS: usize = 1024;
 #[derive(Debug)]
 pub(crate) struct EventCache {
     events: DashMap<OwnedEventId, Pdu>,
+    bounds: Bounds,
     /// What went in since the cache was last looked through, in memory.
     added: AtomicUsize,
     /// How often an event was written, of those whose ID has the number's place as hash.
@@ -44,6 +57,7 @@ impl Default for EventCache {
     fn default() -> Self {
         Self {
             events: DashMap::new(),
+            bounds: BOUNDS,
             added: AtomicUsize::new(0),
             written: (0..COUNTERS).map(|_| AtomicU32::new(0)).collect(),
             hasher: RandomState::new(),
@@ -83,21 +97,22 @@ impl EventCache {
         self.events.retain(|_, event| event.room_id() != room_id);
     }
 
-    /// To be called now and then, so that the cache stays within its bounds.
+    /// Brings the cache back within its bounds. Called now and then, and after much went in.
     pub(crate) fn look_after(&self) {
-        if self.events.len() > MOST_EVENTS {
+        self.added.store(0, Ordering::Relaxed);
+        let Bounds { events, memory, .. } = self.bounds;
+        if self.events.len() <= events && self.memory() <= memory {
+            return;
+        }
+        (self.events).retain(|_, event| memory_of(event.raw()) <= BULKY_EVENT);
+        if self.events.len() > events || self.memory() > memory {
             self.events.clear();
         }
-        self.trim();
     }
 
-    /// Takes out the events that are large in memory when the cache holds too much.
-    fn trim(&self) {
-        self.added.store(0, Ordering::Relaxed);
-        let held: usize = self.events.iter().map(|event| memory_of(event.raw())).sum();
-        if held > MOST_MEMORY {
-            (self.events).retain(|_, event| memory_of(event.raw()) <= BULKY_EVENT);
-        }
+    /// About what the events take in memory.
+    fn memory(&self) -> usize {
+        self.events.iter().map(|event| memory_of(event.raw())).sum()
     }
 
     fn counter(&self, id: &EventId) -> usize {
@@ -133,8 +148,24 @@ impl Reading<'_> {
         }
         let memory = memory_of(event.raw());
         let added = cache.added.fetch_add(memory, Ordering::Relaxed) + memory;
-        if added > LOOK_AFTER {
-            cache.trim();
+        if added > cache.bounds.look_after {
+            cache.look_after();
+        }
+    }
+}
+
+#[cfg(test)]
+impl EventCache {
+    /// One that is emptied as soon as it has more events than this.
+    pub(crate) fn of_at_most(events: usize) -> Self {
+        let bounds = Bounds {
+            events,
+            memory: usize::MAX,
+            look_after: 0,
+        };
+        Self {
+            bounds,
+            ..Self::default()
         }
     }
 }
@@ -145,7 +176,7 @@ mod tests {
     use ruma::{RoomId, RoomVersionId, room_id, server_name, user_id};
     use serde_json::json;
 
-    use super::{EventCache, Pdu};
+    use super::{Bounds, EventCache, Pdu, memory_of};
 
     fn message(room: &RoomId, body: &str) -> Pdu {
         PduBuilder::new(user_id!("@a:x").to_owned(), "m.room.message")
@@ -183,6 +214,34 @@ mod tests {
 
         cache.reading().keep(&event);
         assert_eq!(cache.get(event.event_id()), Some(event));
+    }
+
+    #[test]
+    fn the_cache_stays_within_its_bounds_while_a_whole_room_goes_in() {
+        let room = room_id!("!r:x");
+        let one = memory_of(message(room, "00").raw());
+        let most_held = |events: usize, memory: usize| {
+            let bounds = Bounds {
+                events,
+                memory,
+                look_after: 4 * one,
+            };
+            let cache = EventCache {
+                bounds,
+                ..EventCache::default()
+            };
+            let reading = cache.reading();
+            (10..60)
+                .map(|n| {
+                    reading.keep(&message(room, &n.to_string()));
+                    cache.events.len()
+                })
+                .max()
+        };
+        // It is looked through once five have gone in.
+        assert_eq!(most_held(10, usize::MAX), Some(14));
+        assert_eq!(most_held(usize::MAX, 10 * one), Some(14));
+        assert_eq!(most_held(usize::MAX, usize::MAX), Some(50));
     }
 
     #[test]

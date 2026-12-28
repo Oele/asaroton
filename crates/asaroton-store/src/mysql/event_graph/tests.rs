@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use asaroton_core::{Pdu, SigningKey, canonical, room_version};
 use ruma::{OwnedEventId, RoomId, RoomVersionId, room_id, server_name, user_id};
 use serde_json::json;
-use sqlx::{Connection, MySqlConnection};
+use sqlx::{AssertSqlSafe, Connection, MySqlConnection, Row, types::Json};
 
 use super::MySqlStore;
 use crate::{AuthCiter, EventState, PersistEvent, RoomInfo, StateStore, StoredEvent};
@@ -400,6 +400,25 @@ async fn check_deep_chain(store: &MySqlStore) {
     // Batched multi-seed lookups use the same complete IDs as a single-root walk.
     assert_eq!(set(store.auth_events_of(&chain).await.unwrap()), ancestors);
     assert_eq!(store.auth_citers(&chain, 300).await.unwrap().len(), 300);
+    citers_are_found_by_their_index(store).await;
+}
+
+/// MySQL is left no other way to find who cites the citers.
+async fn citers_are_found_by_their_index(store: &MySqlStore) {
+    let explain = format!("EXPLAIN {}", super::auth::auth_citers_query());
+    let plan = sqlx::query(AssertSqlSafe(explain))
+        .bind(Json(ids(&["root"])))
+        .bind(10)
+        .fetch_all(&store.pool)
+        .await
+        .unwrap();
+    let ways: Vec<(String, Option<String>)> = plan
+        .iter()
+        .filter(|row| row.get::<String, _>("select_type") == "DEPENDENT SUBQUERY")
+        .map(|row| (row.get("table"), row.get("possible_keys")))
+        .collect();
+    let only = |table: &str, index: &str| (table.to_owned(), Some(index.to_owned()));
+    assert_eq!(ways, [only("x", "auth_dependents"), only("c", "PRIMARY")]);
 }
 
 #[tokio::test]
