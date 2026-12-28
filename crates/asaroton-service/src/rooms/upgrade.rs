@@ -11,7 +11,7 @@ use super::{
     LocalEvent,
     create::CreateRoomRequest,
     pipeline::{MAX_CONTENT_BYTES, RoomContext},
-    power::{as_i64, integer_levels, raise_tombstone},
+    power::{as_i64, highest_level, integer_levels, raise_tombstone, user_power_level},
 };
 use crate::{Error, Result, Services};
 
@@ -117,17 +117,23 @@ impl Services {
             raise_tombstone(pl);
         }
         // The other way round: a creator whose power was implicit needs an explicit level in a
-        // version without privileged creators, or they could not even restore the state.
+        // version without privileged creators, or they could not even restore the state. What
+        // takes a level that nobody has (a tombstone in version 12), nobody could ever do again.
         if !new_rules.authorization.explicitly_privilege_room_creators
             && let Some(Value::Object(pl)) = new_pl.as_mut()
-            && let Value::Object(users) = pl.entry("users").or_insert_with(|| json!({}))
         {
-            let current = users
-                .get(user.as_str())
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            if current < 100 {
-                users.insert(user.to_string(), json!(100));
+            let mut least = 100;
+            if user_power_level(&ctx.state, user, &ctx.rules) == i64::MAX {
+                least = highest_level(pl).max(least);
+            }
+            if let Value::Object(users) = pl.entry("users").or_insert_with(|| json!({})) {
+                let current = users
+                    .get(user.as_str())
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                if current < least {
+                    users.insert(user.to_string(), json!(least));
+                }
             }
         }
         let privileged = new_rules.authorization.explicitly_privilege_room_creators;

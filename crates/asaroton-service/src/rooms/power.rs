@@ -65,6 +65,27 @@ pub(super) fn raise_tombstone(content: &mut serde_json::Value) {
     }
 }
 
+/// The highest level in the content of an `m.room.power_levels` event, whatever it is for.
+pub(super) fn highest_level(content: &serde_json::Map<String, serde_json::Value>) -> i64 {
+    const NAMED: [&str; 7] = [
+        "ban",
+        "events_default",
+        "invite",
+        "kick",
+        "redact",
+        "state_default",
+        "users_default",
+    ];
+    let named = NAMED.iter().filter_map(|key| content.get(*key));
+    let listed = ["events", "notifications", "users"]
+        .iter()
+        .filter_map(|key| content.get(*key)?.as_object())
+        .flat_map(serde_json::Map::values);
+    (named.chain(listed).filter_map(serde_json::Value::as_i64))
+        .max()
+        .unwrap_or(0)
+}
+
 /// Creators of the room (room versions 12+ give them infinite power).
 pub fn creators(
     state: &StatePdus,

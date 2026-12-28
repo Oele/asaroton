@@ -14,6 +14,8 @@ between room versions 1 to 12, on a throwaway server:
     more than `users_default` where that is higher, and never less than they took before;
   * levels that are strings, which versions 1 to 9 allow, come along as integers;
   * in version 12 a tombstone takes more than other state events, whatever it took before;
+  * a creator of a room of version 12 has a level in the new room of an earlier version, as high
+    as any that the room names: they can do there what they could, so also upgrade it again;
   * an upgrade that fails halfway, or that the user may not do, leaves the old room as it was,
     without a tombstone, and no new room; the next one works;
   * in a room with a policy server, the tombstone that is sent has its signature;
@@ -55,9 +57,9 @@ def scenario(hs, peers):
     def upgrade(room, version, token=a):
         return hs.req("POST", f"{API}/rooms/{q(room)}/upgrade", {"new_version": version}, token)
 
-    def state(room, kind):
+    def state(room, kind, token=a):
         """(event ID, content) of a state event, or None."""
-        st, events = hs.req("GET", f"{API}/rooms/{q(room)}/state", None, a)
+        st, events = hs.req("GET", f"{API}/rooms/{q(room)}/state", None, token)
         assert st == 200, events
         return next(((e["event_id"], e["content"]) for e in events if e["type"] == kind), None)
 
@@ -66,8 +68,8 @@ def scenario(hs, peers):
         assert st == 200, r
         return [e for e in r["chunk"] if e["type"] == "m.room.tombstone"]
 
-    def rooms():
-        st, r = hs.req("GET", API + "/joined_rooms", None, a)
+    def rooms(token=a):
+        st, r = hs.req("GET", API + "/joined_rooms", None, token)
         assert st == 200, r
         return set(r["joined_rooms"])
 
@@ -143,6 +145,24 @@ def scenario(hs, peers):
         got = state(r["replacement_room"], "m.room.power_levels")[1]["events"].get("m.room.tombstone") if st == 200 else r
         check(got == level, f"version {before} to {after} with {levels}: a tombstone takes {got}")
 
+    # Before version 12 a creator has a level as everybody else. Nobody had one above theirs.
+    low = {"events": {"m.room.tombstone": 60}}
+    for levels, power in (({}, 150), ({"events": {"m.room.name": 120, "m.room.power_levels": 160, "m.room.tombstone": 110}}, 160),
+                          ({**low, "users": {bob: 170}}, 170), ({**low, "notifications": {"room": 200}}, 200), ({**low, "kick": 90}, 100)):
+        old = make_room("12")
+        assert hs.req("POST", f"{API}/rooms/{q(old)}/join", {}, b)[0] == 200
+        before = {**state(old, "m.room.power_levels")[1], "users": {bob: 100}, **levels}
+        st, r = hs.req("PUT", f"{API}/rooms/{q(old)}/state/m.room.power_levels/", before, a)
+        assert st == 200, r
+        st, r = upgrade(old, "11")
+        new = r.get("replacement_room")
+        got = state(new, "m.room.power_levels")[1] if st == 200 else r
+        check(got == {**before, "users": {**before["users"], alice: power}}, f"version 12 to 11 with {levels}: its creator has {power} there, and the other levels stay ({got if st != 200 else got['users']})")
+        if st == 200:
+            st, r = hs.req("PUT", f"{API}/rooms/{q(new)}/state/m.room.power_levels/", {**got, "events": {}, "notifications": {}}, a)
+            again, _ = upgrade(new, "11")
+            check((st, again) == (200, 200), f"they can change the levels, and upgrade it again ({st}, {again})")
+
     print("-- upgrades that do not happen")
     old = make_room("11")
     assert hs.req("POST", f"{API}/rooms/{q(old)}/join", {}, b)[0] == 200
@@ -151,12 +171,12 @@ def scenario(hs, peers):
     check(st == 403 and rooms() == before and not tombstones(old), f"a member without the power for it: refused, no new room, no tombstone ({st})")
     st, r = upgrade(old, "org.example.none")
     check(st == 400 and r.get("errcode") == "M_UNSUPPORTED_ROOM_VERSION" and rooms() == before and not tombstones(old), f"an unknown version alike ({st}, {r.get('errcode')})")
-    # The creator of a version 12 room may ask more for an event than anyone can have in an
-    # older version, so the successor cannot be given its name.
-    old = make_room("12", power_level_content_override={"events": {"m.room.name": 150}})
-    before = rooms()
-    st, r = upgrade(old, "11")
-    check(st >= 400 and rooms() == before and not tombstones(old), f"one that fails while the new room is written: no new room, no tombstone ({st}, {r.get('error')})")
+    # Bob may not set the name that Alice gave the room, so he cannot give it to the successor.
+    old = make_room("11", power_level_content_override={"users": {alice: 150, bob: 50}, "events": {"m.room.name": 150, "m.room.tombstone": 50}})
+    assert hs.req("POST", f"{API}/rooms/{q(old)}/join", {}, b)[0] == 200
+    before = rooms(b)
+    st, r = upgrade(old, "11", b)
+    check(st >= 400 and rooms(b) == before and not tombstones(old), f"one that fails while the new room is written: no new room, no tombstone ({st}, {r.get('error')})")
     check(say(old, a) == 200, "and the old room goes on")
     st, r = upgrade(old, "12")
     check(st == 200, f"the next upgrade of that room works ({st})")
@@ -226,11 +246,12 @@ def scenario(hs, peers):
     st, r = upgrade(old, "12")
     slots.pop("org.example.app#none")
     check(st == 200 and keyed(r["replacement_room"], "m.rtc.slot") == slots, f"the slots for calls ({st})")
-    # A creator in version 12 may send what nobody may send in a version 11 room.
-    old = make_room("12", creation_content={"type": "m.space"}, power_level_content_override={"events": {"m.space.child": 150}})
+    old = make_room("11", creation_content={"type": "m.space"}, power_level_content_override={
+        "users": {alice: 150, bob: 50}, "events": {"m.space.child": 150, "m.room.tombstone": 50}})
     put_state(old, "m.space.child", "!room:elsewhere.example", {"via": ["elsewhere.example"]})
-    st, r = upgrade(old, "11")
-    check(st == 200 and state(r["replacement_room"], "m.space.child") is None, f"the upgrade goes on without what the upgrader may not send ({st}, {r.get('error', '')})")
+    assert hs.req("POST", f"{API}/rooms/{q(old)}/join", {}, b)[0] == 200
+    st, r = upgrade(old, "11", b)
+    check(st == 200 and state(r["replacement_room"], "m.space.child", b) is None, f"the upgrade goes on without what the upgrader may not send ({st}, {r.get('error', '')})")
 
     print("-- aliases and the directory")
     theirs = f"#hall:{policy.name}"
