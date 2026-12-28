@@ -16,8 +16,9 @@ pub enum Error {
         status: http::StatusCode,
         body: String,
     },
+    /// With what was allowed, and the size that the server gave if it did.
     #[error("the response from {0} is larger than the {1} bytes allowed")]
-    TooLarge(OwnedServerName, usize),
+    TooLarge(OwnedServerName, usize, Option<u64>),
     #[error("no signing keys available for {0}")]
     NoKeys(OwnedServerName),
     #[error("protocol error: {0}")]

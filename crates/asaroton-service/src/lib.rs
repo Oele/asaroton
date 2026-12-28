@@ -148,8 +148,10 @@ pub struct Services {
     mail_counts: threepid::MailCounts,
     /// How many report alerts each reporter has had this hour ([`report_alerts`]).
     pub report_alerts: report_alerts::AlertLimiter,
-    /// The fetches of other servers' media that run, by server.
+    /// The fetches of other servers' small files that run, by server.
     pub(crate) remote_media: places::Places<ruma::OwnedServerName>,
+    /// ... and of their large ones.
+    pub(crate) large_remote_media: places::Places<ruma::OwnedServerName>,
     /// The media IDs that wait for their file.
     pub(crate) pending_uploads: pending_uploads::PendingUploads,
     pub(crate) daily_uploads: daily_uploads::DailyUploads,
@@ -272,6 +274,10 @@ impl Services {
             remote_media: places::Places::new(
                 media::REMOTE_FETCHES_AT_ONCE,
                 media::REMOTE_FETCHES_AT_ONCE_PER_SERVER,
+            ),
+            large_remote_media: places::Places::new(
+                media::LARGE_REMOTE_FETCHES_AT_ONCE,
+                media::LARGE_REMOTE_FETCHES_AT_ONCE_PER_SERVER,
             ),
             pending_uploads: pending_uploads::PendingUploads::default(),
             daily_uploads: daily_uploads::DailyUploads::default(),

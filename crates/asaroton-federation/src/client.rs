@@ -121,11 +121,9 @@ pub(crate) async fn read_body(
     let Some(max) = max else {
         return unless_quiet(destination, None, resp.bytes()).await;
     };
-    let too_large = || Error::TooLarge(destination.to_owned(), max);
-    if resp
-        .content_length()
-        .is_some_and(|len| usize::try_from(len).map_or(true, |len| len > max))
-    {
+    let size = resp.content_length();
+    let too_large = || Error::TooLarge(destination.to_owned(), max, size);
+    if size.is_some_and(|len| usize::try_from(len).map_or(true, |len| len > max)) {
         return Err(too_large());
     }
     let mut body = bytes::BytesMut::new();

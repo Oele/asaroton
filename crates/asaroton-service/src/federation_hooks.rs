@@ -194,12 +194,14 @@ pub trait FederationHooks: Send + Sync {
         by_server: Vec<(OwnedServerName, Value)>,
         timeout: Duration,
     ) -> Result<Value>;
-    /// Download remote media: `(bytes, content_type, filename)`.
+    /// Download remote media: `(bytes, content_type, filename)`. `None` when it is larger than
+    /// `most`, and perhaps not too large for [`MAX_REMOTE_BYTES`](crate::media::MAX_REMOTE_BYTES).
     async fn remote_media(
         &self,
         server_name: &ruma::ServerName,
         media_id: &str,
-    ) -> Result<(Vec<u8>, String, Option<String>)>;
+        most: usize,
+    ) -> Result<Option<(Vec<u8>, String, Option<String>)>>;
 }
 
 /// Used when federation is disabled: every remote operation fails cleanly.
@@ -350,7 +352,8 @@ impl FederationHooks for NoFederation {
         &self,
         _: &ruma::ServerName,
         _: &str,
-    ) -> Result<(Vec<u8>, String, Option<String>)> {
+        _: usize,
+    ) -> Result<Option<(Vec<u8>, String, Option<String>)>> {
         Err(disabled())
     }
 }

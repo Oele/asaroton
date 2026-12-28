@@ -639,8 +639,12 @@ proxy; Asaroton answers them with an error when delegation is on. Clients discov
   thumbnails included (0, no limit, by default; 10240 holds them to 10 GiB). Beyond it the
   copies fetched longest ago are removed, hourly and after fetches, and fetched again when
   asked for; those of a server that is gone are lost. Without a limit, users can fill the
-  disk by asking for other servers' large files. One fetch per file runs at a time, and at
-  most eight at once, either way.
+  disk by asking for other servers' large files. One fetch per file runs at a time, either way.
+- A file of another server is in memory while it is fetched. It is fetched as a small one first, up
+  to 4 MiB: eight at once from one server and 32 in all. One that turns out larger is asked for
+  again, up to 100 MiB: three at once from one server and six in all. With every place taken by the
+  largest file for it, that is some 730 MiB, and up to twice that for a moment, as each is copied
+  out of the answer it came in. This does not depend on the settings.
 - A user may upload files of `[media] max_upload_mib` at most (100 by default), which clients are
   told, and `max_upload_per_day_mib` a day together (0, no limit, by default). A day goes from
   midnight to midnight UTC, and a small file counts for 4 KiB. An upload that would make it more is
