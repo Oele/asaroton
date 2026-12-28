@@ -3,10 +3,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use asaroton_store_macros::retry_deadlocks;
 use async_trait::async_trait;
 use ruma::{EventId, OwnedEventId, RoomId, events::StateEventType};
+use sqlx::MySqlConnection;
 
 use super::{apply_state_delta, create_group, lock_room};
 use crate::mysql::{MySqlStore, events::EVENT_COLUMNS};
 use crate::postgres::EventRow;
+use crate::replaced::{GroupRow, Key, StateGroups, find_replaced};
 use crate::{
     CurrentStateDelta, CurrentStateEntry, Error, Result, StateDelta, StateGroupId, StateStore,
     StoredEvent,
@@ -31,13 +33,54 @@ const KEY_FILTER: &str = "AND EXISTS (SELECT 1 FROM JSON_TABLE(?, '$[*]' COLUMNS
        AND s.key_hash = UNHEX(SHA2(CAST(wanted.sk AS BINARY),256))
        AND s.event_type = CAST(wanted.ty AS BINARY) AND s.state_key = CAST(wanted.sk AS BINARY))";
 
-#[derive(sqlx::FromRow)]
-struct GroupRow {
-    prev_group: Option<StateGroupId>,
-    event_type: Option<String>,
-    state_key: Option<String>,
-    event_id: Option<String>,
+/// The groups back from one, with what they set: of some keys with [`KEY_FILTER`], or all of it. Even
+/// an empty group returns its parent through the LEFT JOIN, so deep sparse branches do not get
+/// truncated. `only` tells which groups are given.
+fn groups_back(filter: &str, only: &str) -> String {
+    format!(
+        "WITH RECURSIVE chain (id, room_pk, prev_group, distance) AS (
+           SELECT id, room_pk, prev_group, 1 FROM state_groups WHERE id = ?
+           UNION ALL SELECT g.id, g.room_pk, g.prev_group, c.distance + 1
+           FROM chain c JOIN state_groups g ON g.id = c.prev_group AND g.room_pk = c.room_pk
+           WHERE c.distance < ?
+         )
+         SELECT c.distance, c.id, c.prev_group, CONVERT(s.event_type USING utf8mb4) AS event_type,
+                CONVERT(s.state_key USING utf8mb4) AS state_key, CONVERT(e.event_id USING utf8mb4) AS event_id
+         FROM chain c LEFT JOIN state_groups_state s ON s.state_group = c.id AND s.room_pk = c.room_pk {filter}
+         LEFT JOIN events e ON e.id = s.event_pk AND e.room_pk = c.room_pk {only} ORDER BY c.distance"
+    )
 }
+
+#[async_trait]
+impl StateGroups for MySqlConnection {
+    /// MySQL ends a recursion after 1000 steps.
+    const AT_ONCE: i32 = 512;
+
+    async fn back(
+        &mut self,
+        from: StateGroupId,
+        keys: &[Key],
+        waiting: &[StateGroupId],
+        most: i32,
+    ) -> Result<Vec<GroupRow>> {
+        let sql = groups_back(
+            KEY_FILTER,
+            "WHERE s.event_pk IS NOT NULL OR c.prev_group IS NULL OR c.distance = ? OR c.id IN (
+                 SELECT id FROM JSON_TABLE(?, '$[*]' COLUMNS (id BIGINT PATH '$')) waiting)",
+        );
+        Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(from)
+            .bind(most)
+            .bind(serde_json::to_string(keys)?)
+            .bind(most)
+            .bind(serde_json::to_string(waiting)?)
+            .fetch_all(self)
+            .await?)
+    }
+}
+
+/// How many groups of a room's state one statement reads.
+const GROUPS_AT_ONCE: i32 = 128;
 
 async fn read_group(
     store: &MySqlStore,
@@ -46,20 +89,7 @@ async fn read_group(
 ) -> Result<Vec<CurrentStateEntry>> {
     let filter = if keys.is_some() { KEY_FILTER } else { "" };
     let encoded = keys.map(serde_json::to_string).transpose()?;
-    // Walk at most 128 groups per statement. Even an empty group returns its
-    // parent through the LEFT JOIN, so deep sparse branches do not get truncated.
-    let sql = format!(
-        "WITH RECURSIVE chain (id, room_pk, prev_group, distance) AS (
-           SELECT id, room_pk, prev_group, 0 FROM state_groups WHERE id = ?
-           UNION ALL SELECT g.id, g.room_pk, g.prev_group, c.distance + 1
-           FROM chain c JOIN state_groups g ON g.id = c.prev_group AND g.room_pk = c.room_pk
-           WHERE c.distance < 127
-         )
-         SELECT c.prev_group, CONVERT(s.event_type USING utf8mb4) AS event_type,
-                CONVERT(s.state_key USING utf8mb4) AS state_key, CONVERT(e.event_id USING utf8mb4) AS event_id
-         FROM chain c LEFT JOIN state_groups_state s ON s.state_group = c.id AND s.room_pk = c.room_pk {filter}
-         LEFT JOIN events e ON e.id = s.event_pk AND e.room_pk = c.room_pk ORDER BY c.distance"
-    );
+    let sql = groups_back(filter, "");
     let mut tx = store.pool.begin().await?;
     let mut state = BTreeMap::new();
     let mut visited = HashSet::new();
@@ -68,8 +98,9 @@ async fn read_group(
         if !visited.insert(group) {
             return Err(Error::Corrupt("cyclic state group chain".into()));
         }
-        let mut query =
-            sqlx::query_as::<_, GroupRow>(sqlx::AssertSqlSafe(sql.as_str())).bind(group);
+        let mut query = sqlx::query_as::<_, GroupRow>(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(group)
+            .bind(GROUPS_AT_ONCE);
         if let Some(keys) = &encoded {
             query = query.bind(keys);
         }
@@ -94,18 +125,16 @@ async fn read_group(
         .collect()
 }
 
-/// How many groups one statement goes back: MySQL ends a recursion after 1000 steps.
-const STEPS: usize = 512;
-
 /// The state events that `events` replaced (see [`StateStore::replaced_state`]).
 async fn read_replaced(
     store: &MySqlStore,
     events: &[OwnedEventId],
 ) -> Result<HashMap<OwnedEventId, OwnedEventId>> {
     let mut tx = store.pool.begin().await?;
-    // The events with a group left to look at, as pairs of their keys.
-    let mut left: Vec<(i64, StateGroupId)> = sqlx::query_as(
-        "SELECT STRAIGHT_JOIN e.id, g.prev_group
+    let asked = sqlx::query_as(
+        "SELECT STRAIGHT_JOIN CONVERT(e.event_id USING utf8mb4) AS event_id,
+                CONVERT(e.event_type USING utf8mb4) AS event_type,
+                CONVERT(e.state_key USING utf8mb4) AS state_key, g.prev_group
          FROM JSON_TABLE(?, '$[*]' COLUMNS (id LONGTEXT CHARACTER SET utf8mb4 PATH '$')) ids
          JOIN events e ON e.event_hash = UNHEX(SHA2(CAST(ids.id AS BINARY),256))
               AND e.event_id = CAST(ids.id AS BINARY)
@@ -115,42 +144,7 @@ async fn read_replaced(
     .bind(serde_json::to_string(events)?)
     .fetch_all(&mut *tx)
     .await?;
-    let sql = format!(
-        "WITH RECURSIVE walk (event_pk, here, found, steps) AS (
-           SELECT asked.event_pk, asked.here, CAST(NULL AS SIGNED), 0
-           FROM JSON_TABLE(?, '$[*]' COLUMNS (event_pk BIGINT PATH '$[0]', here BIGINT PATH '$[1]')) asked
-           UNION ALL
-           SELECT w.event_pk, (SELECT g.prev_group FROM state_groups g WHERE g.id = w.here),
-                  (SELECT s.event_pk FROM events own JOIN state_groups_state s
-                     ON s.type_hash = UNHEX(SHA2(own.event_type,256)) AND s.key_hash = UNHEX(SHA2(own.state_key,256))
-                        AND s.event_type = own.event_type AND s.state_key = own.state_key
-                   WHERE own.id = w.event_pk AND s.state_group = w.here),
-                  w.steps + 1
-           FROM walk w WHERE w.found IS NULL AND w.here IS NOT NULL AND w.steps < {STEPS}
-         )
-         SELECT w.event_pk, w.here, CONVERT(e.event_id USING utf8mb4), CONVERT(f.event_id USING utf8mb4)
-         FROM walk w JOIN events e ON e.id = w.event_pk LEFT JOIN events f ON f.id = w.found
-         WHERE w.found IS NOT NULL OR (w.steps = {STEPS} AND w.here IS NOT NULL)"
-    );
-    let mut replaced = HashMap::new();
-    while !left.is_empty() {
-        let rows: Vec<(i64, Option<StateGroupId>, String, Option<String>)> =
-            sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
-                .bind(serde_json::to_string(&left)?)
-                .fetch_all(&mut *tx)
-                .await?;
-        left.clear();
-        for (key, here, event, found) in rows {
-            match (found, here) {
-                (Some(found), _) => {
-                    let (event, found) = crate::pair_of_events((event, found))?;
-                    replaced.insert(event, found);
-                }
-                (None, Some(here)) => left.push((key, here)),
-                (None, None) => (),
-            }
-        }
-    }
+    let replaced = find_replaced(&mut *tx, asked).await?;
     tx.commit().await?;
     Ok(replaced)
 }

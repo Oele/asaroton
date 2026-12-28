@@ -7,6 +7,7 @@ use sqlx::{SqliteConnection, SqlitePool};
 
 use super::SqliteStore;
 use crate::postgres::{EVENT_COLUMNS, EventRow};
+use crate::replaced::{GroupRow, Key, StateGroups, find_replaced};
 use crate::room_rows::NOT_LEAVING;
 use crate::{
     CurrentStateDelta, CurrentStateEntry, Error, EventState, Result, StateDelta, StateGroupId,
@@ -252,20 +253,39 @@ async fn read_group(
     entries(query.fetch_all(pool).await?)
 }
 
-/// For each event back along the groups to the first that sets its key.
-const REPLACED_STATE: &str = "
-    WITH RECURSIVE walk (event_id, event_type, state_key, here, found) AS (
-        SELECT e.event_id, e.event_type, e.state_key, own.prev_group, NULL
-        FROM events e JOIN state_groups own ON own.id = e.state_group
-        WHERE e.event_id IN (SELECT value FROM json_each(?1)) AND e.state_key IS NOT NULL
+/// The groups back from one, with what they set of some keys (see [`StateGroups::back`]).
+const GROUPS_BACK: &str = "
+    WITH RECURSIVE way (id, prev_group, distance) AS (
+        SELECT id, prev_group, 1 FROM state_groups WHERE id = ?1
         UNION ALL
-        SELECT w.event_id, w.event_type, w.state_key,
-               (SELECT g.prev_group FROM state_groups g WHERE g.id = w.here),
-               (SELECT s.event_id FROM state_groups_state s
-                WHERE s.state_group = w.here AND s.event_type = w.event_type AND s.state_key = w.state_key)
-        FROM walk w WHERE w.found IS NULL AND w.here IS NOT NULL
+        SELECT w.prev_group, (SELECT g.prev_group FROM state_groups g WHERE g.id = w.prev_group), w.distance + 1
+        FROM way w WHERE w.prev_group IS NOT NULL AND w.distance < ?2
     )
-    SELECT event_id, found FROM walk WHERE found IS NOT NULL";
+    SELECT w.distance, w.id, w.prev_group, s.event_type, s.state_key, s.event_id
+    FROM way w LEFT JOIN state_groups_state s ON s.state_group = w.id
+        AND (s.event_type, s.state_key) IN (SELECT value ->> 0, value ->> 1 FROM json_each(?3))
+    WHERE s.event_id IS NOT NULL OR w.id IN (SELECT value FROM json_each(?4))
+       OR w.prev_group IS NULL OR w.distance = ?2
+    ORDER BY w.distance";
+
+#[async_trait]
+impl StateGroups for SqliteConnection {
+    async fn back(
+        &mut self,
+        from: StateGroupId,
+        keys: &[Key],
+        waiting: &[StateGroupId],
+        most: i32,
+    ) -> Result<Vec<GroupRow>> {
+        Ok(sqlx::query_as(GROUPS_BACK)
+            .bind(from)
+            .bind(most)
+            .bind(serde_json::to_string(keys)?)
+            .bind(serde_json::to_string(waiting)?)
+            .fetch_all(self)
+            .await?)
+    }
+}
 
 async fn read_current_pdus(
     pool: &SqlitePool,
@@ -321,11 +341,17 @@ impl StateStore for SqliteStore {
         &self,
         event_ids: &[OwnedEventId],
     ) -> Result<HashMap<OwnedEventId, OwnedEventId>> {
-        let rows: Vec<(String, String)> = sqlx::query_as(REPLACED_STATE)
-            .bind(serde_json::to_string(event_ids)?)
-            .fetch_all(&self.readers)
-            .await?;
-        rows.into_iter().map(crate::pair_of_events).collect()
+        let mut conn = self.readers.acquire().await?;
+        let asked = sqlx::query_as(
+            "SELECT e.event_id, e.event_type, e.state_key, own.prev_group
+             FROM events e JOIN state_groups own ON own.id = e.state_group
+             WHERE e.event_id IN (SELECT value FROM json_each(?1)) AND e.state_key IS NOT NULL
+               AND own.prev_group IS NOT NULL",
+        )
+        .bind(serde_json::to_string(event_ids)?)
+        .fetch_all(&mut *conn)
+        .await?;
+        find_replaced(&mut *conn, asked).await
     }
 
     async fn create_state_group(
