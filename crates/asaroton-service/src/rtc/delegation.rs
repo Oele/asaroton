@@ -31,9 +31,9 @@ const FIRST_CLEANUP: Duration = Duration::from_secs(75);
 /// Participant records older than this are dropped.
 const PARTICIPANT_MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
-/// Those of participants who are in a call are renewed from this age on. After the call a record
-/// is then still there for a day, longer than the last token that the SFU gave is valid.
-const PARTICIPANT_RENEW_AGE_MS: i64 = 6 * 24 * 60 * 60 * 1000;
+/// Those of participants who are in a call, or who connect, are renewed from this age on. After
+/// that a record is still there for a day, longer than the last token that the SFU gave is valid.
+pub(super) const PARTICIPANT_RENEW_AGE_MS: i64 = 6 * 24 * 60 * 60 * 1000;
 
 /// How long they are kept when the SFU cannot be asked who is in a call.
 const PARTICIPANT_MAX_AGE_UNASKED_MS: i64 = 2 * PARTICIPANT_MAX_AGE_MS;

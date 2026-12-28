@@ -710,6 +710,12 @@ pub struct SfuConfig {
     /// clients cannot reach and only make them try in vain before they connect.
     #[serde(default)]
     pub ips: Vec<String>,
+    /// Let `livekit-server` refuse the tokens that somebody had before being taken out of a call
+    /// (`token_revocation`). It matters where clients reach it at a `url` of its own: otherwise
+    /// Asaroton refuses them. `livekit-server` knows this since 1.14; an older one does not
+    /// start with it.
+    #[serde(default)]
+    pub token_revocation: bool,
 }
 
 impl Default for SfuConfig {
@@ -723,6 +729,7 @@ impl Default for SfuConfig {
             public_ip: None,
             advertise_local_ips: true,
             ips: Vec::new(),
+            token_revocation: false,
         }
     }
 }

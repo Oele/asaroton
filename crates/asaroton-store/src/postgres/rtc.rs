@@ -5,7 +5,7 @@ use ruma::{OwnedUserId, RoomId, UserId};
 use sqlx::Row;
 
 use super::PostgresStore;
-use crate::{DelegatedLeave, Error, OpenIdOwner, Result, RtcParticipant, RtcStore};
+use crate::{DelegatedLeave, Error, OpenIdOwner, Result, RtcParticipant, RtcStanding, RtcStore};
 
 fn participant_from_row(r: &sqlx::postgres::PgRow) -> Result<RtcParticipant> {
     let corrupt = |e: ruma::IdParseError| Error::Corrupt(e.to_string());
@@ -15,6 +15,30 @@ fn participant_from_row(r: &sqlx::postgres::PgRow) -> Result<RtcParticipant> {
         user_id: OwnedUserId::try_from(r.get::<String, _>("user_id")).map_err(corrupt)?,
         room_id: ruma::OwnedRoomId::try_from(r.get::<String, _>("room_id")).map_err(corrupt)?,
         issued_ts: r.get("issued_ts"),
+    })
+}
+
+/// Of `rtc_participants p`: what an [`RtcStanding`] has.
+const STANDINGS: &str = "SELECT p.lk_room, p.lk_identity, p.user_id, p.room_id, p.issued_ts,
+            EXISTS (SELECT 1 FROM room_memberships m
+                     WHERE m.room_id = p.room_id AND m.user_id = p.user_id
+                       AND m.membership = 'join'
+                       AND m.room_id NOT IN (SELECT room_id FROM deleted_rooms)) AS is_joined,
+            COALESCE(u.is_deactivated, FALSE) AS is_deactivated,
+            COALESCE(u.is_locked, FALSE) AS is_locked,
+            COALESCE(u.is_suspended, FALSE) AS is_suspended,
+            EXISTS (SELECT 1 FROM admin_shadow_bans b WHERE b.user_id = p.user_id)
+                AS is_shadow_banned
+       FROM rtc_participants p LEFT JOIN users u ON u.user_id = p.user_id";
+
+fn standing_from_row(r: &sqlx::postgres::PgRow) -> Result<RtcStanding> {
+    Ok(RtcStanding {
+        participant: participant_from_row(r)?,
+        is_joined: r.get("is_joined"),
+        is_deactivated: r.get("is_deactivated"),
+        is_locked: r.get("is_locked"),
+        is_suspended: r.get("is_suspended"),
+        is_shadow_banned: r.get("is_shadow_banned"),
     })
 }
 
@@ -114,6 +138,17 @@ impl RtcStore for PostgresStore {
         .fetch_optional(&self.pool)
         .await?;
         row.as_ref().map(participant_from_row).transpose()
+    }
+
+    async fn rtc_standings(&self, lk_room: &str, identities: &[&str]) -> Result<Vec<RtcStanding>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{STANDINGS} WHERE p.lk_room = $1 AND p.lk_identity = ANY($2)"
+        )))
+        .bind(lk_room)
+        .bind(identities)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(standing_from_row).collect()
     }
 
     async fn rtc_participants_for(

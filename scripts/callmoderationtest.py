@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Who may no longer be in a call is taken out of it, also with a token from before.
+"""Who may no longer be in a call is taken out of it, and again when they turn up in it.
 
-A LiveKit token is valid for an hour and cannot be revoked. Asaroton removes a participant
-from its SFU when the user leaves the room, and again when it connects after that. Before,
-the record of the token was deleted at the first removal, so whoever was kicked could connect
-again with the token they had, for the rest of the hour. And an account an admin locked or
-suspended kept its calls until its token ran out. On a throwaway server with the SFU in the
-process, with LiveKit's webhook (signed with the lab key) standing in for a client connecting:
+Asaroton removes a participant from its SFU when the user leaves the room or the account is
+locked or suspended. With a token from before nobody gets past it to the SFU after that
+(scripts/calladmissiontest.py); whoever is in the SFU all the same is removed when it says so. On a
+throwaway server with the SFU in the process, with LiveKit's webhook (signed with the lab key)
+standing in for a client connecting:
 
   * Carol, kicked, is removed from the SFU, and when her old token connects she is removed again;
   * Alice, locked, is removed from the call at once, and again when she connects with her token;

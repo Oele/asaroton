@@ -3,7 +3,9 @@
 `Sfu` answers the few calls of LiveKit's room API that Asaroton makes and sends its webhooks when
 the test says so, so that the order of events is the test's to choose. `in_process()` is the
 configuration for the SFU in Asaroton's own process instead, and `signal()` connects to that one as
-a client that gets no media. `Call` and `Member` are a call in a room and somebody in it.
+a client that gets no media. `connect()` and `validate()` do so too and say how it was answered;
+`Sfu.behind` has Asaroton pass those connections on to the SFU beside it. `Call` and `Member` are a
+call in a room and somebody in it.
 """
 import base64, hashlib, hmac, json, os, re, socket, threading, time, urllib.error, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler
@@ -55,6 +57,17 @@ def lk_room(room_id, slot=CALL_SLOT):
     return hashed([room_id, slot])
 
 
+def signed(claims, secret=LK_SECRET):
+    """A token as LiveKit has them."""
+    head = b64url(b'{"alg":"HS256","typ":"JWT"}') + "." + b64url(json.dumps(claims).encode())
+    return head + "." + b64url(hmac.new(secret.encode(), head.encode(), hashlib.sha256).digest())
+
+
+def claims_of(token):
+    body = token.split(".")[1]
+    return json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+
+
 def webhook(hs, kind, room, identity=None, *, reason=None, room_end_reason=None):
     """One of LiveKit's webhooks, signed as LiveKit signs it. Gives the status of the answer."""
     event = {"event": kind, "room": {"name": room}, "id": f"EV_{os.urandom(6).hex()}", "createdAt": str(int(time.time()))}
@@ -67,10 +80,8 @@ def webhook(hs, kind, room, identity=None, *, reason=None, room_end_reason=None)
     body = json.dumps(event).encode()
     now = int(time.time())
     claims = {"iss": LK_KEY, "nbf": now, "exp": now + 60, "sha256": base64.b64encode(hashlib.sha256(body).digest()).decode()}
-    head = b64url(b'{"alg":"HS256","typ":"JWT"}') + "." + b64url(json.dumps(claims).encode())
-    jwt = head + "." + b64url(hmac.new(LK_SECRET.encode(), head.encode(), hashlib.sha256).digest())
     r = urllib.request.Request(hs.url + PREFIX + "/sfu_webhook", data=body, method="POST")
-    r.add_header("Authorization", "Bearer " + jwt)
+    r.add_header("Authorization", "Bearer " + signed(claims))
     r.add_header("Content-Type", "application/webhook+json")
     try:
         with urllib.request.urlopen(r, timeout=30) as resp:
@@ -79,17 +90,108 @@ def webhook(hs, kind, room, identity=None, *, reason=None, room_end_reason=None)
         return e.code
 
 
+def with_token(token, header):
+    """The query and headers of a client that sends its token in the header, as LiveKit's native
+    clients do, or in the address, as its browser client has to."""
+    query = {"auto_subscribe": "1", "sdk": "python", "version": "1.0.0", "protocol": "15"}
+    if token is not None and not header:
+        query["access_token"] = token
+    return urllib.parse.urlencode(query), {"Authorization": f"Bearer {token}"} if header else {}
+
+
+class Signalling:
+    """An open signalling connection. The participant is in the room (joining) until it is closed."""
+
+    def __init__(self, sock, received):
+        self.sock, self.received = sock, received
+
+    def read(self, length):
+        while len(self.received) < length:
+            more = self.sock.recv(65536)
+            if not more:
+                raise EOFError("the signalling connection was closed")
+            self.received += more
+        taken, self.received = self.received[:length], self.received[length:]
+        return taken
+
+    def message(self):
+        """The next message of the SFU (frames from a server have no mask)."""
+        first, length = self.read(2)
+        if length >= 126:
+            length = int.from_bytes(self.read(2 if length == 126 else 8), "big")
+        if first & 15 == 8:
+            raise EOFError("the SFU ended the signalling connection")
+        return self.read(length)
+
+    def refreshed(self):
+        """The token that the SFU gives a participant in place of the one that it came with: at
+        once, and every few minutes (`refresh_token`, field 16 of LiveKit's SignalResponse)."""
+        while True:
+            message = self.message()
+            if message.startswith(b"\x82\x01"):
+                length, at, shift = 0, 2, 0
+                while True:
+                    byte = message[at]
+                    length, at, shift = length | (byte & 127) << shift, at + 1, shift + 7
+                    if byte < 128:
+                        return message[at:at + length].decode()
+
+    def is_open(self):
+        """Whether the SFU holds the connection still. Takes what it sent until now."""
+        self.sock.settimeout(0.2)
+        try:
+            while True:
+                self.message()
+        except TimeoutError:
+            return True
+        except (EOFError, ConnectionError):
+            return False
+        finally:
+            self.sock.settimeout(10)
+
+    def close(self):
+        self.sock.close()
+
+
+def connect(hs, token, *, header=False, path="/rtc"):
+    """Opens a signalling connection. Gives the status of the answer, and the connection if there
+    is one."""
+    query, headers = with_token(token, header)
+    headers = {"Host": f"127.0.0.1:{hs.client_port}", "Upgrade": "websocket", "Connection": "Upgrade", "Sec-WebSocket-Version": "13",
+               "Sec-WebSocket-Key": base64.b64encode(os.urandom(16)).decode(), **headers}
+    s = socket.create_connection(("127.0.0.1", hs.client_port), timeout=10)
+    s.sendall((f"GET {PREFIX}/signal{path}?{query} HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in headers.items()) + "\r\n").encode())
+    answer = b""
+    while b"\r\n\r\n" not in answer:
+        more = s.recv(65536)
+        if not more:
+            raise RuntimeError(f"no answer to a signalling connection: {answer!r}")
+        answer += more
+    head, _, rest = answer.partition(b"\r\n\r\n")
+    status = int(head.split()[1])
+    if status == 101:
+        return status, Signalling(s, rest)
+    s.close()
+    return status, None
+
+
+def validate(hs, token, *, header=False, path="/rtc/validate"):
+    """What a client asks when its connection failed. Gives the status."""
+    query, headers = with_token(token, header)
+    try:
+        with urllib.request.urlopen(urllib.request.Request(f"{hs.url}{PREFIX}/signal{path}?{query}", headers=headers), timeout=30) as resp:
+            return resp.status
+    except urllib.error.HTTPError as e:
+        return e.code
+
+
 def signal(hs, token):
     """A client's signalling connection to the SFU in Asaroton's process, made with a token of
-    `get_token`. The participant is in the room (joining) for as long as the socket is open."""
-    s = socket.create_connection(("127.0.0.1", hs.client_port), timeout=10)
-    query = urllib.parse.urlencode({"access_token": token, "auto_subscribe": "1", "sdk": "python", "version": "1.0.0", "protocol": "15"})
-    s.sendall((f"GET {PREFIX}/signal/rtc?{query} HTTP/1.1\r\nHost: 127.0.0.1:{hs.client_port}\r\nUpgrade: websocket\r\n"
-               f"Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {base64.b64encode(os.urandom(16)).decode()}\r\n\r\n").encode())
-    answer = s.recv(4096)
-    if not answer.startswith(b"HTTP/1.1 101"):
-        raise RuntimeError(f"signalling refused: {answer[:300]!r}")
-    return s
+    `get_token`."""
+    status, connection = connect(hs, token)
+    if connection is None:
+        raise RuntimeError(f"signalling refused: {status}")
+    return connection
 
 
 class Sfu:
@@ -106,6 +208,10 @@ class Sfu:
         self.broken = set()
         # Seconds that an answer to ListParticipants takes.
         self.slow = 0
+        # Every signalling request that reached it: (path, query, Authorization header).
+        self.signalled = []
+        # Whether its clock differs from the server's, so that it revokes no tokens.
+        self.other_time = False
         sfu = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -113,6 +219,31 @@ class Sfu:
 
             def log_message(self, *args):
                 pass
+
+            def do_GET(self):
+                self.close_connection = True
+                path, _, query = self.path.partition("?")
+                with sfu.lock:
+                    sfu.signalled.append((path, query, self.headers.get("Authorization")))
+                    if sfu.down:
+                        return
+                if self.headers.get("Upgrade", "").lower() != "websocket":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "7")
+                    self.end_headers()
+                    self.wfile.write(b"success")
+                    return
+                key = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+                self.send_response(101)
+                for name, value in (("Upgrade", "websocket"), ("Connection", "Upgrade"),
+                                    ("Sec-WebSocket-Accept", base64.b64encode(hashlib.sha1(key.encode()).digest()).decode())):
+                    self.send_header(name, value)
+                self.end_headers()
+                try:
+                    while self.connection.recv(4096):
+                        pass
+                except OSError:
+                    pass
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
@@ -140,12 +271,11 @@ class Sfu:
         self.httpd = lab_http_server(Handler)
         self.httpd.daemon_threads = True
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
-        self.config = f"""
-[rtc.livekit]
-url = "ws://127.0.0.1:{self.httpd.server_address[1]}"
-api_key = "{LK_KEY}"
-api_secret = "{LK_SECRET}"
-"""
+        port = self.httpd.server_address[1]
+        keys = f'api_key = "{LK_KEY}"\napi_secret = "{LK_SECRET}"\n'
+        self.config = f'[rtc.livekit]\nurl = "ws://127.0.0.1:{port}"\n{keys}'
+        # Clients reach it through the server.
+        self.behind = f'[rtc.livekit]\n{keys}[rtc.livekit.sfu]\nbind = "127.0.0.1"\nport = {port}\n'
 
     def answer(self, method, body):
         if method == "CreateRoom":
@@ -157,6 +287,8 @@ api_secret = "{LK_SECRET}"
             # LiveKit gives an empty list for a room that it does not know.
             return 200, {"participants": [{"identity": i, "state": s} for i, s in self.rooms.get(body["room"], {}).items()]}
         if method == "RemoveParticipant":
+            if self.other_time and "revoke_token_ts" in body:
+                return 400, {"code": "invalid_argument", "msg": "revoke_token_ts must be close to the current time"}
             if self.rooms.get(body["room"], {}).pop(body["identity"], None) is None:
                 return 404, {"code": "not_found", "msg": "participant does not exist"}
             return 200, {}
@@ -165,6 +297,11 @@ api_secret = "{LK_SECRET}"
     def count(self, method):
         with self.lock:
             return sum(1 for m, _ in self.calls if m == method)
+
+    def removals(self, room, identity):
+        """The requests to take this participant out."""
+        with self.lock:
+            return [b for m, b in self.calls if m == "RemoveParticipant" and (b["room"], b["identity"]) == (room, identity)]
 
     def put(self, room, identity, state="ACTIVE"):
         with self.lock:

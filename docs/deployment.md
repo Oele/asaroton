@@ -1213,7 +1213,22 @@ homeservers join calls hosted here (and asks the remote server for tokens when a
 joins a call on another server's SFU), keeps the delayed leave event alive while a participant
 is connected and sends it the moment the SFU reports the disconnection (webhook, with a poll
 every fifteen seconds as the fallback, also for a leave that could not be sent), and removes
-participants who leave or are kicked from the Matrix room. Older clients that still expect a
+participants who leave or are kicked from the Matrix room.
+
+Each time that a client connects to the SFU, Asaroton looks whether its user may be in the call at
+that moment: a member of the room, whose account is not locked, suspended or deactivated. Others get
+403, however new their token is. While the database does not answer, whoever is in the call may
+connect again; others get 503 and their client tries again. This holds for an SFU in Asaroton's own
+process and for a `livekit-server` behind Asaroton's signalling relay. Only tokens that Asaroton gave
+out are taken there: one that another service signed with the same key gets 403.
+
+With a `url` of its own, clients reach `livekit-server` without Asaroton in between. Asaroton then
+takes out whoever may not be there as soon as `livekit-server` says that they connected. From version
+1.14 on, `livekit-server` can also refuse the tokens that somebody had before being taken out: set
+`token_revocation = true` in `[rtc.livekit.sfu]` and write `livekit.yaml` again. An older
+`livekit-server` does not start with that setting.
+
+Older clients that still expect a
 separate LiveKit JWT service find one at the same URL prefix, including the OpenID token exchange
 it relies on; no `lk-jwt-service` is needed. A website that serves `.well-known/matrix/client` in
 Asaroton's place has to name the same `livekit_service_url` as Asaroton does there: an OpenID

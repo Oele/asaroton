@@ -53,7 +53,8 @@ pub trait SfuRooms: Send + Sync + std::fmt::Debug {
     async fn create_room(&self, name: &str) -> Result<(), ApiError>;
     /// The participants of a room. An unknown room is reported as empty.
     async fn list_participants(&self, room: &str) -> Result<Vec<Participant>, ApiError>;
-    /// Removes a participant; an absent participant is not an error.
+    /// Removes a participant that may not be there any more; an absent participant is not an
+    /// error. An SFU that can refuses the tokens it had until now.
     async fn remove_participant(&self, room: &str, identity: &str) -> Result<(), ApiError>;
     /// When this SFU started (ms since the epoch), if it started with this server: an SFU in
     /// the process knows nobody who was connected before, and those clients get time to come
@@ -117,6 +118,10 @@ impl ApiError {
     /// The SFU does not know the room or participant.
     pub fn is_not_found(&self) -> bool {
         matches!(self, Self::Remote { code, .. } if code == "not_found")
+    }
+
+    fn is_invalid_argument(&self) -> bool {
+        matches!(self, Self::Remote { code, .. } if code == "invalid_argument")
     }
 }
 
@@ -237,16 +242,24 @@ impl LivekitApi {
             .unwrap_or_default())
     }
 
-    /// Removes a participant; an absent participant is not an error.
+    /// Removes a participant; an absent participant is not an error. Tokens from before this
+    /// moment are refused from now on by a `LiveKit` that keeps account of that
+    /// (`token_revocation`, since 1.14); others do not look at the time.
     async fn http_remove_participant(&self, room: &str, identity: &str) -> Result<(), ApiError> {
-        match self
-            .call(
-                "RemoveParticipant",
-                json!({ "roomAdmin": true, "room": room }),
-                json!({ "room": room, "identity": identity }),
-            )
-            .await
-        {
+        let remove = |body| {
+            let grant = json!({ "roomAdmin": true, "room": room });
+            self.call("RemoveParticipant", grant, body)
+        };
+        let mut removed = remove(json!({
+            "room": room, "identity": identity, "revoke_token_ts": now_secs(),
+        }))
+        .await;
+        if removed.as_ref().is_err_and(ApiError::is_invalid_argument) {
+            // Its clock differs too much from ours to revoke anything.
+            tracing::warn!("the SFU does not take the time from which tokens are revoked");
+            removed = remove(json!({ "room": room, "identity": identity })).await;
+        }
+        match removed {
             Ok(_) => Ok(()),
             Err(e) if e.is_not_found() => Ok(()),
             Err(e) => Err(e),

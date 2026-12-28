@@ -92,10 +92,16 @@ where
 pub fn build_router(state: AppState) -> Router {
     let router = Router::new();
     let router = crate::client::routes(router);
-    // The SFU's signalling: served by an SFU in this process, or relayed to an external one.
+    // The SFU's signalling: served by an SFU in this process, or relayed to an external one. In
+    // both cases only for whoever may be in the call.
+    let admit =
+        axum::middleware::from_fn_with_state(state.clone(), crate::client::rtc_signal::admit);
     let router = match &state.sfu_router {
-        Some(sfu) => router.nest_service(asaroton_service::rtc::signal::SIGNAL_PATH, sfu.clone()),
-        None => crate::client::signal_relay_routes(router),
+        Some(sfu) => router.nest_service(
+            asaroton_service::rtc::signal::SIGNAL_PATH,
+            sfu.clone().layer(admit),
+        ),
+        None => router.merge(crate::client::signal_relay_routes().route_layer(admit)),
     };
     let router = crate::federation::routes(router);
     let router = match &state.oauth_client_router {

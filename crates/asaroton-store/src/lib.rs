@@ -1305,6 +1305,9 @@ pub trait RtcStore: Send + Sync {
         lk_room: &str,
         lk_identity: &str,
     ) -> Result<Option<RtcParticipant>>;
+    /// Those of these participants of a `LiveKit` room that a token was issued to, with what
+    /// counts for whether they may be there now.
+    async fn rtc_standings(&self, lk_room: &str, identities: &[&str]) -> Result<Vec<RtcStanding>>;
     /// Every SFU participant identity issued to a user in a room.
     async fn rtc_participants_for(
         &self,

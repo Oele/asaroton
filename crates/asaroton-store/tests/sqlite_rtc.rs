@@ -165,3 +165,13 @@ async fn delegated_leave_replacement_and_pruning_are_atomic() {
     assert!(peer.remove_delegated_leave("third").await.unwrap());
     assert_eq!(db.delegated_leaves().await.unwrap(), []);
 }
+
+#[path = "fixtures/call_standings.rs"]
+mod call_standings;
+
+#[tokio::test]
+async fn who_may_be_in_a_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("standings.db").display());
+    call_standings::check(&SqliteStore::connect(&url).await.unwrap()).await;
+}

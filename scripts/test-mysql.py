@@ -58,6 +58,7 @@ STORE_TESTS = {
     "mysql::room_directory::tests::the_user_directory_has_the_members_of_open_rooms": ("user_directory", False),
     "mysql::rooms::tests::room_metadata_and_aliases_survive_reopen": ("rooms", False),
     "mysql::rtc::tests::rtc_state_survives_reopen": ("rtc", True),
+    "mysql::rtc::tests::who_may_be_in_a_call": ("call_standings", False),
     "mysql::search::tests::event_search_survives_upgrade_and_restore": ("search", True),
     "mysql::search_index::tests::legacy_search_documents_and_backfill_survive_reopen": ("search_index", True),
     "mysql::session_refresh::tests::rotation_retries_and_acknowledgement_are_atomic": ("refresh", False),

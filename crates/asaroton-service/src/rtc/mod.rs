@@ -9,6 +9,7 @@
 //! `/sfu/get`, `/get_token` and `/delegate_delayed_leave` endpoints with an `OpenID` token; this
 //! server serves those too, at the same URL prefix as the new endpoints.
 
+pub mod admission;
 pub mod delegation;
 pub mod jwt;
 pub mod livekit;
@@ -78,7 +79,7 @@ pub const FEDERATION_GET_TOKEN_PATH: &str =
 pub const FEDERATION_GET_TOKEN_STABLE_PATH: &str = "/_matrix/federation/v1/rtc/livekit/get_token";
 
 /// How long an SFU access token stays valid for joining.
-const TOKEN_TTL_SECS: i64 = 60 * 60;
+pub const TOKEN_TTL_SECS: i64 = 60 * 60;
 
 /// The longest slot ID, in bytes (MSC4143: that of a state key).
 const MAX_SLOT_ID: usize = 255;
@@ -156,6 +157,11 @@ impl RtcState {
     /// The SFU's rooms: the one in this process when there is one, else the HTTP API.
     pub fn rooms(&self) -> Option<&Arc<dyn livekit::SfuRooms>> {
         self.in_process.get().or(self.http.as_ref())
+    }
+
+    /// Whether the SFU is this server's alone: everybody in it had the token from here.
+    fn is_own_sfu(&self) -> bool {
+        self.in_process.get().is_some()
     }
 
     /// Hands the room calls to an SFU that runs in this process. To be called at start-up,
@@ -858,13 +864,26 @@ impl Services {
                         .mark_delegated_leave_connected(&leave.delay_id, now_ts())
                         .await?;
                 }
-                // A participant whose Matrix membership ended, or whose account was locked
-                // or suspended, before it connected gets removed again: self-hosted LiveKit
-                // cannot revoke tokens, and one issued before is valid for an hour.
-                if let Some(p) = self.store.rtc_participant(lk_room, identity).await?
-                    && let Some(why) = self.barred_from_call(&p).await?
-                {
-                    tracing::info!(user_id = %p.user_id, room_id = %p.room_id, why, "removing SFU participant that connected");
+                // Most are refused before they connect (`rtc_admit`). Not who was barred just
+                // then, and not who reaches an SFU without this server in between.
+                let standing = self.rtc_standing(lk_room, identity).await?;
+                let why = match &standing {
+                    Some(standing) => {
+                        self.keep_rtc_record(&standing.participant).await;
+                        admission::barred(standing)
+                    }
+                    None => self.rtc.is_own_sfu().then_some("no token was issued"),
+                };
+                if let Some(why) = why {
+                    let p = standing.as_ref().map(|s| &s.participant);
+                    tracing::info!(
+                        user_id = p.map(|p| tracing::field::display(&p.user_id)),
+                        room_id = p.map(|p| tracing::field::display(&p.room_id)),
+                        lk_room,
+                        identity,
+                        why,
+                        "removing SFU participant that connected"
+                    );
                     if let Err(e) = self
                         .sfu_rooms()?
                         .remove_participant(lk_room, identity)
@@ -888,6 +907,9 @@ impl Services {
                 let was_connected = event.kind == "participant_left";
                 if !was_connected {
                     self.rtc.expect_no_more(lk_room, identity);
+                    if let Some(standing) = self.rtc_standing(lk_room, identity).await? {
+                        self.keep_rtc_record(&standing.participant).await;
+                    }
                 }
                 let Some(leave) = self.store.delegated_leave_for(lk_room, identity).await? else {
                     return Ok(());
@@ -1009,26 +1031,10 @@ impl Services {
         }
     }
 
-    /// Why a participant this server issued a token to may not be in the call any more, if
-    /// that is so: its user left the room, or its account is locked or suspended.
-    async fn barred_from_call(&self, p: &RtcParticipant) -> Result<Option<&'static str>> {
-        if !self.is_joined(&p.room_id, &p.user_id).await? {
-            return Ok(Some("no longer in the room"));
-        }
-        if self.is_local(&p.user_id) && self.store.is_shadow_banned(&p.user_id).await? {
-            return Ok(Some("outgoing account restriction"));
-        }
-        Ok(match self.store.get_user(&p.user_id).await? {
-            Some(u) if u.is_locked => Some("account locked"),
-            Some(u) if u.is_suspended => Some("account suspended"),
-            _ => None,
-        })
-    }
-
     /// Ends the call connections of a local account an admin locked or suspended (Matrix
     /// v1.12, v1.13): every participant identity issued to it in its rooms is removed from the
-    /// SFU. Its tokens stay valid until they run out, so one that connects again is removed
-    /// when it does (see `rtc_sfu_event`).
+    /// SFU. With its tokens it gets no further than `rtc_admit`, and past an SFU of its own no
+    /// longer than `rtc_sfu_event` allows.
     pub async fn rtc_remove_account(&self, user_id: &UserId, why: &'static str) {
         let Some(rooms) = self.rtc.rooms() else {
             return;
@@ -1094,10 +1100,9 @@ impl Services {
     }
 }
 
-/// Removes from the SFU every participant identity issued to the user for the room. The
-/// records stay (until they are purged, long after their tokens ran out): a token issued
-/// before is valid for an hour, and its identity has to be known when it connects again to
-/// be removed again.
+/// Removes from the SFU every participant identity issued to the user for the room. The records
+/// stay (until they are purged, long after the last of their tokens ran out): they say who it is
+/// that connects.
 async fn remove_user(
     store: &dyn asaroton_store::Store,
     rooms: &dyn livekit::SfuRooms,

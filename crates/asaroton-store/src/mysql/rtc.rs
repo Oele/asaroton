@@ -2,10 +2,10 @@
 use asaroton_store_macros::retry_deadlocks;
 use async_trait::async_trait;
 use ruma::{OwnedRoomId, OwnedUserId, RoomId, UserId};
-use sqlx::{AssertSqlSafe, Row, mysql::MySqlRow};
+use sqlx::{AssertSqlSafe, Row, mysql::MySqlRow, types::Json};
 
 use super::MySqlStore;
-use crate::{DelegatedLeave, Error, OpenIdOwner, Result, RtcParticipant, RtcStore};
+use crate::{DelegatedLeave, Error, OpenIdOwner, Result, RtcParticipant, RtcStanding, RtcStore};
 
 #[cfg(test)]
 mod tests;
@@ -15,6 +15,22 @@ const PARTICIPANTS: &str = "SELECT CONVERT(lk_room USING utf8mb4) AS lk_room,
     CONVERT(room_id USING utf8mb4) AS room_id, issued_ts FROM rtc_participants";
 const LK_SCOPE: &str = "lk_room_hash=UNHEX(SHA2(?,256)) AND lk_identity_hash=UNHEX(SHA2(?,256))
     AND lk_room=? AND lk_identity=?";
+/// What an [`RtcStanding`] has, of the participants of one `LiveKit` room.
+const STANDINGS: &str = "SELECT CONVERT(p.lk_room USING utf8mb4) AS lk_room,
+    CONVERT(p.lk_identity USING utf8mb4) AS lk_identity, CONVERT(p.user_id USING utf8mb4) AS user_id,
+    CONVERT(p.room_id USING utf8mb4) AS room_id, p.issued_ts,
+    EXISTS (SELECT 1 FROM rooms r JOIN room_memberships m ON m.room_pk=r.id
+             WHERE r.room_hash=p.room_hash AND r.room_id=p.room_id AND m.user_hash=p.user_hash
+               AND m.user_id=p.user_id AND CAST(m.membership AS BINARY)=_binary'join')
+        AS is_joined,
+    COALESCE(u.is_deactivated,FALSE) AS is_deactivated, COALESCE(u.is_locked,FALSE) AS is_locked,
+    COALESCE(u.is_suspended,FALSE) AS is_suspended,
+    EXISTS (SELECT 1 FROM admin_shadow_bans b WHERE b.user_pk=u.id) AS is_shadow_banned
+    FROM JSON_TABLE(?, '$[*]' COLUMNS (id LONGTEXT CHARACTER SET utf8mb4 PATH '$')) wanted
+    JOIN rtc_participants p ON p.lk_room_hash=UNHEX(SHA2(?,256)) AND p.lk_room=?
+     AND p.lk_identity_hash=UNHEX(SHA2(CAST(wanted.id AS BINARY),256))
+     AND p.lk_identity=CAST(wanted.id AS BINARY)
+    LEFT JOIN users u ON u.user_hash=p.user_hash AND u.user_id=p.user_id";
 const LEAVES: &str = "SELECT CONVERT(d.delay_id USING utf8mb4) AS delay_id,
     CONVERT(l.user_id USING utf8mb4) AS user_id, CONVERT(l.room_id USING utf8mb4) AS room_id,
     CONVERT(l.lk_room USING utf8mb4) AS lk_room, CONVERT(l.lk_identity USING utf8mb4) AS lk_identity,
@@ -31,6 +47,17 @@ fn participant(row: &MySqlRow) -> Result<RtcParticipant> {
         user_id: OwnedUserId::try_from(row.try_get::<String, _>("user_id")?).map_err(corrupt)?,
         room_id: OwnedRoomId::try_from(row.try_get::<String, _>("room_id")?).map_err(corrupt)?,
         issued_ts: row.try_get("issued_ts")?,
+    })
+}
+
+fn standing(row: &MySqlRow) -> Result<RtcStanding> {
+    Ok(RtcStanding {
+        participant: participant(row)?,
+        is_joined: row.try_get("is_joined")?,
+        is_deactivated: row.try_get("is_deactivated")?,
+        is_locked: row.try_get("is_locked")?,
+        is_suspended: row.try_get("is_suspended")?,
+        is_shadow_banned: row.try_get("is_shadow_banned")?,
     })
 }
 
@@ -208,6 +235,16 @@ impl RtcStore for MySqlStore {
             .fetch_optional(&self.pool)
             .await?;
         row.as_ref().map(participant).transpose()
+    }
+
+    async fn rtc_standings(&self, lk_room: &str, identities: &[&str]) -> Result<Vec<RtcStanding>> {
+        let rows = sqlx::query(STANDINGS)
+            .bind(Json(identities))
+            .bind(lk_room.as_bytes())
+            .bind(lk_room.as_bytes())
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(standing).collect()
     }
 
     async fn rtc_participants_for(

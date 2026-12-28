@@ -1026,13 +1026,15 @@ raw_json_handler!(
 /// The relay to an external SFU's signalling: its two ways to open the connection, the older
 /// `/rtc` and `/rtc/v1`, each with its token check. Not mounted when an SFU runs in this
 /// process (`App::sfu_router`).
-pub(crate) fn signal_relay_routes(r: Router<AppState>) -> Router<AppState> {
-    ["/rtc", "/rtc/v1"].into_iter().fold(r, |r, path| {
-        let path = format!("{}{path}", asaroton_service::rtc::signal::SIGNAL_PATH);
-        r.route(&path, axum::routing::get(rtc_signal::websocket))
-            .route(
-                &format!("{path}/validate"),
-                axum::routing::get(rtc_signal::validate),
-            )
-    })
+pub(crate) fn signal_relay_routes() -> Router<AppState> {
+    ["/rtc", "/rtc/v1"]
+        .into_iter()
+        .fold(Router::new(), |r, path| {
+            let path = format!("{}{path}", asaroton_service::rtc::signal::SIGNAL_PATH);
+            r.route(&path, axum::routing::get(rtc_signal::websocket))
+                .route(
+                    &format!("{path}/validate"),
+                    axum::routing::get(rtc_signal::validate),
+                )
+        })
 }
