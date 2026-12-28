@@ -104,7 +104,9 @@ use std::time::Duration;
 use asaroton_core::{Pdu, room_version};
 use futures::future::BoxFuture;
 use ruma::RoomVersionId;
-use sqlx::{PgPool, Postgres, migrate::Migrate, pool::PoolConnection, postgres::PgPoolOptions};
+use sqlx::{
+    Connection, PgPool, Postgres, migrate::Migrate, pool::PoolConnection, postgres::PgPoolOptions,
+};
 
 use crate::{Error, Result, StoredEvent};
 
@@ -133,6 +135,14 @@ impl PostgresStore {
         let pool = PgPoolOptions::new()
             .max_connections(max_connections)
             .acquire_timeout(Duration::from_secs(30))
+            // A connection keeps its buffers as large as they once had to be: many megabytes after
+            // the whole state of a very large room. This does nothing to those that did not grow.
+            .after_release(|conn, _| {
+                Box::pin(async move {
+                    conn.shrink_buffers();
+                    Ok(true)
+                })
+            })
             .connect(url)
             .await?;
         Ok(Self {

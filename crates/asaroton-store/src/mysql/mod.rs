@@ -9,7 +9,7 @@ use std::{
 };
 
 use sqlx::{
-    Executor, MySqlPool,
+    Connection, Executor, MySqlPool,
     mysql::{MySqlConnectOptions, MySqlPoolOptions},
 };
 
@@ -202,14 +202,20 @@ impl MySqlStore {
             // next user of the connection would write in it, unseen by the others, and nobody
             // would commit that. So end whatever is open. Here, and not where transactions begin,
             // it holds for all of them.
+            //
+            // And a connection keeps its buffers as large as they once had to be: many megabytes
+            // after the whole state of a very large room. Those that did not grow are left alone.
             .after_release(|conn, _| {
                 Box::pin(async move {
-                    match tokio::time::timeout(RELEASE_TIMEOUT, conn.execute("ROLLBACK")).await {
-                        Ok(answered) => answered.map(|_| true),
-                        Err(_) => Err(sqlx::Error::Protocol(
+                    let rollback = conn.execute("ROLLBACK");
+                    let Ok(answered) = tokio::time::timeout(RELEASE_TIMEOUT, rollback).await else {
+                        return Err(sqlx::Error::Protocol(
                             "a returned connection did not answer".into(),
-                        )),
-                    }
+                        ));
+                    };
+                    answered?;
+                    conn.shrink_buffers();
+                    Ok(true)
                 })
             })
             .connect_with(options)
