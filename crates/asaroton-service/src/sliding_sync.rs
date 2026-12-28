@@ -1332,7 +1332,7 @@ impl Services {
         let now = self.current_token().await?;
         let since = base.map(|b| b.token);
         let user = &req.user_id;
-        // Invites are hidden while the user refuses all invites.
+        // Invites are hidden while the user refuses all invites, but for the server's own.
         let invites_blocked = self.invites_blocked(user).await?;
         let mut memberships: Vec<Membership> = self
             .memberships_for_sync(user, since)
@@ -1348,7 +1348,11 @@ impl Services {
                         .and_then(|b| b.rooms.get(&m.room_id))
                         .is_some_and(|t| t.membership_at < m.stream_ordering)
             })
-            .filter(|m| !(invites_blocked && m.membership == MembershipState::Invite))
+            .filter(|m| {
+                !(invites_blocked
+                    && m.membership == MembershipState::Invite
+                    && !self.invites_for_the_server(&m.sender))
+            })
             .collect();
         // A room that `createRoom` is still writing is not shown yet: asked after the
         // memberships were read, as `rooms::making` explains. The room is new to the

@@ -134,25 +134,28 @@ impl Services {
                 })
         };
         let actor = grant.actor.clone();
-        let mut may_grant = true;
         if grant.invite {
             // Check the grant before inviting anyone.
             if let Some(event) = &grant.event {
                 build_grant(&mut ctx, event.clone()).await?;
             }
             drop(guard);
-            let invited = self.invite_user(room_id, &actor, target, None, false).await;
-            may_grant = match invited {
-                Ok(_) => true,
-                Err(Error::InviteIgnored) => false,
-                Err(e) => return Err(e),
-            };
+            // Who invites learns nothing of an invitation that is ignored. An administrator does:
+            // without it there is nobody to have the role.
+            self.invite_user(room_id, &actor, target, None, false)
+                .await
+                .map_err(|e| match e {
+                    Error::InviteIgnored => Error::forbidden(
+                        "The account ignores invitations from this room's administrator.",
+                    ),
+                    other => other,
+                })?;
             // The room has changed, by the invitation and maybe by others.
             guard = self.lock_room(room_id).await;
             ctx = self.room_context(room_id, &[target]).await?;
             grant = self.room_admin_grant(&mut ctx, target).await?;
         }
-        if may_grant && let Some(event) = grant.event {
+        if let Some(event) = grant.event {
             let pdu = build_grant(&mut ctx, event).await?;
             self.persist_built_event_locked(&mut ctx, pdu).await?;
         }

@@ -131,14 +131,10 @@ def run(local, remote):
 
             protected, protected_token = local.register("private_invites")
             config = f"{API}/user/{quote(protected, safe='')}/account_data/org.matrix.msc4155.invite_permission_config"
-            for rule, expected_status in (("blocked_users", 403), ("ignored_users", 200)):
+            for rule, errcode in (("blocked_users", "ORG.MATRIX.MSC4155.M_INVITE_BLOCKED"), ("ignored_users", "M_FORBIDDEN")):
                 ok(local, "PUT", config, {rule: ["*"]}, protected_token)
                 status, result = local.req("POST", endpoint, {"user_id": protected}, admin_token)
-                assert status == expected_status, (rule, status, result)
-                if rule == "blocked_users":
-                    assert result.get("errcode") == "ORG.MATRIX.MSC4155.M_INVITE_BLOCKED", result
-                else:
-                    assert result == {}, result
+                assert (status, result.get("errcode")) == (403, errcode), (rule, status, result)
                 assert power(local, room, reader)["event_id"] == after["event_id"], f"{rule} left a grant"
                 member_path = base + "/state/m.room.member/" + quote(protected, safe="")
                 assert local.req("GET", member_path, None, reader)[0] == 404, f"{rule} left an invitation"

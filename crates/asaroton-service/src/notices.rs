@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use asaroton_auth::Sender;
 use asaroton_store::{Membership, NewUser};
 use ruma::{
-    OwnedUserId, RoomId, UserId,
+    OwnedRoomId, OwnedUserId, RoomId, UserId,
     api::error::ErrorKind,
     events::{StateEventType, room::member::MembershipState},
 };
@@ -306,6 +306,43 @@ impl Services {
             .await
     }
 
+    /// A room for notices to `user`, who has never been invited to it. It is noted before that:
+    /// when the invitation fails, the next notice does not make another one.
+    async fn empty_notice_room(&self, sender: &UserId, user: &UserId) -> Result<OwnedRoomId> {
+        let key = format!("io.asaroton.notices.{user}");
+        let noted = self.store.get_account_data(sender, None, &key).await?;
+        let noted = noted
+            .and_then(|note| OwnedRoomId::try_from(note.content.get("room_id")?.as_str()?).ok());
+        if let Some(room) = noted
+            && self.is_room_for_notices(sender, user, &room).await?
+        {
+            return Ok(room);
+        }
+        let config = self.config.server_notices.as_ref();
+        let room = self
+            .create_room(CreateRoomRequest {
+                creator: sender.to_owned(),
+                room_version: None,
+                visibility: None,
+                preset: Some(ruma::api::client::room::create_room::v3::RoomPreset::PrivateChat),
+                name: config.map(|c| c.display_name.clone()),
+                topic: None,
+                room_alias_name: None,
+                invite: Vec::new(),
+                is_direct: false,
+                creation_content: None,
+                // Only the server talks in this room.
+                power_level_content_override: Some(json!({ "users_default": -10 })),
+                initial_state: Vec::new(),
+                room_id: None,
+            })
+            .await?;
+        self.store
+            .set_account_data(sender, None, &key, &json!({ "room_id": room }))
+            .await?;
+        Ok(room)
+    }
+
     /// Deliver a notice into `target`'s notices room, making or re-inviting to it as needed.
     async fn notice_into_room(
         &self,
@@ -320,9 +357,7 @@ impl Services {
                 "The account for server notices is not the server's own, so none can be sent. The log of the start says why.",
             )
         })?;
-        if self.store.get_user(target).await?.is_none() {
-            return Err(Error::not_found("Unknown local user."));
-        }
+        self.active_account(target).await?;
         if notices_user == target {
             return Err(Error::invalid_param(
                 "A server notice needs another recipient than the account that sends it.",
@@ -331,52 +366,22 @@ impl Services {
         // One notice at a time for a user: two that find no room for notices would each
         // make one.
         let _turn = self.txn_turn(target, None, "notice").await;
-        let room_id = match self.server_notice_room_for(notices_user, target).await? {
-            Some(there) => {
-                let room = there.room_id;
-                if !matches!(
-                    there.membership,
-                    MembershipState::Join | MembershipState::Invite
-                ) {
-                    self.invite_user(&room, notices_user, target, None, false)
-                        .await?;
-                }
-                // Until they join, the tag is the server's to set: it may have stopped before.
-                if there.membership != MembershipState::Join {
-                    self.tag_notice_room(target, &room).await?;
-                }
-                room
-            }
-            None => {
-                let name = self
-                    .config
-                    .server_notices
-                    .as_ref()
-                    .map(|c| c.display_name.clone());
-                let room = self
-                    .create_room(CreateRoomRequest {
-                        creator: notices_user.to_owned(),
-                        room_version: None,
-                        visibility: None,
-                        preset: Some(
-                            ruma::api::client::room::create_room::v3::RoomPreset::PrivateChat,
-                        ),
-                        name,
-                        topic: None,
-                        room_alias_name: None,
-                        invite: vec![target.to_owned()],
-                        is_direct: false,
-                        creation_content: None,
-                        // Only the server talks in this room.
-                        power_level_content_override: Some(json!({ "users_default": -10 })),
-                        initial_state: Vec::new(),
-                        room_id: None,
-                    })
-                    .await?;
-                self.tag_notice_room(target, &room).await?;
-                room
-            }
+        let (room_id, membership) = match self.server_notice_room_for(notices_user, target).await? {
+            Some(there) => (there.room_id, Some(there.membership)),
+            None => (self.empty_notice_room(notices_user, target).await?, None),
         };
+        // A notice without its reader is none: it is not sent when they cannot be invited.
+        if !matches!(
+            membership,
+            Some(MembershipState::Join | MembershipState::Invite)
+        ) {
+            self.invite_user(&room_id, notices_user, target, None, false)
+                .await?;
+        }
+        // Until they join, the tag is the server's to set: it may have stopped before.
+        if membership != Some(MembershipState::Join) {
+            self.tag_notice_room(target, &room_id).await?;
+        }
         let event = if let Some(state_key) = state_key {
             self.send_state(&room_id, notices_user, event_type, state_key, content, None)
                 .await?

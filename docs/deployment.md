@@ -429,7 +429,8 @@ notice says how many were held back. All reports stay listed in the
 
 With `[server_notices] enabled = true` an administrator can write to a user in the name of the
 server (`POST /_synapse/admin/v1/send_server_notice`). The notices come from an account of the
-server itself, `@server:example.org`, or the name in `user_localpart`. The server makes it when it
+server itself, `@server:example.org`, or the name in `user_localpart`, and reach users whatever
+they have set about invitations. The server makes the account when it
 starts, and nobody can sign in to it: registration, application services and administrators cannot
 have it.
 
@@ -462,7 +463,9 @@ receives the highest eligible local member's level,
 or level 100 when acting through a creator of a version 12 room. The original
 creators keep their special role. If all eligible members belong to another
 homeserver, ask one of them or their homeserver administrator for help. In a
-private room, a new invitee must accept the invitation to use the role.
+private room, a new invitee must accept the invitation to use the role. When their
+settings refuse or ignore an invitation from that local member, the answer is an error
+and nothing is granted.
 
 ## Registration by invitation
 

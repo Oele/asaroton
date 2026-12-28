@@ -637,13 +637,17 @@ impl Services {
         self.add_announcement_memberships(user, &mut all_memberships)
             .await?;
         // Forgotten rooms are hidden, except that a leave inside the window is still reported.
-        // Invites are hidden while the user refuses all invites.
+        // Invites are hidden while the user refuses all invites, but for the server's own.
         let invites_blocked = self.invites_blocked(user).await?;
         let memberships: Vec<Membership> = all_memberships
             .into_iter()
             .filter(|m| !m.forgotten || since.is_some_and(|s| m.stream_ordering > s.events))
             .filter(|m| filter.room_allowed(&m.room_id))
-            .filter(|m| !(invites_blocked && m.membership == MembershipState::Invite))
+            .filter(|m| {
+                !(invites_blocked
+                    && m.membership == MembershipState::Invite
+                    && !self.invites_for_the_server(&m.sender))
+            })
             .collect();
         // A membership that changed after this answer's position belongs to the next answer,
         // whose window it lies in: someone invited or joined in the moment between the

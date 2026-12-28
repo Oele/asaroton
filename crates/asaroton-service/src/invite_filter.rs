@@ -112,7 +112,8 @@ impl Services {
     /// Whether this is an account with which the server itself invites people. What a user has set
     /// about invites is not about those.
     pub(crate) fn invites_for_the_server(&self, inviter: &UserId) -> bool {
-        self.announcer.get().is_some_and(|user| user == inviter)
+        let own = [&self.notices_sender, &self.announcer];
+        (own.iter().filter_map(|account| account.get())).any(|user| user == inviter)
     }
 
     /// Whether `invitee` (a local user) accepts an invite from `inviter`.
@@ -147,7 +148,7 @@ impl Services {
     }
 
     /// Whether the user has switched all invites off. While that is so, invites they still
-    /// hold are not shown to them either.
+    /// hold are not shown to them either, but for those of the server itself.
     pub async fn invites_blocked(&self, user: &UserId) -> Result<bool> {
         for ty in INVITE_BLOCKING_CONFIG {
             if let Some(ad) = self.store.get_account_data(user, None, ty).await?

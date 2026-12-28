@@ -183,6 +183,16 @@ impl Services {
         hash_password_async(password).await
     }
 
+    /// The account of a user of this server, if it is there and not deactivated.
+    pub async fn active_account(&self, user: &UserId) -> Result<User> {
+        let account = (self.store.get_user(user).await?)
+            .ok_or_else(|| Error::not_found("This homeserver has no such account."))?;
+        if account.is_deactivated {
+            return Err(Error::invalid_param("This account is deactivated."));
+        }
+        Ok(account)
+    }
+
     /// An account that the server uses itself gets no password, no device and no session.
     pub async fn refuse_servers_own(&self, user: &UserId) -> Result<()> {
         if (self.store.get_user(user).await?).is_some_and(|account| account.is_servers_own()) {
