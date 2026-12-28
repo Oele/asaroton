@@ -255,7 +255,8 @@ def run(hs, peers):
         st, body, _, took = fetch(hs, token, f"{download}/{media_id}")
         sent = peer.sent.get(media_id, 0)
         check(too_large(st, body, 502), f"an endless file over {how} is refused ({st} {body if isinstance(body, dict) else ''})")
-        check(LIMIT <= sent <= LIMIT + 16 * MIB, f"after reading little more than the limit ({sent // MIB} MiB sent, {took:.1f} s)")
+        # Twice what is on its way when the server hangs up, and 4 MiB of the first request.
+        check(LIMIT <= sent <= LIMIT + (4 + 2 * 16) * MIB, f"after reading little more than the limit ({sent // MIB} MiB sent, {took:.1f} s)")
         st, body, _, _ = fetch(hs, token, f"{download}/{media_id}")
         check(st != 200, "and nothing of it was cached")
 
