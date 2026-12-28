@@ -50,7 +50,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore, SemaphorePermit, watch};
 
 use self::list::{
     Content, List, MASTER, NOTE, Note, Placed, SELF_SIGNING, Size, Update, apply, changes_keys,
-    difference, kept, place, same_keys, settle, signing_key, usable,
+    difference, kept, place, same_keys, settle, signing_key, usable_text,
 };
 use crate::{Error, Federation, Result};
 
@@ -358,9 +358,7 @@ impl Federation {
             Content::Deleted
         } else if let Some(keys) = update.keys {
             let name = update.device_display_name.as_deref();
-            serde_json::from_str(keys.json().get())
-                .ok()
-                .and_then(|keys| usable(&user, Some(device.as_str()), name, &keys))
+            usable_text(&user, Some(device.as_str()), name, keys.json().get())
                 .map_or(Content::Unusable, Content::Keys)
         } else {
             Content::Nothing
@@ -383,10 +381,7 @@ impl Federation {
         if user.server_name() != origin || user.as_str().len() > crate::receive::MAX_ID_BYTES {
             return Ok(());
         }
-        let read = |json: &str| {
-            let key: Value = serde_json::from_str(json).ok()?;
-            signing_key(&user, Some(&key))
-        };
+        let read = |json: &str| usable_text(&user, None, None, json);
         let master = update.master_key.and_then(|k| read(k.json().get()));
         let self_signing = update.self_signing_key.and_then(|k| read(k.json().get()));
         let update = Update::SigningKeys {

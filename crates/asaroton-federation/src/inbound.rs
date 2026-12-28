@@ -13,6 +13,21 @@ impl Federation {
         self.client.inbound_keys(self, headers).await
     }
 
+    /// The origin of a request that brings a transaction, when its signature is one over the body
+    /// just as it was sent. That takes no memory for what is in it. `None` says nothing yet: see
+    /// [`Self::authenticate_request`].
+    pub fn authenticate_as_sent(
+        &self,
+        keys: &InboundKeys,
+        request: &http::Request<&[u8]>,
+    ) -> Option<OwnedServerName> {
+        let is_signed = self.client.is_signed_as_sent(keys, request);
+        is_signed.then(|| {
+            self.sender.heard_from(keys.origin());
+            keys.origin().to_owned()
+        })
+    }
+
     /// Verify the `X-Matrix` signature of an incoming request and return its origin.
     ///
     /// A verified request also tells the sender that the origin is up, which ends a backoff

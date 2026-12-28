@@ -29,7 +29,7 @@ use ruma::{
             DeserializationError, ErrorKind, FromHttpRequestError, LimitExceededErrorData,
             RetryAfter,
         },
-        federation::authentication::ServerSignatures,
+        federation::{authentication::ServerSignatures, transactions::send_transaction_message},
     },
 };
 
@@ -52,8 +52,12 @@ fn is_upload<T: 'static>() -> bool {
 /// ... from someone not authenticated (login, registration and the like): such bodies are
 /// small, and a large one costs the server before it knows who sent it (tracker #141).
 const MAX_UNAUTHENTICATED_BODY_BYTES: usize = 1024 * 1024;
-/// ... on the federation API: a transaction holds at most 50 PDUs of 64 KiB and 100 EDUs.
+/// ... on the federation API.
 const MAX_FEDERATION_BODY_BYTES: usize = 20 * 1024 * 1024;
+/// ... for a transaction: 50 events of 64 KiB and 100 EDUs, for which there is no limit. The other
+/// server sends it again and again if it is refused, and nothing else until then. Synapse takes as
+/// much.
+const MAX_TRANSACTION_BYTES: usize = 50 * 1024 * 1024;
 /// The largest body an endpoint may ask for as a JSON value ([`Ruma::json`]). A JSON value
 /// takes up to ~40 times the size of its text (a 64 MiB array of zeros took 2.4 GB).
 const MAX_JSON_VALUE_BYTES: usize = 1024 * 1024;
@@ -78,6 +82,8 @@ struct LargeBodies {
     time: Duration,
 }
 
+/// When all of it is taken, other large ones have to come again later, which servers do by
+/// themselves. Small ones never wait.
 static OF_SERVERS: LargeBodies = LargeBodies {
     slots: Semaphore::const_new(512),
     time: Duration::from_mins(1),
@@ -167,33 +173,46 @@ impl Drop for Place {
     }
 }
 
-/// The body of a request that another server says it sent.
-pub(crate) struct ServerBody {
-    pub(crate) bytes: Bytes,
-    /// Hold on to this while the signature is checked, and not while anything is waited for.
-    pub(crate) values: Option<SemaphorePermit<'static>>,
-    /// Hold on to this for as long as the request is worked on.
-    pub(crate) place: Option<Place>,
+/// The body of a request that another server says it sent. Hold on to the place for as long as the
+/// request is worked on.
+pub(crate) async fn federation_body(
+    body: Body,
+    limit: usize,
+) -> Result<(Bytes, Option<Place>), Error> {
+    body_text(body, limit, &OF_SERVERS, None).await
 }
 
-/// Reads the body of a request that another server says it sent. To check its signature the body
-/// has to be read as values, before it is known who sent it. So its size is limited, and so is what
-/// is held at the same time: a small body passes at once, a large one may wait.
-pub(crate) async fn federation_body(body: Body, limit: usize) -> Result<ServerBody, Error> {
-    let (bytes, place) = body_text(body, limit, &OF_SERVERS, None).await?;
-    let values = match asaroton_core::canonical::memory_as_values(&bytes) / MEMORY_UNIT {
-        0 => None,
+/// Who sent the request. To check its signature the body has to be read as values, before it is
+/// known who sent it. The body of a transaction seldom has to be read for this, only copied.
+pub(crate) async fn authenticate_server(
+    fed: &asaroton_federation::Federation,
+    keys: asaroton_federation::client::InboundKeys,
+    request: &http::Request<&[u8]>,
+) -> Result<OwnedServerName, Error> {
+    let text = request.body().len();
+    let copied = memory_for_check(text).await?;
+    if let Some(origin) = fed.authenticate_as_sent(&keys, request) {
+        return Ok(origin);
+    }
+    drop(copied);
+    // Its texts are there four times: twice as values, and in what was signed, which grows.
+    let values = asaroton_core::canonical::memory_as_values(request.body()) + 3 * text;
+    let _values = memory_for_check(values).await?;
+    fed.authenticate_request(keys, request)
+        .map_err(Error::federation_auth)
+}
+
+/// Room for what checking the signature of a request takes, which is limited for all together: a
+/// small body passes at once, a large one may wait.
+async fn memory_for_check(bytes: usize) -> Result<Option<SemaphorePermit<'static>>, Error> {
+    match bytes / MEMORY_UNIT {
+        0 => Ok(None),
         slots if slots <= MEMORY_SLOTS => {
             let slots = u32::try_from(slots).unwrap_or(u32::MAX);
-            MEMORY.acquire_many(slots).await.ok()
+            Ok(MEMORY.acquire_many(slots).await.ok())
         }
-        _ => return Err(too_large("The request body holds too many values.")),
-    };
-    Ok(ServerBody {
-        bytes,
-        values,
-        place,
-    })
+        _ => Err(too_large("The request body holds too many values.")),
+    }
 }
 
 fn too_large(message: &str) -> Error {
@@ -753,11 +772,17 @@ where
             let keys = services.fed()?.origin_keys(&parts.headers).await;
             origin_keys = Some(keys.map_err(Error::federation_auth)?);
         }
-        let (mut values, mut place, mut upload) = (None, None, None);
+        let (mut place, mut upload) = (None, None);
         let bytes = if auth == Auth::Server {
-            let body = federation_body(body, MAX_FEDERATION_BODY_BYTES).await?;
-            (values, place) = (body.values, body.place);
-            body.bytes
+            let bytes;
+            let limit =
+                if TypeId::of::<T>() == TypeId::of::<send_transaction_message::v1::Request>() {
+                    MAX_TRANSACTION_BYTES
+                } else {
+                    MAX_FEDERATION_BODY_BYTES
+                };
+            (bytes, place) = federation_body(body, limit).await?;
+            bytes
         } else if is_upload::<T>() {
             upload = Some(Upload(Mutex::new(body)));
             Bytes::new()
@@ -806,11 +831,7 @@ where
         };
         let http_req = http::Request::from_parts(parts, bytes.as_ref());
         let origin = if let Some(keys) = origin_keys {
-            let fed = services.fed()?;
-            let origin = fed
-                .authenticate_request(keys, &http_req)
-                .map_err(Error::federation_auth)?;
-            drop(values);
+            let origin = authenticate_server(services.fed()?, keys, &http_req).await?;
             if let Some(place) = &mut place {
                 place.is_of(origin.as_str())?;
             }

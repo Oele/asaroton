@@ -387,6 +387,21 @@ impl List {
     }
 }
 
+/// The same for keys that are still text. What is far too long is not read: a transaction has room
+/// for much of that.
+pub(super) fn usable_text(
+    user: &UserId,
+    device: Option<&str>,
+    name: Option<&str>,
+    json: &str,
+) -> Option<Value> {
+    // With all its characters escaped, a text takes six times as much.
+    if json.len() > 8 * asaroton_service::e2ee::MAX_DEVICE_KEYS_BYTES {
+        return None;
+    }
+    usable(user, device, name, &serde_json::from_str(json).ok()?)
+}
+
 pub(super) fn signing_key(user: &UserId, key: Option<&Value>) -> Option<Value> {
     usable(user, None, None, key.filter(|k| !k.is_null())?)
 }

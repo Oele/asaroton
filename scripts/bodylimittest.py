@@ -9,7 +9,8 @@ unauthenticated 64 MiB array of zeros sent to /login took 2.4 GB for a few secon
 
   * an unauthenticated body over 1 MiB is refused (413), one just under it costs little;
   * a federation request from a made-up origin is refused (401) before its body is read;
-  * a signed federation request of 21 MiB is refused (413), a small one still goes through;
+  * a signed federation request of 21 MiB is refused (413), and so is a transaction of 51 MiB; one
+    of 45 MiB, as Synapse may send it, still goes through;
   * an endpoint that reads the body as a JSON value (a filter) refuses one over 1 MiB, and an
     authenticated upload of 10 MiB still works;
   * a NUL character in a client's JSON is still refused, also deep in the body.
@@ -84,12 +85,16 @@ def run(hs, peers):
     txn = {"origin": remote.name, "origin_server_ts": int(time.time() * 1000), "pdus": [], "edus": []}
     st, r = remote.fed(hs.fed, "PUT", "/_matrix/federation/v1/send/t2", txn)
     check(st == 200, f"a small signed transaction goes through ({st} {r})")
-    big = {**txn, "padding": "x" * (21 * MIB)}
-    try:
-        st, r = remote.fed(hs.fed, "PUT", "/_matrix/federation/v1/send/t3", big)
-    except (ConnectionResetError, BrokenPipeError, urllib.error.URLError) as e:
-        st = f"connection closed ({e.__class__.__name__})"
-    check(st == 413 or str(st).startswith("connection closed"), f"a signed 21 MiB request is refused ({st})")
+    reset_peak()
+    before = peak_mb()
+    st, r = remote.fed(hs.fed, "PUT", "/_matrix/federation/v1/send/t3", {**txn, "padding": "x" * (45 * MIB)})
+    check(st == 200 and peak_mb() - before < 250, f"and one of 45 MiB ({st}, peak +{peak_mb() - before} MB)")
+    for what, method, path, size in (("transaction of 51 MiB", "PUT", "send/t4", 51), ("query of 21 MiB", "POST", "user/keys/query", 21)):
+        try:
+            st, r = remote.fed(hs.fed, method, f"/_matrix/federation/v1/{path}", {**txn, "device_keys": {}, "padding": "x" * (size * MIB)})
+        except (ConnectionResetError, BrokenPipeError, urllib.error.URLError) as e:
+            st = f"connection closed ({e.__class__.__name__})"
+        check(st == 413 or str(st).startswith("connection closed"), f"a signed {what} is refused ({st})")
 
     # ---- authenticated endpoints
     alice, a = hs.register("alice")
