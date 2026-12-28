@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise administrative room admission, pagination and maintenance on disposable homeservers."""
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
 
 from fedlab import run_pair_for_backend, wait_for
@@ -131,8 +132,12 @@ def run(host, peer):
     assert ok(host,"GET",rates,token=token)=={}
     limit={"messages_per_second":1,"burst_count":1}
     assert ok(host,"POST",rates,limit,token)==limit
-    say(host,successor,regular,"one")
-    assert host.req("PUT",client(successor)+"/send/m.room.message/two",{"msgtype":"m.text","body":"second"},regular)[0]==429
+    # At once, so that one is refused also where a message takes longer than a second.
+    def send(i):
+        return host.req("PUT",client(successor)+f"/send/m.room.message/at-once{i}",{"msgtype":"m.text","body":"at once"},regular)[0]
+    with ThreadPoolExecutor(6) as pool:
+        got=sorted(pool.map(send,range(6)))
+    assert got[0]==200 and got[-1]==429, got
     host.stop()
     host.start(rate_limits="enabled = true")
     assert ok(host,"GET",rates,token=token)==limit
