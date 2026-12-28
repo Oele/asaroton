@@ -11,9 +11,10 @@
 //! An event that is accepted this way gets a fresh place in the stream, so clients receive it
 //! as a message that arrived late, which is what it is.
 //!
-//! A pushed event of which the events or the state before it could not be had is listed as well
-//! (`Federation::come_back_to`). It is not stored, as it could not be judged: the server that
-//! pushed it is asked for it again, and it goes through everything as if it was pushed then.
+//! A pushed event is listed as well when the events or the state before it could not be had, or when
+//! a server did not answer for the keys to check it (`Federation::come_back_to`). It is not stored,
+//! as it could not be judged: the server that pushed it is asked for it again, and it goes through
+//! everything as if it was pushed then.
 //!
 //! A join of ours on the list stands for what was left out of the room then (see `left_out`).
 

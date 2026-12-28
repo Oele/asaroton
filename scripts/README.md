@@ -307,6 +307,7 @@ rebind its TCP port. Programs outside the lab can still claim the TCP port indep
 | `scripts/fedcontacttest.py` | Checks when contact from a destination shortens a retry delay, how the spacing between early attempts and both forms of `Retry-After` survive a restart, and which message arrives after a refusal and restart. |
 | `scripts/fedrechecktest.py` | Events that could not be checked when they came are checked again later |
 | `scripts/heldbacktest.py` | What a room holds back (soft-failed sticky events, rejected ones) is looked at again without all of it in memory |
+| `scripts/latekeystest.py` | An event whose server does not give its keys just then is checked later, and so is one that builds on it; how much of that waits, and that a wrong signature does not |
 | `scripts/fedthirdpartyinvitetest.py` | An invite posing as a third-party invite with a broken content hash is used in its redacted form, so it needs the sender's server's signature: no unsigned invites in an admin's name in room versions 1-10 (tracker #438) |
 | `scripts/fedrelaytest.py` | Events relayed by a third server. Two servers using the same transaction ID get their own original replies after the receiver restarts, without rewriting either stored reply. |
 | `scripts/keyrotationtest.py` | A server that changes its signing key, or its name |

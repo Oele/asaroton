@@ -379,8 +379,8 @@ impl Federation {
     }
 
     /// The events between what we have of the room and `pdu`, oldest first, as far as
-    /// `origin` hands them over and the allowance goes. And why it did not answer, if that may
-    /// pass.
+    /// `origin` hands them over and the allowance goes. And why it did not answer, or one of them
+    /// could not be checked, if that may pass.
     async fn missed_events(
         &self,
         origin: &ServerName,
@@ -420,15 +420,16 @@ impl Federation {
                     }),
             };
             allowance.time = allowance.time.saturating_sub(started.elapsed());
-            let (answer, given) = match answer {
+            let (answer, given, waits) = match answer {
                 Ok(answer) => answer,
                 Err(e) if e.is_local() => return Err(e),
                 Err(e) => {
                     tracing::warn!(%origin, %room_id, found = found.len(), error = %e, "get_missing_events failed");
-                    unanswered = e.may_pass().then(|| e.to_string());
+                    unanswered = unanswered.or(e.may_pass().then(|| e.to_string()));
                     break;
                 }
             };
+            unanswered = unanswered.or(waits);
             let ids: Vec<OwnedEventId> = answer.iter().map(|p| p.event_id().to_owned()).collect();
             // An event that is stored outside the timeline, as part of a state, still has to
             // take its place in it.
@@ -486,8 +487,8 @@ impl Federation {
         Ok((events, unanswered))
     }
 
-    /// One `/get_missing_events` request: the events of the answer that are in order, and how
-    /// many it held.
+    /// One `/get_missing_events` request: the events of the answer that are in order, how many it
+    /// held, and why one of them could not be checked now, if that may pass.
     async fn ask_for_missing(
         &self,
         origin: &ServerName,
@@ -495,7 +496,7 @@ impl Federation {
         request: get_missing_events::v1::Request,
         rules: &RoomVersionRules,
         allowance: &mut Allowance,
-    ) -> Result<(Vec<Pdu>, usize)> {
+    ) -> Result<(Vec<Pdu>, usize, Option<String>)> {
         // A server that gives more than was asked for pays for it out of the allowance.
         let most = allowance.events.max(PER_REQUEST);
         let mut answer = self
@@ -513,6 +514,7 @@ impl Federation {
         allowance.events = allowance.events.saturating_sub(given);
         let mut events = Vec::with_capacity(given);
         let mut left_out = LeftOut::default();
+        let mut waits = None;
         for raw in answer {
             match self
                 .verified_event_of_room(
@@ -535,11 +537,14 @@ impl Federation {
                     events.push(p);
                 }
                 Err(e) if e.is_local() => return Err(e),
-                Err(e) => left_out.note(&e),
+                Err(e) => {
+                    left_out.note(&e);
+                    waits = waits.or(e.may_pass().then(|| e.to_string()));
+                }
             }
         }
         left_out.report(origin, room_id, "get_missing_events");
-        Ok((events, given))
+        Ok((events, given, waits))
     }
 
     /// Take in one of the events that a pushed event builds on; what those before it brought
