@@ -509,6 +509,36 @@ impl Services {
         fetched
     }
 
+    /// Makes a record without a file for media of another server that is not here, so that an
+    /// administrator can quarantine it before anybody asks for it.
+    pub async fn note_remote_media(&self, server: &ServerName, media_id: &str) -> Result<()> {
+        let uri = OwnedMxcUri::from(format!("mxc://{server}/{media_id}"));
+        if server == self.config.server_name
+            || !uri.is_valid()
+            || (self.store.get_media(server, media_id).await?).is_some()
+        {
+            return Ok(());
+        }
+        let now = now_ts();
+        let noted = MediaInfo {
+            server_name: server.to_owned(),
+            media_id: media_id.to_owned(),
+            user_id: None,
+            content_type: None,
+            size: None,
+            upload_name: None,
+            sha256: None,
+            created_ts: now,
+            uploaded_ts: Some(now),
+            quarantined: false,
+        };
+        match self.store.create_media(&noted).await {
+            // It was fetched just now.
+            Ok(()) | Err(asaroton_store::Error::AlreadyExists(_)) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Forgets the IDs that were reserved and that no file came for in time.
     async fn forget_unused_ids(&self) {
         let now = now_ts();
@@ -1073,8 +1103,9 @@ fn is_whole(info: &MediaInfo, len: u64) -> bool {
     whole
 }
 
-/// Records the size and the hash of a file that was fetched again. The rest stays as it was: the
-/// freeze of the unauthenticated endpoints goes by when the first copy was made.
+/// Records the size and the hash of a file that was fetched again, and its type and name when they
+/// were not known. The rest stays as it was: the freeze of the unauthenticated endpoints goes by when
+/// the first copy was made, and an administrator may have quarantined it meanwhile.
 async fn record_new_file(store: &asaroton_store::DynStore, file: &MediaInfo) -> Result<()> {
     if let Some(kept) = store.get_media(&file.server_name, &file.media_id).await?
         && kept.size != file.size
@@ -1082,6 +1113,8 @@ async fn record_new_file(store: &asaroton_store::DynStore, file: &MediaInfo) -> 
         let kept = MediaInfo {
             size: file.size,
             sha256: file.sha256.clone(),
+            content_type: kept.content_type.or_else(|| file.content_type.clone()),
+            upload_name: kept.upload_name.or_else(|| file.upload_name.clone()),
             ..kept
         };
         store.complete_media_upload(&kept).await?;

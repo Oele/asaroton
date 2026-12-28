@@ -318,6 +318,9 @@ async fn change_quarantine(
     quarantine: bool,
 ) -> JsonResult {
     let sender = require_admin(s, h).await?;
+    if quarantine {
+        s.note_remote_media(&origin(server)?, id).await?;
+    }
     let info = media_info(s, server, id).await?;
     if quarantine && info.protected {
         return Err(Error::invalid_param(
@@ -471,18 +474,22 @@ async fn quarantine_user(
     Ok(Json(json!({"num_quarantined":n})))
 }
 
-fn collect_mxc(v: &Value, out: &mut BTreeSet<String>) {
-    for path in [
-        "/url",
-        "/info/thumbnail_url",
-        "/file/url",
-        "/info/thumbnail_file/url",
-        "/avatar_url",
-    ] {
-        if let Some(s) = v.pointer(path).and_then(Value::as_str)
-            && <&ruma::MxcUri>::from(s).is_valid()
-        {
-            out.insert(s.to_owned());
+/// The files that the content of an event names: wherever the URI is, also in the middle of a text,
+/// as that of a picture in a formatted message. The JSON is canonical, in which a slash is not
+/// escaped.
+fn collect_mxc(content: &str, out: &mut BTreeSet<String>) {
+    let in_server = |c: char| c.is_ascii_alphanumeric() || ".-:[]".contains(c);
+    let in_id = |c: char| c.is_ascii_alphanumeric() || "-_".contains(c);
+    for rest in content.split("mxc://").skip(1) {
+        let Some((server, rest)) = rest.split_once('/') else {
+            continue;
+        };
+        let id = rest.split(|c| !in_id(c)).next().unwrap_or_default();
+        if !id.is_empty() && server.chars().all(in_server) {
+            let uri = format!("mxc://{server}/{id}");
+            if <&ruma::MxcUri>::from(uri.as_str()).is_valid() {
+                out.insert(uri);
+            }
         }
     }
 }
@@ -503,9 +510,7 @@ async fn room_files(s: &AppState, room: &OwnedRoomId) -> Result<BTreeSet<String>
         };
         pos = last.stream_ordering;
         for e in &page {
-            if let Ok(v) = e.pdu.content_as::<Value>() {
-                collect_mxc(&v, &mut items);
-            }
+            collect_mxc(e.pdu.content().get(), &mut items);
         }
         if page.len() < 256 {
             break;
@@ -532,12 +537,14 @@ async fn quarantine_room(
     let links = room_files(&s, &parse_room(&id)?).await?;
     let mut n = 0;
     for mxc in links {
-        if let Ok((o, m)) = <&ruma::MxcUri>::from(mxc.as_str()).parts()
-            && s.store
+        if let Ok((o, m)) = <&ruma::MxcUri>::from(mxc.as_str()).parts() {
+            s.note_remote_media(o, m).await?;
+            if s.store
                 .quarantine_media(o.as_str(), m, Some(a.user_id.as_str()))
                 .await?
-        {
-            n += 1;
+            {
+                n += 1;
+            }
         }
     }
     Ok(Json(json!({"num_quarantined":n})))
@@ -693,4 +700,39 @@ async fn media_stats(State(s): State<AppState>, h: HeaderMap, Query(q): Query<Pa
         })
         .await?;
     Ok(Json(paginated("users", rows, total, from)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_files_of_an_event_are_found_wherever_they_are_named() {
+        let found = |content: &Value| {
+            let mut out = BTreeSet::new();
+            collect_mxc(&content.to_string(), &mut out);
+            out.into_iter().collect::<Vec<_>>()
+        };
+        let edit = json!({
+            "body": "* picture", "msgtype": "m.text",
+            "format": "org.matrix.custom.html",
+            "formatted_body": "<img src=\"mxc://a.test/smile\"> and mxc://a.test:8448/other.",
+            "m.new_content": {
+                "msgtype": "m.image", "url": "mxc://b.test/new",
+                "info": { "thumbnail_file": { "url": "mxc://[2001:db8::1]:80/small_1-2" } },
+            },
+        });
+        assert_eq!(
+            found(&edit),
+            [
+                "mxc://[2001:db8::1]:80/small_1-2",
+                "mxc://a.test/smile",
+                "mxc://a.test:8448/other",
+                "mxc://b.test/new",
+            ]
+        );
+        let none =
+            json!({ "a": "mxc://", "b": "mxc://a.test", "c": "mxc://a.test/", "d": "mxc:///id" });
+        assert_eq!(found(&none), [""; 0]);
+    }
 }

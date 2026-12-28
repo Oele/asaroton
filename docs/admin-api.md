@@ -72,8 +72,8 @@ The API tables below also cover operations for which Ketesa has no control, incl
 | GET, DELETE | `media/{server}/{mediaId}` | Reads metadata or removes a stored media item. |
 | GET | `room/{room}/media` | Enumerates media references in locally retained room events. |
 | GET, DELETE | `users/{user}/media` | Inspects or removes that user's local uploads. |
-| POST | `media/quarantine/{server}/{mediaId}`, `media/unquarantine/{server}/{mediaId}` | Changes quarantine state. |
-| POST | `room/{room}/media/quarantine`, `quarantine_media/{room}`, `user/{user}/media/quarantine` | Applies quarantine to eligible items associated with a room or user. |
+| POST | `media/quarantine/{server}/{mediaId}`, `media/unquarantine/{server}/{mediaId}` | Changes quarantine state. A file of another server can be quarantined before anybody here asked for it. |
+| POST | `room/{room}/media/quarantine`, `quarantine_media/{room}`, `user/{user}/media/quarantine` | Applies quarantine to eligible items associated with a room or user. Of a room these are all files that its events name, wherever they do, and also those of other servers that are not here yet: they are not fetched any more. What an event says in an encrypted room cannot be seen. |
 | GET | `media/quarantine_changes` | Reads the local quarantine change stream. |
 | POST | `media/protect/{mediaId}`, `media/unprotect/{mediaId}` | Changes a local upload's protection. |
 | POST | `media/delete`, `media/{server}/delete`, `purge_media_cache` | Removes eligible old uploads or cached remote media. |
