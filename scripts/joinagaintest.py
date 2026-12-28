@@ -190,7 +190,8 @@ def run(hs, peers):
     tries = lambda: hs.query(f"SELECT tries FROM events_awaiting_auth WHERE event_id = '{room.joined}'")
     # The next one is a while off then.
     check(wait_for(lambda: tries() == [["2"]], 20), f"it was silent for two tries ({tries()})")
-    time.sleep(KEY_PAUSE)
+    # A try is counted before it is over, and the pause begins after it.
+    time.sleep(KEY_PAUSE + 3)
     spoke.keys_answer = None
     status, answer = push(spoke, room, room.lou, "m.room.message", {"msgtype": "m.text", "body": "I was away"})
     check(status == 200, f"Lou says something ({status} {answer})")
