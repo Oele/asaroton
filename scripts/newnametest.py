@@ -10,7 +10,8 @@ Bob is in 150 rooms of Alice:
   * a second name while the first is still being sent: all rooms end with the second;
   * a room where he may not send state gets it too. One whose policy server refuses it does not,
     and holds nothing up;
-  * a name that changes while a join is being stored reaches that room as well;
+  * a name that changes while a join is being stored reaches that room as well, also when the join
+    goes through another server that takes a while. When it did not change, nothing is sent;
   * a room that cannot be written to for a while gets it later. A name that he chose for one other
     room alone meanwhile stays. After two days and some tries it is left at that, with a line in the
     log;
@@ -30,6 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 from fedlab import BACKEND, base, changed, check, create_trigger, drop_trigger, failure, psql, run_lab, sql_json, wait_for
 from redactionordertest import API, q
 from roomadminfedtest import admin, ok
+from slowjointest import Room, serve_joins
 
 ROOMS = 150
 MEMBER = "m.room.member"
@@ -133,6 +135,52 @@ def scenario(hs, peers):
     joining.join()
     check(not before and st == 200 and name_in(guarded, dan) == "Daniel", f"comes in the room that is joined ({st}, {name_in(guarded, dan)})")
 
+    print("\n== a new name during a join through another server")
+    ps.policy_mode = "sign"
+    far = peers["far"]
+    there = {name: Room(far, name) for name in ("same", "renamed", "failing")}
+    joins, gate, _ = serve_joins(far, {room.id: room for room in there.values()})
+
+    def names_sent(room):
+        """The names in Dan's member events as this server has them, and the last as the other server got it."""
+        found = sql_json("json", "content", "displayname")
+        here = [name for name, in hs.query(f"SELECT {found} FROM events WHERE event_type = '{MEMBER}' AND state_key = '{dan}' AND room_id = '{room.id}' ORDER BY stream_ordering")]
+        got = [pdu["content"].get("displayname") for request in far.requests() for pdu in request["body"]["pdus"] if pdu["room_id"] == room.id and pdu.get("state_key") == dan]
+        return here, got[-1:]
+
+    def join_far(name, meanwhile=None):
+        asked = len(joins)
+        gate.clear()
+        path = f"{API}/join/{q(there[name].id)}?via={q(far.name)}"
+        answers = []
+        thread = threading.Thread(target=lambda: answers.append(hs.req("POST", path, {}, d)[0]))
+        thread.start()
+        assert wait_for(lambda: len(joins) > asked, 10)
+        if meanwhile:
+            meanwhile()
+        gate.set()
+        thread.join()
+        return answers
+
+    rename = lambda name: ok(hs, "PUT", f"{API}/profile/{q(dan)}/displayname", {"displayname": name}, d)
+    st = join_far("same")
+    got = names_sent(there["same"])
+    check(st == [200] and got == (["Daniel"], []), f"nothing is sent when it is the same ({st}, {got})")
+    st = join_far("renamed", lambda: rename("Danny"))
+    check(wait_for(lambda: names_sent(there["renamed"]) == (["Daniel", "Danny"], ["Danny"]), 10), f"the room gets the new one ({st}, {names_sent(there['renamed'])})")
+    column = "room_id" if BACKEND != "mysql" else "room_pk"
+    if BACKEND != "postgres":
+        def fail():
+            rename("Dan")
+            # The second member event of Dan in one room, of those that have one.
+            create_trigger("no_second", "AFTER INSERT", "events", f"NEW.event_type = '{MEMBER}' AND NEW.state_key = '{dan}' AND (SELECT count(*) FROM {base('events')} WHERE event_type = '{MEMBER}' AND state_key = '{dan}' AND {column} = NEW.{column}) = 2", failure("not now"))
+
+        st = join_far("failing", fail)
+        got = names_sent(there["failing"])
+        check(st == [200] and got == (["Danny"], []) and unfinished() == [dan], f"a failure does not undo the join, and is noted ({st}, {got})")
+        drop_trigger("no_second", "events")
+        check(wait_for(lambda: names_sent(there["failing"])[0] == ["Danny", "Dan"] and unfinished() == [], 60, 0.5), f"the worker sends it then ({names_sent(there['failing'])})")
+
     print("\n== a room that cannot be written to for a while")
     ps.policy_mode, ps.policy_refusal_status = "refuse", 503
     st = put("displayname", "Bobby")
@@ -186,4 +234,4 @@ def scenario(hs, peers):
 
 
 if __name__ == "__main__":
-    run_lab(["ps"], scenario)
+    run_lab(["ps", "far"], scenario)

@@ -116,7 +116,8 @@ enum JoinAdmission {
 
 /// A policy refusal applies to the whole room, even if the caller supplied more via servers.
 enum JoinAttempt {
-    Joined,
+    /// By this event.
+    Joined(OwnedEventId),
     Refused(Error),
 }
 
@@ -241,6 +242,7 @@ impl Federation {
             return Err(Error::Rejected("no servers to join through".into()));
         }
 
+        let named = services.name_and_picture(user_id).await?;
         let content = services.join_content(user_id, reason, extra, false).await?;
         // Nobody is asked for a join that the room will not take.
         let content = asaroton_core::canonical::from_json_value(content)?;
@@ -291,7 +293,10 @@ impl Federation {
                 )
                 .await
             {
-                Ok(JoinAttempt::Joined) => return Ok(RemoteJoin::Joined),
+                Ok(JoinAttempt::Joined(join)) => {
+                    (services.renew_profile_in_join(user_id, room_id, &join, &named)).await;
+                    return Ok(RemoteJoin::Joined);
+                }
                 Ok(JoinAttempt::Refused(error)) => break error,
                 Err(error) => {
                     note(server, &error);
@@ -513,7 +518,7 @@ impl Federation {
             total_ms = millis(started.elapsed()),
             "joined a room on another server"
         );
-        Ok(JoinAttempt::Joined)
+        Ok(JoinAttempt::Joined(join_event_id))
     }
 
     /// Whether a resident server says that a room does not allow guests. It need not tell, so
@@ -877,7 +882,7 @@ impl Federation {
     ) -> Result<JoinAttempt> {
         let event_id = join.event_id().to_owned();
         let refusal = match self.process_pdu(via, join, rules, states).await? {
-            Outcome::Accepted | Outcome::AlreadyKnown => return Ok(JoinAttempt::Joined),
+            Outcome::Accepted | Outcome::AlreadyKnown => return Ok(JoinAttempt::Joined(event_id)),
             Outcome::Rejected(reason) => reason,
             Outcome::SoftFailed => "the room's state here does not allow it".to_owned(),
         };

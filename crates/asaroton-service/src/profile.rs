@@ -10,7 +10,7 @@ use asaroton_store::{
     MAX_AVATAR_URL_BYTES, MAX_DISPLAY_NAME_CHARS, Membership, Ts, UnfinishedProfile, User,
 };
 use ruma::{
-    UserId,
+    EventId, RoomId, UserId,
     api::error::ErrorKind,
     events::{TimelineEventType, room::member::MembershipState},
 };
@@ -25,6 +25,9 @@ use crate::{
 
 /// A whole profile stays below this, as `GET /profile/{userId}` gives it.
 pub const MAX_PROFILE_BYTES: usize = 64 * 1024;
+
+/// A display name and the address of a picture.
+pub type NameAndPicture = (Option<String>, Option<String>);
 
 /// The error for a profile that would become too large.
 pub fn profile_too_large(message: impl Into<String>) -> Error {
@@ -218,7 +221,7 @@ impl Services {
                     return Ok(false);
                 };
                 let room_id = &member.room_id;
-                match self.send_profile(&member).await {
+                match self.send_profile(user_id, room_id, &member.event_id).await {
                     Ok(()) => {}
                     Err(error) if error.is_refusal() => {
                         tracing::info!(%user_id, %room_id, %error, "a room does not take a new name or picture");
@@ -239,22 +242,70 @@ impl Services {
         }
     }
 
-    /// Sends the user's profile as it is now to a room that they are in.
-    async fn send_profile(&self, member: &Membership) -> Result<()> {
-        let (room_id, user_id) = (&member.room_id, &*member.user_id);
+    /// The user's name and picture. A join through another server is made with these.
+    pub async fn name_and_picture(&self, user_id: &UserId) -> Result<NameAndPicture> {
+        let user = self.store.get_user(user_id).await?;
+        Ok(user.map_or((None, None), |u| (u.display_name, u.avatar_url)))
+    }
+
+    /// After a join through another server, which can take a while: `named` is the profile from
+    /// before it. A change since then did not go to this room, as the user was not in it yet. The
+    /// room gets it now. When that fails the worker sends it, to all their rooms once more. Only
+    /// when the server is stopped between storing the join and this does the room keep the old
+    /// profile until the next change.
+    pub async fn renew_profile_in_join(
+        &self,
+        user_id: &UserId,
+        room_id: &RoomId,
+        join: &EventId,
+        named: &NameAndPicture,
+    ) {
+        let renewed = async {
+            if self.name_and_picture(user_id).await? == *named {
+                return Ok(());
+            }
+            self.send_profile(user_id, room_id, join).await
+        };
+        let Err(error) = renewed.await else {
+            return;
+        };
+        tracing::warn!(%user_id, %room_id, %error, "a name or picture that changed during a join is not in this room yet");
+        if error.is_refusal() {
+            return;
+        }
+        let noted = async {
+            let _turn = self.profile_turn(user_id).await;
+            let (name, _) = self.name_and_picture(user_id).await?;
+            // The same name again, for what is noted with it.
+            (self.store.set_profile(user_id, Some(name.as_deref()), None)).await?;
+            self.profiles_wake.notify_one();
+            Ok::<_, Error>(())
+        };
+        if let Err(error) = noted.await {
+            tracing::warn!(%user_id, %room_id, %error, "and will not be before the next change");
+        }
+    }
+
+    /// Sends the user's profile as it is now to a room where `member` is their member event.
+    async fn send_profile(
+        &self,
+        user_id: &UserId,
+        room_id: &RoomId,
+        member: &EventId,
+    ) -> Result<()> {
         let _guard = self.lock_room(room_id).await;
         let _turn = self.profile_turn(user_id).await;
         let mut ctx = self.room_context(room_id, &[user_id]).await?;
         // They may have left since the rooms were read, and a join would put them back. Or they
         // have chosen another name for this room alone.
-        if ctx.member(user_id)?.map(Pdu::event_id) != Some(&*member.event_id) {
+        if ctx.member(user_id)?.map(Pdu::event_id) != Some(member) {
             return Ok(());
         }
         // Sent directly: the membership logic treats a join of an already joined user as
         // idempotent and would return the existing event.
         let content = self.member_content_for(user_id, "join", None).await?;
         let ev = LocalEvent::new(
-            room_id.clone(),
+            room_id.to_owned(),
             user_id.to_owned(),
             TimelineEventType::RoomMember,
         )
