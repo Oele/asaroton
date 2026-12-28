@@ -184,7 +184,8 @@ impl Federation {
             let mut before = Vec::new();
             for _ in 0..MOST_POINTS {
                 let (from, wanted) = self.points_to_go_on_from(&server, room_id).await?;
-                if from == before || Instant::now() >= until {
+                // Nothing is left to ask it when it gave all of them before and none could be taken in.
+                if from.is_empty() || from == before || Instant::now() >= until {
                     break;
                 }
                 before.clone_from(&from);
