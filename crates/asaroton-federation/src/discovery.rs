@@ -9,7 +9,7 @@
 //! (`allowed_internal_ranges`), as for URL previews (tracker #144). The servers listed in
 //! `insecure_http_servers` (test servers) are exempt: the operator named them.
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use asaroton_service::Services;
 use asaroton_store::{DiscoveryEntry, Ts, now_ts};
@@ -20,6 +20,7 @@ use tokio::sync::Semaphore;
 
 use crate::{
     Error, FederationConfig, Result,
+    clients::Clients,
     outbound::{self, IpRange},
 };
 
@@ -44,9 +45,8 @@ pub struct Resolved {
 impl Resolved {
     /// The URL that requests go to. It names `tls_name`, because the HTTP client takes both
     /// the name for the TLS handshake and the name to check the certificate against from the
-    /// URL. Where the host to connect to is another one, the client's DNS hook is told its
-    /// addresses under this name (`Discovery::overrides`), and the port here is the port
-    /// there.
+    /// URL. Where the host to connect to is another one, the client goes there by itself (see
+    /// [`Clients`]), and the port here is the port there.
     pub fn base_url(&self) -> String {
         let scheme = if self.insecure { "http" } else { "https" };
         let host = if self.tls_name.contains(':') && !self.tls_name.starts_with('[') {
@@ -56,6 +56,13 @@ impl Resolved {
         };
         format!("{scheme}://{host}:{}", self.port)
     }
+}
+
+/// Where a server is, and the client that goes there.
+#[derive(Clone, Debug)]
+pub struct Found {
+    pub at: Resolved,
+    pub http: reqwest::Client,
 }
 
 /// What was found for a server, as it is kept in memory.
@@ -92,9 +99,7 @@ pub struct Discovery {
     cache: Arc<DashMap<OwnedServerName, Kept>>,
     places: Arc<Semaphore>,
     insecure: Vec<OwnedServerName>,
-    /// Host name (lower case) -> addresses, consulted by the federation HTTP client's DNS
-    /// hook so that SRV targets are honoured while SNI/Host stay on the delegated name.
-    pub(crate) overrides: Arc<DashMap<String, Vec<SocketAddr>>>,
+    clients: Arc<Clients>,
 }
 
 impl std::fmt::Debug for Discovery {
@@ -153,21 +158,23 @@ impl Discovery {
         let http_exempt = well_known_client(config)?
             .build()
             .map_err(|e| Error::Protocol(format!("http client: {e}")))?;
+        let resolver = Arc::new(resolver);
         Ok(Self {
             services,
-            resolver: Arc::new(resolver),
+            clients: Arc::new(Clients::new(config, Arc::clone(&resolver))?),
+            resolver,
             http,
             http_exempt,
             allowed,
             cache: Arc::new(DashMap::new()),
             places: Arc::new(Semaphore::new(STORE_PLACES)),
             insecure: config.insecure_http_servers.clone(),
-            overrides: Arc::new(DashMap::new()),
         })
     }
 
-    /// Resolve, using the in-memory and database caches.
-    pub async fn resolve(&self, server_name: &ServerName) -> Result<Resolved> {
+    /// Resolve, using the in-memory and database caches. Whatever the answer comes from, it is
+    /// held to the address rules (see [`Clients`]).
+    pub async fn resolve(&self, server_name: &ServerName) -> Result<Found> {
         // All federation HTTP requests, including unsigned ones, pass through here.
         // Check the Matrix destination before any cache hit, delegation or DNS request.
         crate::check_server(&self.services, server_name)?;
@@ -176,7 +183,11 @@ impl Discovery {
         if let Some(kept) = &kept
             && kept.expires > now
         {
-            return Ok(kept.resolved.clone());
+            let found = self.found(server_name, &kept.resolved).await;
+            if found.is_err() {
+                self.invalidate(server_name).await;
+            }
+            return found;
         }
         let known = {
             let _place = self.places.acquire().await;
@@ -195,7 +206,7 @@ impl Discovery {
         if let Some((resolved, expires)) = &known
             && *expires > now
         {
-            self.install_override(server_name, resolved).await?;
+            let found = self.found(server_name, resolved).await?;
             let kept = Kept {
                 resolved: resolved.clone(),
                 expires: *expires,
@@ -203,27 +214,27 @@ impl Discovery {
                 failed: 0,
             };
             self.cache.insert(server_name.to_owned(), kept);
-            return Ok(resolved.clone());
+            return Ok(found);
         }
-        let (found, ttl, unasked) = self.resolve_uncached(server_name).await?;
+        let (looked_up, ttl, unasked) = self.resolve_uncached(server_name).await?;
         let old = known.filter(|(_, expires)| *expires + millis(OLD_ADDRESS_TTL) > now);
         let (resolved, sure) = match (unasked, old) {
-            (Unasked::Nothing, _) => (found, true),
+            (Unasked::Nothing, _) => (looked_up, true),
             // It was found by its own name before: many servers have nothing that could answer.
-            (Unasked::WellKnown, Some((old, _))) if old.host_header == found.host_header => {
-                (found, true)
+            (Unasked::WellKnown, Some((old, _))) if old.host_header == looked_up.host_header => {
+                (looked_up, true)
             }
             // That we cannot ask does not mean that the server moved.
             (_, Some((old, _))) => (old, false),
-            (_, None) => (found, false),
+            (_, None) => (looked_up, false),
         };
-        self.install_override(server_name, &resolved).await?;
+        let found = self.found(server_name, &resolved).await?;
         let now = now_ts();
         let kept = if sure {
             let expires = now + millis(ttl);
             self.remember(server_name, &resolved, expires).await;
             Kept {
-                resolved: resolved.clone(),
+                resolved,
                 expires,
                 settled_until: now + millis(RETRY),
                 failed: 0,
@@ -232,14 +243,21 @@ impl Discovery {
             let failed = kept.map_or(0, |kept| kept.failed);
             let wait = (RETRY * 2_u32.pow(failed.min(10))).min(FAILURE_TTL);
             Kept {
-                resolved: resolved.clone(),
+                resolved,
                 expires: now + millis(wait),
                 settled_until: now + millis(wait),
                 failed: failed + 1,
             }
         };
         self.cache.insert(server_name.to_owned(), kept);
-        Ok(resolved)
+        Ok(found)
+    }
+
+    async fn found(&self, server_name: &ServerName, at: &Resolved) -> Result<Found> {
+        Ok(Found {
+            http: self.clients.for_server(server_name, at).await?,
+            at: at.clone(),
+        })
     }
 
     async fn remember(&self, server_name: &ServerName, resolved: &Resolved, expires_ts: Ts) {
@@ -263,6 +281,7 @@ impl Discovery {
         let now = now_ts();
         self.cache
             .retain(|_, kept| kept.expires + millis(FAILURE_TTL) > now);
+        self.clients.prune();
     }
 
     /// Nothing answers at the address of a server: it is looked up again, unless that was done
@@ -277,62 +296,6 @@ impl Discovery {
             _ => return,
         };
         self.remember(server_name, &resolved, now).await;
-    }
-
-    /// When the host to connect to differs from the name in the URL (it is the target of an
-    /// SRV record), tell the HTTP client's DNS hook where to find that name: at the target's
-    /// addresses. Without that the client would look the name up itself and go wherever its
-    /// own address records point, so a target that has no address is an error.
-    ///
-    /// The hook knows names only, not ports. A name that is reached both directly on a port
-    /// of its own and through an SRV record would get the one entry for both; nobody is known
-    /// to run a server that way.
-    ///
-    /// Here too the address rules are applied, to every result, cached ones included: a
-    /// literal address must be permitted, and of an SRV target's addresses only the permitted
-    /// ones are used. A name that resolves to a host name is checked by the HTTP client's DNS
-    /// hook.
-    async fn install_override(&self, server_name: &ServerName, r: &Resolved) -> Result<()> {
-        let exempt = self.insecure.iter().any(|s| s == server_name);
-        let literal = outbound::literal_address(&r.host);
-        if let Some(ip) = literal
-            && !exempt
-            && !outbound::permitted(&self.allowed, ip)
-        {
-            tracing::info!(server = %server_name, %ip, "not contacting a server at an internal address");
-            return Err(Error::Discovery(
-                server_name.to_owned(),
-                format!("{ip} is not a public address"),
-            ));
-        }
-        let name = r.tls_name.to_ascii_lowercase();
-        if r.host == r.tls_name {
-            self.overrides.remove(&name);
-            return Ok(());
-        }
-        let addrs: Vec<SocketAddr> = match literal {
-            Some(ip) => vec![SocketAddr::new(ip, r.port)],
-            None => match self.resolver.lookup_ip(r.host.as_str()).await {
-                Ok(ips) => ips
-                    .iter()
-                    .filter(|ip| exempt || outbound::permitted(&self.allowed, *ip))
-                    .map(|ip| SocketAddr::new(ip, r.port))
-                    .collect(),
-                Err(_) => Vec::new(),
-            },
-        };
-        if addrs.is_empty() {
-            self.overrides.remove(&name);
-            return Err(Error::Discovery(
-                server_name.to_owned(),
-                format!(
-                    "no public address for {}, the target of its SRV record",
-                    r.host
-                ),
-            ));
-        }
-        self.overrides.insert(name, addrs);
-        Ok(())
     }
 
     /// Where a server is, for how long, and what of that could not be asked.
@@ -585,10 +548,16 @@ impl Discovery {
 }
 
 #[cfg(test)]
+mod place_tests;
+
+#[cfg(test)]
 mod tests {
-    use std::sync::{
-        Mutex,
-        atomic::{AtomicU8, AtomicUsize, Ordering},
+    use std::{
+        net::SocketAddr,
+        sync::{
+            Mutex,
+            atomic::{AtomicU8, AtomicUsize, Ordering},
+        },
     };
 
     use hickory_resolver::{
@@ -725,7 +694,7 @@ mod tests {
     impl Discovery {
         async fn finds(&self) -> String {
             let found = self.resolve(server_name!("far.test")).await.unwrap();
-            format!("{}:{}", found.host, found.port)
+            format!("{}:{}", found.at.host, found.at.port)
         }
 
         /// Until when the database has an address for the server.

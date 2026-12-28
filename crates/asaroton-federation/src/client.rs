@@ -1,6 +1,6 @@
 //! Signed outbound federation requests.
 
-use std::{borrow::Cow, net::SocketAddr, sync::Arc, time::Duration};
+use std::{borrow::Cow, sync::Arc, time::Duration};
 
 use asaroton_service::Services;
 use ruma::{
@@ -22,9 +22,9 @@ use ruma::{
 use tokio::time::Instant;
 
 use crate::{
-    Error, FederationConfig, Result,
+    Error, Result,
     answers::{AnswerMemory, AnswerShare},
-    discovery::Discovery,
+    discovery::{Discovery, Found, Resolved},
 };
 
 /// Timeout for ordinary federation requests. Joins and state fetches use a longer one.
@@ -197,54 +197,11 @@ pub(crate) fn error_chain(e: &reqwest::Error) -> String {
     parts.join(": ")
 }
 
-/// DNS hook: honour discovery overrides, otherwise system DNS.
-struct OverrideResolver {
-    overrides: Arc<dashmap::DashMap<String, Vec<SocketAddr>>>,
-    fallback: Arc<hickory_resolver::TokioResolver>,
-    /// The ranges that may be reached although they are not public (tracker #144).
-    allowed: Arc<[crate::outbound::IpRange]>,
-    /// Hosts of `insecure_http_servers` (lower case), which may be anywhere.
-    exempt: Arc<std::collections::HashSet<String>>,
-}
-
-impl reqwest::dns::Resolve for OverrideResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let overrides = Arc::clone(&self.overrides);
-        let fallback = Arc::clone(&self.fallback);
-        let allowed = Arc::clone(&self.allowed);
-        let exempt = Arc::clone(&self.exempt);
-        Box::pin(async move {
-            let host = name.as_str().to_ascii_lowercase();
-            // Checked when discovery put them there.
-            if let Some(addrs) = overrides.get(&host) {
-                let v = addrs.clone();
-                return Ok(Box::new(v.into_iter()) as reqwest::dns::Addrs);
-            }
-            let ips = fallback
-                .lookup_ip(host.as_str())
-                .await
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
-            let anywhere = exempt.contains(&host);
-            let addrs: Vec<SocketAddr> = ips
-                .iter()
-                .filter(|ip| anywhere || crate::outbound::permitted(&allowed, *ip))
-                .map(|ip| SocketAddr::new(ip, 0))
-                .collect();
-            if addrs.is_empty() {
-                tracing::info!(%host, "not contacting a server at an internal address");
-                return Err(format!("{host} does not resolve to a public address").into());
-            }
-            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
-        })
-    }
-}
-
 /// HTTP client that signs requests as this server.
 #[derive(Clone)]
 pub struct FederationClient {
     services: Arc<Services>,
     discovery: Discovery,
-    http: reqwest::Client,
     /// For the answers to joins.
     pub(crate) join_answers: AnswerMemory,
 }
@@ -280,66 +237,13 @@ fn supported_versions() -> SupportedVersions {
     }
 }
 
-/// The HTTP client for requests to other servers. It finds a host through `overrides` first
-/// (see [`Discovery`]): the name in a request's URL is the one the certificate must be valid
-/// for, which for a server behind an SRV record is not the host to connect to.
-fn http_client(
-    overrides: Arc<dashmap::DashMap<String, Vec<SocketAddr>>>,
-    config: &FederationConfig,
-) -> Result<reqwest::Client> {
-    let resolver = hickory_resolver::TokioResolver::builder_tokio()
-        .map_err(|e| Error::Protocol(format!("dns resolver: {e}")))?
-        .build()
-        .map_err(|e| Error::Protocol(format!("dns resolver: {e}")))?;
-    // HTTP/1.1 only: with HTTP/2 the explicit `Host` header (the delegated name, possibly
-    // with a port) next to `:authority` makes some servers (Synapse's own HTTP/2 stack)
-    // reset the stream with a protocol error.
-    let mut builder = reqwest::Client::builder()
-        .user_agent(concat!("asaroton/", env!("CARGO_PKG_VERSION")))
-        .http1_only()
-        .connect_timeout(Duration::from_secs(10))
-        .pool_idle_timeout(Duration::from_secs(90))
-        .redirect(reqwest::redirect::Policy::none())
-        .dns_resolver(Arc::new(OverrideResolver {
-            overrides,
-            fallback: Arc::new(resolver),
-            allowed: crate::outbound::parse_ranges(&config.allowed_internal_ranges)?,
-            exempt: Arc::new(
-                config
-                    .insecure_http_servers
-                    .iter()
-                    .map(|s| s.host().to_ascii_lowercase())
-                    .collect(),
-            ),
-        }));
-    for pem in &config.extra_ca_certs_pem {
-        for cert in reqwest::Certificate::from_pem_bundle(pem)
-            .map_err(|e| Error::Protocol(format!("ca cert: {e}")))?
-        {
-            builder = builder.add_root_certificate(cert);
-        }
-    }
-    if config.danger_accept_invalid_certs {
-        builder = builder.danger_accept_invalid_certs(true);
-    }
-    builder
-        .build()
-        .map_err(|e| Error::Protocol(format!("http client: {e}")))
-}
-
 impl FederationClient {
-    pub fn new(
-        services: Arc<Services>,
-        discovery: Discovery,
-        config: &FederationConfig,
-    ) -> Result<Self> {
-        let http = http_client(Arc::clone(&discovery.overrides), config)?;
-        Ok(Self {
+    pub fn new(services: Arc<Services>, discovery: Discovery) -> Self {
+        Self {
             services,
             discovery,
-            http,
             join_answers: AnswerMemory::default(),
-        })
+        }
     }
 
     /// Send a ruma federation request to `destination` and parse the response.
@@ -389,15 +293,15 @@ impl FederationClient {
         R::PathBuilder: FedPath,
         R::EndpointError: std::fmt::Debug,
     {
-        let resolved = self.discovery.resolve(destination).await?;
-        let base = resolved.base_url();
+        let found = self.discovery.resolve(destination).await?;
+        let base = found.at.base_url();
         let versions = supported_versions();
         let http_req: http::Request<Vec<u8>> = request
             .try_into_http_request(&base, (), <R::PathBuilder as FedPath>::input(&versions))
             .map_err(|e| Error::Protocol(format!("building request: {e}")))?;
         self.dispatch::<R>(
             destination,
-            &resolved,
+            &found,
             http_req,
             REQUEST_TIMEOUT.into(),
             Some(MAX_RESPONSE_BYTES),
@@ -438,11 +342,11 @@ impl FederationClient {
         R::PathBuilder: FedPath,
         R::EndpointError: std::fmt::Debug,
     {
-        let resolved = self.discovery.resolve(destination).await?;
-        let http_req = self.signed(destination, &resolved, request)?;
+        let found = self.discovery.resolve(destination).await?;
+        let http_req = self.signed(destination, &found.at, request)?;
         self.dispatch::<R>(
             destination,
-            &resolved,
+            &found,
             http_req,
             LONG_TIMEOUT.into(),
             Some(MAX_LONG_RESPONSE_BYTES),
@@ -476,12 +380,12 @@ impl FederationClient {
         destination: &ServerName,
         request: send_transaction_message::v1::Request,
     ) -> Result<TransactionReply> {
-        let resolved = self.discovery.resolve(destination).await?;
-        let http_req = self.signed(destination, &resolved, request)?;
+        let found = self.discovery.resolve(destination).await?;
+        let http_req = self.signed(destination, &found.at, request)?;
         let (status, headers, body) = self
             .exchange(
                 destination,
-                &resolved,
+                &found,
                 http_req,
                 TRANSACTION_TIMEOUT.into(),
                 Some(MAX_TRANSACTION_RESPONSE_BYTES),
@@ -507,11 +411,11 @@ impl FederationClient {
         R::PathBuilder: FedPath,
         R::EndpointError: std::fmt::Debug,
     {
-        let resolved = self.discovery.resolve(destination).await?;
-        let http_req = self.signed(destination, &resolved, request)?;
+        let found = self.discovery.resolve(destination).await?;
+        let http_req = self.signed(destination, &found.at, request)?;
         self.dispatch::<R>(
             destination,
-            &resolved,
+            &found,
             http_req,
             patience.into(),
             max_body,
@@ -532,12 +436,12 @@ impl FederationClient {
         R: OutgoingRequest<Authentication = ServerSignatures>,
         R::PathBuilder: FedPath,
     {
-        let resolved = self.discovery.resolve(destination).await?;
-        let http_req = self.signed(destination, &resolved, request)?;
+        let found = self.discovery.resolve(destination).await?;
+        let http_req = self.signed(destination, &found.at, request)?;
         let (status, _, body) = self
             .exchange(
                 destination,
-                &resolved,
+                &found,
                 http_req,
                 timeout.into(),
                 Some(max_body),
@@ -558,7 +462,7 @@ impl FederationClient {
     fn signed<R>(
         &self,
         destination: &ServerName,
-        resolved: &crate::discovery::Resolved,
+        at: &Resolved,
         request: R,
     ) -> Result<http::Request<Vec<u8>>>
     where
@@ -573,7 +477,7 @@ impl FederationClient {
         let versions = supported_versions();
         request
             .try_into_http_request(
-                &resolved.base_url(),
+                &at.base_url(),
                 signing,
                 <R::PathBuilder as FedPath>::input(&versions),
             )
@@ -583,7 +487,7 @@ impl FederationClient {
     async fn dispatch<R>(
         &self,
         destination: &ServerName,
-        resolved: &crate::discovery::Resolved,
+        found: &Found,
         http_req: http::Request<Vec<u8>>,
         patience: Patience,
         max_body: Option<usize>,
@@ -594,7 +498,7 @@ impl FederationClient {
         R::EndpointError: std::fmt::Debug,
     {
         let (status, headers, bytes) = self
-            .exchange(destination, resolved, http_req, patience, max_body, share)
+            .exchange(destination, found, http_req, patience, max_body, share)
             .await?;
         if !status.is_success() {
             return Err(Error::RemoteError {
@@ -623,7 +527,7 @@ impl FederationClient {
     async fn exchange(
         &self,
         destination: &ServerName,
-        resolved: &crate::discovery::Resolved,
+        found: &Found,
         http_req: http::Request<Vec<u8>>,
         patience: Patience,
         max_body: Option<usize>,
@@ -631,7 +535,7 @@ impl FederationClient {
     ) -> Result<(http::StatusCode, http::HeaderMap, bytes::Bytes)> {
         let (parts, body) = http_req.into_parts();
 
-        let mut req = self
+        let mut req = found
             .http
             .request(parts.method.clone(), parts.uri.to_string())
             .timeout(patience.whole)
@@ -639,7 +543,7 @@ impl FederationClient {
         for (k, v) in &parts.headers {
             req = req.header(k, v);
         }
-        req = req.header(http::header::HOST, &resolved.host_header);
+        req = req.header(http::header::HOST, &found.at.host_header);
         let resp = self.answer(destination, req, patience.quiet).await?;
         let status = resp.status();
         let headers = resp.headers().clone();
@@ -676,8 +580,8 @@ impl FederationClient {
         path: &str,
         body: Option<&serde_json::Value>,
     ) -> Result<serde_json::Value> {
-        let resolved = self.discovery.resolve(destination).await?;
-        let url = format!("{}{path}", resolved.base_url());
+        let found = self.discovery.resolve(destination).await?;
+        let url = format!("{}{path}", found.at.base_url());
         let bytes = body
             .map(serde_json::to_vec)
             .transpose()?
@@ -697,12 +601,12 @@ impl FederationClient {
         let auth = XMatrix::sign_http_request(&request, signing)
             .map_err(|e| Error::Protocol(format!("signing request: {e}")))?;
         let (parts, body) = request.into_parts();
-        let mut req = self
+        let mut req = found
             .http
             .request(parts.method, url)
             .timeout(REQUEST_TIMEOUT)
             .header(http::header::AUTHORIZATION, http::HeaderValue::from(&auth))
-            .header(http::header::HOST, &resolved.host_header)
+            .header(http::header::HOST, &found.at.host_header)
             .body(body);
         for (k, v) in &parts.headers {
             req = req.header(k, v);
@@ -733,12 +637,12 @@ impl FederationClient {
         destination: &ServerName,
         path: &str,
     ) -> Result<serde_json::Value> {
-        let resolved = self.discovery.resolve(destination).await?;
-        let url = format!("{}{path}", resolved.base_url());
-        let req = self
+        let found = self.discovery.resolve(destination).await?;
+        let url = format!("{}{path}", found.at.base_url());
+        let req = found
             .http
             .get(&url)
-            .header(http::header::HOST, &resolved.host_header)
+            .header(http::header::HOST, &found.at.host_header)
             .timeout(REQUEST_TIMEOUT);
         let resp = match req.send().await {
             Ok(r) => r,
@@ -767,12 +671,12 @@ impl FederationClient {
         path: &str,
         max_body: usize,
     ) -> Result<(Vec<u8>, String, Option<String>)> {
-        let resolved = self.discovery.resolve(destination).await?;
-        let url = format!("{}{path}", resolved.base_url());
-        let req = self
+        let found = self.discovery.resolve(destination).await?;
+        let url = format!("{}{path}", found.at.base_url());
+        let req = found
             .http
             .get(&url)
-            .header(http::header::HOST, &resolved.host_header)
+            .header(http::header::HOST, &found.at.host_header)
             .timeout(FOR_LEGACY_MEDIA.whole);
         let quiet = FOR_LEGACY_MEDIA.quiet;
         let resp = self.answer(destination, req, quiet).await?;
@@ -917,13 +821,7 @@ impl InboundKeys {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
     use super::*;
-    use crate::discovery::Resolved;
 
     #[tokio::test]
     async fn an_error_does_not_tell_the_query() {
@@ -936,138 +834,5 @@ mod tests {
         let told = error_chain(&refused);
         assert!(told.contains("/openid/userinfo"), "{told}");
         assert!(!told.contains("secret") && !told.contains('?'), "{told}");
-    }
-
-    /// A self-signed certificate for the made-up name `delegated.test` and its key, generated
-    /// for this test. Nothing trusts it except the client this test builds.
-    const CERT: &[u8] = b"\
------BEGIN CERTIFICATE-----
-MIIBpTCCAUugAwIBAgIUDCSRrxrAYv6ZLX3K8gcWNAlBML4wCgYIKoZIzj0EAwIw
-GTEXMBUGA1UEAwwOZGVsZWdhdGVkLnRlc3QwIBcNMjYxMTA2MTQzODU3WhgPMjEy
-NjEwMTMxNDM4NTdaMBkxFzAVBgNVBAMMDmRlbGVnYXRlZC50ZXN0MFkwEwYHKoZI
-zj0CAQYIKoZIzj0DAQcDQgAEVwDPssK5aOXnNxHOlkl+PazgEWXIJUY/yQxqRrOp
-viMKtOY+BUS6wXu+yzOIYPFbc5PVVj/Tye8XGSoZ123nxqNvMG0wDAYDVR0TAQH/
-BAIwADAZBgNVHREEEjAQgg5kZWxlZ2F0ZWQudGVzdDAOBgNVHQ8BAf8EBAMCB4Aw
-EwYDVR0lBAwwCgYIKwYBBQUHAwEwHQYDVR0OBBYEFCJZoOZIEf0zlTEICdzNWWgi
-FcR7MAoGCCqGSM49BAMCA0gAMEUCIQCSvau+oNqaisG8TPBLFOvl6Sq7+Lgs+JpO
-VaQE6p2jjwIgDOMR+3YgMIXs++5B7mcm8VLqX2ak78imznn8fByzmVg=
------END CERTIFICATE-----
-";
-    const KEY: &[u8] = b"\
------BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgjQtZJo7fmXku0kpt
-//hCOsgVNou59FK5Itqlb6jjuXShRANCAARXAM+ywrlo5ec3Ec6WSX49rOARZcgl
-Rj/JDGpGs6m+Iwq05j4FRLrBe77LM4hg8Vtzk9VWP9PJ7xcZKhnXbefG
------END PRIVATE KEY-----
-";
-
-    /// A TLS server on a local port that answers every request with 200 and notes the server
-    /// name each client asked for in the handshake.
-    async fn tls_listener() -> (u16, Arc<Mutex<Vec<Option<String>>>>) {
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let certs = vec![CertificateDer::from_pem_slice(CERT).unwrap()];
-        let key = PrivateKeyDer::from_pem_slice(KEY).unwrap();
-        let config = rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .unwrap();
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let asked: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
-        let seen = Arc::clone(&asked);
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let (acceptor, seen) = (acceptor.clone(), Arc::clone(&seen));
-                tokio::spawn(async move {
-                    // A client that does not like the certificate ends the handshake.
-                    let Ok(mut tls) = acceptor.accept(stream).await else {
-                        return;
-                    };
-                    let name = tls.get_ref().1.server_name().map(str::to_owned);
-                    seen.lock().unwrap().push(name);
-                    let mut request = Vec::new();
-                    let mut buf = [0u8; 1024];
-                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
-                        match tls.read(&mut buf).await {
-                            Ok(n) if n > 0 => request.extend_from_slice(&buf[..n]),
-                            _ => return,
-                        }
-                    }
-                    let _ = tls
-                        .write_all(
-                            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
-                        )
-                        .await;
-                    let _ = tls.shutdown().await;
-                });
-            }
-        });
-        (port, asked)
-    }
-
-    fn behind_srv(name: &str, port: u16) -> Resolved {
-        Resolved {
-            // The target of the SRV record. It has no address of its own here: the test
-            // passes only if nobody looks it up.
-            host: "target.invalid".to_owned(),
-            port,
-            host_header: name.to_owned(),
-            tls_name: name.to_owned(),
-            insecure: false,
-        }
-    }
-
-    #[tokio::test]
-    async fn a_server_behind_an_srv_record_is_asked_for_by_its_own_name() {
-        let (port, asked) = tls_listener().await;
-        // What discovery leaves for the DNS hook: the names, at the address of the target.
-        // The port in the URL is the one that counts.
-        let overrides: Arc<dashmap::DashMap<String, Vec<SocketAddr>>> = Arc::default();
-        let target = SocketAddr::from(([127, 0, 0, 1], port));
-        overrides.insert("delegated.test".to_owned(), vec![target]);
-        overrides.insert("other.test".to_owned(), vec![target]);
-        let config = FederationConfig {
-            extra_ca_certs_pem: vec![CERT.to_vec()],
-            ..Default::default()
-        };
-        let http = http_client(overrides, &config).unwrap();
-
-        let server = behind_srv("delegated.test", port);
-        let answer = http
-            .get(format!(
-                "{}/_matrix/federation/v1/version",
-                server.base_url()
-            ))
-            .header(http::header::HOST, &server.host_header)
-            .send()
-            .await
-            .expect("the request reaches the target");
-        assert_eq!(answer.status(), 200);
-        assert_eq!(
-            *asked.lock().unwrap(),
-            vec![Some("delegated.test".to_owned())],
-            "the handshake asks for the delegated name, not for the SRV target"
-        );
-
-        // Whoever answers at the target has to hold a certificate for the name that was
-        // asked for. The listener's is for `delegated.test` only.
-        let other = behind_srv("other.test", port);
-        let refused = http
-            .get(format!(
-                "{}/_matrix/federation/v1/version",
-                other.base_url()
-            ))
-            .header(http::header::HOST, &other.host_header)
-            .send()
-            .await
-            .expect_err("a certificate for another name is not accepted");
-        let why = error_chain(&refused);
-        assert!(
-            why.contains("certificate") && !why.contains("dns"),
-            "refused for the certificate: {why}"
-        );
     }
 }

@@ -16,6 +16,7 @@ mod around;
 mod ask;
 pub mod backfill;
 pub mod client;
+mod clients;
 mod departures;
 mod device_lists;
 pub mod discovery;
@@ -187,8 +188,7 @@ impl Federation {
     /// Build the federation subsystem and start the outbound sender.
     pub fn new(services: Arc<Services>, config: FederationConfig) -> Result<Arc<Self>> {
         let discovery = discovery::Discovery::new(Arc::clone(&services), &config)?;
-        let client =
-            client::FederationClient::new(Arc::clone(&services), discovery.clone(), &config)?;
+        let client = client::FederationClient::new(Arc::clone(&services), discovery.clone());
         let sender = sender::SenderHandle::new(config.max_edu_transactions_per_minute);
         let outbound = outbound::Outbound::new(&config.allowed_internal_ranges)?;
         let fed = Arc::new(Self {
