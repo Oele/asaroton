@@ -97,10 +97,10 @@ def serve_media(peer):
         waits a while for the other side to hang up, and only then sends the file."""
         body = before + (OVER if "over" in media_id else FITS) + after
         announced = media_id.endswith("announced")
-        handler.close_connection = True
         try:
             handler.send_response(200)
             handler.send_header("Content-Type", content_type)
+            handler.send_header("Connection", "close")
             handler.send_header(*(("Content-Length", str(len(body))) if announced else ("Transfer-Encoding", "chunked")))
             handler.end_headers()
             handler.wfile.flush()
