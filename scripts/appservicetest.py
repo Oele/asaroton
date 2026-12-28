@@ -635,6 +635,27 @@ def last_leaves(hs, mock, token):
     check(own() == ["join", "leave"], f"its user is put out of the room by state resolution: it hears of that too {own()}")
 
 
+def users_of_other_servers(hs, mock, token):
+    print("-- a user of another server with a name in the namespace")
+    st, r = hs.req("POST", f"{API}/createRoom", {"preset": "public_chat", "room_version": "11"}, token)
+    assert st == 200, r
+    room = r["room_id"]
+    far = mock.join(hs.fed, room, "bridged_far")
+    said = [say(hs, token, room, "nobody of the bridge is here")]
+    other = room_with(hs, token, "bridged_near")
+    last = say(hs, token, other, "last")
+    assert wait_for(lambda: last in [e["event_id"] for e in told()], 10), "the bridge gets nothing"
+    check(told(room=room) == [], f"it is not one of the service's, which hears nothing of the room ({len(told(room=room))} events)")
+    st, r = hs.req("POST", f"{API}/join/{quote(room)}?user_id={quote(user('bridged_near'))}", {}, BRIDGE)
+    assert st == 200, r
+    said.append(say(hs, token, room, "now there is"))
+    st, r = hs.req("POST", f"{API}/rooms/{quote(room)}/kick", {"user_id": far}, token)
+    assert st == 200, r
+    kicked = lambda: [e for e in told(room=room) if e.get("state_key") == far]
+    check(wait_for(kicked, 10) and [e["event_id"] for e in told(room=room)][1:-1] == said[1:],
+          f"until one of its own is there: then all that happens in it ({len(told(room=room))} events)")
+
+
 def deactivation(hs, token):
     print("-- deactivating users")
 
@@ -681,6 +702,7 @@ def run(hs, peers):
     a_slow_answer(hs, token, r["access_token"])
     lost_answers(hs, token)
     last_leaves(hs, peers["mock"], token)
+    users_of_other_servers(hs, peers["mock"], token)
     deactivation(hs, token)
 
 

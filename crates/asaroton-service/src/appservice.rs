@@ -84,9 +84,18 @@ pub struct Appservice {
 }
 
 impl Appservice {
+    /// The user namespaces that `user` is in. They are about this server's users only, whoever
+    /// else their expressions match.
+    fn namespaces_of(&self, user: &UserId) -> impl Iterator<Item = &Namespace> {
+        let ours = user.server_name() == self.sender.server_name();
+        self.users
+            .iter()
+            .filter(move |n| ours && n.regex.is_match(user.as_str()))
+    }
+
     /// Whether the appservice may act as `user` (its sender, or a user in its namespaces).
     pub fn controls_user(&self, user: &UserId) -> bool {
-        user == self.sender || self.users.iter().any(|n| n.regex.is_match(user.as_str()))
+        user == self.sender || self.namespaces_of(user).next().is_some()
     }
 
     /// Whether the rate limits count what the appservice does as `user`. They never count what
@@ -97,11 +106,7 @@ impl Appservice {
 
     /// Whether `user` is the appservice's sender or in one of its exclusive user namespaces.
     pub fn owns_user(&self, user: &UserId) -> bool {
-        user == self.sender
-            || self
-                .users
-                .iter()
-                .any(|n| n.exclusive && n.regex.is_match(user.as_str()))
+        user == self.sender || self.namespaces_of(user).any(|n| n.exclusive)
     }
 
     pub fn matches_alias(&self, alias: &str) -> bool {
@@ -499,6 +504,27 @@ mod tests {
         assert!(reserved(ruma::user_id!("@bridged_alice:example.org")));
         assert!(!reserved(ruma::user_id!("@shared:example.org")));
         assert!(!reserved(ruma::user_id!("@bridge:example.com")));
+    }
+
+    #[test]
+    fn a_namespace_is_about_the_users_of_this_server() {
+        let registration: Registration = serde_json::from_value(serde_json::json!({
+            "id": "bridge", "as_token": "as", "hs_token": "hs", "sender_localpart": "bridge",
+            "namespaces": {"users": [{"exclusive": true, "regex": "@bridged_.*"}]}
+        }))
+        .unwrap();
+        let registry =
+            AppserviceRegistry::new(&[registration], ruma::server_name!("example.org")).unwrap();
+        let bridge = registry.by_id("bridge").unwrap();
+        for (user, its_own) in [
+            (ruma::user_id!("@bridged_a:example.org"), true),
+            (ruma::user_id!("@bridged_a:example.com"), false),
+            (ruma::user_id!("@bridged_a:example.org:8448"), false),
+            (ruma::user_id!("@other:example.org"), false),
+        ] {
+            assert_eq!(bridge.controls_user(user), its_own, "{user}");
+            assert_eq!(bridge.owns_user(user), its_own, "{user}");
+        }
     }
 
     #[test]
