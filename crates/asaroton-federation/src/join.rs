@@ -171,6 +171,12 @@ fn private_join_members(
     Ok(joined)
 }
 
+/// For a join that there is no room for now.
+pub(crate) fn too_busy() -> Error {
+    let message = "This homeserver is busy with other large rooms. Try again later.";
+    asaroton_service::Error::limit_exceeded(MAX_WAITING, message).into()
+}
+
 fn read_event(raw: &str, rules: &RoomVersionRules) -> Option<Pdu> {
     let event = crate::receive::room_event_object(raw, rules).ok()?;
     Pdu::from_canonical(event, rules).ok()
@@ -365,7 +371,17 @@ impl Federation {
         );
         sj.omit_members = false;
         let asked = Instant::now();
-        let answer = self.client.send_long(server, sj).await;
+        // Until the answer is stored here, or given up.
+        let mut memory = self.client.join_answers.share();
+        let answer = self.client.send_shared(server, sj, &mut memory).await;
+        if memory.is_refused() {
+            // The resident said yes: its answer was on the way.
+            tracing::warn!(%server, %room_id, "refusing a join, as there is no memory for the answer now");
+            if let Some(leave) = self.withdraw_join(user_id, room_id, server).await {
+                self.close_invite(user_id, &leave).await?;
+            }
+            return Ok(JoinAttempt::Refused(too_busy()));
+        }
         let refused = match &answer {
             Err(Error::Discovery(..) | Error::FederationDenied(_)) => true,
             Err(Error::RemoteError { status, .. }) => status.is_client_error(),
@@ -401,12 +417,7 @@ impl Federation {
             let place = services.whole_states.for_join(entries);
             let place = tokio::time::timeout(MAX_WAITING, place).await;
             busy = place.is_err();
-            let place = place.unwrap_or_else(|_| {
-                Err(asaroton_service::Error::limit_exceeded(
-                    MAX_WAITING,
-                    "This homeserver is busy with other large rooms. Try again later.",
-                ))
-            })?;
+            let place = place.map_err(|_| too_busy())??;
             let (join, auth_chain, state_events, left_out) = self
                 .check_join_response(server, room_id, &version, &rules, &room_state, asked)
                 .await?;
@@ -429,7 +440,7 @@ impl Federation {
                 tracing::warn!(%server, %room_id, %error, "refusing a join that the resident server accepted");
                 sent.pop();
                 let leave = self.withdraw_join(user_id, room_id, server).await;
-                if let Some(leave) = leave.filter(|_| barred_guest) {
+                if let Some(leave) = leave.filter(|_| barred_guest || busy) {
                     self.close_invite(user_id, &leave).await?;
                 }
                 return Ok(JoinAttempt::Refused(error));
@@ -470,7 +481,7 @@ impl Federation {
             .await?;
         }
         let stored = storing.elapsed();
-        drop(place);
+        drop((place, room_state, memory));
         // We tell the other servers about our join ourselves (the resident server does not
         // forward events from other servers). In a room with a policy server, only with its
         // signature (Matrix v1.18): we could not ask before the join, not knowing the room.

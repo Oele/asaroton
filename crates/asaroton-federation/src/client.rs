@@ -21,7 +21,11 @@ use ruma::{
 
 use tokio::time::Instant;
 
-use crate::{Error, FederationConfig, Result, discovery::Discovery};
+use crate::{
+    Error, FederationConfig, Result,
+    answers::{AnswerMemory, AnswerShare},
+    discovery::Discovery,
+};
 
 /// Timeout for ordinary federation requests. Joins and state fetches use a longer one.
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -114,9 +118,20 @@ pub(crate) fn retry_after(headers: &http::HeaderMap) -> Option<Duration> {
 /// kept in memory. With `quiet`, giving up as well when that long hardly anything comes.
 pub(crate) async fn read_body(
     destination: &ServerName,
+    resp: reqwest::Response,
+    max: Option<usize>,
+    quiet: Option<Duration>,
+) -> Result<bytes::Bytes> {
+    read_shared_body(destination, resp, max, quiet, None).await
+}
+
+/// [`read_body`] of an answer that shares its memory with others.
+async fn read_shared_body(
+    destination: &ServerName,
     mut resp: reqwest::Response,
     max: Option<usize>,
     quiet: Option<Duration>,
+    mut share: Option<&mut AnswerShare>,
 ) -> Result<bytes::Bytes> {
     let Some(max) = max else {
         return unless_quiet(destination, None, resp.bytes()).await;
@@ -132,6 +147,11 @@ pub(crate) async fn read_body(
     while let Some(chunk) = unless_quiet(destination, until, resp.chunk()).await? {
         if body.len() + chunk.len() > max {
             return Err(too_large());
+        }
+        if let Some(share) = share.as_deref_mut()
+            && !share.grow_to(body.len() + chunk.len())
+        {
+            return Err(crate::join::too_busy());
         }
         body.extend_from_slice(&chunk);
         brought += chunk.len();
@@ -225,6 +245,8 @@ pub struct FederationClient {
     services: Arc<Services>,
     discovery: Discovery,
     http: reqwest::Client,
+    /// For the answers to joins.
+    pub(crate) join_answers: AnswerMemory,
 }
 
 impl std::fmt::Debug for FederationClient {
@@ -316,6 +338,7 @@ impl FederationClient {
             services,
             discovery,
             http,
+            join_answers: AnswerMemory::default(),
         })
     }
 
@@ -378,6 +401,7 @@ impl FederationClient {
             http_req,
             REQUEST_TIMEOUT.into(),
             Some(MAX_RESPONSE_BYTES),
+            None,
         )
         .await
     }
@@ -398,6 +422,31 @@ impl FederationClient {
             request,
             LONG_TIMEOUT,
             Some(MAX_LONG_RESPONSE_BYTES),
+        )
+        .await
+    }
+
+    /// Like [`Self::send_long`] for an answer that takes its memory from `share`.
+    pub(crate) async fn send_shared<R>(
+        &self,
+        destination: &ServerName,
+        request: R,
+        share: &mut AnswerShare,
+    ) -> Result<R::IncomingResponse>
+    where
+        R: OutgoingRequest<Authentication = ServerSignatures> + std::fmt::Debug,
+        R::PathBuilder: FedPath,
+        R::EndpointError: std::fmt::Debug,
+    {
+        let resolved = self.discovery.resolve(destination).await?;
+        let http_req = self.signed(destination, &resolved, request)?;
+        self.dispatch::<R>(
+            destination,
+            &resolved,
+            http_req,
+            LONG_TIMEOUT.into(),
+            Some(MAX_LONG_RESPONSE_BYTES),
+            Some(share),
         )
         .await
     }
@@ -436,6 +485,7 @@ impl FederationClient {
                 http_req,
                 TRANSACTION_TIMEOUT.into(),
                 Some(MAX_TRANSACTION_RESPONSE_BYTES),
+                None,
             )
             .await?;
         Ok(TransactionReply {
@@ -459,8 +509,15 @@ impl FederationClient {
     {
         let resolved = self.discovery.resolve(destination).await?;
         let http_req = self.signed(destination, &resolved, request)?;
-        self.dispatch::<R>(destination, &resolved, http_req, patience.into(), max_body)
-            .await
+        self.dispatch::<R>(
+            destination,
+            &resolved,
+            http_req,
+            patience.into(),
+            max_body,
+            None,
+        )
+        .await
     }
 
     /// The body of the answer as it came, for an answer whose ruma type does not say all of it.
@@ -484,6 +541,7 @@ impl FederationClient {
                 http_req,
                 timeout.into(),
                 Some(max_body),
+                None,
             )
             .await?;
         if !status.is_success() {
@@ -529,13 +587,14 @@ impl FederationClient {
         http_req: http::Request<Vec<u8>>,
         patience: Patience,
         max_body: Option<usize>,
+        share: Option<&mut AnswerShare>,
     ) -> Result<R::IncomingResponse>
     where
         R: OutgoingRequest,
         R::EndpointError: std::fmt::Debug,
     {
         let (status, headers, bytes) = self
-            .exchange(destination, resolved, http_req, patience, max_body)
+            .exchange(destination, resolved, http_req, patience, max_body, share)
             .await?;
         if !status.is_success() {
             return Err(Error::RemoteError {
@@ -568,6 +627,7 @@ impl FederationClient {
         http_req: http::Request<Vec<u8>>,
         patience: Patience,
         max_body: Option<usize>,
+        share: Option<&mut AnswerShare>,
     ) -> Result<(http::StatusCode, http::HeaderMap, bytes::Bytes)> {
         let (parts, body) = http_req.into_parts();
 
@@ -584,7 +644,7 @@ impl FederationClient {
         let status = resp.status();
         let headers = resp.headers().clone();
         let bytes = if status.is_success() {
-            read_body(destination, resp, max_body, patience.quiet).await?
+            read_shared_body(destination, resp, max_body, patience.quiet, share).await?
         } else {
             bytes::Bytes::from(read_error_body(destination, resp, patience.quiet).await)
         };
