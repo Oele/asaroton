@@ -97,10 +97,10 @@ def serve_media(peer):
         waits a while for the other side to hang up, and only then sends the file."""
         body = before + (OVER if "over" in media_id else FITS) + after
         announced = media_id.endswith("announced")
-        handler.close_connection = True
         try:
             handler.send_response(200)
             handler.send_header("Content-Type", content_type)
+            handler.send_header("Connection", "close")
             handler.send_header(*(("Content-Length", str(len(body))) if announced else ("Transfer-Encoding", "chunked")))
             handler.end_headers()
             handler.wfile.flush()
@@ -255,7 +255,8 @@ def run(hs, peers):
         st, body, _, took = fetch(hs, token, f"{download}/{media_id}")
         sent = peer.sent.get(media_id, 0)
         check(too_large(st, body, 502), f"an endless file over {how} is refused ({st} {body if isinstance(body, dict) else ''})")
-        check(LIMIT <= sent <= LIMIT + 16 * MIB, f"after reading little more than the limit ({sent // MIB} MiB sent, {took:.1f} s)")
+        # Twice what is on its way when the server hangs up, and 4 MiB of the first request.
+        check(LIMIT <= sent <= LIMIT + (4 + 2 * 16) * MIB, f"after reading little more than the limit ({sent // MIB} MiB sent, {took:.1f} s)")
         st, body, _, _ = fetch(hs, token, f"{download}/{media_id}")
         check(st != 200, "and nothing of it was cached")
 
