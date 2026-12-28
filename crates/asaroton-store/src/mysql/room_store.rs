@@ -313,6 +313,14 @@ impl RoomStore for MySqlStore {
         Self::first_member_positions(self, user_id, room_ids).await
     }
 
+    async fn rooms_once_joined(
+        &self,
+        user_id: &UserId,
+        room_ids: &[OwnedRoomId],
+    ) -> Result<std::collections::HashSet<OwnedRoomId>> {
+        Self::rooms_once_joined(self, user_id, room_ids).await
+    }
+
     async fn first_server_member_position(
         &self,
         room_id: &RoomId,

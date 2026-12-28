@@ -1,5 +1,5 @@
 //! Current membership changes and historical joins/invitations for account-erasure visibility.
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use futures::TryStreamExt;
 use ruma::{OwnedRoomId, OwnedServerName, OwnedUserId, RoomId, ServerName, UserId};
@@ -35,6 +35,10 @@ const ELIGIBLE_MEMBER: &str =
 // Signed event text can exceed the nesting limit of MySQL's native JSON type.
 // Parse only the membership, skipping unrelated content, including display names.
 fn joined_or_invited(json: &str) -> Result<bool> {
+    has_membership(json, &["join", "invite"])
+}
+
+fn has_membership(json: &str, wanted: &[&str]) -> Result<bool> {
     #[derive(serde::Deserialize)]
     struct Event {
         content: Content,
@@ -45,10 +49,8 @@ fn joined_or_invited(json: &str) -> Result<bool> {
         membership: serde_json::Value,
     }
     let event: Event = serde_json::from_str(json)?;
-    Ok(matches!(
-        event.content.membership.as_str(),
-        Some("join" | "invite")
-    ))
+    let membership = event.content.membership.as_str();
+    Ok(membership.is_some_and(|membership| wanted.contains(&membership)))
 }
 
 impl MySqlStore {
@@ -286,6 +288,26 @@ impl MySqlStore {
         user: &UserId,
         rooms: &[OwnedRoomId],
     ) -> Result<HashMap<OwnedRoomId, StreamOrdering>> {
+        self.first_with_membership(user, rooms, joined_or_invited)
+            .await
+    }
+
+    pub async fn rooms_once_joined(
+        &self,
+        user: &UserId,
+        rooms: &[OwnedRoomId],
+    ) -> Result<HashSet<OwnedRoomId>> {
+        let joined = |json: &str| has_membership(json, &["join"]);
+        let first = self.first_with_membership(user, rooms, joined).await?;
+        Ok(first.into_keys().collect())
+    }
+
+    async fn first_with_membership(
+        &self,
+        user: &UserId,
+        rooms: &[OwnedRoomId],
+        counts: impl Fn(&str) -> Result<bool>,
+    ) -> Result<HashMap<OwnedRoomId, StreamOrdering>> {
         let wanted: BTreeSet<_> = rooms.iter().collect();
         let mut first = HashMap::new();
         if wanted.is_empty() {
@@ -301,7 +323,7 @@ impl MySqlStore {
         .fetch(&self.pool);
         while let Some((id, ordering, json)) = rows.try_next().await? {
             let room = OwnedRoomId::try_from(id).map_err(|e| Error::Corrupt(e.to_string()))?;
-            if !first.contains_key(&room) && joined_or_invited(&json)? {
+            if !first.contains_key(&room) && counts(&json)? {
                 first.insert(room, ordering);
                 if first.len() == wanted.len() {
                     break;

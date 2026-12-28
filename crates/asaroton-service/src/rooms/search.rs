@@ -218,8 +218,8 @@ impl Services {
         })
     }
 
-    /// Of rooms that `user` left at these positions, what lies between their first join or
-    /// invitation and that. Which of it they may see is still to be looked at.
+    /// Of rooms that `user` left at these positions, what lies before that; where they were only
+    /// invited, from the invitation on. Which of it they may see is still to be looked at.
     async fn parts_of_left_rooms(
         &self,
         user: &UserId,
@@ -227,12 +227,18 @@ impl Services {
     ) -> Result<Vec<(OwnedRoomId, RoomPart)>> {
         let ids: Vec<OwnedRoomId> = left.iter().map(|(room, _)| room.clone()).collect();
         let since = self.store.first_member_positions(user, &ids).await?;
+        let joined = self.store.rooms_once_joined(user, &ids).await?;
         Ok(left
             .into_iter()
             .filter_map(|(id, last)| {
+                let first = *since.get(&id)?;
                 let part = RoomPart {
                     room: id.to_string(),
-                    first: *since.get(&id)?,
+                    first: if joined.contains(&id) {
+                        i64::MIN
+                    } else {
+                        first
+                    },
                     last,
                 };
                 Some((id, part))

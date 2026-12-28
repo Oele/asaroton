@@ -98,7 +98,7 @@ impl MySqlStore {
         let rows = sqlx::query(
             "SELECT w.target,CONVERT(e.event_id USING utf8mb4) AS event_id,
                     CONVERT(rel.relation_type USING utf8mb4) AS rel_type,CONVERT(e.event_type USING utf8mb4) AS event_type,
-                    CONVERT(e.sender USING utf8mb4) AS sender,e.origin_server_ts,e.stream_ordering,e.state_group
+                    CONVERT(e.sender USING utf8mb4) AS sender,e.origin_server_ts,e.stream_ordering,e.state_group,e.depth
              FROM JSON_TABLE(?, '$[*]' COLUMNS(target LONGTEXT CHARACTER SET utf8mb4 PATH '$')) w
              JOIN event_relations rel ON rel.target_hash=UNHEX(SHA2(CAST(w.target AS BINARY),256))
                                       AND rel.target_id=CAST(w.target AS BINARY)
@@ -125,6 +125,7 @@ impl MySqlStore {
                 origin_server_ts: row.try_get("origin_server_ts")?,
                 stream_ordering: row.try_get("stream_ordering")?,
                 state_group: row.try_get("state_group")?,
+                depth: row.try_get("depth")?,
             });
         }
         Ok(out)

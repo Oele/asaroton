@@ -7,7 +7,7 @@ use asaroton_store::{Direction, RelationRow, StoredEvent, ThreadSummary};
 use ruma::{EventId, OwnedEventId, OwnedUserId, RoomId, UserId};
 use serde_json::{Value, json};
 
-use super::timeline::{Sight, StreamToken};
+use super::timeline::{Place, Sight, StreamToken};
 use crate::{
     Error, Result, Services,
     erasure::{ErasureCheck, Moment, Viewer},
@@ -338,8 +338,12 @@ impl Services {
                 _ if since_joined => true,
                 Some(group) if looked_up < MOST_STATES || sight.knows(group) => {
                     looked_up += usize::from(!sight.knows(group));
-                    let joined = room.joined_at.is_some();
-                    self.state_in_sight(group, joined, user, sight).await?
+                    let joined_after = room.joined_after(Place {
+                        stream_ordering: row.stream_ordering,
+                        depth: row.depth,
+                    });
+                    self.state_in_sight(group, joined_after, user, sight)
+                        .await?
                 }
                 _ => false,
             };

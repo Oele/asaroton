@@ -579,6 +579,12 @@ pub trait RoomStore: GoneRoomStore + Send + Sync {
         user_id: &UserId,
         room_ids: &[OwnedRoomId],
     ) -> Result<std::collections::HashMap<OwnedRoomId, StreamOrdering>>;
+    /// Those of `room_ids` that `user_id` was ever joined to.
+    async fn rooms_once_joined(
+        &self,
+        user_id: &UserId,
+        room_ids: &[OwnedRoomId],
+    ) -> Result<std::collections::HashSet<OwnedRoomId>>;
     /// The stream position of the first join or invite of any user of `server` in the room.
     async fn first_server_member_position(
         &self,

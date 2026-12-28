@@ -202,6 +202,11 @@ async fn clients_and_federation_see_membership_transitions_in_the_same_database(
         db.servers_in_room(id).await.unwrap(),
         vec![alice.server_name().to_owned()]
     );
+    let once_joined = async |db: &SqliteStore| {
+        let rooms = [id.to_owned(), room_id!("!other:local.test").to_owned()];
+        db.rooms_once_joined(bob, &rooms).await.unwrap()
+    };
+    assert!(once_joined(&db).await.is_empty());
     let join = append_state(
         &db,
         &room,
@@ -282,6 +287,8 @@ async fn clients_and_federation_see_membership_transitions_in_the_same_database(
     .await;
     db.set_forgotten(id, bob, true).await.unwrap();
     assert!(db.get_membership(id, bob).await.unwrap().unwrap().forgotten);
+    let joined = once_joined(&db).await;
+    assert!(joined.len() == 1 && joined.contains(id));
     assert_eq!(
         db.servers_in_room(id).await.unwrap(),
         vec![alice.server_name().to_owned()]

@@ -1596,7 +1596,7 @@ impl EventStore for PostgresStore {
         }
         let ids: Vec<String> = event_ids.iter().map(ToString::to_string).collect();
         let rows = sqlx::query(
-            "SELECT r.relates_to, r.event_id, r.rel_type, r.event_type, r.sender, r.origin_server_ts, r.stream_ordering, e.state_group
+            "SELECT r.relates_to, r.event_id, r.rel_type, r.event_type, r.sender, r.origin_server_ts, r.stream_ordering, e.state_group, e.depth
                FROM event_relations r JOIN events e ON e.event_id = r.event_id
               WHERE r.relates_to = ANY($1) AND NOT e.rejected AND NOT e.soft_failed
                 AND NOT EXISTS (SELECT 1 FROM events root WHERE root.event_id = r.relates_to AND root.room_id <> r.room_id)
@@ -1618,6 +1618,7 @@ impl EventStore for PostgresStore {
                 origin_server_ts: r.get(5),
                 stream_ordering: r.get(6),
                 state_group: r.get(7),
+                depth: r.get(8),
             });
         }
         Ok(out)
@@ -1625,7 +1626,7 @@ impl EventStore for PostgresStore {
 
     async fn relation_summary(&self, event_id: &EventId) -> Result<Vec<RelationRow>> {
         let rows = sqlx::query(
-            "SELECT r.event_id, r.rel_type, r.event_type, r.sender, r.origin_server_ts, r.stream_ordering, e.state_group
+            "SELECT r.event_id, r.rel_type, r.event_type, r.sender, r.origin_server_ts, r.stream_ordering, e.state_group, e.depth
                FROM event_relations r JOIN events e ON e.event_id = r.event_id
               WHERE r.relates_to = $1 AND NOT e.rejected AND NOT e.soft_failed
                 AND NOT EXISTS (SELECT 1 FROM events root WHERE root.event_id = r.relates_to AND root.room_id <> r.room_id)
@@ -1646,6 +1647,7 @@ impl EventStore for PostgresStore {
                     origin_server_ts: r.get(4),
                     stream_ordering: r.get(5),
                     state_group: r.get(6),
+                    depth: r.get(7),
                 })
             })
             .collect()
