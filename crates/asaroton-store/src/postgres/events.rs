@@ -14,7 +14,7 @@ use crate::redactions::{
 use crate::{
     AuthCiter, AwaitingAuth, Direction, ErasedSender, Error, EventState, EventStore, PersistEvent,
     PersistedEvent, RedactionRule, RelationRow, Result, RoomPart, SearchHit, SearchMode,
-    SearchQuery, SentAs, StoredEvent, StreamOrdering, ThreadSummary, now_ts, parse_ids,
+    SearchQuery, SentAs, StoredEvent, StreamOrdering, ThreadSummary, now_ts, parse_ids, sized,
     uint_to_i64,
 };
 use crate::{SyncStream as Stream, types::substring_terms};
@@ -585,6 +585,13 @@ async fn move_index_rows(
 /// being sticky (MSC4354 lets servers cap them), so nobody can fill every member's sync.
 pub(crate) const MAX_STICKY_PER_SENDER: i64 = 50;
 
+/// The most soft-failed ones that wait in a room for its state to change, of all servers together.
+/// All of them are checked at every change, with the room locked, so this is what one change can
+/// cost: some 13 MB of JSON to read. It is rare that an event waits like this at all. When there
+/// are more, the newest of every server stay, then the second newest, and so on, so that a server
+/// with many users loses its own first.
+pub(crate) const MAX_SOFT_FAILED_STICKY: i64 = 200;
+
 /// Note an accepted event that carries a sticky marker, unless it has already expired, and
 /// keep its sender within [`MAX_STICKY_PER_SENDER`].
 async fn record_sticky(
@@ -632,7 +639,8 @@ async fn record_sticky(
 }
 
 /// Note a soft-failed event that carries a sticky marker and has time left, so that it is
-/// checked again when the room's state changes.
+/// checked again when the room's state changes, and keep its sender within
+/// [`MAX_STICKY_PER_SENDER`] and the room within [`MAX_SOFT_FAILED_STICKY`].
 async fn record_soft_failed_sticky(
     conn: &mut PgConnection,
     pdu: &Pdu,
@@ -645,7 +653,8 @@ async fn record_soft_failed_sticky(
         return Ok(());
     }
     let expires_at = sticky.expires_at(uint_to_i64(pdu.origin_server_ts().0), received_ts);
-    if expires_at <= now_ts() {
+    let now = now_ts();
+    if expires_at <= now {
         return Ok(());
     }
     sqlx::query(
@@ -655,6 +664,32 @@ async fn record_soft_failed_sticky(
     .bind(pdu.event_id().as_str())
     .bind(pdu.room_id().as_str())
     .bind(expires_at)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "DELETE FROM soft_failed_sticky WHERE event_id IN (
+            SELECT s.event_id FROM soft_failed_sticky s JOIN events e ON e.event_id = s.event_id
+            WHERE s.room_id = $1 AND s.expires_at > $2 AND e.sender = $3
+            ORDER BY e.stream_ordering DESC OFFSET $4)",
+    )
+    .bind(pdu.room_id().as_str())
+    .bind(now)
+    .bind(pdu.sender().as_str())
+    .bind(MAX_STICKY_PER_SENDER)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "DELETE FROM soft_failed_sticky WHERE event_id IN (
+            SELECT s.event_id FROM soft_failed_sticky s JOIN events e ON e.event_id = s.event_id
+            WHERE s.room_id = $1 AND s.expires_at > $2
+            ORDER BY ROW_NUMBER() OVER (
+                    PARTITION BY substr(e.sender, strpos(e.sender, ':') + 1)
+                    ORDER BY e.stream_ordering DESC),
+                e.stream_ordering DESC OFFSET $3)",
+    )
+    .bind(pdu.room_id().as_str())
+    .bind(now)
+    .bind(MAX_SOFT_FAILED_STICKY)
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -949,24 +984,22 @@ impl EventStore for PostgresStore {
         Ok(sticky + soft_failed)
     }
 
-    async fn soft_failed_sticky_events(
+    async fn soft_failed_sticky_ids(
         &self,
         room_id: &RoomId,
         now: crate::Ts,
-    ) -> Result<Vec<StoredEvent>> {
-        let sql = format!(
-            "SELECT {EVENT_COLUMNS} FROM soft_failed_sticky s
-               JOIN events e ON e.event_id = s.event_id
-               JOIN rooms r ON r.room_id = e.room_id
+    ) -> Result<Vec<OwnedEventId>> {
+        let rows = sqlx::query(
+            "SELECT e.event_id FROM soft_failed_sticky s JOIN events e ON e.event_id = s.event_id
               WHERE s.room_id = $1 AND s.expires_at > $2 AND e.soft_failed
-              ORDER BY e.stream_ordering ASC"
-        );
-        let rows: Vec<EventRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(room_id.as_str())
-            .bind(now)
-            .fetch_all(&self.pool)
-            .await?;
-        rows.into_iter().map(StoredEvent::try_from).collect()
+              ORDER BY e.stream_ordering LIMIT $3",
+        )
+        .bind(room_id.as_str())
+        .bind(now)
+        .bind(MAX_SOFT_FAILED_STICKY)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(ids_from_rows(rows))
     }
 
     async fn accept_soft_failed_sticky(&self, ev: &StoredEvent) -> Result<Option<StreamOrdering>> {
@@ -1300,6 +1333,17 @@ impl EventStore for PostgresStore {
         rows.into_iter().map(StoredEvent::try_from).collect()
     }
 
+    async fn event_sizes(&self, event_ids: &[OwnedEventId]) -> Result<Vec<(OwnedEventId, i64)>> {
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT event_id, octet_length(json)::BIGINT + COALESCE(octet_length(original_json), 0)
+             FROM events WHERE event_id = ANY($1)",
+        )
+        .bind(strings(event_ids))
+        .fetch_all(&self.pool)
+        .await?;
+        sized(rows)
+    }
+
     async fn clear_rejected(&self, event_ids: &[OwnedEventId]) -> Result<u64> {
         if event_ids.is_empty() {
             return Ok(0);
@@ -1340,21 +1384,26 @@ impl EventStore for PostgresStore {
         Ok(restored.len() as u64)
     }
 
-    async fn rejected_timeline_events(
+    async fn rejected_timeline_ids(
         &self,
         room_id: &RoomId,
         received_since: i64,
-    ) -> Result<Vec<StoredEvent>> {
-        let rows: Vec<EventRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {EVENT_COLUMNS} FROM events e JOIN rooms r ON r.room_id = e.room_id
-             WHERE e.room_id = $1 AND e.rejected AND NOT e.outlier AND e.received_ts >= $2
-             ORDER BY e.stream_ordering LIMIT 10000"
-        )))
+        after: StreamOrdering,
+        limit: usize,
+    ) -> Result<Vec<OwnedEventId>> {
+        let rows = sqlx::query(
+            "SELECT event_id FROM events
+             WHERE room_id = $1 AND rejected AND NOT outlier AND received_ts >= $2
+               AND stream_ordering > $3
+             ORDER BY stream_ordering LIMIT $4",
+        )
         .bind(room_id.as_str())
         .bind(received_since)
+        .bind(after)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(&self.pool)
         .await?;
-        rows.into_iter().map(StoredEvent::try_from).collect()
+        Ok(ids_from_rows(rows))
     }
 
     async fn await_auth(
@@ -1440,16 +1489,15 @@ impl EventStore for PostgresStore {
         Ok(())
     }
 
-    async fn events_set_aside(&self, room_id: &RoomId) -> Result<Vec<StoredEvent>> {
-        let rows: Vec<EventRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {EVENT_COLUMNS} FROM events_awaiting_auth a
-             JOIN events e ON e.event_id = a.event_id JOIN rooms r ON r.room_id = e.room_id
-             WHERE a.room_id = $1 ORDER BY a.first_ts, e.depth LIMIT 10000"
-        )))
+    async fn set_aside_ids(&self, room_id: &RoomId) -> Result<Vec<OwnedEventId>> {
+        let rows = sqlx::query(
+            "SELECT e.event_id FROM events_awaiting_auth a JOIN events e ON e.event_id = a.event_id
+             WHERE a.room_id = $1 ORDER BY a.first_ts, e.depth, e.event_id LIMIT 10000",
+        )
         .bind(room_id.as_str())
         .fetch_all(&self.pool)
         .await?;
-        rows.into_iter().map(StoredEvent::try_from).collect()
+        Ok(ids_from_rows(rows))
     }
 
     async fn hasten_awaiting_auth(&self, room_id: &RoomId, now: i64) -> Result<()> {

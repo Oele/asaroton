@@ -4,8 +4,7 @@
 
 use asaroton_core::{SigningKey, builder::PduBuilder, room_version};
 use asaroton_store::{
-    AwaitingAuth, EventState, OldHistory, PersistEvent, RoomInfo, RoomStore, StoredEvent,
-    sqlite::SqliteStore,
+    AwaitingAuth, EventState, OldHistory, PersistEvent, RoomInfo, RoomStore, sqlite::SqliteStore,
 };
 use ruma::{
     OwnedEventId, RoomId, RoomVersionId, event_id, events::TimelineEventType, room_id, server_name,
@@ -156,13 +155,14 @@ async fn reads_stored_outliers_in_order_and_purges_room_and_history_entries() {
         .await_auth(other, other_room, origin, 2, 5)
         .await
         .unwrap();
-    let listed = store.events_set_aside(room).await.unwrap();
+    let listed = store.set_aside_ids(room).await.unwrap();
+    assert_eq!(listed, [&*lower, &*higher]);
+    let events = store.get_events(&listed).await.unwrap();
+    assert!(events.iter().all(|e| e.outlier && e.pdu.rejected()));
     assert_eq!(
-        listed.iter().map(StoredEvent::event_id).collect::<Vec<_>>(),
-        [&*lower, &*higher]
+        store.set_aside_ids(other_room).await.unwrap(),
+        Vec::<OwnedEventId>::new()
     );
-    assert!(listed.iter().all(|e| e.outlier && e.pdu.rejected()));
-    assert!(store.events_set_aside(other_room).await.unwrap().is_empty());
     assert_eq!(
         store
             .purge_history(room, &OldHistory::before(i64::MAX))

@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use asaroton_core::{Pdu, SigningKey, builder::PduBuilder, canonical, room_version};
 use ruma::{
-    MilliSecondsSinceUnixEpoch, OwnedRoomId, RoomId, RoomVersionId, event_id,
+    MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, RoomId, RoomVersionId, event_id,
     events::TimelineEventType, server_name, user_id,
 };
 use serde_json::json;
@@ -362,23 +362,14 @@ impl Fixture {
             assert_eq!(positions(page.unwrap()), found, "{from:?} {direction:?}");
         }
         let rejected = store.event_at_stream_ordering(2).await.unwrap().unwrap();
+        let since = async |at| store.rejected_timeline_ids(room, at, i64::MIN, 10).await;
         assert_eq!(
-            positions(
-                store
-                    .rejected_timeline_events(room, rejected.received_ts)
-                    .await
-                    .unwrap()
-            ),
-            [2]
+            since(rejected.received_ts).await.unwrap(),
+            [rejected.event_id()]
         );
         assert_eq!(
-            positions(
-                store
-                    .rejected_timeline_events(room, rejected.received_ts + 1)
-                    .await
-                    .unwrap()
-            ),
-            Vec::<i64>::new()
+            since(rejected.received_ts + 1).await.unwrap(),
+            Vec::<OwnedEventId>::new()
         );
         assert_eq!(store.newest_gap(room, 0, 8).await.unwrap(), Some(6));
         assert_eq!(store.newest_gap(room, 6, 8).await.unwrap(), None);

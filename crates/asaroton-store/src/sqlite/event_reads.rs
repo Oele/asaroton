@@ -9,7 +9,7 @@ use sqlx::{AssertSqlSafe, types::Json};
 use super::SqliteStore;
 use crate::postgres::{EVENT_COLUMNS, EventRow};
 use crate::{
-    AuthCiter, Direction, Error, Result, StoredEvent, StreamOrdering, Ts, history, parse_ids,
+    AuthCiter, Direction, Error, Result, StoredEvent, StreamOrdering, Ts, history, parse_ids, sized,
 };
 
 fn event_select(clause: &'static str) -> AssertSqlSafe<String> {
@@ -89,6 +89,17 @@ impl SqliteStore {
             .fetch_all(&self.readers)
             .await?,
         )
+    }
+
+    pub async fn event_sizes(&self, ids: &[OwnedEventId]) -> Result<Vec<(OwnedEventId, i64)>> {
+        let rows = sqlx::query_as(
+            "SELECT event_id, octet_length(json) + COALESCE(octet_length(original_json), 0)
+             FROM events WHERE event_id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(Json(ids))
+        .fetch_all(&self.readers)
+        .await?;
+        sized(rows)
     }
 
     pub async fn have_events(&self, ids: &[OwnedEventId]) -> Result<Vec<OwnedEventId>> {
@@ -200,21 +211,26 @@ impl SqliteStore {
         decoded(rows)
     }
 
-    pub async fn rejected_timeline_events(
+    pub async fn rejected_timeline_ids(
         &self,
         room: &RoomId,
         received_since: i64,
-    ) -> Result<Vec<StoredEvent>> {
-        decoded(
-            sqlx::query_as::<_, EventRow>(event_select(
-                "WHERE e.room_id = ? AND e.rejected AND NOT e.outlier AND e.received_ts >= ?
-                 ORDER BY e.stream_ordering LIMIT 10000",
-            ))
-            .bind(room.as_str())
-            .bind(received_since)
-            .fetch_all(&self.readers)
-            .await?,
+        after: StreamOrdering,
+        limit: usize,
+    ) -> Result<Vec<OwnedEventId>> {
+        let ids = sqlx::query_scalar(
+            "SELECT event_id FROM events
+             WHERE room_id = ? AND rejected AND NOT outlier AND received_ts >= ?
+               AND stream_ordering > ?
+             ORDER BY stream_ordering LIMIT ?",
         )
+        .bind(room.as_str())
+        .bind(received_since)
+        .bind(after)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.readers)
+        .await?;
+        Ok(parse_ids(ids))
     }
 
     pub async fn events_after(

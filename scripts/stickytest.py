@@ -45,7 +45,8 @@ refuse the fetch once the server's last member leaves.
 
 Stage E, soft failure: a remote sticky event that passes its own auth events but not the room's
 current state is soft-failed (kept, not shown). When the state changes so that it passes, it is
-accepted after all and reaches clients like a new event.
+accepted after all and reaches clients like a new event. At most 50 of a sender and 200 of a room
+wait for that, the newest; a server with many users does not take the place of another one.
 
 Needs what scripts/fedlab.py needs. Takes about twenty seconds.
 
@@ -53,7 +54,7 @@ Usage: scripts/stickytest.py [--keep]
 """
 import json, time, urllib.parse, uuid
 
-from fedlab import SQL_FALSE, SQL_TRUE, check, query, run_lab, signed_event, wait_for
+from fedlab import SQL_FALSE, SQL_TRUE, RoomThere, check, query, run_lab, signed_event, wait_for
 
 q = urllib.parse.quote
 UNSTABLE_DELAYED = "/_matrix/client/unstable/org.matrix.msc4140"
@@ -179,6 +180,7 @@ def run(hs, peers):
     fetch_part(hs, a, peers["mock"])
     soft_fail_part(hs, a, peers["mock"])
     crowd_part(hs, a, peers["mock"], peers["late"])
+    waiting_part(hs, a, peers["mock"], peers["late"])
 
 
 def sync_part(hs, a):
@@ -554,6 +556,45 @@ def soft_fail_part(hs, a, mock):
     left = shown.get(event_id, {}).get("unsigned", {}).get("msc4354_sticky_duration_ttl_ms", 0)
     check(stored == [[SQL_FALSE]] and event_id in shown and left > 0,
           f"after the state change it is accepted and reaches clients, still sticky ({stored}, {list(shown)}, {left})")
+
+
+def waiting_part(hs, a, mock, late):
+    """More soft-failed ones than wait: one of a server by itself, and then 300 of five users of another."""
+    there, _, *many = RoomThere.made(mock, hs, a, "admin", *(f"waiting{n}" for n in range(5)))
+    lone = late.join(hs.fed, there.room_id, "lone")
+    there.look()
+    path = f"/_matrix/client/v3/rooms/{q(there.room_id)}/state/m.room.power_levels/"
+    levels = hs.req("GET", path, None, a)[1]
+
+    def set_message_level(level):
+        st, r = hs.req("PUT", path, {**levels, "events": {**levels.get("events", {}), "m.room.message": level}}, a)
+        assert st == 200, (st, r)
+
+    set_message_level(50)
+    before = there.last
+    say = lambda user, body, **by: there.say(user, body, [before], sticky={"duration_ms": 600000}, **by)
+    alone = say(lone, "of the other server", by=late)
+    sent = {user: [say(user, f"number {n}") for n in range(60)] for user in many}
+    there.push(alone)
+    for ids in sent.values():
+        for start in (0, 30):
+            there.push(*ids[start:start + 30])
+
+    def messages(column):
+        rows = query(f"SELECT event_id, {column} FROM events WHERE room_id = '{there.room_id}' AND event_type = 'm.room.message'")
+        return {event_id for event_id, value in rows if value == SQL_TRUE}
+
+    failed = messages("soft_failed")
+    check(len(failed) == 301, f"all of them are soft-failed ({len(failed)})")
+    set_message_level(0)
+    wait_for(lambda: len(messages("soft_failed")) <= 101, 20)
+    time.sleep(1)
+    accepted = failed - messages("soft_failed")
+    kept = {user: len(accepted & set(ids)) for user, ids in sent.items()}
+    check(len(accepted) == 200, f"once they pass, 200 of the room are accepted ({len(accepted)})")
+    check(alone in accepted, "among them the only one of the other server, though it is the oldest")
+    newest = [event_id for ids in sent.values() for event_id in ids[10:]][-199:]
+    check(accepted == {alone, *newest}, f"and of the others the newest, 50 of a user at most ({list(kept.values())})")
 
 
 def a_user(hs, token):

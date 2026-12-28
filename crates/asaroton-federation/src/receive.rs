@@ -599,7 +599,7 @@ impl Federation {
                             tracing::warn!(%origin, %room_id, error = %e, "failed to process PDU");
                         }
                         if let Some(id) = event_id_hint {
-                            if matches!(e, Error::Waits(_)) {
+                            if matches!(e, Error::Waits(_) | Error::Unverified(_)) {
                                 self.come_back_to(origin, &room_id, &id).await;
                             }
                             results.insert(id, Err(e.to_string()));
@@ -751,9 +751,19 @@ impl Federation {
                 "origin is denied by the room's server ACL".into(),
             ));
         }
-        let pdu = self
+        let verified = self
             .parse_and_verify_from(origin, raw, &rules, "incoming", Some(&room.room_version))
-            .await?;
+            .await;
+        let pdu = match verified {
+            // Only for a server in a room that we are in too is it looked at again later.
+            Err(Error::Unverified(why))
+                if !services.store.server_in_room(room_id, origin).await?
+                    || !self.we_are_in_room(room_id).await? =>
+            {
+                return Err(Error::Rejected(why));
+            }
+            verified => verified?,
+        };
         if pdu.room_id() != room_id {
             return Err(Error::Rejected("event room_id does not match".into()));
         }
@@ -961,6 +971,14 @@ impl Federation {
         min_valid: i64,
         origin: &ServerName,
     ) -> Result<()> {
+        // That a notary has no keys of a server says nothing when the server itself was not heard.
+        // With the keys for a whole state or history it does count: rooms have members on servers
+        // that are gone for good, and are not held up by them. So a member whose server is silent
+        // just then can be missing from the state at a gap.
+        let unheard = |server: &ServerName, e: &Error| {
+            matches!((source, e), (KeySource::Ask, Error::NoKeys(_)))
+                && self.silent_servers.contains_key(server)
+        };
         for server in servers {
             let key_ids = named_keys(pdu.raw(), &server);
             // A key that could not be looked up here (the database did not answer) says
@@ -973,7 +991,7 @@ impl Federation {
                         format!("no keys to verify signature of {server} (via {origin}): {e}");
                     if e.is_local() {
                         e
-                    } else if e.may_pass() {
+                    } else if e.may_pass() || unheard(&server, &e) {
                         Error::Unverified(why)
                     } else {
                         Error::Rejected(why)
@@ -1429,16 +1447,20 @@ impl Federation {
     /// had just arrived (MSC4354). Once accepted, an event is never soft-failed afterwards.
     pub(crate) async fn recheck_soft_failed_sticky(&self, room_id: &RoomId) {
         let store = &self.services.store;
+        let failed = |e: Error| {
+            tracing::warn!(error = %e, %room_id, "soft-failed sticky events: lookup failed");
+        };
         let candidates = match store
-            .soft_failed_sticky_events(room_id, asaroton_store::now_ts() + 1000)
+            .soft_failed_sticky_ids(room_id, asaroton_store::now_ts() + 1000)
             .await
         {
             Ok(c) if c.is_empty() => return,
+            Ok(c) => self.one_by_one(c).await,
+            Err(e) => Err(e.into()),
+        };
+        let mut candidates = match candidates {
             Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(error = %e, %room_id, "soft-failed sticky events: lookup failed");
-                return;
-            }
+            Err(e) => return failed(e),
         };
         let rules = match store.get_room(room_id).await {
             Ok(Some(room)) => match room_version::rules(&room.room_version) {
@@ -1457,7 +1479,12 @@ impl Federation {
                 return;
             }
         };
-        for ev in candidates {
+        loop {
+            let ev = match candidates.next().await {
+                Ok(Some(ev)) => ev,
+                Ok(None) => return,
+                Err(e) => return failed(e),
+            };
             if !self
                 .services
                 .config
@@ -1675,9 +1702,9 @@ impl Federation {
         Ok(out)
     }
 
-    /// Have an event that was pushed asked for again later, as what it builds on cannot be had now
-    /// and its server does not send it a second time (see `recheck`). It is not stored: it could
-    /// not be judged.
+    /// Have an event that was pushed asked for again later, as the keys to check it or what it builds
+    /// on cannot be had now, and its server does not send it a second time (see `recheck`). It is not
+    /// stored: it could not be judged.
     async fn come_back_to(&self, origin: &ServerName, room_id: &RoomId, id: &ruma::EventId) {
         let (now, next) = (asaroton_store::now_ts(), self.next_recheck_ts(0));
         let store = &self.services.store;

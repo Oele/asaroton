@@ -184,7 +184,8 @@ impl Federation {
         // What an earlier join lacked no longer matters: this one brought the state afresh.
         self.left_out.remove(room_id);
         self.late_state.remove(room_id);
-        for listed in store.events_set_aside(room_id).await? {
+        let mut set_aside = self.one_by_one(store.set_aside_ids(room_id).await?).await?;
+        while let Some(listed) = set_aside.next().await? {
             if self.is_join_of_ours(&listed) {
                 store.forget_awaiting_auth(listed.event_id()).await?;
             }

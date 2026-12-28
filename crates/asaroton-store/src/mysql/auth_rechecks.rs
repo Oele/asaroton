@@ -3,8 +3,8 @@
 use ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedServerName, RoomId, ServerName};
 use sqlx::Row;
 
-use super::{MySqlStore, events::EVENT_COLUMNS};
-use crate::{AwaitingAuth, Error, Result, StoredEvent, Ts, postgres::EventRow};
+use super::MySqlStore;
+use crate::{AwaitingAuth, Error, Result, Ts, parse_ids};
 
 #[cfg(test)]
 mod tests;
@@ -113,14 +113,20 @@ impl MySqlStore {
         Ok(())
     }
 
-    pub async fn events_set_aside(&self, room: &RoomId) -> Result<Vec<StoredEvent>> {
+    pub async fn set_aside_ids(&self, room: &RoomId) -> Result<Vec<OwnedEventId>> {
         let room = room.as_str().as_bytes();
-        sqlx::query_as::<_,EventRow>(sqlx::AssertSqlSafe(format!(
-            "SELECT {EVENT_COLUMNS} FROM events_awaiting_auth a
+        let ids = sqlx::query_scalar(
+            "SELECT CONVERT(e.event_id USING utf8mb4) FROM events_awaiting_auth a
              JOIN rooms r ON r.room_hash=a.room_hash AND r.room_id=a.room_id
              JOIN events e ON e.room_pk=r.id AND e.event_hash=a.event_hash AND e.event_id=a.event_id
-             WHERE a.room_hash=UNHEX(SHA2(?,256)) AND a.room_id=? ORDER BY a.first_ts,e.depth,a.id LIMIT 10000"
-        ))).bind(room).bind(room).fetch_all(&self.pool).await?.into_iter().map(StoredEvent::try_from).collect()
+             WHERE a.room_hash=UNHEX(SHA2(?,256)) AND a.room_id=?
+             ORDER BY a.first_ts,e.depth,e.event_id LIMIT 10000",
+        )
+        .bind(room)
+        .bind(room)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(parse_ids(ids))
     }
 
     pub async fn hasten_awaiting_auth(&self, room: &RoomId, now: Ts) -> Result<()> {

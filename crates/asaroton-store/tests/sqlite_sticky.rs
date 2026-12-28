@@ -13,8 +13,8 @@ use asaroton_store::{
     EventState, PersistEvent, RoomInfo, RoomStore, StateStore, now_ts, sqlite::SqliteStore,
 };
 use ruma::{
-    MilliSecondsSinceUnixEpoch, RoomId, RoomVersionId, UInt, UserId, events::TimelineEventType,
-    room_id, server_name, user_id,
+    MilliSecondsSinceUnixEpoch, OwnedEventId, RoomId, RoomVersionId, UInt, UserId,
+    events::TimelineEventType, room_id, server_name, user_id,
 };
 use serde_json::json;
 use tempfile::{TempDir, tempdir};
@@ -107,13 +107,9 @@ async fn reauthorization_gets_one_new_position_and_keeps_the_original_expiry() {
             .unwrap()
             .is_empty()
     );
-    let candidates = db
-        .soft_failed_sticky_events(room.id, room.now)
-        .await
-        .unwrap();
-    assert_eq!(candidates.len(), 1);
-    let ev = &candidates[0];
-    assert_eq!(ev.event_id().as_str(), first.event_id.as_str());
+    let candidates = db.soft_failed_sticky_ids(room.id, room.now).await.unwrap();
+    assert_eq!(candidates, [first.event_id]);
+    let ev = &db.get_event(&candidates[0]).await.unwrap().unwrap();
 
     let marker = db
         .persist_event(room.message(bob, "intervening", room.now))
@@ -128,11 +124,9 @@ async fn reauthorization_gets_one_new_position_and_keeps_the_original_expiry() {
     assert_eq!(positions, [marker.stream_ordering + 1]);
     let at = positions[0];
     assert_eq!(db.event_position().await.unwrap(), at);
-    assert!(
-        db.soft_failed_sticky_events(room.id, room.now)
-            .await
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        db.soft_failed_sticky_ids(room.id, room.now).await.unwrap(),
+        Vec::<OwnedEventId>::new()
     );
     let found = db
         .sticky_events(room.id, sent + DURATION - 1, marker.stream_ordering, at, 1)
@@ -199,11 +193,10 @@ async fn the_sender_cap_evicts_oldest_first_and_expired_rows_stay_out_of_sync() 
             .collect::<Vec<_>>(),
         expected
     );
-    assert!(
-        db.soft_failed_sticky_events(room.id, room.now + DURATION)
-            .await
-            .unwrap()
-            .is_empty()
+    let later = room.now + DURATION;
+    assert_eq!(
+        db.soft_failed_sticky_ids(room.id, later).await.unwrap(),
+        Vec::<OwnedEventId>::new()
     );
     assert_eq!(
         db.prune_expired_sticky(room.now + DURATION).await.unwrap(),
@@ -213,4 +206,14 @@ async fn the_sender_cap_evicts_oldest_first_and_expired_rows_stay_out_of_sync() 
         db.prune_expired_sticky(room.now + DURATION).await.unwrap(),
         0
     );
+}
+
+#[path = "fixtures/held_back.rs"]
+mod held_back;
+
+#[tokio::test]
+async fn a_room_holds_back_so_many_events() {
+    let dir = tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("held.db").display());
+    held_back::check(&SqliteStore::connect(&url).await.unwrap()).await;
 }

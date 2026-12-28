@@ -6,7 +6,7 @@ use ruma::{EventId, OwnedEventId, OwnedRoomId, ServerName};
 use sqlx::{AssertSqlSafe, types::Json};
 
 use super::{MySqlStore, events::EVENT_COLUMNS};
-use crate::{Error, Result, StoredEvent, StreamOrdering, Ts, postgres::EventRow};
+use crate::{Error, Result, StoredEvent, StreamOrdering, Ts, postgres::EventRow, sized};
 
 #[cfg(test)]
 mod tests;
@@ -45,6 +45,17 @@ impl MySqlStore {
         .fetch_all(&self.pool)
         .await?;
         decoded(rows)
+    }
+
+    pub async fn event_sizes(&self, ids: &[OwnedEventId]) -> Result<Vec<(OwnedEventId, i64)>> {
+        let rows = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT CONVERT(e.event_id USING utf8mb4),
+                OCTET_LENGTH(e.json) + COALESCE(OCTET_LENGTH(e.original_json), 0) {BATCH_IDS}"
+        )))
+        .bind(Json(ids.iter().collect::<BTreeSet<_>>()))
+        .fetch_all(&self.pool)
+        .await?;
+        sized(rows)
     }
 
     pub async fn have_events(&self, ids: &[OwnedEventId]) -> Result<Vec<OwnedEventId>> {

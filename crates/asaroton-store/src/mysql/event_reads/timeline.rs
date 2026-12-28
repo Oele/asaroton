@@ -1,10 +1,12 @@
 use std::collections::{BTreeSet, HashMap};
 
-use ruma::{OwnedRoomId, RoomId};
+use ruma::{OwnedEventId, OwnedRoomId, RoomId};
 use sqlx::{AssertSqlSafe, types::Json};
 
 use super::{EVENT_COLUMNS, EVENTS, MySqlStore, ROOM, VISIBLE, decoded, event_query, room_id};
-use crate::{Direction, Result, StoredEvent, StreamOrdering, history, postgres::EventRow};
+use crate::{
+    Direction, Result, StoredEvent, StreamOrdering, history, parse_ids, postgres::EventRow,
+};
 
 const REQUESTED_ROOMS: &str =
     "FROM JSON_TABLE(?, '$[*]' COLUMNS (id LONGTEXT CHARACTER SET utf8mb4 PATH '$')) ids
@@ -126,22 +128,28 @@ impl MySqlStore {
         history::once_closed(settings)
     }
 
-    pub async fn rejected_timeline_events(
+    pub async fn rejected_timeline_ids(
         &self,
         room: &RoomId,
         received_since: i64,
-    ) -> Result<Vec<StoredEvent>> {
+        after: StreamOrdering,
+        limit: usize,
+    ) -> Result<Vec<OwnedEventId>> {
         let room = room.as_str().as_bytes();
-        let rows = sqlx::query_as::<_, EventRow>(event_query(&format!(
-            "WHERE {ROOM} AND e.rejected AND NOT e.outlier AND e.received_ts >= ?
-             ORDER BY e.stream_ordering LIMIT 10000"
+        let ids = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT CONVERT(e.event_id USING utf8mb4) {EVENTS}
+             WHERE {ROOM} AND e.rejected AND NOT e.outlier AND e.received_ts >= ?
+               AND e.stream_ordering > ?
+             ORDER BY e.stream_ordering LIMIT ?"
         )))
         .bind(room)
         .bind(room)
         .bind(received_since)
+        .bind(after)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(&self.pool)
         .await?;
-        decoded(rows)
+        Ok(parse_ids(ids))
     }
 
     pub async fn newest_gap(

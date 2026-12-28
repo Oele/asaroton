@@ -147,10 +147,8 @@ async fn reauthorization(store: &MySqlStore, peer: &MySqlStore, base: i64, group
             .len(),
         1
     );
-    let pending = store
-        .soft_failed_sticky_events(primary(), base)
-        .await
-        .unwrap();
+    let pending = store.soft_failed_sticky_ids(primary(), base).await.unwrap();
+    let pending = store.get_events(&pending).await.unwrap();
     assert_eq!(pending.len(), 1);
     let pending = &pending[0];
     assert_eq!(pending.event_id(), queued.event_id());
@@ -363,10 +361,8 @@ async fn verify(store: &MySqlStore) {
     let page = store.sticky_events(primary(), base, 1, 6, 1).await.unwrap();
     assert_eq!(page.len(), 1);
     assert_eq!(page[0].stream_ordering, 5);
-    let pending = store
-        .soft_failed_sticky_events(primary(), base)
-        .await
-        .unwrap();
+    let pending = store.soft_failed_sticky_ids(primary(), base).await.unwrap();
+    let pending = store.get_events(&pending).await.unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].stream_ordering, 64);
     let other = store
@@ -418,4 +414,16 @@ async fn sticky_and_event_updates_survive_reopen() {
     };
     verify(&reader).await;
     reader.close().await;
+}
+
+#[path = "../../../tests/fixtures/held_back.rs"]
+mod held_back;
+
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_held_back_test"]
+async fn a_room_holds_back_so_many_events() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    let db = MySqlStore::connect(&url, 4).await.unwrap();
+    held_back::check(&db).await;
+    db.close().await;
 }

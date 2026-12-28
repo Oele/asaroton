@@ -971,10 +971,14 @@ impl Federation {
         rules: &RoomVersionRules,
         joined_at: Option<asaroton_store::StateGroupId>,
     ) -> Result<()> {
+        const MOST: usize = 10_000;
         let services = &self.services;
-        let in_timeline = services.store.rejected_timeline_events(room_id, 0).await?;
-        let set_aside = services.store.events_set_aside(room_id).await?;
-        if in_timeline.is_empty() && set_aside.is_empty() {
+        let store = &services.store;
+        let mut rejected = store
+            .rejected_timeline_ids(room_id, 0, i64::MIN, MOST)
+            .await?;
+        rejected.extend(store.set_aside_ids(room_id).await?);
+        if rejected.is_empty() {
             return Ok(());
         }
         let current: HashMap<(StateEventType, String), Pdu> = services
@@ -991,15 +995,12 @@ impl Federation {
         let mut restored: Vec<OwnedEventId> = Vec::new();
         let mut placed = 0usize;
         let mut kept = 0usize;
-        for (ev, aside) in in_timeline
-            .into_iter()
-            .map(|e| (e, false))
-            .chain(set_aside.into_iter().map(|e| (e, true)))
-        {
-            let p = &ev.pdu;
+        let mut events = self.one_by_one(rejected).await?;
+        while let Some(ev) = events.next().await? {
+            // One that was set aside has no place in the timeline.
+            let (p, aside) = (&ev.pdu, ev.outlier);
             if p.is_state()
                 || !p.rejected()
-                || (aside && !ev.outlier)
                 || !services
                     .config
                     .allows_federation_with(p.sender().server_name())
