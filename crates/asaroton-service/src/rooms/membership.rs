@@ -157,10 +157,8 @@ impl Services {
         {
             return Err(guests_not_allowed());
         }
-        let mut content = self
-            .join_content(user, reason, extra, client_content_wins)
-            .await?;
         let join_rule = join_rule(&ctx)?;
+        let mut authorised_by = None;
         let already_allowed = matches!(
             current,
             Some(MembershipState::Invite | MembershipState::Join)
@@ -184,11 +182,18 @@ impl Services {
                         "No local user can authorise this join.",
                     )
                 })?;
-                content["join_authorised_via_users_server"] = json!(authoriser);
+                authorised_by = Some(authoriser);
             }
             _ => return Err(Error::forbidden("Unknown join rule.")),
         }
 
+        let turn = self.profile_turn(user).await;
+        let mut content = self
+            .join_content(user, reason, extra, client_content_wins)
+            .await?;
+        if let Some(authoriser) = authorised_by {
+            content["join_authorised_via_users_server"] = json!(authoriser);
+        }
         let ev = self
             .send_local_event_locked(
                 &mut ctx,
@@ -201,6 +206,7 @@ impl Services {
                 .content(&content)?,
             )
             .await?;
+        drop(turn);
         // Another name or picture for who is in the room already brings nothing else with it.
         if current != Some(MembershipState::Join) {
             self.after_user_joined(user, room_id).await;

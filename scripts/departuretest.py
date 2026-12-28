@@ -11,7 +11,8 @@ deletes its data. Alice has 200 rooms that Ann and Bob are in too:
     that is done as well;
   * a room that cannot be left holds up neither the others nor the erasure. After some tries it is
     left at that, with a line in the log;
-  * an account that is given back while its rooms are still being left keeps the rest;
+  * an account that is given back while its rooms are still being left keeps the rest. Its name is
+    erased by then, and those rooms hear of that soon;
   * another server that does not answer keeps nobody waiting for long.
 
 Needs what scripts/fedlab.py needs. Takes about three minutes.
@@ -145,7 +146,7 @@ def scenario(hs, peers):
     cas = hs.register("cas")
     pool_rooms = list(pool.map(lambda room: ok(hs, "POST", f"{API}/join/{q(room)}", {}, cas[1]), rooms))
     assert len(pool_rooms) == joined(cas[0]) == ROOMS
-    thread = threading.Thread(target=deactivate, args=("cas", cas[1], False))
+    thread = threading.Thread(target=deactivate, args=("cas", cas[1], True))
     thread.start()
     assert wait_for(lambda: joined(cas[0]) < ROOMS - 5, 30, 0.01)
     ok(hs, "PUT", f"/_synapse/admin/v2/users/{q(cas[0])}", {"deactivated": False}, op)
@@ -153,6 +154,8 @@ def scenario(hs, peers):
     still = joined(cas[0])
     time.sleep(1)
     check(0 < still == joined(cas[0]) and unfinished() == [], f"it stays in the rest ({still})")
+    named = lambda: int(hs.query(f"SELECT count(*) FROM room_memberships WHERE user_id = '{cas[0]}' AND membership = 'join' AND display_name IS NOT NULL")[0][0])
+    check(wait_for(lambda: named() == 0, 10, 0.2) and joined(cas[0]) == still, f"without the name that was erased ({named()} still have it)")
 
     print("\n== another server does not answer")
     asked = []

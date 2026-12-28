@@ -467,6 +467,15 @@ pub(super) static TABLES: &[Table] = &[
         &[text("user_id"), flag("erase"), int("since_ts")],
     ),
     plain(
+        "unfinished_profiles",
+        &[
+            text("user_id"),
+            int("events_at"),
+            int("change_no"),
+            int("since_ts"),
+        ],
+    ),
+    plain(
         "gone_rooms",
         &[
             text("user_id"),

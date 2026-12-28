@@ -300,6 +300,7 @@ impl Services {
         // been shown any of it.
         let written: Result<()> = async {
             // --- creator join ---------------------------------------------------------------
+            let turn = self.profile_turn(&creator).await;
             let member_content = self.member_content_for(&creator, "join", None).await?;
             self.send_local_event_locked(
                 &mut ctx,
@@ -312,6 +313,7 @@ impl Services {
                 .content(&member_content)?,
             )
             .await?;
+            drop(turn);
 
             // --- power levels ---------------------------------------------------------------
             let mut pl = default_power_levels(&creator, &rules);

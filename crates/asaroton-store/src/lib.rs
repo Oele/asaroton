@@ -192,12 +192,17 @@ pub trait UserStore:
         new: &str,
         credential_version: i64,
     ) -> Result<()>;
+    /// Notes with it that the rooms of the user are to have it too, for
+    /// [`unfinished_profiles`](Self::unfinished_profiles).
     async fn set_profile(
         &self,
         user_id: &UserId,
         display_name: Option<Option<&str>>,
         avatar_url: Option<Option<&str>>,
     ) -> Result<()>;
+    async fn unfinished_profiles(&self) -> Result<Vec<UnfinishedProfile>>;
+    /// All rooms have this one. `false` when the profile was changed again meanwhile.
+    async fn profile_finished(&self, profile: &UnfinishedProfile) -> Result<bool>;
     /// Set (`Some`) or remove (`None`) one custom profile field.
     async fn set_profile_field(
         &self,

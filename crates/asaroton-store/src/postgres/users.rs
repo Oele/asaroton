@@ -12,13 +12,14 @@ use crate::types::RegisteredAccount;
 use crate::{
     AccessToken, DeletedDevices, Device, Erasure, Error, KeyNews, NewDeviceSession, NewUser,
     OauthAdminAccessState, RefreshRotation, RefreshToken, RegistrationEmail, Result, RotatedTokens,
-    SignOut, TokenGrant, Ts, UnfinishedDeparture, User, UserListQuery, UserStore, now_ts,
+    SignOut, TokenGrant, Ts, UnfinishedDeparture, UnfinishedProfile, User, UserListQuery,
+    UserStore, now_ts,
 };
 use crate::{OAUTH_ADMIN_SCOPE, SyncStream as Stream, has_oauth_admin_scope};
 
 use crate::account_rows::{
     DEVICE_COLUMNS, DeviceRow, TOKEN_COLUMNS, TokenRow, USER_COLUMNS, UserRow, decode_departure,
-    erasures,
+    decode_unfinished_profile, erasures,
 };
 
 fn trusted_oauth_client(client_id: &str, trusted_clients: &[String]) -> bool {
@@ -827,21 +828,61 @@ impl UserStore for PostgresStore {
         display_name: Option<Option<&str>>,
         avatar_url: Option<Option<&str>>,
     ) -> Result<()> {
-        if let Some(name) = display_name {
-            sqlx::query("UPDATE users SET display_name = $2 WHERE user_id = $1")
-                .bind(user_id.as_str())
-                .bind(name)
-                .execute(&self.pool)
-                .await?;
+        if display_name.is_none() && avatar_url.is_none() {
+            return Ok(());
         }
-        if let Some(url) = avatar_url {
-            sqlx::query("UPDATE users SET avatar_url = $2 WHERE user_id = $1")
-                .bind(user_id.as_str())
-                .bind(url)
-                .execute(&self.pool)
-                .await?;
-        }
+        let mut tx = self.begin().await?;
+        sqlx::query(
+            "UPDATE users SET display_name = CASE WHEN $2 THEN $3 ELSE display_name END,
+                              avatar_url = CASE WHEN $4 THEN $5 ELSE avatar_url END
+             WHERE user_id = $1",
+        )
+        .bind(user_id.as_str())
+        .bind(display_name.is_some())
+        .bind(display_name.flatten())
+        .bind(avatar_url.is_some())
+        .bind(avatar_url.flatten())
+        .execute(&mut *tx)
+        .await?;
+        // The last position that was given out: an event that is being written now counts as one
+        // from before.
+        sqlx::query(
+            "INSERT INTO unfinished_profiles (user_id, events_at, change_no, since_ts)
+                 SELECT user_id, (SELECT last_value FROM events_stream_seq), 1, $2
+                   FROM users WHERE user_id = $1
+                 ON CONFLICT (user_id) DO UPDATE SET events_at = EXCLUDED.events_at,
+                        change_no = unfinished_profiles.change_no + 1, since_ts = EXCLUDED.since_ts",
+        )
+        .bind(user_id.as_str())
+        .bind(now_ts())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         Ok(())
+    }
+
+    async fn unfinished_profiles(&self) -> Result<Vec<UnfinishedProfile>> {
+        let rows = sqlx::query_as(
+            "SELECT user_id, events_at, change_no, since_ts FROM unfinished_profiles
+             ORDER BY since_ts, user_id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(decode_unfinished_profile).collect()
+    }
+
+    async fn profile_finished(&self, profile: &UnfinishedProfile) -> Result<bool> {
+        let done = sqlx::query(
+            "DELETE FROM unfinished_profiles
+             WHERE user_id = $1 AND events_at = $2 AND change_no = $3 AND since_ts = $4",
+        )
+        .bind(profile.user_id.as_str())
+        .bind(profile.events_at)
+        .bind(profile.change_no)
+        .bind(profile.since_ts)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() == 1)
     }
 
     async fn deactivate_account(

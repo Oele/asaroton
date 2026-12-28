@@ -1,7 +1,8 @@
 //! State resolution takes a user of this server out of a room, and their leave is stored with the
-//! event that brought it about. Every database has to come to the same end (tracker #483).
+//! event that brought it about. Every database has to come to the same end (tracker #483). So it has
+//! with what a new name or picture leaves to be done in the rooms (tracker #724).
 use asaroton_core::{Pdu, SigningKey, builder::PduBuilder, room_version};
-use asaroton_store::{CurrentStateDelta, EventState, PersistEvent, RoomInfo, Store};
+use asaroton_store::{CurrentStateDelta, EventState, NewUser, PersistEvent, RoomInfo, Store};
 use ruma::{
     RoomId, RoomVersionId, UserId,
     events::{StateEventType, TimelineEventType, room::member::MembershipState},
@@ -56,6 +57,80 @@ pub(crate) async fn check(db: &dyn Store) {
     take_out(db, room_id!("!several:example.org"), true).await;
     what_changed(db, room_id!("!noted:example.org")).await;
     replaced(db, room_id!("!replaced:example.org")).await;
+    new_name(db, room_id!("!named:example.org")).await;
+}
+
+/// A new name or picture is noted with where the events are, until the last change is done.
+async fn new_name(db: &dyn Store, room: &RoomId) {
+    let zoe = user_id!("@zoe:example.org");
+    let nobody = user_id!("@nobody:example.org");
+    db.create_user(NewUser {
+        user_id: zoe.to_owned(),
+        password_hash: None,
+        display_name: Some("Zoe".to_owned()),
+        is_admin: false,
+        is_guest: false,
+        appservice_id: None,
+    })
+    .await
+    .unwrap();
+    let info = RoomInfo {
+        room_id: room.to_owned(),
+        room_version: RoomVersionId::V10,
+        creator: Some(zoe.to_owned()),
+        is_public: false,
+        created_ts: 1,
+    };
+    assert!(db.create_room(info).await.unwrap());
+    let said = async |depth| {
+        let topic = json!({ "topic": depth });
+        let pdu = state(room, zoe, "m.room.topic", "", &topic, depth);
+        let event = PersistEvent {
+            state: EventState::Outlier,
+            current_state_delta: None,
+            ..write(&pdu, 0, CurrentStateDelta::default())
+        };
+        db.persist_event(event).await.unwrap().stream_ordering
+    };
+    let none = asaroton_store::UnfinishedProfile {
+        user_id: nobody.to_owned(),
+        events_at: 0,
+        change_no: 1,
+        since_ts: 0,
+    };
+    let unfinished = async || db.unfinished_profiles().await.unwrap();
+    let field = json!("a");
+    db.set_profile_field(zoe, "org.example.a", Some(&field))
+        .await
+        .unwrap();
+    db.set_profile(zoe, None, None).await.unwrap();
+    db.set_profile(nobody, Some(Some("A")), None).await.unwrap();
+    assert_eq!(unfinished().await, []);
+    assert!(!db.profile_finished(&none).await.unwrap());
+
+    let before = said(1).await;
+    db.set_profile(zoe, Some(Some("Z")), None).await.unwrap();
+    let after = said(2).await;
+    let first = unfinished().await;
+    assert_eq!(first.len(), 1);
+    assert_eq!((&*first[0].user_id, first[0].change_no), (zoe, 1));
+    assert!((before..after).contains(&first[0].events_at));
+    assert!(first[0].since_ts > 0);
+
+    let url = "mxc://example.org/a";
+    db.set_profile(zoe, None, Some(Some(url))).await.unwrap();
+    let last = said(3).await;
+    let second = unfinished().await;
+    assert_eq!((second.len(), second[0].change_no), (1, 2));
+    assert!((after..last).contains(&second[0].events_at));
+    let user = db.get_user(zoe).await.unwrap().unwrap();
+    assert_eq!(user.display_name.as_deref(), Some("Z"));
+    assert_eq!(user.avatar_url.as_deref(), Some(url));
+    // What was done for the first change is not done for the second.
+    assert!(!db.profile_finished(&first[0]).await.unwrap());
+    assert_eq!(unfinished().await, second);
+    assert!(db.profile_finished(&second[0]).await.unwrap());
+    assert_eq!(unfinished().await, []);
 }
 
 /// What a state event replaced is found by the state before it, wherever that was set.

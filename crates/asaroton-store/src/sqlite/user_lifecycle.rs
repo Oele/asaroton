@@ -8,8 +8,9 @@ use super::{
     SqliteStore, accounts::record_news_of_deleted, room_directory::search_pattern, streams::advance,
 };
 use crate::{
-    DeletedDevices, Erasure, Error, Result, SyncStream, UnfinishedDeparture, User, UserListQuery,
-    account_rows::{USER_COLUMNS, UserRow, decode_departure, erasures},
+    DeletedDevices, Erasure, Error, Result, SyncStream, UnfinishedDeparture, UnfinishedProfile,
+    User, UserListQuery,
+    account_rows::{USER_COLUMNS, UserRow, decode_departure, decode_unfinished_profile, erasures},
     now_ts,
 };
 
@@ -23,6 +24,7 @@ impl SqliteStore {
         if display_name.is_none() && avatar_url.is_none() {
             return Ok(());
         }
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             "UPDATE users SET display_name = CASE WHEN ? THEN ? ELSE display_name END,
                               avatar_url = CASE WHEN ? THEN ? ELSE avatar_url END WHERE user_id = ?",
@@ -32,9 +34,45 @@ impl SqliteStore {
         .bind(avatar_url.is_some())
         .bind(avatar_url.flatten())
         .bind(user_id.as_str())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO unfinished_profiles (user_id, events_at, change_no, since_ts)
+                 SELECT user_id, (SELECT live FROM event_stream_positions WHERE singleton = 1), 1, ?2
+                   FROM users WHERE user_id = ?1
+                 ON CONFLICT (user_id) DO UPDATE SET events_at = excluded.events_at,
+                        change_no = unfinished_profiles.change_no + 1, since_ts = excluded.since_ts",
+        )
+        .bind(user_id.as_str())
+        .bind(now_ts())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn unfinished_profiles(&self) -> Result<Vec<UnfinishedProfile>> {
+        let rows = sqlx::query_as(
+            "SELECT user_id, events_at, change_no, since_ts FROM unfinished_profiles
+             ORDER BY since_ts, user_id",
+        )
+        .fetch_all(&self.readers)
+        .await?;
+        rows.into_iter().map(decode_unfinished_profile).collect()
+    }
+
+    pub async fn profile_finished(&self, profile: &UnfinishedProfile) -> Result<bool> {
+        let done = sqlx::query(
+            "DELETE FROM unfinished_profiles
+             WHERE user_id = ? AND events_at = ? AND change_no = ? AND since_ts = ?",
+        )
+        .bind(profile.user_id.as_str())
+        .bind(profile.events_at)
+        .bind(profile.change_no)
+        .bind(profile.since_ts)
         .execute(&self.writer)
         .await?;
-        Ok(())
+        Ok(done.rows_affected() == 1)
     }
 
     pub async fn set_profile_field(

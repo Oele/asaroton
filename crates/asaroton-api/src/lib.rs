@@ -49,8 +49,8 @@ impl std::fmt::Debug for App {
 }
 
 impl std::ops::Deref for App {
-    type Target = Services;
-    fn deref(&self) -> &Services {
+    type Target = Arc<Services>;
+    fn deref(&self) -> &Arc<Services> {
         &self.services
     }
 }

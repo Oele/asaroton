@@ -4,7 +4,7 @@ use ruma::{OwnedDeviceId, OwnedUserId};
 
 use crate::{
     AccessToken, Device, Erasure, Error, Result, StreamOrdering, TokenGrant, Ts,
-    UnfinishedDeparture, User,
+    UnfinishedDeparture, UnfinishedProfile, User,
 };
 
 #[derive(sqlx::FromRow)]
@@ -189,6 +189,19 @@ pub(crate) fn decode_departure(
         user_id: OwnedUserId::try_from(user)
             .map_err(|e| Error::Corrupt(format!("unfinished_departures.user_id: {e}")))?,
         erase,
+        since_ts,
+    })
+}
+
+/// A row of `unfinished_profiles`: user, where the events were, number, since when.
+pub(crate) fn decode_unfinished_profile(
+    (user, events_at, change_no, since_ts): (String, StreamOrdering, i64, Ts),
+) -> Result<UnfinishedProfile> {
+    Ok(UnfinishedProfile {
+        user_id: OwnedUserId::try_from(user)
+            .map_err(|e| Error::Corrupt(format!("unfinished_profiles.user_id: {e}")))?,
+        events_at,
+        change_no,
         since_ts,
     })
 }

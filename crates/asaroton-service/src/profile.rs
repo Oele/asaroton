@@ -1,9 +1,27 @@
 //! Profiles (display name, avatar), propagated to the user's membership events.
+//!
+//! A change of the name or the picture notes that the user's rooms are to have it as well: see
+//! `unfinished.rs`.
 
-use asaroton_store::{MAX_AVATAR_URL_BYTES, MAX_DISPLAY_NAME_CHARS, User};
-use ruma::{UserId, api::error::ErrorKind, events::room::member::MembershipState};
+use std::sync::Arc;
 
-use crate::{Error, Result, Services};
+use asaroton_core::Pdu;
+use asaroton_store::{
+    MAX_AVATAR_URL_BYTES, MAX_DISPLAY_NAME_CHARS, Membership, Ts, UnfinishedProfile, User,
+};
+use ruma::{
+    UserId,
+    api::error::ErrorKind,
+    events::{TimelineEventType, room::member::MembershipState},
+};
+use tokio::sync::Notify;
+
+use crate::{
+    Error, Result, Services,
+    rooms::LocalEvent,
+    txn::TxnTurn,
+    unfinished::{self, Unfinished},
+};
 
 /// A whole profile stays below this, as `GET /profile/{userId}` gives it.
 pub const MAX_PROFILE_BYTES: usize = 64 * 1024;
@@ -47,29 +65,44 @@ pub fn check_name_and_picture(name: Option<&str>, url: Option<&str>) -> Result<(
 }
 
 impl Services {
-    pub async fn set_display_name(&self, user_id: &UserId, name: Option<&str>) -> Result<()> {
+    /// To be held while the profile changes, and from reading it for a member event until that is
+    /// stored: whether a room has the profile is told by which of the two came last. Whoever
+    /// holds it takes no lock of a room any more.
+    pub(crate) async fn profile_turn(&self, user_id: &UserId) -> TxnTurn {
+        self.txn_turn(user_id, None, "profile").await
+    }
+
+    pub async fn set_display_name(
+        self: &Arc<Self>,
+        user_id: &UserId,
+        name: Option<&str>,
+    ) -> Result<()> {
         check_name_and_picture(name, None)?;
         {
-            let _turn = self.txn_turn(user_id, None, "profile").await;
+            let _turn = self.profile_turn(user_id).await;
             self.check_profile_size(user_id, |user| user.display_name = name.map(str::to_owned))
                 .await?;
             self.store.set_profile(user_id, Some(name), None).await?;
         }
         self.profile_changed(user_id, "displayname").await;
-        self.propagate_profile(user_id).await;
+        self.finish_now::<UnfinishedProfile>(user_id).await;
         Ok(())
     }
 
-    pub async fn set_avatar_url(&self, user_id: &UserId, url: Option<&str>) -> Result<()> {
+    pub async fn set_avatar_url(
+        self: &Arc<Self>,
+        user_id: &UserId,
+        url: Option<&str>,
+    ) -> Result<()> {
         check_name_and_picture(None, url)?;
         {
-            let _turn = self.txn_turn(user_id, None, "profile").await;
+            let _turn = self.profile_turn(user_id).await;
             self.check_profile_size(user_id, |user| user.avatar_url = url.map(str::to_owned))
                 .await?;
             self.store.set_profile(user_id, None, Some(url)).await?;
         }
         self.profile_changed(user_id, "avatar_url").await;
-        self.propagate_profile(user_id).await;
+        self.finish_now::<UnfinishedProfile>(user_id).await;
         Ok(())
     }
 
@@ -81,7 +114,7 @@ impl Services {
         value: Option<&serde_json::Value>,
     ) -> Result<()> {
         {
-            let _turn = self.txn_turn(user_id, None, "profile").await;
+            let _turn = self.profile_turn(user_id).await;
             if let Some(value) = value {
                 self.check_profile_size(user_id, |user| {
                     user.profile_fields.insert(key.to_owned(), value.clone());
@@ -122,9 +155,12 @@ impl Services {
             return Ok(());
         };
         // Also when there seems to be neither: an address that is too long is not read.
-        self.store
-            .set_profile(user_id, Some(None), Some(None))
-            .await?;
+        {
+            let _turn = self.profile_turn(user_id).await;
+            self.store
+                .set_profile(user_id, Some(None), Some(None))
+                .await?;
+        }
         if user.display_name.is_some() {
             self.profile_changed(user_id, "displayname").await;
         }
@@ -156,38 +192,113 @@ impl Services {
         }
     }
 
-    /// Send an updated join event in every joined room. Failures in one room (for example a
-    /// room where the user may no longer send events) do not block the others.
-    pub(crate) async fn propagate_profile(&self, user_id: &UserId) {
-        let Ok(rooms) = self.store.rooms_for_user(user_id, "join").await else {
-            return;
-        };
-        for room_id in rooms {
-            // Sent directly: the membership logic treats a join of an already joined user as
-            // idempotent and would return the existing event.
-            let result = async {
-                let content = self.member_content_for(user_id, "join", None).await?;
-                let _guard = self.lock_room(&room_id).await;
-                let mut ctx = self.room_context(&room_id, &[user_id]).await?;
-                // They may have left since the rooms were read, and a join would put them back.
-                if ctx.membership(user_id)? != Some(MembershipState::Join) {
-                    return Ok(());
-                }
-                let ev = crate::rooms::LocalEvent::new(
-                    room_id.clone(),
-                    user_id.to_owned(),
-                    ruma::events::TimelineEventType::RoomMember,
-                )
-                .state_key(user_id.as_str())
-                .content(&content)?;
-                self.send_local_event_locked(&mut ctx, ev).await.map(drop)
+    /// The rooms that the user is in and that do not have this profile yet.
+    async fn rooms_without(&self, profile: &UnfinishedProfile) -> Result<Vec<Membership>> {
+        let mut rooms = self.store.memberships_for_user(&profile.user_id).await?;
+        rooms.retain(|m| {
+            m.membership == MembershipState::Join && m.stream_ordering <= profile.events_at
+        });
+        Ok(rooms)
+    }
+
+    async fn finish_profile(&self, user_id: &UserId) -> Result<bool> {
+        loop {
+            let unfinished = self.store.unfinished_profiles().await?;
+            let Some(profile) = unfinished.into_iter().find(|p| p.user_id == user_id) else {
+                return Ok(true);
+            };
+            // A deactivated account leaves its rooms first, and needs no other name in those.
+            let leaving = self.store.unfinished_departures().await?;
+            if leaving.iter().any(|d| d.user_id == user_id) {
+                return Ok(true);
             }
-            .await;
-            if let Err(e) = result {
-                tracing::warn!(%room_id, error = %e, "profile propagation failed");
+            let mut failed = false;
+            for member in self.rooms_without(&profile).await? {
+                let Some(_write) = self.closing.own_write() else {
+                    return Ok(false);
+                };
+                let room_id = &member.room_id;
+                match self.send_profile(&member).await {
+                    Ok(()) => {}
+                    Err(error) if error.is_refusal() => {
+                        tracing::info!(%user_id, %room_id, %error, "a room does not take a new name or picture");
+                    }
+                    Err(error) => {
+                        tracing::warn!(%user_id, %room_id, %error, "a new name or picture is not in this room yet");
+                        failed = true;
+                    }
+                }
+            }
+            if failed {
+                return Ok(false);
+            }
+            // Not when it changed again meanwhile: then the rooms get that one.
+            if self.store.profile_finished(&profile).await? {
+                return Ok(true);
             }
         }
     }
+
+    /// Sends the user's profile as it is now to a room that they are in.
+    async fn send_profile(&self, member: &Membership) -> Result<()> {
+        let (room_id, user_id) = (&member.room_id, &*member.user_id);
+        let _guard = self.lock_room(room_id).await;
+        let _turn = self.profile_turn(user_id).await;
+        let mut ctx = self.room_context(room_id, &[user_id]).await?;
+        // They may have left since the rooms were read, and a join would put them back. Or they
+        // have chosen another name for this room alone.
+        if ctx.member(user_id)?.map(Pdu::event_id) != Some(&*member.event_id) {
+            return Ok(());
+        }
+        // Sent directly: the membership logic treats a join of an already joined user as
+        // idempotent and would return the existing event.
+        let content = self.member_content_for(user_id, "join", None).await?;
+        let ev = LocalEvent::new(
+            room_id.clone(),
+            user_id.to_owned(),
+            TimelineEventType::RoomMember,
+        )
+        .state_key(user_id.as_str())
+        .content(&content)?;
+        self.send_local_event_locked(&mut ctx, ev).await.map(drop)
+    }
+}
+
+impl Unfinished for UnfinishedProfile {
+    const WHAT: &'static str = "new name or picture";
+
+    fn user_id(&self) -> &UserId {
+        &self.user_id
+    }
+
+    fn since_ts(&self) -> Ts {
+        self.since_ts
+    }
+
+    fn wake(services: &Services) -> &Notify {
+        &services.profiles_wake
+    }
+
+    async fn all(services: &Services) -> Result<Vec<Self>> {
+        Ok(services.store.unfinished_profiles().await?)
+    }
+
+    async fn go_on(services: &Services, user_id: &UserId) -> Result<bool> {
+        services.finish_profile(user_id).await
+    }
+
+    async fn give_up(&self, services: &Services) -> Result<()> {
+        for m in services.rooms_without(self).await? {
+            tracing::warn!(user_id = %self.user_id, room_id = %m.room_id, "a room has an old name or picture of a user, which is not tried again");
+        }
+        services.store.profile_finished(self).await?;
+        Ok(())
+    }
+}
+
+/// Finishes the changes of a name or picture that are not in all rooms yet.
+pub fn start_worker(services: Arc<Services>) {
+    unfinished::start_worker::<UnfinishedProfile>(services);
 }
 
 #[cfg(test)]

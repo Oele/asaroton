@@ -1134,6 +1134,18 @@ pub struct UnfinishedDeparture {
     pub since_ts: Ts,
 }
 
+/// A user whose new name or picture is not in all their rooms yet.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnfinishedProfile {
+    pub user_id: OwnedUserId,
+    /// Where the events were at the change. A member event of the user up to here is from before.
+    pub events_at: StreamOrdering,
+    /// Goes up with each change, until all is done.
+    pub change_no: i64,
+    /// When the last change was.
+    pub since_ts: Ts,
+}
+
 /// Membership requirement at push delivery time.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PushRecipient {

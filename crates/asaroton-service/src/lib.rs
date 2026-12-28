@@ -65,6 +65,7 @@ pub mod thread_subscriptions;
 pub mod threepid;
 pub mod txn;
 pub mod typing;
+mod unfinished;
 pub mod whole_states;
 
 use std::sync::Arc;
@@ -121,6 +122,7 @@ pub struct Services {
     pub background_wake: tokio::sync::Notify,
     pub renewal_wake: tokio::sync::Notify,
     pub(crate) departures_wake: tokio::sync::Notify,
+    pub(crate) profiles_wake: tokio::sync::Notify,
     /// What a stop of the server asks of the requests under way.
     pub closing: closing::Closing,
     pub typing: typing::TypingState,
@@ -303,6 +305,7 @@ impl Services {
             background_wake: tokio::sync::Notify::new(),
             renewal_wake: tokio::sync::Notify::new(),
             departures_wake: tokio::sync::Notify::new(),
+            profiles_wake: tokio::sync::Notify::new(),
             closing: closing::Closing::new(),
             typing: typing::TypingState::default(),
             presence: presence::PresenceMap::default(),

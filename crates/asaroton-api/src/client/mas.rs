@@ -228,7 +228,7 @@ pub async fn reactivate_user(
         async {
             require_mas(&services, &headers)?;
             let u = existing_user(&services, body_str(&body, "localpart")?).await?;
-            services.store.set_deactivated(&u.user_id, false).await?;
+            services.reactivate(&u.user_id).await?;
             Ok((StatusCode::OK, json!({})))
         }
         .await,

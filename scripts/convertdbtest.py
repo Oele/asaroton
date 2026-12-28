@@ -9,7 +9,8 @@ Checked after every move:
   * search finds old messages, relations and redactions hold, a repeated transaction ID gives the
     same event, the room's alias, filters, push rules, one-time keys and key backup are there
   * media can be downloaded, the password still logs in, the signing key is the same
-  * a message for a server that was unreachable is delivered from the new database
+  * a message for a server that was unreachable is delivered from the new database, and a new name
+    that was not in the user's rooms yet comes there
 And: the command refuses a database with content in it and a source in use, but waits a moment for
 connections that are about to go; the server refuses the target of a conversion that did not finish.
 """
@@ -20,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -152,9 +154,14 @@ class Scene:
         check(wait_for(lambda: len(self.peer.requests()) > at_peer, 20, 0.1), "the other server hangs up")
 
     def reachable(self):
-        """The other server works again, with Asaroton stopped: from here on it takes what it gets."""
+        """The other server works again, with Asaroton stopped: from here on it takes what it gets.
+        Bob's new name was stored, and is not in his room yet."""
         self.peer.script.clear()
         self.at_peer = len(self.peer.requests())
+        bob = f"WHERE user_id = '{self.bob['user_id']}'"
+        self.hs.query(f"UPDATE users SET display_name = 'Bob {self.moves}' {bob}")
+        self.hs.query(f"INSERT INTO unfinished_profiles (user_id, events_at, change_no, since_ts)"
+                      f" SELECT user_id, (SELECT MAX(stream_ordering) FROM events), 1, {int(time.time() * 1000)} FROM users {bob}")
 
     def after(self, where):
         hs, a, b, n = self.hs, self.a, self.b, self.moves
@@ -169,7 +176,7 @@ class Scene:
                  if event["type"] == "org.example.move"]
         say(moved == [{"move": n}], "changed account data arrives")
         echo = [event.get("unsigned", {}).get("transaction_id")
-                for event in ours["rooms"]["join"][self.room]["timeline"]["events"]]
+                for event in ours["rooms"]["join"][self.room]["timeline"]["events"] if event["type"] == "m.room.message"]
         say(echo == [f"m{n}-{m}" for m in range(3)], f"the sender sees its transaction IDs ({echo})")
         again = send(hs, a, self.room, self.waiting[0], f"m{n}-0")
         say(again == self.repeated[0], "a repeated request gives the same event")
@@ -213,6 +220,9 @@ class Scene:
                    for pdu in request["body"]["pdus"]]
             return set(self.waiting) <= set(got)
         say(wait_for(delivered, 60, 0.2), "what waited for the unreachable server is delivered")
+        member = f"/rooms/{q(self.room)}/state/m.room.member/{q(self.bob['user_id'])}"
+        say(wait_for(lambda: request(hs, "GET", member, a).get("displayname") == f"Bob {n}", 20, 0.2)
+            and hs.query("SELECT count(*) FROM unfinished_profiles") == [["0"]], "a new name that was not in its room yet comes there")
 
 
 def refusals(hs, storage, filled):

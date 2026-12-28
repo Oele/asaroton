@@ -259,7 +259,7 @@ pub async fn put_user(
             match body.get("deactivated").and_then(Value::as_bool) {
                 Some(true) => services.services.deactivate(&user_id, false).await?,
                 Some(false) if !created => {
-                    services.store.set_deactivated(&user_id, false).await?;
+                    services.reactivate(&user_id).await?;
                 }
                 _ => {}
             }

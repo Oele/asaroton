@@ -1,26 +1,19 @@
 //! What is still to be done for an account once it is deactivated: its rooms to leave, and with
 //! an erasure its data to delete.
 //!
-//! The deactivation is one transaction, which also notes that this is to be done. The request
-//! that asked for it goes on with it at once. A worker does what is left then: the server was
-//! stopped halfway, or something failed.
+//! The deactivation is one transaction, which also notes that this is to be done: see
+//! `unfinished.rs`.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::sync::Arc;
 
-use asaroton_store::{Membership, UnfinishedDeparture, now_ts};
-use ruma::{OwnedUserId, UserId, events::room::member::MembershipState};
+use asaroton_store::{Membership, Ts, UnfinishedDeparture, now_ts};
+use ruma::{UserId, events::room::member::MembershipState};
+use tokio::sync::Notify;
 
-use crate::{Result, Services, keep_going::keep_going};
-
-/// How long the request waits for it. Longer only when other servers keep it waiting, or with
-/// very many rooms: it then goes on without the request.
-const ASKED_WITHIN: Duration = Duration::from_secs(20);
-/// How long the worker waits before it tries again; twice as long each time.
-const RETRY: Duration = Duration::from_secs(10);
-const LONGEST_RETRY: Duration = Duration::from_secs(3600);
-/// A room that this often and for this long could not be left stays as it is.
-const TRIES: u32 = 3;
-const TRIED_FOR_MS: i64 = 24 * 3600 * 1000;
+use crate::{
+    Result, Services,
+    unfinished::{self, Unfinished},
+};
 
 impl Services {
     /// Deactivate an account: no more logins, all sessions gone, its delayed events cancelled,
@@ -42,24 +35,15 @@ impl Services {
             .await;
         // Whoever asked for this can no longer log in to ask again. So what goes wrong from
         // here on is for the worker, and no reason to say that it was not done.
-        let (services, user) = (Arc::clone(self), user_id.to_owned());
-        let rest = tokio::spawn(async move {
-            if !services.go_on_with_departure(&user).await {
-                services.departures_wake.notify_one();
-            }
-        });
-        let _ = tokio::time::timeout(ASKED_WITHIN, rest).await;
+        self.finish_now::<UnfinishedDeparture>(user_id).await;
         Ok(())
     }
 
-    /// Whether nothing is left to be done for this account.
-    async fn go_on_with_departure(&self, user_id: &UserId) -> bool {
-        // The request and the worker do not do the same twice.
-        let _turn = self.txn_turn(user_id, None, "departure").await;
-        self.finish_departure(user_id).await.unwrap_or_else(|error| {
-            tracing::warn!(%user_id, %error, "a deactivation is not finished yet; this will be retried");
-            false
-        })
+    /// Gives a deactivated account back. The rooms that it did not leave yet stay.
+    pub async fn reactivate(&self, user_id: &UserId) -> Result<()> {
+        self.store.set_deactivated(user_id, false).await?;
+        self.profiles_wake.notify_one();
+        Ok(())
     }
 
     async fn finish_departure(&self, user_id: &UserId) -> Result<bool> {
@@ -107,6 +91,7 @@ impl Services {
             // An administrator can give the account back at any moment.
             let account = self.store.get_user(user_id).await?;
             if !account.is_some_and(|account| account.is_deactivated) {
+                self.profiles_wake.notify_one();
                 return Ok(true);
             }
             if let Err(e) = self.leave_room(&m.room_id, user_id, None).await {
@@ -117,7 +102,7 @@ impl Services {
         if !self.open_memberships(user_id).await?.is_empty() {
             return Ok(false);
         }
-        self.store.departure_finished(&departure).await?;
+        self.departure_is_over(&departure).await?;
         Ok(true)
     }
 
@@ -137,68 +122,51 @@ impl Services {
         let user_id = &departure.user_id;
         if departure.erase {
             self.erase_data(user_id).await?;
-            self.propagate_profile(user_id).await;
         }
         for m in self.open_memberships(user_id).await? {
             tracing::warn!(%user_id, room_id = %m.room_id, membership = %m.membership, "a deactivated account could not leave a room, which is not tried again");
         }
-        Ok(self.store.departure_finished(departure).await?)
+        self.departure_is_over(departure).await
+    }
+
+    /// Rooms that it is still in are to get its name as it is now, none after an erasure. Until
+    /// here nobody saw to that.
+    async fn departure_is_over(&self, departure: &UnfinishedDeparture) -> Result<()> {
+        self.store.departure_finished(departure).await?;
+        self.profiles_wake.notify_one();
+        Ok(())
     }
 }
 
-/// Finishes the deactivations that are not, those from before the start first.
+impl Unfinished for UnfinishedDeparture {
+    const WHAT: &'static str = "deactivation";
+
+    fn user_id(&self) -> &UserId {
+        &self.user_id
+    }
+
+    fn since_ts(&self) -> Ts {
+        self.since_ts
+    }
+
+    fn wake(services: &Services) -> &Notify {
+        &services.departures_wake
+    }
+
+    async fn all(services: &Services) -> Result<Vec<Self>> {
+        Ok(services.store.unfinished_departures().await?)
+    }
+
+    async fn go_on(services: &Services, user_id: &UserId) -> Result<bool> {
+        services.finish_departure(user_id).await
+    }
+
+    async fn give_up(&self, services: &Services) -> Result<()> {
+        services.give_up_departure(self).await
+    }
+}
+
+/// Finishes the deactivations that are not.
 pub fn start_worker(services: Arc<Services>) {
-    keep_going("deactivations", services, |services| async move {
-        let mut tried: HashMap<OwnedUserId, u32> = HashMap::new();
-        let mut pause = RETRY;
-        loop {
-            let left = match services.store.unfinished_departures().await {
-                Ok(departures) => {
-                    let mut left = false;
-                    for departure in departures {
-                        left |= !take_up(&services, &departure, &mut tried).await;
-                    }
-                    left
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "looking up the unfinished deactivations will be retried");
-                    true
-                }
-            };
-            if services.closing.has_begun() {
-                return;
-            }
-            if !left {
-                tried.clear();
-                pause = LONGEST_RETRY;
-            }
-            tokio::select! {
-                () = services.departures_wake.notified() => pause = RETRY,
-                () = tokio::time::sleep(pause) => pause = (2 * pause).min(LONGEST_RETRY),
-            }
-        }
-    });
-}
-
-/// Whether this one needs no further look.
-async fn take_up(
-    services: &Services,
-    departure: &UnfinishedDeparture,
-    tried: &mut HashMap<OwnedUserId, u32>,
-) -> bool {
-    if services.go_on_with_departure(&departure.user_id).await {
-        return true;
-    }
-    let tries = tried.entry(departure.user_id.clone()).or_default();
-    *tries += 1;
-    if *tries < TRIES || now_ts() - departure.since_ts < TRIED_FOR_MS {
-        return false;
-    }
-    match services.give_up_departure(departure).await {
-        Ok(()) => true,
-        Err(error) => {
-            tracing::warn!(user_id = %departure.user_id, %error, "giving up on a deactivation failed");
-            false
-        }
-    }
+    unfinished::start_worker::<UnfinishedDeparture>(services);
 }

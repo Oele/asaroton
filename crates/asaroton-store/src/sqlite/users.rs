@@ -7,8 +7,8 @@ use super::SqliteStore;
 use crate::types::RegisteredAccount;
 use crate::{
     AccessToken, DeletedDevices, Device, Erasure, NewDeviceSession, NewUser, OauthAdminAccessState,
-    RefreshRotation, RefreshToken, RegistrationEmail, Result, SignOut, UnfinishedDeparture, User,
-    UserListQuery, UserStore,
+    RefreshRotation, RefreshToken, RegistrationEmail, Result, SignOut, UnfinishedDeparture,
+    UnfinishedProfile, User, UserListQuery, UserStore,
 };
 
 #[async_trait]
@@ -139,6 +139,14 @@ impl UserStore for SqliteStore {
         avatar_url: Option<Option<&str>>,
     ) -> Result<()> {
         Self::set_profile(self, user_id, display_name, avatar_url).await
+    }
+
+    async fn unfinished_profiles(&self) -> Result<Vec<UnfinishedProfile>> {
+        Self::unfinished_profiles(self).await
+    }
+
+    async fn profile_finished(&self, profile: &UnfinishedProfile) -> Result<bool> {
+        Self::profile_finished(self, profile).await
     }
 
     async fn set_profile_field(
