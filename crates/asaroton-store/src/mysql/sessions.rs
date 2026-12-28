@@ -13,7 +13,7 @@ use super::{
 use crate::{
     AccessToken, DeletedDevices, Device, Error, KeyNews, NewDeviceSession, RefreshToken, Result,
     SignOut, TokenGrant,
-    account_rows::{DeviceRow, TokenRow},
+    account_rows::{DeviceRow, TokenRow, name_sql},
     now_ts,
 };
 
@@ -22,11 +22,13 @@ mod oauth;
 pub(super) use devices::upsert as upsert_device;
 pub(super) use oauth::trusted_client;
 
-const DEVICE_SELECT: &str =
-    "SELECT CONVERT(u.user_id USING utf8mb4) AS user_id, CONVERT(d.device_id USING utf8mb4) AS device_id,
-            d.display_name, d.created_ts, d.last_seen_ts, d.last_seen_ip, d.last_seen_user_agent
+const DEVICE_SELECT: &str = concat!(
+    "SELECT CONVERT(u.user_id USING utf8mb4) AS user_id, CONVERT(d.device_id USING utf8mb4) AS device_id, ",
+    name_sql!("d.display_name"),
+    " AS display_name, d.created_ts, d.last_seen_ts, d.last_seen_ip, d.last_seen_user_agent
      FROM devices d JOIN users u ON u.id = d.user_pk
-     WHERE u.user_hash = UNHEX(SHA2(?, 256)) AND u.user_id = ?";
+     WHERE u.user_hash = UNHEX(SHA2(?, 256)) AND u.user_id = ?"
+);
 
 const ACCESS_SELECT: &str =
     "SELECT CONVERT(a.token USING utf8mb4) AS token, CONVERT(u.user_id USING utf8mb4) AS user_id,

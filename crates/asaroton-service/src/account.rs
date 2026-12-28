@@ -5,8 +5,8 @@ use asaroton_auth::{
     verify_password,
 };
 use asaroton_store::{
-    DeletedDevices, Device, KeyNews, NewDeviceSession, NewPassword, NewUser, RefreshRotation,
-    RegistrationEmail, SignOut, User, UserKeysChange, now_ts,
+    DeletedDevices, Device, KeyNews, MAX_DISPLAY_NAME_CHARS, NewDeviceSession, NewPassword,
+    NewUser, RefreshRotation, RegistrationEmail, SignOut, User, UserKeysChange, now_ts,
 };
 use ruma::{DeviceId, OwnedDeviceId, OwnedServerName, OwnedUserId, UserId};
 use sha2::{Digest, Sha256};
@@ -87,16 +87,30 @@ impl Session {
         }
     }
 
-    fn device_session<'a>(&'a self, display_name: Option<&'a str>) -> NewDeviceSession<'a> {
-        NewDeviceSession {
+    fn device_session<'a>(&'a self, display_name: Option<&'a str>) -> Result<NewDeviceSession<'a>> {
+        check_device_name(display_name)?;
+        Ok(NewDeviceSession {
             user_id: &self.user_id,
             device_id: &self.device_id,
             display_name,
             access_token: &self.access_token,
             access_expires_ts: self.expires_in_ms.map(|lifetime| now_ts() + lifetime),
             refresh_token: self.refresh_token.as_deref(),
-        }
+        })
     }
+}
+
+/// Refuses a name for a device that is too long. Whatever sets one does it too: this is for who
+/// first has something else to do.
+pub fn check_device_name(name: Option<&str>) -> Result<()> {
+    if name.is_some_and(|name| name.chars().nth(MAX_DISPLAY_NAME_CHARS).is_some()) {
+        return Err(Error::matrix(
+            ruma::api::error::ErrorKind::TooLarge,
+            http::StatusCode::BAD_REQUEST,
+            format!("The name of a device can have at most {MAX_DISPLAY_NAME_CHARS} characters."),
+        ));
+    }
+    Ok(())
 }
 
 /// Parameters for creating an account.
@@ -602,7 +616,7 @@ impl Services {
         let revoked = self
             .store
             .create_device_session_for_email(
-                session.device_session(initial_display_name),
+                session.device_session(initial_display_name)?,
                 &address,
                 version,
             )
@@ -648,7 +662,7 @@ impl Services {
             device_id.unwrap_or_else(generate_device_id),
             refreshable,
         );
-        let device = session.device_session(initial_display_name);
+        let device = session.device_session(initial_display_name)?;
         let revoked = match password_version {
             Some(version) => {
                 self.store
@@ -677,7 +691,7 @@ impl Services {
         let revoked = self
             .store
             .create_oauth_device_session(
-                session.device_session(display_name),
+                session.device_session(display_name)?,
                 client_id,
                 scope,
                 credential_version,
@@ -703,7 +717,7 @@ impl Services {
         let revoked = self
             .store
             .create_admin_oauth_device_session(
-                session.device_session(display_name),
+                session.device_session(display_name)?,
                 client_id,
                 scope,
                 credential_version,
@@ -850,6 +864,34 @@ impl Services {
         let gone = self.store.sign_out(user_id, &how, &servers).await?;
         self.devices_are_gone(user_id, &gone, &servers).await;
         Ok(())
+    }
+
+    /// Makes a device of a user of this server, without a session. Who follows the user's devices
+    /// hears of it.
+    pub async fn make_device(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+        name: Option<&str>,
+    ) -> Result<()> {
+        check_device_name(name)?;
+        self.store.create_device(user_id, device_id, name).await?;
+        self.notify_device_list_change(user_id, Some(device_id))
+            .await
+    }
+
+    /// Gives a device of a user of this server another name, or none. The name goes with the keys
+    /// of the device, so who follows the user's devices hears of that too.
+    pub async fn name_device(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+        name: Option<&str>,
+    ) -> Result<()> {
+        check_device_name(name)?;
+        self.store.update_device(user_id, device_id, name).await?;
+        self.notify_device_list_change(user_id, Some(device_id))
+            .await
     }
 
     /// Delete devices with their sessions and keys. Who has them in a list hears of it.

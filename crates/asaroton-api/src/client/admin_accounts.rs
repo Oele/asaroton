@@ -419,8 +419,7 @@ async fn update_device(
                     }
                 };
                 if name != current.display_name.as_deref() {
-                    s.store.update_device(&id, &device, name).await?;
-                    s.notify_device_list_change(&id, Some(&device)).await?;
+                    s.name_device(&id, &device, name).await?;
                 }
             }
             Ok((StatusCode::OK, json!({})))

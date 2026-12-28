@@ -5,7 +5,7 @@ use asaroton_store::PostgresStore;
 use ruma::{server_name, user_id};
 
 use super::{
-    list::{MOST_BYTES, MOST_DEVICES},
+    list::{MOST_BYTES, MOST_DEVICES, usable},
     *,
 };
 use crate::{FederationConfig, join::resident_tests::config};
@@ -31,6 +31,23 @@ fn requests_that_fail_in_one_outage_count_once() {
     }
     reach.note(asked, true);
     assert_eq!(rest(), None);
+}
+
+#[test]
+fn a_device_is_taken_whatever_its_name() {
+    let named = |outside: Option<&str>, inside: &str| {
+        let mut keys = keys("D", 40);
+        keys["unsigned"] = json!({ "device_display_name": inside, "other": 1 });
+        usable(user(), Some("D"), outside, &keys).unwrap()["unsigned"].take()
+    };
+    let is = |name: &str| json!({ "device_display_name": name });
+    let longest = "É".repeat(asaroton_store::MAX_DISPLAY_NAME_CHARS);
+    assert_eq!(named(None, &longest), is(&longest));
+    for longer in [format!("{longest}x"), longest.repeat(1000)] {
+        assert_eq!(named(None, &longer), is(&longest));
+        assert_eq!(named(Some(&longer), "short"), is(&longest));
+    }
+    assert_eq!(named(None, "Ann's\0 phone"), is("Ann's phone"));
 }
 
 /// A server with the list of [`user`] as an older build kept it, which has `devices` in it.

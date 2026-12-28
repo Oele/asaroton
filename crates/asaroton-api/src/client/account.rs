@@ -7,7 +7,9 @@ use asaroton_auth::{
 };
 use asaroton_service::{
     Services,
-    account::{Registration, registration_invitation_digest, uia_request_digest},
+    account::{
+        Registration, check_device_name, registration_invitation_digest, uia_request_digest,
+    },
     profile::{MAX_PROFILE_BYTES, profile_too_large},
     remote_profiles::Freshness,
 };
@@ -165,6 +167,7 @@ async fn register_account(
 ) -> Result<register::v3::Response> {
     let body = req.body;
     check_device_id(body.device_id.as_deref())?;
+    check_device_name(body.initial_device_display_name.as_deref())?;
 
     // With delegated authentication only appservices register users here.
     if services.mas.is_some() && body.login_type != Some(register::LoginType::ApplicationService) {
@@ -902,41 +905,18 @@ pub async fn update_device(
 ) -> Result<axum::response::Response> {
     use axum::response::IntoResponse as _;
     let user_id = &req.sender()?.user_id;
-    match services
-        .store
-        .update_device(
-            user_id,
-            &req.body.device_id,
-            req.body.display_name.as_deref(),
-        )
-        .await
-    {
-        Ok(()) => {
-            // Display names travel with device keys, so this is a device-list change.
-            services
-                .notify_device_list_change(user_id, Some(&req.body.device_id))
-                .await?;
-            Ok(axum::Json(serde_json::json!({})).into_response())
-        }
-        Err(asaroton_store::Error::NotFound(_)) => {
+    let (device_id, name) = (&req.body.device_id, req.body.display_name.as_deref());
+    match services.name_device(user_id, device_id, name).await {
+        Ok(()) => Ok(axum::Json(serde_json::json!({})).into_response()),
+        Err(asaroton_service::Error::Store(asaroton_store::Error::NotFound(_))) => {
             // Application services create devices for their users this way (v1.17).
             let Some(service) = super::rooms::acting_appservice(&services, req.sender()?) else {
                 return Err(Error::not_found("Device not found."));
             };
-            check_device_id(Some(&req.body.device_id))?;
+            check_device_id(Some(device_id))?;
             // The service's own user has no account before its first use.
             services.ensure_appservice_user(&service, user_id).await?;
-            services
-                .store
-                .create_device(
-                    user_id,
-                    &req.body.device_id,
-                    req.body.display_name.as_deref(),
-                )
-                .await?;
-            services
-                .notify_device_list_change(user_id, Some(&req.body.device_id))
-                .await?;
+            services.make_device(user_id, device_id, name).await?;
             Ok((http::StatusCode::CREATED, axum::Json(serde_json::json!({}))).into_response())
         }
         Err(e) => Err(e.into()),

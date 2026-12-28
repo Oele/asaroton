@@ -354,18 +354,13 @@ pub async fn upsert_device(
             {
                 if let Some(n) = display_name {
                     services
-                        .store
-                        .update_device(&u.user_id, &device_id, Some(n))
+                        .name_device(&u.user_id, &device_id, Some(n))
                         .await?;
                 }
                 Ok((StatusCode::OK, json!({})))
             } else {
                 services
-                    .store
-                    .create_device(&u.user_id, &device_id, display_name)
-                    .await?;
-                services
-                    .notify_device_list_change(&u.user_id, Some(&device_id))
+                    .make_device(&u.user_id, &device_id, display_name)
                     .await?;
                 Ok((StatusCode::CREATED, json!({})))
             }
@@ -413,8 +408,7 @@ pub async fn update_device_display_name(
                 return Err(Error::not_found("Device not found"));
             }
             services
-                .store
-                .update_device(&u.user_id, &device_id, Some(name))
+                .name_device(&u.user_id, &device_id, Some(name))
                 .await?;
             Ok((StatusCode::OK, json!({})))
         }

@@ -340,7 +340,13 @@ async fn check_device_keys(db: &dyn asaroton_store::Store) {
     })
     .await
     .unwrap();
-    db.create_device(ann, phone, None).await.unwrap();
+    // Of a longer name, from before there was a limit, the beginning is read.
+    let name = "É".repeat(asaroton_store::MAX_DISPLAY_NAME_CHARS);
+    db.create_device(ann, phone, Some(&format!("{name}É"))).await.unwrap();
+    let mut read = db.list_devices(ann).await.unwrap();
+    read.extend(db.get_device(ann, phone).await.unwrap());
+    let read: Vec<_> = read.into_iter().map(|device| device.display_name).collect();
+    assert!(read == [Some(name.clone()), Some(name)], "{read:?}");
     let key = |id: &str| OneTimeKeyRow {
         algorithm: "signed_curve25519".into(),
         key_id: id.into(),

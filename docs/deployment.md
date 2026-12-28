@@ -562,6 +562,8 @@ proxy; Asaroton answers them with an error when delegation is on. Clients discov
 - A display name can have at most 512 characters and the address of a profile picture 1024 bytes,
   whoever sets them: a longer one is 400 `M_PROFILE_TOO_LARGE`. Of a longer name that an account has
   from an earlier version the first 512 characters are shown, and such an address is not shown.
+- The name of a device can have at most 512 characters as well (400 `M_TOO_LARGE`), whoever sets it.
+  Of a longer one from an earlier version, or from another server, the first 512 are shown.
 - A whole profile, with the name, the picture and all other fields, stays below 64 KiB. A change
   that would make it larger is 400 `M_PROFILE_TOO_LARGE`.
 - A status message (`PUT /presence/{userId}/status`) can have at most 4096 bytes.

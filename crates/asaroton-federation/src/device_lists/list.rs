@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use asaroton_core::canonical;
-use asaroton_store::{UserKeys, UserKeysChange};
+use asaroton_store::{MAX_DISPLAY_NAME_CHARS, UserKeys, UserKeysChange};
 use ruma::{DeviceId, OwnedDeviceId, UserId};
 use serde_json::{Value, json};
 
@@ -13,8 +13,6 @@ use crate::Result;
 /// to be that large.
 pub(super) const MOST_DEVICES: usize = 1000;
 pub(super) const MOST_BYTES: usize = 1024 * 1024;
-/// The longest device name that is kept, in bytes.
-pub(super) const MOST_NAME: usize = 1024;
 
 /// The key type of the row that says what a list is based on.
 pub(super) const NOTE: &str = "device_list";
@@ -337,7 +335,11 @@ pub(super) fn usable(
     // Of the unsigned part only the name has a meaning.
     let unsigned = keys.remove("unsigned");
     let name = name.or_else(|| unsigned.as_ref()?.get("device_display_name")?.as_str());
-    if let Some(name) = name.filter(|n| device.is_some() && n.len() <= MOST_NAME) {
+    if let Some(name) = name.filter(|_| device.is_some()) {
+        // Cut off as the names of devices here: it is no reason to do without the device.
+        let name: String = (name.chars().filter(|c| *c != '\0'))
+            .take(MAX_DISPLAY_NAME_CHARS)
+            .collect();
         keys.insert("unsigned".into(), json!({ "device_display_name": name }));
     }
     let keys = Value::Object(keys);

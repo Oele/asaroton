@@ -12,6 +12,7 @@ use ruma::api::client::{
 };
 
 use asaroton_auth::AuthError;
+use asaroton_service::account::check_device_name;
 
 use crate::{AppState, Error, Result, Ruma};
 
@@ -44,6 +45,7 @@ pub async fn login(
     reject_if_delegated(&services)?;
     let body = req.body;
     super::account::check_device_id(body.device_id.as_deref())?;
+    check_device_name(body.initial_device_display_name.as_deref())?;
     let session = match &body.login_info {
         LoginInfo::Password(p) => match &p.identifier {
             Some(UserIdentifier::Matrix(m)) => {

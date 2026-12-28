@@ -127,8 +127,8 @@ impl TryFrom<TokenRow> for AccessToken {
     }
 }
 
-/// What is read of a display name: the first [`crate::MAX_DISPLAY_NAME_CHARS`] characters. One that
-/// was stored before there was a limit can be longer.
+/// What is read of the name of a user or a device: the first [`crate::MAX_DISPLAY_NAME_CHARS`]
+/// characters. One that was stored before there was a limit can be longer.
 macro_rules! name_sql {
     ($name:literal) => {
         concat!("substr(", $name, ", 1, 512)")
@@ -156,7 +156,11 @@ pub(crate) const USER_COLUMNS: &str = concat!(
     avatar_sql!("avatar_url"),
     " AS avatar_url, is_admin, is_guest, is_deactivated, is_locked, is_suspended, appservice_id, created_ts, profile_fields"
 );
-pub(crate) const DEVICE_COLUMNS: &str = "user_id, device_id, display_name, created_ts, last_seen_ts, last_seen_ip, last_seen_user_agent";
+pub(crate) const DEVICE_COLUMNS: &str = concat!(
+    "user_id, device_id, ",
+    name_sql!("display_name"),
+    " AS display_name, created_ts, last_seen_ts, last_seen_ip, last_seen_user_agent"
+);
 pub(crate) const TOKEN_COLUMNS: &str = "token, user_id, device_id, created_ts, expires_ts, refresh_token, puppets_user_id, oauth_client_id, oauth_scope, legacy_oauth";
 
 /// Whether an event `e` was sent before the erasure `x`, as the service has it for what it reads
