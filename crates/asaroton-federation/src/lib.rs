@@ -23,6 +23,7 @@ mod event_cache;
 mod failed_txns;
 mod fan_out;
 mod faults;
+mod for_servers;
 pub mod hooks;
 mod housekeeping;
 pub mod inbound;
@@ -50,6 +51,7 @@ use std::sync::Arc;
 use asaroton_service::Services;
 
 pub use error::{Error, Result};
+pub use for_servers::event_for_servers;
 
 /// Apply the same name policy to direct requests, key lookups and cached identities.
 fn check_server(services: &Services, name: &ruma::ServerName) -> Result<()> {
@@ -82,27 +84,6 @@ pub struct FederationConfig {
     /// an error at least (with three failed attempts at least), so that its sender sends it
     /// again; after that it is taken in without what fails. Zero selects the default.
     pub local_failure_retry_secs: u32,
-}
-
-/// Say so when an auth chain we are about to hand to another server is not complete: events
-/// that the chain names and this server does not hold are simply absent from the answer, and
-/// the other side then cannot check what cites them.
-pub fn warn_if_chain_incomplete(
-    room_id: &ruma::RoomId,
-    request: &str,
-    wanted: &[ruma::OwnedEventId],
-    found: &[asaroton_store::StoredEvent],
-) {
-    if found.len() >= wanted.len() {
-        return;
-    }
-    let example = wanted
-        .iter()
-        .find(|id| !found.iter().any(|e| e.pdu.event_id() == *id));
-    tracing::warn!(
-        %room_id, request, missing = wanted.len() - found.len(), of = wanted.len(), example = ?example,
-        "the auth chain handed to another server is incomplete: this server does not hold all of its events"
-    );
 }
 
 /// The federation subsystem handle.

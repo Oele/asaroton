@@ -47,6 +47,7 @@ use crate::{
     Error, Federation, Result,
     around::{Before, Places, changes, state_map},
     failed_txns,
+    for_servers::BATCH,
     join::auth_events_first,
     keys::{KeySource, named_keys, signed_at},
     missing::{Allowance, StatesAfter},
@@ -2428,15 +2429,17 @@ impl Federation {
         if let Some(why) = lacking {
             return Err(why);
         }
-        let events = self.events_by_id(&resp.pdu_ids).await?;
         let mut map = StateMap::new();
-        for id in &resp.pdu_ids {
-            if let Some(p) = events.get(id)
-                && p.room_id() == room_id
-                && !p.rejected()
-                && let Some((ty, key)) = p.state_tuple()
-            {
-                map.insert((ty, key.to_owned()), id.clone());
+        for ids in resp.pdu_ids.chunks(BATCH) {
+            let events = self.events_by_id(ids).await?;
+            for id in ids {
+                if let Some(p) = events.get(id)
+                    && p.room_id() == room_id
+                    && !p.rejected()
+                    && let Some((ty, key)) = p.state_tuple()
+                {
+                    map.insert((ty, key.to_owned()), id.clone());
+                }
             }
         }
         Ok((map, whole))
