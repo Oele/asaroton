@@ -2045,7 +2045,17 @@ impl Federation {
         afters: Vec<After>,
         rules: &RoomVersionRules,
     ) -> Result<(Before, Option<Met>)> {
-        let place = self.services.state_place_for_event(room_id).await?;
+        let mut groups: HashSet<StateGroupId> = HashSet::new();
+        let mut branches = 0;
+        for after in &afters {
+            // Each different state once.
+            branches += match after {
+                After::Group(group) => usize::from(groups.insert(*group)),
+                After::Outlier(..) | After::Told(_) => 1,
+            };
+        }
+        let place = self.services.state_place_for_branches(room_id, branches);
+        let place = place.await?;
         let mut states = States::default();
         for after in afters {
             match after {
@@ -2144,7 +2154,8 @@ impl Federation {
         };
         // As for what is known of the current state (see `around`): worked out again as well.
         if cfg!(debug_assertions) {
-            let place = self.services.state_place_for_event(room_id).await?;
+            let place = (self.services).state_place_for_branches(room_id, groups.len());
+            let place = place.await?;
             let mut states = States::default();
             for group in groups {
                 self.add_state(&place, &mut states, *group).await?;
@@ -2915,7 +2926,12 @@ impl Federation {
         }
 
         // State after this event along its own branch.
-        let place = self.services.state_place_for_event(room_id).await?;
+        let mut branches = HashSet::from([own_group]);
+        if !one_state {
+            branches.extend(others.iter().map(|other| other.state_group));
+        }
+        let place = (self.services).state_place_for_branches(room_id, branches.len());
+        let place = place.await?;
         let mut after = self.whole_state(&place, room_id, before).await?;
         if let Some((place, id)) = own {
             after.insert(place, id);

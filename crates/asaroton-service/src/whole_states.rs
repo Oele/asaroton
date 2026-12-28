@@ -32,6 +32,8 @@ const MIDDLING: usize = 20_000;
 /// How many are read at once that are neither small nor large. They never wait for a large one.
 const MIDDLING_AT_ONCE: usize = 8;
 const LARGE_AT_ONCE: usize = 2;
+/// For the states of so many branches a large room takes all of those: they are in memory together.
+const MANY_BRANCHES: usize = 5;
 /// The same for answers to other servers, which are read in parts and take less.
 const LARGE_ANSWERS_AT_ONCE: usize = 4;
 /// How long a join of a user of another server waits for a place, before it is made. That server
@@ -46,6 +48,8 @@ pub struct WholeStates {
     joins: BySize<Arc<Semaphore>>,
     answers: BySize<Places<OwnedServerName>>,
     small: usize,
+    /// How many places there are for events in large rooms.
+    all_large: u32,
     /// See [`PATIENCE`]; tests have less.
     pub patience: Duration,
 }
@@ -98,16 +102,20 @@ impl WholeStates {
                 large: Places::new(LARGE_ANSWERS_AT_ONCE, LARGE_ANSWERS_AT_ONCE / 2),
             },
             small,
+            all_large: u32::try_from(for_events.1).unwrap_or(u32::MAX),
             patience: PATIENCE,
         }
     }
 
     /// For an event that comes in, or for what follows from it. The room is locked: who has such a
-    /// place asks nothing of another server, and waits for no other room and no second place.
-    async fn for_event(&self, entries: usize) -> Result<StatePlace> {
+    /// place asks nothing of another server, and waits for no other room and no second place: who
+    /// needs all of them gets them at once, in turn.
+    async fn for_event(&self, entries: usize, branches: usize) -> Result<StatePlace> {
         let mut taken = Vec::new();
         if entries > self.small {
-            taken.push(take(Arc::clone(self.events.of(entries))).await?);
+            let all = entries > MIDDLING && branches >= MANY_BRANCHES;
+            let count = if all { self.all_large } else { 1 };
+            taken.push(take(Arc::clone(self.events.of(entries)), count).await?);
         }
         Ok(StatePlace { _taken: taken })
     }
@@ -117,7 +125,7 @@ impl WholeStates {
     pub async fn for_join(&self, entries: usize) -> Result<StatePlace> {
         let mut taken = Vec::new();
         if entries > self.small {
-            taken.push(take(Arc::clone(self.joins.of(entries))).await?);
+            taken.push(take(Arc::clone(self.joins.of(entries)), 1).await?);
         }
         Ok(StatePlace { _taken: taken })
     }
@@ -138,8 +146,17 @@ impl Services {
     /// A place to read the whole state of a room for an event that comes in (see
     /// [`WholeStates::for_event`]).
     pub async fn state_place_for_event(&self, room_id: &RoomId) -> Result<StatePlace> {
+        self.state_place_for_branches(room_id, 1).await
+    }
+
+    /// The same to read the states of so many branches.
+    pub async fn state_place_for_branches(
+        &self,
+        room_id: &RoomId,
+        branches: usize,
+    ) -> Result<StatePlace> {
         let entries = self.state_size(room_id).await?;
-        self.whole_states.for_event(entries).await
+        self.whole_states.for_event(entries, branches).await
     }
 
     /// A place to read the whole state of a room for an answer to `server`. No room is locked by
@@ -202,24 +219,26 @@ mod tests {
     #[tokio::test]
     async fn a_smaller_state_does_not_wait_for_larger_ones() {
         let states = WholeStates::new(SMALL, (MIDDLING_AT_ONCE, LARGE_AT_ONCE));
-        let large: Vec<_> =
-            futures::future::join_all((0..LARGE_AT_ONCE).map(|_| states.for_event(MIDDLING + 1)))
-                .await;
-        assert!(waits(states.for_event(MIDDLING + 1)).await);
-        assert!(!waits(states.for_event(MIDDLING)).await);
-        let middling: Vec<_> =
-            futures::future::join_all((0..MIDDLING_AT_ONCE).map(|_| states.for_event(SMALL + 1)))
-                .await;
-        assert!(waits(states.for_event(SMALL + 1)).await);
-        assert!(!waits(states.for_event(SMALL)).await);
+        let large: Vec<_> = futures::future::join_all(
+            (0..LARGE_AT_ONCE).map(|_| states.for_event(MIDDLING + 1, 1)),
+        )
+        .await;
+        assert!(waits(states.for_event(MIDDLING + 1, 1)).await);
+        assert!(!waits(states.for_event(MIDDLING, 1)).await);
+        let middling: Vec<_> = futures::future::join_all(
+            (0..MIDDLING_AT_ONCE).map(|_| states.for_event(SMALL + 1, 1)),
+        )
+        .await;
+        assert!(waits(states.for_event(SMALL + 1, 1)).await);
+        assert!(!waits(states.for_event(SMALL, 1)).await);
         // What is read for something else has places of its own.
         let (one, other) = (server_name!("one.test"), server_name!("other.test"));
         assert!(!waits(states.for_join(MIDDLING + 1)).await);
         assert!(!waits(states.for_answer(one, MIDDLING + 1)).await);
         drop(large);
-        assert!(!waits(states.for_event(MIDDLING + 1)).await);
+        assert!(!waits(states.for_event(MIDDLING + 1, 1)).await);
         drop(middling);
-        assert!(!waits(states.for_event(SMALL + 1)).await);
+        assert!(!waits(states.for_event(SMALL + 1, 1)).await);
 
         // One server does not take all places for answers.
         let half = LARGE_ANSWERS_AT_ONCE / 2;
@@ -233,5 +252,23 @@ mod tests {
         drop(first);
         assert!(waits(states.for_answer(other, MIDDLING + 1)).await);
         assert!(!waits(states.for_answer(one, MIDDLING + 1)).await);
+    }
+
+    #[tokio::test]
+    async fn many_branches_of_a_large_room_take_all_places() {
+        let states = WholeStates::new(SMALL, (MIDDLING_AT_ONCE, LARGE_AT_ONCE));
+        let (large, many) = (MIDDLING + 1, MANY_BRANCHES);
+        let few = states.for_event(large, many - 1).await.unwrap();
+        assert!(!waits(states.for_event(large, many - 1)).await);
+        assert!(waits(states.for_event(large, many)).await);
+        drop(few);
+        let all = states.for_event(large, many).await.unwrap();
+        assert!(waits(states.for_event(large, 1)).await);
+        assert!(!waits(states.for_event(MIDDLING, many)).await);
+        drop(all);
+        assert!(!waits(states.for_event(large, many)).await);
+        // With one place, as in a build with debug assertions, that is all.
+        let states = WholeStates::new(0, (1, 1));
+        assert!(!waits(states.for_event(large, many)).await);
     }
 }

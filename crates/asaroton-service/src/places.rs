@@ -42,16 +42,17 @@ impl<Who: Eq + Hash> Places<Who> {
             &*(self.of_one.entry(who.into()))
                 .or_insert_with(|| Arc::new(Semaphore::new(self.for_one))),
         );
-        take(places).await
+        take(places, 1).await
     }
 
     pub async fn common(&self) -> Result<OwnedSemaphorePermit> {
-        take(Arc::clone(&self.common)).await
+        take(Arc::clone(&self.common), 1).await
     }
 }
 
-pub(crate) async fn take(places: Arc<Semaphore>) -> Result<OwnedSemaphorePermit> {
-    (places.acquire_owned().await).map_err(|e| Error::internal(e.to_string()))
+/// Takes `count` places at once.
+pub(crate) async fn take(places: Arc<Semaphore>, count: u32) -> Result<OwnedSemaphorePermit> {
+    (places.acquire_many_owned(count).await).map_err(|e| Error::internal(e.to_string()))
 }
 
 #[cfg(test)]
