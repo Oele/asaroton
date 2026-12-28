@@ -1109,6 +1109,43 @@ async fn what_was_written_meanwhile_is_loaded_all_the_same() {
     }
 }
 
+/// The federation's cache can be emptied by what a resolution loads itself. What it had when the
+/// resolution asked is found all the same, and the resolution does not run again for it.
+#[tokio::test]
+async fn a_cache_that_is_emptied_meanwhile_gives_the_same_in_as_many_runs() {
+    let mut emptied = 0;
+    for seed in 0..300 {
+        let case = generate(seed);
+        let graph = case.graph();
+        let (conflicted, _) = case.conflicted_and_subgraph();
+        let unstored = |id: &OwnedEventId| case.unstored.iter().any(|p| p.event_id() == id);
+        let mut there: Vec<_> = conflicted.into_iter().filter(|id| !unstored(id)).collect();
+        there.sort_unstable();
+        there.truncate(3);
+        let mut outcomes = Vec::new();
+        for most in [usize::MAX, there.len()] {
+            let events = EventCache::of_at_most(most);
+            for id in &there {
+                events.reading().keep(&case.known[id]);
+            }
+            assert!(there.iter().all(|id| events.holds(id)));
+            let loaded = Loaded::before(events.reading());
+            let cache = Pinned {
+                pinned: &case.unstored,
+                cache: &loaded,
+            };
+            let limits = WalkLimits::default();
+            let (room, rules, maps) = (&case.room_id, &case.rules, &case.maps);
+            let resolved = resolve(&graph, room, rules, maps, &cache, limits).await;
+            let resolved = resolved.map(|(state, stats)| (state, stats.reruns));
+            outcomes.push(resolved.map_err(|e| e.to_string()));
+            emptied += usize::from(!there.is_empty() && !there.iter().any(|id| events.holds(id)));
+        }
+        assert_eq!(outcomes[0], outcomes[1], "seed {seed}");
+    }
+    assert!(emptied > 100, "{emptied}");
+}
+
 /// Tracker #127: the event being processed is found through `Pinned` even when the event cache
 /// no longer holds it (the cache is emptied wholesale now and then). Pinned with an empty cache
 /// resolves as with the unstored events cached; with neither, the unstored events are missing.

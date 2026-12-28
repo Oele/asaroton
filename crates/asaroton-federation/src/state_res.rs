@@ -153,8 +153,9 @@ impl EventCache for Pinned<'_> {
     }
 }
 
-/// The federation's event cache during one resolution, which finds all that it loaded: the cache
-/// itself does not take in what was written since the resolution began.
+/// The federation's event cache during one resolution, which finds all that it loaded, and all that
+/// was there when it asked: the cache itself does not take in what was written since the resolution
+/// began, and can be emptied at any time.
 pub(crate) struct Loaded<'a> {
     reading: Reading<'a>,
     events: Mutex<HashMap<OwnedEventId, Pdu>>,
@@ -175,7 +176,15 @@ impl EventCache for Loaded<'_> {
         loaded.or_else(|| self.reading.cache().get(id))
     }
     fn holds(&self, id: &EventId) -> bool {
-        self.events.lock().contains_key(id) || self.reading.cache().holds(id)
+        let mut events = self.events.lock();
+        if events.contains_key(id) {
+            return true;
+        }
+        let Some(event) = self.reading.cache().get(id) else {
+            return false;
+        };
+        events.insert(id.to_owned(), event);
+        true
     }
     fn keep(&self, pdu: Pdu) {
         self.reading.keep(&pdu);
