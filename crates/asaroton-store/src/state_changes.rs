@@ -157,6 +157,14 @@ impl StateChanges {
         state.reached = state.reached.max(position);
     }
 
+    /// The position as of which state is read from now on, for who asks for the changes after it
+    /// ([`Self::since`]). A write that is not over gets its place above it, and is told of. One that
+    /// is over can be told of all the same. `None` as long as no position was handed out.
+    pub(crate) fn now(&self) -> Option<i64> {
+        let state = self.state();
+        state.first.map(|_| state.reached)
+    }
+
     /// Notes what storing these events changes. To be called before the transaction begins, and
     /// the returned value kept until it is over.
     pub(crate) fn write(&self, events: &[PersistEvent]) -> Noted {
@@ -318,6 +326,29 @@ mod tests {
         assert_eq!(changes.since(&room, 11), Some(members(0..1)));
         assert_eq!(changes.since(&room, 13), Some(vec![]));
         assert_eq!(changes.since(&other, 11), Some(vec![]));
+    }
+
+    #[test]
+    fn who_reads_now_is_told_of_all_that_is_not_over() {
+        let changes = StateChanges::default();
+        let room = ruma::owned_room_id!("!a:b.c");
+        assert_eq!(changes.now(), None);
+        changes.handed_out(10);
+        write(&changes, &room, topic()).done(12);
+        let now = changes.now().unwrap();
+        assert_eq!((now, changes.since(&room, now)), (12, Some(vec![])));
+
+        // A write with a lower number is committed before the read, and one after it.
+        let before = write(&changes, &room, members(0..1));
+        assert_eq!(changes.now(), Some(now));
+        assert_eq!(changes.since(&room, now), Some(members(0..1)));
+        before.done(11);
+        assert_eq!(changes.since(&room, now), Some(members(0..1)));
+        changes.handed_out(20);
+        let now = changes.now().unwrap();
+        assert_eq!((now, changes.since(&room, now)), (20, Some(vec![])));
+        write(&changes, &room, topic()).done(15);
+        assert_eq!(changes.since(&room, now), Some(topic()));
     }
 
     /// A reader has position 12 when the write that got number 12 is not over: it asks again

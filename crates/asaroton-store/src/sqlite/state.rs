@@ -340,6 +340,10 @@ impl StateStore for SqliteStore {
         Ok(group)
     }
 
+    fn state_position(&self) -> Option<crate::StreamOrdering> {
+        self.state_changes.now()
+    }
+
     fn state_changed_since(
         &self,
         room: &RoomId,

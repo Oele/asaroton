@@ -1062,6 +1062,10 @@ pub trait StateStore: Send + Sync {
     }
 
     async fn current_state(&self, room_id: &RoomId) -> Result<Vec<CurrentStateEntry>>;
+    /// The position as of which the current state of a room is read from now on, for
+    /// [`Self::state_changed_since`]. No query is made: `None` when it is not known here, as long as
+    /// [`Self::stream_positions`] was not asked for.
+    fn state_position(&self) -> Option<StreamOrdering>;
     /// The keys of the current state that may have changed for who read it as of position
     /// `since`; `None` if that is not known, and everything has to be compared. No change is
     /// missing: a key too many can be among them.

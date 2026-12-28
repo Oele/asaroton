@@ -350,6 +350,10 @@ impl StateStore for PostgresStore {
             .collect()
     }
 
+    fn state_position(&self) -> Option<crate::StreamOrdering> {
+        self.state_changes.now()
+    }
+
     fn state_changed_since(
         &self,
         room_id: &RoomId,

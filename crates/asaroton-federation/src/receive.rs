@@ -2841,7 +2841,10 @@ impl Federation {
     ) -> Result<Option<NextState>> {
         let store = &self.services.store;
         // Before anything is read: what is written from here on counts as a change after it.
-        let as_of = store.stream_positions().await?.events;
+        let as_of = match store.state_position() {
+            Some(position) => position,
+            None => store.stream_positions().await?.events,
+        };
         let old_ext = store.forward_extremities(room_id).await?;
         // An event that is accepted late (it had been stored as an outlier or as rejected) may
         // have accepted events building on it already. Then it is no tip of the room. A
