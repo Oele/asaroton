@@ -46,8 +46,9 @@ SILENCE = 1.0
 class DeadServer:
     """Takes connections, says nothing, and hangs up after a while."""
 
-    def __init__(self, silence=SILENCE):
-        self.silence = silence
+    def __init__(self, silence=None):
+        # Looked up here, as another lab sets it.
+        self.silence = silence or SILENCE
         self.listener = socket.create_server(("127.0.0.1", 0), backlog=64)
         self.name = f"127.0.0.1:{self.listener.getsockname()[1]}"
         self.key = SigningKey.generate()
