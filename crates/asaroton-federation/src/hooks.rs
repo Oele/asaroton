@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use ruma::{
-    OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId, UserId,
+    OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId, UserId,
     api::federation::query::{get_profile_information, get_room_information},
 };
 use serde_json::Value;
@@ -43,6 +43,17 @@ impl FederationHooks for Hooks {
             fed.recheck_soft_failed_sticky(pdu.room_id()).await;
         }
         fed.fan_out(pdu).await;
+    }
+
+    fn forget_events(&self, events: &[OwnedEventId]) {
+        for event in events {
+            self.0.event_cache.forget(event);
+        }
+    }
+
+    fn forget_room(&self, room_id: &RoomId) {
+        self.0.event_cache.forget_room(room_id);
+        (self.0.state_after_cache).retain(|(room, _), _| room != room_id);
     }
 
     async fn send_edu(&self, destinations: Vec<OwnedServerName>, edu: Value) {

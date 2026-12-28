@@ -382,6 +382,7 @@ impl Services {
             self.store.remove_room(room_id).await?;
             self.forget_room_context(room_id);
             self.people.read_again(room_id);
+            self.federation().forget_room(room_id);
             // Their memberships went with the room.
             for user in &out.failed_to_kick_users {
                 self.unread_may_be_lower(user);
@@ -407,10 +408,10 @@ impl Services {
         let mut at = Some(RoomRemains::default());
         while let Some(part) = at {
             let started = Instant::now();
-            at = self
-                .store
-                .remove_room_part(room_id, part, PURGE_PART)
-                .await?;
+            let removed = self.store.remove_room_part(room_id, part, PURGE_PART).await;
+            // Its events could still be read until now.
+            self.federation().forget_room(room_id);
+            at = removed?;
             // Others get as much of the database as this does.
             tokio::time::sleep(started.elapsed().min(Duration::from_secs(1))).await;
         }
@@ -443,7 +444,9 @@ impl Services {
             let started = Instant::now();
             {
                 let _guard = self.lock_room(room_id).await;
-                deleted += self.store.purge_history(room_id, &part).await?;
+                let purged = self.store.purge_history(room_id, &part).await;
+                self.federation().forget_room(room_id);
+                deleted += purged?;
             }
             old.after = end;
             let took = started.elapsed();

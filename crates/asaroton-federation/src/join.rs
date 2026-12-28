@@ -832,7 +832,6 @@ impl Federation {
             } else {
                 rejected.insert(p.event_id().to_owned());
             }
-            self.cache_event(p.event_id().to_owned(), p.with_rejected(!ok));
             batch.push(PersistEvent {
                 pdu: p.with_rejected(!ok),
                 state: EventState::Outlier,
@@ -844,9 +843,12 @@ impl Federation {
             });
         }
         services.store.persist_events(batch).await?;
+        for p in &ordered {
+            self.event_cache.forget(p.event_id());
+        }
         // An event stored earlier keeps its row. If it had been rejected then for want of
         // something that is available now, the fresh verdict replaces the old one.
-        let restored = services.store.clear_rejected(&accepted).await?;
+        let restored = self.clear_rejected(&accepted).await?;
         if restored > 0 {
             tracing::info!(%room_id, restored, "events rejected on an earlier join pass their checks now");
         }
@@ -918,7 +920,7 @@ impl Federation {
             })
             .await?;
         services.state_was_replaced(room_id);
-        self.cache_event(join.event_id().to_owned(), join.clone());
+        self.event_cache.forget(join.event_id());
         services.notify_room_event(&join, persisted.stream_ordering);
         self.wake_departed(departed, persisted.stream_ordering);
         if let Err(e) = self
@@ -1054,17 +1056,13 @@ impl Federation {
                 .persist_checked(event, rules, &current, None)
                 .await?;
             services.store.forget_awaiting_auth(p.event_id()).await?;
-            self.cache_event(p.event_id().to_owned(), accepted.clone());
             if !persisted.held_back {
                 services.notify_room_event(&accepted, persisted.stream_ordering);
             }
             services.notify_released(&persisted);
             placed += 1;
         }
-        let cleared = services.store.clear_rejected(&restored).await?;
-        for id in &restored {
-            self.event_cache.remove(id);
-        }
+        let cleared = self.clear_rejected(&restored).await?;
         tracing::info!(%room_id, restored = cleared, placed, still_rejected = kept, "looked again at the room's rejected events");
         Ok(())
     }

@@ -38,8 +38,10 @@ const MOST_KEYS: usize = 500;
 const MOST_KEPT: usize = 50_000;
 
 /// A write that ended without a word (an error, a caller that was dropped) may have been
-/// committed in that moment, or be so shortly after. For this long it counts as under way.
-const UNSURE: Duration = Duration::from_mins(1);
+/// committed in that moment, or be so later: when the disk has stalled, the database goes on with
+/// it once the disk does. Disks were seen to stall for a minute. So the write counts as under way
+/// for as long as one that hangs does (`PATIENCE` in `postgres::streams`).
+const UNSURE: Duration = Duration::from_mins(2);
 
 /// What a write changes in a room.
 #[derive(Clone, Debug, PartialEq, Eq)]

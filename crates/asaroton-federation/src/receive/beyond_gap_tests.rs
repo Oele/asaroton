@@ -26,27 +26,34 @@ fn gap() -> &'static EventId {
 }
 
 const JOIN_RULES: &str = "m.room.join_rules";
-const MEMBER: &str = "m.room.member";
+pub(super) const MEMBER: &str = "m.room.member";
 
 /// A room of alice, who is an admin, with users of another server.
-struct Room {
-    fed: Arc<Federation>,
-    rules: RoomVersionRules,
-    remote: Remote,
-    alice: OwnedUserId,
-    id: OwnedRoomId,
+pub(super) struct Room {
+    pub(super) fed: Arc<Federation>,
+    pub(super) rules: RoomVersionRules,
+    pub(super) remote: Remote,
+    pub(super) alice: OwnedUserId,
+    pub(super) id: OwnedRoomId,
     /// When the last event was written: no two at the same moment.
     now: u64,
 }
 
 impl Room {
-    async fn new(pool: sqlx::PgPool, preset: RoomPreset) -> Self {
+    pub(super) async fn new(pool: sqlx::PgPool, preset: RoomPreset) -> Self {
+        Self::of_version(RoomVersionId::V11, pool, preset).await
+    }
+
+    pub(super) async fn of_version(
+        version: RoomVersionId,
+        pool: sqlx::PgPool,
+        preset: RoomPreset,
+    ) -> Self {
         let services = Services::new(config(), Arc::new(PostgresStore::from_pool(pool)))
             .await
             .unwrap();
         let fed = Federation::new(Arc::clone(&services), FederationConfig::default()).unwrap();
         let alice = register(&services, "alice").await;
-        let version = RoomVersionId::V11;
         Self {
             rules: room_version::rules(&version).unwrap(),
             remote: Remote::new(&services, "remote.test").await,
@@ -62,7 +69,7 @@ impl Room {
         MilliSecondsSinceUnixEpoch(UInt::try_from(self.now).unwrap())
     }
 
-    async fn state(&self) -> StateMap {
+    pub(super) async fn state(&self) -> StateMap {
         let current = self.fed.current_state_pdus(&self.id).await.unwrap();
         asaroton_core::state::state_map_from_pdus(current.values())
     }
@@ -74,7 +81,7 @@ impl Room {
     }
 
     /// Alice changes the state.
-    async fn alice_sets(&mut self, kind: &str, content: Value) -> OwnedEventId {
+    pub(super) async fn alice_sets(&mut self, kind: &str, content: Value) -> OwnedEventId {
         let at = Some(self.next_moment());
         let services = &self.fed.services;
         let sent = services.send_state(&self.id, &self.alice, kind, "", content, at);
@@ -82,7 +89,7 @@ impl Room {
     }
 
     /// An event of a user of the other server, after `prev`, with its auth events out of `state`.
-    fn event(
+    pub(super) fn event(
         &mut self,
         (sender, kind, key): (&UserId, &str, Option<&str>),
         content: &Value,
@@ -107,7 +114,7 @@ impl Room {
     }
 
     /// Takes in an event after a gap, `state` being what the other server says of the room there.
-    async fn after_gap(&self, event: &Pdu, state: &StateMap) -> Outcome {
+    pub(super) async fn after_gap(&self, event: &Pdu, state: &StateMap) -> Outcome {
         let states = StatesAfter::from([(gap().to_owned(), state.clone())]);
         let arrival = Arrival::Fetched {
             states: &states,
@@ -119,7 +126,13 @@ impl Room {
     }
 
     /// A user of the other server does something in the room as it is now.
-    async fn does(&mut self, user: &UserId, kind: &str, key: &str, content: &Value) -> Pdu {
+    pub(super) async fn does(
+        &mut self,
+        user: &UserId,
+        kind: &str,
+        key: &str,
+        content: &Value,
+    ) -> Pdu {
         let store = Arc::clone(&self.fed.services.store);
         let last = store.forward_extremities(&self.id).await.unwrap();
         let state = self.state().await;
@@ -146,7 +159,7 @@ impl Room {
     }
 }
 
-fn is(membership: &str) -> Value {
+pub(super) fn is(membership: &str) -> Value {
     json!({ "membership": membership })
 }
 

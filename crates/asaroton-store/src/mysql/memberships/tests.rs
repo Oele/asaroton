@@ -311,7 +311,8 @@ async fn who_is_put_out_of_a_room_has_left_it() {
 
 /// The members of a room are not read to know its servers.
 async fn servers_come_from_their_index(db: &MySqlStore) {
-    let room = b"!servers:example.org".as_slice();
+    // The one that the fixture leaves.
+    let room = b"!Servers:example.org".as_slice();
     let explain = format!("EXPLAIN {}", super::SERVERS_IN_ROOM);
     let plan = sqlx::query(sqlx::AssertSqlSafe(explain))
         .bind(room)

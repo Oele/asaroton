@@ -15,7 +15,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     hash::{BuildHasher, RandomState},
-    sync::{LazyLock, atomic::Ordering},
+    sync::LazyLock,
 };
 
 use asaroton_core::{Pdu, auth, redaction, room_version, signing, state};
@@ -58,14 +58,8 @@ const MAX_AUTH_FETCH_DEPTH: u32 = 50;
 pub(crate) const MAX_ID_BYTES: usize = 255;
 /// What the events of one state that is fetched, or of one auth chain, may take in memory together.
 const MAX_FETCHED_MEMORY: usize = 1024 * 1024 * 1024;
-/// After this much was put in the cache of events, it is looked through.
-const EVENT_CACHE_ADDED: usize = 64 * 1024 * 1024;
 /// What the contents of one to-device message may take in memory together.
 const MAX_TO_DEVICE_MEMORY: usize = 32 * 1024 * 1024;
-/// What the cache of events may take before the events in it that take over
-/// [`BULKY_EVENT`] go: an ordinary event takes some 5 KB.
-const EVENT_CACHE_MEMORY: usize = 512 * 1024 * 1024;
-const BULKY_EVENT: usize = 256 * 1024;
 /// Users of one presence EDU that are looked up at most (see `PresenceMap::has_room_for`).
 const MAX_PRESENCE_LOOKUPS: usize = 100;
 /// State entries that the cached answers to `/state_ids` hold together at most.
@@ -985,7 +979,7 @@ impl Federation {
                     forward_extremities: None,
                 })
                 .await?;
-            self.event_cache.remove(pdu.event_id());
+            self.event_cache.forget(pdu.event_id());
             return Ok(Outcome::Rejected(reason));
         }
 
@@ -1075,8 +1069,12 @@ impl Federation {
                 "auth event {lost} is no longer stored"
             )));
         }
-        let fetch =
-            |id: &ruma::EventId| auth_pdus.get(id).cloned().or_else(|| self.cached_event(id));
+        let fetch = |id: &ruma::EventId| {
+            auth_pdus
+                .get(id)
+                .cloned()
+                .or_else(|| self.event_cache.get(id))
+        };
         let mut rejected_reason: Option<String> = None;
         if let Err(e) = auth::check_state_independent(&pdu, rules, fetch) {
             rejected_reason = Some(e.to_string());
@@ -1119,7 +1117,7 @@ impl Federation {
                 })
                 .await?;
             // The verdict that counts is the store's, which keeps an outlier that was accepted.
-            self.event_cache.remove(pdu.event_id());
+            self.event_cache.forget(pdu.event_id());
             return Ok(Outcome::Rejected(reason));
         }
 
@@ -1219,7 +1217,6 @@ impl Federation {
             forward_extremities: extremities,
         };
         let persisted = services.persist_checked(event, rules, powers, None).await?;
-        self.cache_event(pdu.event_id().to_owned(), pdu.clone());
         self.wake_departed(departed, persisted.stream_ordering);
         // An event stored before (an outlier, or one rejected then) keeps its old JSON above:
         // the signature goes in by itself.
@@ -1406,24 +1403,19 @@ impl Federation {
         }
     }
 
-    /// Look up an event in the in-memory cache or the store (blocking-free: the cache is
-    /// populated by the fetch steps before auth checks run).
-    fn cached_event(&self, id: &ruma::EventId) -> Option<Pdu> {
-        self.event_cache.get(id).map(|p| p.clone())
-    }
-
     /// Load events into the cache from the store.
     async fn warm_cache(&self, ids: &[OwnedEventId]) -> Result<()> {
         let missing: Vec<OwnedEventId> = ids
             .iter()
-            .filter(|id| !self.event_cache.contains_key(*id))
+            .filter(|id| !self.event_cache.holds(id))
             .cloned()
             .collect();
         if missing.is_empty() {
             return Ok(());
         }
+        let reading = self.event_cache.reading();
         for ev in self.services.store.get_events(&missing).await? {
-            self.cache_event(ev.pdu.event_id().to_owned(), ev.pdu);
+            reading.keep(&ev.pdu);
         }
         Ok(())
     }
@@ -1499,7 +1491,7 @@ impl Federation {
         let mut out: HashMap<OwnedEventId, Pdu> = HashMap::new();
         let mut absent: Vec<OwnedEventId> = Vec::new();
         for id in ids {
-            match self.cached_event(id) {
+            match self.event_cache.get(id) {
                 Some(p) => {
                     out.insert(id.clone(), p);
                 }
@@ -1507,8 +1499,9 @@ impl Federation {
             }
         }
         if !absent.is_empty() {
+            let reading = self.event_cache.reading();
             for ev in self.services.store.get_events(&absent).await? {
-                self.cache_event(ev.pdu.event_id().to_owned(), ev.pdu.clone());
+                reading.keep(&ev.pdu);
                 out.insert(ev.pdu.event_id().to_owned(), ev.pdu);
             }
         }
@@ -1548,11 +1541,10 @@ impl Federation {
         // message out of the history is not kept, so that what is missing there is asked for again.
         let known = services.store.get_event(pdu.event_id()).await?;
         if known.is_none_or(|e| e.pdu.rejected()) && (pdu.is_state() || !backfilled) {
-            let stored = pdu.with_rejected(true);
             services
                 .store
                 .persist_event(PersistEvent {
-                    pdu: stored.clone(),
+                    pdu: pdu.with_rejected(true),
                     state: EventState::Outlier,
                     soft_failed: false,
                     backfilled,
@@ -1561,7 +1553,7 @@ impl Federation {
                     forward_extremities: None,
                 })
                 .await?;
-            self.cache_event(pdu.event_id().to_owned(), stored);
+            self.event_cache.forget(pdu.event_id());
         }
         if backfilled {
             tracing::info!(event_id = %pdu.event_id(), %reason, "an event of the room's history could not be checked");
@@ -1690,10 +1682,7 @@ impl Federation {
                     forward_extremities: None,
                 })
                 .await?;
-            self.cache_event(
-                fetched.event_id().to_owned(),
-                fetched.with_rejected(rejected),
-            );
+            self.event_cache.forget(fetched.event_id());
         }
         Ok(())
     }
@@ -1774,12 +1763,11 @@ impl Federation {
                 }
             };
             tracing::info!(event_id = %p.event_id(), rejected, auth = ?p.auth_events(), "auth chain event");
-            let stored = p.with_rejected(rejected);
             if let Err(e) = self
                 .services
                 .store
                 .persist_event(PersistEvent {
-                    pdu: stored.clone(),
+                    pdu: p.with_rejected(rejected),
                     state: EventState::Outlier,
                     soft_failed: false,
                     backfilled: false,
@@ -1792,28 +1780,18 @@ impl Federation {
                 tracing::warn!(event_id = %p.event_id(), error = %e, "storing auth chain event failed");
                 continue;
             }
-            self.cache_event(p.event_id().to_owned(), stored);
+            self.event_cache.forget(p.event_id());
         }
     }
 
-    /// Puts an event in the cache. An event that is not in it is read from the store.
-    pub(crate) fn cache_event(&self, id: OwnedEventId, pdu: Pdu) {
-        let memory = asaroton_core::canonical::memory_of(pdu.raw());
-        self.event_cache.insert(id, pdu);
-        let added = self.event_cache_added.fetch_add(memory, Ordering::Relaxed) + memory;
-        if added > EVENT_CACHE_ADDED {
-            self.trim_event_cache();
+    /// Has the events that were rejected and pass their checks now count as accepted. Returns how
+    /// many there were.
+    pub(crate) async fn clear_rejected(&self, ids: &[OwnedEventId]) -> Result<u64> {
+        let cleared = self.services.store.clear_rejected(ids).await;
+        for id in ids {
+            self.event_cache.forget(id);
         }
-    }
-
-    /// Takes the events that are large in memory out of the cache when it holds too much.
-    pub(crate) fn trim_event_cache(&self) {
-        self.event_cache_added.store(0, Ordering::Relaxed);
-        let memory = |pdu: &Pdu| asaroton_core::canonical::memory_of(pdu.raw());
-        let held: usize = self.event_cache.iter().map(|pdu| memory(&pdu)).sum();
-        if held > EVENT_CACHE_MEMORY {
-            self.event_cache.retain(|_, pdu| memory(pdu) <= BULKY_EVENT);
-        }
+        Ok(cleared?)
     }
 
     /// One event out of another server's answer: parsed, verified, and of the room asked
@@ -2219,7 +2197,7 @@ impl Federation {
                 forward_extremities: None,
             })
             .await?;
-        self.cache_event(event.event_id().to_owned(), event.clone());
+        self.event_cache.forget(event.event_id());
         Ok(Some(event))
     }
 
@@ -2387,7 +2365,6 @@ impl Federation {
                     continue;
                 }
             };
-            self.cache_event(p.event_id().to_owned(), p.with_rejected(rejected));
             self.services
                 .store
                 .persist_event(PersistEvent {
@@ -2400,6 +2377,7 @@ impl Federation {
                     forward_extremities: None,
                 })
                 .await?;
+            self.event_cache.forget(p.event_id());
         }
         if let Some(why) = lacking {
             return Err(why);
@@ -2453,7 +2431,7 @@ impl Federation {
             maps,
             &crate::state_res::Pinned {
                 pinned,
-                cache: &self.event_cache,
+                cache: &crate::state_res::Loaded::before(self.event_cache.reading()),
             },
             crate::state_res::WalkLimits::default(),
         )
@@ -2493,9 +2471,10 @@ impl Federation {
         room_id: &RoomId,
     ) -> Result<HashMap<(StateEventType, String), Pdu>> {
         let mut out = HashMap::new();
+        let reading = self.event_cache.reading();
         for se in self.services.store.current_state_pdus(room_id).await? {
             if let Some((ty, key)) = se.pdu.state_tuple() {
-                self.cache_event(se.pdu.event_id().to_owned(), se.pdu.clone());
+                reading.keep(&se.pdu);
                 out.insert((ty, key.to_owned()), se.pdu);
             }
         }
@@ -2958,6 +2937,8 @@ pub fn room_version_of_create(create: &CanonicalJsonObject) -> Option<RoomVersio
 
 #[cfg(test)]
 mod beyond_gap_tests;
+#[cfg(test)]
+mod written_tests;
 
 #[test]
 fn mismatch_diagnostics_keep_private_fields_out_of_logs() {

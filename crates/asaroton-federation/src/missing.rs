@@ -668,7 +668,7 @@ impl Federation {
 
     async fn lacks_auth_events(&self, pdu: &Pdu, rules: &RoomVersionRules) -> Result<bool> {
         let mut needed = auth_event_ids(pdu, pdu.room_id(), rules);
-        needed.retain(|id| !self.event_cache.contains_key(id));
+        needed.retain(|id| !self.event_cache.holds(id));
         Ok(!needed.is_empty() && !self.not_stored(&needed).await?.is_empty())
     }
 

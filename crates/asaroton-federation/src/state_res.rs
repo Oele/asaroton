@@ -63,6 +63,7 @@ use std::collections::{HashMap, HashSet};
 use asaroton_core::{Pdu, state};
 use asaroton_store::{AuthCiter, EventStore};
 use async_trait::async_trait;
+use parking_lot::Mutex;
 use ruma::{
     EventId, OwnedEventId, RoomId,
     events::StateEventType,
@@ -70,7 +71,7 @@ use ruma::{
     state_res::{StateMap, utils::event_id_set::EventIdSet},
 };
 
-use crate::Result;
+use crate::{Result, event_cache::Reading};
 
 type Link = (OwnedEventId, OwnedEventId);
 
@@ -121,7 +122,7 @@ impl<S: EventStore + ?Sized> AuthGraph for S {
     }
 }
 
-/// Where state resolution finds events: the federation's event cache.
+/// Where state resolution finds events: the federation's event cache, by way of [`Loaded`].
 pub(crate) trait EventCache: Sync {
     fn cached(&self, id: &EventId) -> Option<Pdu>;
     fn holds(&self, id: &EventId) -> bool;
@@ -152,6 +153,37 @@ impl EventCache for Pinned<'_> {
     }
 }
 
+/// The federation's event cache during one resolution, which finds all that it loaded: the cache
+/// itself does not take in what was written since the resolution began.
+pub(crate) struct Loaded<'a> {
+    reading: Reading<'a>,
+    events: Mutex<HashMap<OwnedEventId, Pdu>>,
+}
+
+impl<'a> Loaded<'a> {
+    pub(crate) fn before(reading: Reading<'a>) -> Self {
+        Self {
+            reading,
+            events: Mutex::default(),
+        }
+    }
+}
+
+impl EventCache for Loaded<'_> {
+    fn cached(&self, id: &EventId) -> Option<Pdu> {
+        let loaded = self.events.lock().get(id).cloned();
+        loaded.or_else(|| self.reading.cache().get(id))
+    }
+    fn holds(&self, id: &EventId) -> bool {
+        self.events.lock().contains_key(id) || self.reading.cache().holds(id)
+    }
+    fn keep(&self, pdu: Pdu) {
+        self.reading.keep(&pdu);
+        self.events.lock().insert(pdu.event_id().to_owned(), pdu);
+    }
+}
+
+#[cfg(test)]
 impl EventCache for dashmap::DashMap<OwnedEventId, Pdu> {
     fn cached(&self, id: &EventId) -> Option<Pdu> {
         self.get(id).map(|p| p.clone())
