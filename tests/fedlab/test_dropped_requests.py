@@ -25,6 +25,7 @@ class InterruptedRequests(unittest.TestCase):
         self.enterContext(redirect_stdout(io.StringIO()))
         self.enterContext(patch.multiple(lab, THREADS=2, ROUNDS=1, AGAIN=2))
         self.enterContext(patch.object(lab.time, "sleep"))
+        self.enterContext(patch.object(lab, "cut_off_while_waiting"))
         self.enterContext(patch.object(fedlab, "failures", []))
         self.enterContext(patch.object(lab, "query", side_effect=self.query))
         self.settle = self.enterContext(patch.object(lab, "settle", return_value=True))
