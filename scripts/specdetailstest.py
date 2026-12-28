@@ -18,6 +18,7 @@
   * `/register` with `inhibit_login` answers with the user ID and does not mention a device;
   * `createRoom` that invites somebody by e-mail address, which Asaroton cannot do, is refused
     as `/invite` is, and makes no room;
+  * a room is reported by anybody who came across it, an event only by a member of its room;
   * the first device update after the ones that a join sent names one of them as the one before.
 
 Needs what scripts/fedlab.py needs. Takes about fifteen seconds.
@@ -194,6 +195,26 @@ def scenario(hs, peers):
         check((st, r.get("errcode")) == (403, "M_THREEPID_DENIED"), f"{what}: {st} {r.get('errcode')}")
     check(ok("GET", "/joined_rooms") == before, "and no room was made")
     ok("POST", "/createRoom", {"name": "For one", "invite_3pid": []})
+
+    print("-- reports")
+    club = ok("POST", "/createRoom", {"name": "Club"})["room_id"]
+    said = say(club, a, "something bad")
+    report = lambda path, token: hs.req("POST", f"{API}/rooms/{path}/report" if "/" not in path else f"{API}/rooms/{path}", {"reason": "bad"}, token)
+    st, _ = report(q(club), c)
+    check(st == 200, f"a room by somebody who is not in it ({st})")
+    st, r = report(q("!nowhere:" + remote.name), c)
+    check((st, r.get("errcode")) == (404, "M_NOT_FOUND"), f"but not one that is not known here ({st} {r.get('errcode')})")
+    event = f"{q(club)}/report/{q(said)}"
+    got = [report(event, c)[0]]
+    ok("POST", f"/rooms/{q(club)}/invite", {"user_id": cat})
+    got.append(report(event, c)[0])
+    ok("POST", f"/join/{q(club)}", {}, c)
+    got.append(report(event, c)[0])
+    ok("POST", f"/rooms/{q(club)}/leave", {}, c)
+    got.append(report(event, c)[0])
+    check(got == [404, 404, 200, 404], f"an event by a member, and not before or after that ({got})")
+    st, _ = report(q(club), c)
+    check(st == 200, f"the room also after leaving it ({st})")
 
     print("-- another server's error codes")
     answer = {}

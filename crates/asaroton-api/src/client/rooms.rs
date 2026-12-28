@@ -1537,12 +1537,16 @@ pub async fn report_event(
     req: Ruma<room::report_content::v3::Request>,
 ) -> Result<room::report_content::v3::Response> {
     let sender = req.sender()?;
-    // The event must be visible to the reporter; otherwise 404 (after a short delay, so the
-    // endpoint cannot be used to probe for events).
-    let Ok(event) = services
-        .get_room_event(&req.body.room_id, &sender.user_id, &req.body.event_id)
-        .await
-    else {
+    // Only of a room that the reporter is in, as the specification has it; otherwise 404 (after a
+    // short delay, so the endpoint cannot be used to probe for events).
+    let (room_id, user) = (&req.body.room_id, &sender.user_id);
+    let event = if services.is_joined(room_id, user).await? {
+        let event = services.get_room_event(room_id, user, &req.body.event_id);
+        event.await.ok()
+    } else {
+        None
+    };
+    let Some(event) = event else {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         return Err(Error::not_found("This event is unavailable."));
     };
@@ -1583,11 +1587,9 @@ pub async fn report_room(
     req: Ruma<room::report_room::v3::Request>,
 ) -> Result<room::report_room::v3::Response> {
     let sender = req.sender()?;
-    if services.store.get_room(&req.body.room_id).await?.is_none()
-        || !services
-            .can_read_room(&req.body.room_id, &sender.user_id)
-            .await?
-    {
+    // Also by who is not in the room: they may have seen it in the directory, in a space or in an
+    // invitation.
+    if services.store.get_room(&req.body.room_id).await?.is_none() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         return Err(Error::not_found("This room is unavailable."));
     }
