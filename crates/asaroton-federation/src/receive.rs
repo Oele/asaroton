@@ -1351,14 +1351,8 @@ impl Federation {
             return;
         }
         let store = &self.services.store;
-        let first_of_its_server = match store.members(room_id, Some("join")).await {
-            Ok(members) => {
-                members
-                    .iter()
-                    .filter(|m| m.user_id.server_name() == server)
-                    .count()
-                    == 1
-            }
+        let first_of_its_server = match store.members_of_server(room_id, &server, 2).await {
+            Ok(members) => members.len() == 1,
             Err(e) => {
                 tracing::warn!(error = %e, "sticky events for a joining server: members failed");
                 return;

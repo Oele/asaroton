@@ -605,17 +605,19 @@ impl Services {
     /// members of the room who are online or unavailable: it shared no room with them, so it
     /// was told nothing so far and would show them offline until they next change.
     pub async fn send_presence_to_joining_server(&self, room_id: &RoomId, server: &ServerName) {
-        let members = match self.store.members(room_id, Some("join")).await {
-            Ok(members) => members,
+        let ours = (self.store)
+            .members_of_server(room_id, &self.config.server_name, i64::MAX)
+            .await;
+        let ours = match ours {
+            Ok(ours) => ours,
             Err(e) => {
                 tracing::debug!(error = %e, %room_id, "presence for a joining server: members unknown");
                 return;
             }
         };
         let now = now_ts();
-        let updates: Vec<Value> = members
+        let updates: Vec<Value> = ours
             .iter()
-            .filter(|m| self.is_local(&m.user_id))
             .filter_map(|m| {
                 let entry = self.presence.get(&m.user_id)?;
                 (entry.state != PresenceState::Offline)

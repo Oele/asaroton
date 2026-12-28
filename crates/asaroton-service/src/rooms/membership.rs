@@ -109,16 +109,14 @@ impl Services {
         client_content_wins: bool,
     ) -> Result<StoredEvent> {
         let _guard = self.lock_room(room_id).await;
-        let mut ctx = self.room_context(room_id).await?;
+        let mut ctx = self.room_context(room_id, &[user]).await?;
 
-        let current = ctx.membership(user);
+        let current = ctx.membership(user)?;
         if current == Some(MembershipState::Ban) {
             return Err(Error::forbidden("You are banned from this room."));
         }
         if current == Some(MembershipState::Join) {
-            let id = ctx
-                .get(StateEventType::RoomMember, user.as_str())
-                .map(|p| p.event_id().to_owned());
+            let id = ctx.member(user)?.map(|p| p.event_id().to_owned());
             if let Some(id) = id
                 && let Some(ev) = self.store.get_event(&id).await?
             {
@@ -142,7 +140,7 @@ impl Services {
 
         self.check_room_admission(room_id).await?;
         self.check_federation_members(room_id).await?;
-        if !guests_may_join(ctx.get(StateEventType::RoomGuestAccess, ""))
+        if !guests_may_join(ctx.get(StateEventType::RoomGuestAccess, "")?)
             && self.is_guest(user).await?
         {
             return Err(guests_not_allowed());
@@ -150,7 +148,7 @@ impl Services {
         let mut content = self
             .join_content(user, reason, extra, client_content_wins)
             .await?;
-        let join_rule = join_rule(&ctx);
+        let join_rule = join_rule(&ctx)?;
         let already_allowed = matches!(
             current,
             Some(MembershipState::Invite | MembershipState::Join)
@@ -167,7 +165,7 @@ impl Services {
                     return Err(Error::forbidden("You are not allowed to join this room."));
                 }
                 // Resident server vouches for the join with a local user who can invite.
-                let authoriser = self.find_join_authoriser(&ctx).await?.ok_or_else(|| {
+                let authoriser = self.find_join_authoriser(&mut ctx).await?.ok_or_else(|| {
                     Error::matrix(
                         ruma::api::error::ErrorKind::UnableToGrantJoin,
                         http::StatusCode::FORBIDDEN,
@@ -309,13 +307,13 @@ impl Services {
         reason: Option<&str>,
     ) -> Result<StoredEvent> {
         let _guard = self.lock_room(room_id).await;
-        let mut ctx = self.room_context(room_id).await?;
+        let mut ctx = self.room_context(room_id, &[user]).await?;
         if !ctx.rules.authorization.knocking {
             return Err(Error::forbidden(
                 "This room version does not support knocking.",
             ));
         }
-        match ctx.membership(user) {
+        match ctx.membership(user)? {
             Some(MembershipState::Join) => {
                 return Err(Error::forbidden("You are already in this room."));
             }
@@ -327,7 +325,7 @@ impl Services {
             }
             _ => {}
         }
-        if !matches!(join_rule(&ctx).as_str(), "knock" | "knock_restricted") {
+        if !matches!(join_rule(&ctx)?.as_str(), "knock" | "knock_restricted") {
             return Err(Error::forbidden("This room does not allow knocking."));
         }
         let content = self.member_content_for(user, "knock", reason).await?;
@@ -352,7 +350,7 @@ impl Services {
         ctx: &RoomContext,
         user: &UserId,
     ) -> Result<Option<bool>> {
-        let Some(jr) = ctx.get(StateEventType::RoomJoinRules, "") else {
+        let Some(jr) = ctx.get(StateEventType::RoomJoinRules, "")? else {
             return Ok(Some(false));
         };
         let v: Value = serde_json::from_str(jr.content().get())?;
@@ -386,20 +384,25 @@ impl Services {
 
     /// A joined local user with enough power to invite, to put in
     /// `join_authorised_via_users_server`.
-    pub async fn find_join_authoriser(&self, ctx: &RoomContext) -> Result<Option<OwnedUserId>> {
-        let members = self.store.members(&ctx.room_id, Some("join")).await?;
-        Ok(members
-            .into_iter()
-            .map(|m| m.user_id)
-            .filter(|u| self.is_local(u))
-            .find(|u| self.can_authorise_joins(ctx, u)))
+    pub async fn find_join_authoriser(&self, ctx: &mut RoomContext) -> Result<Option<OwnedUserId>> {
+        let ours = (self.store)
+            .members_of_server(&ctx.room_id, &self.config.server_name, i64::MAX)
+            .await?;
+        for user in ours.into_iter().map(|m| m.user_id) {
+            if self.can_authorise_joins(ctx, &user).await? {
+                return Ok(Some(user));
+            }
+        }
+        Ok(None)
     }
 
     /// Whether a local user can be named in `join_authorised_via_users_server`.
-    pub fn can_authorise_joins(&self, ctx: &RoomContext, user: &UserId) -> bool {
-        self.is_local(user)
-            && ctx.membership(user) == Some(MembershipState::Join)
-            && power::can(&ctx.state, user, "invite", &ctx.rules)
+    pub async fn can_authorise_joins(&self, ctx: &mut RoomContext, user: &UserId) -> Result<bool> {
+        if !self.is_local(user) || !power::can(&ctx.state, user, "invite", &ctx.rules) {
+            return Ok(false);
+        }
+        self.look_up_members(ctx, &[user]).await?;
+        Ok(ctx.membership(user)? == Some(MembershipState::Join))
     }
 
     /// Leave a room, reject an invite or withdraw a knock, here or through the servers that are
@@ -421,7 +424,7 @@ impl Services {
             };
         }
         let _guard = self.lock_room(room_id).await;
-        let mut ctx = self.room_context(room_id).await?;
+        let mut ctx = self.room_context(room_id, &[user]).await?;
         self.leave_locked(&mut ctx, user, reason).await
     }
 
@@ -441,13 +444,13 @@ impl Services {
         {
             return Ok(vec![]);
         }
-        let joined = self.store.members(room_id, Some("join")).await?;
-        if joined.iter().any(|m| self.is_local(&m.user_id)) {
+        if self.we_are_in(room_id).await? {
             return Ok(vec![]);
         }
         if !knocks {
             return Ok(vec![member.sender.server_name().to_owned()]);
         }
+        let joined = self.store.members(room_id, Some("join")).await?;
         // The one that took the knock. It may be gone or have left the room: then whoever else
         // is known to have been in it.
         let mut via = Vec::from_iter(self.store.knocked_via(room_id, user).await?);
@@ -476,7 +479,8 @@ impl Services {
         user: &UserId,
         reason: Option<&str>,
     ) -> Result<Option<StoredEvent>> {
-        match ctx.membership(user) {
+        self.look_up_members(ctx, &[user]).await?;
+        match ctx.membership(user)? {
             Some(MembershipState::Join | MembershipState::Invite | MembershipState::Knock) => {}
             Some(MembershipState::Leave) => return Ok(None),
             Some(MembershipState::Ban) => {
@@ -508,7 +512,7 @@ impl Services {
     ) -> Result<StoredEvent> {
         self.check_invitee(invitee).await?;
         let guard = self.lock_room(room_id).await;
-        let mut ctx = self.room_context(room_id).await?;
+        let mut ctx = self.room_context(room_id, &[inviter, invitee]).await?;
         if self.is_local(invitee) {
             return self
                 .invite_locked(&mut ctx, inviter, invitee, reason, is_direct)
@@ -517,9 +521,9 @@ impl Services {
         // Remote invitee: build the event, have their server sign it, then persist that copy.
         // The room's policy server, if it has one, signs before the invitee's server sees it.
         let ev = self
-            .invitation(&ctx, inviter, invitee, reason, is_direct)
+            .invitation(&mut ctx, inviter, invitee, reason, is_direct)
             .await?;
-        let built = self.build_local_event_locked(&ctx, ev)?;
+        let built = self.build_local_event_locked(&mut ctx, ev).await?;
         let built = self.policy_sign_local(&ctx, built).await?;
         let stripped = Self::stripped_state_for_invite(&ctx);
         // Their server takes its time. The room does not wait for that.
@@ -529,19 +533,14 @@ impl Services {
             .remote_invite(&built, &ctx.version, stripped)
             .await?;
         let _guard = self.lock_room(room_id).await;
-        let mut now = self.room_context(room_id).await?;
+        let mut now = self.room_context(room_id, &[inviter, invitee]).await?;
         Self::check_invitation(&now, inviter, invitee)?;
         if now.extremities == ctx.extremities {
             return self.persist_built_event_locked(&mut now, signed).await;
         }
         // The room went on in the meantime: the invitation branches off where it was made, and
         // has to be allowed by what the room is now as well.
-        asaroton_core::auth::check_against_state(&signed, &now.rules, &now.state).map_err(|e| {
-            match e {
-                asaroton_core::Error::Auth(msg) => Error::forbidden(msg),
-                other => other.into(),
-            }
-        })?;
+        now.check_allowed(&signed)?;
         let fan_out = self.fan_outs.begin(room_id);
         self.federation()
             .take_in_own_event(&signed, &now.version)
@@ -572,12 +571,13 @@ impl Services {
     /// The event of an invitation that the room and the invitee allow.
     async fn invitation(
         &self,
-        ctx: &RoomContext,
+        ctx: &mut RoomContext,
         inviter: &UserId,
         invitee: &UserId,
         reason: Option<&str>,
         is_direct: bool,
     ) -> Result<LocalEvent> {
+        self.look_up_members(ctx, &[inviter, invitee]).await?;
         Self::check_invitation(ctx, inviter, invitee)?;
         self.check_takes_invitations(invitee, inviter).await?;
         let mut content = self.member_content_for(invitee, "invite", reason).await?;
@@ -595,7 +595,7 @@ impl Services {
 
     /// Whether the two are in the room, or not, as an invitation requires.
     fn check_invitation(ctx: &RoomContext, inviter: &UserId, invitee: &UserId) -> Result<()> {
-        match ctx.membership(invitee) {
+        match ctx.membership(invitee)? {
             Some(MembershipState::Join) => {
                 return Err(Error::forbidden("User is already in the room."));
             }
@@ -604,7 +604,7 @@ impl Services {
             }
             _ => {}
         }
-        if ctx.membership(inviter) != Some(MembershipState::Join) {
+        if ctx.membership(inviter)? != Some(MembershipState::Join) {
             return Err(Error::forbidden("You are not in the room."));
         }
         Ok(())
@@ -648,11 +648,11 @@ impl Services {
         reason: Option<&str>,
     ) -> Result<StoredEvent> {
         let _guard = self.lock_room(room_id).await;
-        let mut ctx = self.room_context(room_id).await?;
-        if ctx.membership(sender) != Some(MembershipState::Join) {
+        let mut ctx = self.room_context(room_id, &[sender, target]).await?;
+        if ctx.membership(sender)? != Some(MembershipState::Join) {
             return Err(Error::forbidden("You are not in the room."));
         }
-        let current = ctx.membership(target);
+        let current = ctx.membership(target)?;
         change
             .applies_to(current.as_ref())
             .map_err(Error::forbidden)?;
@@ -793,15 +793,16 @@ impl OtherMembership {
     }
 }
 
-pub(crate) fn join_rule(ctx: &RoomContext) -> String {
-    ctx.get(StateEventType::RoomJoinRules, "")
+pub(crate) fn join_rule(ctx: &RoomContext) -> Result<String> {
+    Ok(ctx
+        .get(StateEventType::RoomJoinRules, "")?
         .and_then(|p| serde_json::from_str::<Value>(p.content().get()).ok())
         .and_then(|v| {
             v.get("join_rule")
                 .and_then(|j| j.as_str())
                 .map(str::to_owned)
         })
-        .unwrap_or_else(|| "invite".to_owned())
+        .unwrap_or_else(|| "invite".to_owned()))
 }
 
 impl Services {

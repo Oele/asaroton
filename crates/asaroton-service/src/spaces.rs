@@ -765,21 +765,12 @@ pub fn acl_permits(acl: &Value, server: &ServerName) -> bool {
     {
         return false;
     }
-    let list = |key: &str| -> Vec<String> {
-        acl.get(key)
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default()
+    let names = |key: &str| {
+        let patterns = acl.get(key).and_then(Value::as_array);
+        let mut patterns = patterns.into_iter().flatten().filter_map(Value::as_str);
+        patterns.any(|p| acl_glob(p, host))
     };
-    if list("deny").iter().any(|p| acl_glob(p, host)) {
-        return false;
-    }
-    list("allow").iter().any(|p| acl_glob(p, host))
+    !names("deny") && names("allow")
 }
 
 #[cfg(test)]

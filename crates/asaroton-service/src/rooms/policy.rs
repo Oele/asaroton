@@ -112,9 +112,17 @@ impl Services {
     /// For the local pipeline: `pdu` signed by the room's policy server, judged by the room's
     /// current state in `ctx`. A refusal becomes the error the client gets.
     pub async fn policy_sign_local(&self, ctx: &RoomContext, pdu: Pdu) -> Result<Pdu> {
-        let Some(policy) = asaroton_core::policy::in_use(&ctx.state) else {
+        let policy = ctx.get(StateEventType::RoomPolicy, "")?;
+        let Some(policy) = policy.and_then(|event| RoomPolicy::from_content(event.content()))
+        else {
             return Ok(pdu);
         };
+        // One of its members can be in the state that the event brings in.
+        if asaroton_core::policy::in_use(&ctx.state).is_none()
+            && !(self.store.server_in_room(&ctx.room_id, policy.via())).await?
+        {
+            return Ok(pdu);
+        }
         let event_id = pdu.event_id().to_owned();
         self.policy_signed(Some(&policy), pdu, &ctx.rules)
             .await

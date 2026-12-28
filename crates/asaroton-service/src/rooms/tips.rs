@@ -39,7 +39,7 @@ impl Services {
             return;
         }
         let tied = async {
-            let ctx = self.room_context(room_id).await?;
+            let ctx = self.room_context(room_id, &[]).await?;
             self.send_tie(ctx, tips > 2 * MAX_PREV_EVENTS).await
         };
         match tied.await {
@@ -59,7 +59,12 @@ impl Services {
     /// the servers that are in the room by this state hear where the room is.
     /// Caller holds the room lock.
     pub async fn bring_in_state(&self, room_id: &RoomId, found: &[Pdu]) -> Result<()> {
-        let mut ctx = self.room_context(room_id).await?;
+        let members: Vec<OwnedUserId> = (found.iter())
+            .filter(|pdu| pdu.event_type() == &TimelineEventType::RoomMember)
+            .filter_map(|pdu| UserId::parse(pdu.state_key()?).ok())
+            .collect();
+        let members: Vec<&UserId> = members.iter().map(|user| &**user).collect();
+        let mut ctx = self.room_context(room_id, &members).await?;
         for pdu in found {
             let Some((kind, key)) = pdu.state_tuple() else {
                 continue;
@@ -90,7 +95,7 @@ impl Services {
 
     /// `needed`: where nobody here may write, a membership goes out again.
     async fn send_tie(&self, mut ctx: RoomContext, needed: bool) -> Result<bool> {
-        let Some(sender) = self.strongest_local_member(&ctx) else {
+        let Some(sender) = self.strongest_local_member(&mut ctx).await? else {
             return Ok(false);
         };
         let kind = TimelineEventType::from(TIE);
@@ -98,17 +103,16 @@ impl Services {
         if power::user_power_level(&ctx.state, &sender, &ctx.rules) >= level {
             // Clients have no use for it, so it is stored as one they do not get to see.
             let tie = LocalEvent::new(ctx.room_id.clone(), sender, kind);
-            let pdu = self.build_local_event_locked(&ctx, tie)?;
+            let pdu = self.build_local_event_locked(&mut ctx, tie).await?;
             self.persist_own_event_locked(&mut ctx, pdu, None, true)
                 .await?;
             return Ok(true);
         }
         // Nobody here may write. What a member may always send is their own membership, which
         // clients do get to see: only when it has to be.
-        let Some(mut content) = needed
-            .then(|| ctx.get(StateEventType::RoomMember, sender.as_str()))
-            .flatten()
-            .and_then(|member| serde_json::from_str::<Value>(member.content().get()).ok())
+        let member = ctx.member(&sender)?.filter(|_| needed);
+        let Some(mut content) =
+            member.and_then(|member| serde_json::from_str::<Value>(member.content().get()).ok())
         else {
             return Ok(false);
         };
@@ -127,28 +131,35 @@ impl Services {
     }
 
     /// The member of this server with the most power in the room.
-    fn strongest_local_member(&self, ctx: &RoomContext) -> Option<OwnedUserId> {
-        let here = |user: &UserId| {
-            self.is_local(user) && ctx.membership(user) == Some(MembershipState::Join)
-        };
-        // Whoever has no level by name has the same as all others: any one of those will do.
-        let levels = ctx.get(StateEventType::RoomPowerLevels, "");
+    async fn strongest_local_member(&self, ctx: &mut RoomContext) -> Result<Option<OwnedUserId>> {
+        let levels = ctx.get(StateEventType::RoomPowerLevels, "")?;
         let levels: Value = levels
             .and_then(|levels| serde_json::from_str(levels.content().get()).ok())
             .unwrap_or_else(|| json!({}));
         let named = levels["users"].as_object().into_iter().flatten();
         let named = named.filter_map(|(user, _)| UserId::parse(user).ok());
-        let mut named: Vec<OwnedUserId> = named
+        let mut ours: Vec<OwnedUserId> = named
             .chain(power::creators(&ctx.state, &ctx.rules))
-            .filter(|user| here(user))
+            .filter(|user| self.is_local(user))
             .collect();
-        let other = ctx.state.keys().find_map(|(kind, user)| {
-            let user =
-                (*kind == StateEventType::RoomMember).then(|| UserId::parse(user).ok())??;
-            (!named.contains(&user) && here(&user)).then_some(user)
-        });
-        named.extend(other);
-        let power = |user: &OwnedUserId| power::user_power_level(&ctx.state, user, &ctx.rules);
-        named.into_iter().max_by_key(power)
+        // Whoever has no level by name has the same as all others: any one of those will do.
+        let more = i64::try_from(ours.len())
+            .unwrap_or(i64::MAX)
+            .saturating_add(1);
+        let others = (self.store)
+            .members_of_server(&ctx.room_id, &self.config.server_name, more)
+            .await?;
+        let other = others.into_iter().find(|m| !ours.contains(&m.user_id));
+        ours.extend(other.map(|m| m.user_id));
+        let looked_up: Vec<&UserId> = ours.iter().map(|user| &**user).collect();
+        self.look_up_members(ctx, &looked_up).await?;
+        let mut strongest = None;
+        for user in ours {
+            if ctx.membership(&user)? == Some(MembershipState::Join) {
+                let power = power::user_power_level(&ctx.state, &user, &ctx.rules);
+                strongest = strongest.max(Some((power, user)));
+            }
+        }
+        Ok(strongest.map(|(_, user)| user))
     }
 }

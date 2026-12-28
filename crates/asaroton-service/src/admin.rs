@@ -1,7 +1,7 @@
 //! Server administration: room deletion, history purging and retention.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     time::{Duration, Instant},
 };
 
@@ -94,19 +94,23 @@ impl Services {
             || self.store.get_user(target).await?.is_some()
             || self.query_appservice_user(target).await?;
         let mut guard = self.lock_room(room_id).await;
-        let mut ctx = self.room_context(room_id).await.map_err(|e| match e {
-            Error::Matrix {
-                kind: ruma::api::error::ErrorKind::NotFound,
-                ..
-            } => Error::unknown("This homeserver has no state for the requested room."),
-            other => other,
-        })?;
-        let mut grant = self.room_admin_grant(&ctx, target)?;
+        let mut ctx = self
+            .room_context(room_id, &[target])
+            .await
+            .map_err(|e| match e {
+                Error::Matrix {
+                    kind: ruma::api::error::ErrorKind::NotFound,
+                    ..
+                } => Error::unknown("This homeserver has no state for the requested room."),
+                other => other,
+            })?;
+        let mut grant = self.room_admin_grant(&mut ctx, target).await?;
         if !exists {
             return Err(Error::not_found("Target user does not exist."));
         }
-        let build_grant = |ctx: &RoomContext, event| {
+        let build_grant = async |ctx: &mut RoomContext, event| {
             self.build_local_event_locked(ctx, event)
+                .await
                 .map_err(|e| match e {
                     Error::Matrix {
                         kind: ruma::api::error::ErrorKind::Forbidden,
@@ -122,7 +126,7 @@ impl Services {
         if grant.invite {
             // Check the grant before inviting anyone.
             if let Some(event) = &grant.event {
-                build_grant(&ctx, event.clone())?;
+                build_grant(&mut ctx, event.clone()).await?;
             }
             drop(guard);
             let invited = self.invite_user(room_id, &actor, target, None, false).await;
@@ -133,11 +137,11 @@ impl Services {
             };
             // The room has changed, by the invitation and maybe by others.
             guard = self.lock_room(room_id).await;
-            ctx = self.room_context(room_id).await?;
-            grant = self.room_admin_grant(&ctx, target)?;
+            ctx = self.room_context(room_id, &[target]).await?;
+            grant = self.room_admin_grant(&mut ctx, target).await?;
         }
         if may_grant && let Some(event) = grant.event {
-            let pdu = build_grant(&ctx, event)?;
+            let pdu = build_grant(&mut ctx, event).await?;
             self.persist_built_event_locked(&mut ctx, pdu).await?;
         }
         drop(guard);
@@ -151,8 +155,8 @@ impl Services {
 
     /// What it takes to give `target` the power of the highest-ranked joined local room
     /// administrator.
-    fn room_admin_grant(&self, ctx: &RoomContext, target: &UserId) -> Result<AdminGrant> {
-        let previous = ctx.get(StateEventType::RoomPowerLevels, "");
+    async fn room_admin_grant(&self, ctx: &mut RoomContext, target: &UserId) -> Result<AdminGrant> {
+        let previous = ctx.get(StateEventType::RoomPowerLevels, "")?;
         let has_levels = previous.is_some();
         let mut content = match previous {
             Some(pdu) => serde_json::from_str::<Value>(pdu.content().get())?,
@@ -160,6 +164,7 @@ impl Services {
         };
         let (actor, actor_power) = self
             .room_admin_sender(ctx, &content, has_levels)
+            .await?
             .ok_or_else(|| {
                 Error::unknown("No eligible member from this homeserver is joined to the room.")
             })?;
@@ -168,12 +173,12 @@ impl Services {
                 "The joined local members lack permission to change room roles.",
             ));
         }
-        let invite = match ctx.membership(target) {
+        let invite = match ctx.membership(target)? {
             Some(MembershipState::Ban) => {
                 return Err(Error::forbidden("User is banned from the room."));
             }
             Some(MembershipState::Join | MembershipState::Invite) => false,
-            _ => join_rule(ctx) != "public",
+            _ => join_rule(ctx)? != "public",
         };
         if invite && !power::can(&ctx.state, &actor, "invite", &ctx.rules) {
             return Err(Error::forbidden(
@@ -218,34 +223,45 @@ impl Services {
         })
     }
 
-    fn room_admin_sender(
+    async fn room_admin_sender(
         &self,
-        ctx: &RoomContext,
+        ctx: &mut RoomContext,
         levels: &Value,
         has_levels: bool,
-    ) -> Option<(OwnedUserId, i64)> {
-        let joined_here =
-            |id: &UserId| self.is_local(id) && ctx.membership(id) == Some(MembershipState::Join);
+    ) -> Result<Option<(OwnedUserId, i64)>> {
+        let creators = power::creators(&ctx.state, &ctx.rules);
+        let users = levels.get("users").and_then(Value::as_object);
+        let named: Vec<(&UserId, &Value)> = (users.into_iter().flatten())
+            .filter_map(|(id, level)| Some((<&UserId>::try_from(id.as_str()).ok()?, level)))
+            .collect();
+        let ours: Vec<&UserId> = (creators.iter().map(|id| &**id))
+            .chain(named.iter().map(|(id, _)| *id))
+            .filter(|id| self.is_local(id))
+            .collect();
+        self.look_up_members(ctx, &ours).await?;
+        let mut joined = HashSet::new();
+        for id in ours {
+            if ctx.membership(id)? == Some(MembershipState::Join) {
+                joined.insert(id);
+            }
+        }
         let privileged = ctx.rules.authorization.explicitly_privilege_room_creators;
         if (privileged || !has_levels)
-            && let Some(id) = power::creators(&ctx.state, &ctx.rules)
-                .into_iter()
-                .find(|id| joined_here(id))
+            && let Some(id) = creators.iter().find(|id| joined.contains(&***id))
         {
-            return Some((id, if privileged { i64::MAX } else { 100 }));
+            let power = if privileged { i64::MAX } else { 100 };
+            return Ok(Some((id.clone(), power)));
         }
-        levels
-            .get("users")?
-            .as_object()?
-            .iter()
+        Ok(named
+            .into_iter()
+            .filter(|(id, _)| joined.contains(id))
             .filter_map(|(id, level)| {
-                let id = <&UserId>::try_from(id.as_str()).ok()?;
                 // Older room versions permitted integer strings in power levels.
                 let value = level.as_i64().or_else(|| level.as_str()?.parse().ok())?;
-                joined_here(id).then_some((id, value))
+                Some((id, value))
             })
             .max_by_key(|(_, value)| *value)
-            .map(|(id, value)| (id.to_owned(), value))
+            .map(|(id, value)| (id.to_owned(), value)))
     }
 
     pub async fn shutdown_room(

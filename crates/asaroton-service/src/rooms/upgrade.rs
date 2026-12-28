@@ -41,7 +41,7 @@ impl Services {
     ) -> Result<OwnedRoomId> {
         self.require_joined(old_room, user).await?;
         let guard = self.lock_room(old_room).await;
-        let mut ctx = self.room_context(old_room).await?;
+        let mut ctx = self.room_context(old_room, &[user]).await?;
         let new_rules =
             room_version::rules(&new_version).map_err(|_| Error::unsupported_room_version())?;
 
@@ -57,13 +57,10 @@ impl Services {
         // old room is held until it is sent, so it stays the event that comes next there.
         let chosen_id = (new_rules.room_id_format == RoomIdFormatVersion::V1)
             .then(|| random_room_id(&self.config.server_name));
-        let tombstone = self.tombstone(
-            &ctx,
-            user,
-            chosen_id
-                .as_deref()
-                .map_or("!pending", ruma::RoomId::as_str),
-        )?;
+        let successor = chosen_id
+            .as_deref()
+            .map_or("!pending", ruma::RoomId::as_str);
+        let tombstone = self.tombstone(&mut ctx, user, successor).await?;
         // A room with a policy server (Matrix v1.18): it has to sign the tombstone, which is
         // sent only after the successor exists. Asking about it beforehand (since version 12
         // about its first form) keeps a policy server that refuses or cannot be reached from
@@ -162,7 +159,7 @@ impl Services {
         let tombstone = if chosen_id.is_some() {
             tombstone
         } else {
-            self.tombstone(&ctx, user, new_room.as_str())?
+            self.tombstone(&mut ctx, user, new_room.as_str()).await?
         };
         self.persist_built_event_locked(&mut ctx, tombstone).await?;
         if let Some(mut pl) = old_pl {
@@ -301,20 +298,23 @@ impl Services {
     }
 
     /// The tombstone `user` leaves in the room of `ctx`, built and authorised, not stored.
-    fn tombstone(&self, ctx: &RoomContext, user: &UserId, successor: &str) -> Result<Pdu> {
-        self.build_local_event_locked(
-            ctx,
-            LocalEvent::new(
-                ctx.room_id.clone(),
-                user.to_owned(),
-                ruma::events::TimelineEventType::RoomTombstone,
-            )
-            .state_key("")
-            .content(&json!({
-                "body": "Continue the conversation in the new room.",
-                "replacement_room": successor,
-            }))?,
+    async fn tombstone(
+        &self,
+        ctx: &mut RoomContext,
+        user: &UserId,
+        successor: &str,
+    ) -> Result<Pdu> {
+        let event = LocalEvent::new(
+            ctx.room_id.clone(),
+            user.to_owned(),
+            ruma::events::TimelineEventType::RoomTombstone,
         )
+        .state_key("")
+        .content(&json!({
+            "body": "Continue the conversation in the new room.",
+            "replacement_room": successor,
+        }))?;
+        self.build_local_event_locked(ctx, event).await
     }
 
     /// Content of a current state event, if present.

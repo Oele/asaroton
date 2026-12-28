@@ -220,3 +220,14 @@ async fn who_is_put_out_of_a_room_has_left_it() {
     let url = format!("sqlite://{}", dir.path().join("left.db").display());
     departures::check(&SqliteStore::connect(&url).await.unwrap()).await;
 }
+
+#[path = "fixtures/members_by_server.rs"]
+mod members_by_server;
+
+#[tokio::test]
+async fn the_servers_of_a_room_are_those_of_its_members() {
+    let dir = tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("servers.db").display());
+    let db = SqliteStore::connect(&url).await.unwrap();
+    members_by_server::check(&db).await;
+}

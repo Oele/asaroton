@@ -83,8 +83,8 @@ impl Services {
             return Ok(true);
         }
         let _guard = self.lock_room(room_id).await;
-        let mut ctx = self.room_context(room_id).await?;
-        if guests_may_join(ctx.get(StateEventType::RoomGuestAccess, "")) {
+        let mut ctx = self.room_context(room_id, &[]).await?;
+        if guests_may_join(ctx.get(StateEventType::RoomGuestAccess, "")?) {
             return Ok(true);
         }
         let mut all_gone = true;

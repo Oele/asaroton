@@ -4,9 +4,12 @@
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use asaroton_core::Pdu;
-use asaroton_service::fan_out::LeftBehind;
+use asaroton_service::{fan_out::LeftBehind, spaces::acl_permits};
 use asaroton_store::{StoredEvent, Ts, now_ts};
-use ruma::{OwnedEventId, OwnedUserId, events::TimelineEventType};
+use ruma::{
+    OwnedEventId, OwnedUserId,
+    events::{StateEventType, TimelineEventType},
+};
 use serde_json::Value;
 
 use crate::{
@@ -59,26 +62,20 @@ impl Federation {
     async fn try_fan_out(self: &Arc<Self>, pdu: &Pdu) -> Result<()> {
         let room_id = pdu.room_id();
         let servers = self.services.store.servers_in_room(room_id).await?;
+        let mut servers = servers_except_self(servers, self.server_name());
         // Servers denied by the room's ACL get nothing, except the ACL change itself.
-        let is_acl_event = pdu.event_type() == &TimelineEventType::RoomServerAcl;
-        let mut allowed = Vec::with_capacity(servers.len());
-        for server in servers_except_self(servers, self.server_name()) {
-            let allows = is_acl_event
-                || match self.services.server_acl_allows(room_id, &server).await {
-                    Ok(allows) => allows,
-                    Err(error) => {
-                        let error = crate::Error::from(error);
-                        if error.is_local() {
-                            return Err(error);
-                        }
-                        true
-                    }
-                };
-            if allows {
-                allowed.push(server);
+        if pdu.event_type() != &TimelineEventType::RoomServerAcl {
+            let acl = self
+                .services
+                .state_content(room_id, &StateEventType::RoomServerAcl, "")
+                .await;
+            match acl.map_err(crate::Error::from) {
+                Ok(Some(acl)) => servers.retain(|server| acl_permits(&acl, server)),
+                Ok(None) => {}
+                Err(error) if error.is_local() => return Err(error),
+                Err(_) => {}
             }
         }
-        let mut servers = allowed;
         // A leave, a kick or a ban must still reach the server of the user it is about, also
         // when that server is not in the room: someone who was only invited, or the last
         // member of their server who goes. An invitation is not sent this way. It has reached

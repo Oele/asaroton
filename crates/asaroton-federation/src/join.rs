@@ -1284,7 +1284,8 @@ impl Federation {
             return Ok(false);
         };
         let content: Value = serde_json::from_str(pdu.content().get())?;
-        let now = self.services.room_context(room_id).await?.membership(user);
+        let ctx = self.services.room_context(room_id, &[user]).await?;
+        let now = ctx.membership(user)?;
         let given = content["membership"].as_str();
         // A knock has not lapsed because it was answered in the meantime.
         let answered = given == Some("knock")
@@ -1434,14 +1435,14 @@ impl Federation {
                 message: "The joining homeserver cannot use this room version.",
             });
         }
-        let ctx = services.room_context(room_id).await?;
+        let mut ctx = services.room_context(room_id, &[user_id]).await?;
         if !ctx.rules.authorization.knocking {
             return Err(Error::Rejected(
                 "this room version does not support knocking".into(),
             ));
         }
         let join_rule = ctx
-            .get(StateEventType::RoomJoinRules, "")
+            .get(StateEventType::RoomJoinRules, "")?
             .and_then(|p| serde_json::from_str::<Value>(p.content().get()).ok())
             .and_then(|v| {
                 v.get("join_rule")
@@ -1452,14 +1453,15 @@ impl Federation {
         if !matches!(join_rule.as_str(), "knock" | "knock_restricted") {
             return Err(Error::Rejected("this room does not allow knocking".into()));
         }
-        match ctx.membership(user_id) {
+        match ctx.membership(user_id)? {
             Some(MembershipState::Ban) => return Err(Error::Rejected("user is banned".into())),
             Some(MembershipState::Join) => {
                 return Err(Error::Rejected("user is already in the room".into()));
             }
             _ => {}
         }
-        let template = self.member_template(&ctx, user_id, &json!({ "membership": "knock" }))?;
+        let content = json!({ "membership": "knock" });
+        let template = self.member_template(&mut ctx, user_id, &content).await?;
         Ok((room.room_version, template))
     }
 
@@ -1622,14 +1624,14 @@ impl Federation {
                 message: "The joining homeserver cannot use this room version.",
             });
         }
-        let ctx = services.room_context(room_id).await?;
+        let mut ctx = services.room_context(room_id, &[user_id]).await?;
         let mut content = json!({ "membership": "join" });
         match self.join_admission(&ctx, user_id).await? {
             JoinAdmission::Banned => return Err(Error::Rejected("user is banned".into())),
             JoinAdmission::Free => {}
             JoinAdmission::Vouched => {
                 // Vouch with a local member that can invite.
-                let authoriser = services.find_join_authoriser(&ctx).await?;
+                let authoriser = services.find_join_authoriser(&mut ctx).await?;
                 let authoriser = authoriser.ok_or_else(nobody_can_vouch)?;
                 content["join_authorised_via_users_server"] = json!(authoriser);
             }
@@ -1639,7 +1641,7 @@ impl Federation {
                 return Err(Error::Rejected("you are not invited to this room".into()));
             }
         }
-        let template = self.member_template(&ctx, user_id, &content)?;
+        let template = self.member_template(&mut ctx, user_id, &content).await?;
         Ok((room.room_version, template))
     }
 
@@ -1677,16 +1679,20 @@ impl Federation {
             .and_then(|u| OwnedUserId::try_from(u).ok());
         let vouched = authoriser.is_some();
         if let Some(authoriser) = authoriser {
-            let ctx = services.room_context(room_id).await?;
+            let mut ctx = services.room_context(room_id, &[]).await?;
             let admission = match &joiner {
-                Some(joiner) => self.join_admission(&ctx, joiner).await?,
+                Some(joiner) => {
+                    services.look_up_members(&mut ctx, &[joiner]).await?;
+                    self.join_admission(&ctx, joiner).await?
+                }
                 None => JoinAdmission::NotQualified,
             };
             let refusal = match admission {
                 JoinAdmission::Free => None,
                 // The room may have changed since we named this user.
                 JoinAdmission::Vouched => {
-                    (!services.can_authorise_joins(&ctx, &authoriser)).then(nobody_can_vouch)
+                    let can = services.can_authorise_joins(&mut ctx, &authoriser).await?;
+                    (!can).then(nobody_can_vouch)
                 }
                 JoinAdmission::CannotTell => Some(cannot_tell()),
                 _ => Some(not_qualified()),
@@ -1804,8 +1810,8 @@ impl Federation {
         let room = services.store.get_room(room_id).await?.ok_or_else(|| {
             Error::Rejected("This homeserver has no local record of the room.".into())
         })?;
-        let ctx = services.room_context(room_id).await?;
-        let may_leave = match ctx.membership(user_id) {
+        let mut ctx = services.room_context(room_id, &[user_id]).await?;
+        let may_leave = match ctx.membership(user_id)? {
             Some(MembershipState::Join) => self.we_are_in_room(room_id).await?,
             // Also after the last of our users left: whom they invited can decline.
             Some(MembershipState::Invite | MembershipState::Knock) => true,
@@ -1814,7 +1820,8 @@ impl Federation {
         if !may_leave {
             return Err(Error::Rejected("user is not in the room".into()));
         }
-        let template = self.member_template(&ctx, user_id, &json!({ "membership": "leave" }))?;
+        let content = json!({ "membership": "leave" });
+        let template = self.member_template(&mut ctx, user_id, &content).await?;
         Ok((room.room_version, template))
     }
 
@@ -2041,7 +2048,7 @@ impl Federation {
         ctx: &asaroton_service::rooms::pipeline::RoomContext,
         user: &UserId,
     ) -> Result<JoinAdmission> {
-        match ctx.membership(user) {
+        match ctx.membership(user)? {
             Some(MembershipState::Ban) => return Ok(JoinAdmission::Banned),
             Some(MembershipState::Join | MembershipState::Invite) => {
                 return Ok(JoinAdmission::Free);
@@ -2049,7 +2056,7 @@ impl Federation {
             _ => {}
         }
         let join_rule = ctx
-            .get(StateEventType::RoomJoinRules, "")
+            .get(StateEventType::RoomJoinRules, "")?
             .and_then(|p| serde_json::from_str::<Value>(p.content().get()).ok())
             .and_then(|v| {
                 v.get("join_rule")
@@ -2073,9 +2080,9 @@ impl Federation {
     /// The unsigned template of a membership event of `user_id` (as `make_join`, `make_leave`
     /// and `make_knock` give it), built on the current state: prev events, auth events, depth and
     /// content filled in.
-    fn member_template(
+    async fn member_template(
         &self,
-        ctx: &asaroton_service::rooms::pipeline::RoomContext,
+        ctx: &mut asaroton_service::rooms::pipeline::RoomContext,
         user_id: &UserId,
         content: &Value,
     ) -> Result<Value> {
@@ -2084,17 +2091,10 @@ impl Federation {
         // valid event (tracker #154), as an event the room's depth had reached there.
         let depth = ctx.next_depth.min(u64::from(UInt::MAX));
         let content_obj = asaroton_core::canonical::from_json_value(content.clone())?;
-        let content_raw = serde_json::value::RawValue::from_string(
-            asaroton_core::canonical::to_string(&content_obj),
-        )?;
-        let auth_ids = auth::select_auth_events(
-            &TimelineEventType::RoomMember,
-            user_id,
-            Some(user_id.as_str()),
-            &content_raw,
-            &ctx.state_map(),
-            &ctx.rules,
-        )?;
+        let member = &TimelineEventType::RoomMember;
+        let auth_events = services
+            .select_auth_events(ctx, member, user_id, Some(user_id.as_str()), &content_obj)
+            .await?;
         Ok(json!({
             "type": "m.room.member",
             "sender": user_id,
@@ -2105,7 +2105,7 @@ impl Federation {
             "origin_server_ts": now_ts(),
             "depth": depth,
             "prev_events": event_refs(&ctx.prev_refs, &ctx.rules),
-            "auth_events": event_refs(&ctx.state_refs(&auth_ids), &ctx.rules),
+            "auth_events": event_refs(&auth_events, &ctx.rules),
         }))
     }
 }

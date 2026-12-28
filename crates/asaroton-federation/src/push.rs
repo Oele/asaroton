@@ -687,7 +687,7 @@ async fn pushes_for_event(
     let mut out = Vec::new();
     let mut recipients: Vec<_> = services
         .store
-        .members(room_id, Some("join"))
+        .members_of_server(room_id, &services.config.server_name, i64::MAX)
         .await?
         .into_iter()
         .map(|m| (m.user_id, Recipient::JoinedAt(m.stream_ordering)))
