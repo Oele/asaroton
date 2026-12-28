@@ -18,6 +18,24 @@ fn event_select(clause: &'static str) -> AssertSqlSafe<String> {
     ))
 }
 
+/// The events of room `?1` from `?2` on, up to and with `?3`. Both ends are plain bounds: with
+/// `?3 IS NULL OR …` SQLite reads the index on to where the room ends.
+pub(super) fn range_query(direction: Direction) -> String {
+    let clause = match direction {
+        Direction::Forwards => {
+            "WHERE e.room_id = ?1 AND e.stream_ordering > ?2 AND e.stream_ordering <= ?3
+                AND NOT e.rejected AND NOT e.outlier AND NOT e.soft_failed
+              ORDER BY e.stream_ordering ASC LIMIT ?4"
+        }
+        Direction::Backwards => {
+            "WHERE e.room_id = ?1 AND e.stream_ordering < ?2 AND e.stream_ordering >= ?3
+                AND NOT e.rejected AND NOT e.outlier AND NOT e.soft_failed
+              ORDER BY e.stream_ordering DESC LIMIT ?4"
+        }
+    };
+    format!("SELECT {EVENT_COLUMNS} FROM events e JOIN rooms r USING (room_id) {clause}")
+}
+
 fn decoded(rows: Vec<EventRow>) -> Result<Vec<StoredEvent>> {
     rows.into_iter().map(StoredEvent::try_from).collect()
 }
@@ -314,23 +332,15 @@ impl SqliteStore {
         direction: Direction,
         limit: usize,
     ) -> Result<Vec<StoredEvent>> {
-        let clause = match direction {
-            Direction::Forwards => {
-                "WHERE e.room_id = ?1 AND e.stream_ordering > ?2
-                AND (?3 IS NULL OR e.stream_ordering <= ?3) AND NOT e.rejected AND NOT e.outlier
-                AND NOT e.soft_failed ORDER BY e.stream_ordering ASC LIMIT ?4"
-            }
-            Direction::Backwards => {
-                "WHERE e.room_id = ?1 AND e.stream_ordering < ?2
-                AND (?3 IS NULL OR e.stream_ordering >= ?3) AND NOT e.rejected AND NOT e.outlier
-                AND NOT e.soft_failed ORDER BY e.stream_ordering DESC LIMIT ?4"
-            }
+        let last = match direction {
+            Direction::Forwards => i64::MAX,
+            Direction::Backwards => i64::MIN,
         };
         decoded(
-            sqlx::query_as::<_, EventRow>(event_select(clause))
+            sqlx::query_as::<_, EventRow>(AssertSqlSafe(range_query(direction)))
                 .bind(room.as_str())
                 .bind(from)
-                .bind(to)
+                .bind(to.unwrap_or(last))
                 .bind(i64::try_from(limit).unwrap_or(i64::MAX))
                 .fetch_all(&self.readers)
                 .await?,

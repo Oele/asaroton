@@ -234,3 +234,13 @@ async fn the_servers_of_a_room_are_those_of_its_members() {
     let db = SqliteStore::connect(&url).await.unwrap();
     members_by_server::check(&db).await;
 }
+
+#[path = "fixtures/bounded_pages.rs"]
+mod bounded_pages;
+
+#[tokio::test]
+async fn a_page_has_what_lies_between_its_ends() {
+    let dir = tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("pages.db").display());
+    bounded_pages::check(&SqliteStore::connect(&url).await.unwrap()).await;
+}

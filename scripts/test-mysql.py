@@ -52,6 +52,7 @@ STORE_TESTS = {
     "mysql::registration::tests::a_database_is_for_one_server": ("whose_database", False),
     "mysql::registration::tests::a_guest_becomes_an_ordinary_user": ("guest_upgrade", False),
     "mysql::registration::tests::registration_evidence_survives_reopen": ("registration", True),
+    "mysql::relations::tests::a_page_has_what_lies_between_its_ends": ("pages", False),
     "mysql::relations::tests::an_event_that_gets_its_place_later_is_found_there": ("placed", False),
     "mysql::relations::tests::relations_and_threads_survive_reopen": ("relations", True),
     "mysql::room_directory::tests::directory_and_purge_survive_reopen": ("directory", True),
