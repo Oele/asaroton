@@ -372,7 +372,11 @@ impl MySqlStore {
 
 /// Runs a statement on the rows with these numbers. It has to name the index: MySQL may think that
 /// a table is small and read all of it, and then it locks the rows of every room.
-async fn by_ids(tx: &mut Transaction<'_, MySql>, statement: &str, ids: &[i64]) -> Result<i64> {
+pub(super) async fn by_ids(
+    tx: &mut Transaction<'_, MySql>,
+    statement: &str,
+    ids: &[i64],
+) -> Result<i64> {
     let statement = statement.replace(
         "{part}",
         "JSON_TABLE(?, '$[*]' COLUMNS (id BIGINT PATH '$')) part",

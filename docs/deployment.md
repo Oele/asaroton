@@ -541,6 +541,11 @@ proxy; Asaroton answers them with an error when delegation is on. Clients discov
   they came here. A room's own lifetime is
   clamped into `allowed_lifetime_min_ms` (default one day; `0` turns it off) and
   `allowed_lifetime_max_ms` (none by default), as MSC1763 describes.
+- Transaction IDs of clients are known for thirty days: a request that is sent again within that
+  time is not done twice. So are the changes to the devices and keys of users; of older changes the
+  last one of each device stays, which is all that a sync needs. What is older is removed five
+  minutes after a start and then once a day, while the server goes on. With millions of rows the
+  first time can take hours.
 - Logs go to standard output. What is logged is `[logging] filter`, by default
   `info,asaroton=debug`: everything from `info` on, and of Asaroton itself also `debug`.
   `RUST_LOG` takes its place when it is set.

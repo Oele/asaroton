@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use async_trait::async_trait;
 use ruma::{DeviceId, EventId, OwnedDeviceId, OwnedServerName, OwnedUserId, ServerName, UserId};
 use sqlx::{Connection, PgConnection, Row, postgres::PgRow};
+use tokio::time::Instant;
 
 use super::{
     PostgresStore,
@@ -12,7 +13,9 @@ use crate::SyncStream as Stream;
 use crate::{
     CLAIMED_KEYS_KNOWN_MS, DehydratedDeviceChange, DehydratedDeviceUpload, E2eeStore, Error,
     KeyNews, KeySignature, OneTimeKeyRow, Pusher, Result, ToDeviceMessage, Ts, UserKeys,
-    UserKeysChange, now_ts, parse_ids,
+    UserKeysChange, now_ts,
+    old_rows::{PART, rest},
+    parse_ids,
 };
 
 pub(super) async fn remove_device_keys(
@@ -723,6 +726,52 @@ impl E2eeStore for PostgresStore {
         Ok(parse_ids(
             rows.into_iter().map(|r| r.get::<String, _>(0)).collect(),
         ))
+    }
+
+    async fn thin_device_list_changes(&self, mut after: i64, before: Ts) -> Result<(i64, u64)> {
+        let mut gone = 0;
+        loop {
+            let started = Instant::now();
+            let end: Option<i64> = sqlx::query_scalar(
+                "SELECT MAX(stream_id) FROM (
+                     SELECT stream_id, changed_ts FROM device_list_changes
+                      WHERE stream_id > $1 ORDER BY stream_id LIMIT $2) part
+                  WHERE changed_ts < $3",
+            )
+            .bind(after)
+            .bind(PART)
+            .bind(before)
+            .fetch_one(&self.pool)
+            .await?;
+            let Some(end) = end else {
+                return Ok((after, gone));
+            };
+            // All that is left up to here of the users in this part.
+            let older: Vec<i64> = sqlx::query_scalar(
+                "SELECT stream_id FROM (
+                     SELECT c.stream_id, row_number() OVER (
+                                PARTITION BY c.user_id, c.device_id, c.only_for
+                                ORDER BY c.stream_id DESC) AS place
+                       FROM (SELECT DISTINCT user_id FROM device_list_changes
+                              WHERE stream_id > $1 AND stream_id <= $2) u
+                       JOIN device_list_changes c
+                         ON c.user_id = u.user_id AND c.stream_id <= $2) ranked
+                  WHERE place > 1",
+            )
+            .bind(after)
+            .bind(end)
+            .fetch_all(&self.pool)
+            .await?;
+            if !older.is_empty() {
+                gone += sqlx::query("DELETE FROM device_list_changes WHERE stream_id = ANY($1)")
+                    .bind(older)
+                    .execute(&self.pool)
+                    .await?
+                    .rows_affected();
+            }
+            after = end;
+            rest(started).await;
+        }
     }
 
     async fn max_device_list_stream_id(&self) -> Result<i64> {

@@ -7,15 +7,17 @@ use ruma::{
     DeviceId, EventId, OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId,
     RoomId, RoomVersionId, ServerName, UserId,
 };
-use sqlx::Row;
+use sqlx::{Row, types::Json};
+use tokio::time::Instant;
 
-use super::{SqliteStore, room_directory, room_purge::room_is_leaving};
+use super::{PART, SqliteStore, room_directory, room_purge::room_is_leaving};
 use crate::room_rows::{
     MEMBERSHIP_COLUMNS, MembershipRow, NOT_LEAVING, ROOM_COLUMNS, RoomRow, decode_alias,
 };
 use crate::{
     DirectoryRoom, DirectoryUser, Error, Membership, OldHistory, PublicRoomText, Receipt, Result,
-    RoomAlias, RoomInfo, RoomRemains, RoomStore, StreamOrdering, now_ts, parse_ids,
+    RoomAlias, RoomInfo, RoomRemains, RoomStore, StreamOrdering, Ts, now_ts, old_rows::rest,
+    parse_ids,
 };
 
 /// The server of a user, written as in the index `room_memberships_server_idx`. The first `:` ends
@@ -556,6 +558,45 @@ impl RoomStore for SqliteStore {
             .fetch_optional(&self.readers)
             .await?;
         Ok(row.map(|r| r.get::<String, _>(0)))
+    }
+
+    async fn prune_txn_ids(&self, before: Ts) -> Result<u64> {
+        // No index has their time: it would cost something at every message that is sent.
+        let mut after = (String::new(), String::new(), String::new());
+        let mut gone = 0;
+        loop {
+            let started = Instant::now();
+            let part: Vec<(String, String, String, Ts)> = sqlx::query_as(
+                "SELECT user_id, device_id, txn_id, created_ts FROM event_txn_ids
+                  WHERE (user_id, device_id, txn_id) > (?, ?, ?)
+                  ORDER BY user_id, device_id, txn_id LIMIT ?",
+            )
+            .bind(&after.0)
+            .bind(&after.1)
+            .bind(&after.2)
+            .bind(PART)
+            .fetch_all(&self.readers)
+            .await?;
+            let Some((user, device, txn, _)) = part.last() else {
+                return Ok(gone);
+            };
+            after = (user.clone(), device.clone(), txn.clone());
+            let old: Vec<_> = (part.iter().filter(|row| row.3 < before))
+                .map(|(user, device, txn, _)| (user, device, txn))
+                .collect();
+            if !old.is_empty() {
+                gone += sqlx::query(
+                    "DELETE FROM event_txn_ids WHERE (user_id, device_id, txn_id) IN
+                        (SELECT value ->> 0, value ->> 1, value ->> 2 FROM json_each(?))",
+                )
+                .bind(Json(old))
+                .execute(&self.writer)
+                .await?
+                .rows_affected();
+                self.write_back().await?;
+            }
+            rest(started).await;
+        }
     }
 
     async fn users_sharing_rooms_with(&self, user_id: &UserId) -> Result<Vec<OwnedUserId>> {

@@ -5944,6 +5944,48 @@ async fn old_results_of_discovery_are_forgotten(pool: PgPool) {
     check_prune_discovery(&PostgresStore::from_pool(pool)).await;
 }
 
+#[path = "fixtures/old_txn_ids.rs"]
+mod old_txn_ids;
+
+#[sqlx::test(migrations = "./migrations")]
+async fn old_transaction_ids_are_forgotten(pool: PgPool) {
+    old_txn_ids::check(&PostgresStore::from_pool(pool)).await;
+}
+
+/// The clean-up and a purge can be at the same rows, each in its own order. The clean-up leaves
+/// those to the purge: if it waited for them, each could wait for the other.
+#[sqlx::test(migrations = "./migrations")]
+async fn forgetting_transaction_ids_does_not_wait_for_a_purge(pool: PgPool) {
+    let store = PostgresStore::from_pool(pool.clone());
+    let alice = user_id!("@alice:example.org");
+    for n in ["a", "b"] {
+        store
+            .set_txn_event(alice, None, n, ruma::event_id!("$event"), None)
+            .await
+            .unwrap();
+    }
+    let mut purge = pool.begin().await.unwrap();
+    sqlx::query("DELETE FROM event_txn_ids WHERE txn_id = 'a'")
+        .execute(&mut *purge)
+        .await
+        .unwrap();
+    let later = asaroton_store::now_ts() + 60_000;
+    let forget = store.prune_txn_ids(later);
+    let gone = tokio::time::timeout(std::time::Duration::from_secs(20), forget).await;
+    assert_eq!(gone.unwrap().unwrap(), 1);
+    purge.rollback().await.unwrap();
+    assert_eq!(store.prune_txn_ids(later).await.unwrap(), 1);
+}
+
+#[path = "fixtures/old_changes.rs"]
+mod old_changes;
+
+#[sqlx::test(migrations = "./migrations")]
+async fn of_old_device_list_changes_the_last_ones_stay(pool: PgPool) {
+    let open = || PostgresStore::from_pool(pool.clone());
+    old_changes::check(&open(), async || open()).await;
+}
+
 include!("fixtures/user_keys.rs");
 
 #[sqlx::test(migrations = "./migrations")]

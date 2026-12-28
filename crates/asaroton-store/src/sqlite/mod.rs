@@ -142,6 +142,10 @@ where
     }
 }
 
+/// How many rows a clean-up looks at in one go. Few, so that the log stays short: see
+/// [`SqliteStore::write_back`].
+const PART: i64 = 100;
+
 /// Immutable SQLite schema revisions, also exposed for the CLI migration manifest.
 pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations-sqlite");
 
@@ -209,6 +213,16 @@ impl SqliteStore {
             .await?;
         crate::check_conversion_finished(marks)?;
         tx.commit().await?;
+        Ok(())
+    }
+
+    /// Writes back what is in the log, on a connection for readers. Nobody waits for that. A
+    /// commit does the same once the log has 1000 pages, and then all other writes wait for it:
+    /// seconds on a slow disk, after a clean-up that changed pages all over the database.
+    pub(super) async fn write_back(&self) -> Result<()> {
+        sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
+            .execute(&self.readers)
+            .await?;
         Ok(())
     }
 

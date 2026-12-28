@@ -1,5 +1,4 @@
-//! Periodic cleanup of the federation tables, which otherwise only grow, and of what is left of
-//! deleted rooms.
+//! Periodic cleanup of tables that otherwise only grow, and of what is left of deleted rooms.
 
 use std::{sync::Arc, time::Duration};
 
@@ -16,6 +15,13 @@ const RECEIVED_TRANSACTION_AGE: Duration = Duration::from_hours(24);
 const OLD_DISCOVERY_AGE: Duration = Duration::from_hours(24);
 /// A destination failing for this long has its queue thinned out.
 const DEAD_AFTER: Duration = Duration::from_hours(7 * 24);
+/// How long the transaction IDs of clients are known: a client that sends one again gets the event
+/// that it stood for. Of the changes to somebody's devices the last one is kept, and the others as
+/// long as this.
+const KNOWN_AGE: Duration = Duration::from_hours(30 * 24);
+/// How often those two are looked through. No index has the age of a transaction ID, so all of
+/// them are read.
+const OLD_ROWS_INTERVAL: Duration = Duration::from_hours(24);
 const FIRST_RUN: Duration = Duration::from_mins(5);
 const INTERVAL: Duration = Duration::from_hours(1);
 
@@ -29,8 +35,9 @@ pub(crate) fn wait(usual: Duration) -> Duration {
     }
 }
 
-/// Start the hourly cleanup.
+/// Start the hourly cleanup, and the daily one next to it: the first time that can take hours.
 pub(crate) fn start(services: Arc<Services>) {
+    tokio::spawn(remove_old_rows(Arc::clone(&services)));
     tokio::spawn(async move {
         tokio::time::sleep(wait(FIRST_RUN)).await;
         loop {
@@ -38,6 +45,42 @@ pub(crate) fn start(services: Arc<Services>) {
             tokio::time::sleep(wait(INTERVAL)).await;
         }
     });
+}
+
+async fn remove_old_rows(services: Arc<Services>) {
+    // Up to where the changes of devices are thinned out. Only here: after a restart they are
+    // read from the start again, once.
+    let mut thinned = 0;
+    tokio::time::sleep(wait(FIRST_RUN)).await;
+    loop {
+        let before = now_ts() - millis(KNOWN_AGE);
+        let transaction_ids = match services.store.prune_txn_ids(before).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::error!(error = %e, "forgetting old transaction IDs failed");
+                0
+            }
+        };
+        let changes = services.store.thin_device_list_changes(thinned, before);
+        let device_list_changes = match changes.await {
+            Ok((end, rows)) => {
+                thinned = end;
+                rows
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "thinning out old device list changes failed");
+                0
+            }
+        };
+        if transaction_ids + device_list_changes > 0 {
+            tracing::info!(
+                transaction_ids,
+                device_list_changes,
+                "removed old transaction IDs and superseded device list changes"
+            );
+        }
+        tokio::time::sleep(wait(OLD_ROWS_INTERVAL)).await;
+    }
 }
 
 async fn run(services: &Services) {

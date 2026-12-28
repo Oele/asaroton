@@ -48,6 +48,7 @@ mod support;
 pub use support::{SupportRead, SupportRequest, SupportStore, SupportUpdate};
 #[cfg(feature = "mysql")]
 pub mod mysql;
+mod old_rows;
 pub mod postgres;
 mod redactions;
 pub use redactions::{RedactionReach, RedactionRule};
@@ -655,6 +656,10 @@ pub trait RoomStore: GoneRoomStore + Send + Sync {
         }
         Ok(out)
     }
+
+    /// Forgets the transaction IDs that were noted before `before`. It reads all of them, part by
+    /// part. Returns the number of rows deleted.
+    async fn prune_txn_ids(&self, before: Ts) -> Result<u64>;
 
     /// Moves a user's receipt of this room, type and thread forward: the new position of the
     /// stream, or `None` when nothing changed. That is when it was at this event already, or at
@@ -1598,6 +1603,12 @@ pub trait E2eeStore: Send + Sync {
         since: i64,
         to: i64,
     ) -> Result<Vec<OwnedUserId>>;
+    /// Goes through the changes after `after` in the stream, part by part, up to the first of
+    /// `before` or later. Of those of a user that are about the same device, or for the same
+    /// viewer only, the last one stays: from any position a sync still hears of everybody who
+    /// changed since, and each change after `before` still has the one before it. Returns how far
+    /// it came, which is where the next time can start, and the number of rows deleted.
+    async fn thin_device_list_changes(&self, after: i64, before: Ts) -> Result<(i64, u64)>;
     async fn max_device_list_stream_id(&self) -> Result<i64>;
     /// The newest change to one of `user_id`'s devices below `before`: what an
     /// `m.device_list_update` with stream ID `before` names as its `prev_id`. Changes that

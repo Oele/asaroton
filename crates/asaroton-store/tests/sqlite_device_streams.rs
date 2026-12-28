@@ -64,6 +64,24 @@ async fn stored_devices(url: &str) -> Result<Vec<String>> {
     )
 }
 
+#[path = "fixtures/old_txn_ids.rs"]
+mod old_txn_ids;
+
+#[tokio::test]
+async fn old_transaction_ids_are_forgotten() {
+    let (_dir, _url, db) = open().await;
+    old_txn_ids::check(&db).await;
+}
+
+#[path = "fixtures/old_changes.rs"]
+mod old_changes;
+
+#[tokio::test]
+async fn of_old_device_list_changes_the_last_ones_stay() {
+    let (_dir, url, db) = open().await;
+    old_changes::check(&db, async || SqliteStore::connect(&url).await.unwrap()).await;
+}
+
 #[tokio::test]
 async fn local_to_device_skips_a_device_removed_after_selection() -> Result<()> {
     let (_dir, url, db) = open().await;

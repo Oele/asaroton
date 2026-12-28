@@ -299,6 +299,10 @@ impl E2eeStore for SqliteStore {
         SqliteStore::device_list_changes_since(self, viewer, since, to).await
     }
 
+    async fn thin_device_list_changes(&self, after: i64, before: Ts) -> Result<(i64, u64)> {
+        SqliteStore::thin_device_list_changes(self, after, before).await
+    }
+
     async fn max_device_list_stream_id(&self) -> Result<i64> {
         SqliteStore::max_device_list_stream_id(self).await
     }
