@@ -17,6 +17,8 @@ use asaroton_core::{Pdu, canonical::memory_of};
 use dashmap::DashMap;
 use ruma::{EventId, OwnedEventId, RoomId};
 
+use crate::meetings::Meetings;
+
 /// How much the cache may hold.
 #[derive(Clone, Copy, Debug)]
 struct Bounds {
@@ -51,6 +53,8 @@ pub(crate) struct EventCache {
     /// How often an event was written, of those whose ID has the number's place as hash.
     written: Box<[AtomicU32]>,
     hasher: RandomState,
+    /// What was worked out from events: it goes with them.
+    pub(crate) meetings: Meetings,
 }
 
 impl Default for EventCache {
@@ -61,6 +65,7 @@ impl Default for EventCache {
             added: AtomicUsize::new(0),
             written: (0..COUNTERS).map(|_| AtomicU32::new(0)).collect(),
             hasher: RandomState::new(),
+            meetings: Meetings::default(),
         }
     }
 }
@@ -87,6 +92,8 @@ impl EventCache {
     pub(crate) fn forget(&self, id: &EventId) {
         self.written[self.counter(id)].fetch_add(1, Ordering::SeqCst);
         self.events.remove(id);
+        // Last: what is worked out from here on finds the event as it is now.
+        self.meetings.written(id);
     }
 
     /// Events of the room were deleted. Which ones is not asked: all are read anew.
@@ -95,6 +102,7 @@ impl EventCache {
             written.fetch_add(1, Ordering::SeqCst);
         }
         self.events.retain(|_, event| event.room_id() != room_id);
+        self.meetings.forget();
     }
 
     /// Brings the cache back within its bounds. Called now and then, and after much went in.

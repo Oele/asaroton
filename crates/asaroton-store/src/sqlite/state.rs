@@ -366,6 +366,10 @@ impl StateStore for SqliteStore {
         Ok(group)
     }
 
+    fn state_position(&self) -> Option<crate::StreamOrdering> {
+        self.state_changes.now()
+    }
+
     fn state_changed_since(
         &self,
         room: &RoomId,
@@ -404,6 +408,17 @@ impl StateStore for SqliteStore {
         result
             .map(|id| OwnedEventId::try_from(id).map_err(|e| Error::Corrupt(e.to_string())))
             .transpose()
+    }
+
+    async fn current_state_size(&self, room: &RoomId, most: i64) -> Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT COUNT(*) FROM
+                 (SELECT 1 FROM current_state_events WHERE room_id = ?1 LIMIT ?2) s",
+        )
+        .bind(room.as_str())
+        .bind(most)
+        .fetch_one(&self.readers)
+        .await?)
     }
 
     async fn current_state_pdus(&self, room: &RoomId) -> Result<Vec<StoredEvent>> {

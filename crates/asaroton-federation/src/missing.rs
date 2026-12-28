@@ -138,10 +138,19 @@ pub(crate) struct Prepared {
     pub(crate) states: StatesAfter,
     /// Why some of what it builds on is not here, when that may be had later.
     pub(crate) waits: Option<String>,
-    /// Whether anything was asked for, which takes time: the event itself may be here by now.
+    /// Whether anything was asked for or waited for, which takes time: the event itself may be here
+    /// by now.
     pub(crate) asked: bool,
     /// Held until the event is stored, so that the next to miss it finds it here.
-    _turn: Option<TxnTurn>,
+    turn: Option<TxnTurn>,
+}
+
+impl Prepared {
+    /// Something else is waited for before the room is locked. Nobody else waits for that too.
+    pub(crate) fn will_wait(&mut self) {
+        self.asked = true;
+        self.turn = None;
+    }
 }
 
 impl Federation {
@@ -233,7 +242,7 @@ impl Federation {
             states,
             waits,
             asked: true,
-            _turn: turn,
+            turn,
         })
     }
 

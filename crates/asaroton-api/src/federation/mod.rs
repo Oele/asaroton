@@ -2,9 +2,13 @@
 
 use std::collections::HashMap;
 
-use asaroton_core::Pdu;
-use asaroton_federation::{join::PduFederationJson, notary::NotaryQuery};
-use axum::{Json, Router, extract::State, response::IntoResponse};
+use asaroton_federation::{event_for_servers, notary::NotaryQuery};
+use asaroton_service::whole_states::StatePlace;
+use axum::{
+    Json, Router,
+    extract::State,
+    response::{IntoResponse, Response},
+};
 use ruma::{
     CanonicalJsonObject, MilliSecondsSinceUnixEpoch, OwnedEventId, RoomVersionId, UInt,
     api::federation::{
@@ -27,7 +31,7 @@ use ruma::{
 };
 use serde_json::{Value, json};
 
-use crate::{AppState, Error, Result, Ruma, route};
+use crate::{AppState, Error, Result, Ruma, extract::RumaResponse, route, router::route_raw};
 
 /// Register every server-server endpoint.
 pub fn routes(router: Router<AppState>) -> Router<AppState> {
@@ -44,7 +48,7 @@ pub fn routes(router: Router<AppState>) -> Router<AppState> {
     let r = route::<get_remote_server_keys_batch::v2::Request, _, _>(r, notary_query_batch);
     let r = route::<send_transaction_message::v1::Request, _, _>(r, send_transaction);
     let r = route::<prepare_join_event::v1::Request, _, _>(r, make_join);
-    let r = route::<create_join_event::v2::Request, _, _>(r, send_join_v2);
+    let r = route_raw::<create_join_event::v2::Request, _, _>(r, &[], send_join_v2);
     // v1 send_join/send_leave: same request shape, response wrapped in `[200, body]`.
     let r = r
         .route(
@@ -65,8 +69,8 @@ pub fn routes(router: Router<AppState>) -> Router<AppState> {
         axum::routing::put(invite_v1_handler),
     );
     let r = route::<get_event::v1::Request, _, _>(r, event);
-    let r = route::<get_room_state::v1::Request, _, _>(r, state);
-    let r = route::<get_room_state_ids::v1::Request, _, _>(r, state_ids);
+    let r = route_raw::<get_room_state::v1::Request, _, _>(r, &[], state);
+    let r = route_raw::<get_room_state_ids::v1::Request, _, _>(r, &[], state_ids);
     let r = route::<get_backfill::v1::Request, _, _>(r, backfill);
     let r = route::<get_missing_events::v1::Request, _, _>(r, missing_events);
     let r = route::<get_event_authorization::v1::Request, _, _>(r, event_auth);
@@ -97,11 +101,11 @@ pub fn routes(router: Router<AppState>) -> Router<AppState> {
             asaroton_service::rtc::FEDERATION_GET_TOKEN_STABLE_PATH,
             axum::routing::post(crate::client::rtc::federation_get_token),
         );
-    let r = crate::router::route_raw::<
-        ruma::api::federation::openid::get_openid_userinfo::v1::Request,
-        _,
-        _,
-    >(r, &[], openid_userinfo);
+    let r = route_raw::<ruma::api::federation::openid::get_openid_userinfo::v1::Request, _, _>(
+        r,
+        &[],
+        openid_userinfo,
+    );
     // Media responses are hand-built multipart bodies, so these bypass the typed route helper.
     r.route(
         "/_matrix/federation/v1/media/download/{media_id}",
@@ -223,13 +227,6 @@ pub async fn media_thumbnail(
 
 fn fed_err(e: asaroton_federation::Error) -> Error {
     Error::Service(e.into())
-}
-
-fn raw_pdu(pdu: &Pdu, rules: &RoomVersionRules) -> Option<Box<serde_json::value::RawValue>> {
-    serde_json::value::to_raw_value(&asaroton_core::canonical::to_json_value(
-        pdu.to_federation_json_with_id(rules),
-    ))
-    .ok()
 }
 
 async fn rules_for(app: &AppState, room_id: &ruma::RoomId) -> Result<RoomVersionRules> {
@@ -416,16 +413,23 @@ fn check_membership_shape(raw: &CanonicalJsonObject, membership: &str) -> Result
 pub async fn send_join_v2(
     app: AppState,
     req: Ruma<create_join_event::v2::Request>,
-) -> Result<create_join_event::v2::Response> {
+) -> Result<Response> {
+    let (room_state, _place) = send_join(app, req).await?;
+    Ok(RumaResponse(create_join_event::v2::Response::new(room_state)).into_response())
+}
+
+/// The state of the room for who joins, with its place: until the answer is written.
+async fn send_join(
+    app: AppState,
+    req: Ruma<create_join_event::v2::Request>,
+) -> Result<(create_join_event::v2::RoomState, StatePlace)> {
     let origin = req.origin()?.clone();
     let fed = app.fed()?;
     let raw = event_in(&req.body.pdu)?;
     check_membership_shape(&raw, "join")?;
-    let room_state = fed
-        .send_join(&origin, &req.body.room_id, raw, req.body.omit_members)
+    fed.send_join(&origin, &req.body.room_id, raw, req.body.omit_members)
         .await
-        .map_err(fed_err)?;
-    Ok(create_join_event::v2::Response::new(room_state))
+        .map_err(fed_err)
 }
 
 async fn send_join_v1_handler(
@@ -435,10 +439,9 @@ async fn send_join_v1_handler(
     use axum::response::IntoResponse;
     // v1 has no partial state: its answer has nowhere to say that members were left out.
     req.body.omit_members = false;
-    match send_join_v2(state, req).await {
-        Ok(resp) => {
-            let body = serde_json::to_value(&resp.room_state).unwrap_or(Value::Null);
-            let mut r = axum::Json(serde_json::json!([200, body])).into_response();
+    match send_join(state, req).await {
+        Ok((room_state, _place)) => {
+            let mut r = axum::Json((200, room_state)).into_response();
             crate::extract::add_cors(r.headers_mut());
             r
         }
@@ -615,7 +618,7 @@ pub async fn event(
     Ok(get_event::v1::Response::new(
         app.config.server_name.clone(),
         ruma::MilliSecondsSinceUnixEpoch::now(),
-        raw_pdu(&pdu, &rules).ok_or_else(|| Error::internal("serialising event"))?,
+        event_for_servers(&pdu, &rules).ok_or_else(|| Error::internal("serialising event"))?,
     ))
 }
 
@@ -675,38 +678,43 @@ async fn only_in_room(
     Ok(ids.into_iter().filter(|id| in_room.contains(id)).collect())
 }
 
-pub async fn state(
-    app: AppState,
-    req: Ruma<get_room_state::v1::Request>,
-) -> Result<get_room_state::v1::Response> {
+pub async fn state(app: AppState, req: Ruma<get_room_state::v1::Request>) -> Result<Response> {
     let origin = req.origin()?.clone();
-    require_in_room(&app, &origin, &req.body.room_id).await?;
-    let rules = rules_for(&app, &req.body.room_id).await?;
-    let (state_ids, chain_ids) =
-        state_and_auth_at(&app, &req.body.room_id, &req.body.event_id).await?;
-    let pdus = app.store.get_events(&state_ids).await?;
-    let chain = app.store.get_events(&chain_ids).await?;
-    asaroton_federation::warn_if_chain_incomplete(&req.body.room_id, "state", &chain_ids, &chain);
-    Ok(get_room_state::v1::Response::new(
-        chain
-            .iter()
-            .filter_map(|e| raw_pdu(&e.pdu, &rules))
-            .collect(),
-        pdus.iter()
-            .filter_map(|e| raw_pdu(&e.pdu, &rules))
-            .collect(),
-    ))
+    let room_id = &req.body.room_id;
+    require_in_room(&app, &origin, room_id).await?;
+    let rules = rules_for(&app, room_id).await?;
+    // Until the answer is written.
+    let _place = app
+        .services
+        .state_place_for_answer(room_id, &origin)
+        .await?;
+    let (state_ids, chain_ids) = state_and_auth_at(&app, room_id, &req.body.event_id).await?;
+    let fed = app.fed()?;
+    let chain = fed
+        .chain_for_servers(room_id, "state", &chain_ids, &rules)
+        .await
+        .map_err(fed_err)?;
+    let state = fed
+        .events_for_servers(&state_ids, &rules)
+        .await
+        .map_err(fed_err)?;
+    Ok(RumaResponse(get_room_state::v1::Response::new(chain, state)).into_response())
 }
 
 pub async fn state_ids(
     app: AppState,
     req: Ruma<get_room_state_ids::v1::Request>,
-) -> Result<get_room_state_ids::v1::Response> {
+) -> Result<Response> {
     let origin = req.origin()?.clone();
-    require_in_room(&app, &origin, &req.body.room_id).await?;
-    let (state_ids, chain_ids) =
-        state_and_auth_at(&app, &req.body.room_id, &req.body.event_id).await?;
-    Ok(get_room_state_ids::v1::Response::new(chain_ids, state_ids))
+    let room_id = &req.body.room_id;
+    require_in_room(&app, &origin, room_id).await?;
+    let _place = app
+        .services
+        .state_place_for_answer(room_id, &origin)
+        .await?;
+    let (state_ids, chain_ids) = state_and_auth_at(&app, room_id, &req.body.event_id).await?;
+    let answer = get_room_state_ids::v1::Response::new(chain_ids, state_ids);
+    Ok(RumaResponse(answer).into_response())
 }
 
 pub async fn backfill(
@@ -727,7 +735,10 @@ pub async fn backfill(
     Ok(get_backfill::v1::Response::new(
         app.config.server_name.clone(),
         ruma::MilliSecondsSinceUnixEpoch::now(),
-        events.iter().filter_map(|e| raw_pdu(e, &rules)).collect(),
+        events
+            .iter()
+            .filter_map(|e| event_for_servers(e, &rules))
+            .collect(),
     ))
 }
 
@@ -761,7 +772,10 @@ pub async fn missing_events(
     });
     let events = filter_visible_to_server(&app, &origin, events, &rules).await?;
     Ok(get_missing_events::v1::Response::new(
-        events.iter().filter_map(|e| raw_pdu(e, &rules)).collect(),
+        events
+            .iter()
+            .filter_map(|e| event_for_servers(e, &rules))
+            .collect(),
     ))
 }
 
@@ -794,19 +808,12 @@ pub async fn event_auth(
         chain_ids.push(create_id);
     }
     let chain_ids = only_in_room(&app, &req.body.room_id, chain_ids).await?;
-    let chain = app.store.get_events(&chain_ids).await?;
-    asaroton_federation::warn_if_chain_incomplete(
-        &req.body.room_id,
-        "event_auth",
-        &chain_ids,
-        &chain,
-    );
-    Ok(get_event_authorization::v1::Response::new(
-        chain
-            .iter()
-            .filter_map(|e| raw_pdu(&e.pdu, &rules))
-            .collect(),
-    ))
+    let chain = app
+        .fed()?
+        .chain_for_servers(&req.body.room_id, "event_auth", &chain_ids, &rules)
+        .await
+        .map_err(fed_err)?;
+    Ok(get_event_authorization::v1::Response::new(chain))
 }
 
 // ---------------------------------------------------------------- queries

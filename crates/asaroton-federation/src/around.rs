@@ -22,7 +22,7 @@ use asaroton_core::{
     policy::RoomPolicy,
     state::{StateMap, state_map_from_pdus},
 };
-use asaroton_service::rooms::power::StatePdus;
+use asaroton_service::{rooms::power::StatePdus, whole_states::StatePlace};
 use asaroton_store::{CurrentStateDelta, CurrentStateEntry, StateGroupId};
 use ruma::{OwnedEventId, RoomId, events::StateEventType, room_version_rules::RoomVersionRules};
 
@@ -310,6 +310,7 @@ impl Federation {
     /// The state of a group. The first time it is looked through (see [`Self::events_of_room`]).
     pub(crate) async fn state_of_group(
         &self,
+        _place: &StatePlace,
         room_id: &RoomId,
         group: StateGroupId,
     ) -> Result<StateMap> {
@@ -326,9 +327,14 @@ impl Federation {
     }
 
     /// The state before an event, whole.
-    pub(crate) async fn whole_state(&self, room_id: &RoomId, before: &Before) -> Result<StateMap> {
+    pub(crate) async fn whole_state(
+        &self,
+        place: &StatePlace,
+        room_id: &RoomId,
+        before: &Before,
+    ) -> Result<StateMap> {
         match before {
-            Before::Group(group) => self.state_of_group(room_id, *group).await,
+            Before::Group(group) => self.state_of_group(place, room_id, *group).await,
             Before::Whole(state) => Ok(state.clone()),
         }
     }
@@ -341,7 +347,8 @@ impl Federation {
         group: StateGroupId,
     ) -> Result<Before> {
         if !self.known_states.is_whole(room_id, group) {
-            self.state_of_group(room_id, group).await?;
+            let place = self.services.state_place_for_event(room_id).await?;
+            self.state_of_group(&place, room_id, group).await?;
         }
         Ok(Before::Group(group))
     }
@@ -458,7 +465,8 @@ impl Federation {
         before: &Before,
         own: Option<&(Place, OwnedEventId)>,
     ) -> Result<CurrentStateDelta> {
-        let mut after = self.whole_state(room_id, before).await?;
+        let place = self.services.state_place_for_event(room_id).await?;
+        let mut after = self.whole_state(&place, room_id, before).await?;
         if let Some((place, id)) = own {
             after.insert(place.clone(), id.clone());
         }

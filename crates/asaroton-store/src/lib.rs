@@ -1078,6 +1078,10 @@ pub trait StateStore: Send + Sync {
     }
 
     async fn current_state(&self, room_id: &RoomId) -> Result<Vec<CurrentStateEntry>>;
+    /// The position as of which the current state of a room is read from now on, for
+    /// [`Self::state_changed_since`]. No query is made: `None` when it is not known here, as long as
+    /// [`Self::stream_positions`] was not asked for.
+    fn state_position(&self) -> Option<StreamOrdering>;
     /// The keys of the current state that may have changed for who read it as of position
     /// `since`; `None` if that is not known, and everything has to be compared. No change is
     /// missing: a key too many can be among them.
@@ -1092,6 +1096,8 @@ pub trait StateStore: Send + Sync {
         event_type: &StateEventType,
         state_key: &str,
     ) -> Result<Option<OwnedEventId>>;
+    /// How many entries the current state of a room has, counted no further than `most`.
+    async fn current_state_size(&self, room_id: &RoomId, most: i64) -> Result<i64>;
     /// Current state as full PDUs. That is an event for everybody who ever was in the room.
     async fn current_state_pdus(&self, room_id: &RoomId) -> Result<Vec<StoredEvent>>;
     /// The current state events but for the memberships (`m.room.member`).

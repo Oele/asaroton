@@ -267,6 +267,10 @@ impl StateStore for MySqlStore {
         read_replaced(self, event_ids).await
     }
 
+    fn state_position(&self) -> Option<crate::StreamOrdering> {
+        self.state_changes.now()
+    }
+
     fn state_changed_since(
         &self,
         room: &RoomId,
@@ -319,6 +323,20 @@ impl StateStore for MySqlStore {
         .fetch_optional(&self.pool)
         .await?;
         event.map(event_id).transpose()
+    }
+
+    async fn current_state_size(&self, room: &RoomId, most: i64) -> Result<i64> {
+        let room = room.as_str().as_bytes();
+        Ok(sqlx::query_scalar(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM rooms r
+                 JOIN current_state_events s ON s.room_pk = r.id
+                 WHERE r.room_hash = UNHEX(SHA2(?,256)) AND r.room_id = ? LIMIT ?) s",
+        )
+        .bind(room)
+        .bind(room)
+        .bind(most)
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     async fn current_state_pdus(&self, room: &RoomId) -> Result<Vec<StoredEvent>> {
