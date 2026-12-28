@@ -182,23 +182,9 @@ impl Services {
         }
 
         // --- aliases, push rules --------------------------------------------------------
-        let mut moved = BTreeSet::new();
-        for alias in self.store.aliases_for_room(old_room).await? {
-            if alias.alias.server_name() == self.config.server_name {
-                let _ = self.store.delete_alias(&alias.alias).await;
-                let created = self
-                    .store
-                    .create_alias(asaroton_store::RoomAlias {
-                        alias: alias.alias.clone(),
-                        room_id: new_room.clone(),
-                        creator: alias.creator,
-                    })
-                    .await;
-                if created.is_ok() {
-                    moved.insert(alias.alias.to_string());
-                }
-            }
-        }
+        self.store.move_room_aliases(old_room, &new_room).await?;
+        let moved = self.store.aliases_for_room(&new_room).await?;
+        let moved: BTreeSet<_> = moved.iter().map(|a| a.alias.to_string()).collect();
         if let Some(canonical) = self
             .state_content(old_room, &StateEventType::RoomCanonicalAlias, "")
             .await?

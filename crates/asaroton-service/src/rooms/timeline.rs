@@ -285,7 +285,8 @@ impl Services {
             return Ok(current_id);
         }
         if event_type == "m.room.canonical_alias" {
-            self.validate_canonical_alias(room_id, &content).await?;
+            self.validate_canonical_alias(room_id, state_key, &content)
+                .await?;
         }
         let mut ev = LocalEvent::new(room_id.to_owned(), sender.to_owned(), event_type.to_owned())
             .state_key(state_key)
@@ -828,9 +829,28 @@ pub(super) fn bad_alias(alias: &str) -> Error {
 }
 
 impl Services {
-    /// `m.room.canonical_alias`: every alias named must be well-formed and point at this room.
-    async fn validate_canonical_alias(&self, room_id: &RoomId, content: &Value) -> Result<()> {
-        for a in named_aliases(content)? {
+    /// `m.room.canonical_alias`: every alias named must be well-formed and point at this room,
+    /// except those that the event has now (the specification leaves these out): one on a server
+    /// that is gone would keep the others from being changed.
+    async fn validate_canonical_alias(
+        &self,
+        room_id: &RoomId,
+        state_key: &str,
+        content: &Value,
+    ) -> Result<()> {
+        let aliases = named_aliases(content)?;
+        if aliases.is_empty() {
+            return Ok(());
+        }
+        let current = self
+            .state_content(room_id, &StateEventType::RoomCanonicalAlias, state_key)
+            .await?
+            .unwrap_or_default();
+        let is_there = |alias: &str| {
+            let alternatives = current["alt_aliases"].as_array().into_iter().flatten();
+            alternatives.chain([&current["alias"]]).any(|a| a == alias)
+        };
+        for a in aliases.into_iter().filter(|a| !is_there(a)) {
             let alias = ruma::OwnedRoomAliasId::try_from(a)
                 .map_err(|_| Error::invalid_param(format!("Invalid room alias: {a}")))?;
             let target = if alias.server_name() == self.config.server_name {
