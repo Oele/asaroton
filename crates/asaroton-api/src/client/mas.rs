@@ -58,6 +58,12 @@ async fn existing_user(services: &AppState, localpart: &str) -> Result<asaroton_
         .ok_or_else(|| Error::not_found("This homeserver has no such account."))
 }
 
+/// The same, for something that a deactivated account does not get.
+async fn active_user(services: &AppState, localpart: &str) -> Result<asaroton_store::User> {
+    let id = user_for(services, localpart)?;
+    Ok(services.active_account(&id).await?)
+}
+
 fn body_str<'a>(body: &'a Value, key: &str) -> Result<&'a str> {
     body.get(key)
         .and_then(Value::as_str)
@@ -145,10 +151,15 @@ pub async fn provision_user(
             check_name_and_picture(set_name, set_avatar)?;
             let id = user_for(&services, localpart)?;
             services.refuse_servers_own(&id).await?;
+            // It comes back with `reactivate_user`.
+            let account = services.store.get_user(&id).await?;
+            if account.as_ref().is_some_and(|u| u.is_deactivated) {
+                return Err(Error::invalid_param("This account is deactivated."));
+            }
             // A suspended account keeps its profile (v1.13): the rest of the provisioning
             // goes through, its name and avatar stay.
             let mut keep_profile = false;
-            let (status, user_id) = match services.store.get_user(&id).await? {
+            let (status, user_id) = match account {
                 Some(u) if u.is_suspended => {
                     keep_profile = true;
                     (StatusCode::OK, u.user_id)
@@ -233,7 +244,7 @@ pub async fn set_displayname(
     respond(
         async {
             require_mas(&services, &headers)?;
-            let u = existing_user(&services, body_str(&body, "localpart")?).await?;
+            let u = active_user(&services, body_str(&body, "localpart")?).await?;
             let name = body_str(&body, "displayname")?;
             if u.is_suspended {
                 return Err(Error::suspended());
@@ -331,7 +342,7 @@ pub async fn upsert_device(
     respond(
         async {
             require_mas(&services, &headers)?;
-            let u = existing_user(&services, body_str(&body, "localpart")?).await?;
+            let u = active_user(&services, body_str(&body, "localpart")?).await?;
             let device_id = device_id_of(&body)?;
             let display_name = body.get("display_name").and_then(Value::as_str);
             services.refuse_servers_own(&u.user_id).await?;
@@ -430,6 +441,10 @@ pub async fn sync_devices(
                 .map(OwnedDeviceId::from)
                 .collect();
             services.refuse_servers_own(&u.user_id).await?;
+            // A deactivated account can only lose devices.
+            if !wanted.is_empty() {
+                services.active_account(&u.user_id).await?;
+            }
             let existing = services.store.list_devices(&u.user_id).await?;
             let unwanted: Vec<_> = (existing.iter())
                 .map(|d| d.device_id.clone())

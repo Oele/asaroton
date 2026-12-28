@@ -102,8 +102,9 @@ impl Services {
     ) -> Result<()> {
         // An appservice that is asked for the user answers in its own time. The room does not
         // wait for that.
+        let account = self.store.get_user(target).await?;
         let exists = !self.is_local(target)
-            || self.store.get_user(target).await?.is_some()
+            || account.is_some()
             || self.query_appservice_user(target).await?;
         let mut guard = self.lock_room(room_id).await;
         let mut ctx = self
@@ -119,6 +120,9 @@ impl Services {
         let mut grant = self.room_admin_grant(&mut ctx, target).await?;
         if !exists {
             return Err(Error::not_found("Target user does not exist."));
+        }
+        if account.is_some_and(|account| account.is_deactivated) {
+            return Err(Error::invalid_param("This account is deactivated."));
         }
         let build_grant = async |ctx: &mut RoomContext, event| {
             self.build_local_event_locked(ctx, event)

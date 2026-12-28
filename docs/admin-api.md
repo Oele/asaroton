@@ -29,15 +29,15 @@ The API tables below also cover operations for which Ketesa has no control, incl
 | PUT, DELETE | `registration_tokens/{token}` | Updates or removes a managed token. |
 | GET | `username_available` | Checks local account availability. |
 | GET | `v2/users`, `v3/users` | Lists and filters local accounts. |
-| GET, PUT | `v2/users/{user}` | Reads, creates or updates a local account. |
-| GET, PUT | `users/{user}/admin` | Inspects or changes server-admin privileges. |
-| POST | `deactivate/{user}`, `reset_password/{user}` | Account deactivation and local password reset. |
+| GET, PUT | `v2/users/{user}` | Reads, creates or updates a local account. A `password` for a deactivated account is 400, unless the request also sets `deactivated` to false. |
+| GET, PUT | `users/{user}/admin` | Inspects or changes server-admin privileges. A deactivated account can lose them, not get them (400). |
+| POST | `deactivate/{user}`, `reset_password/{user}` | Account deactivation and local password reset. A reset is 404 for an unknown account and 400 for a deactivated one. |
 | GET, POST, DELETE | `users/{user}/override_ratelimit` | Reads, changes or removes an account rate limit. |
 | PUT | `suspend/{user}` | Changes suspension state. |
 | GET | `whois/{user}` | Returns the last recorded connection for each device. The client aliases use `/_matrix/client/{version}/admin/whois/{user}` with `api/v1`, `r0`, `v3` and `unstable`. |
 | GET | `users/{user}/joined_rooms`, `users/{user}/memberships`, `users/{user}/accountdata`, `users/{user}/pushers` | Reads local account and membership records. |
 | GET | `threepid/{medium}/users/{address}`, `auth_providers/{provider}/users/{external_id}` | Resolves identities recorded for the requested address or provider. |
-| GET, POST | `v2/users/{user}/devices` | Lists or creates device records. |
+| GET, POST | `v2/users/{user}/devices` | Lists or creates device records. A deactivated account gets none (400). |
 | GET, PUT, DELETE | `v2/users/{user}/devices/{device}` | Reads, updates or deletes a device. |
 | POST | `v2/users/{user}/delete_devices` | Removes the selected user's specified devices. |
 | GET | `search_users/{user}` | Searches local account names. The legacy projection omits password verifiers. |
@@ -59,7 +59,7 @@ The API tables below also cover operations for which Ketesa has no control, incl
 | GET | `rooms/{room}/messages`, `rooms/{room}/context/{event}`, `rooms/{room}/timestamp_to_event` | Traverses retained history with the room in scope. |
 | GET, DELETE | `rooms/{room}/forward_extremities` | Inspects local graph tips or trims them to one. |
 | GET, PUT | `rooms/{room}/block` | Reads or sets the local room admission block. |
-| POST | `join/{roomOrAlias}`, `rooms/{roomOrAlias}/make_room_admin` | Joins a local user or grants room power under that room version's authorization rules. The answer to the latter is 403, and nothing is granted, when the account has to be invited first and refuses or ignores that. |
+| POST | `join/{roomOrAlias}`, `rooms/{roomOrAlias}/make_room_admin` | Joins a local user or grants room power under that room version's authorization rules: 404 for an account that is not there, 400 for a deactivated one. The answer to the latter is 403, and nothing is granted, when the account has to be invited first and refuses or ignores that. |
 | DELETE | `rooms/{room}`, `v2/rooms/{room}` | The v1 response contains the shutdown result. The v2 response contains the durable job ID. What is still queued for other servers, such as the leaves of the local members, stays queued with its content until it is delivered or given up after a week. A member's device that was away meanwhile is told at its next sync that the user left. For that, the event of the leave is kept for 90 days, and nothing else of the room. With `force_purge`, a member who could not be made to leave has no such event, so the room stays on that member's devices. Neither is one kept for an account without a device: an application service that syncs for a user should give that user a device, and name it with `device_id`. An application service that is behind with its transactions still gets the events of those who left, in order with the others, as far as it is interested in the room and has been away for less than 90 days. The other events of the room that it has not had yet, it does not get any more. The deletion does not wait for it. Once the local members are out, the room is gone for everybody, and what was stored of it is removed after that, some hundred events at a time, so that the database stays usable. The answer of v1 and the end of the job of v2 come when all is removed. If the server stops before that, the job counts as complete and the hourly clean-up removes the rest. Until then the room's ID cannot be used: who joins the room or invites to it is told to try again later (429 `M_LIMIT_EXCEEDED`). |
 | GET | `v2/rooms/{room}/delete_status`, `v2/rooms/delete_status/{id}` | Looks up local shutdown work and its recorded outcome. |
 | POST | `purge_history/{room}`, `purge_history/{room}/{event}` | Purges local history up to an event or a time. A time (`purge_up_to_ts`) deletes what came here before it and is dated before it as well. The answer is the durable `purge_id`; the purge itself goes on after it, some hundred events at a time, so that the room and the database stay usable. |

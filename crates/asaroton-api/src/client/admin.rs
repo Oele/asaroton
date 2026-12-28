@@ -191,6 +191,14 @@ pub async fn put_user(
                     "Manage these account credentials in the delegated authentication service.",
                 ));
             }
+            if fields.contains_key("password")
+                && existing.as_ref().is_some_and(|account| account.is_deactivated)
+                && body.get("deactivated").and_then(Value::as_bool) != Some(false)
+            {
+                return Err(Error::invalid_param(
+                    "This account is deactivated. Set `deactivated` to false to give it a password.",
+                ));
+            }
             if let Some(value) = fields.get("password") {
                 let password = value
                     .as_str()
@@ -346,6 +354,7 @@ pub async fn reset_password(
                 .get("logout_devices")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
+            services.active_account(&id).await?;
             services
                 .change_password(&id, pw, logout, None, None)
                 .await?;
@@ -394,7 +403,10 @@ pub async fn set_admin(
                     "Ask another administrator to revoke your server role.",
                 ));
             }
-            if services.store.get_user(&id).await?.is_none() {
+            // A deactivated account can only lose the role.
+            if flag {
+                services.active_account(&id).await?;
+            } else if services.store.get_user(&id).await?.is_none() {
                 return Err(Error::not_found(
                     "This homeserver has no record of that account.",
                 ));
@@ -710,6 +722,7 @@ pub async fn force_join(
                 .map(|u| parse_user(&services, u))
                 .transpose()?
                 .ok_or_else(|| Error::bad_json("Missing `user_id`."))?;
+            services.active_account(&user).await?;
             let room_id = match OwnedRoomId::try_from(room.as_str()) {
                 Ok(id) => id,
                 Err(_) => {
