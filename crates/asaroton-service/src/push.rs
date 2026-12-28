@@ -13,7 +13,7 @@ use ruma::{
 };
 use serde_json::Value;
 
-use crate::{Notification, Result, Services, txn::TxnTurn};
+use crate::{Error, Notification, Result, Services, txn::TxnTurn};
 
 // Limits on the push rules a user sets (tracker #145). Every rule is evaluated for every event
 // in the user's rooms, in the push worker and for unread counts. A keyword (content) rule builds
@@ -33,6 +33,70 @@ pub const MAX_PUSH_RULE_CONDITIONS: usize = 20;
 pub const MAX_PUSH_RULE_BYTES: usize = 4096;
 /// A user's whole ruleset, as JSON.
 pub const MAX_PUSH_RULESET_BYTES: usize = 512 * 1024;
+
+/// Pushers a user may have: one for each app on each device. Every one is read for every event
+/// that may notify the user, and gets a request of its own.
+pub const MAX_PUSHERS: usize = 50;
+/// An app ID, in characters, and a pushkey, in bytes (the specification).
+pub const MAX_APP_ID_CHARS: usize = 64;
+pub const MAX_PUSHKEY_BYTES: usize = 512;
+/// What a pusher takes, its data as JSON. The push services deliver 4 KiB.
+pub const MAX_PUSHER_BYTES: usize = 8 * 1024;
+/// Where a push gateway takes notifications (the specification).
+const GATEWAY_PATH: &str = "/_matrix/push/v1/notify";
+
+fn pusher_bytes(p: &Pusher) -> usize {
+    let texts = [
+        &p.app_id,
+        &p.pushkey,
+        &p.app_display_name,
+        &p.device_display_name,
+        &p.lang,
+    ];
+    let texts: usize = texts.iter().map(|text| text.len()).sum();
+    texts + p.profile_tag.as_ref().map_or(0, String::len) + p.data.to_string().len()
+}
+
+/// Why a pusher may not be stored, if so. `theirs` are those that the user has: one of before
+/// these limits can be set again as it is, as apps do at every start.
+fn pusher_refusal(new: &Pusher, theirs: &[Pusher]) -> Option<String> {
+    let known = (theirs.iter()).find(|p| (&p.app_id, &p.pushkey) == (&new.app_id, &new.pushkey));
+    if known.is_none() {
+        if new.app_id.chars().count() > MAX_APP_ID_CHARS {
+            return Some(format!(
+                "app_id may have at most {MAX_APP_ID_CHARS} characters"
+            ));
+        }
+        if new.pushkey.len() > MAX_PUSHKEY_BYTES {
+            return Some(format!(
+                "pushkey may take at most {MAX_PUSHKEY_BYTES} bytes"
+            ));
+        }
+        if theirs.iter().filter(|p| p.kind == "http").count() >= MAX_PUSHERS {
+            return Some(format!(
+                "an account may have at most {MAX_PUSHERS} pushers; remove one first"
+            ));
+        }
+    }
+    let size = pusher_bytes(new);
+    if size > MAX_PUSHER_BYTES && known.is_none_or(|known| size > pusher_bytes(known)) {
+        return Some(format!(
+            "a pusher may take at most {MAX_PUSHER_BYTES} bytes ({size})"
+        ));
+    }
+    let url = new.data.get("url");
+    if known.is_some_and(|known| known.data.get("url") == url) {
+        return None;
+    }
+    // Also http: a gateway on the server's own network may have no certificate. Where requests
+    // may go is looked at when they are made. The path can have more before it.
+    let is_gateway = (url.and_then(Value::as_str))
+        .and_then(|url| reqwest::Url::parse(url).ok())
+        .is_some_and(|url| {
+            matches!(url.scheme(), "http" | "https") && url.path().ends_with(GATEWAY_PATH)
+        });
+    (!is_gateway).then(|| format!("data.url must be an https URL that ends in {GATEWAY_PATH}"))
+}
 
 /// Why a rule a user sends (a new one, or new actions for one) may not be stored, if so:
 /// `json` is the rule as sent.
@@ -407,6 +471,12 @@ impl Services {
     }
 
     pub async fn set_pusher(&self, pusher: Pusher) -> Result<()> {
+        // Nobody else counts them meanwhile.
+        let _turn = self.pushers_turn(&pusher.user_id).await;
+        let theirs = self.store.pushers(&pusher.user_id).await?;
+        if let Some(why) = pusher_refusal(&pusher, &theirs) {
+            return Err(Error::invalid_param(why));
+        }
         Ok(self.store.set_pusher(pusher).await?)
     }
 
@@ -430,6 +500,84 @@ mod tests {
         let ids = ids(rules);
         let at = |id: &str| ids.iter().position(|r| *r == id).unwrap();
         at(first) + 1 == at(second)
+    }
+
+    #[test]
+    fn a_users_pushers_are_limited_in_number_and_size() {
+        let gateway = "https://push.example.org/_matrix/push/v1/notify";
+        let pusher = |app_id: &str, pushkey: &str, data: Value| Pusher {
+            enabled: true,
+            device_id: None,
+            user_id: user_id!("@kiln:example.org").to_owned(),
+            app_id: app_id.to_owned(),
+            pushkey: pushkey.to_owned(),
+            kind: "http".to_owned(),
+            app_display_name: "App".to_owned(),
+            device_display_name: "Device".to_owned(),
+            profile_tag: None,
+            lang: "en".to_owned(),
+            data,
+            access_token: None,
+        };
+        let at = |url: &str| pusher("app", "key", serde_json::json!({ "url": url }));
+        let refused = |new: &Pusher, theirs: &[Pusher]| pusher_refusal(new, theirs).is_some();
+        for url in [
+            gateway,
+            "http://127.0.0.1:9/_matrix/push/v1/notify",
+            "https://up.example.org:8443/more/_matrix/push/v1/notify?token=a",
+        ] {
+            assert!(!refused(&at(url), &[]), "{url}");
+        }
+        for url in [
+            "",
+            "push.example.org/_matrix/push/v1/notify",
+            "ftp://push.example.org/_matrix/push/v1/notify",
+            "https://push.example.org/",
+            "https://push.example.org/notify?at=/_matrix/push/v1/notify",
+        ] {
+            assert!(refused(&at(url), &[]), "{url}");
+            // One of before these limits is set again by its app at every start.
+            assert!(!refused(&at(url), &[at(url)]), "{url}");
+            assert!(refused(&at(url), &[at(gateway)]), "{url}");
+        }
+        assert!(refused(&pusher("app", "key", serde_json::json!({})), &[]));
+
+        let data = serde_json::json!({ "url": gateway });
+        let sized = |app: usize, key: usize| {
+            let (app, key) = ("\u{e9}".repeat(app), "k".repeat(key));
+            pusher(&app, &key, data.clone())
+        };
+        assert!(!refused(&sized(MAX_APP_ID_CHARS, MAX_PUSHKEY_BYTES), &[]));
+        for long in [
+            sized(MAX_APP_ID_CHARS + 1, 1),
+            sized(1, MAX_PUSHKEY_BYTES + 1),
+        ] {
+            assert!(refused(&long, &[]));
+            assert!(!refused(&long, std::slice::from_ref(&long)));
+        }
+
+        let filled = |bytes: usize| {
+            let more = "x".repeat(bytes);
+            pusher(
+                "app",
+                "key",
+                serde_json::json!({ "url": gateway, "more": more }),
+            )
+        };
+        assert!(!refused(&filled(MAX_PUSHER_BYTES - 200), &[]));
+        let large = filled(MAX_PUSHER_BYTES);
+        assert!(refused(&large, &[]));
+        assert!(!refused(&large, std::slice::from_ref(&large)));
+        assert!(refused(&filled(MAX_PUSHER_BYTES + 1), &[large]));
+
+        let mut theirs: Vec<_> = (0..MAX_PUSHERS)
+            .map(|n| pusher("app", &format!("key{n}"), data.clone()))
+            .collect();
+        let one_more = pusher("app", "another", data.clone());
+        assert!(refused(&one_more, &theirs));
+        assert!(!refused(&theirs[3], &theirs), "it has a place already");
+        theirs.pop();
+        assert!(!refused(&one_more, &theirs));
     }
 
     #[test]

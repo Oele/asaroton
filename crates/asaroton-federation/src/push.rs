@@ -27,13 +27,16 @@ use std::{
 use asaroton_service::{
     Notification, Result as ServiceResult, Services,
     invite_filter::InviteDecision,
+    places::Places,
     push_progress::{PusherKey, Resume, too_old},
 };
 use asaroton_store::{PushRecipient, Pusher, StoredEvent};
 use futures::StreamExt;
-use ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, events::StateEventType};
+use ruma::{
+    EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId, events::StateEventType,
+};
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, broadcast, mpsc};
 
 use crate::outbound::Outbound;
 
@@ -45,6 +48,11 @@ pub fn start(services: Arc<Services>, outbound: Outbound) {
 /// (it is down: each notification then takes seven seconds of attempts), the oldest go: a
 /// notification is only worth something while it is new.
 const MOST_QUEUED_PER_PUSHER: usize = 100;
+
+/// How many requests to gateways are under way at once, and how many of them for one user: who
+/// has slow gateways waits for those, and leaves the places to others.
+const REQUESTS_AT_ONCE: usize = 200;
+const REQUESTS_AT_ONCE_PER_USER: usize = 4;
 
 /// Queues of work per key, each drained by one task at a time.
 struct PerKeyQueues<K, J> {
@@ -184,6 +192,7 @@ struct Pushing {
     queues: Arc<PerKeyQueues<PusherKey, PushJob>>,
     claims: Arc<Claims>,
     told: Arc<parking_lot::Mutex<Told>>,
+    requests: Arc<Places>,
 }
 
 /// The events of catch-up ranges that the live worker or the catch-up has taken on: whichever
@@ -254,7 +263,7 @@ impl Pushing {
                         continue;
                     };
                     let (body, event) = (&notification.body, Some(&*notification));
-                    match deliver(&this.services, &this.outbound, &pusher, body, event).await {
+                    match deliver(&this, &pusher, body, event).await {
                         Delivery::Taken => this.was_told(&key, body),
                         Delivery::Dropped => {}
                         Delivery::Left => {
@@ -266,6 +275,12 @@ impl Pushing {
                 }
             });
         }
+    }
+
+    /// A place for one request to a gateway of this user.
+    async fn place(&self, user: &UserId) -> ServiceResult<[OwnedSemaphorePermit; 2]> {
+        let own = self.requests.of_one(user).await?;
+        Ok([own, self.requests.common().await?])
     }
 
     fn was_told(&self, key: &PusherKey, body: &Value) {
@@ -317,7 +332,7 @@ impl Pushing {
             // Also when it is zero, which the specification would leave out: without it there is
             // nothing in the notification that a gateway could act on.
             let body = json!({ "counts": { "unread": unread }, "prio": "low" });
-            if deliver(services, &self.outbound, pusher, &body, None).await == Delivery::Taken {
+            if deliver(self, pusher, &body, None).await == Delivery::Taken {
                 self.was_told(key, &body);
             }
         }
@@ -488,6 +503,7 @@ async fn worker(services: Arc<Services>, outbound: Outbound) {
         queues: Arc::new(PerKeyQueues::new(MOST_QUEUED_PER_PUSHER)),
         claims: Arc::default(),
         told: Arc::default(),
+        requests: Arc::new(Places::new(REQUESTS_AT_ONCE, REQUESTS_AT_ONCE_PER_USER)),
     };
     let (catch_up, catch_ups) = mpsc::unbounded_channel();
     tokio::spawn(catch_up_worker(pushing.clone(), catch_ups));
@@ -870,12 +886,12 @@ async fn build_notification(
 /// POST a notification to one pusher's gateway: about an event, or with the number for the icon
 /// alone. The gateway's reply applies to that registration.
 async fn deliver(
-    services: &Services,
-    outbound: &Outbound,
+    pushing: &Pushing,
     pusher: &Pusher,
     body: &Value,
     event: Option<&QueuedNotification>,
 ) -> Delivery {
+    let (services, outbound) = (&pushing.services, &pushing.outbound);
     let Some(url) = pusher.data.get("url").and_then(Value::as_str) else {
         return Delivery::Dropped;
     };
@@ -921,6 +937,9 @@ async fn deliver(
     let mut delay = Duration::from_secs(1);
     let attempts = event.map_or(ATTEMPTS_FOR_A_NUMBER, |_| ATTEMPTS);
     for attempt in 1..=attempts {
+        let Ok(place) = pushing.place(&pusher.user_id).await else {
+            return Delivery::Left;
+        };
         // The recipient may have ignored the sender, or the account lock,
         // membership, event or registration may have changed since selection.
         let is_current = match event {
@@ -979,6 +998,7 @@ async fn deliver(
                 tracing::warn!(user = %pusher.user_id, app = %pusher.app_id, attempt, "could not verify push before delivery");
             }
         }
+        drop(place);
         tokio::select! {
             () = tokio::time::sleep(delay) => delay *= 2,
             () = services.closing.begun() => {

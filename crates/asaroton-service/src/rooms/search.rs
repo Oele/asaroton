@@ -70,7 +70,7 @@ const MOST_AROUND: usize = 50;
 
 impl Services {
     pub async fn search(&self, user: &UserId, req: SearchRequest) -> Result<SearchPage> {
-        let _place_of_user = self.searches.of_user(user).await?;
+        let _place_of_user = self.searches.of_one(user).await?;
         let _place = self.searches.common().await?;
         // The rooms that they are in, and of those that they left the time that they were there.
         let mut rooms: Vec<OwnedRoomId> = Vec::new();
