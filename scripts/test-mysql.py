@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the MySQL fixtures against a fresh, socket-only Oracle MySQL 8.4 container."""
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -164,4 +165,6 @@ def main():
 
 
 if __name__ == '__main__':
+    # Takes no options, but --help must not start it.
+    argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter).parse_args()
     main()

@@ -5,6 +5,7 @@ Starts a private MySQL 8.4 container and makes two databases on the PostgreSQL s
 DATABASE_URL (default: postgres://asaroton:asaroton@localhost/asaroton), which it removes again.
 """
 
+import argparse
 import os
 from pathlib import Path
 import signal
@@ -57,4 +58,6 @@ def main():
 
 
 if __name__ == '__main__':
+    # Takes no options, but --help must not start it.
+    argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter).parse_args()
     sys.exit(main())
