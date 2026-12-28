@@ -76,6 +76,22 @@ pub(super) async fn check(db: &impl MediaStore) {
     assert_eq!(oldest(MediaCopies::Previews, 1).await, [old_picture]);
     assert_eq!(oldest(MediaCopies::OtherServers, 10).await, [copy]);
 
+    // What a user uploaded from a time on; a small file counts for a block here, too.
+    let alice = user_id!("@alice:local.test");
+    for (id, uploaded_ts, size) in [("later", 40, 1_000), ("latest", 50, 20_000)] {
+        let file = by_alice(stored(local, id, uploaded_ts, size));
+        db.create_media(&file).await.unwrap();
+    }
+    for (user, since, bytes) in [
+        (alice, 0, 500_000 + 4_096 + 20_000),
+        (alice, 40, 4_096 + 20_000),
+        (alice, 41, 20_000),
+        (alice, 51, 0),
+        (user_id!("@bob:local.test"), 0, 0),
+    ] {
+        assert_eq!(db.uploaded_bytes(user, since).await.unwrap(), bytes);
+    }
+
     db.delete_media(local, "old-picture").await.unwrap();
     assert_eq!(bytes(MediaCopies::Previews).await, 20_000);
     assert_eq!(oldest(MediaCopies::Previews, 10).await, [new_picture]);

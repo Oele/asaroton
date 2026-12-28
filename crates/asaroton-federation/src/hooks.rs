@@ -453,9 +453,9 @@ impl Hooks {
         media_id: &str,
     ) -> crate::Result<(Vec<u8>, String, Option<String>)> {
         use ruma::api::federation::authenticated_media::{FileOrLocation, get_content};
-        // How much a remote server sends is its own choice: stop reading at what a local
-        // upload may be. The authenticated endpoint wraps the file in a multipart body.
-        let max = usize::try_from(asaroton_service::media::MAX_UPLOAD_BYTES).unwrap_or(usize::MAX);
+        // How much a remote server sends is its own choice: stop reading at some point. The
+        // authenticated endpoint wraps the file in a multipart body.
+        let max = asaroton_service::media::MAX_REMOTE_BYTES;
         let req = get_content::v1::Request::new(media_id.to_owned());
         let resp = match self
             .0

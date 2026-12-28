@@ -640,6 +640,13 @@ proxy; Asaroton answers them with an error when delegation is on. Clients discov
   asked for; those of a server that is gone are lost. Without a limit, users can fill the
   disk by asking for other servers' large files. One fetch per file runs at a time, and at
   most eight at once, either way.
+- A user may upload files of `[media] max_upload_mib` at most (100 by default), which clients are
+  told, and `max_upload_per_day_mib` a day together (0, no limit, by default). A day goes from
+  midnight to midnight UTC, and a small file counts for 4 KiB. An upload that would make it more is
+  refused with 403 `M_FORBIDDEN`. The limit of a day does not hold for the users of an application
+  service with `rate_limited: false`, nor for an account whose rate limit an administrator took
+  away. A higher `max_upload_mib` needs a reverse proxy that lets it through, and other servers may
+  not fetch files that large: Asaroton fetches those of others up to 100 MiB, whatever is set here.
 - Uploads are kept until their uploader or an administrator deletes them. Deleting a message does
   not delete the file it shows; an app can ask for that separately, for the user's own uploads.
   See [deleted files](storage.md#deleted-files).

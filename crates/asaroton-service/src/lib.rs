@@ -17,6 +17,7 @@ pub mod badges;
 pub mod closing;
 pub mod config;
 pub mod cross_signing_reset;
+mod daily_uploads;
 pub mod dehydrated;
 pub mod delayed_events;
 pub mod departures;
@@ -151,6 +152,7 @@ pub struct Services {
     pub(crate) remote_media: places::Places<ruma::OwnedServerName>,
     /// The media IDs that wait for their file.
     pub(crate) pending_uploads: pending_uploads::PendingUploads,
+    pub(crate) daily_uploads: daily_uploads::DailyUploads,
     /// What the copies of media may take on disk.
     copies_limits: Arc<media::CopiesLimits>,
     /// Rooms whose older history is being stored.
@@ -272,6 +274,7 @@ impl Services {
                 media::REMOTE_FETCHES_AT_ONCE_PER_SERVER,
             ),
             pending_uploads: pending_uploads::PendingUploads::default(),
+            daily_uploads: daily_uploads::DailyUploads::default(),
             copies_limits: Arc::new(media::CopiesLimits::new(&config)),
             arriving_history: rooms::arriving_history::ArrivingHistory::default(),
             searches: places::Places::new(

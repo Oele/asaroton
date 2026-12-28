@@ -1,6 +1,6 @@
 //! Media endpoints: legacy `/_matrix/media/*` and authenticated `/_matrix/client/v1/media/*`.
 
-use asaroton_service::media::{MAX_UPLOAD_BYTES, MediaBody, MediaFile, ServedMedia};
+use asaroton_service::media::{Announced, MediaBody, MediaFile, ServedMedia};
 use axum::body::HttpBody as _;
 use ruma::{
     OwnedServerName, UInt,
@@ -136,21 +136,21 @@ pub async fn delete(
 
 #[allow(deprecated)]
 pub async fn config(
-    _app: AppState,
+    app: AppState,
     _req: Ruma<get_media_config::v3::Request>,
 ) -> Result<get_media_config::v3::Response> {
     Ok(get_media_config::v3::Response::new(Some(
-        UInt::try_from(MAX_UPLOAD_BYTES).unwrap_or(UInt::MAX),
+        UInt::try_from(app.config.max_upload).unwrap_or(UInt::MAX),
     )))
 }
 
 pub async fn config_v1(
-    _app: AppState,
+    app: AppState,
     req: Ruma<am::get_media_config::v1::Request>,
 ) -> Result<am::get_media_config::v1::Response> {
     let _ = req.sender()?;
     Ok(am::get_media_config::v1::Response::new(Some(
-        UInt::try_from(MAX_UPLOAD_BYTES).unwrap_or(UInt::MAX),
+        UInt::try_from(app.config.max_upload).unwrap_or(UInt::MAX),
     )))
 }
 
@@ -160,13 +160,17 @@ pub async fn upload(
 ) -> Result<create_content::v3::Response> {
     let file = req.take_upload();
     let sender = req.sender()?;
+    let limited = !crate::ratelimit::is_exempt(&app, sender).await;
     let uri = app
         .upload_media(
             &sender.user_id,
             None,
-            req.body.content_type.as_deref(),
-            req.body.filename.as_deref(),
-            file.size_hint().lower(),
+            Announced {
+                content_type: req.body.content_type.as_deref(),
+                filename: req.body.filename.as_deref(),
+                at_least: file.size_hint().lower(),
+            },
+            limited,
             file.into_data_stream(),
         )
         .await?;
@@ -199,12 +203,16 @@ pub async fn upload_async(
             "Cannot upload to another server's media ID.",
         ));
     }
+    let limited = !crate::ratelimit::is_exempt(&app, sender).await;
     app.upload_media(
         &sender.user_id,
         Some(req.body.media_id.clone()),
-        req.body.content_type.as_deref(),
-        req.body.filename.as_deref(),
-        file.size_hint().lower(),
+        Announced {
+            content_type: req.body.content_type.as_deref(),
+            filename: req.body.filename.as_deref(),
+            at_least: file.size_hint().lower(),
+        },
+        limited,
         file.into_data_stream(),
     )
     .await?;

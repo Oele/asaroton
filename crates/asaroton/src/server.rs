@@ -364,6 +364,9 @@ pub(super) fn service_config(
         badge: config.push.badge,
         url_previews: config.media.url_previews,
         request_log_client_address: config.logging.request_client_address,
+        max_upload: config.media.max_upload_mib.saturating_mul(1024 * 1024),
+        max_upload_per_day: (config.media.max_upload_per_day_mib > 0)
+            .then(|| config.media.max_upload_per_day_mib.saturating_mul(1024 * 1024)),
         remote_media_cache_max_bytes: (config.media.remote_cache_max_mib > 0)
             .then(|| config.media.remote_cache_max_mib.saturating_mul(1024 * 1024)),
         preview_pictures_max_bytes: (config.media.preview_pictures_max_mib > 0)
