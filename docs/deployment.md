@@ -542,6 +542,9 @@ configuration set `matrix.kind: synapse`, `matrix.homeserver` to the server name
 proxy; Asaroton answers them with an error when delegation is on. Clients discover MAS through
 `/_matrix/client/v1/auth_metadata` and `/.well-known/matrix/client`.
 
+Asaroton does not keep the email addresses that MAS sends along with a user (`set_emails`). The
+administration API shows none and finds nobody by them: look them up in MAS.
+
 ## Operations
 
 - `rate_limiting`: token buckets per client address (logins, registration, and the public room

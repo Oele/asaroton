@@ -3,6 +3,8 @@
 //! A change of the name or the picture notes that the user's rooms are to have it as well: see
 //! `unfinished.rs`.
 
+#![allow(clippy::option_option)] // `Some(None)` takes a name or picture away, `None` keeps it
+
 use std::sync::Arc;
 
 use asaroton_core::Pdu;
@@ -51,6 +53,11 @@ fn profile_size(user: &User) -> usize {
     serde_json::Value::Object(profile).to_string().len()
 }
 
+/// An empty text is none: with that, some clients take their name or picture away.
+pub(crate) fn unless_empty(text: Option<&str>) -> Option<&str> {
+    text.filter(|text| !text.is_empty())
+}
+
 /// Refuses a display name or the address of a picture that is too long for a profile. Setting them
 /// does it too: this is for who first has something else to do.
 pub fn check_name_and_picture(name: Option<&str>, url: Option<&str>) -> Result<()> {
@@ -80,26 +87,7 @@ impl Services {
         user_id: &UserId,
         name: Option<&str>,
     ) -> Result<()> {
-        self.write_display_name(user_id, name).await?;
-        self.finish_now::<UnfinishedProfile>(user_id).await;
-        Ok(())
-    }
-
-    /// As [`Self::set_display_name`], but the rooms are for the worker, which the caller wakes.
-    pub(crate) async fn write_display_name(
-        &self,
-        user_id: &UserId,
-        name: Option<&str>,
-    ) -> Result<()> {
-        check_name_and_picture(name, None)?;
-        {
-            let _turn = self.profile_turn(user_id).await;
-            self.check_profile_size(user_id, |user| user.display_name = name.map(str::to_owned))
-                .await?;
-            self.store.set_profile(user_id, Some(name), None).await?;
-        }
-        self.profile_changed(user_id, "displayname").await;
-        Ok(())
+        self.set_name_and_picture(user_id, Some(name), None).await
     }
 
     pub async fn set_avatar_url(
@@ -107,16 +95,63 @@ impl Services {
         user_id: &UserId,
         url: Option<&str>,
     ) -> Result<()> {
-        check_name_and_picture(None, url)?;
-        {
-            let _turn = self.profile_turn(user_id).await;
-            self.check_profile_size(user_id, |user| user.avatar_url = url.map(str::to_owned))
-                .await?;
-            self.store.set_profile(user_id, None, Some(url)).await?;
-        }
-        self.profile_changed(user_id, "avatar_url").await;
+        self.set_name_and_picture(user_id, None, Some(url)).await
+    }
+
+    /// Sets (`Some(Some)`) or takes away (`Some(None)`) a display name and the address of a
+    /// picture. An empty one is none.
+    pub async fn set_name_and_picture(
+        self: &Arc<Self>,
+        user_id: &UserId,
+        name: Option<Option<&str>>,
+        url: Option<Option<&str>>,
+    ) -> Result<()> {
+        self.write_name_and_picture(user_id, name, url).await?;
         self.finish_now::<UnfinishedProfile>(user_id).await;
         Ok(())
+    }
+
+    /// As [`Self::set_name_and_picture`], but the rooms are for the worker, which the caller
+    /// wakes.
+    pub(crate) async fn write_name_and_picture(
+        &self,
+        user_id: &UserId,
+        name: Option<Option<&str>>,
+        url: Option<Option<&str>>,
+    ) -> Result<()> {
+        let (name, url) = (name.map(unless_empty), url.map(unless_empty));
+        {
+            let _turn = self.profile_turn(user_id).await;
+            self.check_new_profile(user_id, name, url).await?;
+            self.store.set_profile(user_id, name, url).await?;
+        }
+        if name.is_some() {
+            self.profile_changed(user_id, "displayname").await;
+        }
+        if url.is_some() {
+            self.profile_changed(user_id, "avatar_url").await;
+        }
+        Ok(())
+    }
+
+    /// Refuses a name or a picture that [`Self::set_name_and_picture`] would: for who first has
+    /// something else to do.
+    pub async fn check_new_profile(
+        &self,
+        user_id: &UserId,
+        name: Option<Option<&str>>,
+        url: Option<Option<&str>>,
+    ) -> Result<()> {
+        check_name_and_picture(name.flatten(), url.flatten())?;
+        self.check_profile_size(user_id, |user| {
+            if let Some(name) = name {
+                user.display_name = name.map(str::to_owned);
+            }
+            if let Some(url) = url {
+                user.avatar_url = url.map(str::to_owned);
+            }
+        })
+        .await
     }
 
     /// Set (`Some`) or clear (`None`) a custom profile field.

@@ -869,7 +869,7 @@ async fn request_mail(State(s): State<AppState>, h: HeaderMap) -> Response {
             }
             let token = crate::extract::token_from(&h, None).ok_or_else(Error::missing_token)?;
             let user = s.auth.renewal_account(&token).await?;
-            s.send_renewal(&user, true).await?;
+            s.request_renewal(&user).await?;
             Ok((StatusCode::OK, json!({})))
         }
         .await,

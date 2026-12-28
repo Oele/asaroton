@@ -113,6 +113,19 @@ pub fn check_device_name(name: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// The longest ID that a device made here can have, the same as with OAuth.
+const MAX_DEVICE_ID_BYTES: usize = 255;
+
+/// Refuses the ID of a new device that is too long.
+pub fn check_device_id(device_id: Option<&DeviceId>) -> Result<()> {
+    if device_id.is_some_and(|id| id.as_str().len() > MAX_DEVICE_ID_BYTES) {
+        return Err(Error::invalid_param(format!(
+            "A device ID may take at most {MAX_DEVICE_ID_BYTES} bytes."
+        )));
+    }
+    Ok(())
+}
+
 /// Parameters for creating an account.
 #[derive(Clone, Debug, Default)]
 pub struct Registration {
@@ -327,10 +340,9 @@ impl Services {
                 }
                 id
             };
-            let display_name = reg
-                .display_name
-                .clone()
-                .unwrap_or_else(|| user_id.localpart().to_owned());
+            let display_name = crate::profile::unless_empty(reg.display_name.as_deref())
+                .unwrap_or_else(|| user_id.localpart())
+                .to_owned();
             let new_user = NewUser {
                 user_id,
                 password_hash: password_hash.clone(),
@@ -885,6 +897,7 @@ impl Services {
         device_id: &DeviceId,
         name: Option<&str>,
     ) -> Result<()> {
+        check_device_id(Some(device_id))?;
         check_device_name(name)?;
         self.store.create_device(user_id, device_id, name).await?;
         self.notify_device_list_change(user_id, Some(device_id))
@@ -1044,9 +1057,11 @@ impl Services {
         Ok(())
     }
 
-    /// Makes a local account an administrator of the server, or takes that away.
+    /// Makes a local account an administrator of the server, or takes that away. A deactivated
+    /// account can only lose it.
     pub async fn set_admin(&self, user_id: &UserId, admin: bool) -> Result<()> {
         if admin {
+            self.active_account(user_id).await?;
             self.keep_servers_own(user_id).await?;
         }
         self.store.set_admin(user_id, admin).await?;

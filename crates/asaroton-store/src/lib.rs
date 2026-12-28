@@ -43,7 +43,7 @@ mod history;
 pub use experimental::ExperimentalStore;
 pub use highlights::search_highlights;
 mod renewal;
-pub use renewal::{RenewalMail, RenewalStore};
+pub use renewal::{RenewalMail, RenewalRequest, RenewalStore};
 mod support;
 pub use support::{SupportRead, SupportRequest, SupportStore, SupportUpdate};
 #[cfg(feature = "mysql")]

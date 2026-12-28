@@ -2,7 +2,7 @@
 use std::{sync::Arc, time::Duration};
 
 use asaroton_auth::generate_token;
-use asaroton_store::{RenewalMail, now_ts};
+use asaroton_store::{RenewalMail, RenewalRequest, now_ts};
 use ruma::{OwnedUserId, UserId};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -49,16 +49,30 @@ impl Services {
                 .is_some()
     }
 
-    pub async fn send_renewal(&self, user: &UserId, requested: bool) -> Result<bool> {
-        let Some(policy) = &self.config.account_validity else {
-            return Ok(false);
+    /// Sends the mail that the user asks for, or says why they get none. It is their own account.
+    pub async fn request_renewal(&self, user: &UserId) -> Result<()> {
+        let why = match self.send_renewal(user, true).await? {
+            RenewalRequest::SendTo(_) => return Ok(()),
+            RenewalRequest::NoDeadline => "This account does not expire.",
+            RenewalRequest::TooEarly => "This account cannot be renewed yet: it is too early.",
+            RenewalRequest::NoAddress => "This account has no email address to send the mail to.",
+            RenewalRequest::MailsAreOff => {
+                "This account is not renewed by mail: ask the administrator of this server."
+            }
+            RenewalRequest::AskedBefore(again) => {
+                let wait = u64::try_from(again.saturating_sub(now_ts())).unwrap_or(0);
+                return Err(Error::limit_exceeded(
+                    Duration::from_millis(wait),
+                    "The mail was asked for a moment ago. Try again later if it does not come.",
+                ));
+            }
         };
-        let Some(before) = policy
-            .renew_before_ms
-            .filter(|_| self.renewal_mail_enabled())
-        else {
-            return Ok(false);
-        };
+        Err(Error::invalid_param(why))
+    }
+
+    async fn send_renewal(&self, user: &UserId, requested: bool) -> Result<RenewalRequest> {
+        let policy = self.renewal_policy()?;
+        let before = policy.renew_before_ms.unwrap_or_default();
         let now = now_ts();
         let token = generate_token("renew");
         let hash = digest(&token);
@@ -70,13 +84,14 @@ impl Services {
             through: now.saturating_add(before),
             user_requested: requested,
         };
-        let Some(recipient) = self.store.reserve_renewal_mail(user, &claim).await? else {
-            return Ok(false);
+        let request = self.store.reserve_renewal_mail(user, &claim).await?;
+        let RenewalRequest::SendTo(recipient) = &request else {
+            return Ok(request);
         };
         let base = self.config.public_base_url.trim_end_matches('/');
         let link = format!("{base}/_matrix/client/v3/account_validity/renew?token={token}");
         self.send_mail(
-            &recipient,
+            recipient,
             "Confirm your homeserver account renewal",
             &format!(
                 "To extend {user}, open the following link and confirm the renewal.\n\n{link}\n"
@@ -84,16 +99,17 @@ impl Services {
         )
         .await?;
         self.store.renewal_mail_sent(&hash).await?;
-        Ok(true)
+        Ok(request)
+    }
+
+    fn renewal_policy(&self) -> Result<&RenewalPolicy> {
+        (self.config.account_validity.as_ref())
+            .filter(|_| self.renewal_mail_enabled())
+            .ok_or_else(|| Error::not_found("Account renewal by email is unavailable."))
     }
 
     pub async fn confirm_renewal(&self, token: &str) -> Result<i64> {
-        let policy = self
-            .config
-            .account_validity
-            .as_ref()
-            .filter(|_| self.renewal_mail_enabled())
-            .ok_or_else(|| Error::not_found("Account renewal by email is unavailable."))?;
+        let policy = self.renewal_policy()?;
         let now = now_ts();
         let next = now.checked_add(policy.period_ms).ok_or_else(|| {
             Error::invalid_param("The configured period exceeds the supported date range.")

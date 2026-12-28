@@ -5,7 +5,10 @@
 use std::sync::Arc;
 
 use asaroton_auth::mas::MasClient;
-use asaroton_service::{account::Registration, profile::check_name_and_picture};
+use asaroton_service::{
+    account::{Registration, check_device_id},
+    profile::check_name_and_picture,
+};
 use axum::{
     Json,
     extract::{Query, State},
@@ -327,10 +330,12 @@ pub(super) async fn allow_cross_signing_replacement(
 
 fn device_id_of(body: &Value) -> Result<OwnedDeviceId> {
     let d = body_str(body, "device_id")?;
-    if d.is_empty() || d.len() > 255 {
+    if d.is_empty() {
         return Err(Error::bad_json("Invalid `device_id`."));
     }
-    Ok(OwnedDeviceId::from(d))
+    let d = OwnedDeviceId::from(d);
+    check_device_id(Some(&d))?;
+    Ok(d)
 }
 
 /// `POST /_synapse/mas/upsert_device`
@@ -434,6 +439,10 @@ pub async fn sync_devices(
                 .filter_map(Value::as_str)
                 .map(OwnedDeviceId::from)
                 .collect();
+            // Before any is deleted.
+            for id in &wanted {
+                check_device_id(Some(id))?;
+            }
             services.refuse_servers_own(&u.user_id).await?;
             // A deactivated account can only lose devices.
             if !wanted.is_empty() {

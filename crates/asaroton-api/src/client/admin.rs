@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use asaroton_auth::Sender;
-use asaroton_service::{account::Registration, profile::check_name_and_picture};
+use asaroton_service::account::Registration;
 use asaroton_store::RoomOrder;
 use axum::{
     Json,
@@ -136,6 +136,23 @@ pub async fn get_user(
     )
 }
 
+/// What a request sets a name or an address to: `Some(None)` takes it away, which an empty text
+/// does as well, and `None` leaves it as it is.
+#[expect(clippy::option_option)]
+fn text_or_none<'a>(
+    fields: &'a serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<Option<&'a str>>> {
+    match fields.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(text)) => Ok(Some(Some(text.as_str()).filter(|text| !text.is_empty()))),
+        Some(_) => Err(Error::invalid_param(format!(
+            "Supply {key} as text or null."
+        ))),
+    }
+}
+
 /// `PUT /_synapse/admin/v2/users/{user_id}`: create or update.
 pub async fn put_user(
     State(services): State<AppState>,
@@ -183,6 +200,10 @@ pub async fn put_user(
                     ));
                 }
             };
+            let flag = |key: &str| fields.get(key).and_then(Value::as_bool);
+            let name = text_or_none(fields, "displayname")?;
+            let picture = text_or_none(fields, "avatar_url")?;
+            // All that can be refused is, before anything is made or changed.
             let _guard = services.txn_turn(&id, None, "admin-account-settings").await;
             let existing = services.store.get_user(&id).await?;
             let created = existing.is_none();
@@ -199,21 +220,29 @@ pub async fn put_user(
                     "This account is deactivated. Set `deactivated` to false to give it a password.",
                 ));
             }
+            let is_admin = existing.as_ref().is_some_and(|account| account.is_admin);
+            let gets_admin = flag("admin") == Some(true) && !is_admin;
+            let deactivated = flag("deactivated")
+                .unwrap_or_else(|| existing.as_ref().is_some_and(|account| account.is_deactivated));
+            if gets_admin && deactivated {
+                return Err(Error::invalid_param(
+                    "A deactivated account cannot become an administrator. Set `deactivated` to false to give it back.",
+                ));
+            }
             if let Some(value) = fields.get("password") {
                 let password = value
                     .as_str()
                     .ok_or_else(|| Error::invalid_param("Supply password as text."))?;
                 services.validate_new_password(password)?;
+                services.refuse_servers_own(&id).await?;
             }
-            // Before anything is made or changed.
             if ["admin", "locked", "suspended", "deactivated"]
                 .iter()
-                .any(|key| fields.get(*key).and_then(Value::as_bool) == Some(true))
+                .any(|key| flag(key) == Some(true))
             {
                 services.keep_servers_own(&id).await?;
             }
-            let text = |key: &str| body.get(key).and_then(Value::as_str);
-            check_name_and_picture(text("displayname"), text("avatar_url"))?;
+            services.check_new_profile(&id, name, picture).await?;
             let removals =
                 super::admin_accounts::IdentityRemovals::check(&services, &id, &body).await?;
             removals.apply(&services, &id).await?;
@@ -226,16 +255,10 @@ pub async fn put_user(
                             Registration {
                                 localpart: Some(id.localpart().to_owned()),
                                 password: password.map(str::to_owned),
-                                display_name: body
-                                    .get("displayname")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned),
+                                display_name: name.flatten().map(str::to_owned),
                                 is_guest: false,
                                 upgrades_guest: false,
-                                is_admin: body
-                                    .get("admin")
-                                    .and_then(Value::as_bool)
-                                    .unwrap_or(false),
+                                is_admin: gets_admin,
                                 appservice_id: None,
                             },
                             kind,
@@ -257,42 +280,35 @@ pub async fn put_user(
                         .change_password(&user_id, pw, logout, None, None)
                         .await?;
                 }
-                if let Some(a) = body.get("admin").and_then(Value::as_bool) {
-                    services.set_admin(&user_id, a).await?;
-                }
             }
-            match body.get("deactivated").and_then(Value::as_bool) {
+            match flag("deactivated") {
                 Some(true) => services.services.deactivate(&user_id, false).await?,
                 Some(false) if !created => {
                     services.reactivate(&user_id).await?;
                 }
                 _ => {}
             }
+            // After it was given back: a deactivated account does not get the role.
+            if let Some(admin) = flag("admin")
+                && !created
+                && admin != is_admin
+            {
+                services.set_admin(&user_id, admin).await?;
+            }
             // Locking (v1.12) and suspension (v1.13), as the spec's admin endpoints set them;
             // here another admin can be reached too.
-            if let Some(locked) = body.get("locked").and_then(Value::as_bool) {
+            if let Some(locked) = flag("locked") {
                 services.set_locked(&user_id, locked).await?;
             }
-            if let Some(suspended) = body.get("suspended").and_then(Value::as_bool) {
+            if let Some(suspended) = flag("suspended") {
                 services.set_suspended(&user_id, suspended).await?;
             }
-            match body.get("displayname") {
-                Some(Value::String(n)) if !created => {
-                    services.set_display_name(&user_id, Some(n)).await?;
-                }
-                Some(Value::Null) => {
-                    services.set_display_name(&user_id, None).await?;
-                }
-                _ => {}
-            }
-            match body.get("avatar_url") {
-                Some(Value::String(a)) => {
-                    services.set_avatar_url(&user_id, Some(a)).await?;
-                }
-                Some(Value::Null) => {
-                    services.set_avatar_url(&user_id, None).await?;
-                }
-                _ => {}
+            // A new account was made with its name.
+            let name = name.filter(|name| !created || name.is_none());
+            if name.is_some() || picture.is_some() {
+                services
+                    .set_name_and_picture(&user_id, name, picture)
+                    .await?;
             }
             let account = super::admin_accounts::detail(&services, user_id).await?;
             Ok((
@@ -408,10 +424,7 @@ pub async fn set_admin(
                     "Ask another administrator to revoke your server role.",
                 ));
             }
-            // A deactivated account can only lose the role.
-            if flag {
-                services.active_account(&id).await?;
-            } else if services.store.get_user(&id).await?.is_none() {
+            if !flag && services.store.get_user(&id).await?.is_none() {
                 return Err(Error::not_found(
                     "This homeserver has no record of that account.",
                 ));
@@ -719,7 +732,7 @@ pub async fn force_join(
 ) -> axum::response::Response {
     respond(
         async {
-            require_admin(&services, &headers).await?;
+            let admin = require_admin(&services, &headers).await?;
             let user = body
                 .get("user_id")
                 .and_then(Value::as_str)
@@ -739,6 +752,9 @@ pub async fn force_join(
                         .ok_or_else(|| Error::not_found("Alias not found"))?
                 }
             };
+            services
+                .invite_for_join(&room_id, &admin.user_id, &user)
+                .await?;
             let sender = Sender {
                 user_id: user,
                 device_id: None,

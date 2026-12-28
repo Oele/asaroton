@@ -62,12 +62,13 @@ impl Services {
         }
         // As much of it as a name can have.
         let name: String = name.chars().take(MAX_DISPLAY_NAME_CHARS).collect();
+        let name = Some(name).filter(|name| !name.is_empty());
         let Some(account) = self.store.get_user(user).await? else {
             self.store
                 .create_user(NewUser {
                     user_id: user.to_owned(),
                     password_hash: None,
-                    display_name: Some(name),
+                    display_name: name,
                     is_admin: false,
                     is_guest: false,
                     appservice_id: Some(NOTICES_ACCOUNT.to_owned()),
@@ -89,12 +90,13 @@ impl Services {
             }
             tracing::info!(%user, "the account that sent the server notices so far is the server's own from now on");
         }
-        if account.display_name.as_ref() != Some(&name) {
+        if account.display_name != name {
             // Its rooms are as many as there are users with notices: the start does not wait for
             // them.
-            self.write_display_name(user, Some(&name)).await?;
+            self.write_name_and_picture(user, Some(name.as_deref()), None)
+                .await?;
             self.profiles_wake.notify_one();
-            tracing::info!(%user, %name, "the account for the server notices has another name now");
+            tracing::info!(%user, ?name, "the account for the server notices has another name now");
         }
         Ok(None)
     }

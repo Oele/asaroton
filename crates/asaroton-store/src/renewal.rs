@@ -12,7 +12,7 @@ pub trait RenewalStore: Send + Sync {
         &self,
         user: &UserId,
         claim: &RenewalMail<'_>,
-    ) -> Result<Option<String>>;
+    ) -> Result<RenewalRequest>;
     async fn renewal_mail_sent(&self, digest: &str) -> Result<()>;
     async fn confirm_renewal(
         &self,
@@ -20,6 +20,24 @@ pub trait RenewalStore: Send + Sync {
         now: i64,
         next_deadline: i64,
     ) -> Result<Option<String>>;
+}
+
+/// What comes of the request for a renewal mail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RenewalRequest {
+    /// The link is noted. The mail goes to this address.
+    SendTo(String),
+    /// The account does not expire.
+    NoDeadline,
+    /// It does, but later than [`RenewalMail::through`].
+    TooEarly,
+    /// It has no email address, or is locked or deactivated.
+    NoAddress,
+    /// The administrator has set that it gets none.
+    MailsAreOff,
+    /// It was asked for before. A user can do that again at this time, the server only for
+    /// another deadline.
+    AskedBefore(i64),
 }
 
 pub struct RenewalMail<'a> {
@@ -88,26 +106,33 @@ macro_rules! renewal_store {
                         .bind(through).bind(now).fetch_all(&self.$reader).await?)
                 }
 
-                async fn reserve_renewal_mail(&self, user: &UserId, claim: &RenewalMail<'_>) -> Result<Option<String>> {
+                async fn reserve_renewal_mail(&self, user: &UserId, claim: &RenewalMail<'_>) -> Result<RenewalRequest> {
                     let mut tx = self.$writer.begin_with($begin).await?;
                     let deadline: Option<i64> = sqlx::query_scalar(sql(concat!(
                         "SELECT deadline FROM admin_account_validity WHERE :pk=(:account)",$lock)))
                         .bind(user.as_str()).bind(user.as_str()).fetch_optional(&mut *tx).await?;
-                    let Some(deadline) = deadline.filter(|d| *d <= claim.through) else { return Ok(None); };
+                    let Some(deadline) = deadline else { return Ok(RenewalRequest::NoDeadline); };
+                    if deadline > claim.through { return Ok(RenewalRequest::TooEarly); }
                     let address: Option<(String, i64)> = sqlx::query_as(sql(
                         "SELECT :address, p.added_at FROM user_threepids p JOIN users u ON p.:pk=u.:uk
                         WHERE p.:pk=(:account) AND p.medium='email' AND NOT u.is_deactivated AND NOT u.is_locked
                         ORDER BY p.added_at,p.address LIMIT 1"))
                         .bind(user.as_str()).bind(user.as_str()).fetch_optional(&mut *tx).await?;
-                    let Some((address, added_at)) = address else { return Ok(None); };
+                    let Some((address, added_at)) = address else { return Ok(RenewalRequest::NoAddress); };
                     let changed=sqlx::query(sql("UPDATE account_renewals SET token_digest=?,recipient=?,address_added=?,
                         token_deadline=?,token_expires=?,retry_after=? WHERE :pk=(:account) AND retry_after<=?
                         AND (? OR sent_for IS NULL OR sent_for<>?)"))
                         .bind(claim.digest).bind(&address).bind(added_at).bind(deadline).bind(claim.expires)
                         .bind(claim.retry_after).bind(user.as_str()).bind(user.as_str()).bind(claim.now)
                         .bind(claim.user_requested).bind(deadline).execute(&mut *tx).await?.rows_affected();
-                    tx.commit().await?;
-                    Ok((changed == 1).then_some(address))
+                    if changed == 1 {
+                        tx.commit().await?;
+                        return Ok(RenewalRequest::SendTo(address));
+                    }
+                    let again: Option<i64> = sqlx::query_scalar(sql(
+                        "SELECT retry_after FROM account_renewals WHERE :pk=(:account)"))
+                        .bind(user.as_str()).bind(user.as_str()).fetch_optional(&mut *tx).await?;
+                    Ok(again.map_or(RenewalRequest::MailsAreOff, RenewalRequest::AskedBefore))
                 }
 
                 async fn renewal_mail_sent(&self, digest: &str) -> Result<()> {

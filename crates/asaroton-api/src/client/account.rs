@@ -8,7 +8,8 @@ use asaroton_auth::{
 use asaroton_service::{
     Services,
     account::{
-        Registration, check_device_name, registration_invitation_digest, uia_request_digest,
+        Registration, check_device_id, check_device_name, registration_invitation_digest,
+        uia_request_digest,
     },
     profile::{MAX_PROFILE_BYTES, profile_too_large},
     remote_profiles::Freshness,
@@ -16,7 +17,7 @@ use asaroton_service::{
 use asaroton_store::{RegistrationEmail, ThreepidPurpose};
 use ruma::api::error::ErrorKind;
 use ruma::{
-    DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, UInt,
+    MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, UInt,
     api::client::{
         account::{
             add_3pid, change_password, check_registration_token_validity, deactivate, delete_3pid,
@@ -79,18 +80,6 @@ async fn uia_unless_appservice(
         return Ok(());
     }
     uia_for_sender(services, sender, operation, auth).await?;
-    Ok(())
-}
-
-/// The longest device ID that a client may choose, the same as with OAuth.
-const MAX_DEVICE_ID_BYTES: usize = 255;
-
-pub(super) fn check_device_id(device_id: Option<&DeviceId>) -> Result<()> {
-    if device_id.is_some_and(|id| id.as_str().len() > MAX_DEVICE_ID_BYTES) {
-        return Err(Error::invalid_param(format!(
-            "A device ID may take at most {MAX_DEVICE_ID_BYTES} bytes."
-        )));
-    }
     Ok(())
 }
 

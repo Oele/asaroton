@@ -112,13 +112,21 @@ def scenario(backend, binary, root):
             req("POST", VALIDITY, {"user_id": user}, token=observer, want=403)
             req("POST", CLIENT + "/send_mail", {}, token=revoked, want=401)
             req("POST", CLIENT + "/send_mail", {}, token=None, want=401)
-            req("POST", CLIENT + "/send_mail", {"user_id": user}, token=observer)
+            def refused(token, why):
+                answer = req("POST", CLIENT + "/send_mail", {}, token=token, want=400)
+                assert answer["errcode"] == "M_INVALID_PARAM" and why in answer["error"], answer
+
+            refused(observer, "does not expire")
             assert not links()
+            configure(now() + 90000, True)
+            refused(member, "too early")
             configure(now() + 12000, False)
-            req("POST", CLIENT + "/send_mail", {}, token=member)
+            refused(member, "not renewed by mail")
             assert not links()
             configure(now() + 12000, True)
             expired = new_link(set())
+            again = req("POST", CLIENT + "/send_mail", {}, token=member, want=429)
+            assert 0 < again["retry_after_ms"] <= 300000, again
             time.sleep(1.65)
             assert confirm(expired, submit=True)[0] == 400
             hs.stop()
@@ -133,7 +141,7 @@ def scenario(backend, binary, root):
             assert confirm(valid, submit=False)[0] == 200
             assert confirm(valid, submit=False)[0] == 200
             # A request from a different account cannot send, read, or consume this account's link.
-            req("POST", CLIENT + "/send_mail", {"user_id": user}, token=observer)
+            req("POST", CLIENT + "/send_mail", {"user_id": user}, token=observer, want=400)
             assert links() == first | {valid}
             hs.stop()
             fixture.snapshot()
@@ -153,7 +161,7 @@ def scenario(backend, binary, root):
             assert confirm(removed, submit=True)[0] == 400
             configure(now() - 1, False)
             req("GET", API + "/account/whoami", token=member, want=403)
-            req("POST", CLIENT + "/send_mail", {}, token=member)
+            refused(member, "no email address")
             req("GET", API + "/account/whoami", token=observer)
             hs.stop()
             # External MAS owns validity. This route returns before contacting any provider.

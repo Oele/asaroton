@@ -112,6 +112,50 @@ impl Services {
             .await
     }
 
+    /// Before a join that an administrator of the server asks for: invites `user` in the name of
+    /// `operator`, when the room asks for an invitation, and the operator is in the room and can
+    /// invite. Otherwise nothing is done, and the join is answered as any other.
+    pub async fn invite_for_join(
+        &self,
+        room_id: &RoomId,
+        operator: &UserId,
+        user: &UserId,
+    ) -> Result<()> {
+        if !self.store.room_exists(room_id).await? || !self.we_are_in(room_id).await? {
+            return Ok(());
+        }
+        let guard = self.lock_room(room_id).await;
+        let ctx = self.room_context(room_id, &[operator, user]).await?;
+        let can_invite = ctx.membership(operator)? == Some(MembershipState::Join)
+            && power::can(&ctx.state, operator, "invite", &ctx.rules);
+        let asks_for_it = match ctx.membership(user)? {
+            Some(MembershipState::Join | MembershipState::Invite | MembershipState::Ban) => false,
+            _ => match join_rule(&ctx)?.as_str() {
+                "invite" | "knock" => true,
+                "restricted" | "knock_restricted" => {
+                    self.satisfies_restricted_allow(&ctx, user).await? != Some(true)
+                }
+                _ => false,
+            },
+        };
+        // An invitation does not let a guest in either.
+        let no_guest = !guests_may_join(ctx.get(StateEventType::RoomGuestAccess, "")?)
+            && self.is_guest(user).await?;
+        if !can_invite || !asks_for_it || no_guest {
+            return Ok(());
+        }
+        drop(guard);
+        self.invite_user(room_id, operator, user, None, false)
+            .await
+            .map_err(|error| match error {
+                Error::InviteIgnored => {
+                    Error::forbidden("The account ignores your invitations to a room.")
+                }
+                other => other,
+            })?;
+        Ok(())
+    }
+
     async fn join_local(
         &self,
         room_id: &RoomId,
