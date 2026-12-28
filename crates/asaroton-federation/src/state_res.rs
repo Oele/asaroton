@@ -131,7 +131,9 @@ pub(crate) trait EventCache: Sync {
 
 /// Events that must be found whatever the cache holds (the event being processed, which is not
 /// stored yet), in front of the cache: the cache is emptied wholesale now and then, and a clear
-/// during a resolution would otherwise drop such an event from it (tracker #127).
+/// during a resolution would otherwise drop such an event from it (tracker #127). They are as their
+/// senders wrote them, also one whose redaction came before it: after this resolution it is read as
+/// it is stored.
 pub(crate) struct Pinned<'a> {
     pub pinned: &'a [Pdu],
     pub cache: &'a dyn EventCache,
