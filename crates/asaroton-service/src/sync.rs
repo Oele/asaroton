@@ -457,6 +457,10 @@ impl Services {
             self.presence.touch(&req.user_id);
         }
 
+        if req.since.is_none() {
+            let rooms = &self.rooms_in_the_making;
+            rooms.written(&self.notifier, &req.user_id).await;
+        }
         let mut rx = self.notifier.subscribe();
         let mut result = self.compute_sync(req).await?;
         if req.since.is_some() && result.is_empty() && !req.timeout.is_zero() {

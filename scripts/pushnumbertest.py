@@ -13,6 +13,8 @@ what it gets for Alice's pushers (one that wants all of an event, one that wants
   * a message that comes meanwhile brings the right number, and nothing comes after it;
   * an answer of her own, a message that is removed and a room that she leaves lower it too;
   * it comes after the message that it is about, also when the gateway takes its time over that;
+  * a message that is removed while it waits for the gateway is left out, and the number is put right
+    after those that wait behind it;
   * an open invitation counts as well, from the push about it on, until it is accepted, declined or
     withdrawn, she is banned, or its room is deleted; from this server and from another. Not one
     that she would not be notified of (she ignores who sent it, or her invitation settings or push
@@ -20,7 +22,7 @@ what it gets for Alice's pushers (one that wants all of an event, one that wants
   * a pusher that was told nothing gets nothing: one that is new, or that is switched off, that of an
     account that is locked, and each of them right after a restart.
 
-Needs what scripts/fedlab.py needs. Takes about four minutes, as each of these waits for its pause.
+Needs what scripts/fedlab.py needs. Takes about five minutes, as each of these waits for its pause.
 
 Usage: scripts/pushnumbertest.py [--keep]
 """
@@ -183,6 +185,22 @@ def scenario(hs, port, peer):
     seen = after(since, 7 + PAUSE)
     hold.clear()
     check(seen == ([("event", 1), ("number", 0)],) * 2, f"the number comes after the message ({seen})")
+    since = len(got)
+    hold.set()
+    first = send(rooms[4])
+    time.sleep(0.5)
+    removed, last = send(rooms[6]), send(rooms[7])
+    time.sleep(0.5)
+    request(hs, "PUT", f"{API}/rooms/{q(rooms[6])}/redact/{q(removed)}/{uuid.uuid4().hex}", {}, b)
+    seen = after(since, 2 * 7 + PAUSE)
+    hold.clear()
+    check(seen == ([("event", 1), ("event", 3), ("number", 2)],) * 2 and pushed(removed, timeout=0) is None,
+          f"a message that is removed while it waits is left out, and the number is put right ({seen})")
+    since = len(got)
+    read(rooms[4], first)
+    read(rooms[7], last)
+    seen = after(since)
+    check(seen == ([("number", 0)],) * 2, f"the others are read ({seen})")
 
     print("-- invitations")
 

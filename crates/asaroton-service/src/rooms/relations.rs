@@ -544,7 +544,8 @@ impl Services {
         };
         // The state before the slice, for the keys it sets; `None` when the slice is not one
         // contiguous run of the room (a filter left events out), where what the slice set a key
-        // to last may not be what came before an event, so each event is looked up on its own.
+        // to last may not be what came before an event, so each event has a state of its own
+        // before it.
         let mut before_slice = None;
         if count > 1 && one_room && (rising || falling) {
             let mut first_keys: Vec<(ruma::events::StateEventType, String)> = Vec::new();
@@ -564,6 +565,10 @@ impl Services {
                     .await?;
             }
         }
+        let replaced = match &before_slice {
+            Some(_) => std::collections::HashMap::new(),
+            None => self.replaced_contents(events).await?,
+        };
         let mut last_seen: std::collections::HashMap<
             (ruma::events::StateEventType, String),
             PrevState,
@@ -576,7 +581,7 @@ impl Services {
             let slot = (ty.clone(), key.to_owned());
             let prev = match &before_slice {
                 Some(before) => last_seen.get(&slot).or_else(|| before.get(&slot)).cloned(),
-                None => self.previous_state_content(e, &ty, key).await?,
+                None => replaced.get(e.event_id()).cloned(),
             };
             if let Some(prev) = prev
                 && let Some(u) = out[i]
@@ -617,8 +622,8 @@ impl Services {
 
 impl Services {
     /// The contents of the given state keys as of the state before a slice of `len` events
-    /// from `first` (the oldest) to `last` (the newest); `None` (so callers fall back to
-    /// per-event lookups) when the slice has gaps.
+    /// from `first` (the oldest) to `last` (the newest); `None` when the slice has gaps (see
+    /// [`Self::replaced_contents`] for those).
     async fn state_contents_before(
         &self,
         first: &StoredEvent,
@@ -657,24 +662,34 @@ impl Services {
         Ok(Some(out))
     }
 
-    /// The state event `ev` replaced, if any: its content, sender and event ID
-    /// (`unsigned.prev_content`, `prev_sender`, `replaces_state`).
-    async fn previous_state_content(
+    /// What each of the state events among `events` replaced, if anything: its content, sender and
+    /// event ID (`unsigned.prev_content`, `prev_sender`, `replaces_state`).
+    async fn replaced_contents(
         &self,
-        ev: &StoredEvent,
-        ty: &ruma::events::StateEventType,
-        key: &str,
-    ) -> Result<Option<PrevState>> {
-        let Some(group) = self.store.state_group_before(ev.event_id()).await? else {
-            return Ok(None);
-        };
-        // Not the whole state: that of a large room holds every member.
-        let slot = [(ty.clone(), key.to_owned())];
-        let found = self.store.state_at_group_filtered(group, &slot).await?;
-        let Some(before) = found.first() else {
-            return Ok(None);
-        };
-        let prev = self.store.get_event(&before.event_id).await?;
-        Ok(prev.as_ref().and_then(PrevState::of))
+        events: &[StoredEvent],
+    ) -> Result<std::collections::HashMap<ruma::OwnedEventId, PrevState>> {
+        let ids: Vec<ruma::OwnedEventId> = events
+            .iter()
+            .filter(|e| e.pdu.is_state())
+            .map(|e| e.event_id().to_owned())
+            .collect();
+        if ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let replaced = self.store.replaced_state(&ids).await?;
+        let mut before: Vec<ruma::OwnedEventId> = replaced.values().cloned().collect();
+        before.sort_unstable();
+        before.dedup();
+        let before: std::collections::HashMap<ruma::OwnedEventId, PrevState> = self
+            .store
+            .get_events(&before)
+            .await?
+            .iter()
+            .filter_map(|e| Some((e.event_id().to_owned(), PrevState::of(e)?)))
+            .collect();
+        Ok(replaced
+            .into_iter()
+            .filter_map(|(id, earlier)| Some((id, before.get(&earlier)?.clone())))
+            .collect())
     }
 }

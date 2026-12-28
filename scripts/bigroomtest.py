@@ -5,9 +5,9 @@ A room of a mock server with MEMBERS members (3000 unless given), which Ann join
 of her own. The same is done and asked in both, and the answer for the large room may not take much
 longer than the one for the small room: nothing reads every member to say something about a few.
 
-- `/messages` with a filter that leaves events out, so that each member event on the page is looked
-  up on its own: `prev_content` and `replaces_state` name the membership before it. And a page with
-  lazily loaded members, which comes with those of its senders.
+- `/messages` with a filter that leaves events out, so that each member event on the page has a state
+  of its own before it: `prev_content` and `replaces_state` name the membership there. And a page
+  with lazily loaded members, which comes with those of its senders.
 - One key of the state.
 - Sliding sync, on `/v4/sync` and the unstable endpoint: an answer with one message, with a new
   display name, and with nothing; the number of members is right.
