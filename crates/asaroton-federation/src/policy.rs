@@ -580,7 +580,7 @@ mod tests {
             Error::Transport(owned_server_name!("ps.example.org"), "refused".into()),
             Error::Discovery(owned_server_name!("ps.example.org"), "no such host".into()),
             Error::Protocol("ps.example.org: bad response: invalid type".into()),
-            Error::TooLarge(owned_server_name!("ps.example.org"), MAX_ANSWER),
+            Error::TooLarge(owned_server_name!("ps.example.org"), MAX_ANSWER, None),
         ] {
             assert!(
                 matches!(refusal_for(&error), PolicyRefusal::Unavailable(_)),

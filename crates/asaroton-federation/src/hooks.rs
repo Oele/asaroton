@@ -9,6 +9,7 @@ use std::{
 use asaroton_core::Pdu;
 use asaroton_service::{
     federation_hooks::{FederationHooks, RemoteJoin, RemotePublicRooms},
+    media::MAX_REMOTE_BYTES,
     spaces::{RemoteAnswer, RemoteHierarchy},
 };
 use asaroton_store::OpenIdOwner;
@@ -426,41 +427,53 @@ impl FederationHooks for Hooks {
         &self,
         server_name: &ruma::ServerName,
         media_id: &str,
-    ) -> asaroton_service::Result<(Vec<u8>, String, Option<String>)> {
+        most: usize,
+    ) -> asaroton_service::Result<Option<(Vec<u8>, String, Option<String>)>> {
         let failed = &self.0.media_failures;
         if (failed.get(server_name)).is_some_and(|at| at.elapsed() < MEDIA_FAILURE_TTL) {
             let why = "it did not give another file a moment ago".to_owned();
             return Err(crate::Error::Transport(server_name.to_owned(), why).into());
         }
-        let file = self.fetch_media(server_name, media_id).await;
+        let file = self.fetch_media(server_name, media_id, most).await;
         if (file.as_ref()).is_err_and(crate::Error::is_no_answer) {
             failed.insert(server_name.to_owned(), std::time::Instant::now());
         } else {
             failed.remove(server_name);
         }
-        Ok(file?)
+        match file {
+            // It may be asked for again, with more room.
+            Err(crate::Error::TooLarge(_, _, size))
+                if most < MAX_REMOTE_BYTES
+                    && size.is_none_or(|size| size <= (MAX_REMOTE_BYTES + WRAPPING) as u64) =>
+            {
+                Ok(None)
+            }
+            file => Ok(Some(file?)),
+        }
     }
 }
 
 /// How long no files are asked of a server that could not be reached or stopped answering.
 pub(crate) const MEDIA_FAILURE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// What the authenticated endpoint may add to a file: it wraps it in a multipart body.
+const WRAPPING: usize = 64 * 1024;
+
 impl Hooks {
-    /// A file of another server: its bytes, type and name.
+    /// A file of another server, of about `max` bytes at most: its bytes, type and name.
     async fn fetch_media(
         &self,
         server_name: &ruma::ServerName,
         media_id: &str,
+        max: usize,
     ) -> crate::Result<(Vec<u8>, String, Option<String>)> {
         use ruma::api::federation::authenticated_media::{FileOrLocation, get_content};
-        // How much a remote server sends is its own choice: stop reading at some point. The
-        // authenticated endpoint wraps the file in a multipart body.
-        let max = asaroton_service::media::MAX_REMOTE_BYTES;
+        // How much a remote server sends is its own choice: stop reading at some point.
         let req = get_content::v1::Request::new(media_id.to_owned());
         let resp = match self
             .0
             .client
-            .send_for_media(server_name, req, max.saturating_add(64 * 1024))
+            .send_for_media(server_name, req, max.saturating_add(WRAPPING))
             .await
         {
             Ok(r) => r,
@@ -486,8 +499,14 @@ impl Hooks {
             }
         };
         match resp.content {
-            FileOrLocation::File(c) if c.file.len() > max => {
-                Err(crate::Error::TooLarge(server_name.to_owned(), max))
+            // One that is a little over a smaller `max` is here now, and is taken.
+            FileOrLocation::File(c) if c.file.len() > MAX_REMOTE_BYTES => {
+                let size = c.file.len() as u64;
+                Err(crate::Error::TooLarge(
+                    server_name.to_owned(),
+                    max,
+                    Some(size),
+                ))
             }
             FileOrLocation::File(c) => {
                 let filename = c

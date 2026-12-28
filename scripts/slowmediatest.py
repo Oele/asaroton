@@ -5,13 +5,15 @@ Three mock servers have media. "good" gives a file at once, "silent" takes a req
 nothing, "drip" sends its file a byte at a time. A user asks for ten files of "silent" and one
 of "drip", and then for one of "good".
 
-  * That of "good" is there at once, and "silent" is asked for five files at the same time.
+  * That of "good" is there at once, and "silent" is asked for eight files at the same time.
   * Who brings nothing, or hardly anything, for thirty seconds is given up, and is not asked for the
     same file again at the older endpoint. The other files of that server fail with it, without a
     request.
   * Half a minute later the server is asked again, and works.
   * A server that only has the older endpoint still gives its files, and one that says that it is
     too busy is not asked for the same file twice.
+  * Of files over 4 MiB, three come from one server at the same time. Those that wait for that take
+    no place from its small files.
 
 Needs what scripts/fedlab.py needs. Takes about seventy seconds.
 
@@ -28,7 +30,8 @@ from remotemediatest import SMALL, fetch
 AUTHENTICATED = re.compile(r"/_matrix/federation/v1/media/download/([^/?]+)")
 LEGACY = re.compile(r"/_matrix/media/v3/download/[^/]+/([^/?]+)")
 FILES = 10
-AT_ONCE = 5
+AT_ONCE = 8
+LARGE_AT_ONCE = 3
 QUIET = 30
 
 
@@ -139,6 +142,38 @@ def run(hs, peers):
     good.serve = give
     st, _, _, _ = file("good", "three")
     check(st == 200, f"and may be asked again right away ({st})")
+
+    hung_up = threading.Event()
+
+    def large(handler, endpoint, media_id):
+        """Announces 5 MiB, and sends nothing of it to who asks for it a second time."""
+        if not media_id.startswith("large"):
+            return give(handler, endpoint, media_id)
+        handler.close_connection = True
+        again = good.asked.count((endpoint, media_id)) > 1
+        handler.send_response(200)
+        handler.send_header("Content-Type", "multipart/mixed; boundary=b")
+        handler.send_header("Content-Length", str(5 * 1024 * 1024))
+        handler.end_headers()
+        handler.wfile.flush()
+        if again:
+            hung_up.wait(100)
+
+    good.serve = large
+    with ThreadPoolExecutor(FILES) as pool:
+        try:
+            asked = [pool.submit(file, "good", f"large{n}") for n in range(FILES)]
+            begun = lambda: [media_id for _, media_id in good.asked if media_id.startswith("large")]
+            wait_for(lambda: len(begun()) >= FILES + LARGE_AT_ONCE, 10)
+            time.sleep(1)
+            check(len(set(begun())) == FILES and len(begun()) == FILES + LARGE_AT_ONCE,
+                  f"of {len(set(begun()))} large files {len(begun()) - FILES} are asked for again at the same time")
+            st, body, _, took = file("good", "four")
+            check(st == 200 and body == SMALL and took < 5, f"and a small one of that server does not wait for them ({st}, {took:.1f} s)")
+        finally:
+            hung_up.set()
+        answers = sorted({answer.result()[0] for answer in asked})
+        check(answers == [502], f"the large ones fail when it hangs up ({answers})")
 
 
 if __name__ == "__main__":

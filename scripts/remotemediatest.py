@@ -6,8 +6,11 @@ Starts a throwaway Asaroton and a mock homeserver that serves media, and checks 
   * ordinary remote media is fetched (over the authenticated endpoint and the legacy one) and
     cached;
   * one whose copy lost its bytes, as after a power failure, is fetched again, for a thumbnail too;
-  * a remote file larger than an upload may be is refused with M_TOO_LARGE: at once when the
-    size is announced, and after reading no more than the limit when it is not;
+  * a file of up to 4 MiB is asked for once and a larger one a second time, and both come whole:
+    over the authenticated endpoint, the legacy one and a redirect to another address, with the
+    size announced (then nothing is read of a larger one the first time) and without;
+  * a remote file of 100 MiB is fetched, and a larger one is refused with M_TOO_LARGE: at once when
+    the size is announced, and after reading little more than that when it is not;
   * an image that declares enormous dimensions is not decoded for a thumbnail, whether it was
     uploaded here or comes from a remote server, while ordinary images are thumbnailed;
   * an upload as large as /media/config allows is taken, a larger one refused.
@@ -16,12 +19,14 @@ Needs what scripts/fedlab.py needs. Takes a few seconds.
 
 Usage: scripts/remotemediatest.py [--keep]
 """
-import json, os, re, struct, time, urllib.error, urllib.parse, urllib.request, zlib
+import json, os, random, re, struct, threading, time, urllib.error, urllib.parse, urllib.request, zlib
+from http.server import BaseHTTPRequestHandler
 
-from fedlab import SERVER_NAME, check, run_lab
+from fedlab import SERVER_NAME, check, lab_http_server, run_lab
 
-LIMIT = 100 * 1024 * 1024  # media::MAX_UPLOAD_BYTES
+LIMIT = 100 * 1024 * 1024  # media::MAX_REMOTE_BYTES
 MIB = 1024 * 1024
+ELSEWHERE = "127.0.0.2"
 
 
 def png(width, height, declared=None):
@@ -37,12 +42,36 @@ def png(width, height, declared=None):
 
 SMALL = png(64, 48)
 BOMB = png(4, 4, declared=(40_000, 40_000))
+# As large as a small file may be, and a little larger.
+FITS = random.Random(1).randbytes(4 * MIB)
+OVER = random.Random(2).randbytes(4 * MIB + 100 * 1024)
+
+
+def elsewhere(peer):
+    """The address to which the mock server redirects for some of its files."""
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            media_id = self.path.rsplit("/", 1)[1]
+            peer.hits.append(("elsewhere", media_id))
+            peer.send_sized(self, media_id, "application/octet-stream")
+
+    server = lab_http_server(Handler, ELSEWHERE)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return f"http://{ELSEWHERE}:{server.server_address[1]}"
 
 
 def serve_media(peer):
     """Teach the mock server to serve media, and count what it manages to send."""
     peer.sent = {}
     peer.hits = []
+    peer.unread = []
+    other = elsewhere(peer)
 
     def count(media_id, n):
         peer.sent[media_id] = peer.sent.get(media_id, 0) + n
@@ -63,6 +92,38 @@ def serve_media(peer):
             pass
         handler.close_connection = True
 
+    def send_sized(handler, media_id, content_type, before=b"", after=b""):
+        """FITS or OVER, as the ID says. When it announces the size of OVER for the first time, it
+        waits a while for the other side to hang up, and only then sends the file."""
+        body = before + (OVER if "over" in media_id else FITS) + after
+        announced = media_id.endswith("announced")
+        handler.close_connection = True
+        try:
+            handler.send_response(200)
+            handler.send_header("Content-Type", content_type)
+            handler.send_header(*(("Content-Length", str(len(body))) if announced else ("Transfer-Encoding", "chunked")))
+            handler.end_headers()
+            handler.wfile.flush()
+            if announced and "over" in media_id and media_id not in peer.unread:
+                handler.connection.settimeout(5)
+                try:
+                    gone = not handler.connection.recv(1)
+                except TimeoutError:
+                    gone = False
+                except OSError:
+                    gone = True
+                if gone:
+                    return peer.unread.append(media_id)
+            for at in range(0, len(body), MIB):
+                block = body[at:at + MIB]
+                handler.wfile.write(block if announced else b"%x\r\n%s\r\n" % (len(block), block))
+            if not announced:
+                handler.wfile.write(b"0\r\n\r\n")
+        except OSError:
+            pass
+
+    peer.send_sized = send_sized
+
     def authenticated(handler, m):
         media_id = m.group(1)
         peer.hits.append(("authenticated", media_id))
@@ -70,6 +131,15 @@ def serve_media(peer):
         head = f"--{boundary}\r\nContent-Type: application/json\r\n\r\n{{}}\r\n--{boundary}\r\n"
         if media_id == "authsmall":
             body = (head + 'Content-Type: image/png\r\nContent-Disposition: attachment; filename="small.png"\r\n\r\n').encode() + SMALL + f"\r\n--{boundary}--\r\n".encode()
+            return handler.answer(200, body, None, f"multipart/mixed; boundary={boundary}")
+        end = f"\r\n--{boundary}--\r\n".encode()
+        if media_id.startswith("redirect"):
+            body = f"{head}Location: {other}/{media_id}\r\n\r\n".encode() + end
+            return handler.answer(200, body, None, f"multipart/mixed; boundary={boundary}")
+        if media_id.startswith("authenticated"):
+            return send_sized(handler, media_id, f"multipart/mixed; boundary={boundary}", (head + "Content-Type: application/octet-stream\r\n\r\n").encode(), end)
+        if media_id == "largest":
+            body = (head + "Content-Type: application/octet-stream\r\n\r\n").encode() + bytes(LIMIT) + end
             return handler.answer(200, body, None, f"multipart/mixed; boundary={boundary}")
         if media_id == "authendless":
             return endless(handler, media_id, f"multipart/mixed; boundary={boundary}", (head + "Content-Type: application/octet-stream\r\n\r\n").encode())
@@ -85,17 +155,19 @@ def serve_media(peer):
         if media_id == "announced":
             handler.send_response(200)
             handler.send_header("Content-Type", "application/octet-stream")
-            handler.send_header("Content-Length", str(LIMIT + 1))
+            handler.send_header("Content-Length", str(LIMIT + MIB))
             handler.end_headers()
             block = b"\x00" * MIB
             try:
-                while peer.sent.get(media_id, 0) < LIMIT + 1:
+                while peer.sent.get(media_id, 0) < LIMIT + MIB:
                     handler.wfile.write(block)
                     count(media_id, len(block))
             except OSError:
                 pass
             handler.close_connection = True
             return None
+        if media_id.startswith("legacy"):
+            return send_sized(handler, media_id, "application/octet-stream")
         if media_id == "endless":
             return endless(handler, media_id, "application/octet-stream")
         handler.answer(404, {"errcode": "M_NOT_FOUND", "error": "mock"})
@@ -153,17 +225,37 @@ def run(hs, peers):
     st, body, _, _ = fetch(hs, token, f"{download}/small")
     check(st == 200 and body == SMALL and peer.hits.count(("legacy", "small")) == 3, "and then served from the cache again")
 
+    # ---- small and large files
+    logged = os.path.getsize(hs.log)
+    for way, requests in [("authenticated", ["authenticated"]), ("legacy", ["authenticated", "legacy"]), ("redirect", ["authenticated", "elsewhere"])]:
+        for size, file, times in [("fits", FITS, 1), ("over", OVER, 2)]:
+            for known in ["announced", "chunked"]:
+                media_id = f"{way}-{size}-{known}"
+                st, body, _, took = fetch(hs, token, f"{download}/{media_id}")
+                hits = [how for how, asked in peer.hits if asked == media_id]
+                check(st == 200 and body == file and hits == requests * times,
+                      f"{way}, {len(file)} bytes, {known}: comes whole, asked for {'once' if times == 1 else 'twice'} ({st}, {len(body)} bytes, {hits}, {took:.1f} s)")
+        check(f"{way}-over-announced" in peer.unread, "and nothing was read of the larger one the first time, as its size was announced")
+    st, body, _, took = fetch(hs, token, f"{download}/largest")
+    check(st == 200 and body == bytes(LIMIT), f"one as large as allowed comes too ({st}, {len(body)} bytes, {took:.1f} s)")
+    del body
+    with open(hs.log) as log:
+        log.seek(logged)
+        said = [line for line in log if re.search(r"\b(WARN|ERROR)\b", line) and "media" in line]
+    check(not said, f"and the log has no fault for any of them ({said[:3]})")
+
     # ---- too large
     st, body, _, took = fetch(hs, token, f"{download}/announced")
     sent = peer.sent.get("announced", 0)
     check(too_large(st, body, 502), f"a remote file announced as larger than the limit is refused ({st} {body if isinstance(body, dict) else ''})")
     check(sent <= 8 * MIB and took < 5, f"without reading it ({sent // MIB} MiB sent, {took:.1f} s)")
+    check(peer.hits.count(("legacy", "announced")) == 1, f"or asking for it again ({peer.hits.count(('legacy', 'announced'))} times)")
 
     for media_id, how in [("endless", "the legacy endpoint"), ("authendless", "the authenticated endpoint")]:
         st, body, _, took = fetch(hs, token, f"{download}/{media_id}")
         sent = peer.sent.get(media_id, 0)
         check(too_large(st, body, 502), f"an endless file over {how} is refused ({st} {body if isinstance(body, dict) else ''})")
-        check(LIMIT <= sent <= LIMIT + 16 * MIB, f"after reading no more than the limit ({sent // MIB} MiB sent, {took:.1f} s)")
+        check(LIMIT <= sent <= LIMIT + 16 * MIB, f"after reading little more than the limit ({sent // MIB} MiB sent, {took:.1f} s)")
         st, body, _, _ = fetch(hs, token, f"{download}/{media_id}")
         check(st != 200, "and nothing of it was cached")
 
@@ -205,4 +297,4 @@ def run(hs, peers):
 
 
 if __name__ == "__main__":
-    run_lab(["media"], run)
+    run_lab(["media"], run, f'allowed_internal_ranges = ["{ELSEWHERE}"]')

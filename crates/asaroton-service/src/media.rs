@@ -12,10 +12,16 @@ use crate::{Error, Result, Services, config::LegacyMedia};
 
 /// The largest file of another server that is fetched, in bytes, whatever users here may upload.
 pub const MAX_REMOTE_BYTES: usize = 100 * 1024 * 1024;
-/// Fetches of other servers' media running at once (each up to that size in memory), and
+/// A file of another server is fetched as a small one, up to this size. When it turns out larger,
+/// it is fetched again from the beginning, in its turn among the large ones.
+const SMALL_REMOTE_BYTES: usize = 4 * 1024 * 1024;
+/// Fetches of small files of other servers running at once (each up to that size in memory), and
 /// how many of them from one server; more wait their turn.
-pub const REMOTE_FETCHES_AT_ONCE: usize = 8;
-pub const REMOTE_FETCHES_AT_ONCE_PER_SERVER: usize = 5;
+pub const REMOTE_FETCHES_AT_ONCE: usize = 32;
+pub const REMOTE_FETCHES_AT_ONCE_PER_SERVER: usize = 8;
+/// The same for large files, each up to [`MAX_REMOTE_BYTES`] in memory.
+pub const LARGE_REMOTE_FETCHES_AT_ONCE: usize = 6;
+pub const LARGE_REMOTE_FETCHES_AT_ONCE_PER_SERVER: usize = 3;
 /// How often the remote media cache is held to its size: hourly, and after a fetch once a
 /// minute or once a tenth of the limit was fetched, so that a burst does not wait an hour.
 const CACHE_CHECK_EVERY: std::time::Duration = std::time::Duration::from_hours(1);
@@ -528,17 +534,28 @@ impl Services {
     ) -> Result<ServedMedia> {
         // Held until this one is done, or its client is gone. Nobody removes the copy before it
         // is open here.
-        let turn = self.media_turn(server_name, media_id).await;
+        let _turn = self.media_turn(server_name, media_id).await;
         if let Some(info) = self.store.get_media(server_name, media_id).await?
             && let Some(served) = self.open_if_here(info).await?
         {
             return Ok(served);
         }
-        let _place_of_server = self.remote_media.of_one(server_name).await?;
-        let _place = self.remote_media.common().await?;
-        let fetched = self.fetch_remote_media(server_name, media_id).await;
-        drop(turn);
-        fetched
+        for (places, most) in [
+            (&self.remote_media, SMALL_REMOTE_BYTES),
+            (&self.large_remote_media, MAX_REMOTE_BYTES),
+        ] {
+            // Given back before the file waits among the large ones.
+            let _place_of_server = places.of_one(server_name).await?;
+            let _place = places.common().await?;
+            if let Some(served) = self.fetch_remote_media(server_name, media_id, most).await? {
+                return Ok(served);
+            }
+        }
+        Err(Error::matrix(
+            ruma::api::error::ErrorKind::TooLarge,
+            http::StatusCode::BAD_GATEWAY,
+            "The remote content is too large.",
+        ))
     }
 
     /// Makes a record without a file for media of another server that is not here, so that an
@@ -849,16 +866,18 @@ impl Services {
     }
 
     /// Fetches the file and keeps it. From then on it is read from its copy: many may have waited
-    /// for it, and each would hold all of it in memory.
+    /// for it, and each would hold all of it in memory. `None` when it is larger than `most`.
     async fn fetch_remote_media(
         &self,
         server_name: &ServerName,
         media_id: &str,
-    ) -> Result<ServedMedia> {
-        let (bytes, content_type, filename) = self
-            .federation()
-            .remote_media(server_name, media_id)
-            .await?;
+        most: usize,
+    ) -> Result<Option<ServedMedia>> {
+        let hooks = self.federation();
+        let file = hooks.remote_media(server_name, media_id, most).await?;
+        let Some((bytes, content_type, filename)) = file else {
+            return Ok(None);
+        };
         let content_type = kept_type(&content_type);
         let filename = filename.as_deref().map(kept_name);
         // Cache locally. A file that could not be written must not be recorded: the record
@@ -883,19 +902,19 @@ impl Services {
                 if let Some(info) = self.store.get_media(server_name, media_id).await?
                     && let Some(served) = self.open_if_here(info).await?
                 {
-                    return Ok(served);
+                    return Ok(Some(served));
                 }
             }
             Err(e) => {
                 tracing::warn!(%server_name, media_id, error = %e, "could not cache remote media");
             }
         }
-        Ok(MediaFile {
+        let file = MediaFile {
             bytes,
             content_type,
             filename,
-        }
-        .into())
+        };
+        Ok(Some(file.into()))
     }
 
     /// A thumbnail, generated on first request and cached on disk. A picture that is still to be
