@@ -7,8 +7,10 @@
 //! A transaction keeps its ID and its contents until the destination gives a definite answer.
 //! A destination that is still working on the first attempt, or that answered while we had
 //! stopped listening, then recognises the retry instead of seeing a second transaction. Only
-//! an answer that cannot change (the batch is malformed, or the destination refuses us)
-//! discards a batch; rate limits, timeouts and server errors keep it and back off.
+//! an answer of the destination itself that cannot change discards something: the whole batch
+//! when it refuses us, and the item at fault when something in the batch is malformed or too
+//! large. Rate limits, timeouts and server errors keep the batch and back off, as does a
+//! refusal that is no Matrix error: that one comes from something in front of the destination.
 //!
 //! PDUs and to-device messages go out as soon as they are queued. Transactions that carry
 //! nothing else (presence, typing, receipts, device lists) are paced: they wait a moment so
@@ -575,24 +577,37 @@ enum Verdict {
     Delivered,
     /// Refused in a way that sending it again cannot change.
     Discard,
-    /// Too large for the destination: send fewer items at a time.
+    /// Too large for the destination, or something in it is at fault: send fewer items at a time.
+    /// A single one is discarded.
     Split,
     /// A condition that passes: keep the batch and try again later.
     Retry,
 }
 
-fn verdict(status: http::StatusCode) -> Verdict {
-    match status.as_u16() {
+fn verdict(reply: &TransactionReply) -> Verdict {
+    match reply.status.as_u16() {
         200..=299 => Verdict::Delivered,
-        // The batch itself is at fault (400), or the destination refuses to federate with
-        // us (403).
-        400 | 403 => Verdict::Discard,
+        // The destination refuses to federate with us.
+        403 if is_matrix_error(&reply.body) => Verdict::Discard,
+        // One item can be at fault, and the others need not go with it. A destination that
+        // refuses everything gets a few requests more, once: the next batch starts as small as
+        // the last one ended.
+        400 if is_matrix_error(&reply.body) => Verdict::Split,
         413 => Verdict::Split,
         // Everything else passes, or may: a rate limit (429), a destination that could not
-        // fetch our key just now (401), a proxy without its backend (404, 5xx). A queue for
-        // a destination that never recovers is thinned out by the housekeeping task.
+        // fetch our key just now (401), a proxy without its backend (404, 5xx) or one that
+        // blocks us (400, 403). A queue for a destination that never recovers is thinned out by
+        // the housekeeping task.
         _ => Verdict::Retry,
     }
+}
+
+/// Whether an answer comes from a Matrix server, and not from something in front of it.
+fn is_matrix_error(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|body| {
+        body.get("errcode")
+            .is_some_and(serde_json::Value::is_string)
+    })
 }
 
 /// How long the destination asked us to stay away: `Retry-After`, or `retry_after_ms` in
@@ -1008,7 +1023,7 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
             .await;
         let (verdict, requested, problem) = match &reply {
             Ok(reply) => {
-                let verdict = verdict(reply.status);
+                let verdict = verdict(reply);
                 let problem = (verdict != Verdict::Delivered).then(|| {
                     format!(
                         "{destination} answered {}: {}",
@@ -1069,7 +1084,8 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
             Verdict::Split if batch.ids.len() > 1 => {
                 // Fewer items make a different transaction, so there is nothing to wait for.
                 cap = batch.ids.len() / 2;
-                tracing::warn!(%destination, pdu_count, edu_count, %txn_id, retry_with = cap, "transaction too large for the destination; sending fewer items at a time");
+                let error = problem.as_deref().unwrap_or_default();
+                tracing::warn!(%destination, error, pdu_count, edu_count, %txn_id, retry_with = cap, "the destination does not take the transaction; sending fewer items at a time");
             }
             Verdict::Discard | Verdict::Split | Verdict::Retry => {
                 let discard = verdict != Verdict::Retry;
@@ -1247,21 +1263,24 @@ mod tests {
     }
 
     #[test]
-    fn only_a_refusal_that_cannot_change_discards_a_batch() {
+    fn only_a_refusal_that_cannot_change_discards_something() {
+        let error = r#"{"errcode": "M_UNKNOWN", "error": "no"}"#;
+        let of = |status, body| verdict(&reply(status, None, body));
         for status in [200, 201, 204] {
-            assert_eq!(verdict(reply(status, None, "").status), Verdict::Delivered);
+            assert_eq!(of(status, ""), Verdict::Delivered);
         }
-        for status in [400, 403] {
-            assert_eq!(verdict(reply(status, None, "").status), Verdict::Discard);
-        }
-        assert_eq!(verdict(reply(413, None, "").status), Verdict::Split);
+        assert_eq!(of(403, error), Verdict::Discard);
+        assert_eq!(of(400, error), Verdict::Split);
+        assert_eq!(of(413, ""), Verdict::Split);
         // Rate limits, a failed key fetch, a missing backend, overload, redirects.
         for status in [301, 401, 404, 405, 408, 429, 500, 502, 503, 504, 520] {
-            assert_eq!(
-                verdict(reply(status, None, "").status),
-                Verdict::Retry,
-                "{status}"
-            );
+            assert_eq!(of(status, error), Verdict::Retry, "{status}");
+        }
+        // Not from the destination.
+        for body in ["", "<html>403 Forbidden</html>", "[]", r#"{"errcode": 7}"#] {
+            for status in [400, 403] {
+                assert_eq!(of(status, body), Verdict::Retry, "{status} {body}");
+            }
         }
     }
 
