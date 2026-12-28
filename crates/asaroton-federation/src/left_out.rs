@@ -28,15 +28,15 @@ use asaroton_core::{
 };
 use asaroton_store::{AwaitingAuth, RoomInfo, StateGroupId, StoredEvent, now_ts};
 use ruma::{
-    EventId, OwnedEventId, OwnedServerName, RoomId, ServerName,
+    CanonicalJsonObject, EventId, OwnedEventId, OwnedServerName, RoomId, ServerName,
     api::federation::event::get_room_state, room_version_rules::RoomVersionRules,
 };
 
 use crate::{
     Error, Federation, Result,
-    join::{auth_events_first, is_join},
+    join::{MAX_ASKING, auth_events_first, is_join},
     keys::KeySource,
-    receive::event_object,
+    receive::{auth_event_ids, event_object},
     recheck::delay_after,
 };
 
@@ -345,9 +345,12 @@ impl Federation {
             (left_out.join.clone(), left_out.via.clone())
         };
 
-        let checked = self.check_left_out(&room, &rules, &via, &mut look).await?;
+        let until = Instant::now() + MAX_ASKING;
+        let checked = self
+            .check_left_out(&room, &rules, &via, &mut look, until)
+            .await?;
         let found = self
-            .store_left_out(room_id, &rules, &via, checked, &mut look)
+            .store_left_out(room_id, &rules, &via, checked, &mut look, until)
             .await?;
         if !found.is_empty() {
             let accepted = found.len();
@@ -377,23 +380,47 @@ impl Federation {
         Ok(())
     }
 
-    /// Verifies the events of `look`, with the keys that can be had now. Gives those that pass, and
-    /// notes what waits on and what is refused.
+    /// Verifies the events of `look`, with the keys that can be had until then. Gives those that
+    /// pass, and notes what waits on and what is refused.
     async fn check_left_out(
         &self,
         room: &RoomInfo,
         rules: &RoomVersionRules,
         via: &ServerName,
         look: &mut Look,
+        until: Instant,
     ) -> Result<Vec<Pdu>> {
-        let room_id = &room.room_id;
-        let mut events = Vec::new();
+        // There can be more servers than there is time for. Those that were silent a while ago come
+        // after the ones that were not asked yet.
+        let mut parts = [Vec::new(), Vec::new()];
         for event in look.events.values() {
             let object = event_object(&event.text)?;
-            events.push((Pdu::from_canonical(object.clone(), rules)?, object));
+            let was_silent = |server| self.silent_servers.contains_key(server);
+            parts[usize::from(event.silent.iter().any(was_silent))]
+                .push((Pdu::from_canonical(object.clone(), rules)?, object));
         }
+        let mut checked = Vec::new();
+        for events in parts.into_iter().filter(|part| !part.is_empty()) {
+            checked.extend(
+                self.check_part_of_left_out(room, rules, via, look, events, until)
+                    .await?,
+            );
+        }
+        Ok(checked)
+    }
+
+    async fn check_part_of_left_out(
+        &self,
+        room: &RoomInfo,
+        rules: &RoomVersionRules,
+        via: &ServerName,
+        look: &mut Look,
+        events: Vec<(Pdu, CanonicalJsonObject)>,
+        until: Instant,
+    ) -> Result<Vec<Pdu>> {
+        let room_id = &room.room_id;
         let of_all = events.iter().map(|(event, _)| event.clone());
-        let keys = self.gather_keys(of_all, rules, None).await?;
+        let keys = self.gather_keys(of_all, rules, Some(until)).await?;
         let version = Some(&room.room_version);
         let mut checked = Vec::new();
         for (event, object) in events {
@@ -428,8 +455,8 @@ impl Federation {
         Ok(checked)
     }
 
-    /// Stores those of the `checked` events that can be judged by what they rest on. Gives the ones
-    /// that are accepted.
+    /// Stores those of the `checked` events that can be judged by what they rest on, for which `via`
+    /// is asked until then. Gives the ones that are accepted.
     async fn store_left_out(
         &self,
         room_id: &RoomId,
@@ -437,6 +464,7 @@ impl Federation {
         via: &ServerName,
         checked: Vec<Pdu>,
         look: &mut Look,
+        until: Instant,
     ) -> Result<Vec<Pdu>> {
         let mut accepted = Vec::new();
         for event in auth_events_first(checked) {
@@ -449,7 +477,12 @@ impl Federation {
                 look.refused.insert(id);
                 continue;
             }
-            if rests_on(&look.waiting) {
+            // `via` is asked for what is not here while there is time. What needs nothing of it is
+            // stored in any case, so that each look gets further than the one before.
+            let in_time = Instant::now() < until;
+            let needed = auth_event_ids(&event, room_id, rules);
+            if rests_on(&look.waiting) || (!in_time && !self.not_stored(&needed).await?.is_empty())
+            {
                 look.waiting.insert(id);
                 continue;
             }
@@ -551,9 +584,78 @@ impl Federation {
 
 #[cfg(test)]
 mod tests {
-    use ruma::{event_id, server_name};
+    use std::sync::atomic::Ordering;
+
+    use asaroton_core::builder::{EventRef, PduBuilder};
+    use asaroton_service::Services;
+    use asaroton_store::PostgresStore;
+    use ruma::{
+        OwnedUserId, RoomVersionId, api::client::room::create_room::v3::RoomPreset, event_id,
+        events::TimelineEventType, server_name,
+    };
+    use serde_json::json;
 
     use super::*;
+    use crate::{
+        FederationConfig,
+        join::{
+            asking_tests::silent_server,
+            resident_tests::{Remote, config, create_room, join_template, register},
+        },
+    };
+
+    /// A room can have more servers that are gone than there is time for. Each look at it gets
+    /// further all the same (tracker #694).
+    #[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
+    async fn a_look_whose_time_is_over_stores_what_it_could_check(pool: sqlx::PgPool) {
+        let services = Services::new(config(), Arc::new(PostgresStore::from_pool(pool)))
+            .await
+            .unwrap();
+        let (via, asked) = silent_server().await;
+        let config = FederationConfig {
+            insecure_http_servers: vec![via.clone()],
+            ..Default::default()
+        };
+        let fed = Federation::new(Arc::clone(&services), config).unwrap();
+        let remote = Remote::new(&services, "remote.test").await;
+        let alice = register(&services, "alice").await;
+        let version = RoomVersionId::V12;
+        let rules = room_version::rules(&version).unwrap();
+        let room_id = create_room(&services, &alice, version, RoomPreset::PublicChat).await;
+        let mut joins = Vec::new();
+        for (name, lacking) in [("bob", None), ("carol", Some("$is-not-here"))] {
+            let user = OwnedUserId::try_from(format!("@{name}:remote.test")).unwrap();
+            let template = join_template(&fed, &room_id, &user).await;
+            let mut auth_events = template["auth_events"].as_array().unwrap().clone();
+            auth_events.extend(lacking.map(|id| json!(id)));
+            let join = PduBuilder::new(user.clone(), TimelineEventType::RoomMember)
+                .room_id(room_id.clone())
+                .state_key(user.as_str())
+                .content(&json!({ "membership": "join" }))
+                .unwrap()
+                .prev_events(EventRef::from_template(template.get("prev_events")))
+                .auth_events(EventRef::from_template(Some(&json!(auth_events))))
+                .build(&rules, &remote.key, &remote.name)
+                .unwrap();
+            joins.push(join);
+        }
+        let ids: Vec<_> = joins
+            .iter()
+            .map(|join| join.event_id().to_owned())
+            .collect();
+
+        let mut look = Look::default();
+        let over = Instant::now();
+        let stored = fed
+            .store_left_out(&room_id, &rules, &via, joins, &mut look, over)
+            .await
+            .unwrap();
+        let stored: Vec<_> = stored.iter().map(Pdu::event_id).collect();
+        assert_eq!(stored, [&ids[0]]);
+        assert_eq!(look.waiting, HashSet::from([ids[1].clone()]));
+        assert_eq!(look.refused, HashSet::new());
+        assert_eq!(asked.load(Ordering::Relaxed), 0, "there is no time to ask");
+    }
 
     #[test]
     fn a_server_that_sends_much_is_looked_at_with_pauses() {
