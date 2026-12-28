@@ -839,23 +839,19 @@ impl Services {
         user_id: &UserId,
         devices: &[OwnedDeviceId],
     ) -> Result<()> {
-        let Some((last, others)) = devices.split_last() else {
+        if devices.is_empty() {
             return Ok(());
-        };
+        }
+        let _turn = self.own_keys_turn(user_id).await;
+        let servers = self.servers_told_of_keys(user_id).await?;
         let change = UserKeysChange {
             devices: devices.iter().map(|d| (d.clone(), None)).collect(),
-            // One message to every other server, whatever the number of devices: they see that
-            // they missed the changes before the last one, and fetch the list.
-            news: (others.iter())
-                .map(|device| KeyNews {
-                    device: Some(device.clone()),
-                    edu: serde_json::Value::Null,
-                    servers: Vec::new(),
-                })
-                .collect(),
+            news: KeyNews::of_deleted(user_id, devices, &servers),
             ..UserKeysChange::default()
         };
-        self.change_own_keys(user_id, change, &[Some(last)]).await?;
+        if let Some(at) = self.store.change_user_keys(user_id, &change).await? {
+            self.wake_for_keys(user_id, at, &servers);
+        }
         for device_id in devices {
             self.delete_device_notification_settings(user_id, device_id)
                 .await?;
@@ -892,9 +888,11 @@ impl Services {
         now: i64,
     ) -> Result<bool> {
         let hash = self.hash_new_password(new_password).await?;
+        let _turn = self.own_keys_turn(user_id).await;
+        let servers = self.servers_told_of_keys(user_id).await?;
         let Some(reset) = self
             .store
-            .finish_email_reset(user_id, digest, &hash, now)
+            .finish_email_reset(user_id, digest, &hash, now, &servers)
             .await?
         else {
             return Ok(false);
@@ -905,10 +903,14 @@ impl Services {
         for token in reset.revoked_access_tokens {
             self.auth.forget_token(&token);
         }
-        // The password and device revocations have already committed. A failed
-        // notification must not invite the user to retry with their spent code.
-        if let Err(e) = (self.remove_keys_of_deleted(user_id, &reset.deleted_devices)).await {
-            tracing::warn!(%user_id, error = %e, "could not announce that devices were deleted");
+        if let Some(at) = reset.at {
+            self.wake_for_keys(user_id, at, &servers);
+        }
+        // The code is spent: a failure here must not invite the user to retry with it.
+        for device_id in &reset.deleted_devices {
+            if let Err(e) = (self.delete_device_notification_settings(user_id, device_id)).await {
+                tracing::warn!(%user_id, %device_id, error = %e, "could not delete the notification settings of a deleted device");
+            }
         }
         Ok(true)
     }
@@ -1044,21 +1046,7 @@ impl Services {
             .await
     }
 
-    pub(crate) async fn device_was_deleted(
-        &self,
-        user_id: &UserId,
-        device_id: &DeviceId,
-    ) -> Result<()> {
-        // A failure removing local settings must not suppress the device-list change.
-        let settings = self
-            .delete_device_notification_settings(user_id, device_id)
-            .await;
-        self.notify_device_list_change(user_id, Some(device_id))
-            .await?;
-        settings
-    }
-
-    async fn delete_device_notification_settings(
+    pub(crate) async fn delete_device_notification_settings(
         &self,
         user_id: &UserId,
         device_id: &DeviceId,

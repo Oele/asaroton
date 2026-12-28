@@ -116,7 +116,7 @@ async fn verification_has_one_owner_and_revokes_competing_or_superseded_proofs()
     );
     a.set_password_hash(alice, Some("changed")).await.unwrap();
     assert!(
-        b.finish_email_reset(alice, "reset", "too-late", now)
+        b.finish_email_reset(alice, "reset", "too-late", now, &[])
             .await
             .unwrap()
             .is_none()
@@ -149,7 +149,7 @@ async fn reset_claim_rechecks_address_ownership_even_after_removal_and_reattachm
         Some(alice)
     );
     assert!(
-        db.finish_email_reset(alice, "initial", "too-late", expires)
+        db.finish_email_reset(alice, "initial", "too-late", expires, &[])
             .await
             .unwrap()
             .is_none()
@@ -157,7 +157,7 @@ async fn reset_claim_rechecks_address_ownership_even_after_removal_and_reattachm
     db.remove_email_address(alice, MAIL).await.unwrap();
     verify(&db, alice, MAIL, "rebind").await;
     assert!(
-        db.finish_email_reset(alice, "initial", "too-late", now)
+        db.finish_email_reset(alice, "initial", "too-late", now, &[])
             .await
             .unwrap()
             .is_none()
@@ -210,7 +210,7 @@ async fn reset_commits_password_device_cleanup_and_proof_consumption_together() 
         [alice.to_owned()]
     );
     assert!(
-        db.finish_email_reset(bob, "current", "wrong", now)
+        db.finish_email_reset(bob, "current", "wrong", now, &[])
             .await
             .unwrap()
             .is_none()
@@ -223,7 +223,7 @@ async fn reset_commits_password_device_cleanup_and_proof_consumption_together() 
         CREATE TRIGGER hold_keys BEFORE DELETE ON device_keys BEGIN SELECT RAISE(ABORT,'held'); END;
     ").execute(&mut conn).await.unwrap();
     assert!(
-        db.finish_email_reset(alice, "current", "new", now)
+        db.finish_email_reset(alice, "current", "new", now, &[])
             .await
             .is_err()
     );
@@ -245,7 +245,7 @@ async fn reset_commits_password_device_cleanup_and_proof_consumption_together() 
         .unwrap();
 
     let result = reader
-        .finish_email_reset(alice, "current", "new", now)
+        .finish_email_reset(alice, "current", "new", now, &[])
         .await
         .unwrap()
         .unwrap();
@@ -257,7 +257,7 @@ async fn reset_commits_password_device_cleanup_and_proof_consumption_together() 
     );
     assert!(db.get_refresh_token("ra").await.unwrap().is_none());
     assert!(
-        db.finish_email_reset(alice, "current", "again", now)
+        db.finish_email_reset(alice, "current", "again", now, &[])
             .await
             .unwrap()
             .is_none()

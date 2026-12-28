@@ -4,7 +4,8 @@
 #![allow(clippy::unwrap_used)]
 
 use asaroton_store::{
-    DehydratedDeviceUpload, E2eeStore, NewUser, OneTimeKeyRow, Pusher, Result, sqlite::SqliteStore,
+    DehydratedDeviceUpload, E2eeStore, KeyNews, NewUser, OneTimeKeyRow, Pusher, Result,
+    sqlite::SqliteStore,
 };
 use ruma::{DeviceId, UserId, device_id, user_id};
 use serde_json::json;
@@ -188,12 +189,17 @@ async fn replacing_a_dehydrated_device_commits_the_inbox_and_keys_together() -> 
         device_keys: json!({"device_id":device,"keys":{"test":id}}),
         one_time_keys: vec![key(id)],
         fallback_keys: vec![key(&format!("{id}-fallback"))],
+        news: KeyNews {
+            device: Some(device.to_owned()),
+            edu: json!({}),
+            servers: Vec::new(),
+        },
     };
     let first = db
         .replace_dehydrated_device(upload(a, "first"))
         .await?
         .unwrap();
-    assert!(first.keys_changed && first.removed.is_none());
+    assert!(first.at.is_some() && first.removed.is_none());
     let msg = json!({"body":"waiting"});
     let at = db
         .add_to_device_message(alice, a, alice, "m.room.encrypted", &msg)
@@ -201,7 +207,7 @@ async fn replacing_a_dehydrated_device_commits_the_inbox_and_keys_together() -> 
     let mut refresh = upload(a, "first");
     refresh.device_data = json!({"encrypted":"refreshed"});
     let same = db.replace_dehydrated_device(refresh).await?.unwrap();
-    assert!(!same.keys_changed && same.removed.is_none());
+    assert!(same.at.is_none() && same.removed.is_none());
 
     assert!(
         db.replace_dehydrated_device(upload(phone, "conflict"))
@@ -274,7 +280,7 @@ async fn replacing_a_dehydrated_device_commits_the_inbox_and_keys_together() -> 
         .await?
         .unwrap();
     assert_eq!(changed.removed.as_deref(), Some(a));
-    assert!(changed.keys_changed);
+    assert!(changed.at.is_some());
     assert!(db.get_device(alice, a).await?.is_none());
     assert_eq!(db.to_device_messages(alice, a, 0, at, 5).await?, []);
     assert_eq!(db.get_device_keys(alice, a).await?, None);

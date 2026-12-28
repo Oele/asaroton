@@ -4,7 +4,9 @@ use sqlx::{Connection, MySqlConnection};
 
 use super::MySqlStore;
 use crate as asaroton_store;
-use crate::{AccountDataStore, DehydratedDeviceUpload, E2eeStore, NewUser, OneTimeKeyRow, Pusher};
+use crate::{
+    AccountDataStore, DehydratedDeviceUpload, E2eeStore, KeyNews, NewUser, OneTimeKeyRow, Pusher,
+};
 
 include!("../../../tests/fixtures/pusher_rejection.rs");
 
@@ -177,6 +179,11 @@ fn upload(device: &DeviceId, data: &str) -> DehydratedDeviceUpload {
         device_keys: json!({"device_id":device.as_str()}),
         one_time_keys: vec![key("once")],
         fallback_keys: vec![key("fallback")],
+        news: KeyNews {
+            device: Some(device.to_owned()),
+            edu: json!({}),
+            servers: Vec::new(),
+        },
     }
 }
 
@@ -202,7 +209,7 @@ async fn check_replacement(db: &MySqlStore) {
         .await
         .unwrap()
         .unwrap();
-    assert!(first.keys_changed && first.removed.is_none());
+    assert!(first.at.is_some() && first.removed.is_none());
     let last = store
         .add_to_device_message(user, old, user, "m.room.encrypted", &encrypted())
         .await
@@ -212,7 +219,7 @@ async fn check_replacement(db: &MySqlStore) {
         .await
         .unwrap()
         .unwrap();
-    assert!(!same.keys_changed && same.removed.is_none());
+    assert!(same.at.is_none() && same.removed.is_none());
     assert!(
         store
             .replace_dehydrated_device(upload(live, "conflict"))
@@ -276,7 +283,7 @@ async fn check_replacement(db: &MySqlStore) {
         .unwrap()
         .unwrap();
     assert_eq!(change.removed.as_deref(), Some(old));
-    assert!(change.keys_changed);
+    assert!(change.at.is_some());
     assert_eq!(
         store.get_device_keys(user, new).await.unwrap(),
         Some(upload(new, "third").device_keys)

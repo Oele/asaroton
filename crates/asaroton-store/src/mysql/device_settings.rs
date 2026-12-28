@@ -1,10 +1,14 @@
 //! Dehydrated devices and notification destinations.
-use ruma::{DeviceId, EventId, OwnedDeviceId, OwnedUserId, UserId};
+use ruma::{DeviceId, EventId, OwnedDeviceId, OwnedServerName, OwnedUserId, UserId};
 use serde_json::Value;
 use sqlx::{MySql, Row, Transaction, mysql::MySqlRow, types::Json};
 
-use super::{MySqlStore, accounts::lock_account_id, device_keys::SignedKeys, sessions};
-use crate::{DehydratedDeviceChange, DehydratedDeviceUpload, Error, Pusher, Result, now_ts};
+use super::{
+    MySqlStore, accounts::lock_account_id, device_keys::SignedKeys, device_lists, sessions,
+};
+use crate::{
+    DehydratedDeviceChange, DehydratedDeviceUpload, Error, KeyNews, Pusher, Result, now_ts,
+};
 
 async fn device_pk(
     tx: &mut Transaction<'_, MySql>,
@@ -126,11 +130,41 @@ impl MySqlStore {
                 .set_in(&mut tx, user, device.as_str(), &upload.device_keys)
                 .await?;
         }
+        // Last: whoever writes to the stream waits for this transaction from here on.
+        let mut news = KeyNews::of_deleted(user, removed.as_slice(), &upload.news.servers);
+        news.extend(keys_changed.then_some(upload.news));
+        let at = device_lists::record_news(&mut tx, user, &news).await?;
         tx.commit().await?;
-        Ok(Some(DehydratedDeviceChange {
-            removed,
-            keys_changed,
-        }))
+        Ok(Some(DehydratedDeviceChange { removed, at }))
+    }
+
+    pub async fn delete_dehydrated_device(
+        &self,
+        user: &UserId,
+        servers: &[OwnedServerName],
+    ) -> Result<Option<DehydratedDeviceChange>> {
+        let mut tx = self.pool.begin().await?;
+        let owner = lock_account_id(&mut tx, user)
+            .await?
+            .ok_or(Error::NotFound("user"))?;
+        let old: Option<String> = sqlx::query_scalar(
+            "SELECT CONVERT(d.device_id USING utf8mb4) FROM dehydrated_devices h
+             JOIN devices d ON d.id=h.device_pk AND d.user_pk=h.user_pk
+             WHERE h.user_pk=? FOR UPDATE",
+        )
+        .bind(owner)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(old) = old.map(OwnedDeviceId::from) else {
+            return Ok(None);
+        };
+        sessions::delete_device_in(&mut tx, owner, &old).await?;
+        Self::delete_device_keys_in(&mut tx, user, &old).await?;
+        let removed = Some(old);
+        let news = KeyNews::of_deleted(user, removed.as_slice(), servers);
+        let at = device_lists::record_news(&mut tx, user, &news).await?;
+        tx.commit().await?;
+        Ok(Some(DehydratedDeviceChange { removed, at }))
     }
 
     pub async fn set_dehydrated_device(

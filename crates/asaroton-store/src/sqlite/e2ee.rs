@@ -9,8 +9,8 @@ use sqlx::{Row, sqlite::SqliteRow, types::Json};
 
 use super::{SqliteStore, accounts, device_streams, keys};
 use crate::{
-    DehydratedDeviceChange, DehydratedDeviceUpload, E2eeStore, Error, KeySignature, OneTimeKeyRow,
-    Pusher, Result, ToDeviceMessage, Ts, UserKeys, UserKeysChange, now_ts,
+    DehydratedDeviceChange, DehydratedDeviceUpload, E2eeStore, Error, KeyNews, KeySignature,
+    OneTimeKeyRow, Pusher, Result, ToDeviceMessage, Ts, UserKeys, UserKeysChange, now_ts,
 };
 
 fn decode_user(value: String) -> Result<OwnedUserId> {
@@ -240,11 +240,9 @@ impl E2eeStore for SqliteStore {
         if change.report {
             at = Some(device_streams::record_change(&mut tx, user_id, None, None).await?);
         }
-        for news in &change.news {
-            at = Some(device_streams::record_news(&mut tx, user_id, news).await?);
-        }
+        let news = device_streams::record_news(&mut tx, user_id, &change.news).await?;
         tx.commit().await?;
-        Ok(at)
+        Ok(news.or(at))
     }
 
     async fn add_key_signature(
@@ -436,11 +434,35 @@ impl E2eeStore for SqliteStore {
         if keys_changed {
             set_device_keys(&mut tx, user, device, &upload.device_keys).await?;
         }
+        let mut news = KeyNews::of_deleted(user, removed.as_slice(), &upload.news.servers);
+        news.extend(keys_changed.then_some(upload.news));
+        let at = device_streams::record_news(&mut tx, user, &news).await?;
         tx.commit().await?;
-        Ok(Some(DehydratedDeviceChange {
-            removed,
-            keys_changed,
-        }))
+        Ok(Some(DehydratedDeviceChange { removed, at }))
+    }
+
+    async fn delete_dehydrated_device(
+        &self,
+        user_id: &UserId,
+        servers: &[OwnedServerName],
+    ) -> Result<Option<DehydratedDeviceChange>> {
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
+        let old: Option<String> =
+            sqlx::query_scalar("SELECT device_id FROM dehydrated_devices WHERE user_id = ?")
+                .bind(user_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(old) = old.map(OwnedDeviceId::from) else {
+            return Ok(None);
+        };
+        // The device deletion trigger clears the inbox in this transaction.
+        accounts::delete_device(&mut tx, user_id, &old).await?;
+        delete_device_keys(&mut tx, user_id, &old).await?;
+        let removed = Some(old);
+        let news = KeyNews::of_deleted(user_id, removed.as_slice(), servers);
+        let at = device_streams::record_news(&mut tx, user_id, &news).await?;
+        tx.commit().await?;
+        Ok(Some(DehydratedDeviceChange { removed, at }))
     }
 
     async fn set_dehydrated_device(
@@ -694,7 +716,7 @@ async fn add_key_signature(
     Ok(())
 }
 
-async fn delete_key_signatures(
+pub(super) async fn delete_key_signatures(
     conn: &mut sqlx::SqliteConnection,
     target_user: &UserId,
     target_key: &str,

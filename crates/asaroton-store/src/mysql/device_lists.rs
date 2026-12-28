@@ -69,13 +69,19 @@ async fn change_before(
     .await?)
 }
 
+/// Returns the place of the last one in the stream.
 pub(super) async fn record_news(
     tx: &mut Transaction<'_, MySql>,
     user: &UserId,
-    news: &KeyNews,
-) -> Result<i64> {
-    let at = record_change(tx, user, news.device.as_deref(), None).await?;
-    if !news.servers.is_empty() {
+    news: &[KeyNews],
+) -> Result<Option<i64>> {
+    let mut last = None;
+    for news in news {
+        let at = record_change(tx, user, news.device.as_deref(), None).await?;
+        last = Some(at);
+        if news.servers.is_empty() {
+            continue;
+        }
         let before = change_before(&mut *tx, user, at).await?;
         let edu = news.edu_at(at, before);
         let outgoing = (news.servers.iter())
@@ -83,7 +89,7 @@ pub(super) async fn record_news(
             .collect();
         federation::enqueue_device_edus(&mut *tx, outgoing, now_ts()).await?;
     }
-    Ok(at)
+    Ok(last)
 }
 
 async fn current_devices(

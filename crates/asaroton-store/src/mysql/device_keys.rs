@@ -56,7 +56,7 @@ async fn add_signature(
     Ok(())
 }
 
-async fn delete_signatures(
+pub(super) async fn delete_signatures(
     conn: &mut MySqlConnection,
     target_user: &UserId,
     target_key: &str,
@@ -361,11 +361,9 @@ impl MySqlStore {
         if change.report {
             at = Some(device_lists::record_change(&mut tx, user, None, None).await?);
         }
-        for news in &change.news {
-            at = Some(device_lists::record_news(&mut tx, user, news).await?);
-        }
+        let news = device_lists::record_news(&mut tx, user, &change.news).await?;
         tx.commit().await?;
-        Ok(at)
+        Ok(news.or(at))
     }
 
     pub async fn add_key_signature(

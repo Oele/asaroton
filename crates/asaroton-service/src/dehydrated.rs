@@ -13,8 +13,8 @@
 
 use std::collections::BTreeMap;
 
-use asaroton_store::DehydratedDeviceUpload;
-use ruma::{DeviceId, OwnedDeviceId, UserId};
+use asaroton_store::{DehydratedDeviceChange, DehydratedDeviceUpload, UserKeysChange};
+use ruma::{DeviceId, OwnedDeviceId, OwnedServerName, UserId};
 use serde_json::{Value, json};
 
 use crate::{Error, Result, Services, e2ee::prepare_key_upload};
@@ -46,6 +46,22 @@ impl Services {
             one_time_keys,
             fallback_keys,
         )?;
+        // Keep uploads, deletions and their announcements in order for this user.
+        let _turn = self.txn_turn(user_id, None, "dehydrated_device").await;
+        let _keys = self.own_keys_turn(user_id).await;
+        let servers = self.servers_told_of_keys(user_id).await?;
+        let change = UserKeysChange {
+            devices: [(device_id.to_owned(), Some(device_keys.clone()))].into(),
+            ..UserKeysChange::default()
+        };
+        let mut news = self
+            .key_news(user_id, Some(device_id), &change, &servers)
+            .await?;
+        if let Some(name) = display_name.filter(|_| self.config.share_device_names)
+            && !servers.is_empty()
+        {
+            news.edu["content"]["device_display_name"] = json!(name);
+        }
         let upload = DehydratedDeviceUpload {
             user_id: user_id.to_owned(),
             device_id: device_id.to_owned(),
@@ -54,9 +70,8 @@ impl Services {
             device_keys,
             one_time_keys,
             fallback_keys,
+            news,
         };
-        // Keep uploads, deletions and their announcements in order for this user.
-        let _turn = self.txn_turn(user_id, None, "dehydrated_device").await;
         let change = self
             .store
             .replace_dehydrated_device(upload)
@@ -64,23 +79,27 @@ impl Services {
             .ok_or_else(|| {
                 Error::invalid_param("This device ID belongs to a device that is in use.")
             })?;
-
-        // The replacement has committed. A failed announcement must not make the
-        // client believe the previous device is still available.
-        if let Some(old) = change.removed {
-            self.auth.forget_user(user_id);
-            if let Err(e) = self.device_was_deleted(user_id, &old).await {
-                tracing::warn!(%user_id, device_id = %old, error = %e, "could not announce old dehydrated device removal");
-            }
-        }
-        if change.keys_changed
-            && let Err(e) = self
-                .notify_device_list_change(user_id, Some(device_id))
-                .await
-        {
-            tracing::warn!(%user_id, %device_id, error = %e, "could not announce dehydrated device keys");
-        }
+        self.dehydrated_device_changed(user_id, &change, &servers)
+            .await;
         Ok(())
+    }
+
+    /// What follows on a change that has committed. A failure here must not make the client
+    /// believe that the previous device is still available.
+    async fn dehydrated_device_changed(
+        &self,
+        user_id: &UserId,
+        change: &DehydratedDeviceChange,
+        servers: &[OwnedServerName],
+    ) {
+        if let Some(at) = change.at {
+            self.wake_for_keys(user_id, at, servers);
+        }
+        let Some(old) = &change.removed else { return };
+        self.auth.forget_user(user_id);
+        if let Err(e) = self.delete_device_notification_settings(user_id, old).await {
+            tracing::warn!(%user_id, device_id = %old, error = %e, "could not delete the notification settings of a deleted device");
+        }
     }
 
     /// The user's dehydrated device and its data.
@@ -94,16 +113,15 @@ impl Services {
     /// Removes the user's dehydrated device, with its keys and what was waiting for it.
     pub async fn delete_dehydrated_device(&self, user_id: &UserId) -> Result<OwnedDeviceId> {
         let _turn = self.txn_turn(user_id, None, "dehydrated_device").await;
-        let (device_id, _) = self
-            .store
-            .dehydrated_device(user_id)
+        let _keys = self.own_keys_turn(user_id).await;
+        let servers = self.servers_told_of_keys(user_id).await?;
+        let change = (self.store)
+            .delete_dehydrated_device(user_id, &servers)
             .await?
             .ok_or_else(none)?;
-        self.store
-            .delete_to_device_messages_up_to(user_id, &device_id, i64::MAX)
-            .await?;
-        self.delete_device_fully(user_id, &device_id).await?;
-        Ok(device_id)
+        self.dehydrated_device_changed(user_id, &change, &servers)
+            .await;
+        change.removed.ok_or_else(none)
     }
 
     /// A page of the to-device messages that wait for the dehydrated device, and where the

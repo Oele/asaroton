@@ -1096,7 +1096,7 @@ mod account_email {
         let expires = now + 300_000;
         let send = |address, digest| store.put_email_reset(address, digest, expires);
         let claim = |digest| store.claim_email_reset(digest, now);
-        let finish = || store.finish_email_reset(alice, "new", "after", now);
+        let finish = || store.finish_email_reset(alice, "new", "after", now, &[]);
         assert!(!send("unknown@example.org", "unknown").await.unwrap());
         assert!(send(ADDRESS, "old").await.unwrap());
         assert!(send(second, "new").await.unwrap());
@@ -1175,7 +1175,8 @@ mod account_email {
         let expires = now + 300_000;
         let send = |digest| store.put_email_reset(ADDRESS, digest, expires);
         let claim = |digest, when| store.claim_email_reset(digest, when);
-        let finish = |digest, when| store.finish_email_reset(alice, digest, "replacement", when);
+        let finish =
+            |digest, when| store.finish_email_reset(alice, digest, "replacement", when, &[]);
         assert!(send("expired").await.unwrap());
         assert!(claim("expired", expires).await.unwrap().is_none());
         assert!(send("expires-after-claim").await.unwrap());

@@ -3,11 +3,15 @@
 //! exact mailbox, which may have no ownership row yet.
 
 use async_trait::async_trait;
-use ruma::{OwnedDeviceId, OwnedUserId, UserId};
-use sqlx::PgConnection;
+use ruma::{OwnedDeviceId, OwnedServerName, OwnedUserId, UserId};
+use sqlx::{Connection, PgConnection};
 
-use super::{PostgresStore, users::lock_active_version};
-use crate::{AccountEmailStore, EmailResetResult, Error, Result, Ts, now_ts};
+use super::{
+    PostgresStore,
+    e2ee::{delete_key_signatures, write_key_news},
+    users::lock_active_version,
+};
+use crate::{AccountEmailStore, EmailResetResult, Error, KeyNews, Result, SyncStream, Ts, now_ts};
 
 pub(super) async fn lock_email_address(conn: &mut PgConnection, address: &str) -> Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('account_email:' || $1, 0))")
@@ -274,54 +278,89 @@ impl AccountEmailStore for PostgresStore {
         digest: &str,
         new_password_hash: &str,
         now: Ts,
+        servers: &[OwnedServerName],
     ) -> Result<Option<EmailResetResult>> {
-        let mut tx = self.begin().await?;
-        let Some(version) = lock_active_version(&mut tx, user).await? else {
-            return Ok(None);
-        };
-        let Some(expiry) = live_reset_expiry(&mut tx, user, digest, version, true, now).await?
-        else {
-            return Ok(None);
-        };
-        // The version change invalidates every proof, including the claim in this transaction.
-        sqlx::query(
-            "UPDATE users SET password_hash = $2, credential_version = credential_version + 1
-             WHERE user_id = $1",
-        )
-        .bind(user.as_str())
-        .bind(new_password_hash)
-        .execute(&mut *tx)
-        .await?;
-        let revoked =
-            sqlx::query_scalar("DELETE FROM access_tokens WHERE user_id = $1 RETURNING token")
-                .bind(user.as_str())
-                .fetch_all(&mut *tx)
-                .await?;
-        let devices: Vec<String> =
-            sqlx::query_scalar("DELETE FROM devices WHERE user_id = $1 RETURNING device_id")
-                .bind(user.as_str())
-                .fetch_all(&mut *tx)
-                .await?;
-        for statement in [
-            "DELETE FROM pushers WHERE user_id = $1",
-            "DELETE FROM refresh_tokens WHERE user_id = $1",
-            "DELETE FROM to_device_messages WHERE user_id = $1",
-            "DELETE FROM device_keys WHERE user_id = $1",
-            "DELETE FROM one_time_keys WHERE user_id = $1",
-            "DELETE FROM fallback_keys WHERE user_id = $1",
-        ] {
-            sqlx::query(statement)
-                .bind(user.as_str())
-                .execute(&mut *tx)
-                .await?;
-        }
-        if expiry <= now_ts() {
-            return Ok(None);
-        }
-        tx.commit().await?;
-        Ok(Some(EmailResetResult {
-            revoked_access_tokens: revoked,
-            deleted_devices: devices.into_iter().map(OwnedDeviceId::from).collect(),
-        }))
+        let (user, digest, hash) = (
+            user.to_owned(),
+            digest.to_owned(),
+            new_password_hash.to_owned(),
+        );
+        let servers = servers.to_vec();
+        let news_at = |reset: &Option<EmailResetResult>| reset.as_ref()?.at;
+        self.change_with_stream(SyncStream::DeviceLists, news_at, move |conn| {
+            Box::pin(async move {
+                let mut tx = conn.begin().await?;
+                let result = reset_password(&mut tx, &user, &digest, &hash, now, &servers).await?;
+                if result.is_some() {
+                    tx.commit().await?;
+                }
+                Ok(result)
+            })
+        })
+        .await
     }
+}
+
+/// The caller commits, unless the code turned out not to be good any more.
+async fn reset_password(
+    conn: &mut PgConnection,
+    user: &UserId,
+    digest: &str,
+    new_password_hash: &str,
+    now: Ts,
+    servers: &[OwnedServerName],
+) -> Result<Option<EmailResetResult>> {
+    let Some(version) = lock_active_version(&mut *conn, user).await? else {
+        return Ok(None);
+    };
+    let Some(expiry) = live_reset_expiry(&mut *conn, user, digest, version, true, now).await?
+    else {
+        return Ok(None);
+    };
+    // The version change invalidates every proof, including the claim in this transaction.
+    sqlx::query(
+        "UPDATE users SET password_hash = $2, credential_version = credential_version + 1
+         WHERE user_id = $1",
+    )
+    .bind(user.as_str())
+    .bind(new_password_hash)
+    .execute(&mut *conn)
+    .await?;
+    let revoked_access_tokens =
+        sqlx::query_scalar("DELETE FROM access_tokens WHERE user_id = $1 RETURNING token")
+            .bind(user.as_str())
+            .fetch_all(&mut *conn)
+            .await?;
+    let devices: Vec<String> =
+        sqlx::query_scalar("DELETE FROM devices WHERE user_id = $1 RETURNING device_id")
+            .bind(user.as_str())
+            .fetch_all(&mut *conn)
+            .await?;
+    for statement in [
+        "DELETE FROM pushers WHERE user_id = $1",
+        "DELETE FROM refresh_tokens WHERE user_id = $1",
+        "DELETE FROM to_device_messages WHERE user_id = $1",
+        "DELETE FROM device_keys WHERE user_id = $1",
+        "DELETE FROM one_time_keys WHERE user_id = $1",
+        "DELETE FROM fallback_keys WHERE user_id = $1",
+    ] {
+        sqlx::query(statement)
+            .bind(user.as_str())
+            .execute(&mut *conn)
+            .await?;
+    }
+    let deleted_devices: Vec<_> = devices.into_iter().map(OwnedDeviceId::from).collect();
+    for device in &deleted_devices {
+        delete_key_signatures(&mut *conn, user, device.as_str()).await?;
+    }
+    let news = KeyNews::of_deleted(user, &deleted_devices, servers);
+    let at = write_key_news(&mut *conn, user, &news).await?;
+    if expiry <= now_ts() {
+        return Ok(None);
+    }
+    Ok(Some(EmailResetResult {
+        revoked_access_tokens,
+        deleted_devices,
+        at,
+    }))
 }

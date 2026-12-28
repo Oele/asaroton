@@ -114,6 +114,25 @@ async fn write_dehydrated_device(
     Ok(())
 }
 
+/// The user's dehydrated device. The account is locked first, as session issuance and revocation
+/// do. This also serializes two first uploads when there is no device yet.
+async fn lock_dehydrated_device(
+    conn: &mut PgConnection,
+    user_id: &UserId,
+) -> Result<Option<OwnedDeviceId>> {
+    sqlx::query("SELECT 1 FROM users WHERE user_id = $1 FOR NO KEY UPDATE")
+        .bind(user_id.as_str())
+        .fetch_one(&mut *conn)
+        .await?;
+    let device = sqlx::query_scalar::<_, String>(
+        "SELECT device_id FROM dehydrated_devices WHERE user_id = $1 FOR UPDATE",
+    )
+    .bind(user_id.as_str())
+    .fetch_optional(conn)
+    .await?;
+    Ok(device.map(OwnedDeviceId::from))
+}
+
 async fn write_device_keys(
     conn: &mut PgConnection,
     user_id: &UserId,
@@ -189,10 +208,20 @@ async fn device_change_before(
     .await?)
 }
 
-async fn write_key_news(conn: &mut PgConnection, user_id: &UserId, news: &KeyNews) -> Result<i64> {
-    let device = news.device.as_deref().map(DeviceId::as_str);
-    let at = write_device_list_change(&mut *conn, user_id.as_str(), device, None).await?;
-    if !news.servers.is_empty() {
+/// Returns the place of the last one in the stream.
+pub(super) async fn write_key_news(
+    conn: &mut PgConnection,
+    user_id: &UserId,
+    news: &[KeyNews],
+) -> Result<Option<i64>> {
+    let mut last = None;
+    for news in news {
+        let device = news.device.as_deref().map(DeviceId::as_str);
+        let at = write_device_list_change(&mut *conn, user_id.as_str(), device, None).await?;
+        last = Some(at);
+        if news.servers.is_empty() {
+            continue;
+        }
         let before = device_change_before(&mut *conn, user_id, at).await?;
         sqlx::query(
             "INSERT INTO federation_outbox (destination, kind, edu_json, created_ts)
@@ -201,10 +230,10 @@ async fn write_key_news(conn: &mut PgConnection, user_id: &UserId, news: &KeyNew
         .bind(super::strings(&news.servers))
         .bind(news.edu_at(at, before))
         .bind(now_ts())
-        .execute(conn)
+        .execute(&mut *conn)
         .await?;
     }
-    Ok(at)
+    Ok(last)
 }
 
 async fn write_key_signature(
@@ -227,7 +256,7 @@ async fn write_key_signature(
     Ok(())
 }
 
-async fn delete_key_signatures(
+pub(super) async fn delete_key_signatures(
     conn: &mut PgConnection,
     target_user: &UserId,
     target_key: &str,
@@ -609,11 +638,9 @@ impl E2eeStore for PostgresStore {
                 if change.report {
                     at = Some(write_device_list_change(&mut tx, user, None, None).await?);
                 }
-                for news in &change.news {
-                    at = Some(write_key_news(&mut tx, &user_id, news).await?);
-                }
+                let news = write_key_news(&mut tx, &user_id, &change.news).await?;
                 tx.commit().await?;
-                Ok(at)
+                Ok(news.or(at))
             })
         })
         .await
@@ -891,42 +918,64 @@ impl E2eeStore for PostgresStore {
         &self,
         upload: DehydratedDeviceUpload,
     ) -> Result<Option<DehydratedDeviceChange>> {
-        let user = &upload.user_id;
-        let device = &upload.device_id;
-        let mut tx = self.begin().await?;
-        // Lock the account first, as session issuance and revocation do. This
-        // also serializes two first uploads when there is no device yet.
-        sqlx::query("SELECT 1 FROM users WHERE user_id = $1 FOR NO KEY UPDATE")
-            .bind(user.as_str())
-            .fetch_one(&mut *tx)
-            .await?;
-        let previous = sqlx::query_scalar::<_, String>(
-            "SELECT device_id FROM dehydrated_devices WHERE user_id = $1 FOR UPDATE",
-        )
-        .bind(user.as_str())
-        .fetch_optional(&mut *tx)
-        .await?;
-        let same = previous.as_deref() == Some(device.as_str());
-        // The insert itself must reject a collision with a regular device.
-        if !insert_device(&mut tx, user, device, upload.display_name.as_deref(), same).await? {
-            tx.rollback().await?;
-            return Ok(None);
-        }
-        let removed = previous.filter(|_| !same).map(OwnedDeviceId::from);
-        if let Some(old) = &removed {
-            remove_device(&mut tx, user, old).await?;
-            remove_device_keys(&mut tx, user, old).await?;
-        }
-        write_dehydrated_device(&mut tx, user, device, &upload.device_data).await?;
-        insert_one_time_keys(&mut tx, user, device, &upload.one_time_keys).await?;
-        write_fallback_keys(&mut tx, user, device, &upload.fallback_keys).await?;
-        let keys_changed =
-            write_device_keys(&mut tx, user, device, &upload.device_keys, !same).await?;
-        tx.commit().await?;
-        Ok(Some(DehydratedDeviceChange {
-            removed,
-            keys_changed,
-        }))
+        let news_at = |change: &Option<DehydratedDeviceChange>| change.as_ref()?.at;
+        self.change_with_stream(Stream::DeviceLists, news_at, move |conn| {
+            Box::pin(async move {
+                let user = &upload.user_id;
+                let device = &upload.device_id;
+                let mut tx = conn.begin().await?;
+                let previous = lock_dehydrated_device(&mut tx, user).await?;
+                let same = previous.as_ref() == Some(device);
+                // The insert itself must reject a collision with a regular device.
+                let name = upload.display_name.as_deref();
+                if !insert_device(&mut tx, user, device, name, same).await? {
+                    tx.rollback().await?;
+                    return Ok(None);
+                }
+                let removed = previous.filter(|_| !same);
+                if let Some(old) = &removed {
+                    remove_device(&mut tx, user, old).await?;
+                    remove_device_keys(&mut tx, user, old).await?;
+                }
+                write_dehydrated_device(&mut tx, user, device, &upload.device_data).await?;
+                insert_one_time_keys(&mut tx, user, device, &upload.one_time_keys).await?;
+                write_fallback_keys(&mut tx, user, device, &upload.fallback_keys).await?;
+                let keys_changed =
+                    write_device_keys(&mut tx, user, device, &upload.device_keys, !same).await?;
+                let servers = &upload.news.servers;
+                let mut news = KeyNews::of_deleted(user, removed.as_slice(), servers);
+                news.extend(keys_changed.then_some(upload.news));
+                let at = write_key_news(&mut tx, user, &news).await?;
+                tx.commit().await?;
+                Ok(Some(DehydratedDeviceChange { removed, at }))
+            })
+        })
+        .await
+    }
+
+    async fn delete_dehydrated_device(
+        &self,
+        user_id: &UserId,
+        servers: &[OwnedServerName],
+    ) -> Result<Option<DehydratedDeviceChange>> {
+        let (user, servers) = (user_id.to_owned(), servers.to_vec());
+        let news_at = |change: &Option<DehydratedDeviceChange>| change.as_ref()?.at;
+        self.change_with_stream(Stream::DeviceLists, news_at, move |conn| {
+            Box::pin(async move {
+                let mut tx = conn.begin().await?;
+                let Some(old) = lock_dehydrated_device(&mut tx, &user).await? else {
+                    return Ok(None);
+                };
+                remove_device(&mut tx, &user, &old).await?;
+                remove_device_keys(&mut tx, &user, &old).await?;
+                let removed = Some(old);
+                let news = KeyNews::of_deleted(&user, removed.as_slice(), &servers);
+                let at = write_key_news(&mut tx, &user, &news).await?;
+                tx.commit().await?;
+                Ok(Some(DehydratedDeviceChange { removed, at }))
+            })
+        })
+        .await
     }
 
     async fn set_dehydrated_device(
