@@ -883,16 +883,16 @@ impl Services {
                 }
                 // Most are refused before they connect (`rtc_admit`). Not who was barred just
                 // then, and not who reaches an SFU without this server in between.
-                let standing = self.rtc_standing(lk_room, identity).await?;
-                let why = match &standing {
-                    Some(standing) => {
-                        self.keep_rtc_record(&standing.participant).await;
-                        admission::barred(standing)
+                let known = self.rtc_known(lk_room, identity).await?;
+                let why = match &known {
+                    Some(known) => {
+                        self.keep_rtc_record(&known.participant).await;
+                        known.barred
                     }
                     None => self.rtc.is_own_sfu().then_some("no token was issued"),
                 };
                 if let Some(why) = why {
-                    let p = standing.as_ref().map(|s| &s.participant);
+                    let p = known.as_ref().map(|known| &known.participant);
                     tracing::info!(
                         user_id = p.map(|p| tracing::field::display(&p.user_id)),
                         room_id = p.map(|p| tracing::field::display(&p.room_id)),
@@ -924,8 +924,8 @@ impl Services {
                 let was_connected = event.kind == "participant_left";
                 if !was_connected {
                     self.rtc.expect_no_more(lk_room, identity);
-                    if let Some(standing) = self.rtc_standing(lk_room, identity).await? {
-                        self.keep_rtc_record(&standing.participant).await;
+                    if let Some(known) = self.rtc_known(lk_room, identity).await? {
+                        self.keep_rtc_record(&known.participant).await;
                     }
                 }
                 let Some(leave) = self.store.delegated_leave_for(lk_room, identity).await? else {
@@ -982,10 +982,8 @@ impl Services {
         ) else {
             return Ok(false);
         };
-        let standing = self
-            .rtc_standing(&leave.lk_room, &leave.lk_identity)
-            .await?;
-        if standing.as_ref().and_then(admission::barred).is_some() {
+        let known = self.rtc_known(&leave.lk_room, &leave.lk_identity).await?;
+        if known.is_some_and(|known| known.barred.is_some()) {
             return Ok(false);
         }
         let participants = rooms
@@ -1097,7 +1095,7 @@ impl Services {
 
     /// Takes these participants out of the SFU, and has their leaves sent. Whoever asks for this
     /// does not wait long for the SFU: the worker and the clean-up find who is left there.
-    async fn remove_from_calls(&self, participants: &[RtcParticipant], why: &str) {
+    pub(crate) async fn remove_from_calls(&self, participants: &[RtcParticipant], why: &str) {
         let (Some(rooms), false) = (self.rtc.rooms(), participants.is_empty()) else {
             return;
         };

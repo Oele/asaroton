@@ -173,14 +173,9 @@ async fn poll_call(
         return Ok(());
     };
     let identities: Vec<&str> = leaves.iter().map(|l| l.lk_identity.as_str()).collect();
-    let standings = services.store.rtc_standings(lk_room, &identities).await?;
-    let barred: HashMap<&str, &str> = (standings.iter())
-        .filter_map(|s| {
-            Some((
-                s.participant.lk_identity.as_str(),
-                super::admission::barred(s)?,
-            ))
-        })
+    let known = services.rtc_known_in(lk_room, &identities).await?;
+    let barred: HashMap<&str, &str> = (known.iter())
+        .filter_map(|known| Some((known.participant.lk_identity.as_str(), known.barred?)))
         .collect();
     // After that: whoever may not be there and is there all the same is on the list.
     let participants = rooms

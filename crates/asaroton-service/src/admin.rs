@@ -369,6 +369,12 @@ impl Services {
                 }
             }
         }
+        // Those of other servers' users too: nobody gets a token for the room from here on.
+        let in_calls = if self.has_rtc() {
+            self.store.rtc_participants_in(room_id).await?
+        } else {
+            Vec::new()
+        };
         if request.purge {
             // The other servers are only told of those leaves by what is in the queues.
             self.fan_outs.room_done(room_id).await?;
@@ -386,7 +392,8 @@ impl Services {
         }
         self.store.set_room_public(room_id, false).await?;
         self.leave_appservice_directories(room_id).await?;
-        if request.purge && (out.failed_to_kick_users.is_empty() || request.force_purge) {
+        let purges = request.purge && (out.failed_to_kick_users.is_empty() || request.force_purge);
+        if purges {
             self.store.remove_room(room_id).await?;
             self.forget_room_context(room_id);
             self.people.read_again(room_id);
@@ -395,8 +402,11 @@ impl Services {
             for user in &out.failed_to_kick_users {
                 self.unread_may_be_lower(user);
             }
-            // The room is gone, and nobody has to wait for the rest of it.
-            drop((guard, admission));
+        }
+        // Nobody has to wait for the rest of it.
+        drop((guard, admission));
+        self.remove_from_calls(&in_calls, "room deleted").await;
+        if purges {
             task.note(self.store.as_ref(), &json!(out).to_string())
                 .await;
             if let Err(e) = self.remove_room_remains(room_id).await {

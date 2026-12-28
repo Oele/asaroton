@@ -1269,6 +1269,9 @@ a call at another server's SFU is that server's to take out. Calls from before 2
 no device either: when somebody with such a call signs out a device, all of theirs are taken out, and
 may have to join once more.
 
+Deleting a room as an administrator, with `purge` or without, ends its calls for everybody, also for
+the users of other servers. In a room that this server has left nobody gets into a call on its SFU.
+
 With a `url` of its own, clients reach `livekit-server` without Asaroton in between. Asaroton then
 takes out whoever may not be there as soon as `livekit-server` says that they connected. From version
 1.14 on, `livekit-server` can also refuse the tokens that somebody had before being taken out: set

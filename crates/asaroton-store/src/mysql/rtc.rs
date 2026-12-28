@@ -287,6 +287,18 @@ impl RtcStore for MySqlStore {
         rows.iter().map(participant).collect()
     }
 
+    async fn rtc_participants_in(&self, room_id: &RoomId) -> Result<Vec<RtcParticipant>> {
+        let room = room_id.as_str().as_bytes();
+        let rows = sqlx::query(AssertSqlSafe(format!(
+            "{PARTICIPANTS} WHERE room_hash=UNHEX(SHA2(?,256)) AND room_id=?"
+        )))
+        .bind(room)
+        .bind(room)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(participant).collect()
+    }
+
     async fn rtc_participants_of(&self, user_id: &UserId) -> Result<Vec<RtcParticipant>> {
         let user = user_id.as_str().as_bytes();
         let rows = sqlx::query(AssertSqlSafe(format!(

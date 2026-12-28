@@ -1321,6 +1321,8 @@ pub trait RtcStore: Send + Sync {
         room_id: &RoomId,
         user_id: &UserId,
     ) -> Result<Vec<RtcParticipant>>;
+    /// Every one issued to anybody in a room.
+    async fn rtc_participants_in(&self, room_id: &RoomId) -> Result<Vec<RtcParticipant>>;
     /// Every one issued to a user, in any room.
     async fn rtc_participants_of(&self, user_id: &UserId) -> Result<Vec<RtcParticipant>>;
     /// Those of a user of which the device is not known count as this device's from now on.

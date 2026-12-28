@@ -186,6 +186,17 @@ impl RtcStore for PostgresStore {
         rows.iter().map(participant_from_row).collect()
     }
 
+    async fn rtc_participants_in(&self, room_id: &RoomId) -> Result<Vec<RtcParticipant>> {
+        let rows = sqlx::query(
+            "SELECT lk_room, lk_identity, user_id, device_id, room_id, issued_ts
+             FROM rtc_participants WHERE room_id = $1",
+        )
+        .bind(room_id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(participant_from_row).collect()
+    }
+
     async fn rtc_participants_of(&self, user_id: &UserId) -> Result<Vec<RtcParticipant>> {
         let rows = sqlx::query(
             "SELECT lk_room, lk_identity, user_id, device_id, room_id, issued_ts

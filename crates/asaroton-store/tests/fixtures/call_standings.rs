@@ -150,6 +150,9 @@ async fn devices(db: &dyn Store, room: &RoomId, group: i64) {
         ]
     );
     assert_eq!(db.rtc_participants_of(far).await.unwrap(), [not_known]);
+    let mut here = db.rtc_participants_in(room).await.unwrap();
+    here.retain(|p| p.lk_room == "devices");
+    assert_eq!(here.len(), 5);
 
     // To renew a record changes nothing else of it, and makes none.
     let renewed = ["before", "tablet", "nobody"];

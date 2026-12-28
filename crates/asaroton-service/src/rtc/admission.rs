@@ -25,8 +25,8 @@ pub enum Refusal {
 }
 
 /// Why a participant that this server issued a token to may not be in the call any more, if that
-/// is so.
-pub(super) fn barred(standing: &RtcStanding) -> Option<&'static str> {
+/// is so. In a room that this server has left nobody may: it is not told who is there now.
+fn why_barred(standing: &RtcStanding, room_is_here: bool) -> Option<&'static str> {
     if !standing.is_joined {
         Some("no longer in the room")
     } else if standing.is_device_gone {
@@ -39,18 +39,44 @@ pub(super) fn barred(standing: &RtcStanding) -> Option<&'static str> {
         Some("account locked")
     } else if standing.is_suspended {
         Some("account suspended")
+    } else if !room_is_here {
+        Some("the server is no longer in the room")
     } else {
         None
     }
 }
 
+/// Somebody that this server issued a token to.
+pub(super) struct Known {
+    pub(super) participant: RtcParticipant,
+    /// Why they may not be in the call, if that is so.
+    pub(super) barred: Option<&'static str>,
+}
+
 impl Services {
-    pub(super) async fn rtc_standing(
+    pub(super) async fn rtc_known(&self, lk_room: &str, identity: &str) -> Result<Option<Known>> {
+        Ok(self.rtc_known_in(lk_room, &[identity]).await?.pop())
+    }
+
+    /// Those of these identities in a call that a token was issued to. Two queries, however many
+    /// they are.
+    pub(super) async fn rtc_known_in(
         &self,
         lk_room: &str,
-        identity: &str,
-    ) -> Result<Option<RtcStanding>> {
-        Ok(self.store.rtc_standings(lk_room, &[identity]).await?.pop())
+        identities: &[&str],
+    ) -> Result<Vec<Known>> {
+        let standings = self.store.rtc_standings(lk_room, identities).await?;
+        // A call is in one room.
+        let Some(room_id) = standings.first().map(|s| &s.participant.room_id) else {
+            return Ok(Vec::new());
+        };
+        let us = &self.config.server_name;
+        let room_is_here = self.store.server_in_room(room_id, us).await?;
+        let known = |standing: RtcStanding| Known {
+            barred: why_barred(&standing, room_is_here),
+            participant: standing.participant,
+        };
+        Ok(standings.into_iter().map(known).collect())
     }
 
     /// Whether the holder of this token may connect to the SFU now. A token that is not for
@@ -71,7 +97,7 @@ impl Services {
                 .unwrap_or("")
         };
         let (lk_room, identity) = (text("/video/room"), text("/sub"));
-        let error = match tokio::time::timeout(ASKED_WITHIN, self.rtc_standing(lk_room, identity))
+        let error = match tokio::time::timeout(ASKED_WITHIN, self.rtc_known(lk_room, identity))
             .await
         {
             Ok(Ok(None)) => {
@@ -82,13 +108,15 @@ impl Services {
                 );
                 return Err(Refusal::Barred);
             }
-            Ok(Ok(Some(standing))) => {
-                let p = &standing.participant;
-                if let Some(why) = barred(&standing) {
+            Ok(Ok(Some(Known {
+                participant: p,
+                barred,
+            }))) => {
+                if let Some(why) = barred {
                     tracing::info!(user_id = %p.user_id, room_id = %p.room_id, why, "SFU connection refused");
                     return Err(Refusal::Barred);
                 }
-                self.keep_rtc_record(p).await;
+                self.keep_rtc_record(&p).await;
                 return Ok(());
             }
             Ok(Err(e)) => e.to_string(),
@@ -135,7 +163,7 @@ mod tests {
     use asaroton_store::{RtcParticipant, RtcStanding};
     use ruma::{room_id, user_id};
 
-    use super::barred;
+    use super::why_barred;
 
     #[test]
     fn only_a_member_with_an_account_in_good_standing_may_be_in_a_call() {
@@ -155,7 +183,8 @@ mod tests {
             is_suspended: false,
             is_shadow_banned: false,
         };
-        assert_eq!(barred(&good), None);
+        assert_eq!(why_barred(&good, true), None);
+        assert!(why_barred(&good, false).is_some());
         let changes: [fn(&mut RtcStanding); 6] = [
             |s| s.is_device_gone = true,
             |s| s.is_joined = false,
@@ -167,7 +196,7 @@ mod tests {
         for change in changes {
             let mut standing = good.clone();
             change(&mut standing);
-            assert!(barred(&standing).is_some(), "{standing:?}");
+            assert!(why_barred(&standing, true).is_some(), "{standing:?}");
         }
     }
 }
