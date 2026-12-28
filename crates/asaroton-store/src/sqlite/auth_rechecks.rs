@@ -4,8 +4,7 @@ use ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedServerName, RoomId, ServerNa
 use sqlx::Row;
 
 use super::SqliteStore;
-use crate::postgres::{EVENT_COLUMNS, EventRow};
-use crate::{AwaitingAuth, Error, Result, StoredEvent, Ts};
+use crate::{AwaitingAuth, Error, Result, Ts, parse_ids};
 
 impl SqliteStore {
     pub async fn await_auth(
@@ -98,17 +97,16 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub async fn events_set_aside(&self, room_id: &RoomId) -> Result<Vec<StoredEvent>> {
-        let rows: Vec<EventRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {EVENT_COLUMNS} FROM events_awaiting_auth a
+    pub async fn set_aside_ids(&self, room_id: &RoomId) -> Result<Vec<OwnedEventId>> {
+        let ids = sqlx::query_scalar(
+            "SELECT e.event_id FROM events_awaiting_auth a
              JOIN events e ON e.event_id = a.event_id AND e.room_id = a.room_id
-             JOIN rooms r ON r.room_id = e.room_id
-             WHERE a.room_id = ? ORDER BY a.first_ts, e.depth, e.event_id LIMIT 10000"
-        )))
+             WHERE a.room_id = ? ORDER BY a.first_ts, e.depth, e.event_id LIMIT 10000",
+        )
         .bind(room_id.as_str())
         .fetch_all(&self.readers)
         .await?;
-        rows.into_iter().map(StoredEvent::try_from).collect()
+        Ok(parse_ids(ids))
     }
 
     pub async fn hasten_awaiting_auth(&self, room_id: &RoomId, now: Ts) -> Result<()> {

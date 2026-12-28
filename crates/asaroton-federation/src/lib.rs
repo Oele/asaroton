@@ -34,6 +34,7 @@ mod meetings;
 mod missing;
 pub mod notary;
 pub mod outbound;
+mod parts;
 mod pending;
 mod policy;
 pub mod push;

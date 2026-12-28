@@ -131,6 +131,14 @@ fn positions(rows: Vec<StoredEvent>) -> Vec<i64> {
         .collect()
 }
 
+async fn rejected(store: &SqliteStore, room: &RoomId, since: i64) -> Vec<StoredEvent> {
+    let ids = store.rejected_timeline_ids(room, since, i64::MIN, 10);
+    let ids = ids.await.unwrap();
+    let mut events = store.get_events(&ids).await.unwrap();
+    events.sort_by_key(|event| ids.iter().position(|id| id == event.event_id()));
+    events
+}
+
 #[tokio::test]
 async fn clearing_rejections_preserves_positions_and_survives_reopen() {
     let lab = Fixture::open().await;
@@ -164,7 +172,7 @@ async fn clearing_rejections_preserves_positions_and_survives_reopen() {
         ])
         .await
         .unwrap();
-    let listed = lab.store.rejected_timeline_events(room, 0).await.unwrap();
+    let listed = rejected(&lab.store, room, 0).await;
     let cutoff = listed.iter().map(|event| event.received_ts).max().unwrap();
     let recent: Vec<_> = listed
         .iter()
@@ -172,21 +180,10 @@ async fn clearing_rejections_preserves_positions_and_survives_reopen() {
         .map(|event| event.stream_ordering)
         .collect();
     assert_eq!(positions(listed), [-1, 1]);
+    assert_eq!(positions(rejected(&lab.store, room, cutoff).await), recent);
     assert_eq!(
-        positions(
-            lab.store
-                .rejected_timeline_events(room, cutoff)
-                .await
-                .unwrap()
-        ),
-        recent
-    );
-    assert!(
-        lab.store
-            .rejected_timeline_events(room, cutoff + 1)
-            .await
-            .unwrap()
-            .is_empty()
+        positions(rejected(&lab.store, room, cutoff + 1).await),
+        Vec::<i64>::new()
     );
 
     let batch = ids(&[&live, &auth, &live]);
@@ -195,19 +192,8 @@ async fn clearing_rejections_preserves_positions_and_survives_reopen() {
     let store = SqliteStore::connect(&lab.url).await.unwrap();
     assert_eq!(store.clear_rejected(&batch).await.unwrap(), 0);
     assert_eq!(store.clear_rejected(&[]).await.unwrap(), 0);
-    assert_eq!(
-        positions(store.rejected_timeline_events(room, 0).await.unwrap()),
-        [-1]
-    );
-    assert_eq!(
-        positions(
-            store
-                .rejected_timeline_events(second_room(), 0)
-                .await
-                .unwrap()
-        ),
-        [3]
-    );
+    assert_eq!(positions(rejected(&store, room, 0).await), [-1]);
+    assert_eq!(positions(rejected(&store, second_room(), 0).await), [3]);
     let restored = store.get_event(auth.event_id()).await.unwrap().unwrap();
     assert!(restored.outlier);
     assert!(!restored.pdu.rejected());

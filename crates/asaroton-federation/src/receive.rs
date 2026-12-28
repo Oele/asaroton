@@ -1393,16 +1393,20 @@ impl Federation {
     /// had just arrived (MSC4354). Once accepted, an event is never soft-failed afterwards.
     pub(crate) async fn recheck_soft_failed_sticky(&self, room_id: &RoomId) {
         let store = &self.services.store;
+        let failed = |e: Error| {
+            tracing::warn!(error = %e, %room_id, "soft-failed sticky events: lookup failed");
+        };
         let candidates = match store
-            .soft_failed_sticky_events(room_id, asaroton_store::now_ts() + 1000)
+            .soft_failed_sticky_ids(room_id, asaroton_store::now_ts() + 1000)
             .await
         {
             Ok(c) if c.is_empty() => return,
+            Ok(c) => self.one_by_one(c).await,
+            Err(e) => Err(e.into()),
+        };
+        let mut candidates = match candidates {
             Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(error = %e, %room_id, "soft-failed sticky events: lookup failed");
-                return;
-            }
+            Err(e) => return failed(e),
         };
         let rules = match store.get_room(room_id).await {
             Ok(Some(room)) => match room_version::rules(&room.room_version) {
@@ -1421,7 +1425,12 @@ impl Federation {
                 return;
             }
         };
-        for ev in candidates {
+        loop {
+            let ev = match candidates.next().await {
+                Ok(Some(ev)) => ev,
+                Ok(None) => return,
+                Err(e) => return failed(e),
+            };
             if !self
                 .services
                 .config

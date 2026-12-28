@@ -1,7 +1,7 @@
 use asaroton_core::{Pdu, SigningKey, builder::PduBuilder, room_version};
 use ruma::{
-    MilliSecondsSinceUnixEpoch, RoomId, RoomVersionId, event_id, events::TimelineEventType,
-    room_id, server_name, user_id,
+    MilliSecondsSinceUnixEpoch, OwnedEventId, RoomId, RoomVersionId, event_id,
+    events::TimelineEventType, room_id, server_name, user_id,
 };
 use serde_json::json;
 use sqlx::{Connection, MySqlConnection};
@@ -86,7 +86,10 @@ async fn write(db: &MySqlStore, peer: &MySqlStore) {
         db.events_awaiting_auth_due(20, 1).await.unwrap()[0].event_id,
         pending.event_id()
     );
-    assert!(db.events_set_aside(room).await.unwrap().is_empty());
+    assert_eq!(
+        db.set_aside_ids(room).await.unwrap(),
+        Vec::<OwnedEventId>::new()
+    );
     save(db, &pending).await;
 
     let (a, b) = tokio::join!(
@@ -112,7 +115,10 @@ async fn write(db: &MySqlStore, peer: &MySqlStore) {
     db.await_auth(wrong.event_id(), unknown, origin, 4, 5)
         .await
         .unwrap();
-    assert!(db.events_set_aside(unknown).await.unwrap().is_empty());
+    assert_eq!(
+        db.set_aside_ids(unknown).await.unwrap(),
+        Vec::<OwnedEventId>::new()
+    );
     assert_eq!(
         db.purge_history(other, &OldHistory::before(i64::MAX))
             .await
@@ -170,7 +176,8 @@ async fn verify(db: &MySqlStore) {
     );
     assert_eq!(db.events_awaiting_auth_due(10, 0).await.unwrap(), []);
     assert!(db.events_awaiting_auth_due(10, -1).await.is_err());
-    let events = db.events_set_aside(room).await.unwrap();
+    let aside = db.set_aside_ids(room).await.unwrap();
+    let events = db.get_events(&aside).await.unwrap();
     assert_eq!(events.len(), 1);
     assert!(events[0].outlier && events[0].pdu.rejected());
     assert_eq!(

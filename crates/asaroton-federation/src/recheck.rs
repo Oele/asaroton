@@ -315,24 +315,19 @@ impl Federation {
         since: i64,
     ) -> Result<usize> {
         let store = &self.services.store;
-        let candidates = store.rejected_timeline_events(room_id, since).await?;
+        // Bounded: each candidate is a run of the pipeline with the room's lock held. History that
+        // was fetched for a client, below position 0, keeps its place; it is not turned into an
+        // event that arrives now.
+        let candidates = store
+            .rejected_timeline_ids(room_id, since, 0, MAX_CASCADE)
+            .await?;
         // Events that are still set aside get the whole pipeline in their own turn; nothing
         // here judges them on less.
-        let listed: HashSet<OwnedEventId> = store
-            .events_set_aside(room_id)
-            .await?
-            .into_iter()
-            .map(|e| e.pdu.event_id().to_owned())
-            .collect();
+        let listed: HashSet<OwnedEventId> =
+            store.set_aside_ids(room_id).await?.into_iter().collect();
         let mut restored = 0usize;
-        // Bounded: each candidate is a run of the pipeline with the room's lock held.
-        for ev in candidates
-            .into_iter()
-            // History that was fetched for a client keeps its place; it is not turned into
-            // an event that arrives now.
-            .filter(|ev| ev.stream_ordering > 0)
-            .take(MAX_CASCADE)
-        {
+        let mut candidates = self.one_by_one(candidates).await?;
+        while let Some(ev) = candidates.next().await? {
             let origin = ev.pdu.sender().server_name().to_owned();
             if origin == *self.server_name() {
                 continue;

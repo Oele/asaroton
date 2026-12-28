@@ -1,12 +1,12 @@
 //! Sticky events stay available to incremental sync until their original expiry.
 
 use asaroton_core::{Pdu, sticky::Sticky};
-use ruma::{RoomId, ServerName};
+use ruma::{OwnedEventId, RoomId, ServerName};
 use sqlx::{AssertSqlSafe, SqliteConnection};
 
 use super::{SqliteStore, streams};
-use crate::postgres::{EVENT_COLUMNS, EventRow, MAX_STICKY_PER_SENDER};
-use crate::{Result, StoredEvent, StreamOrdering, SyncStream, Ts, now_ts, uint_to_i64};
+use crate::postgres::{EVENT_COLUMNS, EventRow, MAX_SOFT_FAILED_STICKY, MAX_STICKY_PER_SENDER};
+use crate::{Result, StoredEvent, StreamOrdering, SyncStream, Ts, now_ts, parse_ids, uint_to_i64};
 
 pub(super) async fn record_sticky(
     conn: &mut SqliteConnection,
@@ -32,6 +32,32 @@ pub(super) async fn record_sticky(
         .bind(pdu.event_id().as_str())
         .bind(pdu.room_id().as_str())
         .bind(expires_at)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "DELETE FROM soft_failed_sticky WHERE event_id IN (
+                SELECT s.event_id FROM soft_failed_sticky s JOIN events e ON e.event_id = s.event_id
+                WHERE s.room_id = ? AND s.expires_at > ? AND e.sender = ?
+                ORDER BY e.stream_ordering DESC LIMIT -1 OFFSET ?)",
+        )
+        .bind(pdu.room_id().as_str())
+        .bind(now)
+        .bind(pdu.sender().as_str())
+        .bind(MAX_STICKY_PER_SENDER)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "DELETE FROM soft_failed_sticky WHERE event_id IN (
+                SELECT s.event_id FROM soft_failed_sticky s JOIN events e ON e.event_id = s.event_id
+                WHERE s.room_id = ? AND s.expires_at > ?
+                ORDER BY ROW_NUMBER() OVER (
+                        PARTITION BY substr(e.sender, instr(e.sender, ':') + 1)
+                        ORDER BY e.stream_ordering DESC),
+                    e.stream_ordering DESC LIMIT -1 OFFSET ?)",
+        )
+        .bind(pdu.room_id().as_str())
+        .bind(now)
+        .bind(MAX_SOFT_FAILED_STICKY)
         .execute(conn)
         .await?;
         return Ok(());
@@ -138,24 +164,22 @@ impl SqliteStore {
     }
 
     /// Unexpired soft-failed sticky events for the next authorization check, oldest first.
-    pub async fn soft_failed_sticky_events(
+    pub async fn soft_failed_sticky_ids(
         &self,
         room_id: &RoomId,
         now: Ts,
-    ) -> Result<Vec<StoredEvent>> {
-        let query = format!(
-            "SELECT {EVENT_COLUMNS} FROM soft_failed_sticky s JOIN events e ON e.event_id = s.event_id
-             JOIN rooms r ON r.room_id = e.room_id WHERE s.room_id = ? AND s.expires_at > ?
-               AND e.soft_failed ORDER BY e.stream_ordering"
-        );
-        sqlx::query_as::<_, EventRow>(AssertSqlSafe(query))
-            .bind(room_id.as_str())
-            .bind(now)
-            .fetch_all(&self.readers)
-            .await?
-            .into_iter()
-            .map(StoredEvent::try_from)
-            .collect()
+    ) -> Result<Vec<OwnedEventId>> {
+        let ids = sqlx::query_scalar(
+            "SELECT e.event_id FROM soft_failed_sticky s JOIN events e ON e.event_id = s.event_id
+             WHERE s.room_id = ? AND s.expires_at > ? AND e.soft_failed
+             ORDER BY e.stream_ordering LIMIT ?",
+        )
+        .bind(room_id.as_str())
+        .bind(now)
+        .bind(MAX_SOFT_FAILED_STICKY)
+        .fetch_all(&self.readers)
+        .await?;
+        Ok(parse_ids(ids))
     }
 
     /// Place a newly authorized sticky event at a fresh live position, retaining its expiry.

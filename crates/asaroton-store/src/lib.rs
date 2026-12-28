@@ -706,12 +706,9 @@ pub trait EventStore: Send + Sync {
     /// Forget the sticky events that expired before `now`; returns how many.
     async fn prune_expired_sticky(&self, now: Ts) -> Result<u64>;
     /// The room's soft-failed sticky events that are still within their sticky time, oldest
-    /// first: to be checked again against the room's current state.
-    async fn soft_failed_sticky_events(
-        &self,
-        room_id: &RoomId,
-        now: Ts,
-    ) -> Result<Vec<StoredEvent>>;
+    /// first: to be checked again against the room's current state. Only so many are kept, of
+    /// one sender and of the room as a whole.
+    async fn soft_failed_sticky_ids(&self, room_id: &RoomId, now: Ts) -> Result<Vec<OwnedEventId>>;
     /// Accept a soft-failed sticky event after all (its authorising state changed): it gets a
     /// fresh place in the stream, as a newly arrived event would. `None` when it was no longer
     /// soft-failed.
@@ -815,17 +812,21 @@ pub trait EventStore: Send + Sync {
     /// The event at a stream position, outliers included (an invitation from another server).
     async fn event_at_stream_ordering(&self, stream_ordering: i64) -> Result<Option<StoredEvent>>;
     async fn get_events(&self, event_ids: &[OwnedEventId]) -> Result<Vec<StoredEvent>>;
+    /// How many bytes of JSON `get_events` would read for each of these events.
+    async fn event_sizes(&self, event_ids: &[OwnedEventId]) -> Result<Vec<(OwnedEventId, i64)>>;
     /// Take back the rejection of events that turn out to pass their checks after all: they
     /// had been rejected because something they depend on could not be obtained or verified
     /// at the time. Redactions that waited for them are applied. Returns how many rows changed.
     async fn clear_rejected(&self, event_ids: &[OwnedEventId]) -> Result<u64>;
-    /// The rejected events in a room's timeline (outliers are not part of it) that were
-    /// received at or after `received_since`, oldest first.
-    async fn rejected_timeline_events(
+    /// The rejected events in a room's timeline (outliers are not part of it) beyond the position
+    /// `after` that were received at or after `received_since`: the oldest `limit`, in order.
+    async fn rejected_timeline_ids(
         &self,
         room_id: &RoomId,
         received_since: Ts,
-    ) -> Result<Vec<StoredEvent>>;
+        after: StreamOrdering,
+        limit: usize,
+    ) -> Result<Vec<OwnedEventId>>;
     /// Note that an event was stored as rejected only because an auth event it cites could
     /// not be obtained, or was not stored because what it builds on could not, so that the check
     /// is tried again from `next_try_ts` on. An event that is listed already keeps its entry.
@@ -851,7 +852,7 @@ pub trait EventStore: Send + Sync {
     /// Count a failed try and set the time of the next one.
     async fn reschedule_awaiting_auth(&self, event_id: &EventId, next_try_ts: Ts) -> Result<()>;
     /// The listed events of a room that are stored, oldest first.
-    async fn events_set_aside(&self, room_id: &RoomId) -> Result<Vec<StoredEvent>>;
+    async fn set_aside_ids(&self, room_id: &RoomId) -> Result<Vec<OwnedEventId>>;
     /// Make the listed events of a room due now: something happened that may let them pass
     /// (the room was joined again, which brings in its state afresh).
     async fn hasten_awaiting_auth(&self, room_id: &RoomId, now: Ts) -> Result<()>;
@@ -2083,6 +2084,16 @@ pub(crate) fn pair_of_events((a, b): (String, String)) -> Result<(OwnedEventId, 
 pub(crate) fn decode_via(raw: String) -> Result<OwnedServerName> {
     raw.try_into()
         .map_err(|e| Error::Corrupt(format!("invite_state.via: {e}")))
+}
+
+/// Event IDs, each with the size of its event.
+pub(crate) fn sized(rows: Vec<(String, i64)>) -> Result<Vec<(OwnedEventId, i64)>> {
+    rows.into_iter()
+        .map(|(id, size)| {
+            let id = OwnedEventId::try_from(id).map_err(|e| Error::Corrupt(e.to_string()))?;
+            Ok((id, size))
+        })
+        .collect()
 }
 
 /// Build an `OwnedUserId`-keyed list from raw strings, skipping corrupt rows with a warning.

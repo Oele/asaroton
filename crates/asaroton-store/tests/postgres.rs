@@ -3710,18 +3710,18 @@ async fn a_rejection_is_taken_back_when_the_event_passes_later(pool: PgPool) {
     // An event that cites it was rejected in the timeline meanwhile.
     let reply = message("a reply in a thread", Some(&aside.event_id().to_owned()));
     let first = persist(reply.with_rejected(true), EventState::Existing(group)).await;
-    let listed = store.rejected_timeline_events(&room_id, 0).await.unwrap();
+    let rejected = async |since| {
+        let ids = store.rejected_timeline_ids(&room_id, since, i64::MIN, 10);
+        ids.await.unwrap()
+    };
     assert_eq!(
-        listed.iter().map(|e| e.event_id()).collect::<Vec<_>>(),
-        vec![reply.event_id()],
+        rejected(0).await,
+        [reply.event_id()],
         "the outlier is not part of the timeline"
     );
-    assert!(
-        store
-            .rejected_timeline_events(&room_id, now_ts() + 60_000)
-            .await
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        rejected(now_ts() + 60_000).await,
+        Vec::<OwnedEventId>::new()
     );
     assert_eq!(
         count("event_relations", reply.event_id().to_owned()).await,
@@ -3745,13 +3745,7 @@ async fn a_rejection_is_taken_back_when_the_event_passes_later(pool: PgPool) {
         count("event_relations", reply.event_id().to_owned()).await,
         1
     );
-    assert!(
-        store
-            .rejected_timeline_events(&room_id, 0)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert_eq!(rejected(0).await, Vec::<OwnedEventId>::new());
     let timeline = store
         .room_events_in_range(&room_id, 0, None, Direction::Forwards, 100)
         .await
@@ -3821,11 +3815,10 @@ async fn a_rejection_is_taken_back_when_the_event_passes_later(pool: PgPool) {
     );
     assert_eq!(count("event_search", third.event_id().to_owned()).await, 1);
 
-    // The room's listed events can be read with their events, and made due at once.
-    let set_aside = store.events_set_aside(&room_id).await.unwrap();
+    // The room's listed events can be read, and made due at once.
     assert_eq!(
-        set_aside.iter().map(|e| e.event_id()).collect::<Vec<_>>(),
-        vec![aside.event_id()]
+        store.set_aside_ids(&room_id).await.unwrap(),
+        [aside.event_id()]
     );
     store.hasten_awaiting_auth(&room_id, now).await.unwrap();
     assert_eq!(
@@ -6157,6 +6150,14 @@ mod members_by_server;
 #[sqlx::test(migrations = "./migrations")]
 async fn the_servers_of_a_room_are_those_of_its_members(pool: PgPool) {
     members_by_server::check(&PostgresStore::from_pool(pool)).await;
+}
+
+#[path = "fixtures/held_back.rs"]
+mod held_back;
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_room_holds_back_so_many_events(pool: PgPool) {
+    held_back::check(&PostgresStore::from_pool(pool)).await;
 }
 
 #[path = "fixtures/awaiting.rs"]

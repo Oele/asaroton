@@ -37,12 +37,8 @@ impl EventStore for SqliteStore {
         Self::prune_expired_sticky(self, now).await
     }
 
-    async fn soft_failed_sticky_events(
-        &self,
-        room_id: &RoomId,
-        now: Ts,
-    ) -> Result<Vec<StoredEvent>> {
-        Self::soft_failed_sticky_events(self, room_id, now).await
+    async fn soft_failed_sticky_ids(&self, room_id: &RoomId, now: Ts) -> Result<Vec<OwnedEventId>> {
+        Self::soft_failed_sticky_ids(self, room_id, now).await
     }
 
     async fn accept_soft_failed_sticky(&self, ev: &StoredEvent) -> Result<Option<StreamOrdering>> {
@@ -162,16 +158,22 @@ impl EventStore for SqliteStore {
         Self::get_events(self, event_ids).await
     }
 
+    async fn event_sizes(&self, event_ids: &[OwnedEventId]) -> Result<Vec<(OwnedEventId, i64)>> {
+        Self::event_sizes(self, event_ids).await
+    }
+
     async fn clear_rejected(&self, event_ids: &[OwnedEventId]) -> Result<u64> {
         Self::clear_rejected(self, event_ids).await
     }
 
-    async fn rejected_timeline_events(
+    async fn rejected_timeline_ids(
         &self,
         room_id: &RoomId,
         received_since: Ts,
-    ) -> Result<Vec<StoredEvent>> {
-        Self::rejected_timeline_events(self, room_id, received_since).await
+        after: StreamOrdering,
+        limit: usize,
+    ) -> Result<Vec<OwnedEventId>> {
+        Self::rejected_timeline_ids(self, room_id, received_since, after, limit).await
     }
 
     async fn await_auth(
@@ -202,8 +204,8 @@ impl EventStore for SqliteStore {
         Self::reschedule_awaiting_auth(self, event_id, next_try_ts).await
     }
 
-    async fn events_set_aside(&self, room_id: &RoomId) -> Result<Vec<StoredEvent>> {
-        Self::events_set_aside(self, room_id).await
+    async fn set_aside_ids(&self, room_id: &RoomId) -> Result<Vec<OwnedEventId>> {
+        Self::set_aside_ids(self, room_id).await
     }
 
     async fn hasten_awaiting_auth(&self, room_id: &RoomId, now: Ts) -> Result<()> {

@@ -63,6 +63,7 @@ STORE_TESTS = {
     "mysql::sessions::tests::classic_sessions_are_atomic_and_survive_reopen": ("sessions", False),
     "mysql::sessions::tests::oauth_sessions_survive_reopen": ("oauth_sessions", True),
     "mysql::state::tests::deep_branches_and_exact_state_keys": ("state", False),
+    "mysql::sticky::tests::a_room_holds_back_so_many_events": ("held_back", False),
     "mysql::sticky::tests::sticky_and_event_updates_survive_reopen": ("sticky", True),
     "mysql::tests::a_call_dropped_while_its_transaction_begins_leaves_the_connection_clean": ("begin", False),
     "mysql::tests::a_dropped_query_does_not_keep_its_connection": ("dropped", False),

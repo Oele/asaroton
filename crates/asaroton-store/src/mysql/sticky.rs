@@ -1,11 +1,11 @@
 //! Active and soft-failed sticky projections share the event's identity and first receipt time.
 use asaroton_core::{Pdu, canonical, sticky::Sticky};
-use ruma::{RoomId, ServerName};
+use ruma::{OwnedEventId, RoomId, ServerName};
 use sqlx::{MySql, Transaction};
 
 use super::{MySqlStore, events::EVENT_COLUMNS, streams};
-use crate::postgres::{EventRow, MAX_STICKY_PER_SENDER};
-use crate::{Result, StoredEvent, StreamOrdering, SyncStream, Ts, now_ts};
+use crate::postgres::{EventRow, MAX_SOFT_FAILED_STICKY, MAX_STICKY_PER_SENDER};
+use crate::{Result, StoredEvent, StreamOrdering, SyncStream, Ts, now_ts, parse_ids};
 
 #[cfg(test)]
 mod tests;
@@ -61,15 +61,41 @@ pub(super) async fn record_sticky(
         .bind(expires)
         .execute(&mut **tx)
         .await?;
-    if !soft_failed {
-        // LIMIT materializes the subquery before deleting overflow rows from its source.
+    // LIMIT materializes the subquery before deleting overflow rows from its source.
+    let table = if soft_failed {
+        "soft_failed_sticky"
+    } else {
+        "sticky_events"
+    };
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM {table} WHERE event_pk IN (SELECT event_pk FROM (
+            SELECT s.event_pk FROM {table} s JOIN events e ON e.id=s.event_pk AND e.room_pk=s.room_pk
+            WHERE s.room_pk=? AND e.sender=? AND s.expires_at>? ORDER BY e.stream_ordering DESC
+            LIMIT 18446744073709551615 OFFSET ?
+         ) overflow_rows)"
+    )))
+    .bind(room)
+    .bind(sender)
+    .bind(now)
+    .bind(MAX_STICKY_PER_SENDER)
+    .execute(&mut **tx)
+    .await?;
+    if soft_failed {
         sqlx::query(
-            "DELETE FROM sticky_events WHERE event_pk IN (SELECT event_pk FROM (
-                SELECT s.event_pk FROM sticky_events s JOIN events e ON e.id=s.event_pk AND e.room_pk=s.room_pk
-                WHERE s.room_pk=? AND e.sender=? AND s.expires_at>? ORDER BY e.stream_ordering DESC
-                LIMIT 18446744073709551615 OFFSET ?
-             ) overflow_rows)"
-        ).bind(room).bind(sender).bind(now).bind(MAX_STICKY_PER_SENDER).execute(&mut **tx).await?;
+            "DELETE FROM soft_failed_sticky WHERE event_pk IN (SELECT event_pk FROM (
+                SELECT s.event_pk FROM soft_failed_sticky s JOIN events e ON e.id=s.event_pk AND e.room_pk=s.room_pk
+                WHERE s.room_pk=? AND s.expires_at>?
+                ORDER BY ROW_NUMBER() OVER (
+                        PARTITION BY SUBSTRING(e.sender,LOCATE(0x3a,e.sender)+1)
+                        ORDER BY e.stream_ordering DESC),
+                    e.stream_ordering DESC LIMIT 18446744073709551615 OFFSET ?
+             ) overflow_rows)",
+        )
+        .bind(room)
+        .bind(now)
+        .bind(MAX_SOFT_FAILED_STICKY)
+        .execute(&mut **tx)
+        .await?;
     }
     Ok(())
 }
@@ -110,17 +136,25 @@ impl MySqlStore {
             .fetch_all(&self.pool).await?.into_iter().map(StoredEvent::try_from).collect()
     }
 
-    pub async fn soft_failed_sticky_events(
+    pub async fn soft_failed_sticky_ids(
         &self,
         room: &RoomId,
         now: Ts,
-    ) -> Result<Vec<StoredEvent>> {
+    ) -> Result<Vec<OwnedEventId>> {
         let room = room.as_str().as_bytes();
-        sqlx::query_as::<_,EventRow>(sqlx::AssertSqlSafe(format!(
-            "SELECT {EVENT_COLUMNS} FROM soft_failed_sticky s JOIN events e ON e.id=s.event_pk AND e.room_pk=s.room_pk
+        let ids = sqlx::query_scalar(
+            "SELECT CONVERT(e.event_id USING utf8mb4) FROM soft_failed_sticky s
+             JOIN events e ON e.id=s.event_pk AND e.room_pk=s.room_pk
              JOIN rooms r ON r.id=s.room_pk WHERE r.room_hash=UNHEX(SHA2(?,256)) AND r.room_id=?
-             AND s.expires_at>? AND e.soft_failed ORDER BY e.stream_ordering"
-        ))).bind(room).bind(room).bind(now).fetch_all(&self.pool).await?.into_iter().map(StoredEvent::try_from).collect()
+             AND s.expires_at>? AND e.soft_failed ORDER BY e.stream_ordering LIMIT ?",
+        )
+        .bind(room)
+        .bind(room)
+        .bind(now)
+        .bind(MAX_SOFT_FAILED_STICKY)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(parse_ids(ids))
     }
 
     pub async fn prune_expired_sticky(&self, now: Ts) -> Result<u64> {
