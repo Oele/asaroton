@@ -127,12 +127,16 @@ pub async fn run(config: Config, args: ImportArgs) -> anyhow::Result<()> {
 
 async fn import(config: &Config, args: &ImportArgs) -> anyhow::Result<()> {
     let store = crate::server::connect_postgres_store(config).await?;
+    asaroton_store::claim_database(&*store, &config.server_name).await?;
     let dst = store.pool().clone();
     let src = PgPoolOptions::new()
         .max_connections(4)
         .connect(&args.from)
         .await
         .context("connecting to the Synapse database")?;
+    if !args.only_server_keys {
+        check_source(&src, &config.server_name).await?;
+    }
     let existing: i64 = sqlx::query("SELECT count(*) FROM users")
         .fetch_one(&dst)
         .await?
@@ -195,6 +199,24 @@ async fn import(config: &Config, args: &ImportArgs) -> anyhow::Result<()> {
     println!("import finished");
     imp.src.close().await;
     imp.dst.close().await;
+    Ok(())
+}
+
+/// That Synapse is the server that this one is to be: the accounts keep their names.
+async fn check_source(src: &PgPool, name: &ruma::ServerName) -> anyhow::Result<()> {
+    let server: Option<String> = sqlx::query_scalar(
+        "SELECT substr(name, strpos(name, ':') + 1) FROM users
+          ORDER BY CASE WHEN substr(name, strpos(name, ':') + 1) = $1 THEN 0 ELSE 1 END LIMIT 1",
+    )
+    .bind(name.as_str())
+    .fetch_optional(src)
+    .await?;
+    if let Some(server) = server.filter(|server| server != name.as_str()) {
+        anyhow::bail!(
+            "the accounts in the Synapse database are of the server \"{server}\", but the \
+             configuration has server_name = \"{name}\"; a server cannot change its name"
+        );
+    }
     Ok(())
 }
 

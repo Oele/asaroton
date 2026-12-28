@@ -25,6 +25,20 @@ in isolation with a fresh database, the same `server_name` and the matching file
 `pg_restore`, start the restored server and compare its public signing key and key ID with
 the original. Check that an existing session works and a known upload downloads unchanged.
 
+### The name of the server
+
+`server_name` is part of every account, room and event, so it cannot change. The database notes
+it at the first start. Asaroton refuses to start with a `server_name` that differs from it, even
+in one capital, and the message says what the name has to be. Before this was noted, the accounts
+tell. As long as there are no accounts, a mistake in the name can still be corrected.
+
+A database that was used under a wrong name for a while can have accounts of both names, and the
+wrong one noted. With the server stopped, correct the note:
+
+```sql
+UPDATE server_settings SET value = 'example.org' WHERE name = 'server_name';
+```
+
 ## Upgrading an existing Asaroton database
 
 Before deploying, compare the database's recorded versions with the candidate binary's

@@ -310,3 +310,12 @@ async fn a_guest_becomes_an_ordinary_user() {
     let (_dir, store, _pool) = database().await;
     guest_upgrade::check(&store).await;
 }
+
+#[path = "fixtures/whose_database.rs"]
+mod whose_database;
+
+#[tokio::test]
+async fn a_database_is_for_one_server() {
+    let (_dir, store, _pool) = database().await;
+    whose_database::check(&store).await;
+}

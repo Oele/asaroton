@@ -291,3 +291,15 @@ async fn a_guest_becomes_an_ordinary_user() {
     guest_upgrade::check(&db).await;
     db.close().await;
 }
+
+#[path = "../../../tests/fixtures/whose_database.rs"]
+mod whose_database;
+
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_whose_database_test"]
+async fn a_database_is_for_one_server() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    let db = MySqlStore::connect(&url, 4).await.unwrap();
+    whose_database::check(&db).await;
+    db.close().await;
+}

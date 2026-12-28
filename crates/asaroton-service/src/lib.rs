@@ -223,6 +223,7 @@ impl std::fmt::Debug for Services {
 impl Services {
     /// Wire up the services. The store must already be migrated.
     pub async fn new(config: Config, store: DynStore) -> Result<Arc<Self>> {
+        asaroton_store::claim_database(&*store, &config.server_name).await?;
         let signing_key = signing::load_or_create_signing_key(&*store).await?;
         let config = Arc::new(config);
         store.set_server_name(&config.server_name);

@@ -63,6 +63,15 @@ crate::experimental::experimental_store!(
     writer,
     " ON CONFLICT (user_id) DO UPDATE SET msc3881=EXCLUDED.msc3881"
 );
+crate::server_name::server_name_store!(
+    SqliteStore,
+    Sqlite,
+    readers,
+    writer,
+    " ON CONFLICT (name) DO UPDATE SET value=EXCLUDED.value",
+    "substr(user_id,instr(user_id,':')+1)",
+    ("", "")
+);
 crate::admin_media::impl_admin_media!(
     SqliteStore,
     Sqlite,

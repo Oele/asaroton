@@ -70,6 +70,15 @@ crate::experimental::experimental_store!(
     pool,
     " ON CONFLICT (user_id) DO UPDATE SET msc3881=EXCLUDED.msc3881"
 );
+crate::server_name::server_name_store!(
+    PostgresStore,
+    Postgres,
+    pool,
+    pool,
+    " ON CONFLICT (name) DO UPDATE SET value=EXCLUDED.value",
+    "substr(user_id,strpos(user_id,':')+1)",
+    ("", "")
+);
 crate::admin_media::impl_admin_media!(
     PostgresStore,
     Postgres,
