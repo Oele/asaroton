@@ -51,6 +51,7 @@ pub mod mysql;
 pub mod postgres;
 mod redactions;
 pub use redactions::{RedactionReach, RedactionRule};
+mod replaced;
 mod room_receipts;
 mod room_rows;
 #[cfg(feature = "sqlite")]

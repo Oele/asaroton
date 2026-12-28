@@ -5,6 +5,7 @@ use ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId, events::StateEventType};
 use sqlx::{PgConnection, Row};
 
 use super::{EVENT_COLUMNS, EventRow, PostgresStore};
+use crate::replaced::{GroupRow, Key, StateGroups, find_replaced};
 use crate::room_rows::NOT_LEAVING;
 use crate::{
     CurrentStateDelta, CurrentStateEntry, Error, Result, StateDelta, StateGroupId, StateStore,
@@ -32,21 +33,70 @@ const STATE_AT_GROUP: &str = "
     FROM chain JOIN state_groups_state s ON s.state_group = chain.id
     ORDER BY s.event_type, s.state_key, chain.dist ASC";
 
-/// For each event back along the groups to the first that sets its key. The groups are looked up
-/// one by one: a join could read the whole table at every step.
-const REPLACED_STATE: &str = "
-    WITH RECURSIVE walk (event_id, event_type, state_key, here, found) AS (
-        SELECT e.event_id, e.event_type, e.state_key, own.prev_group, NULL::text
-        FROM events e JOIN state_groups own ON own.id = e.state_group
-        WHERE e.event_id = ANY($1) AND e.state_key IS NOT NULL
-        UNION ALL
-        SELECT w.event_id, w.event_type, w.state_key,
-               (SELECT g.prev_group FROM state_groups g WHERE g.id = w.here),
-               (SELECT s.event_id FROM state_groups_state s
-                WHERE s.state_group = w.here AND s.event_type = w.event_type AND s.state_key = w.state_key)
-        FROM walk w WHERE w.found IS NULL AND w.here IS NOT NULL
+/// The groups back from one, with what they set of some keys (see [`StateGroups::back`]), looked up
+/// with [`SET_BY_KEY`] or [`SET_BY_GROUP`]. Each group is looked up by itself, and so is what it sets:
+/// a join could read the whole table at every step.
+fn groups_back(set: &str) -> String {
+    format!(
+        "WITH RECURSIVE way (id, prev_group, distance) AS (
+            SELECT id, prev_group, 1 FROM state_groups WHERE id = $1
+            UNION ALL
+            SELECT w.prev_group, (SELECT g.prev_group FROM state_groups g WHERE g.id = w.prev_group), w.distance + 1
+            FROM way w WHERE w.prev_group IS NOT NULL AND w.distance < $2
+         )
+         SELECT w.distance, w.id, w.prev_group, s.event_type, s.state_key, s.event_id
+         FROM way w LEFT JOIN LATERAL ({set}) s ON TRUE
+         WHERE s.event_id IS NOT NULL OR w.id = ANY($5) OR w.prev_group IS NULL OR w.distance = $2
+         ORDER BY w.distance"
     )
-    SELECT event_id, found FROM walk WHERE found IS NOT NULL";
+}
+
+/// Each key in each group: for a few keys. A group can hold every member of a large room.
+const SET_BY_KEY: &str = "
+    SELECT want.event_type, want.state_key, found.event_id
+    FROM UNNEST($3::text[], $4::text[]) want (event_type, state_key) CROSS JOIN LATERAL (
+        SELECT here.event_id FROM state_groups_state here WHERE here.state_group = w.id
+            AND here.event_type = want.event_type AND here.state_key = want.state_key
+        OFFSET 0
+    ) found";
+/// All that a group sets, which mostly is one event. `IS TRUE` keeps the keys out of the choice of an
+/// index: with an array of them a small table was read whole for each group.
+const SET_BY_GROUP: &str = "
+    SELECT here.event_type, here.state_key, here.event_id
+    FROM state_groups_state here WHERE here.state_group = w.id
+        AND ((here.event_type, here.state_key) IN (SELECT * FROM UNNEST($3::text[], $4::text[]))) IS TRUE
+    OFFSET 0";
+/// Up to how many keys are looked up one by one.
+const FEW_KEYS: usize = 4;
+
+#[async_trait]
+impl StateGroups for PgConnection {
+    async fn back(
+        &mut self,
+        from: StateGroupId,
+        keys: &[Key],
+        waiting: &[StateGroupId],
+        most: i32,
+    ) -> Result<Vec<GroupRow>> {
+        let (types, state_keys): (Vec<&str>, Vec<&str>) = keys
+            .iter()
+            .map(|(ty, key)| (ty.as_str(), key.as_str()))
+            .unzip();
+        let sql = groups_back(if keys.len() > FEW_KEYS {
+            SET_BY_GROUP
+        } else {
+            SET_BY_KEY
+        });
+        Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(from)
+            .bind(most)
+            .bind(types)
+            .bind(state_keys)
+            .bind(waiting)
+            .fetch_all(self)
+            .await?)
+    }
+}
 
 /// The state of a room holds that room's events only: refuses when `group` is of another room,
 /// or one of `ids` an event of another room. An event that is not stored yet is the one being
@@ -314,11 +364,16 @@ impl StateStore for PostgresStore {
         event_ids: &[OwnedEventId],
     ) -> Result<HashMap<OwnedEventId, OwnedEventId>> {
         let ids: Vec<&str> = event_ids.iter().map(|id| id.as_str()).collect();
-        let rows: Vec<(String, String)> = sqlx::query_as(REPLACED_STATE)
-            .bind(ids)
-            .fetch_all(&self.pool)
-            .await?;
-        rows.into_iter().map(crate::pair_of_events).collect()
+        let mut conn = self.pool.acquire().await?;
+        let asked = sqlx::query_as(
+            "SELECT e.event_id, e.event_type, e.state_key, own.prev_group
+             FROM events e JOIN state_groups own ON own.id = e.state_group
+             WHERE e.event_id = ANY($1) AND e.state_key IS NOT NULL AND own.prev_group IS NOT NULL",
+        )
+        .bind(ids)
+        .fetch_all(&mut *conn)
+        .await?;
+        find_replaced(&mut *conn, asked).await
     }
 
     async fn create_state_group(

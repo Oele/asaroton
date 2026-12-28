@@ -123,12 +123,41 @@ async fn replaced(db: &dyn Store, room: &RoomId) {
     let mut found: Vec<_> = db.replaced_state(&all).await.unwrap().into_iter().collect();
     let mut expected = vec![
         (named.clone(), joined.clone()),
-        (left, named),
-        (apart, joined),
+        (left, named.clone()),
+        (apart, joined.clone()),
     ];
     found.sort_unstable();
     expected.sort_unstable();
     assert_eq!(found, expected);
+
+    // Further back than is looked at first, from two branches at once.
+    let mut group = group;
+    let mut notes = Vec::new();
+    for n in 0..100 {
+        let (note, next) = store(group, "org.example.note", &n.to_string(), json!({})).await;
+        notes.push(note);
+        group = next;
+    }
+    let back = json!({ "membership": "join", "displayname": "C" });
+    let (back, _) = store(group, member, "@a:b.test", back).await;
+    let (unset, next) = store(group, member, "@c:b.test", json!({ "membership": "join" })).await;
+    group = next;
+    let (second, _) = store(group, "m.room.topic", "", json!({ "topic": "b" })).await;
+    let (_, side) = store(there, "org.example.note", "side", json!({})).await;
+    let aside = json!({ "membership": "join", "displayname": "D" });
+    let (aside, _) = store(side, member, "@a:b.test", aside).await;
+    let expected = [(back, named), (second, topic), (aside, joined)];
+    let mut expected = std::collections::HashMap::from(expected);
+    let mut all: Vec<_> = expected.keys().chain([&unset]).cloned().collect();
+    assert_eq!(db.replaced_state(&all).await.unwrap(), expected);
+    // And for more keys at once.
+    for (n, note) in notes.into_iter().enumerate().take(10) {
+        let (again, next) = store(group, "org.example.note", &n.to_string(), json!({})).await;
+        group = next;
+        all.push(again.clone());
+        expected.insert(again, note);
+    }
+    assert_eq!(db.replaced_state(&all).await.unwrap(), expected);
 }
 
 /// Each write of a room's state is noted with the keys that it writes, whatever the state groups
