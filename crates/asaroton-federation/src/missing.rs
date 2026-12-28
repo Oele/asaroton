@@ -34,7 +34,7 @@ use crate::{
     client::{MAX_SMALL_LONG_RESPONSE_BYTES, REQUEST_TIMEOUT},
     policy::AskedAhead,
     receive::{
-        AUTH_MISS_TTL, Arrival, Lacking, LeftOut, auth_event_ids, event_object, is_join_via,
+        AUTH_MISS_TTL, Arrival, Lacking, LeftOut, auth_event_ids, is_join_via, room_event_object,
     },
 };
 
@@ -372,7 +372,8 @@ impl Federation {
         Ok(chain
             .into_iter()
             .filter_map(|raw| {
-                let event = Pdu::from_canonical(event_object(raw.get()).ok()?, rules).ok()?;
+                let event = room_event_object(raw.get(), rules).ok()?;
+                let event = Pdu::from_canonical(event, rules).ok()?;
                 Some((event.event_id().to_owned(), raw))
             })
             .collect())

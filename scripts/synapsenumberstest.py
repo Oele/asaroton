@@ -9,7 +9,7 @@ an ordinary message into the newer room:
 
   * the ordinary message arrives at once, and Synapse has to send nothing twice;
   * the to-device message arrives with the number as it was sent;
-  * the event is left out;
+  * the event arrives in its redacted form;
   * a to-device message of 3000 levels is left out, and what is sent after it arrives;
   * so does what is sent after the device keys of 9 MB of five devices.
 
@@ -225,7 +225,7 @@ def run(hs):
 
 
 # What is here of an event with such a number.
-OLD_EVENT = None
+OLD_EVENT = {}
 
 
 def missing():

@@ -20,7 +20,7 @@ use crate::{
     Federation, Result,
     keys::KeySource,
     missing::oldest_first,
-    receive::{Arrival, event_object, of_room},
+    receive::{Arrival, of_room, room_event_object},
     sender::servers_except_self,
 };
 
@@ -285,7 +285,7 @@ impl Federation {
             resp.pdus
                 .iter()
                 .take(limit)
-                .map(|raw| event_object(raw.get()))
+                .map(|raw| room_event_object(raw.get(), &rules))
         };
         // What the answer reaches, going by all of it: one event in it that cannot be verified
         // is no end of the history.

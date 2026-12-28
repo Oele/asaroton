@@ -98,6 +98,38 @@ pub fn redact_pdu_because(
     Ok(redacted.with_rejected(pdu.rejected()))
 }
 
+/// Another server's event out of its JSON text. Rooms of versions 1 to 5 can have numbers in it that
+/// have no canonical form here. Where only content that a redaction removes has them, the event is
+/// taken redacted, as when its content does not match its hash: its ID and signatures are those of
+/// that form, so the room goes on.
+pub fn event_from_str(json: &str, rules: &RoomVersionRules) -> Result<CanonicalJsonObject> {
+    let refused = match canonical::from_str(json) {
+        Err(e) if !rules.authorization.strict_canonical_json => e,
+        read => return read,
+    };
+    let mut event: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json)?;
+    // Nothing goes by what another server says there.
+    event.remove("unsigned");
+    let mut without = Vec::new();
+    if let Some(serde_json::Value::Object(content)) = event.get_mut("content") {
+        for (key, value) in content {
+            if canonical::check(value, usize::MAX).is_err() {
+                *value = serde_json::Value::Null;
+                without.push(key.clone());
+            }
+        }
+    }
+    let mut event = canonical::from_json_value(event.into())?;
+    if !without.is_empty() {
+        redact_in_place(&mut event, rules, None)?;
+        let kept = event.get("content").and_then(|content| content.as_object());
+        if kept.is_some_and(|kept| without.iter().any(|key| kept.contains_key(key))) {
+            return Err(refused);
+        }
+    }
+    Ok(event)
+}
+
 /// Whether `pdu` is already in its redacted form: redacting it leaves its content as it is.
 /// A server serves an event it redacted in that form, and its content hash, which covers the
 /// original content, then no longer matches although nothing is wrong with the event.
@@ -119,7 +151,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::{SigningKey, room_version, signing};
+    use crate::{SigningKey, pdu::id_and_prev_events, room_version, signing};
 
     fn member(invite: &serde_json::Value) -> CanonicalJsonObject {
         let mut event = json!({
@@ -212,5 +244,72 @@ mod tests {
         ));
         other.insert("depth".into(), CanonicalJsonValue::Integer(3.into()));
         assert!(signing::verify_event(&keys, &other, &rules).is_err());
+    }
+
+    #[test]
+    fn numbers_without_a_canonical_form_go_with_the_content_that_has_them() {
+        let old = room_version::rules(&RoomVersionId::V5).unwrap();
+        let key = SigningKey::generate("1").unwrap();
+        let event = |kind: &str, content: &str| {
+            format!(
+                r#"{{"type":"{kind}","sender":"@a:example.org","room_id":"!r:example.org","state_key":"",
+                "content":{content},"depth":1,"origin_server_ts":1,"prev_events":[],"auth_events":[]}}"#
+            )
+        };
+        for (kind, content, kept) in [
+            ("m.room.message", r#"{"body":"a","ratio":1.5}"#, "{}"),
+            (
+                "m.room.message",
+                r#"{"body":"a","deep":[{"n":9007199254740992}]}"#,
+                "{}",
+            ),
+            (
+                "m.room.member",
+                r#"{"membership":"join","n":1e300}"#,
+                r#"{"membership":"join"}"#,
+            ),
+            (
+                "m.room.message",
+                r#"{"body":"a","n":9007199254740991}"#,
+                r#"{"body":"a","n":9007199254740991}"#,
+            ),
+        ] {
+            // What a server signs is the redacted form.
+            let mut signed = canonical::from_str(&event(kind, kept)).unwrap();
+            key.hash_and_sign_event(server_name!("example.org"), &mut signed, &old)
+                .unwrap();
+            let mut given: serde_json::Value = serde_json::from_str(&event(kind, content)).unwrap();
+            for field in ["hashes", "signatures"] {
+                given[field] = signed[field].clone().into();
+            }
+            given["unsigned"] = serde_json::json!({ "age": 1.5 });
+            let given = given.to_string();
+            let read = event_from_str(&given, &old).unwrap();
+            assert_eq!(
+                canonical::to_string(read["content"].as_object().unwrap()),
+                kept
+            );
+            assert_eq!(
+                Pdu::from_canonical(read.clone(), &old).unwrap().event_id(),
+                id_and_prev_events(&given, &old).unwrap().0
+            );
+            let keys = key.public_key_map(server_name!("example.org"));
+            assert!(matches!(
+                signing::verify_event(&keys, &read, &old),
+                Ok(Verified::All | Verified::Signatures)
+            ));
+            let strict = room_version::rules(&RoomVersionId::V6).unwrap();
+            assert!(event_from_str(&given, &strict).is_err());
+        }
+        for (kind, content) in [
+            ("m.room.power_levels", r#"{"ban":50.5}"#),
+            ("m.room.message", r#"{"n":1.5},"origin":1.5"#),
+            ("m.room.message", "[1.5]"),
+        ] {
+            assert!(
+                event_from_str(&event(kind, content), &old).is_err(),
+                "{content}"
+            );
+        }
     }
 }

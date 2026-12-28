@@ -275,7 +275,11 @@ impl Federation {
             if !services.server_acl_allows(room_id, &row.origin).await? {
                 return Err(Error::FederationDenied(row.origin.clone()));
             }
-            let event = self.ask_for_event(&row.origin, &row.event_id).await;
+            let Some(room) = services.store.get_room(room_id).await? else {
+                return Err(Error::Rejected("the room is gone".into()));
+            };
+            let rules = room_version::rules(&room.room_version)?;
+            let event = self.ask_for_event(&row.origin, &row.event_id, &rules).await;
             if matches!(event, Err(Error::Transport(..) | Error::Discovery(..))) {
                 slow.insert(row.origin.clone());
             }

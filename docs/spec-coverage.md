@@ -66,6 +66,10 @@ State resolution for room version 1 is approximated: where the room's history ha
 newest state is taken instead of running the version 1 algorithm, which the state resolution
 library does not implement. Only rooms created with version 1 and never upgraded are affected;
 the server logs a warning when it comes to be in such a room and when the approximation is used.
+Room versions 1 to 5 do not hold events to canonical JSON, so theirs can have numbers with a fraction
+or beyond 2^53 - 1. Asaroton has no place for those: an event with one is taken in its redacted form
+where a redaction removes it, and left out where it does not (in `m.room.power_levels`, or outside
+the content).
 Experimental Complement packages
 still not targeted: faster joins as the joining server (MSC3902; Asaroton asks for the whole state, and answers partial-state joins as the resident server), owned state (MSC3757, needs the `org.matrix.msc3757.10`
 room version), MSC2836, MSC3389, MSC4242.

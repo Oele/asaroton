@@ -285,6 +285,17 @@ pub fn event_object(json: &str) -> Result<CanonicalJsonObject> {
     Ok(asaroton_core::canonical::from_str(json)?)
 }
 
+/// [`event_object`] for an event of a room with these `rules`.
+pub(crate) fn room_event_object(
+    json: &str,
+    rules: &RoomVersionRules,
+) -> Result<CanonicalJsonObject> {
+    if json.len() > MAX_EVENT_TEXT {
+        return Err(Error::Rejected(TOO_LARGE.into()));
+    }
+    Ok(redaction::event_from_str(json, rules)?)
+}
+
 const TOO_LARGE: &str = "the event is too large";
 
 /// The events of a transaction by room, in their order within each room. They stay text until
@@ -535,7 +546,11 @@ impl Federation {
                 _ => None,
             };
             for raw in pdus {
-                let obj = match event_object(raw.get()) {
+                let obj = match &rules {
+                    Some(rules) => room_event_object(raw.get(), rules),
+                    None => event_object(raw.get()),
+                };
+                let obj = match obj {
                     Ok(obj) => obj,
                     Err(e) => {
                         tracing::warn!(%origin, %room_id, error = %e, "leaving out a malformed event of a transaction");
@@ -1999,7 +2014,7 @@ impl Federation {
         delivery: &'static str,
         version: Option<&RoomVersionId>,
     ) -> Result<Pdu> {
-        let obj = event_object(raw)?;
+        let obj = room_event_object(raw, rules)?;
         let pdu = self
             .parse_and_verify_from(origin, obj, rules, delivery, version)
             .await?;
@@ -2011,10 +2026,11 @@ impl Federation {
         &self,
         origin: &ServerName,
         event_id: &ruma::EventId,
+        rules: &RoomVersionRules,
     ) -> Result<CanonicalJsonObject> {
         let request = get_event::v1::Request::new(event_id.to_owned());
         let answer = self.client.send_small(origin, request).await?;
-        event_object(answer.pdu.get())
+        room_event_object(answer.pdu.get(), rules)
     }
 
     /// `GET /event/{id}` from a server, verified.
@@ -2024,7 +2040,7 @@ impl Federation {
         event_id: &ruma::EventId,
         rules: &RoomVersionRules,
     ) -> Result<Pdu> {
-        let obj = self.ask_for_event(origin, event_id).await?;
+        let obj = self.ask_for_event(origin, event_id, rules).await?;
         let pdu = self
             .parse_and_verify_from(origin, obj, rules, "event", None)
             .await?;
@@ -2430,7 +2446,11 @@ impl Federation {
             let event = Pdu::from_canonical(given.clone(), rules)?;
             Ok((event, given))
         };
-        let (event, given) = match self.ask_for_event(origin, event_id).await.and_then(read) {
+        let (event, given) = match self
+            .ask_for_event(origin, event_id, rules)
+            .await
+            .and_then(read)
+        {
             Ok(read) => read,
             Err(e @ (Error::Core(_) | Error::Rejected(_))) => {
                 tracing::info!(%event_id, %origin, error = %e, "an event at a gap changes no state: it cannot be read");
@@ -2576,7 +2596,7 @@ impl Federation {
         missing.sort_by_cached_key(|id| self.state_lacks.contains_key(id));
         let mut results = futures::stream::iter(missing)
             .map(|id: OwnedEventId| async move {
-                let result = self.ask_for_event(origin, &id).await;
+                let result = self.ask_for_event(origin, &id, rules).await;
                 (id, result)
             })
             .buffer_unordered(STATE_FETCH_PARALLEL);

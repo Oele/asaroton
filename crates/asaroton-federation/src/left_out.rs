@@ -36,7 +36,7 @@ use crate::{
     Error, Federation, Result,
     join::{MAX_ASKING, auth_events_first, is_join},
     keys::KeySource,
-    receive::{auth_event_ids, event_object},
+    receive::{auth_event_ids, event_object, room_event_object},
     recheck::delay_after,
 };
 
@@ -302,7 +302,7 @@ impl Federation {
             .into_iter()
             .flat_map(|(part, in_state)| part.into_iter().map(move |raw| (raw, in_state)))
         {
-            let read = event_object(raw.get());
+            let read = room_event_object(raw.get(), &rules);
             let read = read.and_then(|event| Ok(Pdu::from_canonical(event, &rules)?));
             if let Ok(event) = read {
                 let silent = Vec::new();

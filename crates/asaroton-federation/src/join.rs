@@ -172,7 +172,7 @@ fn private_join_members(
 }
 
 fn read_event(raw: &str, rules: &RoomVersionRules) -> Option<Pdu> {
-    let event = crate::receive::event_object(raw).ok()?;
+    let event = crate::receive::room_event_object(raw, rules).ok()?;
     Pdu::from_canonical(event, rules).ok()
 }
 
@@ -812,7 +812,7 @@ impl Federation {
     ) -> Option<Pdu> {
         // Nothing in here waits any more, and there can be tens of thousands of these.
         tokio::task::yield_now().await;
-        let obj = match crate::receive::event_object(raw) {
+        let obj = match crate::receive::room_event_object(raw, rules) {
             Ok(obj) => obj,
             Err(e) => {
                 tracing::warn!(%room_id, %server, error = %e, "leaving out a malformed event of the join response");
