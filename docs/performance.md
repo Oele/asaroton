@@ -103,7 +103,8 @@ What changes a room is judged by the few state events that matter for it: the po
 rules, the membership of the sender. Asaroton reads those, and finds what an event changes from the
 state group before it, so that neither depends on how many members the room has. The servers in a
 room come from an index. Only where the state is not known from the event before does it still read
-all of it: after a gap that another server fills, or where branches meet for the first time.
+all of it: for the first event of another server after a start or after our own users changed the
+state, after a gap that another server fills, or where branches meet for the first time.
 
 Measured in a generated room with 130,000 members on 2,000 servers, release builds, on a machine that
 was busy with other work (load average 15-61 on 16 cores). Before is the version from before any of
@@ -112,7 +113,7 @@ this for the first row (e04fd3b), and the one that had only the first row's part
 | | PostgreSQL, before | after | SQLite, before | after |
 |---|---|---|---|---|
 | A message or a setting of our own users | 3.3-5.3 s | 13-42 ms | 3.5-4.3 s | 11-59 ms |
-| A message of another server, one after the other | 3.6-7.8 s | 17-39 ms | not measured | not measured |
+| A message of another server that follows another one | 3.6-7.8 s | 17-39 ms | not measured | not measured |
 | 12 messages of other servers that are 2 behind | 69-98 s | 15-17 s | 99-100 s | 16-17 s |
 | The same, 8 behind | 75-95 s | 22-27 s | 111-131 s | 27-28 s |
 
