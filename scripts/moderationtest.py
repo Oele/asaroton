@@ -35,6 +35,8 @@ a session from there too.
   works and is suspended too, as is her OAuth session. Of two delayed events she scheduled before, the message is not
   sent (it ends with `M_USER_SUSPENDED`) and the emptied call membership is. Lifted, she can
   send, join and change her name again.
+- Deactivated: Carol's OpenID tokens vouch for nobody any more, also not when the account is
+  activated again.
 
 Needs what scripts/fedlab.py needs. Takes about twenty seconds.
 
@@ -187,7 +189,7 @@ def run(hs, peers):
     other_admin, _ = admin_register("admin2")
     alice, a = hs.register("alice")
     bob, b = hs.register("bob")
-    carol, _ = hs.register("carol")
+    carol, of_carol = hs.register("carol")
     nobody = f"@nobody:{SERVER_NAME}"
 
     # Bob's rooms: Alice may redact in the first.
@@ -440,6 +442,19 @@ def run(hs, peers):
     check(hs.req("PUT", f"/_matrix/client/v3/profile/{q(alice)}/displayname", {"displayname": "Alice"}, a)[0] == 200, "changes her name")
     check(hs.req("PUT", f"/_matrix/client/v3/rooms/{q(room)}/typing/{q(alice)}", {"typing": True, "timeout": 3000}, a)[0] == 200, "types")
     check(caps(a).get("m.set_displayname") == {"enabled": True}, "and her capabilities say so")
+
+    print("-- deactivated")
+    carols = f"/_matrix/client/v3/user/{q(carol)}/openid/request_token"
+    tokens = [ok(*hs.req("POST", carols, {}, of_carol), "Carol's OpenID token")["access_token"] for _ in range(2)]
+    check([userinfo(token) for token in tokens] == [(200, {"sub": carol})] * 2, "Carol's OpenID tokens vouch for her")
+    ok(*hs.req("POST", f"/_synapse/admin/v1/deactivate/{q(carol)}", {}, adm), "deactivation")
+    got = [userinfo(token)[0] for token in tokens]
+    check(got == [401] * 2, f"not when her account is deactivated ({got})")
+    rows = lambda user: int(query(f"SELECT count(*) FROM openid_tokens WHERE user_id = '{user}'")[0][0])
+    check((rows(carol), rows(alice) > 0) == (0, True), f"they went with the account ({rows(carol)}), and nobody else's did")
+    ok(*hs.req("PUT", f"/_synapse/admin/v2/users/{q(carol)}", {"deactivated": False, "password": "pwpwpwpw"}, adm), "reactivation")
+    got = [userinfo(token)[0] for token in tokens]
+    check(got == [401] * 2, f"nor when she has it back ({got})")
 
 
 if __name__ == "__main__":

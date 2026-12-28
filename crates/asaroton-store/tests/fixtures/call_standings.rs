@@ -287,12 +287,20 @@ pub(crate) async fn check(db: &dyn Store) {
 
     devices(db, room, group).await;
 
+    for (token, user) in [("of ann", ann), ("of ben", ben), ("Of ben", ben)] {
+        (db.add_openid_token(token, user, None, None, 50).await).unwrap();
+    }
     db.deactivate_account(ben, false, &[]).await.unwrap();
     let deactivated = RtcStanding {
         is_deactivated: true,
         ..good(of_ben)
     };
     assert_eq!(one("ben").await, deactivated);
+    let mut valid = Vec::new();
+    for token in ["of ann", "of ben", "Of ben"] {
+        valid.push(db.openid_token_owner(token, 49).await.unwrap().is_some());
+    }
+    assert_eq!(valid, [true, false, false]);
 
     // A room that is being removed has no members, however much of it is there still.
     db.remove_room(other).await.unwrap();

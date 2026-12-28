@@ -69,6 +69,18 @@ impl MySqlStore {
                     .execute(&mut *tx)
                     .await?;
             }
+            // Looked up first: a deletion by user would lock everybody's.
+            let openid_tokens: Vec<i64> =
+                sqlx::query_scalar("SELECT id FROM openid_tokens WHERE user_id=?")
+                    .bind(user.as_str().as_bytes())
+                    .fetch_all(&mut *tx)
+                    .await?;
+            for id in openid_tokens {
+                sqlx::query("DELETE FROM openid_tokens WHERE id=?")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
             if erase {
                 mark_erased(&mut tx, user).await?;
             }

@@ -13,8 +13,8 @@ pub const OPENID_TOKEN_LIFETIME: Duration = Duration::from_hours(1);
 
 impl Services {
     /// Issues an `OpenID` token for the user, for as long as the device that asked for it is there.
-    /// `audience` is the address of the service the
-    /// token is for, if the client said so; the services it is shown at can look at it.
+    /// `audience` is the address of the service the token is for, if the client said so; the
+    /// services it is shown at can look at it.
     pub async fn create_openid_token(
         &self,
         user_id: &UserId,
@@ -29,9 +29,10 @@ impl Services {
         Ok(token)
     }
 
-    /// The owner of one of this server's `OpenID` tokens, if it is valid: not expired, its
-    /// device not signed out, and its account neither locked (v1.12) nor suspended (v1.13), whose tokens prove nothing to
-    /// widgets, integration managers or calls' SFUs while it lasts.
+    /// The owner of one of this server's `OpenID` tokens, if it is valid: not expired, its device
+    /// not signed out, and its account not deactivated, and neither locked (v1.12) nor suspended
+    /// (v1.13), whose tokens prove nothing to widgets, integration managers or calls' SFUs while
+    /// it lasts.
     pub async fn openid_token_owner(&self, token: &str) -> Result<Option<OpenIdOwner>> {
         let Some(owner) = self.store.openid_token_owner(token, now_ts()).await? else {
             return Ok(None);
@@ -40,7 +41,7 @@ impl Services {
             .store
             .get_user(&owner.user_id)
             .await?
-            .is_none_or(|u| !u.is_locked && !u.is_suspended);
+            .is_none_or(|u| !u.is_deactivated && !u.is_locked && !u.is_suspended);
         Ok(usable.then_some(owner))
     }
 
