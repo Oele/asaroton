@@ -27,6 +27,10 @@ pub const SNAPSHOT_FORMAT: u32 = 1;
 /// the last few events; this is for a file that was left behind long ago.
 const MOST_RESUMED: i64 = 50_000;
 
+/// How long an event waits for those before it in its room to be queued. One of them that the
+/// database refused is tried again within that time.
+const TURN_WITHIN: Duration = Duration::from_secs(10);
+
 /// How long the deletion of a room waits for the events of the room to be queued.
 const ROOM_WITHIN: Duration = Duration::from_secs(30);
 
@@ -83,6 +87,34 @@ impl FanOut {
     pub fn stored(&self, at: i64) {
         let mut state = self.owner.inner.state.lock();
         state.newest = state.newest.max(at);
+    }
+
+    /// Returns when the events of the same room that were stored before this one are in the
+    /// queues, or have taken too long. A server that gets an event before those it builds on
+    /// asks for them, and refuses it when the room has been deleted here in the meantime.
+    pub async fn turn(&self) {
+        let mut changes = self.owner.changes();
+        let earlier = async {
+            while self.is_after_another() {
+                if changes.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        if tokio::time::timeout(TURN_WITHIN, earlier).await.is_err() {
+            tracing::warn!(
+                "an event goes to the other servers before one that was stored before it: that one takes too long"
+            );
+        }
+    }
+
+    fn is_after_another(&self) -> bool {
+        let state = self.owner.inner.state.lock();
+        let Some((_, Some(room))) = state.open.get(&self.number) else {
+            return false;
+        };
+        let mut before = state.open.range(..self.number);
+        before.any(|(_, (_, other))| other.as_ref() == Some(room))
     }
 }
 
@@ -293,6 +325,29 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_events_of_a_room_are_queued_in_the_order_they_were_stored() {
+        let (a, b) = (room_id!("!a:x.test"), room_id!("!b:x.test"));
+        let fan_outs = FanOuts::default();
+        let first = fan_outs.begin(a);
+        let of_b = fan_outs.begin(b);
+        let (second, third) = (fan_outs.begin(a), fan_outs.begin(a));
+        let at_once = Duration::from_millis(10);
+        let waits = async |of: &FanOut| tokio::time::timeout(at_once, of.turn()).await.is_err();
+        assert!(!waits(&first).await && !waits(&of_b).await);
+        assert!(waits(&second).await && waits(&third).await);
+        // One that is not stored after all does not end the wait for the one before it.
+        drop(second);
+        assert!(waits(&third).await);
+        drop(first);
+        assert!(!waits(&third).await);
+        // One that hangs holds up the others for a while only.
+        let start = tokio::time::Instant::now();
+        let (fourth, fifth) = (fan_outs.begin(a), fan_outs.begin(a));
+        tokio::join!(fourth.turn(), fifth.turn());
+        assert_eq!(start.elapsed().as_secs(), TURN_WITHIN.as_secs());
     }
 
     #[test]
