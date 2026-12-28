@@ -433,6 +433,16 @@ async fn a_write_waits_for_its_own_row_only() {
     for server in [server, busy] {
         db.set_destination_state(server, &failing).await.unwrap();
     }
+    // Something to prune, and something of the busy one beside it.
+    let gone = server_name!("gone.test");
+    let typing = serde_json::json!({"edu_type": "m.typing", "content": {}});
+    let to = [gone.to_owned(), busy.to_owned()];
+    db.enqueue_edu(&to, &typing).await.unwrap();
+    let down = DestinationState {
+        failure_ts: Some(1),
+        ..DestinationState::default()
+    };
+    db.set_destination_state(gone, &down).await.unwrap();
     for file in ["file", "busy"] {
         let file = MediaInfo {
             server_name: server.to_owned(),
@@ -491,7 +501,7 @@ async fn a_write_waits_for_its_own_row_only() {
         db.delete_pushers_of_others(user, "app", "mine")
             .await
             .unwrap();
-        assert_eq!(db.prune_dead_outbox(0).await.unwrap(), 0);
+        assert_eq!(db.prune_dead_outbox(2).await.unwrap(), 1);
     };
     tokio::time::timeout(Duration::from_secs(10), writes)
         .await
