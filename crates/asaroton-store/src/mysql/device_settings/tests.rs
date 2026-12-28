@@ -353,7 +353,9 @@ async fn verify(db: &MySqlStore) {
             streams.device_lists,
             streams.account_data
         ),
-        (3, 1, ignore.stream_id + 1)
+        // After the owner's key: a dehydrated device that is new, one that is gone, and the one in
+        // its place. The uploads that failed have no news.
+        (3, 4, ignore.stream_id + 1)
     );
     assert_eq!(
         store.get_push_rules(user).await.unwrap(),
@@ -364,7 +366,7 @@ async fn verify(db: &MySqlStore) {
             .device_list_changes_since(ruma::user_id!("@viewer:lab.test"), 0, streams.device_lists)
             .await
             .unwrap(),
-        [user.to_owned()]
+        [user, user_id!("@recovery:local.test")]
     );
     let rows = store
         .to_device_messages(user, phone, 0, streams.to_device, 8)
