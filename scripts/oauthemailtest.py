@@ -216,8 +216,9 @@ def run(hs, maildir):
           f"by name there are ten tries of their own, and then it says so ({tried})")
     unknown, other_times = wrong_passwords(hs, meta, client_id, "nobody@example.org")
     check(known == unknown, f"wrong passwords are answered alike for a known and an unknown address ({known[0]}, {known[12]}, {known[-1]}; {unknown[12]}, {unknown[-1]})")
-    check(all(1 <= t < 1.9 for t in times + other_times),
-          f"and after the same time ({[round(t, 2) for t in times]}, {[round(t, 2) for t in other_times]})")
+    # The answer waits for the next whole second when the password took longer than one to check.
+    check(all(t >= 1 and t % 1 < 0.9 for t in times + other_times),
+          f"and after whole seconds ({[round(t, 2) for t in times]}, {[round(t, 2) for t in other_times]})")
     time.sleep(7)
     status, data = hs.req("POST", API + "/login", email_login)
     check(status == 200, "and some seconds later it is accepted")
