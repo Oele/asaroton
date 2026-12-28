@@ -3,6 +3,8 @@
 
 use std::{fmt::Write as _, path::Path};
 
+use asaroton_service::rtc::TOKEN_TTL_SECS;
+
 use crate::config::{Config, LivekitConfig, SfuConfig};
 
 const WEBHOOK_PATH: &str = "/_matrix/client/unstable/io.element.msc4195/rtc/livekit/sfu_webhook";
@@ -63,6 +65,16 @@ fn render_with(config: &Config, config_path: &Path, webhook: bool) -> anyhow::Re
             yaml_str(&lk.api_key),
             yaml_str(&webhook_url)
         )?;
+        if sfu.token_revocation {
+            out.push_str(&token_revocation_section());
+        } else if lk.url.is_some() {
+            eprintln!(
+                "warning: with rtc.livekit.url set, clients reach the SFU without asaroton in \
+                 between, and it takes the tokens of whoever was removed from a call until they \
+                 run out; with livekit-server 1.14 or newer set token_revocation = true in \
+                 [rtc.livekit.sfu]"
+            );
+        }
     }
     out.push_str("room:\n  auto_create: true\n");
     if let Some(turn) = lk.turn.as_ref().filter(|t| t.enabled) {
@@ -101,6 +113,15 @@ fn render_with(config: &Config, config_path: &Path, webhook: bool) -> anyhow::Re
         }
     }
     Ok(out)
+}
+
+/// Tokens from before a removal are refused for as long as they would be valid, and somewhat
+/// longer: the SFU allows for clocks that differ by a minute.
+fn token_revocation_section() -> String {
+    format!(
+        "token_revocation:\n  enabled: true\n  ttl: {}s\n",
+        TOKEN_TTL_SECS + 120
+    )
 }
 
 /// A double-quoted YAML scalar.
@@ -178,6 +199,16 @@ mod tests {
              use_external_ip: false\n  node_ip: 203.0.113.7\n  advertise_internal_ip: false\n  \
              ips:\n    includes:\n      - \"192.0.2.4/32\"\n"
         );
+    }
+
+    #[test]
+    fn revoked_tokens_are_refused_for_as_long_as_they_would_be_valid() {
+        assert!(!SfuConfig::default().token_revocation);
+        let yaml = format!("keys:\n  k: s\n{}", token_revocation_section());
+        let conf = musivum::config::Config::new(&yaml, true).expect("LiveKit's configuration");
+        assert!(conf.token_revocation.enabled);
+        let hour_and_leeway = musivum::go::time::Duration::from_secs(TOKEN_TTL_SECS + 60);
+        assert!(conf.token_revocation.ttl > hour_and_leeway);
     }
 
     #[test]

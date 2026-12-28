@@ -170,6 +170,7 @@ mode = "word"
 # public_ip = "203.0.113.7"                 # or state it, when it is fixed: nothing to discover or fail
 # advertise_local_ips = false               # with public_ip: tell clients only that address (LAN via the router)
 # ips = ["192.168.1.10/32"]                 # media only on these addresses (skip docker, VPN, ...)
+# token_revocation = true                   # with a url above and livekit-server 1.14 or newer
 # [rtc.livekit.turn]                        # relay over TLS for clients whose UDP is blocked
 # domain = "matrix.example.org"             # defaults to the host of public_base_url
 # tls_port = 5349

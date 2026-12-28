@@ -294,6 +294,18 @@ async fn verify(db: &dyn RtcStore) -> Result<()> {
     Ok(())
 }
 
+#[path = "../../../tests/fixtures/call_standings.rs"]
+mod call_standings;
+
+#[tokio::test]
+#[ignore = "requires an empty, private MySQL 8.4 database named asaroton_call_standings_test"]
+async fn who_may_be_in_a_call() {
+    let url = std::env::var("ASAROTON_MYSQL_TEST_URL").unwrap();
+    let db = MySqlStore::connect(&url, 2).await.unwrap();
+    call_standings::check(&db).await;
+    db.close().await;
+}
+
 #[tokio::test]
 #[ignore = "requires a private Oracle MySQL 8.4 RTC database"]
 async fn rtc_state_survives_reopen() -> Result<()> {

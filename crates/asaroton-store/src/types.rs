@@ -995,6 +995,17 @@ pub struct RtcParticipant {
     pub issued_ts: i64,
 }
 
+/// What a participant's record says, with what the database has of its user now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RtcStanding {
+    pub participant: RtcParticipant,
+    pub is_joined: bool,
+    pub is_deactivated: bool,
+    pub is_locked: bool,
+    pub is_suspended: bool,
+    pub is_shadow_banned: bool,
+}
+
 /// A delayed leave event whose restarting the server took over from the client.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DelegatedLeave {

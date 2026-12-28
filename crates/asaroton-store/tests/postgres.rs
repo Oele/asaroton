@@ -6242,6 +6242,14 @@ async fn what_this_server_owes_the_others(pool: PgPool) {
     own_events::check(&PostgresStore::from_pool(pool)).await;
 }
 
+#[path = "fixtures/call_standings.rs"]
+mod call_standings;
+
+#[sqlx::test(migrations = "./migrations")]
+async fn who_may_be_in_a_call(pool: PgPool) {
+    call_standings::check(&PostgresStore::from_pool(pool)).await;
+}
+
 #[path = "fixtures/guest_upgrade.rs"]
 mod guest_upgrade;
 

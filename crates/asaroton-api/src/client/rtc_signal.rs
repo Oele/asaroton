@@ -8,17 +8,25 @@
 //! travels in one parameter). The SFU answers both with the same messages, so the correction
 //! of the TURN port applies to both. An SFU from before `/rtc/v1` answers 404 itself, and the
 //! client falls back to `/rtc`.
+//!
+//! Before any of these, and before an SFU in this process, [`admit`] looks whether the holder of
+//! the token may be in the call.
 
-use asaroton_service::rtc::signal::{SIGNAL_PATH, rewrite_turn_port};
+use asaroton_service::rtc::{
+    admission::Refusal,
+    signal::{SIGNAL_PATH, rewrite_turn_port},
+};
 use axum::{
     extract::{
-        RawQuery, State,
+        RawQuery, Request, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, HeaderValue, StatusCode, Uri, header::AUTHORIZATION},
+    middleware::Next,
     response::{IntoResponse, Response},
 };
 use futures::{SinkExt, StreamExt};
+use percent_encoding::percent_decode_str;
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
 
 use crate::AppState;
@@ -34,10 +42,75 @@ fn sfu_path(uri: &Uri) -> &str {
     uri.path().strip_prefix(SIGNAL_PATH).unwrap_or("/rtc")
 }
 
-/// The SFU takes a client's token from the `access_token` parameter or from the
-/// `Authorization` header. Browsers cannot set a header on a WebSocket and use the parameter;
-/// `LiveKit`'s native SDKs (Rust, and Android and iOS on top of it) send the header. The
-/// parameter travels with the query; this is the header, to be passed on as it came.
+/// The parameter that has the token when the `Authorization` header does not. Browsers cannot set
+/// a header on a WebSocket; `LiveKit`'s native SDKs (Rust, and Android and iOS on top of it) do.
+const TOKEN_PARAMETER: &str = "access_token";
+
+fn is_token(pair: &&str) -> bool {
+    let name = pair.split_once('=').map_or(*pair, |(name, _)| name);
+    percent_decode_str(name).eq(TOKEN_PARAMETER.bytes())
+}
+
+/// The token of a request, from where the SFU would take it: the header counts first.
+fn token_of(headers: &HeaderMap, uri: &Uri) -> Option<String> {
+    if let Some(header) = headers.get(AUTHORIZATION).filter(|h| !h.is_empty()) {
+        return Some(header.to_str().ok()?.strip_prefix("Bearer ")?.to_owned());
+    }
+    let pair = uri.query()?.split('&').find(is_token)?;
+    let (_, token) = pair.split_once('=')?;
+    Some(percent_decode_str(token).decode_utf8().ok()?.into_owned())
+}
+
+/// The address without the token.
+fn without_token(uri: &Uri) -> Option<Uri> {
+    let rest: Vec<&str> = uri.query()?.split('&').filter(|p| !is_token(p)).collect();
+    let mut parts = uri.clone().into_parts();
+    let path = uri.path();
+    let whole = if rest.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{path}?{}", rest.join("&"))
+    };
+    parts.path_and_query = Some(whole.parse().ok()?);
+    Uri::from_parts(parts).ok()
+}
+
+/// Lets a request go on to the SFU if the holder of its token may be in the call now. The token
+/// then goes on in the header alone: so the SFU takes the one that was looked at, and it is in no
+/// address, which could end up in a log.
+///
+/// `LiveKit`'s clients give up on a 401 or 403, also when they are connecting again. On a 503 they
+/// go on trying for a while, with growing pauses.
+pub async fn admit(State(app): State<AppState>, mut request: Request, next: Next) -> Response {
+    let admitted = match token_of(request.headers(), request.uri()) {
+        Some(token) => app.services.rtc_admit(&token).await.map(|()| token),
+        None => Err(Refusal::InvalidToken),
+    };
+    let header = admitted.and_then(|token| {
+        HeaderValue::try_from(format!("Bearer {token}")).map_err(|_| Refusal::InvalidToken)
+    });
+    match header {
+        Ok(mut header) => {
+            header.set_sensitive(true);
+            request.headers_mut().insert(AUTHORIZATION, header);
+            if let Some(uri) = without_token(request.uri()) {
+                *request.uri_mut() = uri;
+            }
+            next.run(request).await
+        }
+        Err(Refusal::InvalidToken) => (StatusCode::UNAUTHORIZED, "invalid token").into_response(),
+        Err(Refusal::Barred) => {
+            (StatusCode::FORBIDDEN, "you may not be in this call").into_response()
+        }
+        Err(Refusal::Unknown) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "whether you may be in this call cannot be looked up now",
+        )
+            .into_response(),
+    }
+}
+
+/// The header with the token, for the SFU.
 fn token_header(headers: &HeaderMap) -> Option<HeaderValue> {
     headers.get(AUTHORIZATION).cloned()
 }
@@ -83,7 +156,7 @@ pub async fn validate(
             (status, body).into_response()
         }
         Err(e) => {
-            tracing::warn!(error = %e, "SFU validate request failed");
+            tracing::warn!(error = %e.without_url(), "SFU validate request failed");
             StatusCode::BAD_GATEWAY.into_response()
         }
     }
@@ -187,6 +260,53 @@ async fn relay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_token_is_read_where_the_sfu_would_read_it() {
+        let token = |header: Option<&str>, query: &str| {
+            let mut headers = HeaderMap::new();
+            if let Some(header) = header {
+                headers.insert(AUTHORIZATION, header.parse().unwrap());
+            }
+            token_of(&headers, &format!("/rtc{query}").parse().unwrap())
+        };
+        assert_eq!(token(None, ""), None);
+        assert_eq!(token(None, "?sdk=js&access_token"), None);
+        assert_eq!(
+            token(None, "?access_token=a.b.c&sdk=js").as_deref(),
+            Some("a.b.c")
+        );
+        assert_eq!(
+            token(None, "?sdk=js&access%5Ftoken=a%2Eb.c").as_deref(),
+            Some("a.b.c")
+        );
+        assert_eq!(
+            token(None, "?access_token=one&access_token=two").as_deref(),
+            Some("one")
+        );
+        assert_eq!(
+            token(Some("Bearer a.b.c"), "?access_token=x").as_deref(),
+            Some("a.b.c")
+        );
+        assert_eq!(token(Some(""), "?access_token=x").as_deref(), Some("x"));
+        // As the SFU: a header of another kind is not passed over.
+        assert_eq!(token(Some("Basic abc"), "?access_token=x"), None);
+    }
+
+    #[test]
+    fn the_address_that_goes_on_has_no_token() {
+        let rest = |query: &str| {
+            let uri: Uri = format!("{SIGNAL_PATH}/rtc/v1{query}").parse().unwrap();
+            without_token(&uri).map(|uri| uri.to_string())
+        };
+        let with = |query: &str| Some(format!("{SIGNAL_PATH}/rtc/v1{query}"));
+        assert_eq!(rest(""), None);
+        assert_eq!(rest("?access_token=a.b.c"), with(""));
+        assert_eq!(
+            rest("?join_request=CgA%3D&access_token=a&x&access%5ftoken=b&protocol=16"),
+            with("?join_request=CgA%3D&x&protocol=16")
+        );
+    }
 
     #[test]
     fn a_token_in_the_authorization_header_goes_on_to_the_sfu() {
