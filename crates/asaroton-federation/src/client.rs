@@ -103,6 +103,12 @@ pub(crate) async fn unless_quiet<T>(
     came.map_err(|e| Error::Transport(destination.to_owned(), error_chain(&e)))
 }
 
+/// The `Retry-After` header, when it gives a number of seconds.
+pub(crate) fn retry_after(headers: &http::HeaderMap) -> Option<Duration> {
+    let seconds = headers.get(http::header::RETRY_AFTER)?.to_str().ok()?;
+    seconds.trim().parse().ok().map(Duration::from_secs)
+}
+
 /// Read a response body, giving up as soon as it is known to be larger than `max`: first by
 /// what the sender announces, then by what actually arrives. Nothing beyond the limit is
 /// kept in memory. With `quiet`, giving up as well when that long hardly anything comes.
@@ -434,14 +440,9 @@ impl FederationClient {
                 Some(MAX_TRANSACTION_RESPONSE_BYTES),
             )
             .await?;
-        let retry_after = headers
-            .get(http::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map(Duration::from_secs);
         Ok(TransactionReply {
             status,
-            retry_after,
+            retry_after: retry_after(&headers),
             body,
         })
     }

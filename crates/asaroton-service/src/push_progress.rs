@@ -6,7 +6,10 @@
 //! saves it every time it changed, for the case that it ends without a stop. The next process
 //! goes on from there ([`PushProgress::start`]).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    time::Duration,
+};
 
 use asaroton_store::StoredEvent;
 use ruma::OwnedUserId;
@@ -20,9 +23,9 @@ pub type PusherKey = (OwnedUserId, String, String);
 /// `snapshot_format_is_current` fails until this and its fingerprint change together.
 pub const SNAPSHOT_FORMAT: u32 = 1;
 
-/// An event older than this is not pushed any more by the process that finds it waiting: a
-/// deploy takes seconds, and after a longer stop a flood of old news helps nobody.
-pub const MAX_AGE_MS: i64 = 10 * 60 * 1000;
+/// A notification waits no longer than this for its gateway, also over a restart: a deploy takes
+/// seconds, and after a longer time a flood of old news helps nobody.
+pub const MAX_AGE: Duration = Duration::from_mins(10);
 
 /// How far back in the event stream the next process looks at most. What a stop leaves is in the
 /// last few events; this is for a file that was left behind long ago.
@@ -92,6 +95,8 @@ struct State {
     given_up: HashSet<PusherKey>,
     /// The worker has taken every event it was told of, after the last write.
     all_taken: bool,
+    /// The events that are still open are left for the next process, as the database is away.
+    rest_left: bool,
 }
 
 impl State {
@@ -116,8 +121,7 @@ impl State {
     /// Whether nothing is left to do that a stopping server waits for.
     fn idle(&self) -> bool {
         self.all_taken
-            && self.open.is_empty()
-            && self.catch_ups.is_empty()
+            && (self.rest_left || self.open.is_empty() && self.catch_ups.is_empty())
             && self.waiting.keys().all(|key| self.given_up.contains(key))
     }
 }
@@ -258,6 +262,10 @@ impl PushProgress {
     pub fn done(&self, at: i64) {
         self.change(|state| {
             state.open.remove(&at);
+            // What still waits of it has been queued again.
+            for positions in state.left_before.values_mut() {
+                positions.remove(&at);
+            }
             if at > state.upto {
                 state.seen.insert(at);
             }
@@ -310,6 +318,12 @@ impl PushProgress {
         });
     }
 
+    /// The server stops and the database is away: the events that are not done are for the next
+    /// process.
+    pub fn leave_rest(&self) {
+        self.change(|state| state.rest_left = true);
+    }
+
     /// Returns when a stopping server has done its writes: when the worker has nothing more to
     /// take after that, it says so with [`Self::all_taken`].
     pub async fn winding_up(&self) {
@@ -338,11 +352,12 @@ impl PushProgress {
     }
 }
 
-/// Whether an event that waited over a restart is too old to push: by when it came, or by when
-/// its sender says to have made it (older history can come at any time).
-pub fn too_old(ev: &StoredEvent, now: i64) -> bool {
+/// How much longer an event that waited over a restart is worth pushing, if it is: by when it
+/// came, or by when its sender says to have made it (older history can come at any time).
+pub fn time_left(ev: &StoredEvent, now: i64) -> Option<Duration> {
     let made = i64::from(ev.pdu.origin_server_ts().get());
-    now.saturating_sub(ev.received_ts.min(made)) > MAX_AGE_MS
+    let age = now.saturating_sub(ev.received_ts.min(made));
+    MAX_AGE.checked_sub(Duration::from_millis(u64::try_from(age).unwrap_or(0)))
 }
 
 #[cfg(test)]
@@ -438,6 +453,42 @@ mod tests {
     }
 
     #[test]
+    fn what_a_catch_up_has_dealt_with_is_not_left_again() {
+        let old = PushProgress::default();
+        old.start(100);
+        for at in [101, 102] {
+            old.queued(&key("slow"), at);
+            old.done(at);
+        }
+        let new = PushProgress::default();
+        new.restore(&old.snapshot(), 102).unwrap();
+        assert!(new.start(102).is_some());
+        new.queued(&key("slow"), 101);
+        new.done(101);
+        new.delivered(&key("slow"), 101);
+        // It ends before the catch-up is over.
+        let resume = next(&new, 102).unwrap();
+        assert_eq!(resume.waiting.keys().collect::<Vec<_>>(), [&102]);
+    }
+
+    #[tokio::test]
+    async fn a_stop_leaves_what_the_database_did_not_tell() {
+        let p = PushProgress::default();
+        p.start(100);
+        p.begin(101);
+        p.begin(102);
+        p.done(102);
+        p.all_taken();
+        p.leave_rest();
+        tokio::time::timeout(Duration::from_secs(5), p.run_dry())
+            .await
+            .unwrap();
+        let resume = next(&p, 102).unwrap();
+        assert_eq!((resume.from, resume.upto), (100, 100));
+        assert_eq!(resume.seen, HashSet::from([102]));
+    }
+
+    #[test]
     fn a_catch_up_moves_the_position_up_to_the_oldest_event_under_way() {
         let p = PushProgress::default();
         p.start(100);
@@ -500,10 +551,10 @@ mod tests {
         p.queued(&key("dead"), 101);
         p.done(101);
         p.give_up(&key("dead"));
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!dry.is_finished(), "one is still being sent");
         p.delivered(&key("quick"), 101);
-        tokio::time::timeout(std::time::Duration::from_secs(5), dry)
+        tokio::time::timeout(Duration::from_secs(5), dry)
             .await
             .unwrap()
             .unwrap();
