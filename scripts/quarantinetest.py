@@ -6,11 +6,21 @@ quarantined (as import-synapse does for media Synapse had quarantined). Afterwar
 and its thumbnail, cached or of a new size, answer 404 on the authenticated endpoints; another
 image is not affected.
 
+An administrator quarantines the media of a room: every file that an event of it names, also only in
+an edit or in the text of a formatted message, and also files of another server that nobody here has
+asked for yet. Those are not fetched afterwards. Without the quarantine they are, and look as they
+should.
+
     ASAROTON_BIN=target/debug/asaroton python3 scripts/quarantinetest.py
 """
 import json, struct, urllib.error, urllib.request, zlib
+from urllib.parse import quote
 
 from fedlab import SERVER_NAME, check, query, run_lab
+from ownsendreadtest import request
+from remotemediatest import SMALL
+from roomadminfedtest import admin
+from slowmediatest import Media, give
 
 
 def png(width, height, shade):
@@ -57,6 +67,50 @@ def run(hs, peers):
     check(st == 404, f"and the download ({st})")
     st, body = thumb(good)
     check(st == 200 and body[:4] == b"\x89PNG", f"another image is not affected ({st})")
+
+    # ---- the media of a room
+    _, operator = admin(hs)
+    elsewhere = Media(peers["mock"], give)
+    far = peers["mock"].name
+    api = "/_matrix/client/v3"
+    room = request(hs, "POST", api + "/createRoom", {"preset": "private_chat"}, token)["room_id"]
+
+    def send(txn, content):
+        request(hs, "PUT", f"{api}/rooms/{quote(room, safe='')}/send/m.room.message/{txn}", {"body": txn, **content}, token)
+
+    here = {name: upload(png(64, 48, shade)) for shade, name in enumerate(("shown", "edited", "inline", "elsewhere"), 3)}
+    uri = lambda name: f"mxc://{SERVER_NAME}/{here[name]}"
+    send("first", {"msgtype": "m.image", "url": uri("shown"), "info": {"thumbnail_url": f"mxc://{far}/small"}})
+    send("edit", {"msgtype": "m.text", "m.new_content": {"msgtype": "m.image", "body": "new", "url": uri("edited")}})
+    send("text", {"msgtype": "m.text", "format": "org.matrix.custom.html",
+                  "formatted_body": f'<img data-mx-emoticon src="{uri("inline")}"><img src="mxc://{far}/smile">'})
+    fetched = lambda mid, kind="download", size="": get(f"/_matrix/client/v1/media/{kind}/{far}/{mid}{size}")
+    st, body = fetched("smile")
+    check(st == 200 and body == SMALL, f"one file of another server is here ({st})")
+
+    listed = request(hs, "GET", f"/_synapse/admin/v1/room/{quote(room, safe='')}/media", None, operator)
+    check(set(listed["local"]) == {uri(name) for name in ("shown", "edited", "inline")}
+          and set(listed["remote"]) == {f"mxc://{far}/small", f"mxc://{far}/smile"}, f"all files of the room are listed ({listed})")
+    done = request(hs, "POST", f"/_synapse/admin/v1/room/{quote(room, safe='')}/media/quarantine", {}, operator)
+    check(done == {"num_quarantined": 5}, f"and quarantined ({done})")
+    answers = {name: download(mid)[0] for name, mid in here.items()}
+    check(answers == {"shown": 404, "edited": 404, "inline": 404, "elsewhere": 200}, f"none is served any more, and others are ({answers})")
+    before = len(elsewhere.asked)
+    answers = [fetched(mid)[0] for mid in ("small", "smile")] + [fetched("small", "thumbnail", "?width=32&height=32&method=crop")[0]]
+    check(answers == [404] * 3 and len(elsewhere.asked) == before, f"nor those of another server, which is not asked ({answers}, {elsewhere.asked[before:]})")
+    done = request(hs, "POST", f"/_synapse/admin/v1/media/quarantine/{far}/unseen", {}, operator)
+    st, _ = fetched("unseen")
+    check(st == 404 and len(elsewhere.asked) == before, f"nor a single one that nobody asked for before ({st}, {done})")
+    st, _ = hs.req("POST", f"/_synapse/admin/v1/media/quarantine/{SERVER_NAME}/unseen", {}, operator)
+    check(st == 404, f"a file that would have to be here and is not cannot be quarantined ({st})")
+
+    for mid in ("small", "unseen"):
+        request(hs, "POST", f"/_synapse/admin/v1/media/unquarantine/{far}/{mid}", {}, operator)
+    st, body = fetched("small", "thumbnail", "?width=32&height=32&method=crop")
+    check(st == 200 and body[:4] == b"\x89PNG", f"without the quarantine it can be seen, also small ({st})")
+    st, body = fetched("unseen")
+    kind = query("SELECT content_type FROM media WHERE media_id = 'unseen'")
+    check(st == 200 and body == SMALL and kind == [["image/png"]], f"and has its type ({st}, {kind})")
 
 
 if __name__ == "__main__":

@@ -19,13 +19,41 @@ use ruma::{
     },
 };
 
+use tokio::time::Instant;
+
 use crate::{Error, FederationConfig, Result, discovery::Discovery};
 
-/// Timeout for downloads.
-pub(crate) const LONG_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// Timeout for ordinary federation requests. Joins and state fetches use a longer one.
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const LONG_TIMEOUT: Duration = Duration::from_secs(180);
+/// How long a request may take in all, and how long it may go on without bringing anything.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Patience {
+    pub(crate) whole: Duration,
+    pub(crate) quiet: Option<Duration>,
+}
+
+impl From<Duration> for Patience {
+    fn from(whole: Duration) -> Self {
+        Self { whole, quiet: None }
+    }
+}
+
+/// For the files of other servers. Another server may wait 20 s for a file that is still being
+/// uploaded there (the specification's `timeout_ms`), so it is given somewhat longer.
+pub(crate) const FOR_MEDIA: Patience = Patience {
+    whole: LONG_TIMEOUT,
+    quiet: Some(Duration::from_secs(30)),
+};
+/// ... from the endpoint without authentication, which is asked second.
+const FOR_LEGACY_MEDIA: Patience = Patience {
+    whole: Duration::from_secs(120),
+    ..FOR_MEDIA
+};
+
+/// Fewer bytes than this count as nothing, where [`Patience::quiet`] is looked at.
+const LEAST_BROUGHT: usize = 64 * 1024;
+
 /// Timeout for `/send`. A busy server can take minutes over one transaction, and giving up
 /// early only means it sees the retry while it is still working on the first attempt.
 const TRANSACTION_TIMEOUT: Duration = Duration::from_secs(120);
@@ -59,17 +87,39 @@ pub struct TransactionReply {
     pub body: bytes::Bytes,
 }
 
+/// What a request brings, unless it brings nothing until `quiet`.
+pub(crate) async fn unless_quiet<T>(
+    destination: &ServerName,
+    quiet: Option<Instant>,
+    coming: impl Future<Output = reqwest::Result<T>>,
+) -> Result<T> {
+    let came = match quiet {
+        None => coming.await,
+        Some(at) => (tokio::time::timeout_at(at, coming).await).map_err(|_| {
+            let why = "it brings nothing, or hardly anything".to_owned();
+            Error::Transport(destination.to_owned(), why)
+        })?,
+    };
+    came.map_err(|e| Error::Transport(destination.to_owned(), error_chain(&e)))
+}
+
+/// The `Retry-After` header, when it gives a number of seconds.
+pub(crate) fn retry_after(headers: &http::HeaderMap) -> Option<Duration> {
+    let seconds = headers.get(http::header::RETRY_AFTER)?.to_str().ok()?;
+    seconds.trim().parse().ok().map(Duration::from_secs)
+}
+
 /// Read a response body, giving up as soon as it is known to be larger than `max`: first by
 /// what the sender announces, then by what actually arrives. Nothing beyond the limit is
-/// kept in memory.
+/// kept in memory. With `quiet`, giving up as well when that long hardly anything comes.
 pub(crate) async fn read_body(
     destination: &ServerName,
     mut resp: reqwest::Response,
     max: Option<usize>,
+    quiet: Option<Duration>,
 ) -> Result<bytes::Bytes> {
-    let transport = |e: reqwest::Error| Error::Transport(destination.to_owned(), error_chain(&e));
     let Some(max) = max else {
-        return resp.bytes().await.map_err(transport);
+        return unless_quiet(destination, None, resp.bytes()).await;
     };
     let too_large = || Error::TooLarge(destination.to_owned(), max);
     if resp
@@ -79,21 +129,32 @@ pub(crate) async fn read_body(
         return Err(too_large());
     }
     let mut body = bytes::BytesMut::new();
-    while let Some(chunk) = resp.chunk().await.map_err(transport)? {
+    let end = || quiet.map(|quiet| Instant::now() + quiet);
+    let (mut until, mut brought) = (end(), 0);
+    while let Some(chunk) = unless_quiet(destination, until, resp.chunk()).await? {
         if body.len() + chunk.len() > max {
             return Err(too_large());
         }
         body.extend_from_slice(&chunk);
+        brought += chunk.len();
+        if brought >= LEAST_BROUGHT {
+            (until, brought) = (end(), 0);
+        }
     }
     Ok(body.freeze())
 }
 
 /// The beginning of an error answer, at most [`MAX_ERROR_BODY_BYTES`] of it; the rest is not
-/// read. A transport error while reading ends it early.
-pub(crate) async fn read_error_body(mut resp: reqwest::Response) -> String {
+/// read. A transport error while reading ends it early, and so does `quiet`.
+pub(crate) async fn read_error_body(
+    destination: &ServerName,
+    mut resp: reqwest::Response,
+    quiet: Option<Duration>,
+) -> String {
+    let until = quiet.map(|quiet| Instant::now() + quiet);
     let mut body = Vec::new();
     while body.len() < MAX_ERROR_BODY_BYTES {
-        let Ok(Some(chunk)) = resp.chunk().await else {
+        let Ok(Some(chunk)) = unless_quiet(destination, until, resp.chunk()).await else {
             break;
         };
         let room = MAX_ERROR_BODY_BYTES - body.len();
@@ -317,7 +378,7 @@ impl FederationClient {
             destination,
             &resolved,
             http_req,
-            REQUEST_TIMEOUT,
+            REQUEST_TIMEOUT.into(),
             Some(MAX_RESPONSE_BYTES),
         )
         .await
@@ -343,9 +404,9 @@ impl FederationClient {
         .await
     }
 
-    /// Like [`Self::send_long`], refusing a response body of more than `max_body` bytes
-    /// (media downloads: the size of what comes back is the remote server's choice).
-    pub async fn send_bounded<R>(
+    /// Like [`Self::send`] for a file, refusing a response body of more than `max_body` bytes:
+    /// the size of what comes back is the remote server's choice.
+    pub(crate) async fn send_for_media<R>(
         &self,
         destination: &ServerName,
         request: R,
@@ -356,7 +417,7 @@ impl FederationClient {
         R::PathBuilder: FedPath,
         R::EndpointError: std::fmt::Debug,
     {
-        self.send_with_timeout(destination, request, LONG_TIMEOUT, Some(max_body))
+        self.send_with_timeout(destination, request, FOR_MEDIA, Some(max_body))
             .await
     }
 
@@ -375,18 +436,13 @@ impl FederationClient {
                 destination,
                 &resolved,
                 http_req,
-                TRANSACTION_TIMEOUT,
+                TRANSACTION_TIMEOUT.into(),
                 Some(MAX_TRANSACTION_RESPONSE_BYTES),
             )
             .await?;
-        let retry_after = headers
-            .get(http::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map(Duration::from_secs);
         Ok(TransactionReply {
             status,
-            retry_after,
+            retry_after: retry_after(&headers),
             body,
         })
     }
@@ -395,7 +451,7 @@ impl FederationClient {
         &self,
         destination: &ServerName,
         request: R,
-        timeout: Duration,
+        patience: impl Into<Patience>,
         max_body: Option<usize>,
     ) -> Result<R::IncomingResponse>
     where
@@ -405,7 +461,7 @@ impl FederationClient {
     {
         let resolved = self.discovery.resolve(destination).await?;
         let http_req = self.signed(destination, &resolved, request)?;
-        self.dispatch::<R>(destination, &resolved, http_req, timeout, max_body)
+        self.dispatch::<R>(destination, &resolved, http_req, patience.into(), max_body)
             .await
     }
 
@@ -424,7 +480,13 @@ impl FederationClient {
         let resolved = self.discovery.resolve(destination).await?;
         let http_req = self.signed(destination, &resolved, request)?;
         let (status, _, body) = self
-            .exchange(destination, &resolved, http_req, timeout, Some(max_body))
+            .exchange(
+                destination,
+                &resolved,
+                http_req,
+                timeout.into(),
+                Some(max_body),
+            )
             .await?;
         if !status.is_success() {
             return Err(Error::RemoteError {
@@ -467,7 +529,7 @@ impl FederationClient {
         destination: &ServerName,
         resolved: &crate::discovery::Resolved,
         http_req: http::Request<Vec<u8>>,
-        timeout: Duration,
+        patience: Patience,
         max_body: Option<usize>,
     ) -> Result<R::IncomingResponse>
     where
@@ -475,7 +537,7 @@ impl FederationClient {
         R::EndpointError: std::fmt::Debug,
     {
         let (status, headers, bytes) = self
-            .exchange(destination, resolved, http_req, timeout, max_body)
+            .exchange(destination, resolved, http_req, patience, max_body)
             .await?;
         if !status.is_success() {
             return Err(Error::RemoteError {
@@ -506,7 +568,7 @@ impl FederationClient {
         destination: &ServerName,
         resolved: &crate::discovery::Resolved,
         http_req: http::Request<Vec<u8>>,
-        timeout: Duration,
+        patience: Patience,
         max_body: Option<usize>,
     ) -> Result<(http::StatusCode, http::HeaderMap, bytes::Bytes)> {
         let (parts, body) = http_req.into_parts();
@@ -514,27 +576,37 @@ impl FederationClient {
         let mut req = self
             .http
             .request(parts.method.clone(), parts.uri.to_string())
-            .timeout(timeout)
+            .timeout(patience.whole)
             .body(body);
         for (k, v) in &parts.headers {
             req = req.header(k, v);
         }
         req = req.header(http::header::HOST, &resolved.host_header);
-        let resp = match req.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                self.discovery.invalidate(destination).await;
-                return Err(Error::Transport(destination.to_owned(), error_chain(&e)));
-            }
-        };
+        let resp = self.answer(destination, req, patience.quiet).await?;
         let status = resp.status();
         let headers = resp.headers().clone();
         let bytes = if status.is_success() {
-            read_body(destination, resp, max_body).await?
+            read_body(destination, resp, max_body, patience.quiet).await?
         } else {
-            bytes::Bytes::from(read_error_body(resp).await)
+            bytes::Bytes::from(read_error_body(destination, resp, patience.quiet).await)
         };
         Ok((status, headers, bytes))
+    }
+
+    /// Sends a request and gives the beginning of the answer. A server that does not answer may
+    /// have moved.
+    async fn answer(
+        &self,
+        destination: &ServerName,
+        request: reqwest::RequestBuilder,
+        quiet: Option<Duration>,
+    ) -> Result<reqwest::Response> {
+        let until = quiet.map(|quiet| Instant::now() + quiet);
+        let answer = unless_quiet(destination, until, request.send()).await;
+        if answer.is_err() {
+            self.discovery.invalidate(destination).await;
+        }
+        answer
     }
 
     /// A signed request with a JSON body to an endpoint ruma does not model, returning the
@@ -589,10 +661,10 @@ impl FederationClient {
             return Err(Error::RemoteError {
                 server: destination.to_owned(),
                 status,
-                body: read_error_body(resp).await,
+                body: read_error_body(destination, resp, None).await,
             });
         }
-        let bytes = read_body(destination, resp, Some(MAX_JSON_VALUE_RESPONSE_BYTES)).await?;
+        let bytes = read_body(destination, resp, Some(MAX_JSON_VALUE_RESPONSE_BYTES), None).await?;
         serde_json::from_slice(&bytes)
             .map_err(|e| Error::Protocol(format!("{destination}: bad JSON: {e}")))
     }
@@ -622,16 +694,16 @@ impl FederationClient {
             return Err(Error::RemoteError {
                 server: destination.to_owned(),
                 status,
-                body: read_error_body(resp).await,
+                body: read_error_body(destination, resp, None).await,
             });
         }
-        let bytes = read_body(destination, resp, Some(MAX_KEY_RESPONSE_BYTES)).await?;
+        let bytes = read_body(destination, resp, Some(MAX_KEY_RESPONSE_BYTES), None).await?;
         serde_json::from_slice(&bytes)
             .map_err(|e| Error::Protocol(format!("{destination}: bad JSON: {e}")))
     }
 
     /// Unauthenticated GET of a binary resource: bytes, content type and disposition.
-    pub async fn get_bytes(
+    pub(crate) async fn get_bytes(
         &self,
         destination: &ServerName,
         path: &str,
@@ -643,14 +715,9 @@ impl FederationClient {
             .http
             .get(&url)
             .header(http::header::HOST, &resolved.host_header)
-            .timeout(LONG_REQUEST_TIMEOUT);
-        let resp = match req.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                self.discovery.invalidate(destination).await;
-                return Err(Error::Transport(destination.to_owned(), error_chain(&e)));
-            }
-        };
+            .timeout(FOR_LEGACY_MEDIA.whole);
+        let quiet = FOR_LEGACY_MEDIA.quiet;
+        let resp = self.answer(destination, req, quiet).await?;
         let status = resp.status();
         let content_type = resp
             .headers()
@@ -667,10 +734,10 @@ impl FederationClient {
             return Err(Error::RemoteError {
                 server: destination.to_owned(),
                 status,
-                body: read_error_body(resp).await,
+                body: read_error_body(destination, resp, quiet).await,
             });
         }
-        let bytes = read_body(destination, resp, Some(max_body)).await?;
+        let bytes = read_body(destination, resp, Some(max_body), quiet).await?;
         Ok((bytes.to_vec(), content_type, disposition))
     }
 

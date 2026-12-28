@@ -6560,3 +6560,11 @@ mod placed_outlier;
 async fn an_event_that_gets_its_place_later_is_found_there(pool: PgPool) {
     placed_outlier::check(&PostgresStore::from_pool(pool)).await;
 }
+
+#[path = "fixtures/whose_database.rs"]
+mod whose_database;
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_database_is_for_one_server(pool: PgPool) {
+    whose_database::check(&PostgresStore::from_pool(pool)).await;
+}

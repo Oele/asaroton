@@ -54,6 +54,8 @@ pub use redactions::{RedactionReach, RedactionRule};
 mod replaced;
 mod room_receipts;
 mod room_rows;
+mod server_name;
+pub use server_name::{ServerNameStore, claim_database};
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 mod state_changes;
@@ -117,6 +119,7 @@ pub trait UserStore:
     + BackgroundStore
     + EventResignStore
     + ForgetRedactedStore
+    + ServerNameStore
     + Send
     + Sync
 {

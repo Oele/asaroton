@@ -372,6 +372,10 @@ def accounts(server, there, left):
     request(server, "POST", "/pushers/set", a, {
         "kind": "http", "app_id": "org.example.app", "pushkey": "key", "app_display_name": "App", "lang": "en",
         "device_display_name": "Device", "data": {"url": "https://push.invalid/_matrix/push/v1/notify"}})
+    # Synapse takes one for mails only when it can send them.
+    sql(server, "INSERT INTO pushers SELECT (jsonb_populate_record(p, jsonb_build_object('id', p.id + 100, 'kind', 'email', 'app_id', 'm.email', "
+                "'pushkey', 'alice@example.org', 'data', '{}'))).* FROM pushers p WHERE p.app_id = 'org.example.app' "
+                f"AND p.user_name = '{left['alice']}'")
     sql(server, "UPDATE pushers SET enabled = false")
     status, answer = server.req("PUT", f"/_matrix/client/unstable/io.element.msc4306/rooms/{q(left['room'])}/thread/"
                                 f"{q(left['first'])}/subscription", {}, a)
@@ -647,7 +651,7 @@ def bring_over(source, data, kind, work, storages, left, key, resident):
     check(waiting[:1] and waiting[0].startswith("1. ") and waiting[1] == f"  {left['wendy'][0]}",
           f"{kind}: the import names the account that waits for approval ({waiting[:2]})")
     behind = done.stdout.partition("left behind in Synapse:\n")[2]
-    says = {what: what in behind for what in ("  1 phone numbers", "  1 copies of files of other servers",
+    says = {what: what in behind for what in ("  1 phone numbers", "  1 notifications by email", "  1 copies of files of other servers",
                                              "  1 links to accounts of the sign-in provider \"saml\"")}
     check(all(says.values()), f"{kind}: the import says what it left behind ({says})")
     script = Path(__file__).with_name("compare-synapse.py")

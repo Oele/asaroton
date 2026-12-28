@@ -661,10 +661,11 @@ pub fn routes(router: Router<AppState>) -> Router<AppState> {
         _,
         _,
     >(r, &[], media::download_v1_named);
-    let r = route::<c::authenticated_media::get_content_thumbnail::v1::Request, _, _>(
-        r,
-        media::thumbnail_v1,
-    );
+    let r = crate::router::route_raw::<
+        c::authenticated_media::get_content_thumbnail::v1::Request,
+        _,
+        _,
+    >(r, &[], media::thumbnail_v1);
     #[allow(deprecated)]
     let r = crate::router::route_raw::<c::media::get_content::v3::Request, _, _>(
         r,
@@ -678,7 +679,11 @@ pub fn routes(router: Router<AppState>) -> Router<AppState> {
         media::download_legacy_named,
     );
     #[allow(deprecated)]
-    let r = route::<c::media::get_content_thumbnail::v3::Request, _, _>(r, media::thumbnail_legacy);
+    let r = crate::router::route_raw::<c::media::get_content_thumbnail::v3::Request, _, _>(
+        r,
+        &[],
+        media::thumbnail_legacy,
+    );
     // e2ee keys & to-device
     // key backups
     let r = route::<c::backup::create_backup_version::v3::Request, _, _>(r, backup::create_version);

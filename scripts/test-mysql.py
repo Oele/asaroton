@@ -48,6 +48,7 @@ STORE_TESTS = {
     "mysql::receipts::tests::a_receipt_only_goes_forward": ("receipts_forward", False),
     "mysql::receipts::tests::receipt_publication_and_reads_survive_reopen": ("receipts", True),
     "mysql::redactions::tests::an_event_and_its_redaction_meet_in_any_order": ("redactions", False),
+    "mysql::registration::tests::a_database_is_for_one_server": ("whose_database", False),
     "mysql::registration::tests::a_guest_becomes_an_ordinary_user": ("guest_upgrade", False),
     "mysql::registration::tests::registration_evidence_survives_reopen": ("registration", True),
     "mysql::relations::tests::an_event_that_gets_its_place_later_is_found_there": ("placed", False),

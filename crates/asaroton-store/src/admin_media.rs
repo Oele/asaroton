@@ -1,8 +1,9 @@
 //! Durable moderation reports and administrative media metadata shared by all stores.
 use async_trait::async_trait;
+use ruma::UserId;
 use serde_json::Value;
 
-use crate::Result;
+use crate::{Result, Ts};
 
 #[derive(Clone, Debug)]
 pub struct ModerationReport {
@@ -92,6 +93,9 @@ pub struct UsageQuery<'a> {
 #[async_trait]
 pub trait AdminMediaStore: Send + Sync {
     async fn media_usage(&self, query: UsageQuery<'_>) -> Result<(Vec<Value>, i64)>;
+    /// The bytes of the files that `user` uploaded from `since` on and that are still here. A small
+    /// file counts for a block of the disk.
+    async fn uploaded_bytes(&self, user: &UserId, since: Ts) -> Result<u64>;
     async fn save_report(&self, report: &ModerationReport) -> Result<()>;
     async fn reports(
         &self,
@@ -189,6 +193,22 @@ macro_rules! impl_admin_media {
                     items.push(serde_json::json!({"user_id":r.try_get::<String,_>("uid")?,"displayname":r.try_get::<Option<String>,_>("dn")?, "media_count":r.try_get::<i64,_>("num")?,"media_length":r.try_get::<i64,_>("bytes")?}));
                 }
                 Ok((items, total))
+            }
+            async fn uploaded_bytes(
+                &self,
+                user: &ruma::UserId,
+                since: crate::Ts,
+            ) -> crate::Result<u64> {
+                let mut q = sqlx::QueryBuilder::<sqlx::$db>::new(concat!(
+                    "SELECT CAST(COALESCE(SUM(CASE WHEN size<4096 THEN 4096 ELSE size END),0) AS ",
+                    $cast,
+                    ") FROM media WHERE user_id="
+                ));
+                q.push_bind(user.as_str())
+                    .push(" AND uploaded_ts>=")
+                    .push_bind(since);
+                let bytes: i64 = q.build_query_scalar().fetch_one(&self.$read).await?;
+                Ok(u64::try_from(bytes).unwrap_or_default())
             }
             async fn save_report(&self, r: &crate::ModerationReport) -> crate::Result<()> {
                 let mut q = sqlx::QueryBuilder::<sqlx::$db>::new(

@@ -18,6 +18,8 @@ use std::{
     time::Duration,
 };
 
+use tokio::time::Instant;
+
 use crate::{Error, Result};
 
 const MAX_REDIRECTS: usize = 5;
@@ -293,22 +295,22 @@ impl Outbound {
     /// Fetch media from the URL a homeserver redirected us to (typically its CDN): a plain
     /// `GET` without our signature, bounded in time and size. Returns the bytes and the
     /// content type.
-    pub async fn media_location(
+    pub(crate) async fn media_location(
         &self,
         origin: &ruma::ServerName,
         url: &str,
         max_body: usize,
-        timeout: Duration,
+        patience: crate::client::Patience,
     ) -> Result<(Vec<u8>, String)> {
         let parsed = self
             .parse(url)
             .map_err(|e| Error::Protocol(format!("{origin}: unusable media location: {e}")))?;
-        let resp = self
+        let quiet = patience.quiet.map(|quiet| Instant::now() + quiet);
+        let asked = self
             .request(reqwest::Method::GET, parsed)
-            .timeout(timeout)
-            .send()
-            .await
-            .map_err(|e| Error::Transport(origin.to_owned(), crate::client::error_chain(&e)))?;
+            .timeout(patience.whole)
+            .send();
+        let resp = crate::client::unless_quiet(origin, quiet, asked).await?;
         let status = resp.status();
         let content_type = resp
             .headers()
@@ -316,7 +318,7 @@ impl Outbound {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("application/octet-stream")
             .to_owned();
-        let bytes = crate::client::read_body(origin, resp, Some(max_body)).await?;
+        let bytes = crate::client::read_body(origin, resp, Some(max_body), patience.quiet).await?;
         if !status.is_success() {
             return Err(Error::Protocol(format!(
                 "{origin}: media location answered {status}"

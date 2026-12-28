@@ -109,6 +109,11 @@ def run(hs, peers):
             return get(f"/_matrix/client/v1/media/thumbnail/{server}/{media_id}?width=32&height=32&method=crop", token)
         return get(f"/_matrix/client/v1/media/download/{server}/{media_id}", token)
 
+    def secured(headers):
+        """The headers that the specification recommends for all content."""
+        policy = headers.get("Content-Security-Policy") or ""
+        return headers.get("Cross-Origin-Resource-Policy") == "cross-origin" and policy.startswith("sandbox; default-src 'none';")
+
     def served(server, media_id, data, what):
         """Every legacy path answers 200: the file itself, or a PNG thumbnail."""
         results = []
@@ -118,7 +123,7 @@ def run(hs, peers):
                 good = st == 200 and body[:4] == b"\x89PNG"
             else:
                 good = st == 200 and body == data
-            good = good and headers.get("Cross-Origin-Resource-Policy") == "cross-origin"
+            good = good and secured(headers)
             if not good:
                 results.append(f"{name}: {st} {body if isinstance(body, dict) else ''}")
         check(not results, f"{what}: served over every legacy path {results}")
@@ -166,10 +171,11 @@ def run(hs, peers):
     new_id = upload(new)
     refused(SERVER_NAME, new_id, "frozen: an upload after the freeze")
     refused(SERVER_NAME, new_id, "the same with a token", token)
-    st, body, _ = authenticated(SERVER_NAME, new_id)
+    st, body, headers = authenticated(SERVER_NAME, new_id)
     check(st == 200 and body == new, f"which the authenticated endpoint serves ({st})")
-    st, body, _ = authenticated(SERVER_NAME, new_id, thumbnail=True)
+    st, body, of_thumbnail = authenticated(SERVER_NAME, new_id, thumbnail=True)
     check(st == 200 and body[:4] == b"\x89PNG", f"with its thumbnail ({st})")
+    check(secured(headers) and secured(of_thumbnail), f"both with the recommended headers ({dict(headers)})")
     refused(SERVER_NAME, new_id, "and the legacy endpoints still not, the thumbnail made now included")
 
     check(complete(pending_id, new) == 200, "an ID reserved before the freeze is uploaded to after it")

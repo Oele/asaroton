@@ -450,6 +450,14 @@ pub struct MediaConfig {
     /// starts keep that. A TOML date-time with an offset (`2026-12-01T00:00:00Z`).
     #[serde(default)]
     pub legacy_frozen_since: Option<toml::value::Datetime>,
+    /// The largest file that a user may upload, in MiB (100 by default). Clients are told.
+    #[serde(default = "default_max_upload_mib")]
+    pub max_upload_mib: u64,
+    /// How much a user may upload in a day, from midnight to midnight UTC, in MiB. 0, the default:
+    /// no limit. It does not hold for users whose requests are not limited either: those of an
+    /// application service with `rate_limited: false`, and accounts that an administrator freed.
+    #[serde(default)]
+    pub max_upload_per_day_mib: u64,
     /// The most the copies of other servers' media may take on disk, thumbnails included, in
     /// MiB; beyond it the copies fetched longest ago are removed, hourly, and fetched again
     /// when asked for. 0, the default: no limit. Without one, anyone on the server can fill the
@@ -462,6 +470,10 @@ pub struct MediaConfig {
     /// preview that is asked for again fetches its picture again.
     #[serde(default = "default_preview_pictures_max_mib")]
     pub preview_pictures_max_mib: u64,
+}
+
+fn default_max_upload_mib() -> u64 {
+    100
 }
 
 fn default_remote_cache_max_mib() -> u64 {
@@ -478,6 +490,8 @@ impl Default for MediaConfig {
             url_previews: true,
             legacy_unauthenticated: LegacyUnauthenticated::default(),
             legacy_frozen_since: None,
+            max_upload_mib: default_max_upload_mib(),
+            max_upload_per_day_mib: 0,
             remote_cache_max_mib: default_remote_cache_max_mib(),
             preview_pictures_max_mib: default_preview_pictures_max_mib(),
         }
@@ -957,6 +971,16 @@ impl Config {
         anyhow::ensure!(
             !self.registration.require_email || self.email.enabled,
             "registration.require_email requires email.enabled"
+        );
+        let media = &self.media;
+        anyhow::ensure!(
+            media.max_upload_mib > 0,
+            "media.max_upload_mib must be at least 1"
+        );
+        anyhow::ensure!(
+            media.max_upload_per_day_mib == 0
+                || media.max_upload_per_day_mib >= media.max_upload_mib,
+            "media.max_upload_per_day_mib must be at least media.max_upload_mib, or 0 for no limit"
         );
         if let Some(terms) = &self.registration.terms {
             anyhow::ensure!(

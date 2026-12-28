@@ -168,6 +168,11 @@ impl Services {
             .await
     }
 
+    /// Waits for the turn to add to this user's pushers, of which there are only so many.
+    pub(crate) async fn pushers_turn(&self, user_id: &UserId) -> TxnTurn {
+        self.txn_turns.take(format!("\npushers\n{user_id}")).await
+    }
+
     /// Waits for the turn to change this user's tags on a room, which are one value: who reads it,
     /// changes a tag and writes it back holds this meanwhile, and so does who replaces it.
     pub async fn room_tags_turn(&self, user_id: &UserId, room_id: &ruma::RoomId) -> TxnTurn {

@@ -10,10 +10,12 @@ use sha2::{Digest, Sha256};
 
 use crate::{Error, Result, Services, config::LegacyMedia};
 
-/// Maximum upload size in bytes.
-pub const MAX_UPLOAD_BYTES: u64 = 100 * 1024 * 1024;
-/// Fetches of other servers' media running at once; more wait their turn.
+/// The largest file of another server that is fetched, in bytes, whatever users here may upload.
+pub const MAX_REMOTE_BYTES: usize = 100 * 1024 * 1024;
+/// Fetches of other servers' media running at once (each up to that size in memory), and
+/// how many of them from one server; more wait their turn.
 pub const REMOTE_FETCHES_AT_ONCE: usize = 8;
+pub const REMOTE_FETCHES_AT_ONCE_PER_SERVER: usize = 5;
 /// How often the remote media cache is held to its size: hourly, and after a fetch once a
 /// minute or once a tenth of the limit was fetched, so that a burst does not wait an hour.
 const CACHE_CHECK_EVERY: std::time::Duration = std::time::Duration::from_hours(1);
@@ -71,6 +73,15 @@ impl From<MediaFile> for ServedMedia {
             filename: file.filename,
         }
     }
+}
+
+/// What a request says of the file that it uploads.
+#[derive(Clone, Copy, Debug)]
+pub struct Announced<'a> {
+    pub content_type: Option<&'a str>,
+    pub filename: Option<&'a str>,
+    /// Its size, if the request says that; otherwise zero.
+    pub at_least: u64,
 }
 
 /// A media file ready to serve.
@@ -296,28 +307,48 @@ impl Services {
 
     /// Store an upload, which is written to disk as it arrives: only a small piece of it is in
     /// memory, however long its sender takes (tracker #526). With `media_id` set, completes a
-    /// previously reserved ID. `at_least` is the size the request says the file has, if it does.
+    /// previously reserved ID. With `limited`, the user can upload only so much in a day, if the server has such a limit.
     pub async fn upload_media<B, E>(
         &self,
         user: &UserId,
         media_id: Option<String>,
-        content_type: Option<&str>,
-        filename: Option<&str>,
-        at_least: u64,
+        said: Announced<'_>,
+        limited: bool,
         file: impl futures::Stream<Item = std::result::Result<B, E>> + Send,
     ) -> Result<OwnedMxcUri>
     where
         B: AsRef<[u8]> + Send,
         E: std::fmt::Display + Send,
     {
+        let Announced {
+            content_type,
+            filename,
+            at_least,
+        } = said;
         // What can be refused is refused before the file is sent.
-        if at_least > MAX_UPLOAD_BYTES {
+        if at_least > self.config.max_upload {
             return Err(upload_too_large());
         }
         if let Some(id) = &media_id {
             self.reserved_media(user, id).await?;
         }
-        let arrived = ArrivingFile::receive(&self.arriving_dir(), file).await?;
+        let mut of_day = match self.config.max_upload_per_day.filter(|_| limited) {
+            Some(most) => {
+                let recorded =
+                    |since| async move { Ok(self.store.uploaded_bytes(user, since).await?) };
+                let begun = self.daily_uploads.begin(user, most, now_ts(), recorded);
+                Some(begun.await?)
+            }
+            None => None,
+        };
+        let mut may_be = |size| {
+            if size > self.config.max_upload {
+                return Err(upload_too_large());
+            }
+            of_day.as_mut().map_or(Ok(()), |day| day.is_at_least(size))
+        };
+        may_be(at_least)?;
+        let arrived = ArrivingFile::receive(&self.arriving_dir(), file, may_be).await?;
         if arrived.size < at_least {
             return Err(broken_off("The upload is shorter than announced."));
         }
@@ -359,6 +390,9 @@ impl Services {
         if let Err(e) = recorded {
             remove_unrecorded(&self.store, &server, &media_id, &path).await;
             return Err(e.into());
+        }
+        if let Some(day) = of_day {
+            day.stored();
         }
         if existing.is_some() {
             self.pending_uploads.done(user, &media_id);
@@ -500,18 +534,48 @@ impl Services {
         {
             return Ok(served);
         }
-        let fetched = match self.remote_media_permits.acquire().await {
-            Ok(_permit) => self.fetch_remote_media(server_name, media_id).await,
-            Err(e) => Err(Error::internal(e.to_string())),
-        };
+        let _place_of_server = self.remote_media.of_one(server_name).await?;
+        let _place = self.remote_media.common().await?;
+        let fetched = self.fetch_remote_media(server_name, media_id).await;
         drop(turn);
         fetched
+    }
+
+    /// Makes a record without a file for media of another server that is not here, so that an
+    /// administrator can quarantine it before anybody asks for it.
+    pub async fn note_remote_media(&self, server: &ServerName, media_id: &str) -> Result<()> {
+        let uri = OwnedMxcUri::from(format!("mxc://{server}/{media_id}"));
+        if server == self.config.server_name
+            || !uri.is_valid()
+            || (self.store.get_media(server, media_id).await?).is_some()
+        {
+            return Ok(());
+        }
+        let now = now_ts();
+        let noted = MediaInfo {
+            server_name: server.to_owned(),
+            media_id: media_id.to_owned(),
+            user_id: None,
+            content_type: None,
+            size: None,
+            upload_name: None,
+            sha256: None,
+            created_ts: now,
+            uploaded_ts: Some(now),
+            quarantined: false,
+        };
+        match self.store.create_media(&noted).await {
+            // It was fetched just now.
+            Ok(()) | Err(asaroton_store::Error::AlreadyExists(_)) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Forgets the IDs that were reserved and that no file came for in time.
     async fn forget_unused_ids(&self) {
         let now = now_ts();
         self.pending_uploads.sweep(now);
+        self.daily_uploads.sweep(now);
         // An hour more: an upload may be finishing.
         let before = now - PENDING_UPLOAD_TTL_MS - 60 * 60 * 1000;
         match self.store.delete_unused_media_ids(before).await {
@@ -1072,8 +1136,9 @@ fn is_whole(info: &MediaInfo, len: u64) -> bool {
     whole
 }
 
-/// Records the size and the hash of a file that was fetched again. The rest stays as it was: the
-/// freeze of the unauthenticated endpoints goes by when the first copy was made.
+/// Records the size and the hash of a file that was fetched again, and its type and name when they
+/// were not known. The rest stays as it was: the freeze of the unauthenticated endpoints goes by when
+/// the first copy was made, and an administrator may have quarantined it meanwhile.
 async fn record_new_file(store: &asaroton_store::DynStore, file: &MediaInfo) -> Result<()> {
     if let Some(kept) = store.get_media(&file.server_name, &file.media_id).await?
         && kept.size != file.size
@@ -1081,6 +1146,8 @@ async fn record_new_file(store: &asaroton_store::DynStore, file: &MediaInfo) -> 
         let kept = MediaInfo {
             size: file.size,
             sha256: file.sha256.clone(),
+            content_type: kept.content_type.or_else(|| file.content_type.clone()),
+            upload_name: kept.upload_name.or_else(|| file.upload_name.clone()),
             ..kept
         };
         store.complete_media_upload(&kept).await?;
@@ -1286,12 +1353,14 @@ impl ArrivingFile {
     /// A file that is here already.
     async fn whole(dir: &std::path::Path, bytes: &[u8]) -> Result<Self> {
         let whole = [Ok::<_, std::convert::Infallible>(bytes)];
-        Self::receive(dir, futures::stream::iter(whole)).await
+        Self::receive(dir, futures::stream::iter(whole), |_| Ok(())).await
     }
 
+    /// `may_be` is told how large the file is so far, and can refuse it.
     async fn receive<B: AsRef<[u8]>, E: std::fmt::Display>(
         dir: &std::path::Path,
         file: impl futures::Stream<Item = std::result::Result<B, E>>,
+        mut may_be: impl FnMut(u64) -> Result<()>,
     ) -> Result<Self> {
         use futures::StreamExt as _;
         use tokio::io::AsyncWriteExt as _;
@@ -1318,9 +1387,7 @@ impl ArrivingFile {
             let piece = piece.map_err(|e| broken_off(&format!("The upload broke off: {e}")))?;
             let piece = piece.as_ref();
             arriving.size += u64::try_from(piece.len()).unwrap_or(u64::MAX);
-            if arriving.size > MAX_UPLOAD_BYTES {
-                return Err(upload_too_large());
-            }
+            may_be(arriving.size)?;
             digest.update(piece);
             out.write_all(piece).await.map_err(writing)?;
         }
@@ -1543,7 +1610,14 @@ mod tests {
             Ok::<_, std::io::Error>(b"abc".to_vec()),
             Ok(b"def".to_vec()),
         ];
-        let file = ArrivingFile::receive(&dir, futures::stream::iter(whole))
+        let up_to_ten = |size| {
+            if size > 10 {
+                Err(upload_too_large())
+            } else {
+                Ok(())
+            }
+        };
+        let file = ArrivingFile::receive(&dir, futures::stream::iter(whole), up_to_ten)
             .await
             .unwrap();
         assert_eq!((file.size, count()), (6, 1));
@@ -1552,11 +1626,10 @@ mod tests {
         assert_eq!(count(), 0);
 
         let broken = [Ok(b"abc".to_vec()), Err(std::io::Error::other("gone"))];
-        let refused = ArrivingFile::receive(&dir, futures::stream::iter(broken)).await;
+        let refused = ArrivingFile::receive(&dir, futures::stream::iter(broken), up_to_ten).await;
         assert!(refused.is_err());
-        let pieces =
-            (0..=MAX_UPLOAD_BYTES / (1 << 20)).map(|_| Ok::<_, std::io::Error>(vec![0; 1 << 20]));
-        let refused = ArrivingFile::receive(&dir, futures::stream::iter(pieces)).await;
+        let pieces = (0..3).map(|_| Ok::<_, std::io::Error>(vec![0; 4]));
+        let refused = ArrivingFile::receive(&dir, futures::stream::iter(pieces), up_to_ten).await;
         assert!(refused.is_err());
         assert_eq!(count(), 0);
         std::fs::remove_dir_all(&dir).unwrap();

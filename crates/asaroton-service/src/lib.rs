@@ -17,6 +17,7 @@ pub mod badges;
 pub mod closing;
 pub mod config;
 pub mod cross_signing_reset;
+mod daily_uploads;
 pub mod dehydrated;
 pub mod delayed_events;
 pub mod departures;
@@ -148,11 +149,11 @@ pub struct Services {
     mail_counts: threepid::MailCounts,
     /// How many report alerts each reporter has had this hour ([`report_alerts`]).
     pub report_alerts: report_alerts::AlertLimiter,
-    /// How many fetches of other servers' media may run at once (each up to the upload limit
-    /// in memory).
-    pub remote_media_permits: tokio::sync::Semaphore,
+    /// The fetches of other servers' media that run, by server.
+    pub(crate) remote_media: places::Places<ruma::OwnedServerName>,
     /// The media IDs that wait for their file.
     pub(crate) pending_uploads: pending_uploads::PendingUploads,
+    pub(crate) daily_uploads: daily_uploads::DailyUploads,
     /// What the copies of media may take on disk.
     copies_limits: Arc<media::CopiesLimits>,
     /// Rooms whose older history is being stored.
@@ -226,6 +227,7 @@ impl std::fmt::Debug for Services {
 impl Services {
     /// Wire up the services. The store must already be migrated.
     pub async fn new(config: Config, store: DynStore) -> Result<Arc<Self>> {
+        asaroton_store::claim_database(&*store, &config.server_name).await?;
         let signing_key = signing::load_or_create_signing_key(&*store).await?;
         let config = Arc::new(config);
         store.set_server_name(&config.server_name);
@@ -270,8 +272,12 @@ impl Services {
             known_clients: known_clients::KnownClients::default(),
             mail_counts: threepid::MailCounts::default(),
             report_alerts: report_alerts::AlertLimiter::default(),
-            remote_media_permits: tokio::sync::Semaphore::new(media::REMOTE_FETCHES_AT_ONCE),
+            remote_media: places::Places::new(
+                media::REMOTE_FETCHES_AT_ONCE,
+                media::REMOTE_FETCHES_AT_ONCE_PER_SERVER,
+            ),
             pending_uploads: pending_uploads::PendingUploads::default(),
+            daily_uploads: daily_uploads::DailyUploads::default(),
             copies_limits: Arc::new(media::CopiesLimits::new(&config)),
             arriving_history: rooms::arriving_history::ArrivingHistory::default(),
             searches: places::Places::new(

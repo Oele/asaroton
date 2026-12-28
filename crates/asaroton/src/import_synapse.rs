@@ -127,12 +127,16 @@ pub async fn run(config: Config, args: ImportArgs) -> anyhow::Result<()> {
 
 async fn import(config: &Config, args: &ImportArgs) -> anyhow::Result<()> {
     let store = crate::server::connect_postgres_store(config).await?;
+    asaroton_store::claim_database(&*store, &config.server_name).await?;
     let dst = store.pool().clone();
     let src = PgPoolOptions::new()
         .max_connections(4)
         .connect(&args.from)
         .await
         .context("connecting to the Synapse database")?;
+    if !args.only_server_keys {
+        check_source(&src, &config.server_name).await?;
+    }
     let existing: i64 = sqlx::query("SELECT count(*) FROM users")
         .fetch_one(&dst)
         .await?
@@ -195,6 +199,24 @@ async fn import(config: &Config, args: &ImportArgs) -> anyhow::Result<()> {
     println!("import finished");
     imp.src.close().await;
     imp.dst.close().await;
+    Ok(())
+}
+
+/// That Synapse is the server that this one is to be: the accounts keep their names.
+async fn check_source(src: &PgPool, name: &ruma::ServerName) -> anyhow::Result<()> {
+    let server: Option<String> = sqlx::query_scalar(
+        "SELECT substr(name, strpos(name, ':') + 1) FROM users
+          ORDER BY CASE WHEN substr(name, strpos(name, ':') + 1) = $1 THEN 0 ELSE 1 END LIMIT 1",
+    )
+    .bind(name.as_str())
+    .fetch_optional(src)
+    .await?;
+    if let Some(server) = server.filter(|server| server != name.as_str()) {
+        anyhow::bail!(
+            "the accounts in the Synapse database are of the server \"{server}\", but the \
+             configuration has server_name = \"{name}\"; a server cannot change its name"
+        );
+    }
     Ok(())
 }
 
@@ -683,7 +705,7 @@ impl Importer {
             "SELECT p.user_name, p.kind, p.app_id, p.app_display_name, p.device_display_name, p.pushkey, p.ts, p.lang, p.data, p.profile_tag,
                     p.last_stream_ordering, t.token, COALESCE(p.enabled, true) AS enabled, to_jsonb(p)->>'device_id' AS device_id
                FROM pushers p LEFT JOIN access_tokens t ON t.id = p.access_token
-              WHERE p.user_name = ANY($1)",
+              WHERE p.user_name = ANY($1) AND p.kind = 'http'",
         )
         .bind(&self.active_users).fetch_all(&self.src).await?;
         let mut n = 0usize;

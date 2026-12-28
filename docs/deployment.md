@@ -25,6 +25,20 @@ in isolation with a fresh database, the same `server_name` and the matching file
 `pg_restore`, start the restored server and compare its public signing key and key ID with
 the original. Check that an existing session works and a known upload downloads unchanged.
 
+### The name of the server
+
+`server_name` is part of every account, room and event, so it cannot change. The database notes
+it at the first start. Asaroton refuses to start with a `server_name` that differs from it, even
+in one capital, and the message says what the name has to be. Before this was noted, the accounts
+tell. As long as there are no accounts, a mistake in the name can still be corrected.
+
+A database that was used under a wrong name for a while can have accounts of both names, and the
+wrong one noted. With the server stopped, correct the note:
+
+```sql
+UPDATE server_settings SET value = 'example.org' WHERE name = 'server_name';
+```
+
 ## Upgrading an existing Asaroton database
 
 Before deploying, compare the database's recorded versions with the candidate binary's
@@ -288,6 +302,7 @@ The import counts these at the end, if there are any:
 - rooms that Synapse had not finished joining, and rooms that no active account is or was in, with
   their addresses;
 - phone numbers, since nothing here uses one;
+- notifications by email: Asaroton sends its notifications to push gateways only;
 - links to sign-in providers that `asaroton.toml` does not name;
 - end dates of accounts, the version of the terms that an account agreed to, and account types
   other than `bot` and `support`;
@@ -526,8 +541,9 @@ proxy; Asaroton answers them with an error when delegation is on. Clients discov
   they came here. A room's own lifetime is
   clamped into `allowed_lifetime_min_ms` (default one day; `0` turns it off) and
   `allowed_lifetime_max_ms` (none by default), as MSC1763 describes.
-- Logs go to standard output; `RUST_LOG` selects the level (`info` by default,
-  `asaroton_federation=debug` is useful when debugging federation).
+- Logs go to standard output. What is logged is `[logging] filter`, by default
+  `info,asaroton=debug`: everything from `info` on, and of Asaroton itself also `debug`.
+  `RUST_LOG` takes its place when it is set.
 - Outbound federation: events and to-device messages are sent as soon as they are queued.
   Transactions that carry only presence, typing, receipts or device lists are paced: bursts
   share a transaction, each destination gets at most 30 at once and then one every 5 seconds,
@@ -625,6 +641,13 @@ proxy; Asaroton answers them with an error when delegation is on. Clients discov
   asked for; those of a server that is gone are lost. Without a limit, users can fill the
   disk by asking for other servers' large files. One fetch per file runs at a time, and at
   most eight at once, either way.
+- A user may upload files of `[media] max_upload_mib` at most (100 by default), which clients are
+  told, and `max_upload_per_day_mib` a day together (0, no limit, by default). A day goes from
+  midnight to midnight UTC, and a small file counts for 4 KiB. An upload that would make it more is
+  refused with 403 `M_FORBIDDEN`. The limit of a day does not hold for the users of an application
+  service with `rate_limited: false`, nor for an account whose rate limit an administrator took
+  away. A higher `max_upload_mib` needs a reverse proxy that lets it through, and other servers may
+  not fetch files that large: Asaroton fetches those of others up to 100 MiB, whatever is set here.
 - Uploads are kept until their uploader or an administrator deletes them. Deleting a message does
   not delete the file it shows; an app can ask for that separately, for the user's own uploads.
   See [deleted files](storage.md#deleted-files).
@@ -652,9 +675,10 @@ proxy; Asaroton answers them with an error when delegation is on. Clients discov
   listed in `federation.insecure_http_servers` (test servers) are exempt. Application
   services are configured by the operator and are not affected.
 - `deploy/systemd/asaroton.service` is the unit the server runs under. It restarts the server
-  when it dies, and gives up after ten failed starts within five minutes, so that a start
-  that cannot succeed is not tried every three seconds for ever. A unit that gave up has to
-  be cleared with `systemctl reset-failed asaroton` before it starts again.
+  when it dies, and gives up after ten failed starts within a minute, so that a start
+  that cannot succeed is not tried every three seconds for ever. A database that cannot be
+  reached does not count as such: each start waits half a minute for it. A unit that gave up has
+  to be cleared with `systemctl reset-failed asaroton` before it starts again.
 - On SIGTERM (`systemctl stop` and `restart`, so every deploy) the server takes no new
   connections, answers the syncs that are waiting, gives the requests it is working on five
   seconds to finish and then ends with status 0. Its last log line says whether every

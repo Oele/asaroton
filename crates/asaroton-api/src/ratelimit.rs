@@ -36,6 +36,9 @@ pub enum Class {
     /// Signing somebody's key. At the rate of messages, from a bucket of its own: who verifies
     /// somebody right after sending much is not to be left with half of it.
     Signature,
+    /// Setting or removing a pusher. At the rate of messages, from a bucket of its own: an app
+    /// does it when it starts, right after which somebody may have much to say.
+    Pusher,
     /// Looking for the event of a moment, here and on other servers. At the rate of messages, from
     /// a bucket of its own.
     Moment,
@@ -167,6 +170,7 @@ fn classify(method: &Method, path: &str) -> Option<Class> {
         Method::PUT if rest.starts_with("rooms/") && rest.contains("/redact/") => {
             Some(Class::Message)
         }
+        Method::POST if rest == "pushers/set" => Some(Class::Pusher),
         // It stays with the key, and those of one's own keys go to other servers.
         Method::POST if rest == "keys/signatures/upload" => Some(Class::Signature),
         // Deleting an upload (MSC2278), which an app does after redacting the message.
@@ -323,9 +327,16 @@ pub async fn middleware(
                 client_ip(req.headers(), addr, limits.trust_x_forwarded_for)
             ),
         ),
-        Class::Message | Class::Join | Class::Invite | Class::Signature | Class::Moment => {
+        Class::Message
+        | Class::Join
+        | Class::Invite
+        | Class::Signature
+        | Class::Pusher
+        | Class::Moment => {
             let rate = match class {
-                Class::Message | Class::Signature | Class::Moment => limits.messages,
+                Class::Message | Class::Signature | Class::Pusher | Class::Moment => {
+                    limits.messages
+                }
                 Class::Join => limits.joins,
                 _ => limits.invites,
             };
@@ -600,6 +611,11 @@ mod tests {
                 "{delayed}"
             );
         }
+        assert_eq!(
+            classify(&Method::POST, "/_matrix/client/v3/pushers/set"),
+            Some(Class::Pusher)
+        );
+        assert_eq!(classify(&Method::GET, "/_matrix/client/v3/pushers"), None);
         let upload = "/_matrix/client/unstable/org.matrix.msc2278/media/a.example/abc";
         assert_eq!(classify(&Method::DELETE, upload), Some(Class::Message));
         assert_eq!(classify(&Method::GET, upload), None);

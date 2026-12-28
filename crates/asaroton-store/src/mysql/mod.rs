@@ -85,6 +85,15 @@ crate::experimental::experimental_store!(
     pool,
     " AS new ON DUPLICATE KEY UPDATE msc3881=new.msc3881"
 );
+crate::server_name::server_name_store!(
+    MySqlStore,
+    MySql,
+    pool,
+    pool,
+    " AS new ON DUPLICATE KEY UPDATE value=new.value",
+    "SUBSTRING(user_id,LOCATE(_binary':',user_id)+1)",
+    ("CONVERT(", " USING utf8mb4)")
+);
 crate::admin_media::impl_admin_media!(
     MySqlStore,
     MySql,

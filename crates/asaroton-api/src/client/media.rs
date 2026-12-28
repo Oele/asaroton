@@ -1,6 +1,6 @@
 //! Media endpoints: legacy `/_matrix/media/*` and authenticated `/_matrix/client/v1/media/*`.
 
-use asaroton_service::media::{MAX_UPLOAD_BYTES, MediaBody, MediaFile, ServedMedia};
+use asaroton_service::media::{Announced, MediaBody, MediaFile, ServedMedia};
 use axum::body::HttpBody as _;
 use ruma::{
     OwnedServerName, UInt,
@@ -12,10 +12,6 @@ use ruma::{
 };
 
 use crate::{AppState, Error, Result, Ruma};
-
-fn disposition(file: &MediaFile) -> ContentDisposition {
-    disposition_of(&file.content_type, file.filename.clone())
-}
 
 fn disposition_of(content_type: &str, filename: Option<String>) -> ContentDisposition {
     // Only a safe allow-list of types is rendered inline; everything else downloads.
@@ -74,19 +70,33 @@ pub(crate) fn media_body(body: MediaBody) -> (axum::body::Body, u64) {
     }
 }
 
-/// A download's response, with the headers ruma's response types give it: the type, the
-/// disposition (`filename` instead of the uploaded name when the request names one) and, for
-/// the legacy endpoints, `Cross-Origin-Resource-Policy: cross-origin`.
-fn download_response(
-    media: ServedMedia,
-    filename: Option<String>,
-    legacy: bool,
+/// What a browser may do with a file that it shows as a page: the policy that the specification
+/// recommends.
+const SECURITY_POLICY: &str = "sandbox; default-src 'none'; script-src 'none'; \
+    plugin-types application/pdf; style-src 'unsafe-inline'; object-src 'self';";
+
+/// A download's response. `filename` instead of the uploaded name when the request names one.
+fn download_response(media: ServedMedia, filename: Option<String>) -> axum::response::Response {
+    let disposition = disposition_of(&media.content_type, filename.or(media.filename));
+    let (body, len) = media_body(media.body);
+    media_response(body, len, &media.content_type, &disposition)
+}
+
+fn thumbnail_response(file: MediaFile) -> axum::response::Response {
+    let disposition = disposition_of(&file.content_type, file.filename);
+    let (body, len) = media_body(MediaBody::Bytes(file.bytes));
+    media_response(body, len, &file.content_type, &disposition)
+}
+
+fn media_response(
+    body: axum::body::Body,
+    len: u64,
+    content_type: &str,
+    disposition: &ContentDisposition,
 ) -> axum::response::Response {
     use http::{HeaderValue, header};
-    let disposition = disposition_of(&media.content_type, filename.or(media.filename));
-    let content_type = HeaderValue::from_str(&media.content_type)
+    let content_type = HeaderValue::from_str(content_type)
         .unwrap_or(HeaderValue::from_static("application/octet-stream"));
-    let (body, len) = media_body(media.body);
     let mut resp = axum::response::Response::new(body);
     let headers = resp.headers_mut();
     headers.insert(header::CONTENT_TYPE, content_type);
@@ -94,12 +104,14 @@ fn download_response(
         headers.insert(header::CONTENT_DISPOSITION, value);
     }
     headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
-    if legacy {
-        headers.insert(
-            header::HeaderName::from_static("cross-origin-resource-policy"),
-            HeaderValue::from_static("cross-origin"),
-        );
-    }
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(SECURITY_POLICY),
+    );
+    headers.insert(
+        header::HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("cross-origin"),
+    );
     crate::extract::add_cors(headers);
     resp
 }
@@ -136,21 +148,21 @@ pub async fn delete(
 
 #[allow(deprecated)]
 pub async fn config(
-    _app: AppState,
+    app: AppState,
     _req: Ruma<get_media_config::v3::Request>,
 ) -> Result<get_media_config::v3::Response> {
     Ok(get_media_config::v3::Response::new(Some(
-        UInt::try_from(MAX_UPLOAD_BYTES).unwrap_or(UInt::MAX),
+        UInt::try_from(app.config.max_upload).unwrap_or(UInt::MAX),
     )))
 }
 
 pub async fn config_v1(
-    _app: AppState,
+    app: AppState,
     req: Ruma<am::get_media_config::v1::Request>,
 ) -> Result<am::get_media_config::v1::Response> {
     let _ = req.sender()?;
     Ok(am::get_media_config::v1::Response::new(Some(
-        UInt::try_from(MAX_UPLOAD_BYTES).unwrap_or(UInt::MAX),
+        UInt::try_from(app.config.max_upload).unwrap_or(UInt::MAX),
     )))
 }
 
@@ -160,13 +172,17 @@ pub async fn upload(
 ) -> Result<create_content::v3::Response> {
     let file = req.take_upload();
     let sender = req.sender()?;
+    let limited = !crate::ratelimit::is_exempt(&app, sender).await;
     let uri = app
         .upload_media(
             &sender.user_id,
             None,
-            req.body.content_type.as_deref(),
-            req.body.filename.as_deref(),
-            file.size_hint().lower(),
+            Announced {
+                content_type: req.body.content_type.as_deref(),
+                filename: req.body.filename.as_deref(),
+                at_least: file.size_hint().lower(),
+            },
+            limited,
             file.into_data_stream(),
         )
         .await?;
@@ -199,12 +215,16 @@ pub async fn upload_async(
             "Cannot upload to another server's media ID.",
         ));
     }
+    let limited = !crate::ratelimit::is_exempt(&app, sender).await;
     app.upload_media(
         &sender.user_id,
         Some(req.body.media_id.clone()),
-        req.body.content_type.as_deref(),
-        req.body.filename.as_deref(),
-        file.size_hint().lower(),
+        Announced {
+            content_type: req.body.content_type.as_deref(),
+            filename: req.body.filename.as_deref(),
+            at_least: file.size_hint().lower(),
+        },
+        limited,
         file.into_data_stream(),
     )
     .await?;
@@ -227,7 +247,7 @@ pub async fn download_v1(
             req.body.timeout_ms,
         )
         .await?;
-    Ok(download_response(media, None, false))
+    Ok(download_response(media, None))
 }
 
 pub async fn download_v1_named(
@@ -242,17 +262,13 @@ pub async fn download_v1_named(
             req.body.timeout_ms,
         )
         .await?;
-    Ok(download_response(
-        media,
-        Some(req.body.filename.clone()),
-        false,
-    ))
+    Ok(download_response(media, Some(req.body.filename.clone())))
 }
 
 pub async fn thumbnail_v1(
     app: AppState,
     req: Ruma<am::get_content_thumbnail::v1::Request>,
-) -> Result<am::get_content_thumbnail::v1::Response> {
+) -> Result<axum::response::Response> {
     let _ = req.sender()?;
     let method = req
         .body
@@ -275,12 +291,7 @@ pub async fn thumbnail_v1(
             req.body.timeout_ms,
         )
         .await?;
-    let resp = am::get_content_thumbnail::v1::Response::new(
-        file.bytes.clone(),
-        file.content_type.clone(),
-        disposition(&file),
-    );
-    Ok(resp)
+    Ok(thumbnail_response(file))
 }
 
 // --- legacy unauthenticated ---------------------------------------------------------------
@@ -301,7 +312,7 @@ pub async fn download_legacy(
             req.body.timeout_ms,
         )
         .await?;
-    Ok(download_response(media, None, true))
+    Ok(download_response(media, None))
 }
 
 #[allow(deprecated)]
@@ -316,18 +327,14 @@ pub async fn download_legacy_named(
             req.body.timeout_ms,
         )
         .await?;
-    Ok(download_response(
-        media,
-        Some(req.body.filename.clone()),
-        true,
-    ))
+    Ok(download_response(media, Some(req.body.filename.clone())))
 }
 
 #[allow(deprecated)]
 pub async fn thumbnail_legacy(
     app: AppState,
     req: Ruma<media::get_content_thumbnail::v3::Request>,
-) -> Result<media::get_content_thumbnail::v3::Response> {
+) -> Result<axum::response::Response> {
     let method = req
         .body
         .method
@@ -349,11 +356,5 @@ pub async fn thumbnail_legacy(
             req.body.timeout_ms,
         )
         .await?;
-    let mut resp = media::get_content_thumbnail::v3::Response::new(
-        file.bytes.clone(),
-        file.content_type.clone(),
-        disposition(&file),
-    );
-    resp.cross_origin_resource_policy = Some("cross-origin".to_owned());
-    Ok(resp)
+    Ok(thumbnail_response(file))
 }

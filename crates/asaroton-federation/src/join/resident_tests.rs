@@ -60,6 +60,8 @@ pub(crate) fn config() -> asaroton_service::Config {
         badge: asaroton_service::config::Badge::default(),
         url_previews: false,
         request_log_client_address: false,
+        max_upload: 100 * 1024 * 1024,
+        max_upload_per_day: None,
         remote_media_cache_max_bytes: None,
         preview_pictures_max_bytes: None,
         legacy_media: LegacyMedia::Off,

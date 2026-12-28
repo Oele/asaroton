@@ -275,9 +275,9 @@ compare("quarantined media of other servers",
         f"SELECT server_name || '/' || media_id, quarantine_actor FROM media WHERE server_name <> {local} AND quarantined")
 compare("pushers of active users",
         f"""SELECT user_name || ' ' || app_id || ' ' || pushkey, COALESCE(enabled, true), to_jsonb(p)->>'device_id'
-            FROM pushers p WHERE user_name = ANY({users_arr})""",
+            FROM pushers p WHERE kind = 'http' AND user_name = ANY({users_arr})""",
         f"""SELECT user_id || ' ' || app_id || ' ' || pushkey, pusher_enabled, pusher_device_id
-            FROM pushers WHERE user_id = ANY({users_arr})""")
+            FROM pushers WHERE kind = 'http' AND user_id = ANY({users_arr})""")
 # A sign-in matches the domain in lower case.
 compare("email addresses of active users",
         f"""SELECT split_part(address, '@', 1) || '@' || lower(split_part(address, '@', 2)), user_id
