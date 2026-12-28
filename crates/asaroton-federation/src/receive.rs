@@ -87,6 +87,9 @@ const MAX_LOOK_BACK: usize = 50;
 /// How many pushed events of one server in one room are kept in mind that could not be taken in yet.
 /// The newest are: they bring in what came before them.
 const MAX_WAITING: i64 = 20;
+/// How many events of one server in a room are looked at again for want of an auth event. A busy
+/// server can send this many while it cannot give that one; they are tried with it all at once.
+const MAX_SET_ASIDE: i64 = 300;
 /// How a rejection starts when the event could not be checked at all: an auth event it cites
 /// could not be obtained. That says nothing about the event, and it is looked at again
 /// (see `recheck`).
@@ -1785,16 +1788,13 @@ impl Federation {
         if backfilled {
             tracing::info!(event_id = %pdu.event_id(), %reason, "an event of the room's history could not be checked");
         } else {
-            let now = asaroton_store::now_ts();
-            services
-                .store
-                .await_auth(
-                    pdu.event_id(),
-                    pdu.room_id(),
-                    origin,
-                    now,
-                    self.next_recheck_ts(0),
-                )
+            let (now, next) = (asaroton_store::now_ts(), self.next_recheck_ts(0));
+            let (store, room_id) = (&services.store, pdu.room_id());
+            store
+                .await_auth(pdu.event_id(), room_id, origin, now, next)
+                .await?;
+            store
+                .limit_set_aside(room_id, origin, MAX_SET_ASIDE)
                 .await?;
             tracing::warn!(
                 event_id = %pdu.event_id(), room_id = %pdu.room_id(), sender = %pdu.sender(), %origin, %reason,
@@ -1867,9 +1867,12 @@ impl Federation {
                 Err(e) if e.is_local() => return Err(e),
                 Err(e) => {
                     self.auth_misses.insert(miss, std::time::Instant::now());
-                    return Err(Error::Rejected(format!(
-                        "{id} could not be obtained from {origin}: {e}"
-                    )));
+                    let why = format!("{id} could not be obtained from {origin}: {e}");
+                    return Err(if e.is_no_answer() {
+                        Error::Transport(origin.to_owned(), why)
+                    } else {
+                        Error::Rejected(why)
+                    });
                 }
             };
             // Recurse first so its own auth events exist, then persist as an outlier.

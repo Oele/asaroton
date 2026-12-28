@@ -89,6 +89,8 @@ pub(crate) struct Allowance {
     looking: Duration,
     /// Whether the room that is being worked on has had its first request.
     asked: bool,
+    /// Whether the server did not answer one of the requests.
+    pub(crate) silent: bool,
     /// What the policy servers said of these events, as far as they were asked already.
     pub(crate) asked_ahead: HashMap<OwnedEventId, AskedAhead>,
 }
@@ -103,6 +105,7 @@ impl Default for Allowance {
             states: MAX_STATE_TIME,
             looking: MAX_LOOKING,
             asked: false,
+            silent: false,
             asked_ahead: HashMap::new(),
         }
     }
@@ -115,6 +118,19 @@ impl Allowance {
         self.lookups = MAX_LOOKUPS;
         self.memory = MAX_MISSING_MEMORY;
         self.asked = false;
+    }
+
+    /// Go on with another event of the same server, in a later look at events that wait. What was
+    /// asked for the ones before it counts, but not how its sender came into the room: each event
+    /// has to show that by itself.
+    pub(crate) fn next_event(&mut self) {
+        self.next_room();
+        self.looking = MAX_LOOKING;
+    }
+
+    /// Whether another event would get less than it may need.
+    pub(crate) fn is_used_up(&self) -> bool {
+        self.events == 0 || self.time.is_zero() || self.states.is_zero()
     }
 
     /// How many events the next request may ask for and, unless it is the room's first, how
@@ -286,8 +302,9 @@ impl Federation {
             Ok(Err(e)) if !e.is_local() => {
                 tracing::debug!(event_id = %pdu.event_id(), %origin, error = %e, "an auth event of a server outside the room could not be had");
                 // A server that does not answer is not waited for again.
-                if matches!(e, Error::Transport(..) | Error::Discovery(..)) {
+                if e.is_no_answer() {
                     allowance.looking = Duration::ZERO;
+                    allowance.silent = true;
                 }
                 Ok(false)
             }
@@ -426,6 +443,7 @@ impl Federation {
                 Err(e) if e.is_local() => return Err(e),
                 Err(e) => {
                     tracing::warn!(%origin, %room_id, found = found.len(), error = %e, "get_missing_events failed");
+                    allowance.silent |= e.is_no_answer();
                     unanswered = unanswered.or(e.may_pass().then(|| e.to_string()));
                     break;
                 }
@@ -637,9 +655,9 @@ impl Federation {
         allowance: &mut Allowance,
     ) -> Result<StateMap<OwnedEventId>> {
         if !allowance.lookup() {
-            let why =
-                format!("it is not asked for more now, and the state at {event_id} is missing");
-            return Err(Error::Transport(origin.to_owned(), why));
+            return Err(Error::Waits(format!(
+                "{origin} is not asked for more now, and the state at {event_id} is missing"
+            )));
         }
         let started = Instant::now();
         let state = self
@@ -657,8 +675,9 @@ impl Federation {
             Ok(state) => Ok(state),
             Err(e) => {
                 // A server that does not answer is not waited for again.
-                if matches!(e, Error::Transport(..) | Error::Discovery(..)) {
+                if e.is_no_answer() {
                     allowance.lookups = 0;
+                    allowance.silent = true;
                 }
                 Err(e)
             }
@@ -904,6 +923,10 @@ mod tests {
         allowance.next_room();
         assert_eq!(allowance.request(), Some((PER_REQUEST, None)));
         assert_eq!(allowance.request(), None);
+        allowance.looking = Duration::ZERO;
+        allowance.next_event();
+        assert_eq!(allowance.looking, MAX_LOOKING);
+        assert!(allowance.is_used_up(), "its events are");
 
         let mut allowance = Allowance::default();
         assert!(allowance.request().is_some());

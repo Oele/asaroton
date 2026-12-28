@@ -196,6 +196,15 @@ impl EventStore for SqliteStore {
         Self::limit_awaiting_auth(self, room_id, origin, most).await
     }
 
+    async fn limit_set_aside(
+        &self,
+        room_id: &RoomId,
+        origin: &ServerName,
+        most: i64,
+    ) -> Result<()> {
+        Self::limit_set_aside(self, room_id, origin, most).await
+    }
+
     async fn events_awaiting_auth_due(&self, now: Ts, limit: i64) -> Result<Vec<AwaitingAuth>> {
         Self::events_awaiting_auth_due(self, now, limit).await
     }

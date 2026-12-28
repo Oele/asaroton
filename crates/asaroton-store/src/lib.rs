@@ -859,6 +859,10 @@ pub trait EventStore: Send + Sync {
     /// The listed events whose next try is due: the longest waiting of each room, then the
     /// second of each, so that one room does not hold up the others.
     async fn events_awaiting_auth_due(&self, now: Ts, limit: i64) -> Result<Vec<AwaitingAuth>>;
+    /// Keep the first `most` of the listed events of a server in a room that are stored as
+    /// rejected; the others are taken off the list. Later events build on the first ones.
+    async fn limit_set_aside(&self, room_id: &RoomId, origin: &ServerName, most: i64)
+    -> Result<()>;
     /// Count a failed try and set the time of the next one.
     async fn reschedule_awaiting_auth(&self, event_id: &EventId, next_try_ts: Ts) -> Result<()>;
     /// The listed events of a room that are stored, oldest first.

@@ -1449,11 +1449,35 @@ impl EventStore for PostgresStore {
         Ok(())
     }
 
+    async fn limit_set_aside(
+        &self,
+        room_id: &RoomId,
+        origin: &ServerName,
+        most: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            "DELETE FROM events_awaiting_auth WHERE event_id IN (
+                SELECT a.event_id FROM events_awaiting_auth a
+                JOIN events e ON e.event_id = a.event_id AND e.rejected
+                WHERE a.room_id = $1 AND a.origin = $2
+                ORDER BY a.first_ts, a.event_id OFFSET $3)",
+        )
+        .bind(room_id.as_str())
+        .bind(origin.as_str())
+        .bind(most)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     async fn events_awaiting_auth_due(&self, now: i64, limit: i64) -> Result<Vec<AwaitingAuth>> {
         let rows = sqlx::query(
-            "SELECT event_id, room_id, origin, first_ts, tries FROM events_awaiting_auth
-             WHERE next_try_ts <= $1
-             ORDER BY ROW_NUMBER() OVER (PARTITION BY room_id ORDER BY first_ts, event_id),
+            "SELECT event_id, room_id, origin, first_ts, tries
+             FROM (SELECT *, ROW_NUMBER() OVER (
+                       PARTITION BY origin, room_id ORDER BY first_ts, event_id) AS place
+                   FROM events_awaiting_auth WHERE next_try_ts <= $1) due
+             ORDER BY ROW_NUMBER() OVER (PARTITION BY origin ORDER BY place, first_ts, event_id),
+                ROW_NUMBER() OVER (PARTITION BY room_id ORDER BY place, first_ts, event_id),
                 first_ts, event_id
              LIMIT $2",
         )

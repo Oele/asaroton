@@ -50,14 +50,38 @@ impl SqliteStore {
         Ok(())
     }
 
+    pub async fn limit_set_aside(
+        &self,
+        room_id: &RoomId,
+        origin: &ServerName,
+        most: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            "DELETE FROM events_awaiting_auth WHERE event_id IN (
+                SELECT a.event_id FROM events_awaiting_auth a
+                JOIN events e ON e.event_id = a.event_id AND e.rejected
+                WHERE a.room_id = ? AND a.origin = ?
+                ORDER BY a.first_ts, a.event_id LIMIT -1 OFFSET ?)",
+        )
+        .bind(room_id.as_str())
+        .bind(origin.as_str())
+        .bind(most)
+        .execute(&self.writer)
+        .await?;
+        Ok(())
+    }
+
     pub async fn events_awaiting_auth_due(&self, now: Ts, limit: i64) -> Result<Vec<AwaitingAuth>> {
         if limit < 0 {
             return Err(Error::Refused("negative auth recheck query limit".into()));
         }
         let rows = sqlx::query(
-            "SELECT event_id, room_id, origin, first_ts, tries FROM events_awaiting_auth
-             WHERE next_try_ts <= ?
-             ORDER BY ROW_NUMBER() OVER (PARTITION BY room_id ORDER BY first_ts, event_id),
+            "SELECT event_id, room_id, origin, first_ts, tries
+             FROM (SELECT *, ROW_NUMBER() OVER (
+                       PARTITION BY origin, room_id ORDER BY first_ts, event_id) AS place
+                   FROM events_awaiting_auth WHERE next_try_ts <= ?) due
+             ORDER BY ROW_NUMBER() OVER (PARTITION BY origin ORDER BY place, first_ts, event_id),
+                ROW_NUMBER() OVER (PARTITION BY room_id ORDER BY place, first_ts, event_id),
                 first_ts, event_id
              LIMIT ?",
         )

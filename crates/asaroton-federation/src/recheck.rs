@@ -18,12 +18,19 @@
 //!
 //! A join of ours on the list stands for what was left out of the room then (see `left_out`).
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use asaroton_core::{Pdu, auth, room_version};
 use asaroton_service::keep_going::keep_going;
 use asaroton_store::{AwaitingAuth, now_ts};
-use ruma::{EventId, OwnedEventId, OwnedServerName, RoomId, room_version_rules::RoomVersionRules};
+use ruma::{
+    EventId, OwnedEventId, OwnedServerName, RoomId, ServerName,
+    room_version_rules::RoomVersionRules,
+};
 
 use crate::{
     Error, Federation, Result,
@@ -42,6 +49,8 @@ const GIVE_UP_AFTER: Duration = Duration::from_hours(7 * 24);
 /// How long the auth events of one event may take to fetch, as the others on the list wait. What
 /// was fetched by then is stored, so the next try goes on from there.
 const AUTH_TIME: Duration = Duration::from_mins(1);
+/// A server that has taken this long in a round is not asked for another event in it.
+const SERVER_TIME: Duration = Duration::from_mins(1);
 /// How far a chain of rejected auth events is followed when judging one again.
 const MAX_CHAIN: u32 = 8;
 /// How many rejected events of a room are looked at again after one acceptance.
@@ -55,6 +64,40 @@ fn millis(d: Duration) -> i64 {
 pub(crate) fn delay_after(first: Duration, tries: i32) -> Duration {
     let doublings = u32::try_from(tries).unwrap_or(0).min(20);
     first.saturating_mul(1 << doublings).min(MAX_DELAY)
+}
+
+/// What the servers cost in one round, as the events of all of them wait for one another.
+#[derive(Default)]
+struct Round(HashMap<OwnedServerName, Asked>);
+
+/// What a server may still be asked, and how long it has taken.
+type Asked = (Allowance, Duration);
+
+impl Round {
+    /// What may be asked of a server for another event, and since when. `None` when it did not
+    /// answer in this round, or has had its share of it.
+    fn ask(&mut self, server: &ServerName) -> Option<(&mut Allowance, Instant)> {
+        let (allowance, took) = self.0.entry(server.to_owned()).or_default();
+        if allowance.silent || *took >= SERVER_TIME || allowance.is_used_up() {
+            return None;
+        }
+        allowance.next_event();
+        Some((allowance, Instant::now()))
+    }
+
+    /// The server was asked from then on, and this came of it.
+    fn note<T>(&mut self, server: &ServerName, since: Instant, came: &Result<T>) {
+        let (allowance, took) = self.0.entry(server.to_owned()).or_default();
+        *took += since.elapsed();
+        allowance.silent |= matches!(
+            came,
+            Err(Error::Transport(silent, _) | Error::Discovery(silent, _)) if silent == server
+        );
+    }
+
+    fn is_silent(&self, server: &ServerName) -> bool {
+        (self.0.get(server)).is_some_and(|(allowance, _)| allowance.silent)
+    }
 }
 
 /// Start the worker.
@@ -92,10 +135,9 @@ impl Federation {
             .store
             .events_awaiting_auth_due(now_ts(), PER_ROUND)
             .await?;
-        // A server that takes too long is not asked again in this round.
-        let mut slow = HashSet::new();
+        let mut round = Round::default();
         for row in due {
-            if let Err(e) = self.recheck_one(&row, &mut slow).await {
+            if let Err(e) = self.recheck_one(&row, &mut round).await {
                 tracing::warn!(event_id = %row.event_id, room_id = %row.room_id, error = %e, "looking again at an event that was set aside failed");
                 self.wait_or_give_up(&row).await?;
             }
@@ -117,11 +159,19 @@ impl Federation {
         Ok(false)
     }
 
-    async fn recheck_one(
-        &self,
-        row: &AwaitingAuth,
-        slow: &mut HashSet<OwnedServerName>,
-    ) -> Result<()> {
+    /// Leave a listed event that was not tried, as its server has had its share of this round, for
+    /// the next one. When its week is over, it is taken off the list.
+    async fn leave_for_next_round(&self, row: &AwaitingAuth) -> Result<()> {
+        if now_ts() - row.first_ts > millis(GIVE_UP_AFTER) {
+            self.services
+                .store
+                .forget_awaiting_auth(&row.event_id)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn recheck_one(&self, row: &AwaitingAuth, round: &mut Round) -> Result<()> {
         let services = &self.services;
         let store = &services.store;
         let room_id = &row.room_id;
@@ -131,7 +181,7 @@ impl Federation {
             return Ok(store.forget_awaiting_auth(&row.event_id).await?);
         };
         let Some(stored) = store.get_event(&row.event_id).await? else {
-            return self.take_in_again(row, slow).await;
+            return self.take_in_again(row, round).await;
         };
         if self.is_join_of_ours(&stored) {
             return self.look_again_at_left_out(row, stored).await;
@@ -176,24 +226,32 @@ impl Federation {
         let miss_ttl = (self.first_recheck_delay() / 2).min(Duration::from_secs(30));
         let mut via: Option<&OwnedServerName> = None;
         let mut last_error = String::new();
+        let mut tried = false;
         for server in &servers {
-            if slow.contains(server) {
-                last_error = format!("{server} took too long for another event");
-                continue;
-            }
-            // As for an event that arrives now: a server that is not in the room is not asked
-            // for whatever its event names.
-            let allowance = &mut Allowance::default();
-            if !self.may_fill_gap(server, &pdu, &rules, allowance).await? {
-                last_error = format!("{server} is not in the room, nor does the event show it was");
-                continue;
-            }
-            let ensured = self.ensure_auth_events(server, room_id, &pdu, &rules, 0, miss_ttl);
-            let Ok(ensured) = tokio::time::timeout(AUTH_TIME, ensured).await else {
-                last_error = format!("{server} takes too long to give the auth events");
-                slow.insert(server.clone());
+            let Some((allowance, since)) = round.ask(server) else {
+                last_error = format!("{server} took too long for other events, or did not answer");
+                tried |= round.is_silent(server);
                 continue;
             };
+            tried = true;
+            let ensured = async {
+                // As for an event that arrives now: a server that is not in the room is not asked
+                // for whatever its event names.
+                if !self.may_fill_gap(server, &pdu, &rules, allowance).await? {
+                    return Err(Error::Rejected(format!(
+                        "{server} is not in the room, nor does the event show it was"
+                    )));
+                }
+                let ensured = self.ensure_auth_events(server, room_id, &pdu, &rules, 0, miss_ttl);
+                let ensured = tokio::time::timeout(AUTH_TIME, ensured).await;
+                ensured.unwrap_or_else(|_| {
+                    Err(Error::Rejected(format!(
+                        "{server} takes too long to give the auth events"
+                    )))
+                })
+            };
+            let ensured = ensured.await;
+            round.note(server, since, &ensured);
             match ensured {
                 Ok(()) => {
                     via = Some(server);
@@ -203,6 +261,9 @@ impl Federation {
             }
         }
         let Some(via) = via else {
+            if !tried {
+                return self.leave_for_next_round(row).await;
+            }
             if self.wait_or_give_up(row).await? {
                 tracing::warn!(
                     event_id = %row.event_id, %room_id, sender = %pdu.sender(), error = %last_error,
@@ -214,10 +275,14 @@ impl Federation {
             return Ok(());
         };
         // The same goes for the state before it, where that has to come from there.
-        let allowance = &mut Allowance::default();
+        let Some((allowance, since)) = round.ask(via) else {
+            return self.leave_for_next_round(row).await;
+        };
         let states = self
             .states_and_auth_events(via, &pdu, &rules, allowance)
-            .await?;
+            .await;
+        round.note(via, since, &states);
+        let states = states?;
         let arrival = Arrival::Fetched {
             states: &states,
             quiet: false,
@@ -254,16 +319,12 @@ impl Federation {
 
     /// Ask for an event that was pushed and is not here, as what it builds on could not be had
     /// then, and take it in as if it was pushed now.
-    async fn take_in_again(
-        &self,
-        row: &AwaitingAuth,
-        slow: &mut HashSet<OwnedServerName>,
-    ) -> Result<()> {
+    async fn take_in_again(&self, row: &AwaitingAuth, round: &mut Round) -> Result<()> {
         let (services, room_id) = (&self.services, &row.room_id);
         // What goes for a transaction before its events are looked at: it comes from a server that
         // this one talks to, and waits for a join of the room. `handle_incoming_pdu` sees to the
         // rest. Nobody is asked about a room that we left, or by which they are shut out now.
-        if slow.contains(&row.origin)
+        if round.is_silent(&row.origin)
             || !services.config.allows_federation_with(&row.origin)
             || !self.we_are_in_room(room_id).await?
             || (self.joins_in_progress.wait(std::iter::once(room_id)).await).is_err()
@@ -271,6 +332,9 @@ impl Federation {
             self.wait_or_give_up(row).await?;
             return Ok(());
         }
+        let Some((allowance, since)) = round.ask(&row.origin) else {
+            return self.leave_for_next_round(row).await;
+        };
         let asked = async {
             if !services.server_acl_allows(room_id, &row.origin).await? {
                 return Err(Error::FederationDenied(row.origin.clone()));
@@ -279,16 +343,16 @@ impl Federation {
                 return Err(Error::Rejected("the room is gone".into()));
             };
             let rules = room_version::rules(&room.room_version)?;
-            let event = self.ask_for_event(&row.origin, &row.event_id, &rules).await;
-            if matches!(event, Err(Error::Transport(..) | Error::Discovery(..))) {
-                slow.insert(row.origin.clone());
-            }
-            let allowance = &mut Allowance::default();
-            self.handle_incoming_pdu(&row.origin, room_id, event?, allowance)
+            let event = self
+                .ask_for_event(&row.origin, &row.event_id, &rules)
+                .await?;
+            self.handle_incoming_pdu(&row.origin, room_id, event, allowance)
                 .await
         };
+        let asked = asked.await;
+        round.note(&row.origin, since, &asked);
         let store = &services.store;
-        let error = match asked.await {
+        let error = match asked {
             // It is stored now, and stays on the list for its auth events.
             Ok((_, Outcome::Rejected(reason))) if reason.starts_with(AUTH_UNAVAILABLE) => reason,
             Ok(_) => {
@@ -440,7 +504,34 @@ fn passes_alone(
 
 #[cfg(test)]
 mod tests {
+    use ruma::server_name;
+
     use super::*;
+
+    #[test]
+    fn a_server_gets_its_share_of_a_round() {
+        let (slow, silent) = (server_name!("slow.test"), server_name!("silent.test"));
+        let ago = |secs| Instant::now().checked_sub(Duration::from_secs(secs));
+        let ago = |secs| ago(secs).unwrap();
+        let no_answer = |server: &ServerName| -> Result<()> {
+            Err(Error::Transport(server.to_owned(), "gone".into()))
+        };
+        let mut round = Round::default();
+        for _ in 0..2 {
+            assert!(round.ask(slow).is_some());
+            round.note(slow, ago(35), &Ok(()));
+        }
+        assert!(round.ask(slow).is_none(), "its minute is over");
+        assert!(!round.is_silent(slow));
+        // It is not to blame when another one did not answer, or when it was not asked for more.
+        round.note(silent, ago(0), &no_answer(slow));
+        let enough: Result<()> = Err(Error::Waits("not now".into()));
+        round.note(silent, ago(0), &enough);
+        assert!(round.ask(silent).is_some());
+        round.note(silent, ago(0), &no_answer(silent));
+        assert!(round.ask(silent).is_none() && round.is_silent(silent));
+        assert!(Round::default().ask(slow).is_some(), "in the next round");
+    }
 
     #[test]
     fn the_wait_doubles_up_to_the_ceiling() {

@@ -73,14 +73,40 @@ impl MySqlStore {
         Ok(())
     }
 
+    pub async fn limit_set_aside(
+        &self,
+        room: &RoomId,
+        origin: &ServerName,
+        most: i64,
+    ) -> Result<()> {
+        let room = room.as_str().as_bytes();
+        sqlx::query(
+            "DELETE a FROM events_awaiting_auth a JOIN (
+                SELECT w.id FROM events_awaiting_auth w
+                JOIN events e ON e.event_hash=w.event_hash AND e.event_id=w.event_id AND e.rejected
+                WHERE w.room_hash=UNHEX(SHA2(?,256)) AND w.room_id=? AND w.origin=?
+                ORDER BY w.first_ts,w.id LIMIT 18446744073709551615 OFFSET ?
+             ) later ON later.id=a.id",
+        )
+        .bind(room)
+        .bind(room)
+        .bind(origin.as_str().as_bytes())
+        .bind(most)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn events_awaiting_auth_due(&self, now: Ts, limit: i64) -> Result<Vec<AwaitingAuth>> {
         if limit < 0 {
             return Err(Error::Refused("negative auth recheck query limit".into()));
         }
         let rows = sqlx::query("SELECT CONVERT(event_id USING utf8mb4) AS event_id,
             CONVERT(room_id USING utf8mb4) AS room_id,CONVERT(origin USING utf8mb4) AS origin,first_ts,tries
-            FROM events_awaiting_auth WHERE next_try_ts<=?
-            ORDER BY ROW_NUMBER() OVER (PARTITION BY room_hash ORDER BY first_ts,id),first_ts,id LIMIT ?")
+            FROM (SELECT *,ROW_NUMBER() OVER (PARTITION BY origin,room_hash ORDER BY first_ts,id) AS place
+                  FROM events_awaiting_auth WHERE next_try_ts<=?) due
+            ORDER BY ROW_NUMBER() OVER (PARTITION BY origin ORDER BY place,first_ts,id),
+                ROW_NUMBER() OVER (PARTITION BY room_hash ORDER BY place,first_ts,id),first_ts,id LIMIT ?")
             .bind(now).bind(limit).fetch_all(&self.pool).await?;
         rows.into_iter()
             .map(|row| {
