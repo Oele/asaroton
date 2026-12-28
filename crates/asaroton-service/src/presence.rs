@@ -422,6 +422,10 @@ impl PresenceMap {
 
     /// Users whose presence changed after `since`.
     pub fn changed_since(&self, since: i64) -> Vec<(OwnedUserId, PresenceEntry)> {
+        // Mostly nothing did, and every sync asks.
+        if self.position() <= since {
+            return Vec::new();
+        }
         self.users
             .iter()
             .filter(|e| e.stream > since)

@@ -309,6 +309,14 @@ impl RoomStore for MySqlStore {
         Self::joined_memberships_of(self, users).await
     }
 
+    async fn joined_to_any(
+        &self,
+        users: &[OwnedUserId],
+        rooms: &[OwnedRoomId],
+    ) -> Result<Vec<OwnedUserId>> {
+        Self::joined_to_any(self, users, rooms).await
+    }
+
     async fn joined_guests(&self, room: Option<&RoomId>) -> Result<Vec<Membership>> {
         Self::joined_guests(self, room).await
     }

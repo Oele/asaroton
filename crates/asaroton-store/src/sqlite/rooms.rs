@@ -187,6 +187,24 @@ impl RoomStore for SqliteStore {
         rows.into_iter().map(Membership::try_from).collect()
     }
 
+    async fn joined_to_any(
+        &self,
+        users: &[OwnedUserId],
+        rooms: &[OwnedRoomId],
+    ) -> Result<Vec<OwnedUserId>> {
+        // By the rooms of each user. The primary key would be asked for every user in every room.
+        let joined = sqlx::query_scalar(
+            "SELECT DISTINCT user_id FROM room_memberships INDEXED BY room_memberships_user_idx
+              WHERE user_id IN (SELECT value FROM json_each(?1)) AND membership = 'join'
+                AND +room_id IN (SELECT value FROM json_each(?2))",
+        )
+        .bind(serde_json::to_string(users)?)
+        .bind(serde_json::to_string(rooms)?)
+        .fetch_all(&self.readers)
+        .await?;
+        Ok(crate::parse_ids(joined))
+    }
+
     async fn joined_guests(&self, room: Option<&RoomId>) -> Result<Vec<Membership>> {
         let mut sql = format!(
             "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships

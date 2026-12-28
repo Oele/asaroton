@@ -292,6 +292,36 @@ impl MySqlStore {
         .collect()
     }
 
+    pub async fn joined_to_any(
+        &self,
+        users: &[OwnedUserId],
+        rooms: &[OwnedRoomId],
+    ) -> Result<Vec<OwnedUserId>> {
+        if users.is_empty() || rooms.is_empty() {
+            return Ok(Vec::new());
+        }
+        // The rooms are looked up once, not again for each user.
+        let joined = sqlx::query_scalar::<_, String>(
+            "SELECT DISTINCT CONVERT(m.user_id USING utf8mb4)
+             FROM JSON_TABLE(?, '$[*]' COLUMNS (id LONGTEXT CHARACTER SET utf8mb4 PATH '$')) users
+             STRAIGHT_JOIN room_memberships m FORCE INDEX (memberships_by_user)
+               ON m.user_hash=UNHEX(SHA2(CAST(users.id AS BINARY),256))
+              AND m.user_id=CAST(users.id AS BINARY)
+             STRAIGHT_JOIN (
+               SELECT DISTINCT r.id
+               FROM JSON_TABLE(?, '$[*]' COLUMNS (id LONGTEXT CHARACTER SET utf8mb4 PATH '$')) wanted
+               STRAIGHT_JOIN rooms r ON r.room_hash=UNHEX(SHA2(CAST(wanted.id AS BINARY),256))
+                                    AND r.room_id=CAST(wanted.id AS BINARY)
+             ) mine ON mine.id=m.room_pk
+             WHERE CAST(m.membership AS BINARY)=_binary'join'",
+        )
+        .bind(Json(users))
+        .bind(Json(rooms))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(crate::parse_ids(joined))
+    }
+
     pub async fn joined_guests(&self, room: Option<&RoomId>) -> Result<Vec<Membership>> {
         let mut sql = format!(
             "{MEMBERSHIPS} JOIN users u ON u.user_hash=m.user_hash AND u.user_id=m.user_id

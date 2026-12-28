@@ -1071,6 +1071,22 @@ impl RoomStore for PostgresStore {
         rows.into_iter().map(Membership::try_from).collect()
     }
 
+    async fn joined_to_any(
+        &self,
+        users: &[OwnedUserId],
+        rooms: &[OwnedRoomId],
+    ) -> Result<Vec<OwnedUserId>> {
+        let joined = sqlx::query_scalar(
+            "SELECT DISTINCT user_id FROM room_memberships
+              WHERE user_id = ANY($1) AND membership = 'join' AND room_id = ANY($2)",
+        )
+        .bind(super::strings(users))
+        .bind(super::strings(rooms))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(parse_ids(joined))
+    }
+
     async fn joined_guests(&self, room: Option<&RoomId>) -> Result<Vec<Membership>> {
         let mut sql = format!(
             "SELECT {MEMBERSHIP_COLUMNS} FROM room_memberships

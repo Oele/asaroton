@@ -897,7 +897,14 @@ impl Services {
         // Presence of users we share rooms with.
         if filter.presence.type_allowed("m.presence") {
             out.presence = self
-                .sync_presence(user, since, &newly_joined, &changed_in_my_rooms, filter)
+                .sync_presence(
+                    user,
+                    since,
+                    &all_my_rooms,
+                    &newly_joined,
+                    &changed_in_my_rooms,
+                    filter,
+                )
                 .await?;
         }
 
@@ -1245,6 +1252,8 @@ impl Services {
         // events in the window that the timeline does not show there is nothing to report.
         let start = timeline_start.unwrap_or(upper + 1);
         let left_out = limited || scanned > room.timeline.len();
+        // For all others the members are read with the rest of the state.
+        let few_members = filter.lazy_members() && leave_group.is_none();
         let mut state: Vec<StoredEvent> = if leave_at.is_some() && leave_group.is_none() {
             let own = room.timeline.iter().filter(|e| e.pdu.is_state());
             if req.use_state_after {
@@ -1265,6 +1274,8 @@ impl Services {
                         .collect();
                     self.store.get_events(&ids).await?
                 }
+                // Who loads members lazily gets a few of them, which are read below.
+                None if few_members => self.store.current_state_pdus_but_members(room_id).await?,
                 None => self.store.current_state_pdus(room_id).await?,
             };
             if !req.use_state_after {
@@ -1345,6 +1356,22 @@ impl Services {
                     .collect();
                 let in_timeline: HashSet<&ruma::EventId> =
                     room.timeline.iter().map(StoredEvent::event_id).collect();
+                if few_members {
+                    // An event of the timeline is in the state only where it goes up to its end.
+                    let shown = room.timeline.iter().filter_map(member_of);
+                    let keys: HashSet<&str> = (wanted.iter().copied())
+                        .chain(shown.filter(|_| req.use_state_after))
+                        .collect();
+                    let keys: Vec<_> = (keys.into_iter())
+                        .map(|user| (StateEventType::RoomMember, user.to_owned()))
+                        .collect();
+                    let mut members = self.store.current_state_pdus_for(room_id, &keys).await?;
+                    members.retain(|e| {
+                        filter.state.allows(e)
+                            && (req.use_state_after || !in_timeline.contains(e.event_id()))
+                    });
+                    state.append(&mut members);
+                }
                 state.retain(|e| {
                     member_of(e)
                         .is_none_or(|k| wanted.contains(k) || in_timeline.contains(e.event_id()))
@@ -1512,19 +1539,16 @@ impl Services {
         &self,
         user: &UserId,
         since: Option<SyncToken>,
+        all_my_rooms: &[OwnedRoomId],
         newly_joined: &[OwnedRoomId],
         changed_in_my_rooms: &[Membership],
         filter: &SyncFilter,
     ) -> Result<Vec<Value>> {
         let wanted = |u: &UserId| filter.presence.sender_allowed(u);
         let mut interesting: HashSet<OwnedUserId> = HashSet::new();
-        if since.is_none() {
-            interesting.extend(self.store.users_sharing_rooms_with(user).await?);
-        } else {
-            for room in newly_joined {
-                for m in self.store.members(room, Some("join")).await? {
-                    interesting.insert(m.user_id);
-                }
+        for room in newly_joined {
+            for m in self.store.members(room, Some("join")).await? {
+                interesting.insert(m.user_id);
             }
         }
         let mut events = Vec::new();
@@ -1537,7 +1561,7 @@ impl Services {
                 emitted.insert(u.clone());
             }
         }
-        if let Some(s) = since {
+        if since.is_some() {
             // Members who joined our rooms in the window.
             for m in changed_in_my_rooms {
                 if m.membership == MembershipState::Join
@@ -1550,22 +1574,15 @@ impl Services {
                     emitted.insert(m.user_id.clone());
                 }
             }
-            // Changed presence of anyone we share a room with (only when any presence changed
-            // at all since the token: the scan over every room's members is not free).
-            if self.presence.position() <= s.presence {
-                return Ok(events);
-            }
-            for u in self.store.users_sharing_rooms_with(user).await? {
-                if emitted.contains(&u) || !wanted(&u) {
-                    continue;
-                }
-                if let Some(e) = self.presence.get(&u)
-                    && e.stream > s.presence
-                {
-                    events.push(presence_event(&u, &e));
-                }
-            }
         }
+        // Changed presence of anyone we share a room with, or all there is. The rooms can have far
+        // more members than there are users with news.
+        let mut news = self.presence.changed_since(since.map_or(0, |s| s.presence));
+        news.retain(|(u, _)| wanted(u) && !emitted.contains(u));
+        let users: Vec<OwnedUserId> = news.iter().map(|(u, _)| u.clone()).collect();
+        let sharing = self.sharing_a_room_with(user, all_my_rooms, &users).await?;
+        news.retain(|(u, _)| sharing.contains(u));
+        events.extend(news.iter().map(|(u, e)| presence_event(u, e)));
         Ok(events)
     }
 

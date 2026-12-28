@@ -255,6 +255,19 @@ async fn check_user_directory(db: &dyn asaroton_store::Store) {
         ]
     );
     assert_eq!(db.joined_memberships_of(&[]).await.unwrap().len(), 0);
+    // Who of them is in one of some rooms, each once.
+    let among = async |users: &[&ruma::UserId], rooms: &[&str]| {
+        let users: Vec<_> = users.iter().map(|&user| user.to_owned()).collect();
+        let mut found = db.joined_to_any(&users, &ids(rooms)).await.unwrap();
+        found.sort();
+        found
+    };
+    let of_far = ["!open:here.test", "!shut:here.test"];
+    assert_eq!(among(&[far, ben, user_id!("@no:x")], &of_far).await, [far]);
+    let all = [of_far[0], of_far[1], "!read:here.test", "!nowhere:x"];
+    assert_eq!(among(&[far, ben], &all).await, [ben, far]);
+    assert_eq!(among(&[far], &["!read:here.test"]).await.len(), 0);
+    assert_eq!(among(&[], &all).await.len() + among(&[far], &[]).await.len(), 0);
 
     // Ben is a guest: in one room, and no longer in another.
     for (room, found) in [

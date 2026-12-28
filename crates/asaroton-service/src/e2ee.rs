@@ -773,30 +773,29 @@ impl Services {
         Ok((changed, Vec::new()))
     }
 
-    /// Which of `others` are in one of `my_rooms`, those that `user` is joined to. For a few the
-    /// database is asked for their rooms, for many once for everybody in the rooms of `user`:
-    /// never once for each of them.
+    /// Which of `others` are in one of `my_rooms`, those that `user` is joined to. The database is
+    /// asked for them, many at a time, or once for everybody in the rooms of `user` when `others`
+    /// are very many: they may be all members of a large room that `user` has left.
     pub(crate) async fn sharing_a_room_with(
         &self,
         user: &UserId,
         my_rooms: &[OwnedRoomId],
         others: &[OwnedUserId],
     ) -> Result<HashSet<OwnedUserId>> {
-        const FEW: usize = 100;
-        if others.is_empty() || my_rooms.is_empty() {
+        const AT_ONCE: usize = 1000;
+        const MOST: usize = 5 * AT_ONCE;
+        if my_rooms.is_empty() {
             return Ok(HashSet::new());
         }
-        if others.len() > FEW {
+        if others.len() > MOST {
             let sharing = self.store.users_sharing_rooms_with(user).await?;
             return Ok(sharing.into_iter().collect());
         }
-        let my_rooms: HashSet<&OwnedRoomId> = my_rooms.iter().collect();
-        let theirs = self.store.joined_memberships_of(others).await?;
-        Ok(theirs
-            .into_iter()
-            .filter(|m| my_rooms.contains(&m.room_id))
-            .map(|m| m.user_id)
-            .collect())
+        let mut sharing = HashSet::new();
+        for others in others.chunks(AT_ONCE) {
+            sharing.extend(self.store.joined_to_any(others, my_rooms).await?);
+        }
+        Ok(sharing)
     }
 
     /// The devices of local `user` that messages keyed by device go to: every device for

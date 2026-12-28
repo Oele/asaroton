@@ -594,6 +594,12 @@ pub trait RoomStore: GoneRoomStore + Send + Sync {
     async fn memberships_for_user(&self, user_id: &UserId) -> Result<Vec<Membership>>;
     /// The rooms that these users are joined to, as their memberships.
     async fn joined_memberships_of(&self, users: &[OwnedUserId]) -> Result<Vec<Membership>>;
+    /// Which of `users` are joined to one of `rooms`.
+    async fn joined_to_any(
+        &self,
+        users: &[OwnedUserId],
+        rooms: &[OwnedRoomId],
+    ) -> Result<Vec<OwnedUserId>>;
     /// The guests of this server that are joined to `room`, or to any room, as their
     /// memberships.
     async fn joined_guests(&self, room: Option<&RoomId>) -> Result<Vec<Membership>>;
