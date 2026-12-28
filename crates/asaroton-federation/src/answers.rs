@@ -1,8 +1,9 @@
-//! What the answers to joins take in memory.
+//! What the answers to joins take in memory, and what is fetched for received events.
 //!
 //! The state of a very large room is a hundred megabytes of text and more, and it stays in memory
 //! until the room is stored here. So such answers share an amount of memory. Each takes its part as
 //! it comes in: what a server only announces takes nothing. One that finds nothing left is given up.
+//! So do the states and auth chains that are fetched, with an amount of their own.
 
 use std::sync::Arc;
 
@@ -46,6 +47,16 @@ impl AnswerShare {
     /// Takes what an answer of so many bytes needs beyond what it has. Whether that was there; if
     /// not, it gives back all.
     pub(crate) fn grow_to(&mut self, bytes: usize) -> bool {
+        if !self.try_grow_to(bytes) {
+            self.taken = None;
+            self.refused = true;
+        }
+        !self.refused
+    }
+
+    /// The same for something of which a part is of use too: if there is not enough left, it keeps
+    /// what it has.
+    pub(crate) fn try_grow_to(&mut self, bytes: usize) -> bool {
         if bytes <= SMALL {
             return true;
         }
@@ -53,16 +64,15 @@ impl AnswerShare {
         let more = bytes.div_ceil(MIB).saturating_sub(has);
         let more = u32::try_from(more).unwrap_or(u32::MAX);
         match Arc::clone(&self.memory).try_acquire_many_owned(more) {
-            Ok(more) => match &mut self.taken {
-                Some(taken) => taken.merge(more),
-                None => self.taken = Some(more),
-            },
-            Err(_) => {
-                self.taken = None;
-                self.refused = true;
+            Ok(more) => {
+                match &mut self.taken {
+                    Some(taken) => taken.merge(more),
+                    None => self.taken = Some(more),
+                }
+                true
             }
+            Err(_) => false,
         }
-        !self.refused
     }
 
     pub(crate) fn is_refused(&self) -> bool {
@@ -95,5 +105,17 @@ mod tests {
         assert_eq!(memory.0.available_permits(), TOGETHER - 5);
         assert!(!third.grow_to((TOGETHER + 1) * MIB));
         assert_eq!(memory.0.available_permits(), TOGETHER, "it is given up");
+    }
+
+    #[test]
+    fn a_part_of_what_is_fetched_keeps_its_place() {
+        let memory = AnswerMemory::default();
+        let mut share = memory.share();
+        assert!(share.try_grow_to(SMALL + 1));
+        assert!(!share.try_grow_to((TOGETHER + 1) * MIB));
+        assert_eq!(memory.0.available_permits(), TOGETHER - 5);
+        assert!(share.try_grow_to(TOGETHER * MIB));
+        drop(share);
+        assert_eq!(memory.0.available_permits(), TOGETHER);
     }
 }

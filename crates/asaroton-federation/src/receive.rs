@@ -68,7 +68,11 @@ const MAX_AUTH_FETCH_DEPTH: u32 = 50;
 /// specification allows for them. The types of the IDs do not check it.
 pub(crate) const MAX_ID_BYTES: usize = 255;
 /// What the events of one state that is fetched, or of one auth chain, may take in memory together.
+/// All of them together have a bound too ([`crate::answers`]), so none may take long: a state has
+/// the time that its caller gives, of five minutes at most.
 const MAX_FETCHED_MEMORY: usize = 1024 * 1024 * 1024;
+/// How long the events of an auth chain may wait for the keys of their servers, all together.
+const MAX_CHAIN_TIME: std::time::Duration = std::time::Duration::from_mins(5);
 /// What the contents of one to-device message may take in memory together.
 const MAX_TO_DEVICE_MEMORY: usize = 32 * 1024 * 1024;
 /// How deep an EDU may be nested: the content of a to-device message as deep as one of our users.
@@ -265,6 +269,14 @@ fn out_of_time(origin: &ServerName) -> Error {
         origin.to_owned(),
         "it takes too long to give what the event builds on".into(),
     )
+}
+
+/// What is fetched for other events takes all the memory there is for that. It says nothing about
+/// the event or its server.
+fn no_memory(event_id: &ruma::EventId) -> Error {
+    Error::Waits(format!(
+        "there is no memory now for what {event_id} builds on"
+    ))
 }
 
 fn late_state(origin: &ServerName, event_id: &ruma::EventId) -> Error {
@@ -1892,7 +1904,7 @@ impl Federation {
         if depth == 0 && needed.iter().any(|id| !have.contains(id)) {
             // Ask for the whole auth chain in one go; servers that cannot serve arbitrary
             // events over /event usually can serve /event_auth.
-            self.fetch_auth_chain(origin, room_id, pdu, rules).await;
+            let fetched = self.fetch_auth_chain(origin, room_id, pdu, rules).await;
             have = self
                 .services
                 .store
@@ -1900,6 +1912,9 @@ impl Federation {
                 .await?
                 .into_iter()
                 .collect();
+            if needed.iter().any(|id| !have.contains(id)) {
+                fetched?;
+            }
         }
         for id in needed {
             if have.contains(&id) {
@@ -1977,14 +1992,15 @@ impl Federation {
     }
 
     /// `GET /event_auth/{room}/{event}`: store every event of the auth chain we lack, each
-    /// checked against its own auth events (oldest first). Failures are logged, not fatal.
+    /// checked against its own auth events (oldest first). Failures are logged, not fatal, but for
+    /// [`Error::Waits`] when there was no memory for all of it.
     async fn fetch_auth_chain(
         &self,
         origin: &ServerName,
         room_id: &RoomId,
         pdu: &Pdu,
         rules: &RoomVersionRules,
-    ) {
+    ) -> Result<()> {
         let req = ruma::api::federation::authorization::get_event_authorization::v1::Request::new(
             room_id.to_owned(),
             pdu.event_id().to_owned(),
@@ -1993,22 +2009,33 @@ impl Federation {
             Ok(r) => r,
             Err(e) => {
                 tracing::debug!(%origin, error = %e, "event_auth failed");
-                return;
+                return Ok(());
             }
         };
         let mut chain: Vec<Pdu> = Vec::new();
-        let mut memory = 0;
+        let mut share = self.fetched.share();
+        let until = tokio::time::Instant::now() + MAX_CHAIN_TIME;
+        let mut fetched = Ok(());
+        let mut memory: usize = resp.auth_chain.iter().map(|raw| raw.get().len()).sum();
         let mut left_out = LeftOut::default();
         for raw in resp.auth_chain {
-            match self
-                .verified_event_of_room(origin, raw.get(), room_id, rules, "event_auth", None)
-                .await
-            {
+            let event =
+                self.verified_event_of_room(origin, raw.get(), room_id, rules, "event_auth", None);
+            let Ok(event) = tokio::time::timeout_at(until, event).await else {
+                tracing::debug!(%origin, event_id = %pdu.event_id(), "it takes too long to check an auth chain");
+                break;
+            };
+            match event {
                 Ok(p) => {
                     memory += asaroton_core::canonical::memory_of(p.raw());
                     if memory > MAX_FETCHED_MEMORY {
                         tracing::warn!(%origin, %room_id, event_id = %pdu.event_id(), "not taking in an auth chain that is too large");
-                        return;
+                        return Ok(());
+                    }
+                    // What came before it is stored, so that less is missing the next time.
+                    if !share.try_grow_to(memory) {
+                        fetched = Err(no_memory(pdu.event_id()));
+                        break;
                     }
                     chain.push(p);
                 }
@@ -2024,7 +2051,7 @@ impl Federation {
             .collect();
         referenced.extend(ids.iter().cloned());
         if self.warm_cache(&referenced).await.is_err() {
-            return;
+            return fetched;
         }
         let have: HashSet<OwnedEventId> = self
             .services
@@ -2071,6 +2098,7 @@ impl Federation {
             }
             self.event_cache.forget(p.event_id());
         }
+        fetched
     }
 
     /// Has the events that were rejected and pass their checks now count as accepted. Returns how
@@ -2636,7 +2664,8 @@ impl Federation {
             .ensure_auth_events(origin, room_id, &event, rules, 0, AUTH_MISS_TTL)
             .await
         {
-            return Err(if e.is_local() {
+            // That we have no memory for them now is no reason to go without the event.
+            return Err(if e.is_local() || matches!(e, Error::Waits(_)) {
                 e
             } else {
                 Error::Unverified(e.to_string(), None)
@@ -2760,6 +2789,7 @@ impl Federation {
             })
             .buffer_unordered(STATE_FETCH_PARALLEL);
         let mut given: Vec<(OwnedEventId, CanonicalJsonObject)> = Vec::new();
+        let mut share = self.fetched.share();
         let mut memory = 0;
         let mut unanswered = 0;
         // Why an event of the state is not to be had now, when it may be later. The state would be
@@ -2780,6 +2810,11 @@ impl Federation {
                     memory += asaroton_core::canonical::memory_of(&event);
                     if memory > MAX_FETCHED_MEMORY {
                         return Err(Error::Rejected("the state is too large to fetch".into()));
+                    }
+                    // What came before it is stored, so that less is missing the next time.
+                    if !share.try_grow_to(memory) {
+                        lacking = Some(no_memory(event_id));
+                        break;
                     }
                     given.push((id, event));
                 }

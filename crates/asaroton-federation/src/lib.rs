@@ -101,6 +101,8 @@ pub struct Federation {
     pub outbound: outbound::Outbound,
     pub config: FederationConfig,
     joins_in_progress: remote_joins::RemoteJoins,
+    /// For the states and auth chains that are fetched for received events.
+    fetched: answers::AnswerMemory,
     sender: sender::SenderHandle,
     /// Events that were read from the store, so that auth checks and state resolution can look
     /// events up synchronously.
@@ -202,6 +204,7 @@ impl Federation {
             outbound,
             config,
             joins_in_progress: remote_joins::RemoteJoins::default(),
+            fetched: answers::AnswerMemory::default(),
             sender,
             event_cache: event_cache::EventCache::default(),
             known_states: around::Known::default(),
