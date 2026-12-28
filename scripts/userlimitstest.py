@@ -14,6 +14,8 @@ once:
   * people invited in the `initial_state` of a room are counted with those, and so is an invitation
     that is sent as a state event, now or with a delay;
   * a knock counts as a join;
+  * setting one's presence is counted, and so are the changes to one's profile, whatever the field:
+    each apart from the other and from the messages. Reading them is not;
   * an account that an administrator freed is not counted.
 
 Needs what scripts/fedlab.py needs. Takes a few seconds.
@@ -133,6 +135,17 @@ def run(hs, peers):
     _, g, _ = users["grace"]
     got = [hs.req("POST", f"{API}/knock/{q(room)}", {}, g)[0] for _ in range(3)] + [hs.req("POST", f"{API}/join/{q(room)}", {}, g)[0]]
     check(got == [403, 403, 429, 429], f"Grace knocks twice, and then neither knocks nor joins ({got})")
+
+    _, g, hers = users["grace"]
+    presence, profile = f"{API}/presence/{q(users['grace'][0])}/status", f"{API}/profile/{q(users['grace'][0])}"
+    got = [hs.req("PUT", presence, {"presence": state}, g)[0] for state in ("online", "unavailable", "online", "unavailable", "online")]
+    check(got == [200] * 4 + [429], f"she sets her presence four times, and no fifth ({got})")
+    fields = [("PUT", "displayname", {"displayname": "Grace"}), ("PUT", "avatar_url", {"avatar_url": "mxc://a/b"}),
+              ("PUT", "m.tz", {"m.tz": "Europe/Amsterdam"}), ("DELETE", "m.tz", None), ("DELETE", "displayname", None), ("PUT", "m.tz", {"m.tz": "UTC"})]
+    got = [hs.req(method, f"{profile}/{field}", body, g)[0] for method, field, body in fields]
+    check(got == [200] * 4 + [429, 429], f"and four fields of her profile ({got})")
+    got = [hs.req("GET", path, None, g)[0] for path in (presence, profile, f"{profile}/displayname")] + [send(g, hers)]
+    check(got == [200] * 4, f"she can still look at them, and send a message ({got})")
 
 
 if __name__ == "__main__":

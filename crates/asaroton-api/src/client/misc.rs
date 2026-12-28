@@ -604,6 +604,9 @@ pub async fn set_presence(
     if sender.user_id != req.body.user_id {
         return Err(Error::forbidden("Cannot set presence for another user."));
     }
+    if let Some(text) = &req.body.status_msg {
+        asaroton_service::presence::check_status(text)?;
+    }
     services
         .set_presence(
             &sender.user_id,

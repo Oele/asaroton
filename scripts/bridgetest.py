@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """What a bridge is told, from when on, and how its requests are counted.
 
-A bridge is an application service with many users of its own. Four listen next to the server:
-"bridge" and "free", each with users of its own, "herald", with an interest in the rooms that have
-one of its aliases, and "archive", with an interest in every room, which is only registered later
-on. Checked:
+A bridge is an application service with many users of its own. Five listen next to the server:
+"bridge", "free" and "small", each with users of its own, "herald", with an interest in the rooms
+that have one of its aliases, and "archive", with an interest in every room, which is only
+registered later on. Checked:
 
 - A service that is new here hears what happens from then on, not what was there before
   (tracker #595).
@@ -15,6 +15,9 @@ on. Checked:
   every one of them. Of private receipts it gets those of its own users (tracker #596).
 - It gets the presence of who is in a room with one of its users, and of nobody else
   (tracker #596).
+- "small" answers 413 to a transaction over a size. It gets that in parts: every event once and in
+  order, also when the server restarts between two parts, and then the ephemeral data. An event that
+  is too large by itself comes when it takes larger ones, without a restart.
 - When an administrator deletes a room, each service that is interested in it hears of every member
   who left, once and in order with what else there is to tell: one that keeps up, one that is slow,
   and one that was down meanwhile, over restarts of the server. The deletion waits for none of
@@ -39,6 +42,9 @@ down = set()    # the services that answer every transaction with an error
 refused = []    # the services that did so
 held = {}       # the services that answer only when their event is set
 holding = []    # the services that do so
+largest = {}    # the most bytes that a service takes: it answers 413 to more
+takes = {}      # how many transactions a service still takes before it is down
+sizes = {}      # the transactions that a service was offered: (ID, bytes, status)
 
 
 class Services(BaseHTTPRequestHandler):
@@ -48,14 +54,21 @@ class Services(BaseHTTPRequestHandler):
         pass
 
     def do_PUT(self):
-        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+        sent = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        body = json.loads(sent)
         service = self.path.split("/", 2)[1]
+        if takes.get(service) == 0:
+            down.add(service)
+        status = 413 if len(sent) > largest.get(service, len(sent)) else 503 if service in down else 200
+        if status == 200 and service in takes:
+            takes[service] -= 1
+        sizes.setdefault(service, []).append((self.path.rsplit("/", 1)[1], len(sent), status))
         gate = held.get(service)
         if gate:
             holding.append(service)
             gate.wait(14)  # The server waits for 15 seconds.
-        (refused if service in down else delivered).append((service, body))
-        self.send_response(503 if service in down else 200)
+        (delivered if status == 200 else refused).append((service, body))
+        self.send_response(status)
         self.send_header("Content-Length", "2")
         self.end_headers()
         self.wfile.write(b"{}")
@@ -78,6 +91,7 @@ def registration(name, **more):
 
 registration("bridge")
 registration("free", rate_limited=False)
+registration("small")
 registration("herald", namespaces={"aliases": [{"exclusive": False, "regex": "#herald_.*"}]})
 
 
@@ -293,6 +307,60 @@ def presence(hs):
     check(user("stranger") not in seen(), "and not of somebody who is in none")
 
 
+def small_transactions(hs, token):
+    print("-- a service that takes no large transactions")
+    limit, texts = 20_000, [f"{n} " + "x" * 1500 for n in range(30)]
+    room = create(hs, token)
+    join(hs, room, token_of("small"), "small_ada")
+    people = [hs.register(f"person{n}") for n in range(8)]
+    for _, access in people:
+        join(hs, room, access)
+    hs.message(token, room, "before")
+    assert wait_for(lambda: "before" in told("small"), 15), told("small")
+    down.add("small")
+    hs.message(token, room, "this one does not arrive yet")
+    assert wait_for(lambda: [name for name, _ in refused if name == "small"], 10), "nothing goes to it"
+    for text in texts:
+        hs.message(token, room, text)
+    for who, access in people:
+        st, r = hs.req("PUT", f"{API}/presence/{quote(who)}/status", {"presence": "online", "status_msg": "y" * 3000}, access)
+        assert st == 200, r
+    since = len(delivered)
+    largest["small"], takes["small"] = limit, 3
+    down.clear()
+    # The third part is the last that it takes: the server restarts between two of them.
+    wait_for(lambda: "small" in down, 30)
+    before = len(told("small"))
+    hs.stop()
+    takes.clear()
+    down.clear()
+    hs.start()
+    wanted = ["before", "this one does not arrive yet", *texts]
+    wait_for(lambda: told("small")[-1] == wanted[-1], 30)
+    got = told("small")
+    check(got == wanted and 2 < before < len(wanted), f"gets every event once and in order, over a restart ({len(got)} of {len(wanted)}, {before} before it)")
+    for who, access in people:
+        st, r = hs.req("PUT", f"{API}/presence/{quote(who)}/status", {"presence": "online", "status_msg": "z" * 3000}, access)
+        assert st == 200, r
+    seen = lambda: {e["sender"] for name, txn in delivered[since:] if name == "small" for e in txn.get("ephemeral", [])
+                    if e["type"] == "m.presence" and e["content"].get("status_msg", "").startswith("z")}
+    wait_for(lambda: len(seen()) == len(people), 30)
+    check(len(seen()) == len(people), f"and the presence of everybody ({len(seen())} of {len(people)})")
+    taken = [(txn, size) for txn, size, status in sizes["small"] if status == 200]
+    check(len({txn for txn, _ in taken}) == len(taken) and 413 in [status for _, _, status in sizes["small"]],
+          f"each part has an ID of its own ({len(taken)} parts)")
+
+    hs.message(token, room, "large " + "x" * limit)
+    hs.message(token, room, "after the large one")
+    said = "a single event too large"
+    check(wait_for(lambda: hs.log_lines(said), 20), "the log says that one event is too large for it")
+    check(told("small") == got, "nothing passes that one")
+    largest.clear()
+    wait_for(lambda: len(told("small")) == len(got) + 2, 60)
+    check([text.split(" x")[0] for text in told("small")[len(got):]] == ["large", "after the large one"],
+          "it comes when the service takes it, and then what is behind it")
+
+
 def deleted_rooms(hs, token, admin):
     print("-- rooms that an administrator deletes")
     everyone = ("bridge", "herald", "archive")
@@ -405,6 +473,7 @@ def run(hs, peers):
     many_receipts(hs, peers["mock"], token)
     private_receipts(hs, token)
     presence(hs)
+    small_transactions(hs, token)
     deleted_rooms(hs, token, admin)
 
 

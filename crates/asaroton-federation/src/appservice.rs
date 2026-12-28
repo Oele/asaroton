@@ -1,7 +1,7 @@
 //! Talking to application services: queries, pings and the transaction stream of events.
 
 use std::{
-    collections::{BTreeMap, HashMap, hash_map::Entry},
+    collections::{BTreeMap, HashMap, VecDeque, hash_map::Entry},
     sync::Arc,
     time::Duration,
 };
@@ -189,14 +189,64 @@ struct EphemeralCursor {
 /// come up meanwhile.
 #[derive(Debug)]
 struct Batch {
-    /// The transaction's ID and body; `None` when nothing in it is for this appservice.
-    transaction: Option<(String, Value)>,
+    /// The transaction's ID.
+    id: String,
+    /// The events that are for this appservice, by their position in the stream.
+    events: Vec<(i64, Value)>,
+    ephemeral: Vec<Value>,
     /// Where the event stream goes on after it, when it has events.
     upto: Option<i64>,
-    /// Where the ephemeral streams go on after it.
-    ephemeral: EphemeralCursor,
+    /// Where the ephemeral streams go on after it. `None` when more of the same follows.
+    cursor: Option<EphemeralCursor>,
     /// Whether more events or receipts may be waiting.
     more: bool,
+}
+
+impl Batch {
+    /// The transaction's body.
+    fn body(&self, a: &Appservice) -> Value {
+        let events: Vec<_> = self.events.iter().map(|(_, event)| event).collect();
+        let mut body = json!({ "events": events });
+        if a.receive_ephemeral {
+            body["ephemeral"] = json!(self.ephemeral);
+            body["de.sorunome.msc2409.ephemeral"] = json!(self.ephemeral);
+        }
+        body
+    }
+
+    /// Two batches that are this one together, for an appservice that finds it too large: the
+    /// events before the ephemeral data, or else half of what there is. `None` when it is one
+    /// event, or nothing but one piece of ephemeral data.
+    fn split(&mut self) -> Option<Self> {
+        let mut rest = Self {
+            id: self.id.clone(),
+            events: Vec::new(),
+            ephemeral: Vec::new(),
+            upto: None,
+            cursor: self.cursor,
+            more: self.more,
+        };
+        if !self.events.is_empty() && !self.ephemeral.is_empty() {
+            rest.id.push('e');
+            rest.ephemeral = std::mem::take(&mut self.ephemeral);
+        } else if self.events.len() > 1 {
+            rest.events = self.events.split_off(self.events.len() / 2);
+            rest.upto = self.upto;
+            // As that of any transaction with events, so that it is the same after a restart.
+            let last = self.events.last().map(|(at, _)| *at);
+            self.id = last.unwrap_or_default().to_string();
+            self.upto = last;
+        } else if self.ephemeral.len() > 1 {
+            rest.ephemeral = self.ephemeral.split_off(self.ephemeral.len() / 2);
+            rest.id.push('b');
+            self.id.push('a');
+        } else {
+            return None;
+        }
+        self.cursor = None;
+        self.more = true;
+        Some(rest)
+    }
 }
 
 async fn worker(services: Arc<Services>, a: Arc<Appservice>) {
@@ -216,7 +266,7 @@ async fn worker(services: Arc<Services>, a: Arc<Appservice>) {
             .map_or(0, |p| p.receipts),
         presence: services.presence.position(),
     };
-    let mut open = None;
+    let mut open = VecDeque::new();
     loop {
         match push_pending(services, &a, &mut ephemeral, &mut open).await {
             Ok(true) => {
@@ -253,26 +303,48 @@ async fn start_at_now(services: &Services, a: &Appservice) -> ServiceResult<()> 
 /// Send the next batch of interesting events; `Ok(true)` if there may be more.
 ///
 /// A batch that did not arrive stays `open`, and goes out again as it was before anything else
-/// does: the appservice may have it already, and knows it by its ID.
+/// does: the appservice may have it already, and knows it by its ID. One that it refuses for its
+/// size it does not have, so that goes in parts.
 async fn push_pending(
     services: &Services,
     a: &Appservice,
     cursor: &mut EphemeralCursor,
-    open: &mut Option<Batch>,
+    open: &mut VecDeque<Batch>,
 ) -> ServiceResult<bool> {
-    let batch = match open {
-        Some(batch) => batch,
-        None => open.insert(next_batch(services, a, *cursor).await?),
+    if open.is_empty() {
+        open.push_back(next_batch(services, a, *cursor).await?);
+    }
+    let Some(batch) = open.front_mut() else {
+        return Ok(false);
     };
-    if let Some((id, body)) = &batch.transaction {
-        send_transaction(a, id, body).await?;
+    if !batch.events.is_empty() || !batch.ephemeral.is_empty() {
+        if let Some(upto) = batch.upto.filter(|_| !batch.events.is_empty()) {
+            let key = open_transaction_key(a);
+            services.store.set_appservice_position(&key, upto).await?;
+        }
+        if send_transaction(a, &batch.id, &batch.body(a)).await? == Answer::TooLarge {
+            if let Some(rest) = batch.split() {
+                tracing::info!(appservice = %a.id, txn = %batch.id, "an appservice transaction is too large for it and goes in parts");
+                open.insert(1, rest);
+                return Ok(true);
+            }
+            if !batch.events.is_empty() {
+                // Nothing can be left out. It is tried again, and what comes after it waits.
+                return Err(ServiceError::internal(
+                    "the appservice, or a proxy before it, finds a single event too large (413)",
+                ));
+            }
+            tracing::warn!(appservice = %a.id, txn = %batch.id, "ephemeral data is too large for an appservice and is left out");
+        }
     }
     if let Some(upto) = batch.upto {
         services.store.set_appservice_position(&a.id, upto).await?;
     }
-    *cursor = batch.ephemeral;
+    if let Some(after) = batch.cursor {
+        *cursor = after;
+    }
     let more = batch.more;
-    *open = None;
+    open.pop_front();
     Ok(more)
 }
 
@@ -355,7 +427,9 @@ async fn next_batch(
     let last = next.last_key_value().map(|(last, _)| *last);
     // The last event of an open transaction need not be there any more.
     let upto = if full { last } else { open_upto.or(last) };
-    let payload: Vec<Value> = next.into_values().flatten().collect();
+    let events: Vec<_> = (next.into_iter())
+        .filter_map(|(at, event)| Some((at, event?)))
+        .collect();
     // Ephemeral data (typing, receipts, presence) for appservices that asked for it.
     let mut ephemeral: Vec<Value> = Vec::new();
     let mut more_receipts = false;
@@ -424,34 +498,33 @@ async fn next_batch(
     // Transaction IDs must be unique per transaction; ephemeral-only ones use the
     // receipt/typing positions so they never collide with event positions.
     let id = match upto {
-        Some(upto) if !payload.is_empty() => {
-            if open_upto != Some(upto) {
-                let store = &services.store;
-                store.set_appservice_position(&open_key, upto).await?;
-            }
-            upto.to_string()
-        }
+        Some(upto) if !events.is_empty() => upto.to_string(),
         _ => format!("e{}-{}-{}", now.receipts, now.typing, now.presence),
     };
-    let transaction = (!payload.is_empty() || !ephemeral.is_empty()).then(|| {
-        tracing::debug!(appservice = %a.id, events = payload.len(), ephemeral = ephemeral.len(), txn = %id, "appservice transaction made");
-        let mut body = json!({ "events": payload });
-        if a.receive_ephemeral {
-            body["ephemeral"] = json!(ephemeral);
-            body["de.sorunome.msc2409.ephemeral"] = json!(ephemeral);
-        }
-        (id, body)
-    });
+    if !events.is_empty() || !ephemeral.is_empty() {
+        tracing::debug!(appservice = %a.id, events = events.len(), ephemeral = ephemeral.len(), txn = %id, "appservice transaction made");
+    }
     Ok(Batch {
-        transaction,
+        id,
+        events,
+        ephemeral,
         upto,
-        ephemeral: now,
+        cursor: Some(now),
         more: full || more_receipts || open_upto.is_some(),
     })
 }
 
-/// `PUT {url}/_matrix/app/v1/transactions/{txnId}`, until the appservice has taken it.
-async fn send_transaction(a: &Appservice, id: &str, body: &Value) -> ServiceResult<()> {
+/// What an appservice says to a transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    Taken,
+    /// The appservice, or a proxy before it, takes no body of this size, and has read none of it.
+    TooLarge,
+}
+
+/// `PUT {url}/_matrix/app/v1/transactions/{txnId}`. An error when it is not known whether the
+/// appservice has it.
+async fn send_transaction(a: &Appservice, id: &str, body: &Value) -> ServiceResult<Answer> {
     let base = a.url.as_deref().unwrap_or("").trim_end_matches('/');
     let client = plain_http();
     // As in `appservice_get`: the older path after any failure, whose first status counts.
@@ -469,7 +542,10 @@ async fn send_transaction(a: &Appservice, id: &str, body: &Value) -> ServiceResu
             .map_err(|e| ServiceError::internal(format!("appservice request: {e}")))?;
         if resp.status().is_success() {
             tracing::debug!(appservice = %a.id, txn = %id, "appservice transaction sent");
-            return Ok(());
+            return Ok(Answer::Taken);
+        }
+        if resp.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
+            return Ok(Answer::TooLarge);
         }
         if resp.status() != reqwest::StatusCode::NOT_FOUND {
             failure = failure.or(Some(resp.status()));
@@ -479,4 +555,59 @@ async fn send_transaction(a: &Appservice, id: &str, body: &Value) -> ServiceResu
         Some(status) => format!("appservice answered {status}"),
         None => "appservice does not accept transactions".to_owned(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_batch_that_is_too_large_goes_in_parts_that_have_all_of_it() {
+        let after = EphemeralCursor {
+            typing: 1,
+            receipts: 2,
+            presence: 3,
+        };
+        let batch = Batch {
+            id: "9".to_owned(),
+            events: [2, 3, 5].map(|at| (at, json!(at))).to_vec(),
+            ephemeral: vec![json!("a"), json!("b")],
+            // The last event before this position is for somebody else.
+            upto: Some(9),
+            cursor: Some(after),
+            more: false,
+        };
+        let mut open = VecDeque::from([batch]);
+        let mut smallest = Vec::new();
+        while let Some(mut batch) = open.pop_front() {
+            match batch.split() {
+                Some(rest) => {
+                    open.push_front(rest);
+                    open.push_front(batch);
+                }
+                None => smallest.push(batch),
+            }
+        }
+        let parts: Vec<_> = (smallest.iter())
+            .map(|part| {
+                let events: Vec<_> = part.events.iter().map(|(at, _)| *at).collect();
+                let last = part.cursor.is_some_and(|c| c.presence == after.presence);
+                let ephemeral = json!(part.ephemeral).to_string();
+                (part.id.as_str(), events, ephemeral, part.upto, last)
+            })
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                ("2", vec![2], "[]".to_owned(), Some(2), false),
+                ("3", vec![3], "[]".to_owned(), Some(3), false),
+                ("9", vec![5], "[]".to_owned(), Some(9), false),
+                ("9ea", vec![], r#"["a"]"#.to_owned(), None, false),
+                ("9eb", vec![], r#"["b"]"#.to_owned(), None, true),
+            ]
+        );
+        // What comes after it is asked for as soon as after the whole.
+        let more: Vec<_> = smallest.iter().map(|part| part.more).collect();
+        assert_eq!(more, [true, true, true, true, false]);
+    }
 }

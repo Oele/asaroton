@@ -519,7 +519,8 @@ proxy; Asaroton answers them with an error when delegation is on. Clients discov
   list and room summaries for who is not signed in: `directory`; codes from verification mails
   count at the rate of logins, apart from them) and per user, on all devices
   together (sends, joins, invites and link previews that have to be made), returning
-  `M_LIMIT_EXCEEDED` with `retry_after_ms`. The people invited along with a new room count as
+  `M_LIMIT_EXCEEDED` with `retry_after_ms`. Setting one's presence and changing a field of one's
+  profile count at the rate of sends, each apart from those and from each other. The people invited along with a new room count as
   invites as well, and there can be no more of them than the `burst` of `invites` (10 by
   default). An application service that acts as one of its
   users is counted per user, unless its registration has `rate_limited: false`; what it does
@@ -544,6 +545,12 @@ proxy; Asaroton answers them with an error when delegation is on. Clients discov
 - A display name can have at most 512 characters and the address of a profile picture 1024 bytes,
   whoever sets them: a longer one is 400 `M_PROFILE_TOO_LARGE`. Of a longer name that an account has
   from an earlier version the first 512 characters are shown, and such an address is not shown.
+- A status message (`PUT /presence/{userId}/status`) can have at most 4096 bytes.
+- An application service, or a reverse proxy before it, that answers a transaction with 413 is sent
+  it in parts: first the events and then the typing notices, receipts and presence, and after
+  another 413 half as much each time. Nothing is left out but a single piece of such ephemeral data
+  that is still too large. A single event that is refused with 413 is tried again until it is
+  taken, at most five minutes apart, and what comes after it waits; the log has a warning each time.
 - Transaction IDs of clients are known for thirty days: a request that is sent again within that
   time is not done twice. So are the changes to the devices and keys of users; of older changes the
   last one of each device stays, which is all that a sync needs. What is older is removed five

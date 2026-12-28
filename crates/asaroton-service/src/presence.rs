@@ -37,7 +37,7 @@ use ruma::{
 };
 use serde_json::{Value, json};
 
-use crate::{Notification, Services, keep_going::keep_going};
+use crate::{Error, Notification, Result, Services, keep_going::keep_going};
 
 /// A device that has not synced for this long no longer counts towards its user's presence.
 pub const DEVICE_TTL_MS: i64 = 5 * 60 * 1000;
@@ -70,8 +70,20 @@ const REMOTE_FORGET_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// Users of other servers whose presence is taken in without asking whether they share a room
 /// with anyone here. Their servers can send it before their join is known here.
 const MAX_UNSEEN_REMOTE: usize = 20_000;
-/// The longest status message that is taken in from another server.
+/// The longest status message, here and from another server.
 const MAX_STATUS_BYTES: usize = 4096;
+
+/// Refuses a status message that is too long.
+pub fn check_status(text: &str) -> Result<()> {
+    if text.len() > MAX_STATUS_BYTES {
+        return Err(Error::matrix(
+            ruma::api::error::ErrorKind::TooLarge,
+            http::StatusCode::BAD_REQUEST,
+            format!("The status message may be at most {MAX_STATUS_BYTES} bytes."),
+        ));
+    }
+    Ok(())
+}
 
 /// A user's allowance of presence pushes to other servers.
 #[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -241,6 +253,7 @@ impl PresenceMap {
         let taken = snapshot.users.len();
         for (user, mut entry) in snapshot.users {
             entry.stream = self.bump();
+            entry.status_msg = (entry.status_msg).filter(|text| text.len() <= MAX_STATUS_BYTES);
             self.users.insert(user, entry);
         }
         for (user, devices) in snapshot.devices {
@@ -798,6 +811,21 @@ mod tests {
         // Bob's held-back push is still due once the spacing allows it.
         let later = now_ts() + FEDERATION_MIN_INTERVAL_MS * FEDERATION_BURST;
         assert_eq!(new.due_pushes_at(later), vec![bob.clone()]);
+    }
+
+    #[test]
+    fn a_text_that_is_too_long_is_not_taken_back() {
+        let old = PresenceMap::default();
+        let (ann, ben) = (user("@ann:x.test"), user("@ben:x.test"));
+        let longest = "x".repeat(MAX_STATUS_BYTES);
+        for (user, text) in [(&ann, longest.clone()), (&ben, longest.clone() + "y")] {
+            assert_eq!(check_status(&text).is_ok(), *user == ann);
+            old.set_device(user, None, PresenceState::Online, Some(Some(text)));
+        }
+        let new = PresenceMap::default();
+        assert_eq!(new.restore(&old.snapshot()), Ok(2));
+        assert_eq!(new.get(&ann).unwrap().status_msg, Some(longest));
+        assert_eq!(new.get(&ben).unwrap().status_msg, None);
     }
 
     #[test]

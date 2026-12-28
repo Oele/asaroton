@@ -39,6 +39,12 @@ pub enum Class {
     /// Setting or removing a pusher. At the rate of messages, from a bucket of its own: an app
     /// does it when it starts, right after which somebody may have much to say.
     Pusher,
+    /// Setting one's presence, and the text with it. At the rate of messages, from a bucket of its
+    /// own: a client does it when somebody comes or goes.
+    Presence,
+    /// Setting or removing a field of one's profile, the name and the picture too. At the rate of
+    /// messages, from a bucket of its own.
+    Profile,
     /// Looking for the event of a moment, here and on other servers. At the rate of messages, from
     /// a bucket of its own.
     Moment,
@@ -127,7 +133,11 @@ fn classify(method: &Method, path: &str) -> Option<Class> {
     // proposal's namespace (`org.matrix.msc4140`): its endpoints count as the stable ones.
     let (_, rest) = rest.split_once('/')?;
     let rest = match rest.split_once('/') {
-        Some((namespace, tail)) if namespace.starts_with("org.matrix.msc") => tail,
+        Some((namespace, tail))
+            if namespace.starts_with("org.matrix.msc") || namespace == "uk.tcpip.msc4133" =>
+        {
+            tail
+        }
         _ => rest,
     };
     match *method {
@@ -171,6 +181,8 @@ fn classify(method: &Method, path: &str) -> Option<Class> {
             Some(Class::Message)
         }
         Method::POST if rest == "pushers/set" => Some(Class::Pusher),
+        Method::PUT if rest.starts_with("presence/") => Some(Class::Presence),
+        Method::PUT | Method::DELETE if rest.starts_with("profile/") => Some(Class::Profile),
         // It stays with the key, and those of one's own keys go to other servers.
         Method::POST if rest == "keys/signatures/upload" => Some(Class::Signature),
         // Deleting an upload (MSC2278), which an app does after redacting the message.
@@ -332,13 +344,13 @@ pub async fn middleware(
         | Class::Invite
         | Class::Signature
         | Class::Pusher
+        | Class::Presence
+        | Class::Profile
         | Class::Moment => {
             let rate = match class {
-                Class::Message | Class::Signature | Class::Pusher | Class::Moment => {
-                    limits.messages
-                }
                 Class::Join => limits.joins,
-                _ => limits.invites,
+                Class::Invite => limits.invites,
+                _ => limits.messages,
             };
             // Per user, so that logging in more often or refreshing a token gives no more.
             let user = match (masqueraded, token) {
@@ -616,6 +628,19 @@ mod tests {
             Some(Class::Pusher)
         );
         assert_eq!(classify(&Method::GET, "/_matrix/client/v3/pushers"), None);
+        let presence = "/_matrix/client/v3/presence/@a:b/status";
+        assert_eq!(classify(&Method::PUT, presence), Some(Class::Presence));
+        assert_eq!(classify(&Method::GET, presence), None);
+        for field in [
+            "/_matrix/client/v3/profile/@a:b/displayname",
+            "/_matrix/client/r0/profile/@a:b/avatar_url",
+            "/_matrix/client/unstable/uk.tcpip.msc4133/profile/@a:b/m.tz",
+        ] {
+            for method in [Method::PUT, Method::DELETE] {
+                assert_eq!(classify(&method, field), Some(Class::Profile), "{field}");
+            }
+            assert_eq!(classify(&Method::GET, field), None);
+        }
         let upload = "/_matrix/client/unstable/org.matrix.msc2278/media/a.example/abc";
         assert_eq!(classify(&Method::DELETE, upload), Some(Class::Message));
         assert_eq!(classify(&Method::GET, upload), None);
