@@ -9,8 +9,8 @@ use base64::{
     },
 };
 use ruma::{
-    CanonicalJsonObject, OwnedServerName, OwnedServerSigningKeyId, ServerName,
-    room_version_rules::RoomVersionRules,
+    CanonicalJsonObject, CanonicalJsonValue, OwnedServerName, OwnedServerSigningKeyId, ServerName,
+    room_version_rules::{RoomVersionRules, SignaturesRules},
     serde::Base64,
     signatures::{Ed25519KeyPair, PublicKeyMap, PublicKeySet, Verified},
 };
@@ -182,7 +182,22 @@ pub fn verify_event(
     event: &CanonicalJsonObject,
     rules: &RoomVersionRules,
 ) -> Result<Verified> {
+    if lets_nobody_in(event, &rules.signatures) {
+        let mut rules = rules.clone();
+        rules.signatures.check_join_authorised_via_users_server = false;
+        return Ok(ruma::signatures::verify_event(keys, event, &rules)?);
+    }
     Ok(ruma::signatures::verify_event(keys, event, rules)?)
+}
+
+/// Whether an event is no `m.room.member`, but has the key in its content that names in one of those
+/// who let its sender in. Only there it asks for a signature of that user's server: in any other
+/// event it is content like the rest (rule 4.2 of the authorization rules since room version 8).
+fn lets_nobody_in(event: &CanonicalJsonObject, rules: &SignaturesRules) -> bool {
+    rules.check_join_authorised_via_users_server
+        && event.get("type").and_then(CanonicalJsonValue::as_str) != Some("m.room.member")
+        && (event.get("content").and_then(CanonicalJsonValue::as_object))
+            .is_some_and(|content| content.contains_key("join_authorised_via_users_server"))
 }
 
 /// Verify the signatures on a plain JSON object (server keys, federation requests, ...).
@@ -195,7 +210,11 @@ pub fn required_signing_servers(
     event: &CanonicalJsonObject,
     rules: &RoomVersionRules,
 ) -> Result<std::collections::BTreeSet<OwnedServerName>> {
-    Ok(ruma::signatures::required_server_signatures_to_verify_event(event, &rules.signatures)?)
+    let mut rules = rules.signatures.clone();
+    if lets_nobody_in(event, &rules) {
+        rules.check_join_authorised_via_users_server = false;
+    }
+    Ok(ruma::signatures::required_server_signatures_to_verify_event(event, &rules)?)
 }
 
 /// Canonical JSON string of an object with `signatures` and `unsigned` stripped: the exact
@@ -209,7 +228,7 @@ pub fn signable_string(object: &CanonicalJsonObject) -> String {
 
 #[cfg(test)]
 mod tests {
-    use ruma::{CanonicalJsonValue, server_name};
+    use ruma::{RoomVersionId, server_name};
 
     use super::*;
 
@@ -258,6 +277,36 @@ mod tests {
             .unwrap();
         obj.insert("a".into(), CanonicalJsonValue::Integer(ruma::int!(2)));
         assert!(verify_json(&key.public_key_map(server_name!("example.org")), &obj).is_err());
+    }
+
+    #[test]
+    fn who_let_the_sender_in_counts_in_member_events_only() {
+        let key = SigningKey::generate("a").unwrap();
+        let ours = server_name!("example.org");
+        let event = |kind: &str, by: &str| {
+            let event = format!(
+                r#"{{"type":"{kind}","sender":"@ann:example.org","origin_server_ts":1,"state_key":"@ann:example.org",
+                    "content":{{"membership":"join","join_authorised_via_users_server":{by}}}}}"#
+            );
+            canonical::from_str(&event).unwrap()
+        };
+        for version in [RoomVersionId::V7, RoomVersionId::V8, RoomVersionId::V12] {
+            let rules = crate::room_version::rules(&version).unwrap();
+            for by in [r#""@bob:elsewhere.test""#, r#""nobody""#, "5"] {
+                let mut message = event("m.room.message", by);
+                key.hash_and_sign_event(ours, &mut message, &rules).unwrap();
+                let servers = required_signing_servers(&message, &rules).unwrap();
+                assert_eq!(servers.into_iter().collect::<Vec<_>>(), [ours]);
+                verify_event(&key.public_key_map(ours), &message, &rules).unwrap();
+            }
+            let mut member = event("m.room.member", r#""@bob:elsewhere.test""#);
+            key.hash_and_sign_event(ours, &mut member, &rules).unwrap();
+            let restricted = version != RoomVersionId::V7;
+            let servers = required_signing_servers(&member, &rules).unwrap();
+            assert_eq!(servers.len(), 1 + usize::from(restricted));
+            let verified = verify_event(&key.public_key_map(ours), &member, &rules);
+            assert_eq!(verified.is_err(), restricted, "{version}");
+        }
     }
 
     #[test]
