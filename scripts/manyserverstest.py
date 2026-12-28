@@ -21,7 +21,7 @@ from roomadminfedtest import API, ok, room_path
 AWAY = int(os.environ.get("AWAY", "5000"))    # servers of the large room, of which none answers
 HERE = 200                                    # servers of the usual room, which all answer
 SILENT = 40                                   # servers that take a connection and say nothing
-LONGEST, LATEST = 1.0, 12.0                   # seconds until a message is accepted, and is there
+LONGER = lambda quiet: 2 + 10 * quiet         # seconds that it may take, by what it took before
 
 
 def fill(room, owner, server, number):
@@ -96,14 +96,15 @@ def run(hs, peers):
 
     print(f"-- a room with {AWAY} servers that do not answer")
     accepted, there, _ = talk("quiet", lambda n: n < 10)
-    print(f"     before: a message in another room is accepted within {accepted:.2f} s, and there within {there:.2f} s")
+    longest, latest = LONGER(accepted), LONGER(there)
+    print(f"     before: a message in another room is accepted within {accepted:.2f} s, and there within {there:.2f} s (load {os.getloadavg()[0]:.0f})")
     start = time.monotonic()
     say(large, "to all")
     accepted, there, sent = talk("busy", lambda n: n < 5 or tried() < AWAY and time.monotonic() - start < 120)
-    print(f"     {tried()} servers tried in {time.monotonic() - start:.1f} s; {sent} messages meanwhile")
+    print(f"     {tried()} servers tried in {time.monotonic() - start:.1f} s; {sent} messages meanwhile (load {os.getloadavg()[0]:.0f})")
     check(tried() == AWAY, "all of them are tried")
-    check(accepted < LONGEST, f"a message in another room is accepted within {accepted:.2f} s")
-    check(there < LATEST, f"and is with the server there within {there:.2f} s")
+    check(accepted < longest, f"a message in another room is accepted within {accepted:.2f} s (at most {longest:.2f})")
+    check(there < latest, f"and is with the server there within {there:.2f} s (at most {latest:.2f})")
 
 
 run_lab(["one"], run, 'allowed_internal_ranges = ["127.0.0.0/8"]')

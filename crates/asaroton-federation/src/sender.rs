@@ -67,9 +67,12 @@ const DESTINATION_INTERVAL: Duration = Duration::from_secs(5);
 /// a few active users peaks around 200 a minute.
 pub const DEFAULT_EDU_TRANSACTIONS_PER_MINUTE: u32 = 600;
 
-/// How many workers are at the database at a time. One event can go to thousands of servers, and
-/// what a request asks of the database comes after all that was asked before it.
-const STORE_PLACES: usize = 8;
+/// How many workers are at the database at a time: of servers that answered the last time, and as
+/// many of all others. One event can go to thousands of servers that do not answer; what a
+/// request asks of the database, and what goes to a server that does answer, is not to wait for
+/// all of those. A server is one of the others from its first failure until it answers again,
+/// and after a restart until its state has been read.
+const STORE_PLACES: usize = 4;
 
 /// Wake-up signals for one destination's worker.
 #[derive(Debug, Default)]
@@ -96,8 +99,8 @@ pub struct SenderHandle {
     /// Transactions of any kind in the current minute, for the alarm.
     minute: Mutex<(Instant, u32)>,
     per_minute: u32,
-    /// Places at the database for the workers.
-    places: Semaphore,
+    /// Places at the database for the workers: of servers that answer, and of the others.
+    places: [Semaphore; 2],
 }
 
 impl SenderHandle {
@@ -120,13 +123,13 @@ impl SenderHandle {
             )),
             minute: Mutex::new((now, 0)),
             per_minute,
-            places: Semaphore::new(STORE_PLACES),
+            places: [Semaphore::new(STORE_PLACES), Semaphore::new(STORE_PLACES)],
         }
     }
 
     /// Does something at the database once there is a place for it.
-    async fn in_turn<T>(&self, step: impl Future<Output = T>) -> T {
-        let _place = self.places.acquire().await;
+    async fn in_turn<T>(&self, answers: bool, step: impl Future<Output = T>) -> T {
+        let _place = self.places[usize::from(!answers)].acquire().await;
         step.await
     }
 
@@ -867,9 +870,13 @@ fn one_line(body: &[u8]) -> String {
 
 /// Retry only the local deletion. Reading the queue again could put a refused
 /// item in a new transaction or spin on an empty batch of vanished events.
-async fn discard_items(fed: &Federation, destination: &ServerName, ids: &[i64]) {
+async fn discard_items(fed: &Federation, destination: &ServerName, answers: bool, ids: &[i64]) {
     let store = &fed.services.store;
-    while let Err(error) = fed.sender.in_turn(store.delete_outbox_items(ids)).await {
+    while let Err(error) = fed
+        .sender
+        .in_turn(answers, store.delete_outbox_items(ids))
+        .await
+    {
         tracing::error!(%destination, %error, items = ids.len(), "deleting federation outbox items");
         tokio::time::sleep(STORE_RETRY).await;
     }
@@ -896,7 +903,7 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
             Some(state) => state,
             None => match fed
                 .sender
-                .in_turn(store.destination_state(&destination))
+                .in_turn(false, store.destination_state(&destination))
                 .await
             {
                 Ok(state) => state,
@@ -907,6 +914,7 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                 }
             },
         };
+        let answers = state.failure_ts.is_none() && state.last_successful_ts.is_some();
         let (last_kind, asked_until) = previous_failure(&state);
         let now = now_ts();
         let clock = Instant::now();
@@ -948,7 +956,7 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
             None => {
                 let batch = match fed
                     .sender
-                    .in_turn(next_batch(store.as_ref(), &destination, cap))
+                    .in_turn(answers, next_batch(store.as_ref(), &destination, cap))
                     .await
                 {
                     Ok(Some(batch)) => batch,
@@ -966,7 +974,7 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                 };
                 if batch.is_empty() {
                     // All selected events are gone or malformed.
-                    discard_items(&fed, &destination, &batch.ids).await;
+                    discard_items(&fed, &destination, answers, &batch.ids).await;
                     continue;
                 }
                 if !batch.urgent {
@@ -1031,12 +1039,15 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                 // local receipt, with the original time and room checkpoints.
                 while let Err(error) = fed
                     .sender
-                    .in_turn(store.acknowledge_transaction(
-                        &destination,
-                        &batch.ids,
-                        &rooms,
-                        accepted_at,
-                    ))
+                    .in_turn(
+                        answers,
+                        store.acknowledge_transaction(
+                            &destination,
+                            &batch.ids,
+                            &rooms,
+                            accepted_at,
+                        ),
+                    )
                     .await
                 {
                     tracing::error!(%destination, %txn_id, %error, "saving transaction receipt");
@@ -1082,7 +1093,7 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                 };
                 while let Err(error) = fed
                     .sender
-                    .in_turn(store.set_destination_state(&destination, &failed))
+                    .in_turn(false, store.set_destination_state(&destination, &failed))
                     .await
                 {
                     tracing::error!(%destination, %error, "saving federation retry state");
@@ -1096,7 +1107,7 @@ async fn worker(fed: Arc<Federation>, destination: OwnedServerName, wake: Arc<Wa
                     tracing::debug!(%destination, error, retry_in = ?next, action, pdu_count, edu_count, %txn_id, "transaction failed");
                 }
                 if discard {
-                    discard_items(&fed, &destination, &batch.ids).await;
+                    discard_items(&fed, &destination, false, &batch.ids).await;
                 } else {
                     pending = Some(batch);
                 }
@@ -1121,6 +1132,25 @@ pub fn servers_except_self(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn servers_that_answer_and_the_others_do_not_wait_for_each_other() {
+        let sender = SenderHandle::new(0);
+        let at_once = Duration::from_millis(10);
+        let waits = async |answers: bool| {
+            let step = sender.in_turn(answers, std::future::ready(()));
+            tokio::time::timeout(at_once, step).await.is_err()
+        };
+        for busy in [false, true] {
+            // All places of one kind are taken, for as long as it lasts.
+            let steps =
+                (0..STORE_PLACES).map(|_| sender.in_turn(busy, std::future::pending::<()>()));
+            let mut held = std::pin::pin!(futures::future::join_all(steps));
+            assert!(futures::poll!(held.as_mut()).is_pending());
+            assert!(waits(busy).await);
+            assert!(!waits(!busy).await);
+        }
+    }
 
     #[sqlx::test(migrator = "asaroton_store::postgres::MIGRATOR")]
     async fn a_failed_event_read_is_not_a_vanished_event(pool: sqlx::PgPool) {
