@@ -144,6 +144,15 @@ impl PostgresStore {
         let pool = PgPoolOptions::new()
             .max_connections(max_connections)
             .acquire_timeout(Duration::from_secs(30))
+            // The planner cannot know how far a recursion goes and guesses millions of rows. For
+            // those PostgreSQL compiles the statement: some 200 ms, where it takes a few to run.
+            // Set here and not as an option of the connection: a connection pooler refuses those.
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("SET jit = off").execute(conn).await?;
+                    Ok(())
+                })
+            })
             // A connection keeps its buffers as large as they once had to be: many megabytes after
             // the whole state of a very large room. This does nothing to those that did not grow.
             .after_release(|conn, _| {

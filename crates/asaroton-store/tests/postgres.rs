@@ -6647,3 +6647,23 @@ mod servers_own;
 async fn an_account_becomes_the_servers_own_while_nobody_has_it(pool: PgPool) {
     servers_own::check(&PostgresStore::from_pool(pool)).await;
 }
+
+#[sqlx::test(migrations = false)]
+async fn no_statement_is_compiled(
+    _pool: sqlx::postgres::PgPoolOptions,
+    database: sqlx::postgres::PgConnectOptions,
+) {
+    let url = sqlx::ConnectOptions::to_url_lossy(&database);
+    let store = PostgresStore::connect(url.as_str(), 2).await.unwrap();
+    // Each connection of the pool by itself.
+    let mut connections = Vec::new();
+    for _ in 0..2 {
+        let mut connection = store.pool().acquire().await.unwrap();
+        let jit: String = sqlx::query_scalar("SHOW jit")
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+        assert_eq!(jit, "off");
+        connections.push(connection);
+    }
+}
